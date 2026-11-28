@@ -1,15 +1,15 @@
 //! Single tool-call pipeline (TS `prepareToolCall` / `executePreparedToolCall`
 //! / `finalizeExecutedToolCall`): argument preparation and schema validation,
-//! the `beforeToolCall`/`afterToolCall` hooks, abort racing, streamed
-//! `tool_execution_update` emission, and the resulting tool outcome.
+//! the `beforeToolCall` hook, abort racing, streamed `tool_execution_update`
+//! emission, and the resulting tool outcome.
 //! Section of the port of `packages/agent/src/agent-loop.ts`.
 
 use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
 use crate::types::{
-    AfterToolCallContext, AgentContext, AgentEvent, AgentMessage, AgentTool, AgentToolResult,
-    AgentToolUpdateCallback, AssistantMessage, BeforeToolCallContext, ToolCall, ToolResultMessage,
+    AgentContext, AgentEvent, AgentMessage, AgentTool, AgentToolResult, AgentToolUpdateCallback,
+    AssistantMessage, BeforeToolCallContext, ToolCall, ToolResultMessage,
 };
 
 use super::abort::race_with_abort;
@@ -237,65 +237,17 @@ fn error_tool_result(signal: Option<&AbortSignal>, error: &anyhow::Error) -> Age
     }
 }
 
-/// Port of `finalizeExecutedToolCall`: apply the `afterToolCall` overrides.
-pub(crate) async fn finalize_executed_tool_call(
-    current_context: &Arc<AgentContext>,
-    assistant_message: &AssistantMessage,
+/// Port of `finalizeExecutedToolCall` without the TS `afterToolCall` override
+/// hook: the executed result is carried through unchanged.
+pub(crate) fn finalize_executed_tool_call(
     prepared: &PreparedToolCall,
     executed: ExecutedToolCallOutcome,
-    config: &AgentLoopConfig,
-    signal: Option<&AbortSignal>,
-) -> anyhow::Result<FinalizedToolCallOutcome> {
-    let mut result = executed.result;
-    let mut is_error = executed.is_error;
-
-    if let Some(after_tool_call) = config.after_tool_call.as_ref() {
-        let after_result = race_with_abort(
-            after_tool_call(
-                AfterToolCallContext {
-                    assistant_message: assistant_message.clone(),
-                    tool_call: prepared.tool_call.clone(),
-                    args: prepared.args.clone(),
-                    result: result.clone(),
-                    is_error,
-                    context: Arc::clone(current_context),
-                },
-                signal.cloned().unwrap_or_default(),
-            ),
-            signal,
-        )
-        .await;
-        match after_result {
-            Ok(Some(overrides)) => {
-                // Field-by-field merge, no deep merge (TS semantics).
-                let mut merged = result;
-                if let Some(content) = overrides.content {
-                    merged.content = content;
-                }
-                if let Some(details) = overrides.details {
-                    merged.details = details;
-                }
-                if let Some(terminate) = overrides.terminate {
-                    merged.terminate = Some(terminate);
-                }
-                if let Some(error) = overrides.is_error {
-                    is_error = error;
-                }
-                result = merged;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                result = AgentToolResult::error(format!("{error:#}"));
-                is_error = true;
-            }
-        }
-    }
-
-    Ok(FinalizedToolCallOutcome {
+) -> FinalizedToolCallOutcome {
+    FinalizedToolCallOutcome {
         tool_call: prepared.tool_call.clone(),
-        result,
-        is_error,
-    })
+        result: executed.result,
+        is_error: executed.is_error,
+    }
 }
 
 pub(crate) async fn emit_tool_execution_end(

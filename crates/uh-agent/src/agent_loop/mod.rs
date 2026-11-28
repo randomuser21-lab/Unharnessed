@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use crate::abort::AbortSignal;
 use crate::types::{
-    AfterToolCallContext, AfterToolCallResult, AgentEvent, AgentMessage, BeforeToolCallContext,
-    BeforeToolCallResult, GetContinuationMessagesContext, Message, Model,
-    ShouldStopAfterTurnContext, ThinkingLevel, ToolExecutionMode,
+    AgentEvent, AgentMessage, BeforeToolCallContext, BeforeToolCallResult,
+    GetContinuationMessagesContext, Message, Model, ShouldStopAfterTurnContext, ThinkingLevel,
+    ToolExecutionMode,
 };
 
 /// Sink receiving the loop's events. The loop awaits every emission, so
@@ -57,9 +57,6 @@ pub type TransformContextFn = Arc<
         + Send
         + Sync,
 >;
-
-/// Resolves the system prompt immediately before each LLM call.
-pub type GetSystemPromptFn = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Resolves an API key dynamically for each LLM call.
 pub type GetApiKeyFn =
@@ -105,16 +102,6 @@ pub type BeforeToolCallFn = Arc<
         + Sync,
 >;
 
-/// `afterToolCall`: partial override of the executed tool result.
-pub type AfterToolCallFn = Arc<
-    dyn Fn(
-            AfterToolCallContext,
-            AbortSignal,
-        ) -> crate::BoxFut<'static, anyhow::Result<Option<AfterToolCallResult>>>
-        + Send
-        + Sync,
->;
-
 /// Configuration for the agent loop (TS `AgentLoopConfig`).
 #[derive(Clone)]
 pub struct AgentLoopConfig {
@@ -131,7 +118,6 @@ pub struct AgentLoopConfig {
     pub service_tier: Option<crate::types::ServiceTier>,
     pub convert_to_llm: ConvertToLlmFn,
     pub transform_context: Option<TransformContextFn>,
-    pub get_system_prompt: Option<GetSystemPromptFn>,
     pub get_api_key: Option<GetApiKeyFn>,
     pub should_stop_after_turn: Option<ShouldStopAfterTurnFn>,
     pub should_stop_before_turn: Option<ShouldStopBeforeTurnFn>,
@@ -144,7 +130,6 @@ pub struct AgentLoopConfig {
     /// Tool execution mode. Defaults to parallel (TS default).
     pub tool_execution: ToolExecutionMode,
     pub before_tool_call: Option<BeforeToolCallFn>,
-    pub after_tool_call: Option<AfterToolCallFn>,
 }
 
 impl AgentLoopConfig {
@@ -162,7 +147,6 @@ impl AgentLoopConfig {
             service_tier: None,
             convert_to_llm,
             transform_context: None,
-            get_system_prompt: None,
             get_api_key: None,
             should_stop_after_turn: None,
             should_stop_before_turn: None,
@@ -172,7 +156,6 @@ impl AgentLoopConfig {
             output_limit_message: None,
             tool_execution: ToolExecutionMode::Parallel,
             before_tool_call: None,
-            after_tool_call: None,
         }
     }
 

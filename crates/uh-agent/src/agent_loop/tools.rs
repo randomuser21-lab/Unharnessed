@@ -116,15 +116,7 @@ async fn execute_tool_calls_sequential(
             },
             Preparation::Prepared(prepared) => {
                 let executed = execute_prepared_tool_call(&prepared, signal, emit).await;
-                finalize_executed_tool_call(
-                    current_context,
-                    assistant_message,
-                    &prepared,
-                    executed,
-                    config,
-                    signal,
-                )
-                .await?
+                finalize_executed_tool_call(&prepared, executed)
             }
         };
 
@@ -196,9 +188,6 @@ async fn execute_tool_calls_parallel(
             }
             Preparation::Prepared(prepared) => {
                 let sink = Arc::clone(emit);
-                let assistant_message = assistant_message.clone();
-                let context = Arc::clone(current_context);
-                let config = config.clone();
                 let signal = signal.cloned().unwrap_or_default();
                 let prepared = PreparedToolCall {
                     tool_call: prepared.tool_call.clone(),
@@ -208,15 +197,7 @@ async fn execute_tool_calls_parallel(
                 let handle = tokio::spawn(async move {
                     let executed =
                         execute_prepared_tool_call(&prepared, Some(&signal), &sink).await;
-                    let finalized = finalize_executed_tool_call(
-                        &context,
-                        &assistant_message,
-                        &prepared,
-                        executed,
-                        &config,
-                        Some(&signal),
-                    )
-                    .await?;
+                    let finalized = finalize_executed_tool_call(&prepared, executed);
                     emit_tool_execution_end(&finalized, &sink).await?;
                     Ok(finalized)
                 });
