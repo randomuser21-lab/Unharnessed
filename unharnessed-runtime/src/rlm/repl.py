@@ -1466,8 +1466,7 @@ def _handle_bash_activity(req: dict[str, Any]) -> None:
     try:
         response = activity_request(req["action"], req.get("activityId"), req.get("lines", 50))
         frame = {"event": "done", "id": rid, "status": "ok", **response}
-        _cap_bash_activity_frame(frame)
-        _send(frame)
+        _write_frame((_cap_bash_activity_frame(frame) + "\n").encode())
     except (KeyError, ValueError) as exc:
         _send({"event": "done", "id": rid, "status": "error", "reason": str(exc)})
 
@@ -1498,35 +1497,43 @@ def _handle_variables(req: dict[str, Any]) -> None:
     _send({"event": "done", "id": rid, "status": "ok", **response})
 
 
-def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
+def _cap_bash_activity_frame(frame: dict[str, Any]) -> str:
     """Keep the serialized response under the 16 KiB wire cap.
 
     json escaping can expand one character to six bytes (uXXXX-style), so
     the byte slices in `activity_request` cannot bound the frame alone. Trim
     from the oldest end: a tail keeps its newest lines, a list keeps its
-    newest rows.
+    newest rows. Returns the serialization so the caller ships these exact
+    bytes instead of dumping the frame a second time.
     """
+    encoded = json.dumps(frame)
+    size = len(encoded)
     tail = frame.get("tail")
     if isinstance(tail, str):
-        while len(json.dumps(frame)) > 16_384:
-            excess = len(json.dumps(frame)) - 16_384
+        while size > 16_384:
+            excess = size - 16_384
             keep = max(0, len(tail) - excess // 6 - 1)
             if keep >= len(tail):
                 # The frame cannot fit no matter how the payload shrinks
                 # (oversized request metadata): emit the smallest frame
                 # instead of looping forever on the reader thread.
                 frame["tail"] = ""
-                break
+                return json.dumps(frame)
             tail = tail[-keep:] if keep else ""
             frame["tail"] = tail
-        return
+            encoded = json.dumps(frame)
+            size = len(encoded)
+        return encoded
     rows = frame.get("activities")
-    while len(json.dumps(frame)) > 16_384 and isinstance(rows, list) and len(rows) > 1:
+    while size > 16_384 and isinstance(rows, list) and len(rows) > 1:
         victim = next(
             (index for index, row in enumerate(rows) if row.get("status") != "running"),
             0,
         )
         rows.pop(victim)
+        encoded = json.dumps(frame)
+        size = len(encoded)
+    return encoded
 
 
 
