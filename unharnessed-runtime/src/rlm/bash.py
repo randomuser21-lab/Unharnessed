@@ -1366,19 +1366,28 @@ def _process_start_id(pid: int) -> str | None:
 
 
 def _record_journal(pid: int, active: bool) -> bool:
-    # Best-effort per the TS (core/orphan-process-journal.ts): journaling
-    # failures never fail the spawn - a misconfigured owner pid is the only
-    # hard False. Identity-free records (no processStartId) are valid and
-    # still safely reaped on POSIX (the group-scoped kill).
+    """Return True only when a configured journal actually holds this record.
+
+    The host reaper reads this file after a kernel dies: a missing, truncated
+    or unidentifiable active record means the process group runs untracked and
+    can survive kernel death. Unlike the host's own best-effort writes, an
+    enrollment failure here must be reported so the caller can kill the child.
+    Retirement writes (active=False) are intentionally identity-free and their
+    result is ignored by callers.
+    """
     path = os.environ.get("UNHARNESSED_INTERNAL_ORPHAN_PROCESS_JOURNAL")
     owner = os.environ.get("UNHARNESSED_KERNEL_OWNER_PID")
     if not path or not owner:
-        return True
+        return True  # journaling disabled: nothing to fail closed on
     try:
         owner_pid = int(owner)
     except ValueError:
         return False
     start_id = _process_start_id(pid) if active else None
+    if active and not start_id:
+        # Without pid identity the host cannot distinguish this process from a
+        # recycled pid, so it would skip the reap after kernel death.
+        return False
     record: dict[str, Any] = {
         "version": 1,
         "pid": pid,
@@ -1390,25 +1399,25 @@ def _record_journal(pid: int, active: bool) -> bool:
         "recordedAt": datetime.now(timezone.utc).isoformat(),
     }
     data = (json.dumps(record) + "\n").encode()
-    # TS parity (core/orphan-process-journal.ts): process tracking must not
-    # make a successfully spawned command fail - a journal that cannot be
-    # written (a vanished dir, a full disk) means the command runs untracked,
-    # never that the spawn dies. The short-write guard still drops truncated
-    # lines (the host discards them) but returns True: the command is alive.
     try:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    break
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
     except OSError:
-        pass
+        return False
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                return False  # no progress: the appended line would be truncated
+            view = view[written:]
+        os.fsync(fd)  # a record not flushed to disk can vanish with a kernel crash
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            return False
     return True
 
 
