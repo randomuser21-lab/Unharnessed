@@ -16,8 +16,8 @@ use tokio::sync::Mutex;
 
 use super::config_options::{
     acp_model_registry, config_options_value, discover_available_models, fast_mode_option,
-    model_value, publish_config_options, session_config_options, PickerModel, SessionConfigOption,
-    FAST_MODE,
+    model_value, publish_config_options, session_config_options, ModelOptionsCache, PickerModel,
+    SessionConfigOption, FAST_MODE,
 };
 use super::jsonrpc;
 use super::producer;
@@ -32,6 +32,12 @@ use super::{internal_error, AcpModeState, ConnectionState};
 pub(crate) struct InProcessConfig {
     pub(crate) published: tokio::sync::Mutex<Vec<SessionConfigOption>>,
     pub(crate) models: tokio::sync::Mutex<Vec<uh_types::ai::Model>>,
+    /// The immutable discovered-model picker head, reused across the
+    /// per-turn refreshes (recomputed only when the catalog changes): the
+    /// `AgentEnd` refresh must not rebuild the ~1209-model option set on
+    /// every turn. Guarded by the config queue like the rest of the
+    /// picker state.
+    pub(crate) model_options: tokio::sync::Mutex<ModelOptionsCache>,
 }
 
 /// Build the admitted session's picker state (TS `session/new`'s
@@ -61,6 +67,7 @@ pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessCo
             &thinking_level,
             &levels,
             &models,
+            &mut ModelOptionsCache::default(),
         );
         if let Some(fast) = fast_mode(current.as_ref(), mode).await {
             options.push(fast);
@@ -70,6 +77,7 @@ pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessCo
     Arc::new(InProcessConfig {
         published: tokio::sync::Mutex::new(published),
         models: tokio::sync::Mutex::new(models),
+        model_options: tokio::sync::Mutex::new(ModelOptionsCache::default()),
     })
 }
 
@@ -581,7 +589,13 @@ async fn refresh_in_process_config(
         .collect(),
         None => Vec::new(),
     };
-    let mut options = session_config_options(Some(live_model), &thinking_level, &levels, &models);
+    let mut options = session_config_options(
+        Some(live_model),
+        &thinking_level,
+        &levels,
+        &models,
+        &mut *config.model_options.lock().await,
+    );
     drop(models);
     if let Some(fast) = fast_mode(full_model.as_ref(), mode).await {
         options.push(fast);
