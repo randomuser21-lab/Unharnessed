@@ -339,6 +339,9 @@ mod tests {
                 mcp: engine.mcp_manager.clone(),
                 mcp_owner_id: std::sync::Arc::new("acp-goal-owner".to_string()),
                 mcp_server_names: std::sync::Arc::new(Mutex::new(Vec::new())),
+                session_lease: std::sync::Arc::new(Mutex::new(
+                    super::super::AcpSessionLease::default(),
+                )),
             };
             AcpGoalBed {
                 mode,

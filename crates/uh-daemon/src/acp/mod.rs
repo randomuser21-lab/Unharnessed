@@ -75,6 +75,10 @@ use in_process_config::{admit_session_config, InProcessConfig};
 pub struct AcpOptions {
     /// The running session engine (`create_session` output).
     pub engine: Arc<SessionEngine>,
+    /// The runtime lease the composition root acquired for this process's
+    /// session file. The connection releases it on `session/close` (and at
+    /// exit), then re-acquires it before admitting a replacement session.
+    pub session_lease: Option<crate::lease::SessionLease>,
     /// The cwd the session actually runs in, fixed at startup.
     pub actual_cwd: PathBuf,
     /// The product version reported in `initialize`.
@@ -147,9 +151,33 @@ struct AcpModeState {
     mcp: Arc<std::sync::Mutex<uh_core::mcp::McpManager>>,
     mcp_owner_id: Arc<String>,
     mcp_server_names: Arc<Mutex<Vec<String>>>,
+    /// The session file's runtime lease, released by `session/close` and
+    /// re-taken before a replacement session is admitted.
+    session_lease: Arc<Mutex<AcpSessionLease>>,
 }
 
 impl AcpModeState {
+    /// Take back the lease a previous `session/close` gave up, before a
+    /// replacement session writes the same backing file. A refusal is an
+    /// admission error, never a second writer.
+    async fn reacquire_session_lease(&self) -> std::result::Result<(), String> {
+        let current = {
+            let persistence = self.engine.session.shared_persistence();
+            let guard = persistence.lock().await;
+            guard.get_session_file().map(Path::to_path_buf)
+        };
+        self.session_lease
+            .lock()
+            .await
+            .reacquire(current.as_deref(), &self.agent_dir)
+    }
+
+    /// Give up the session file once it is fenced and its kernel flushed:
+    /// another process may resume it while this connection stays open.
+    async fn release_session_lease(&self) {
+        self.session_lease.lock().await.release();
+    }
+
     /// The session's current model (the live slot the picker switch
     /// updates).
     async fn current_model(&self) -> Option<uh_types::ai::Model> {
@@ -173,6 +201,80 @@ impl AcpModeState {
             self.model.lock().await.clone(),
             self.api_key.lock().await.clone(),
         )
+    }
+}
+
+/// The runtime lease for this process's one session file. ACP's engine
+/// keeps the same backing file across a close and a replacement
+/// `session/new`/`session/load`, so the lease follows the admitted session
+/// rather than the process: close gives it up, admission takes it again.
+#[derive(Default)]
+struct AcpSessionLease {
+    /// The file the startup lease guarded. Set only when a lease was
+    /// actually acquired (`--no-session` and a failed fresh acquire leave
+    /// it unset, so admission never introduces a hold that was not ours).
+    path: Option<PathBuf>,
+    held: Option<crate::lease::SessionLease>,
+}
+
+impl AcpSessionLease {
+    fn new(held: Option<crate::lease::SessionLease>) -> Self {
+        Self {
+            path: held.as_ref().map(|lease| lease.session_path.clone()),
+            held,
+        }
+    }
+
+    /// Drop our hold. `SessionLease::release` is token-checked, so a
+    /// replacement lease acquired by another process in the gap is never
+    /// removed here.
+    fn release(&mut self) {
+        if let Some(held) = self.held.take() {
+            held.release();
+        }
+    }
+
+    /// Take the lease back before a replacement session can write the
+    /// same file. Another live owner in the gap answers with the normal
+    /// session-hold refusal instead of an admitted second writer. The
+    /// manager's current path is preferred so a symlinked sessions dir
+    /// keeps the same opened-path form the window cache was keyed by.
+    fn reacquire(
+        &mut self,
+        current_path: Option<&Path>,
+        agent_dir: &Path,
+    ) -> std::result::Result<(), String> {
+        // No startup lease (`--no-session`, or a failed fresh acquire):
+        // never introduce a hold this process did not already own.
+        let Some(leased_path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if self.held.is_some() {
+            return Ok(());
+        }
+        let path = current_path.unwrap_or(leased_path);
+        match crate::lease::acquire_runtime_session_lease(path, agent_dir) {
+            Ok(lease) => {
+                self.held = Some(lease);
+                Ok(())
+            }
+            Err(error) => {
+                let Some(active) = error
+                    .downcast_ref::<crate::lease::SessionAlreadyActiveError>()
+                else {
+                    return Err(format!(
+                        "could not verify the session file is not held: {error:#}"
+                    ));
+                };
+                Err(crate::hold_refusal::refusal_message(
+                    &crate::hold_refusal::HoldIdentity {
+                        pid: active.holder_pid,
+                        active_session_id: active.active_session_id.clone(),
+                    },
+                    Some(path),
+                ))
+            }
+        }
     }
 }
 
@@ -239,6 +341,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         mcp: options.engine.mcp_manager.clone(),
         mcp_owner_id: Arc::new(uuid::Uuid::new_v4().to_string()),
         mcp_server_names: Arc::new(Mutex::new(Vec::new())),
+        session_lease: Arc::new(Mutex::new(AcpSessionLease::new(options.session_lease))),
     };
     // The idle wakes (UNHARNESSED_PLAN.md Q7): the agent starts a turn on
     // its own when a detached `bash()` finishes, a goal backoff passes or
@@ -297,10 +400,17 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     wake_watcher.abort();
     kernel_watcher.abort();
     models_watcher.abort();
-    let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, teardown(&state, &mode)).await;
+    let settled = tokio::time::timeout(TEARDOWN_TIMEOUT, teardown(&state, &mode))
+        .await
+        .is_ok();
     // The final namespace snapshot (TS session dispose): the next process
-    // that resumes this session revives it.
+    // that resumes this session revives it. It writes the session, so the
+    // lease is given up only after it (a timed-out teardown leaves the
+    // release to the dead-owner reclaim at process exit).
     mode.engine.dispose_kernel().await;
+    if settled {
+        mode.release_session_lease().await;
+    }
     drop(tx);
     let _ = writer.await;
     Ok(0)
@@ -755,6 +865,13 @@ async fn session_new(
         let _ = tx.send(response);
         return Err(());
     }
+    // Before subscribing anything to the engine, take back the file lease
+    // `session/close` released: this connection keeps the same backing
+    // session and must not admit a second writer over a live foreign hold.
+    if let Err(error) = mode.reacquire_session_lease().await {
+        let _ = tx.send(internal_error(id, &error));
+        return Err(());
+    }
     // The agent's cwd is fixed at startup; a client-supplied cwd is reported
     // back in `_meta` when it differs, never adopted.
     let mut cwd_mismatch = None;
@@ -894,6 +1011,10 @@ async fn handle_session_close(
     // replacement session on this connection boots a fresh kernel that
     // revives it, and so does a later process resuming the session.
     mode.engine.stop_kernel_snapshot().await;
+    // The last write is flushed and the session fenced: give up the file
+    // while this connection is still open, so another process can resume
+    // it without waiting for this ACP client to exit.
+    mode.release_session_lease().await;
     let _ = tx.send(jsonrpc::response(&id, &json!({})));
     let mut state = state.lock().await;
     state.session_close_in_flight = false;
