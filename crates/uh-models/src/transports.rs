@@ -8,7 +8,6 @@
 //! release — the catalog can select among these transports but never
 //! introduce one.
 
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::Model;
@@ -27,31 +26,6 @@ pub fn compiled_models() -> &'static [Model] {
         models
     });
     &COMPILED
-}
-
-/// Distinct compiled `(provider, api, baseUrl)` tuples (Prime Inference
-/// excluded — its transport is served by the live-fetch domain).
-#[must_use]
-pub fn compiled_transport_tuples() -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut tuples: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
-    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
-    for model in compiled_models() {
-        if model.provider == "prime-inference" {
-            continue;
-        }
-        if seen.insert((
-            model.provider.as_str(),
-            model.api.as_str(),
-            model.base_url.as_str(),
-        )) {
-            tuples.push((
-                model.provider.as_str(),
-                model.api.as_str(),
-                model.base_url.as_str(),
-            ));
-        }
-    }
-    tuples
 }
 
 /// The compiled offline Prime Inference entries (the onboarding fallback
