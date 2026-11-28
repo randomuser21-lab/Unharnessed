@@ -33,7 +33,7 @@
 
 Unharnessed is a coding agent harness built on one idea: **the model gets exactly one tool**, `ipython`, a persistent CPython REPL. There is no `read`, no `grep`, no `edit_file`, no `web_fetch`. Reading a file, searching a repository, patching forty call sites, starting a dev server or calling an MCP service: all of it is Python the model writes, in a kernel that stays alive for the whole session.
 
-The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent.
+The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent. This fork is terminal-only: it has no IDE extension and no webview.
 
 > [!WARNING]
 > Unharnessed never asks before running a command. The model's Python and shell commands run with your user permissions, and the kernel is **not** a sandbox. Use it in a container, a VM or a disposable checkout. [Why there are no permission prompts](#no-permission-prompts).
@@ -196,6 +196,19 @@ await goal.block("reason")     # only the user or an outside change can lift thi
   Why: on Terminal-Bench, before this rule, a model that was truly stuck kept answering *"Operator action is required, I will not falsely mark the goal complete"* to every continuation: 440 replies and $37 on a task where the official Codex run spent $4.82.
 - **Waiting is not idling.** While a `bash()` command runs, a turn without a tool call is the model waiting on it: the next continuation leaves when the last command ends, or every 10 minutes for one that never does (a server).
 
+### Planning with a todo list
+
+For a long task, the model can keep an explicit plan in the kernel. The state is held by the harness, not by a cell variable, so it survives compaction and `--resume`:
+
+```python
+await todo.add("audit the call sites")
+await todo.update(1, status="in_progress")
+await todo.complete(1)
+await todo.list()          # items plus the current goal, if any
+```
+
+Items carry an integer `id` and a status (`pending`, `in_progress`, `done`). Ids are never reused after `remove` or `clear`. A list is capped at 50 items of at most 500 characters each; invalid ids, types and statuses are rejected with an explicit error. No goal is required, and `goal.*` is unchanged — `todo.list()` simply reports the active goal alongside the items. The skill is pre-imported in the kernel like `goal`, so no tool schema reaches the model.
+
 ### Autonomous
 
 Autonomous mode replaces the model's judgement with **yours**: after each turn, the harness runs your gate commands, and the run ends only when they all pass or a limit is hit. A failing gate's output (up to 6,000 characters) is sent back as the next continuation.
@@ -263,11 +276,12 @@ Any single variable above 16 MiB is dropped at compaction, and the notice names 
 
 A skill is a folder with a `SKILL.md` (a name, a one-line description, then instructions). Only the name and description go into the system prompt; the model reads the file when the task matches it.
 
-**A skill with a `pyproject.toml` is a Python skill**: it's installed in the kernel venv and pre-imported, so the model calls it as a plain Python object, no tool schema involved. The three built-in skills are the kernel's API to the harness:
+**A skill with a `pyproject.toml` is a Python skill**: it's installed in the kernel venv and pre-imported, so the model calls it as a plain Python object, no tool schema involved. The four built-in skills are the kernel's API to the harness:
 
 | Skill | In the kernel | What it does |
 |---|---|---|
 | `goal` | `await goal.create(...)`, `.get()`, `.complete()`, `.block(reason)` | [Goals](#goal) |
+| `todo` | `await todo.list()`, `.add(text)`, `.update(id, ...)`, `.complete(id)`, `.remove(id)`, `.clear()` | [Planning with a todo list](#planning-with-a-todo-list) |
 | `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
 
@@ -424,7 +438,7 @@ unharnessed prompt                                # the assembled system prompt
 | [`crates/uh-tui`](crates/uh-tui) | the terminal UI: `unharnessed` in a terminal, an ACP client over its own agent process; `--tui-replay` plays a recorded conversation |
 | [`crates/uh-cli`](crates/uh-cli) | the `unharnessed` binary: flags, `-p` runtime, provider sign-ins |
 | [`unharnessed-runtime`](unharnessed-runtime) | the Python kernel: the REPL protocol, `bash()`, the MCP client, snapshots |
-| [`skills`](skills) | the built-in skills: `goal`, `mcp`, `attach-image` |
+| [`skills`](skills) | the built-in skills: `goal`, `todo`, `mcp`, `attach-image` |
 
 Dependencies go one way, from `uh-types` up to `uh-cli`. Each crate's README states its scope, its non-goals and its public API.
 
@@ -461,6 +475,8 @@ cargo build --release -p uh-cli --bin unharnessed
 ./target/release/unharnessed --unharnessed-bootstrap     # build the kernel venv
 ```
 
+The `release` profile is the shipping one: full LTO, a single codegen unit and `opt-level = 3`, with `debug = false` and `strip = "symbols"`. The binary is about 24 MiB, stripped, with no DWARF or symbol table. The default `dev`/`test` profiles are kept fast for iteration (`cargo check -p <crate>`, `cargo test -p <crate> --lib`); build release only for the shippable binary or a performance measurement.
+
 Credentials come from `~/.unharnessed/auth.json` (written by the sign-ins) or the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
 
 ## Development
@@ -468,6 +484,8 @@ Credentials come from `~/.unharnessed/auth.json` (written by the sign-ins) or th
 - `make check`: fmt, clippy (`-D warnings`), the tests and the release build. CI runs the same gates plus `cargo deny`.
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
+- `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
+- `scripts/unharnessed-terminal-path-e2e.py <dir>`: the path `mx` uses — a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - `uv run scripts/unharnessed-tui-e2e.py <dir>`: the terminal UI on a recorded conversation: frames drawn without a terminal, and the replay in a pseudo-terminal. `unharnessed --tui-replay crates/uh-tui/recordings/demo.out` plays it; `scripts/unharnessed-tui-record.py <dir>` records another.
 - `uv run scripts/unharnessed-tui-live-e2e.py <dir>`: the live terminal UI in a pseudo-terminal, over its own agent with the faux provider and a real kernel, its providers' screen (a key saved and removed, a sign-in started, stopped and failing, nothing reachable), its message box (the `@` menu and the links of the files mentioned, the `/` menu of the commands, prompts and skills, a message sent into the running turn, the messages sent before), its model and effort menus, its saved conversations (a new one, one opened, one deleted, `--resume` alone), its kernel's panel (a server's port opened and the server stopped, the panel scrolled), a goal (paused, coming back with its conversation, resumed, ended), its settings (a switch, a number and a model written, the agent restarted; an MCP server added, changed, turned off, signed in to and removed; a Marketplace service added by a token; a skill made and turned off, a folder of skills added; groups of instructions per model), a sent message changed (the conversation gone back), and images (dropped, pasted, sent, refused). It leaves the frames each session exchanged (`<dir>/live-*.rec`), which `--tui-replay` plays.
