@@ -850,3 +850,34 @@ async fn adopted_manager_live_appends_match_full_reopen() {
         "the live attribution fold did not reach the served context"
     );
 }
+
+/// S2 failure modes: (1) every row pays its own fsync; (2) the batched fsync
+/// never happens; (3) a boundary with no rows pays a stray fsync. Three rows
+/// are appended (all readable immediately), one boundary syncs, a second
+/// boundary is a no-op.
+#[test]
+fn turn_rows_share_one_durability_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batched.jsonl");
+    std::fs::write(&path, fixture()).unwrap();
+    let before = super::super::window_cache::sync_call_count(&path);
+    let mut parent = "leaf".to_owned();
+    for id in ["r1", "r2", "r3"] {
+        let row = json!({"type":"thinking_level_change","id":id,"parentId":parent,"thinkingLevel":"low"});
+        append_cached(
+            &path,
+            format!("{row}\n").as_bytes(),
+            AppendOwnership::SessionLeaseHeld,
+        )
+        .unwrap();
+        parent = id.to_owned();
+    }
+    assert_eq!(super::super::window_cache::sync_call_count(&path), before);
+    // Rows are visible before the fsync (generation checks read the file).
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.lines().any(|line| line.contains("\"id\":\"r3\"")));
+    sync_pending(&path).unwrap();
+    assert_eq!(super::super::window_cache::sync_call_count(&path), before + 1);
+    sync_pending(&path).unwrap();
+    assert_eq!(super::super::window_cache::sync_call_count(&path), before + 1);
+}

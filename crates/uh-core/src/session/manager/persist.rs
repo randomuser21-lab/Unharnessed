@@ -96,6 +96,14 @@ impl SessionManager {
     pub fn is_persisted(&self) -> bool {
         self.persist
     }
+    /// Fold this turn's appended rows into one fsync (S2 batching).
+    pub(crate) fn sync_pending(&self) -> std::io::Result<()> {
+        match &self.session_file {
+            Some(path) => super::window::sync_pending(path),
+            None => Ok(()),
+        }
+    }
+
     /// Force-write all in-memory entries immediately (pre-model durability).
     ///
     /// # Errors
@@ -107,6 +115,7 @@ impl SessionManager {
         if !self.persist || self.session_file.is_none() {
             return Ok(());
         }
+        self.sync_pending()?;
         if self.flushed && self.session_file.as_ref().is_some_and(|path| path.exists()) {
             return Ok(());
         }

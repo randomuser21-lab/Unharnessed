@@ -457,6 +457,10 @@ async fn persist_event(
         AgentEvent::AgentStart | AgentEvent::AgentEnd { .. } => {
             let mut session = session.lock().await;
             session.record_git_state_if_changed();
+            // One fsync for every row appended since the previous boundary.
+            if let Err(error) = session.sync_pending() {
+                eprintln!("uh-core: turn durability sync failed: {error}");
+            }
         }
         _ => {}
     }

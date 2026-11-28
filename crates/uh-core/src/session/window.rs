@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::window_cache::{self, Generation, Snapshot};
-pub use super::window_cache::{append_cached, flush as flush_cache, AppendOwnership};
+pub use super::window_cache::{append_cached, flush as flush_cache, sync_pending, AppendOwnership};
 use serde::{Deserialize, Serialize};
 use uh_types::session::{FileEntry, SessionHeader};
 

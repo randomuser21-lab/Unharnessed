@@ -182,20 +182,78 @@ pub enum AppendOwnership {
     /// No runtime lease: append without publishing an incremental snapshot.
     Unleased,
 }
+/// Session files whose rows are on disk (visible to every reader, so the
+/// generation check stays valid) but not yet synced. `sync_pending` folds
+/// all of a turn's rows into one `sync_data` at the turn boundary.
+fn unsynced() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static UNSYNCED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    UNSYNCED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+fn sync_counts() -> &'static Mutex<std::collections::HashMap<PathBuf, u64>> {
+    static COUNTS: OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn sync_call_count(path: &Path) -> u64 {
+    sync_counts().lock().unwrap().get(path).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+fn note_sync(path: &Path) {
+    *sync_counts().lock().unwrap().entry(path.to_owned()).or_insert(0) += 1;
+}
+
+#[cfg(not(test))]
+fn note_sync(_path: &Path) {}
+
+/// Make every row appended to `path` durable with one `sync_data` call.
+/// A path with no pending rows is a no-op, so turn boundaries can call this
+/// unconditionally.
+///
+/// # Errors
+///
+/// Returns the open/sync error when the session file cannot be synced; the
+/// pending marker is cleared only after a successful sync.
+pub fn sync_pending(path: &Path) -> io::Result<()> {
+    if !unsynced()
+        .lock()
+        .map_err(|_| io::Error::other("unsynced session lock poisoned"))?
+        .contains(path)
+    {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new().append(true).open(path)?;
+    note_sync(path);
+    file.sync_data()?;
+    unsynced()
+        .lock()
+        .map_err(|_| io::Error::other("unsynced session lock poisoned"))?
+        .remove(path);
+    Ok(())
+}
+
 /// Append authoritative JSONL bytes. Only a caller holding the existing session
 /// lease may incrementally certify the cache. Rows must have fresh writer IDs.
-/// Cache failures never fail a successful durable append.
+/// Cache failures never fail a successful durable append. The row is written
+/// immediately (readers see it) but its fsync is folded into the turn boundary.
 ///
 /// # Errors
 ///
 /// Returns the underlying I/O error while performing the durable append
-/// itself (open, write, flush, sync); a failed incremental cache
-/// certification is dropped, not surfaced.
+/// itself (open, write, flush); a failed incremental cache certification is
+/// dropped, not surfaced.
 pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> io::Result<()> {
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
     file.write_all(bytes)?;
     file.flush()?;
-    file.sync_data()?;
+    // Durability is batched: the row is readable now, the single fsync for
+    // this turn happens at its boundary (see `sync_pending`).
+    if let Ok(mut pending) = unsynced().lock() {
+        pending.insert(path.to_owned());
+    }
     if ownership != AppendOwnership::SessionLeaseHeld || !bytes.ends_with(b"\n") {
         if let Ok(mut snapshots) = live_snapshots().lock() {
             snapshots.remove(path);
