@@ -146,7 +146,11 @@ impl SessionManager {
             if let Some(session_file) = &self.session_file {
                 let mut line = entry.into_bytes();
                 line.push(b'\n');
-                super::window::append_cached(session_file, &line, self.append_ownership)?;
+                super::window::append_cached(
+                    session_file,
+                    &line,
+                    super::window::AppendOwnership::Unleased,
+                )?;
             }
             self.notify_persist_listeners();
         }
