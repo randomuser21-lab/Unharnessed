@@ -108,6 +108,90 @@ unnecessary_literal_bound = "warn"
 unnecessary_semicolon = "warn"
 used_underscore_binding = "warn"
 
+# Development posture: fast iteration, portable across machines. opt-level 0
+# and 16 codegen units avoid optimization work and spread codegen; incremental
+# reuses unchanged crates; debug 0 avoids writing DWARF into target/debug/deps.
+# assert!/assert_eq! panic messages still carry file:line via #[track_caller],
+# and test names identify failures; dev binaries keep their symbol table, so
+# backtraces still show function names, just not file:line.
+# Contrast with the shipping profile below: release keeps maximum runtime
+# optimization and zero debug data; dev speed never leaks into it.
+#
+# Cargo precedence note: a [profile.*] in ~/.cargo/config.toml overrides the
+# manifest profile, and this machine sets dev/test debug = 1 ("limited").
+# Named package overrides rank above the profile-level value, and `*`
+# deliberately excludes workspace members, so the per-crate entries below
+# restore debug = 0 for our own crates here too.
+[profile.dev]
+opt-level = 0
+codegen-units = 16
+incremental = true
+debug = 0
+
+# Dependencies dominate target/debug/deps: never add debug info for them.
+[profile.dev.package."*"]
+debug = 0
+
+# Workspace members are not covered by `*`, so list them explicitly.
+[profile.dev.package.uh-types]
+debug = 0
+
+[profile.dev.package.uh-ai]
+debug = 0
+
+[profile.dev.package.uh-models]
+debug = 0
+
+[profile.dev.package.uh-agent]
+debug = 0
+
+[profile.dev.package.uh-core]
+debug = 0
+
+[profile.dev.package.uh-daemon]
+debug = 0
+
+[profile.dev.package.uh-tui]
+debug = 0
+
+[profile.dev.package.uh-cli]
+debug = 0
+
+# `test` inherits from `dev`; restated explicitly so test binaries follow the
+# same fast, debug-free dev posture on every machine.
+[profile.test]
+opt-level = 0
+codegen-units = 16
+incremental = true
+debug = 0
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.test.package.uh-types]
+debug = 0
+
+[profile.test.package.uh-ai]
+debug = 0
+
+[profile.test.package.uh-models]
+debug = 0
+
+[profile.test.package.uh-agent]
+debug = 0
+
+[profile.test.package.uh-core]
+debug = 0
+
+[profile.test.package.uh-daemon]
+debug = 0
+
+[profile.test.package.uh-tui]
+debug = 0
+
+[profile.test.package.uh-cli]
+debug = 0
+
 # Shipping posture: maximum runtime performance, zero debug data.
 # `debug = false` emits no DWARF at all and `strip = "symbols"` removes the
 # symbol table at link time, so every release binary (Linux, macOS, Windows)
