@@ -99,6 +99,12 @@ impl Inner {
                 }
             }
             Event::Done { id, fields } => {
+                if let Some(resource) = fields.get("resource") {
+                    crate::session_engine::resource_stats::report_kernel(
+                        "done",
+                        &resource.to_string(),
+                    );
+                }
                 if let Some(waiter) = lock(&self.guarded).side_waiters.remove(&id) {
                     let _ = waiter.send(fields);
                     return;

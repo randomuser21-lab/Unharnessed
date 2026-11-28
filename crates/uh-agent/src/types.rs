@@ -604,7 +604,7 @@ pub struct BeforeToolCallContext {
     pub assistant_message: AssistantMessage,
     pub tool_call: ToolCall,
     pub args: serde_json::Value,
-    pub context: AgentContext,
+    pub context: Arc<AgentContext>,
 }
 
 /// Context passed to `afterToolCall`.
@@ -615,7 +615,7 @@ pub struct AfterToolCallContext {
     pub args: serde_json::Value,
     pub result: AgentToolResult,
     pub is_error: bool,
-    pub context: AgentContext,
+    pub context: Arc<AgentContext>,
 }
 
 /// Context passed to `should_stop_after_turn` and `get_continuation_messages`.
@@ -623,7 +623,7 @@ pub struct AfterToolCallContext {
 pub struct ShouldStopAfterTurnContext {
     pub message: AssistantMessage,
     pub tool_results: Vec<ToolResultMessage>,
-    pub context: AgentContext,
+    pub context: Arc<AgentContext>,
     /// Messages returned by this invocation; prompts include initial prompts,
     /// continuations exclude prior context.
     pub new_messages: Vec<AgentMessage>,

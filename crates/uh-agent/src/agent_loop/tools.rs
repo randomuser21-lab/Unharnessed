@@ -11,7 +11,6 @@ use crate::types::{
     ToolExecutionMode, ToolResultMessage,
 };
 
-use super::run::clone_context;
 use super::tool_call::{
     create_tool_result_message, emit_tool_execution_end, emit_tool_result_message,
     execute_prepared_tool_call, finalize_executed_tool_call, prepare_tool_call,
@@ -35,7 +34,7 @@ pub(crate) struct FinalizedToolCallOutcome {
 
 /// Port of `executeToolCalls`.
 pub(crate) async fn execute_tool_calls(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AssistantMessage,
     config: &AgentLoopConfig,
     signal: Option<&AbortSignal>,
@@ -79,7 +78,7 @@ pub(crate) async fn execute_tool_calls(
 
 /// Port of `executeToolCallsSequential`.
 async fn execute_tool_calls_sequential(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
     config: &AgentLoopConfig,
@@ -152,7 +151,7 @@ async fn execute_tool_calls_sequential(
 /// concurrent tasks), while tool-result message events are emitted afterwards
 /// in assistant source order, matching the TS reference.
 async fn execute_tool_calls_parallel(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AssistantMessage,
     tool_calls: &[ToolCall],
     config: &AgentLoopConfig,
@@ -198,7 +197,7 @@ async fn execute_tool_calls_parallel(
             Preparation::Prepared(prepared) => {
                 let sink = Arc::clone(emit);
                 let assistant_message = assistant_message.clone();
-                let context = clone_context(current_context);
+                let context = Arc::clone(current_context);
                 let config = config.clone();
                 let signal = signal.cloned().unwrap_or_default();
                 let prepared = PreparedToolCall {

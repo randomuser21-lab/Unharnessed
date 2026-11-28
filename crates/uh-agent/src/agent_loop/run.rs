@@ -2,6 +2,8 @@
 //! steering/follow-up/continuation message polling, and stop-hook
 //! evaluation. Section of the port of `packages/agent/src/agent-loop.ts`.
 
+use std::sync::Arc;
+
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{
@@ -121,8 +123,11 @@ pub(crate) async fn run_loop(
             let mut tool_results: Vec<ToolResultMessage> = Vec::new();
             has_more_tool_calls = false;
             if !tool_calls.is_empty() {
+                // One owned snapshot for every hook in this batch: the hook
+                // contexts now share it instead of each cloning the messages.
+                let shared_context = Arc::new(current_context.clone());
                 let executed_tool_batch =
-                    execute_tool_calls(current_context, &message, config, signal, emit).await?;
+                    execute_tool_calls(&shared_context, &message, config, signal, emit).await?;
                 tool_results.extend(executed_tool_batch.messages);
                 has_more_tool_calls = !executed_tool_batch.terminate;
 
@@ -274,10 +279,10 @@ pub(crate) async fn run_loop(
     Ok(())
 }
 
-pub(crate) fn clone_context(context: &AgentContext) -> AgentContext {
-    AgentContext {
+pub(crate) fn clone_context(context: &AgentContext) -> Arc<AgentContext> {
+    Arc::new(AgentContext {
         system_prompt: context.system_prompt.clone(),
         messages: context.messages.clone(),
         tools: context.tools.clone(),
-    }
+    })
 }

@@ -7,8 +7,11 @@ import atexit
 import functools
 import json
 import os
-import secrets
 import selectors
+# `secrets` would pull random/hmac/hashlib into every kernel just for two token
+# strings. Keep the `secrets.token_hex` call site (and its test patch point)
+# with a uuid-backed stand-in; uuid is already imported below.
+from types import SimpleNamespace
 import shutil
 import signal
 import socket
@@ -31,6 +34,17 @@ _IS_POSIX = os.name == "posix"
 if _IS_POSIX:
     import fcntl
     import termios
+
+
+def _token_hex(nbytes: int) -> str:
+    """uuid4().hex is hex and already imported: no random/hmac/hashlib needed."""
+    out = ""
+    while len(out) < nbytes * 2:
+        out += uuid.uuid4().hex
+    return out[: nbytes * 2]
+
+
+secrets = SimpleNamespace(token_hex=_token_hex)
 
 _HEAD_CAP = 512 * 1024
 _TAIL_CAP = 3 * 512 * 1024

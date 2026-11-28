@@ -27,6 +27,7 @@ pub mod provider_failover;
 pub mod provider_park;
 pub mod provider_retry;
 pub mod request_timing;
+pub mod resource_stats;
 pub mod runtime;
 pub mod runtime_wiring;
 pub mod session_commands;
@@ -419,9 +420,14 @@ async fn persist_event(
     session: &Arc<tokio::sync::Mutex<SessionManager>>,
     event: AgentEvent,
 ) -> std::io::Result<()> {
+    let boundary_label = match &event {
+        AgentEvent::AgentStart => Some("turn_start"),
+        AgentEvent::AgentEnd { .. } => Some("turn_end"),
+        _ => None,
+    };
     match event {
         AgentEvent::MessageEnd { message, .. } => {
-            let Some(session_message) = loop_message_to_session(&message) else {
+            let Some(session_message) = provider_adapter::agent_message_to_session(&message) else {
                 return Ok(());
             };
             let mut session = session.lock().await;
@@ -455,6 +461,9 @@ async fn persist_event(
         // (e.g. via the bash tool) lands in the session file at `agent_end`.
         // The persist check lives inside `record_git_state_if_changed`.
         AgentEvent::AgentStart | AgentEvent::AgentEnd { .. } => {
+            if let Some(label) = boundary_label {
+                resource_stats::sample(label);
+            }
             let mut session = session.lock().await;
             session.record_git_state_if_changed_async().await;
             // One fsync for every row appended since the previous boundary.
@@ -465,18 +474,6 @@ async fn persist_event(
         _ => {}
     }
     Ok(())
-}
-
-/// Convert a loop message to its persisted form via the shared wire shape.
-/// Custom rows persist as session custom messages (TS `_processAgentEvent`:
-/// `message_end` of a `custom` row appends the custom-message entry).
-fn loop_message_to_session(message: &AgentMessage) -> Option<SessionAgentMessage> {
-    match message {
-        AgentMessage::Standard(inner) => {
-            serde_json::from_value(serde_json::to_value(inner).ok()?).ok()
-        }
-        AgentMessage::Custom(_) => serde_json::from_value(serde_json::to_value(message).ok()?).ok(),
-    }
 }
 
 /// The user prompt message in the loop's own normalized shape (text part

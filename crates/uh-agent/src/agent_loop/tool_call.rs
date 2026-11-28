@@ -13,7 +13,6 @@ use crate::types::{
 };
 
 use super::abort::race_with_abort;
-use super::run::clone_context;
 use super::tools::{FinalizedToolCallOutcome, Preparation, PreparedToolCall};
 use super::{AgentEventSink, AgentLoopConfig};
 
@@ -21,7 +20,7 @@ use super::{AgentEventSink, AgentLoopConfig};
 /// validation, and the `beforeToolCall` hook. Never fails; errors become
 /// immediate error tool results exactly like the TS catch-all.
 pub(crate) async fn prepare_tool_call(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     config: &AgentLoopConfig,
@@ -60,7 +59,7 @@ async fn prepare_tool_call_inner(
     tool: &Arc<dyn AgentTool>,
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     config: &AgentLoopConfig,
     signal: Option<&AbortSignal>,
 ) -> anyhow::Result<Preparation> {
@@ -85,7 +84,7 @@ async fn prepare_tool_call_inner(
                     assistant_message: assistant_message.clone(),
                     tool_call: tool_call.clone(),
                     args: validated_args.clone(),
-                    context: clone_context(current_context),
+                    context: Arc::clone(current_context),
                 },
                 signal.cloned().unwrap_or_default(),
             ),
@@ -240,7 +239,7 @@ fn error_tool_result(signal: Option<&AbortSignal>, error: &anyhow::Error) -> Age
 
 /// Port of `finalizeExecutedToolCall`: apply the `afterToolCall` overrides.
 pub(crate) async fn finalize_executed_tool_call(
-    current_context: &AgentContext,
+    current_context: &Arc<AgentContext>,
     assistant_message: &AssistantMessage,
     prepared: &PreparedToolCall,
     executed: ExecutedToolCallOutcome,
@@ -259,7 +258,7 @@ pub(crate) async fn finalize_executed_tool_call(
                     args: prepared.args.clone(),
                     result: result.clone(),
                     is_error,
-                    context: clone_context(current_context),
+                    context: Arc::clone(current_context),
                 },
                 signal.cloned().unwrap_or_default(),
             ),

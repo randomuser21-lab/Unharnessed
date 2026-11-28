@@ -51,6 +51,24 @@ _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} char
 # Oversized display and host_request payloads fail the cell instead of wedging host memory.
 _PAYLOAD_CAP = 16 * 1024 * 1024
 
+
+def _resource_fields() -> dict[str, Any]:
+    """Opt-in kernel counters for the execute `done` event; no cost when off."""
+    if os.environ.get("UH_RESOURCE_STATS") != "1":
+        return {}
+    import resource
+
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return {
+        "resource": {
+            "rss_peak_kib": own.ru_maxrss,
+            "cpu_self_s": own.ru_utime + own.ru_stime,
+            "cpu_children_s": children.ru_utime + children.ru_stime,
+        }
+    }
+
+
 # Names the session bootstrap re-creates on every start; never snapshotted.
 _ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
 # IPython-injected names that may appear in a snapshot payload; never restored.
@@ -64,6 +82,8 @@ _last_snapshot_target: dict[str, Any] | None = None
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()
+_tagged_writers: list[_TaggedWriter] = []
+_in_tagged_flush = False
 _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
 # The cells' namespace, for the host's out-of-band variable requests.
@@ -109,13 +129,28 @@ def _write_frame(data: bytes) -> None:
             pass
 
 
+def _flush_tagged_writers() -> None:
+    """Ship buffered stdout/stderr before any other protocol frame."""
+    global _in_tagged_flush
+    if _in_tagged_flush:
+        return
+    _in_tagged_flush = True
+    try:
+        for writer in tuple(_tagged_writers):
+            writer.flush()
+    finally:
+        _in_tagged_flush = False
+
+
 def _send(event: dict[str, Any]) -> None:
     """Serialize and write one protocol frame."""
+    _flush_tagged_writers()
     _write_frame((json.dumps(event, separators=(",", ":")) + "\n").encode())
 
 
 def _send_with_payload(event: str, event_id: str | None, payload: str) -> None:
     """Write one frame whose `data` was already serialized and validated."""
+    _flush_tagged_writers()
     head = json.dumps({"event": event, "id": event_id}, separators=(",", ":"))
     # The head ends in `}`; appending data last preserves the frame's key order.
     _write_frame((head[:-1] + ',"data":' + payload + "}\n").encode())
@@ -342,13 +377,54 @@ class _TaggedWriter(io.TextIOBase):
         # Keeps one write()'s frames contiguous under concurrent writers.
         self._frame_lock = threading.Lock()
         self._buffer = _TaggedBuffer(fallback_fd)
+        # Writes made during one synchronous stretch of a cell are merged into
+        # one frame per (cell, 64 KiB chunk). Scheduling the flush on the loop
+        # keeps the grouping inside a turn: an `await` flushes before it yields,
+        # and _drain_output flushes whatever remains before result/done.
+        self._pending: list[tuple[str | None, str]] = []
+        self._flush_scheduled = False
 
     def write(self, text: str) -> int:
         if not isinstance(text, str):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
         if text:
             cell_id = _current_cell.get()
+            if cell_id is None:
+                # Unattributed (background) writes have no cell turn to merge
+                # into: send them now so they precede any following event.
+                with self._frame_lock:
+                    self._send_chunks([(None, text)])
+                return len(text)
+            loop = None
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            if loop is None:
+                # Threads have no loop turn to defer to: keep the old behaviour.
+                with self._frame_lock:
+                    self._send_chunks([(cell_id, text)])
+                return len(text)
             with self._frame_lock:
+                self._pending.append((cell_id, text))
+                if not self._flush_scheduled:
+                    self._flush_scheduled = True
+                    loop.call_soon(self.flush)
+        return len(text)
+
+    def _send_chunks(self, chunks: list[tuple[str | None, str]]) -> None:
+        groups: list[tuple[str | None, list[str]]] = []
+        for cell_id, text in chunks:
+            if groups and groups[-1][0] == cell_id:
+                groups[-1][1].append(text)
+            else:
+                groups.append((cell_id, [text]))
+        global _in_tagged_flush
+        was_flushing = _in_tagged_flush
+        _in_tagged_flush = True
+        try:
+            for cell_id, parts in groups:
+                text = "".join(parts)
                 for start in range(0, len(text), _STREAM_FRAME_TEXT_CAP):
                     _send(
                         {
@@ -357,10 +433,15 @@ class _TaggedWriter(io.TextIOBase):
                             "text": text[start : start + _STREAM_FRAME_TEXT_CAP],
                         }
                     )
-        return len(text)
+        finally:
+            _in_tagged_flush = was_flushing
 
     def flush(self) -> None:
-        pass
+        with self._frame_lock:
+            pending, self._pending = self._pending, []
+            self._flush_scheduled = False
+        if pending:
+            self._send_chunks(pending)
 
     def fileno(self) -> int:
         return self._fallback_fd
@@ -686,7 +767,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             _send({"event": "result", "id": cell_id, "text": result_text})
         if error is not None:
             _send(error)
-        _send({"event": "done", "id": cell_id, "status": status})
+        _send({"event": "done", "id": cell_id, "status": status, **_resource_fields()})
     finally:
         execution.owner = None
         execution.finished.set()
@@ -1728,8 +1809,10 @@ def _setup_fds() -> int:
     os.dup2(err_w, 2)
     os.close(out_w)
     os.close(err_w)
+    _tagged_writers.clear()
     sys.stdout = _TaggedWriter("stdout", fallback_fd=os.dup(1))
     sys.stderr = _TaggedWriter("stderr", fallback_fd=os.dup(2))
+    _tagged_writers.extend([sys.stdout, sys.stderr])
     stdin_fd = os.dup(0)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)
