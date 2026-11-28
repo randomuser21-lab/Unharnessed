@@ -470,7 +470,7 @@ mod tests {
         let messages: Vec<uh_types::session::AgentMessage> = state
             .messages
             .iter()
-            .filter_map(uh_core::session_engine::provider_adapter::json_round_trip)
+            .filter_map(uh_core::session_engine::provider_adapter::agent_message_to_session)
             .collect();
         let result = uh_core::session_engine::headless::select_headless_terminal_result(&messages);
         let primary = result.primary.expect("the result row is the primary");

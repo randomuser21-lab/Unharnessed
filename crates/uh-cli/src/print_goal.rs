@@ -37,7 +37,6 @@ use uh_agent::types::{AgentEvent, AgentMessage, Message};
 use uh_core::session_engine::engine::SessionEngine;
 use uh_core::session_engine::goal_boundary::custom_message_to_loop_row;
 use uh_core::session_engine::goal_driver::UsageOutcome;
-use uh_core::session_engine::provider_adapter::json_round_trip;
 use uh_types::session::CustomMessage;
 
 /// Where the boundary's json events go: stdout in the product, a captured
@@ -467,8 +466,7 @@ impl PrintGoalSurface {
                         message: AgentMessage::Standard(Message::Assistant(assistant)),
                     } = &event
                     {
-                        if let Some(wire) =
-                            json_round_trip::<_, uh_types::ai::AssistantMessage>(assistant)
+                        let wire = uh_types::ai::AssistantMessage::from(assistant);
                         {
                             // TS `_accountGoalUsageForAssistantMessage`: only
                             // turns that were neither errors nor aborted spend
@@ -723,8 +721,7 @@ impl PrintGoalSurface {
 mod tests {
     use super::*;
     use serde_json::json;
-    use uh_core::session_engine::provider_adapter::json_round_trip;
-
+    
     /// One test at a time over the global faux registry.
     static FAUX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -861,8 +858,7 @@ mod tests {
         let model = registration.get_model();
         let stream_fn =
             uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
-        let agent_model: uh_agent::types::Model =
-            json_round_trip(&model).expect("the faux model crosses the loop boundary");
+        let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
         let session_manager = uh_core::session::manager::SessionManager::persisted(
             dir.path(),
             &dir.path().join("sessions"),
@@ -1363,8 +1359,7 @@ mod tests {
         let model = registration.get_model();
         let stream_fn =
             uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
-        let agent_model: uh_agent::types::Model =
-            json_round_trip(&model).expect("the faux model crosses the loop boundary");
+        let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
         // The resumed session: one history turn (a user row and a settled
         // assistant reply), then the active goal state.
         let mut session_manager = uh_core::session::manager::SessionManager::persisted(

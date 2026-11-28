@@ -65,8 +65,7 @@ async fn faux_engine_with_settings(
     registration.set_repeat_last_response(parsed.repeat_last_response);
     let model = registration.get_model();
     let stream_fn = uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
-    let agent_model: uh_agent::types::Model =
-        json_round_trip(&model).expect("the faux model crosses the loop boundary");
+    let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
     let session_manager = session_manager
         .or_else(|| {
             Some(SessionManager::persisted(

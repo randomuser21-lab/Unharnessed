@@ -66,7 +66,7 @@ pub(super) async fn mint_goal_continuation(
             .await
             .and_then(|wire| match wire {
                 uh_types::session::AgentMessage::Assistant(assistant) => {
-                    uh_core::session_engine::provider_adapter::json_round_trip(&assistant)
+                    Some(uh_agent::types::AssistantMessage::from(assistant))
                 }
                 _ => None,
             });
@@ -209,7 +209,7 @@ mod tests {
     use tokio::sync::{mpsc, Mutex};
     use uh_core::session::manager::SessionManager;
     use uh_core::session_engine::engine::{create_session, SessionEngineConfig};
-    use uh_core::session_engine::provider_adapter::{json_round_trip, real_stream_fn};
+    use uh_core::session_engine::provider_adapter::{real_stream_fn};
 
     use super::super::producer::UpdateProducer;
     use super::super::prompt::handle_session_prompt;
@@ -257,8 +257,7 @@ mod tests {
                 .unwrap();
             let registration = uh_ai::faux::script::register_faux_provider_from_script(&parsed);
             let model = registration.get_model();
-            let agent_model: uh_agent::types::Model =
-                json_round_trip(&model).expect("model conversion");
+            let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
             let stream_fn = real_stream_fn(None, model.clone());
             let mut session_manager = SessionManager::in_memory(dir.path());
             session_manager.materialize_session_file(Some(dir.path().join("sessions")));

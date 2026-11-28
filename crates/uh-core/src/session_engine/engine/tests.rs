@@ -269,7 +269,7 @@ async fn create_session_registers_goal_handlers() {
         ),
     )]);
     let model = registration.get_model();
-    let agent_model = crate::session_engine::provider_adapter::json_round_trip(&model).unwrap();
+    let agent_model = uh_agent::types::Model::from(model.clone());
     let stream_fn = crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
     let engine = create_session(SessionEngineConfig {
         cwd: dir.path().to_path_buf(),

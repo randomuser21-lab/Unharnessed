@@ -42,7 +42,7 @@ use uh_ai::faux::{
 use uh_core::kernel::state_snapshot::RestoreResult;
 use uh_core::session::manager::SessionManager;
 use uh_core::session_engine::engine::{create_session, SessionEngine, SessionEngineConfig};
-use uh_core::session_engine::provider_adapter::{json_round_trip, real_stream_fn};
+use uh_core::session_engine::provider_adapter::{real_stream_fn};
 use uh_core::session_engine::state_restore_notice::IPYTHON_STATE_RESTORED_CUSTOM_TYPE;
 use uh_core::session_engine::{PromptOptions, PromptOutcome};
 use uh_types::session::FileEntry;
@@ -136,7 +136,7 @@ fn text_step(text: &str) -> FauxResponseStep {
 }
 
 fn agent_model(model: &uh_types::ai::Model) -> uh_agent::types::Model {
-    json_round_trip(model).expect("model conversion")
+    uh_agent::types::Model::from(model.clone())
 }
 
 /// Whether the session's kernel finished booting and is running (the

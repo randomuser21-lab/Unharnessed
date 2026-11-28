@@ -248,9 +248,7 @@ async fn session_engine_drop_kills_the_prewarmed_kernel_process() {
         });
     let model = registration.get_model();
     let stream_fn = uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
-    let agent_model: uh_agent::types::Model =
-        uh_core::session_engine::provider_adapter::json_round_trip(&model)
-            .expect("model conversion");
+    let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
 
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {
@@ -324,9 +322,7 @@ async fn engine_dispose_kernel_kills_the_prewarmed_kernel_process() {
         });
     let model = registration.get_model();
     let stream_fn = uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
-    let agent_model: uh_agent::types::Model =
-        uh_core::session_engine::provider_adapter::json_round_trip(&model)
-            .expect("model conversion");
+    let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
 
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {

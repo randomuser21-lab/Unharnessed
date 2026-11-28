@@ -14,7 +14,7 @@ use crate::headless_autonomous::{autonomous_runtime_config, HeadlessAutonomous};
 use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_core::session_engine::provider_adapter::{
-    json_round_trip, map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
+    map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
 };
 use uh_core::session_engine::session_events::agent_event_json;
 
@@ -342,7 +342,7 @@ async fn build_headless_engine_with(
         config.agent_dir.clone(),
         model.clone(),
     );
-    let agent_model: AgentModel = json_round_trip(&model).ok_or("model conversion failed")?;
+    let agent_model: AgentModel = uh_agent::types::Model::from(model.clone());
 
     // TS `sdk.ts` seeds the Agent's queue modes from the settings manager
     // (`steeringMode`/`followUpMode`): the print runtime reads the same
@@ -1285,8 +1285,11 @@ async fn run_prompts_and_emit(
         return Ok(1);
     }
     let state = engine.session.agent().state().await;
-    let messages: Vec<uh_types::session::AgentMessage> =
-        state.messages.iter().filter_map(json_round_trip).collect();
+    let messages: Vec<uh_types::session::AgentMessage> = state
+        .messages
+        .iter()
+        .filter_map(uh_core::session_engine::provider_adapter::agent_message_to_session)
+        .collect();
     let result = uh_core::session_engine::headless::select_headless_terminal_result(&messages);
     // The TS print-mode exit contract (modes/print-mode.ts): json mode
     // never derives the exit code from the terminal selection — the event
@@ -1442,7 +1445,7 @@ async fn build_faux_engine_with(
         });
     registration.set_responses(response_steps);
     let model = registration.get_model();
-    let agent_model = json_round_trip(&model).ok_or("model conversion failed")?;
+    let agent_model = uh_agent::types::Model::from(model.clone());
     let provider_target: ProviderTargetSlot =
         std::sync::Arc::new(std::sync::RwLock::new(Some(ProviderTarget {
             api_key: None,

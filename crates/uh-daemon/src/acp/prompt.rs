@@ -276,8 +276,8 @@ async fn retry_failed_turn(
     session: &Arc<AcpSession>,
     failed: &uh_types::ai::AssistantMessage,
 ) -> anyhow::Result<RetriedTurn> {
-    let failed = uh_core::session_engine::provider_adapter::json_round_trip(failed)
-        .ok_or_else(|| anyhow::anyhow!("the failed turn could not be converted for a retry"))?;
+    // Typed field-by-field conversion replaces the wire round-trip.
+    let failed = uh_agent::types::AssistantMessage::from(failed.clone());
     let engine = Arc::clone(&mode.engine);
     let cwd = std::path::PathBuf::clone(&mode.actual_cwd);
     let agent_dir = std::path::PathBuf::clone(&mode.agent_dir);
@@ -507,8 +507,7 @@ async fn run_prompt_turn(
             match retry_failed_turn(&mode, &session, &final_message).await {
                 Ok(retried) if retried.parked => break,
                 Ok(retried) => {
-                    uh_core::session_engine::provider_adapter::json_round_trip(&retried.message)
-                        .unwrap_or(final_message)
+                    uh_types::ai::AssistantMessage::from(&retried.message)
                 }
                 Err(error) => {
                     turn_failure = Some(format!("{error:#}"));
