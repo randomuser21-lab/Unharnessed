@@ -1,10 +1,38 @@
 //! Host request handling: execute-side requests answered by the host
 //! (harness/goal/etc.) and their settle/exit waits.
 
+use serde::ser::{SerializeMap, Serializer as _};
+use serde::Serialize;
+
 use super::{
-    anyhow, json, lock, Arc, Duration, HostRequestPayload, Inner, Value,
-    MAX_HANDLED_HOST_REQUEST_IDS,
+    anyhow, lock, Arc, Duration, HostRequestPayload, Inner, Value, MAX_HANDLED_HOST_REQUEST_IDS,
 };
+
+/// The two shapes of a `host_reply` `data` payload. Serialized directly into
+/// the write buffer so `type`, `id`, `data` and, inside `data`, `status` then
+/// `result`/`error` land in exactly that order (the order the old `json!`
+/// tree produced), with `serde_json`'s usual escaping.
+enum ReplyData<'a> {
+    Ok(&'a Value),
+    Err(String),
+}
+
+impl Serialize for ReplyData<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        match self {
+            Self::Ok(result) => {
+                map.serialize_entry("status", "ok")?;
+                map.serialize_entry("result", *result)?;
+            }
+            Self::Err(error) => {
+                map.serialize_entry("status", "error")?;
+                map.serialize_entry("error", error)?;
+            }
+        }
+        map.end()
+    }
+}
 
 /// The cell source attached to a host request is capped at this many
 /// characters (TS #2475: `MAX_CELL_SOURCE_CHARS`, repl-manager.ts:81-82):
@@ -53,18 +81,35 @@ impl Inner {
         let inner = Arc::clone(self);
         let request_id = request_id.to_string();
         let task = tokio::spawn(async move {
-            let result = inner.handle_host_request(&data).await;
-            let reply = match result {
-                Ok(result) => json!({ "status": "ok", "result": result }),
+            let result = inner.handle_host_request(data).await;
+            let reply = match &result {
+                Ok(value) => ReplyData::Ok(value),
                 Err(error) => {
+                    let message = format!("{error:#}");
                     inner.append_diagnostic(&format!(
-                        "host request failed for {request_id}: {error:#}"
+                        "host request failed for {request_id}: {message}"
                     ));
-                    json!({ "status": "error", "error": format!("{error:#}") })
+                    ReplyData::Err(message)
                 }
             };
-            let frame = json!({ "type": "host_reply", "id": request_id, "data": reply });
-            if let Err(error) = inner.write_line(&frame).await {
+            let mut buffer = Vec::with_capacity(128);
+            let mut serialize = || {
+                let mut serializer = serde_json::Serializer::new(&mut buffer);
+                let mut map = serializer.serialize_map(None)?;
+                map.serialize_entry("type", "host_reply")?;
+                map.serialize_entry("id", &request_id)?;
+                map.serialize_entry("data", &reply)?;
+                map.end()
+            };
+            let write = serialize();
+            if let Err(error) = write {
+                inner.append_diagnostic(&format!(
+                    "failed to serialize host request reply for {request_id}: {error:#}"
+                ));
+                return;
+            }
+            buffer.push(b'\n');
+            if let Err(error) = inner.write_line_bytes(&buffer).await {
                 inner.append_diagnostic(&format!(
                     "failed to send host request reply for {request_id}: {error:#}"
                 ));
@@ -76,19 +121,23 @@ impl Inner {
         g.host_inflight.push(task);
     }
 
-    async fn handle_host_request(&self, data: &Value) -> anyhow::Result<Value> {
-        let Some(obj) = data.as_object() else {
+    async fn handle_host_request(&self, mut data: Value) -> anyhow::Result<Value> {
+        // Take ownership of the payload: cell source is appended in place,
+        // preserving the runtime's key order without cloning the whole object.
+        if !data.is_object() {
             return Err(anyhow!("host request payload must be an object"));
-        };
-        let request_type = obj
-            .get("type")
+        }
+        let request_type = data
+            .as_object()
+            .and_then(|obj| obj.get("type"))
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| anyhow!("host request payload must have a string type"))?;
+            .ok_or_else(|| anyhow!("host request payload must have a string type"))?
+            .to_string();
         let handler = self
             .options
             .host_handlers
-            .get(request_type)
+            .get(&request_type)
             .ok_or_else(|| {
                 anyhow!("host request type \"{request_type}\" is not available in this session")
             })?
@@ -103,12 +152,15 @@ impl Inner {
                 .map(|e| cap_cell_source(&e.code))
                 .or_else(|| g.last_cell_code.as_deref().map(cap_cell_source))
         };
-        let mut payload = obj.clone();
         if let Some(code) = cell_source_code {
-            payload.insert("cellSourceCode".to_string(), Value::String(code));
+            // `preserve_order` maps append at the end, exactly where the old
+            // clone-then-insert put the key.
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("cellSourceCode".to_string(), Value::String(code));
+            }
         }
         handler(HostRequestPayload {
-            data: Value::Object(payload),
+            data,
             cell_source_code: None,
         })
         .await

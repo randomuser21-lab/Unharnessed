@@ -514,9 +514,9 @@ impl AgentInner {
             .await;
         let _ = self
             .process_events(AgentEvent::AgentEnd {
-                messages: vec![AgentMessage::Standard(crate::types::Message::Assistant(
-                    failure_message.clone(),
-                ))],
+                messages: Arc::new(vec![AgentMessage::Standard(
+                    crate::types::Message::Assistant(failure_message.clone()),
+                )]),
             })
             .await;
     }
