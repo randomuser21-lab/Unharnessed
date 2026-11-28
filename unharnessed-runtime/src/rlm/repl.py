@@ -129,6 +129,34 @@ def _write_frame(data: bytes) -> None:
             pass
 
 
+def _write_framev(parts: tuple[bytes, ...]) -> None:
+    """Write one frame from several buffers without concatenating them first.
+
+    POSIX writev ships the frame in a single syscall under the same lock as
+    _write_frame. A short write (or a platform without writev, e.g. Windows)
+    falls back to the contiguous retry path; that path is rare and costs one
+    copy, while the common large-payload path copies nothing.
+    """
+    total = sum(len(part) for part in parts)
+    with _write_lock:
+        if hasattr(os, "writev"):
+            try:
+                written = os.writev(_protocol_fd, parts)
+            except OSError:
+                return
+            if written == total:
+                return
+            data = b"".join(parts)
+            view = memoryview(data)[written:]
+        else:
+            view = memoryview(b"".join(parts))
+        try:
+            while view:
+                view = view[os.write(_protocol_fd, view) :]
+        except OSError:
+            pass
+
+
 def _flush_tagged_writers() -> None:
     """Ship buffered stdout/stderr before any other protocol frame."""
     global _in_tagged_flush
@@ -148,28 +176,30 @@ def _send(event: dict[str, Any]) -> None:
     _write_frame((json.dumps(event, separators=(",", ":")) + "\n").encode())
 
 
-def _send_with_payload(event: str, event_id: str | None, payload: str) -> None:
-    """Write one frame whose `data` was already serialized and validated."""
+def _send_with_payload(event: str, event_id: str | None, payload: bytes) -> None:
+    """Write one frame whose `data` was already serialized, capped and encoded."""
     _flush_tagged_writers()
     head = json.dumps({"event": event, "id": event_id}, separators=(",", ":"))
     # The head ends in `}`; appending data last preserves the frame's key order.
-    _write_frame((head[:-1] + ',"data":' + payload + "}\n").encode())
+    # Four buffers go out in one writev, so a near-cap payload is never copied
+    # into a second frame-sized string/bytes object.
+    _write_framev((head[:-1].encode(), b',"data":', payload, b"}\n"))
 
 
-def _serialize_payload(event: str, data: dict[str, Any]) -> str:
+def _serialize_payload(event: str, data: dict[str, Any]) -> bytes:
     """Fail the calling cell when a `data` payload would not fit one protocol frame.
 
     Strict-dumps validation: default allow_nan=True would let NaN/Infinity
     serialize as non-JSON text and tear the host's protocol framing (a
     non-serializable value raises TypeError here before any bytes are
-    written, so NaN is the only corruption vector). The encoded length
-    enforces the frame cap; the returned string is shipped verbatim by
+    written, so NaN is the only corruption vector). The character length
+    enforces the frame cap; the encoded bytes are shipped verbatim by
     _send_with_payload instead of being serialized a second time.
     """
     payload = json.dumps(data, allow_nan=False)
     if len(payload) > _PAYLOAD_CAP:
         raise ValueError(f"{event} payload exceeds the {_PAYLOAD_CAP}-character frame cap")
-    return payload
+    return payload.encode("utf-8")
 
 
 def emit(data: dict[str, Any]) -> None:
