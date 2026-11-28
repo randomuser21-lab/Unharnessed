@@ -126,10 +126,8 @@ impl SessionManager {
             session_dir,
             cwd,
             persist,
-            session_dir_backed: persist,
             flushed: false,
             has_assistant_entry: false,
-            append_ownership: super::window::AppendOwnership::Unleased,
             file_entries: Vec::new(),
             window: None,
             by_id: HashMap::new(),
@@ -165,19 +163,7 @@ impl SessionManager {
     /// harness state's home) stays the session's own.
     #[must_use]
     pub fn in_memory_in_session_dir(cwd: &Path, session_dir: &Path) -> Self {
-        let mut manager = Self::new_with(cwd.to_path_buf(), session_dir.to_path_buf(), None, false);
-        manager.session_dir_backed = true;
-        manager
-    }
-
-    /// Whether the manager carries a session directory of its own: a
-    /// fresh in-memory manager holds only the cwd fallback, while every
-    /// session-backed manager (persisted, or the daemon's mirrored
-    /// engine session) does. Session-owned artifacts (the local harness
-    /// state) need it.
-    #[must_use]
-    pub fn has_session_dir(&self) -> bool {
-        self.session_dir_backed
+        Self::new_with(cwd.to_path_buf(), session_dir.to_path_buf(), None, false)
     }
 
     /// Open an existing session file (repair + migrate), or a fresh one.
@@ -292,7 +278,6 @@ impl SessionManager {
             manager.session_dir = session_dir;
             manager.session_file = Some(path);
             manager.persist = true;
-            manager.session_dir_backed = true;
             // The production adoption path: one-copy move (the test
             // constructor rides the same detach semantics the daemon's
             // engine uses).
@@ -326,15 +311,6 @@ impl SessionManager {
         self.window = Some(window);
     }
 
-    /// Whether this manager's durable appends may certify the window cache
-    /// incrementally. Only a caller holding this session's runtime lease may
-    /// raise it (exactly one writer per lease; the lease's release flushes the
-    /// certified snapshot to the sidecar), and every other manager keeps the
-    /// unleased default that evicts the live snapshot instead of extending a
-    /// certification it cannot guarantee.
-    pub fn set_append_ownership(&mut self, ownership: super::window::AppendOwnership) {
-        self.append_ownership = ownership;
-    }
     /// Switch to a different session file (resume/branch).
     ///
     /// # Panics
@@ -472,7 +448,6 @@ impl SessionManager {
         self.session_id.clone_from(&session_id);
         self.session_file = Some(target.clone());
         self.persist = true;
-        self.session_dir_backed = true;
         let timestamp = format_iso_now();
         let git = capture_git_context(&self.cwd);
         let header = FileEntry::Header {
