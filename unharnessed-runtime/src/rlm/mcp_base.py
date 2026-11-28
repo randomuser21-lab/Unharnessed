@@ -74,12 +74,37 @@ def _agent_dir() -> Path:
     return Path(raw).expanduser().resolve()
 
 
+# Cached auth.json documents, keyed by path. A hit is validated against the
+# file's stat identity (mtime, size, inode) — the same check the host's Rust
+# `FileAuthStorageBackend` uses — so an external rewrite (atomic rename or
+# in-place) misses and re-reads. Without it, every tool call re-read and
+# re-parsed the whole document.
+_AUTH_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+
+
 def _read_auth(provider: str) -> dict[str, Any] | None:
     """Read one credential entry from auth.json. Returns None if absent/unreadable."""
+    path = _agent_dir() / "auth.json"
+    key = str(path)
     try:
-        data = json.loads((_agent_dir() / "auth.json").read_text())
-    except (OSError, ValueError):
+        stat = path.stat()
+        identity = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except OSError:
+        _AUTH_CACHE.pop(key, None)
         return None
+    cached = _AUTH_CACHE.get(key)
+    if cached is not None and cached[0] == identity:
+        data: Any = cached[1]
+    else:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            _AUTH_CACHE.pop(key, None)
+            return None
+        if not isinstance(data, dict):
+            _AUTH_CACHE.pop(key, None)
+            return None
+        _AUTH_CACHE[key] = (identity, data)
     if not isinstance(data, dict):
         return None
     cred = data.get(provider)
