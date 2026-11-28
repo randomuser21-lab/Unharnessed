@@ -136,7 +136,11 @@ pub fn parse_model_catalog(
 }
 
 fn parse_entry(candidate: &serde_json::Value) -> Result<Model, String> {
-    let entry: CatalogModelSchema = serde_json::from_value(candidate.clone())
+    // Deserialize through the borrowed `&Value` deserializer: `from_value`
+    // would deep-clone the whole entry subtree just to move its fields out,
+    // once per model on every catalog parse (startup, hourly refresh,
+    // picker, auth change, additions, OpenRouter, bundled fallback).
+    let entry: CatalogModelSchema = CatalogModelSchema::deserialize(candidate)
         .map_err(|_| "Invalid model catalog entry".to_string())?;
     validate_entry(&entry)?;
     if !is_model_compat(&entry.api, entry.compat.as_ref()) {

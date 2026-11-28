@@ -146,26 +146,32 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     /// holding the lock).
     pub fn get(&self, scope: &str) -> Option<T> {
         let mut state = self.state.lock().unwrap();
+        self.prepare_scope(&mut state, scope);
+        state
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.models.clone())
+    }
+
+    /// Move `state` to `scope`, loading and re-validating its disk snapshot
+    /// on first access. Split from [`Self::get`] so a caller that only needs
+    /// the snapshot metadata under the lock (the refresh etag) does not pay
+    /// for a full clone of the catalog's models.
+    fn prepare_scope(&self, state: &mut CacheState<T>, scope: &str) {
         if state.scope.as_deref() == Some(scope) {
-            return state
-                .snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.models.clone());
+            return;
         }
         state.scope = Some(scope.to_string());
         state.generation += 1;
         state.pending = None;
         state.snapshot = None;
         state.last_attempt = None;
-        let path = self.cache_path.clone()?;
-        match self.read_snapshot(&path, scope) {
-            Ok(snapshot) => {
-                let models = snapshot.models.clone();
-                state.snapshot = Some(snapshot);
-                Some(models)
-            }
-            // Invalid or missing disk state falls back to the bundled catalog.
-            Err(_) => None,
+        let Some(path) = self.cache_path.clone() else {
+            return;
+        };
+        // Invalid or missing disk state falls back to the bundled catalog.
+        if let Ok(snapshot) = self.read_snapshot(&path, scope) {
+            state.snapshot = Some(snapshot);
         }
     }
 
@@ -216,44 +222,64 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         enum Gate<T> {
             Coalesced(Arc<InFlight<T>>),
             Gated,
-            Start(Arc<InFlight<T>>, Option<Snapshot<T>>, u64),
+            // Only the etag is needed up front. The full snapshot is cloned
+            // lazily on the 304 path in `drive_refresh`; the 200 path never
+            // needs it.
+            Start(Arc<InFlight<T>>, Option<String>, u64),
         }
-        let cached = self.get(scope);
-        if is_catalog_offline() {
-            return cached;
-        }
+        // The first-access disk load must still precede the gate, but the
+        // models clone is only paid on the paths that serve the cached
+        // value (offline / gated) — the fetch path used to discard it.
+        let mut cached = None;
         // The mutex guard must never live across an await: decide under the
         // lock, then act outside it.
         let gate = {
             let mut state = self.state.lock().unwrap();
-            let coalesced = state
-                .pending
-                .clone()
-                .filter(|_| state.scope.as_deref() == Some(scope));
-            if let Some(pending) = coalesced {
-                Gate::Coalesced(pending)
+            self.prepare_scope(&mut state, scope);
+            if is_catalog_offline() {
+                cached = state
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.models.clone());
+                Gate::Gated
             } else {
-                let checked_at = state
-                    .last_attempt
-                    .or_else(|| state.snapshot.as_ref().map(|snapshot| snapshot.fetched_at));
-                if !opts.force
-                    && checked_at.is_some_and(|at| {
-                        now_ms() >= at && now_ms() - at < CATALOG_REFRESH_INTERVAL_MS
-                    })
-                {
-                    Gate::Gated
+                let coalesced = state
+                    .pending
+                    .clone()
+                    .filter(|_| state.scope.as_deref() == Some(scope));
+                if let Some(pending) = coalesced {
+                    Gate::Coalesced(pending)
                 } else {
-                    state.last_attempt = Some(now_ms());
-                    let inflight = Arc::new(InFlight::new());
-                    state.pending = Some(Arc::clone(&inflight));
-                    Gate::Start(inflight, state.snapshot.clone(), state.generation)
+                    let checked_at = state
+                        .last_attempt
+                        .or_else(|| state.snapshot.as_ref().map(|snapshot| snapshot.fetched_at));
+                    if !opts.force
+                        && checked_at.is_some_and(|at| {
+                            now_ms() >= at && now_ms() - at < CATALOG_REFRESH_INTERVAL_MS
+                        })
+                    {
+                        cached = state
+                            .snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.models.clone());
+                        Gate::Gated
+                    } else {
+                        state.last_attempt = Some(now_ms());
+                        let inflight = Arc::new(InFlight::new());
+                        state.pending = Some(Arc::clone(&inflight));
+                        let etag = state
+                            .snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.etag.clone());
+                        Gate::Start(inflight, etag, state.generation)
+                    }
                 }
             }
         };
-        let (inflight, previous, generation) = match gate {
+        let (inflight, etag, generation) = match gate {
             Gate::Coalesced(pending) => return await_inflight(pending).await,
             Gate::Gated => return cached,
-            Gate::Start(inflight, previous, generation) => (inflight, previous, generation),
+            Gate::Start(inflight, etag, generation) => (inflight, etag, generation),
         };
         // The driver owns the gate's settlement: a caller that drops
         // `refresh` mid-fetch (a bounded wait timing out) must not leave
@@ -265,7 +291,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             cache: self,
             inflight: Arc::clone(&inflight),
         };
-        let result = self.drive_refresh(scope, &opts, previous, generation).await;
+        let result = self.drive_refresh(scope, &opts, etag, generation).await;
         {
             let mut state = self.state.lock().unwrap();
             if state
@@ -296,10 +322,9 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         &self,
         scope: &str,
         opts: &RefreshOptions,
-        previous: Option<Snapshot<T>>,
+        etag: Option<String>,
         generation: u64,
     ) -> Option<T> {
-        let etag = previous.as_ref().and_then(|snapshot| snapshot.etag.clone());
         let fetch = self
             .fetcher
             .fetch_with(&self.url, etag.as_deref(), &opts.headers);
@@ -308,6 +333,13 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 if !self.is_current(scope, generation, opts) {
                     return None;
                 }
+                // A 304 has no body: reuse the snapshot behind the lock.
+                // This is the only path that needs the full clone; the
+                // 200 path builds a new snapshot from the response instead.
+                let previous = {
+                    let state = self.state.lock().unwrap();
+                    state.snapshot.clone()
+                };
                 let mut snapshot = previous?;
                 snapshot.fetched_at = now_ms();
                 let models = snapshot.models.clone();
