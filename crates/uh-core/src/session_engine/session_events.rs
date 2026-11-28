@@ -8,7 +8,6 @@
 use uh_agent::stream::AssistantMessageEvent;
 use uh_agent::types::AgentEvent;
 
-
 /// The wire shape of one streaming delta (the TS `AssistantMessageEvent`
 /// as the daemon wire carries it: `partial` dropped — the partial
 /// assistant message rides the event's `message` field already). Terminal

@@ -43,7 +43,11 @@ async fn run_git_probe_async(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Shared assembly of the three independently optional probe results.
-fn git_context(commit: Option<String>, branch: Option<String>, remote: Option<String>) -> Option<GitContext> {
+fn git_context(
+    commit: Option<String>,
+    branch: Option<String>,
+    remote: Option<String>,
+) -> Option<GitContext> {
     if commit.is_none() && branch.is_none() && remote.is_none() {
         return None;
     }

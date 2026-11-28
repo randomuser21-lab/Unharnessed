@@ -19,14 +19,14 @@
 //! JSON round-trip silently dropped those keys too.
 
 use serde_json::Value;
-use uh_types::ai as ai;
+use uh_types::ai;
 use uh_types::JsonMap;
 
 use crate::stream::{AssistantMessageEvent, ToolDefinition};
 use crate::types::{
-    AssistantContent, AssistantMessage, AssistantMessageDiagnostic, ImageContent, Message,
-    Model, StopReason, ThinkingContent, ThinkingLevel, ToolCall, ToolResultContent,
-    ToolResultMessage, Usage, UsageCost, UserContent, UserPart, UserMessage,
+    AssistantContent, AssistantMessage, AssistantMessageDiagnostic, ImageContent, Message, Model,
+    StopReason, ThinkingContent, ThinkingLevel, ToolCall, ToolResultContent, ToolResultMessage,
+    Usage, UsageCost, UserContent, UserMessage, UserPart,
 };
 
 /// The loop timestamps are `i64`; the wire type is `u64`. A value outside
@@ -621,8 +621,8 @@ impl From<&ToolDefinition> for ai::Tool {
 /// intermediate `serde_json::Value`. This is the per-token hot path.
 #[must_use]
 pub fn stream_event_from_ai(event: &ai::AssistantMessageEvent) -> Option<AssistantMessageEvent> {
-    use ai::AssistantMessageEvent as In;
     use crate::stream::AssistantMessageEvent as Out;
+    use ai::AssistantMessageEvent as In;
     let partial = |message: &ai::AssistantMessage| AssistantMessage::from(message.clone());
     Some(match event {
         In::Start { partial: message } => Out::Start {

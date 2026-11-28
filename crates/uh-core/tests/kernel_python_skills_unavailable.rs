@@ -36,7 +36,7 @@ use uh_core::kernel::bootstrap::{KernelPythonSkill, UnavailablePythonSkills};
 use uh_core::kernel::provisioner::{IpythonKernelProvisioner, IpythonKernelProvisionerOptions};
 use uh_core::kernel::shared::HostRequestHandlers;
 use uh_core::session_engine::engine::{create_session, SessionEngineConfig};
-use uh_core::session_engine::provider_adapter::{real_stream_fn};
+use uh_core::session_engine::provider_adapter::real_stream_fn;
 use uh_core::session_engine::skills_unavailable_notice::{
     notice_message, PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE,
 };
