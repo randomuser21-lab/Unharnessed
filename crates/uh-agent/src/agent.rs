@@ -330,9 +330,14 @@ struct ActiveRun {
 }
 
 struct AgentInner {
-    /// One lock serializes state reduction and listener awaits, mirroring the
-    /// single-threaded TS event loop: emitted events are processed strictly in
-    /// the order the loop emits them.
+    /// Serializes whole `process_events` calls (state reduction AND listener
+    /// awaits) in emission order, mirroring the single-threaded TS event loop.
+    /// Kept separate from `shared` so a listener can re-enter async agent
+    /// methods that take `shared` (`state`, `set_model`, `subscribe`, ...) while
+    /// it is awaited: holding `shared` here would deadlock that callback.
+    event_lock: tokio::sync::Mutex<()>,
+    /// Guards only the state snapshot/reduction, never held across a listener
+    /// await (see [`AgentInner::process_events`]).
     shared: tokio::sync::Mutex<Shared>,
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
@@ -385,51 +390,62 @@ impl AgentInner {
 
     /// Port of `processEvents`: reduce the event into state, then await
     /// listeners in subscription order.
+    ///
+    /// The state lock is released before the listener awaits. Only the
+    /// dedicated `event_lock` spans them, preserving emission order without
+    /// deadlocking a listener that re-enters an async agent method.
     async fn process_events(self: &Arc<Self>, event: AgentEvent) -> anyhow::Result<()> {
-        let mut shared = self.shared.lock().await;
+        let _event_guard = self.event_lock.lock().await;
 
-        match &event {
-            AgentEvent::MessageStart { message } => {
-                shared.state.streaming_message = Some(Arc::new(message.clone()));
-            }
-            AgentEvent::MessageUpdate { message, .. } => {
-                shared.state.streaming_message = Some(Arc::clone(message));
-            }
-            AgentEvent::MessageEnd { message } => {
-                shared.state.streaming_message = None;
-                shared.state.messages.push(message.clone());
-            }
-            AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
-                shared.state.pending_tool_calls.insert(tool_call_id.clone());
-            }
-            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
-                shared.state.pending_tool_calls.remove(tool_call_id);
-            }
-            AgentEvent::TurnEnd { message, .. } => {
-                if let AgentMessage::Standard(crate::types::Message::Assistant(assistant)) = message
-                {
-                    if let Some(error_message) = &assistant.error_message {
-                        shared.state.error_message = Some(error_message.clone());
+        let (signal, listeners) = {
+            let mut shared = self.shared.lock().await;
+
+            match &event {
+                AgentEvent::MessageStart { message } => {
+                    shared.state.streaming_message = Some(Arc::new(message.clone()));
+                }
+                AgentEvent::MessageUpdate { message, .. } => {
+                    shared.state.streaming_message = Some(Arc::clone(message));
+                }
+                AgentEvent::MessageEnd { message } => {
+                    shared.state.streaming_message = None;
+                    shared.state.messages.push(message.clone());
+                }
+                AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+                    shared.state.pending_tool_calls.insert(tool_call_id.clone());
+                }
+                AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                    shared.state.pending_tool_calls.remove(tool_call_id);
+                }
+                AgentEvent::TurnEnd { message, .. } => {
+                    if let AgentMessage::Standard(crate::types::Message::Assistant(assistant)) =
+                        message
+                    {
+                        if let Some(error_message) = &assistant.error_message {
+                            shared.state.error_message = Some(error_message.clone());
+                        }
                     }
                 }
+                AgentEvent::AgentEnd { .. } => {
+                    shared.state.streaming_message = None;
+                }
+                AgentEvent::AgentStart
+                | AgentEvent::TurnStart
+                | AgentEvent::ToolExecutionUpdate { .. } => {}
             }
-            AgentEvent::AgentEnd { .. } => {
-                shared.state.streaming_message = None;
-            }
-            AgentEvent::AgentStart
-            | AgentEvent::TurnStart
-            | AgentEvent::ToolExecutionUpdate { .. } => {}
-        }
 
-        let Some(signal) = self.current_signal() else {
-            return Err(anyhow::anyhow!("Agent listener invoked outside active run"));
+            let signal = self
+                .current_signal()
+                .ok_or_else(|| anyhow::anyhow!("Agent listener invoked outside active run"))?;
+
+            let listeners: Vec<AgentEventListener> = shared
+                .listeners
+                .iter()
+                .map(|(_, listener)| Arc::clone(listener))
+                .collect();
+            (signal, listeners)
         };
 
-        let listeners: Vec<AgentEventListener> = shared
-            .listeners
-            .iter()
-            .map(|(_, listener)| Arc::clone(listener))
-            .collect();
         for listener in listeners {
             listener(event.clone(), signal.clone()).await?;
         }
@@ -800,6 +816,7 @@ impl Agent {
             ..MutableAgentState::default()
         };
         let inner = Arc::new(AgentInner {
+            event_lock: tokio::sync::Mutex::new(()),
             shared: tokio::sync::Mutex::new(Shared {
                 state,
                 listeners: Vec::new(),

@@ -43,8 +43,17 @@ pub enum UsageOutcome {
     Ignored,
 }
 
+/// Built-in hard ceiling on continuations minted for one goal. A goal with no
+/// token budget otherwise loops forever whenever the model keeps producing
+/// output (any tool call counts as progress for the no-progress caps). Large
+/// enough for a legitimately long goal; override with settings
+/// `goal.maxContinuations`.
+pub const DEFAULT_GOAL_MAX_CONTINUATIONS: u64 = 200;
+
 pub struct GoalDriver {
     state: GoalState,
+    /// Hard ceiling on `continuations_used` (see the constant above).
+    max_continuations: u64,
     /// Ids of assistant messages already counted (double-counting guard).
     accounted_messages: std::collections::HashSet<String>,
     /// A continuation owed behind a running `bash()` (TS
@@ -115,6 +124,7 @@ impl GoalDriver {
     pub fn new() -> Self {
         Self {
             state: empty_goal_state(),
+            max_continuations: DEFAULT_GOAL_MAX_CONTINUATIONS,
             accounted_messages: std::collections::HashSet::default(),
             owed_continuation: false,
             command_wait_until_ms: 0,
@@ -243,6 +253,17 @@ impl GoalDriver {
     #[must_use]
     pub fn state(&self) -> &GoalState {
         &self.state
+    }
+
+    /// Override the hard continuation ceiling (settings
+    /// `goal.maxContinuations`). Zero keeps the built-in default: a
+    /// non-positive setting must never cap a goal at zero continuations.
+    pub fn set_max_continuations(&mut self, max: u64) {
+        self.max_continuations = if max == 0 {
+            DEFAULT_GOAL_MAX_CONTINUATIONS
+        } else {
+            max
+        };
     }
 
     /// The served goal state: `time_used_seconds` reads the goal's
@@ -702,6 +723,31 @@ impl GoalDriver {
                     active: false,
                     status: GoalStatus::Error,
                     no_progress_streak: Some(self.no_progress_streak),
+                    last_reason: Some(reason.clone()),
+                    last_error: Some(reason),
+                    ..self.state.clone()
+                },
+            )?;
+            return Ok(None);
+        }
+        // Hard continuation cap. `continuations_used` is the durable mint
+        // counter, so a restored goal already at the cap finishes at the
+        // first consult (restarts cannot un-cap it). The no-progress and
+        // idle caps only catch turns that do nothing; a model that keeps
+        // calling tools is progress forever, so an unbounded-budget goal
+        // needs this bounded ceiling too.
+        if self.state.status == GoalStatus::Active
+            && self.state.continuations_used >= self.max_continuations
+        {
+            let reason = format!(
+                "Goal continuation cap reached: {} continuations used (limit {})",
+                self.state.continuations_used, self.max_continuations
+            );
+            self.set_state(
+                session,
+                GoalState {
+                    active: false,
+                    status: GoalStatus::Error,
                     last_reason: Some(reason.clone()),
                     last_error: Some(reason),
                     ..self.state.clone()

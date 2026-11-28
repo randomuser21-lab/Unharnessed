@@ -54,6 +54,7 @@ impl TurnBoundary {
     /// assistant turn reset `_overflowRecovery`).
     pub(crate) fn reset(&mut self) {
         self.recovery = OverflowRecovery::Idle;
+        self.threshold_failures = 0;
     }
 
     /// The threshold arm (TS `_checkCompaction` Case 3, after Case 1 stayed
@@ -79,6 +80,7 @@ impl TurnBoundary {
         ));
         match engine.session.compact(None, model, api_key, None).await {
             Ok(CompactOutcome::Ran(run)) => {
+                self.threshold_failures = 0;
                 self.emit_ipython_state_row(&run);
                 self.emit_json(&compaction_end_success_event(
                     CompactionOutcomeReason::Threshold.wire(),
@@ -87,6 +89,7 @@ impl TurnBoundary {
                 ));
             }
             Ok(CompactOutcome::Skipped(message)) => {
+                self.threshold_failures += 1;
                 self.end_unsuccessfully(
                     engine,
                     CompactionOutcomeReason::Threshold,
@@ -96,6 +99,7 @@ impl TurnBoundary {
                 .await;
             }
             Err(error) => {
+                self.threshold_failures += 1;
                 self.end_unsuccessfully(
                     engine,
                     CompactionOutcomeReason::Threshold,

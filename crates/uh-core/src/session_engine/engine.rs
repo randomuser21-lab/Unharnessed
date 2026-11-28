@@ -203,6 +203,14 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let service_tier_preference = settings.get_default_service_tier();
     // Captured before `settings` moves into the resource loader.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
+    // Goal-mode hard continuation ceiling (settings `goal.maxContinuations`);
+    // applied to the driver below so an unbounded-budget goal cannot mint
+    // continuations forever.
+    let goal_max_continuations = settings
+        .settings()
+        .goal
+        .as_ref()
+        .and_then(|goal| goal.max_continuations);
     // The instructions per model, read once: a change waits for the next
     // session, a model switch in this one picks from these.
     let model_instructions = settings
@@ -648,6 +656,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     turn_boundary.bind(super::turn_boundary::TurnBoundaryRuntime { model_info });
 
     let goal_driver = wiring.runtime.goal_driver().clone();
+    if let Some(max) = goal_max_continuations {
+        goal_driver.lock().await.set_max_continuations(max);
+    }
     let todo_driver = wiring.runtime.todo_driver().clone();
     Ok(SessionEngine {
         session,

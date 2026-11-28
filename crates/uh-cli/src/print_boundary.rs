@@ -83,10 +83,24 @@ pub(crate) struct PrintRetry {
     pub(crate) max_park: std::time::Duration,
 }
 
+/// Consecutive threshold compactions that failed or skipped at one settled
+/// boundary. Like the overflow arm's one attempt: when a compaction fails
+/// the context stays over the threshold, so re-issuing only re-arms the stop
+/// and retries the same failing compaction forever.
+const MAX_THRESHOLD_COMPACTION_FAILURES: u32 = 1;
+
+/// Backstop for the settled boundary's re-issue loop, including the case
+/// where a compaction "succeeds" but leaves the context still over the
+/// threshold. Generous enough that a long tool chain may compact many times
+/// across its turns; it only stops a cycle that cannot settle.
+const MAX_SETTLED_BOUNDARY_CONTINUES: u32 = 32;
+
 /// The print loop's turn-boundary state: the one-attempt overflow machine
 /// plus the json/text output mode the surfaces depend on.
 pub(crate) struct TurnBoundary {
     recovery: OverflowRecovery,
+    /// Consecutive failed/skipped threshold compactions (reset on success).
+    threshold_failures: u32,
     /// json mode streams the TS session events on stdout; text mode reads
     /// the durable rows through the headless terminal result.
     json_mode: bool,
@@ -99,6 +113,7 @@ impl TurnBoundary {
     pub(crate) fn new(json_mode: bool) -> Self {
         Self {
             recovery: OverflowRecovery::Idle,
+            threshold_failures: 0,
             json_mode,
             sink: std::sync::Arc::new(|event| println!("{event}")),
             retry: None,
@@ -117,6 +132,7 @@ impl TurnBoundary {
     pub(crate) fn with_sink(json_mode: bool, sink: EventSink) -> Self {
         Self {
             recovery: OverflowRecovery::Idle,
+            threshold_failures: 0,
             json_mode,
             sink,
             retry: None,
@@ -164,6 +180,7 @@ impl TurnBoundary {
         model: &Model,
         api_key: Option<String>,
     ) -> Result<(), String> {
+        let mut continues = 0;
         loop {
             self.retry_failed_turn(engine).await?;
             let arm_finished = loop {
@@ -185,10 +202,18 @@ impl TurnBoundary {
             // The threshold stopped the run mid tool chain: the model
             // answers the tool results on the compacted context (TS
             // post-compaction `agent.continue()`), and that run settles
-            // through the same checks.
-            if !engine.session.take_threshold_stop().await {
+            // through the same checks. A compaction that failed or skipped
+            // left the context over the threshold, so re-issuing would only
+            // re-arm the stop and retry the same failure forever — stop here
+            // once, like the overflow arm's one attempt. The continue count
+            // is a backstop for a compaction that succeeds but stays due.
+            if !engine.session.take_threshold_stop().await
+                || self.threshold_failures >= MAX_THRESHOLD_COMPACTION_FAILURES
+                || continues >= MAX_SETTLED_BOUNDARY_CONTINUES
+            {
                 return Ok(());
             }
+            continues += 1;
             engine
                 .session
                 .agent()
