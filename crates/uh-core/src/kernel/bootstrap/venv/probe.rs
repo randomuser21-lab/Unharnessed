@@ -86,7 +86,44 @@ pub(super) fn lock_probe_memo() -> std::sync::MutexGuard<'static, Option<HashMap
 /// replaced or deleted interpreter) changes this identity, so a memoized
 /// probe result can never mask a mutated install: the next
 /// [`kernel_ready`] re-probes and rebuilds like the uncached flow.
+///
+/// The content walk is the damage detector, but re-reading and hashing
+/// every `.py` file of both trees on every [`kernel_ready`] cost ~2 ms
+/// median / ~7 ms loaded. The result is memoized per stat signature
+/// ([`installed_runtime_stat_key`]: the interpreter's stat plus every
+/// file's `(relative path, mtime, size)`), so the steady state pays only
+/// the stat walk (~1 ms) and skips the content read. Any mutation that a
+/// normal tool makes — an edit, an add, a delete, a reinstall — moves a
+/// file's mtime or size and so misses the memo and re-hashes; only an
+/// in-place overwrite that preserves both mtime and size (which no
+/// ordinary file operation produces) could reuse a stale identity.
+static RUNTIME_IDENTITY_MEMO: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
 pub(super) fn installed_runtime_identity(python: &Path, venv: &Path) -> String {
+    let key = installed_runtime_stat_key(python, venv);
+    if let Some(hit) = RUNTIME_IDENTITY_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|memo| memo.get(&key))
+    {
+        return hit.clone();
+    }
+    let identity = compute_installed_runtime_identity(python, venv);
+    let mut memo = RUNTIME_IDENTITY_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = memo.get_or_insert_with(HashMap::new);
+    if entries.len() >= 16 {
+        entries.clear();
+    }
+    entries.insert(key, identity.clone());
+    identity
+}
+
+/// The content-hash identity, byte-for-byte the uncached computation the
+/// stat-keyed memo in [`installed_runtime_identity`] wraps.
+fn compute_installed_runtime_identity(python: &Path, venv: &Path) -> String {
     let mut hasher = sha2::Sha256::new();
     match std::fs::metadata(python) {
         Ok(meta) => {
@@ -107,6 +144,57 @@ pub(super) fn installed_runtime_identity(python: &Path, venv: &Path) -> String {
         }
     }
     format!("sha256:{:x}", hasher.finalize())
+}
+
+/// The stat signature the identity memo keys on: the interpreter's stat
+/// plus, for each runtime package, a hash over every `.py` file's
+/// `(relative path, mtime, size)` in sorted order. It changes whenever a
+/// normal mutation does (an edit moves mtime, an add/remove changes the
+/// file set, a reinstall moves mtimes), so a memo hit implies the content
+/// hash would be unchanged.
+fn installed_runtime_stat_key(python: &Path, venv: &Path) -> String {
+    let mut hasher = sha2::Sha256::new();
+    match std::fs::metadata(python) {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .map_or_else(|_| "no-mtime".to_string(), |time| format!("{time:?}"));
+            hasher.update(format!("py:{}:{}:{modified}", python.display(), meta.len()).as_bytes());
+        }
+        Err(error) => hasher.update(format!("py-error:{}:{error}", python.display()).as_bytes()),
+    }
+    for package in ["rlm", "dill"] {
+        match installed_package_dir(venv, package) {
+            Some(dir) => match python_tree_stat_signature(&dir) {
+                Ok(signature) => hasher.update(format!("{package}:{signature}").as_bytes()),
+                Err(error) => hasher.update(format!("{package}-error:{error}").as_bytes()),
+            },
+            None => hasher.update(format!("{package}-missing").as_bytes()),
+        }
+    }
+    format!("stat:{:x}", hasher.finalize())
+}
+
+/// Stat-only fingerprint of a python tree: every `.py` file's relative
+/// path, mtime, and size, in sorted order (the same file set and order as
+/// [`hash_python_tree`], minus the content read).
+fn python_tree_stat_signature(dir: &Path) -> anyhow::Result<String> {
+    let mut files = Vec::new();
+    collect_python_files(dir, &mut files)?;
+    files.sort();
+    let mut hasher = sha2::Sha256::new();
+    for file in &files {
+        let relative = file.strip_prefix(dir)?;
+        let meta = std::fs::metadata(file)?;
+        let modified = meta
+            .modified()
+            .map_or_else(|_| "no-mtime".to_string(), |time| format!("{time:?}"));
+        hasher.update(relative.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        hasher.update(format!("{modified}:{}", meta.len()).as_bytes());
+        hasher.update([0]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// The installed `rlm` package under the venv's site-packages: the

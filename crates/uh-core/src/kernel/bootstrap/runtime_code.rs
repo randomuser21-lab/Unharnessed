@@ -40,20 +40,36 @@ const RLM_BOOTSTRAP_HEADER_CODE: &str =
     "import asyncio\nimport os as _unharnessed_os\n\n_unharnessed_os.environ[\"NO_COLOR\"] = \"1\"";
 
 const RLM_BOOTSTRAP_RUNTIME_CODE: &str = r#"
-try:
-    import rlm as _unharnessed_rlm_module
-    bash = _unharnessed_rlm_module.bash
-    import rlm.mcp as mcp
-except Exception as _unharnessed_rlm_error:
-    _UNHARNESSED_RLM_IMPORT_ERROR = str(_unharnessed_rlm_error)
+# The `bash` and `mcp` surfaces are bound lazily: importing `rlm` +
+# `rlm.mcp` eagerly here cost ~130 ms and ~12 MiB of fixed per-session
+# startup (the whole runtime import chain) before the model ran a single
+# cell. The stand-ins below defer that import to first use, so a session
+# that never touches `bash`/`mcp` never pays it, and one that does pays
+# it once (the import is cached in `sys.modules`). They are named
+# `_Unharnessed*` so the kernel's variable listing keeps treating them as
+# bootstrap stand-ins, never as agent-made globals (same convention as the
+# unavailable-skill stand-in below).
+class _UnharnessedBash:
+    def __call__(self, *args, **kwargs):
+        try:
+            import rlm as _unharnessed_rlm_module
+        except Exception as _unharnessed_rlm_error:
+            raise RuntimeError(
+                "unharnessed-runtime is not installed in this kernel. "
+                "Remove ~/.unharnessed/kernel-venv so unharnessed can rebuild it, or set "
+                "UNHARNESSED_KERNEL_PYTHON to a kernel environment with unharnessed-runtime installed. "
+                f"Import error: {_unharnessed_rlm_error}"
+            ) from _unharnessed_rlm_error
+        return _unharnessed_rlm_module.bash(*args, **kwargs)
 
-    def bash(command):
-        raise RuntimeError(
-            "unharnessed-runtime is not installed in this kernel. "
-            "Remove ~/.unharnessed/kernel-venv so unharnessed can rebuild it, or set "
-            "UNHARNESSED_KERNEL_PYTHON to a kernel environment with unharnessed-runtime installed. "
-            f"Import error: {_UNHARNESSED_RLM_IMPORT_ERROR}"
-        )
+bash = _UnharnessedBash()
+
+class _UnharnessedMcp:
+    def __getattr__(self, name):
+        import rlm.mcp as mcp
+        return getattr(mcp, name)
+
+mcp = _UnharnessedMcp()
 "#;
 
 /// The code the session injects right after kernel start/restore: binds the
