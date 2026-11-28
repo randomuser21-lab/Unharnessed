@@ -27,6 +27,7 @@ use super::provider_park::{
     provider_park_decision, quota_failure_reset_ms, quota_parked_final_error, ParkFuture,
     ProviderParkDecision, ProviderParkOutcome,
 };
+use super::provider_retry::{provider_stream_failure_kind, provider_stream_failure_status};
 use super::TrailingAssistantFilter;
 
 /// What the host lends the retry chain.
@@ -95,6 +96,23 @@ impl SessionEngine {
         };
         let agent = self.session.agent();
         let persistence = self.session.shared_persistence();
+        // An image-routed turn serves the request on a per-turn target while
+        // the session keeps identifying its own model. A failover switch must
+        // only rebind the request target in that case: calling
+        // `set_model_and_thinking_level` would write a `model_change` row and
+        // move the live/agent model onto the routed model, which the host's
+        // target-only route settle cannot undo.
+        let session_model = self
+            .session
+            .live_model
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let per_turn_route = agent.model_override().is_some()
+            || session_model.as_ref().is_some_and(|model| {
+                model.provider != primary_target.model.provider
+                    || model.id != primary_target.model.id
+            });
         let first_attempt = Cell::new(true);
         let primary: RefCell<Option<(ProviderTarget, ThinkingLevel)>> = RefCell::new(None);
         let last_error: RefCell<Option<String>> = RefCell::new(None);
@@ -147,7 +165,7 @@ impl SessionEngine {
                     if first {
                         return Ok(failed);
                     }
-                    resend_with_stored_credentials(host);
+                    resend_with_stored_credentials(host).await;
                     self.session
                         .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
                         .await;
@@ -206,13 +224,23 @@ impl SessionEngine {
             |next: &Model| {
                 let next = next.clone();
                 let captured = primary.borrow().is_some();
+                let agent_dir = host.agent_dir.to_path_buf();
                 async move {
                     let level = agent.state().await.thinking_level;
                     if !captured {
                         *primary.borrow_mut() = Some((primary_target.clone(), level));
                     }
-                    let mut registry = model_registry(host.agent_dir);
-                    let auth = registry.get_api_key_and_headers(&next, next.headers.as_ref());
+                    // Auth resolution can trigger an OAuth refresh (a thread
+                    // join plus the cross-process refresh lock): keep it off
+                    // the async worker that owns this retry turn.
+                    let resolve_next = next.clone();
+                    let auth = tokio::task::spawn_blocking(move || {
+                        let mut registry = model_registry(&agent_dir);
+                        registry
+                            .get_api_key_and_headers(&resolve_next, resolve_next.headers.as_ref())
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!("auth resolution task failed: {error}"))?;
                     if !auth.ok {
                         anyhow::bail!(auth.error.unwrap_or_else(|| format!(
                             "no credentials resolved for {}/{}",
@@ -228,6 +256,12 @@ impl SessionEngine {
                             service_tier: primary_target.service_tier,
                             headers: auth.headers,
                         });
+                    }
+                    if per_turn_route {
+                        // Request-side failover only: the routed model stays
+                        // per-turn, and the session's identity model is left
+                        // untouched for the host to settle normally.
+                        return Ok(());
                     }
                     let clamped =
                         uh_ai::models::clamp_thinking_level(&next, model_thinking_level(level));
@@ -249,15 +283,18 @@ impl SessionEngine {
                     };
                     let model = target.model.clone();
                     *host.provider_target.write().expect("provider target lock") = Some(target);
-                    self.session
-                        .set_model_and_thinking_level(&model, &model.provider, &model.id, level)
-                        .await?;
+                    if !per_turn_route {
+                        self.session
+                            .set_model_and_thinking_level(&model, &model.provider, &model.id, level)
+                            .await?;
+                    }
                     Ok(Some(format!("{}/{}", model.provider, model.id)))
                 }
             },
             Some(&mut park),
         )
         .await?;
+        mark_auth_stale_on_permanent_failure(host, &message).await;
         let parked = parked.load(std::sync::atomic::Ordering::SeqCst);
         if message.stop_reason != StopReason::Error {
             self.wakes.end_quota_episode();
@@ -269,6 +306,37 @@ impl SessionEngine {
                 .await;
         }
         Ok(RetriedTurn { message, parked })
+    }
+}
+
+/// A credential that still fails after the retry loop's auth budget is not a
+/// transient refresh race: mark its source stale so later resolutions (which
+/// rebuild their registry) skip it instead of re-serving it forever. Only an
+/// `auth` provider-stream failure qualifies; every other failure keeps the
+/// credential configured. The marking is fingerprinted, so a re-login or a
+/// rotated key resolves without an explicit clear.
+async fn mark_auth_stale_on_permanent_failure(
+    host: &TurnRetryHost<'_>,
+    message: &AssistantMessage,
+) {
+    if message.stop_reason != StopReason::Error
+        || provider_stream_failure_kind(message).as_deref() != Some("auth")
+    {
+        return;
+    }
+    let status = provider_stream_failure_status(message);
+    if status.is_some_and(|status| status != 401 && status != 403) {
+        return;
+    }
+    let agent_dir = host.agent_dir.to_path_buf();
+    let provider = message.provider.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let mut registry = model_registry(&agent_dir);
+        registry.auth.mark_auth_stale(&provider);
+    })
+    .await
+    {
+        tracing::warn!("auth stale marking task failed: {error}");
     }
 }
 
@@ -348,7 +416,7 @@ fn failover_chain(
 /// retry: a run resolves its key once, and another process sharing the login
 /// may have refreshed it since (an OAuth refresh revokes the access token the
 /// run holds). The model, tier and target stay.
-fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
+async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
     let Some(current) = host
         .provider_target
         .read()
@@ -357,8 +425,22 @@ fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
     else {
         return;
     };
-    let auth = model_registry(host.agent_dir)
-        .get_api_key_and_headers(&current.model, current.model.headers.as_ref());
+    let agent_dir = host.agent_dir.to_path_buf();
+    let resolve_model = current.model.clone();
+    // Same off-worker rule as the failover switch: a refresh must not stall
+    // the turn's async task.
+    let auth = match tokio::task::spawn_blocking(move || {
+        let mut registry = model_registry(&agent_dir);
+        registry.get_api_key_and_headers(&resolve_model, resolve_model.headers.as_ref())
+    })
+    .await
+    {
+        Ok(auth) => auth,
+        Err(error) => {
+            tracing::warn!("stored credential re-resolution failed: {error}");
+            return;
+        }
+    };
     if !auth.ok || auth.api_key.is_none() || auth.api_key == current.api_key {
         return;
     }
