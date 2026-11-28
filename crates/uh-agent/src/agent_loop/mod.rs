@@ -34,11 +34,17 @@ pub type AgentEventSink =
 // Hook types (AgentLoopConfig)
 // ---------------------------------------------------------------------------
 
-/// `convertToLlm`: converts `AgentMessage`s to LLM-compatible `Message`s before
-/// each call. Must not fail (TS contract); a returned `Err` interrupts the
-/// loop like a `throw` in the TS reference.
+/// `convertToLlm`: converts `AgentMessage`s to the wire-level
+/// `uh_types::ai::Message`s before each call. Must not fail (TS contract); a
+/// returned `Err` interrupts the loop like a `throw` in the TS reference.
+///
+/// The conversion lands on the shared AI wire type here (not at the provider
+/// seam) so the provider can move the finished message array straight into
+/// the request instead of converting the whole conversation a second time.
 pub type ConvertToLlmFn = Arc<
-    dyn Fn(Vec<AgentMessage>) -> crate::BoxFut<'static, anyhow::Result<Vec<Message>>> + Send + Sync,
+    dyn Fn(Vec<AgentMessage>) -> crate::BoxFut<'static, anyhow::Result<Vec<uh_types::ai::Message>>>
+        + Send
+        + Sync,
 >;
 
 /// `transformContext`: AgentMessage-level transform applied before
@@ -185,7 +191,7 @@ impl AgentLoopConfig {
                         )
                     })
                     .map(|m| match m {
-                        AgentMessage::Standard(message) => message,
+                        AgentMessage::Standard(message) => (&message).into(),
                         AgentMessage::Custom(_) => unreachable!("filtered above"),
                     })
                     .collect())

@@ -144,14 +144,13 @@ pub fn stream_once(
     context: LlmContext,
     options: StreamRequestOptions,
 ) -> anyhow::Result<Box<dyn ModelStream>> {
-    // Typed field-by-field conversion: one pass over the context, no
-    // `serde_json::Value` trees, and no silent dropping of a message whose
-    // JSON shape did not round-trip.
-    let messages: Vec<uh_types::ai::Message> = context.messages.iter().map(Into::into).collect();
+    // `convert_to_llm` already produced the wire messages: move them straight
+    // through. The only remaining conversions are the tools, which the loop
+    // still hands over in its own definition type.
     let tools: Vec<uh_types::ai::Tool> = context.tools.iter().map(Into::into).collect();
     let ai_context = uh_types::ai::Context {
         system_prompt: context.system_prompt,
-        messages,
+        messages: context.messages,
         tools: Some(tools),
     };
     // The turn's abort signal reaches the transport (TS passes the run's

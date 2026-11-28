@@ -6,9 +6,16 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use uh_agent::stream::{event_stream, LlmContext};
-use uh_agent::types::{
-    AgentMessage, AssistantContent, Message, TextContent, UsageCost, UserContent, UserMessage,
-};
+use uh_agent::types::{AgentMessage, AssistantContent, TextContent, UsageCost};
+
+/// A wire-level user message of the shape `convert_to_llm` now produces.
+fn ai_user(text: &str) -> uh_types::ai::Message {
+    uh_types::ai::Message::User(uh_types::ai::UserMessage {
+        content: uh_types::ai::UserContent::Text(text.to_string()),
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    })
+}
 
 /// Tests that touch the `UNHARNESSED_REQUEST_TIMING` env serialize on this lock:
 /// the process env is global across parallel test threads.
@@ -196,10 +203,7 @@ async fn run_timed_request(
         Arc::clone(&wiring),
         Arc::new(|_messages: Vec<AgentMessage>| {
             Box::pin(async move {
-                Ok(vec![Message::User(UserMessage {
-                    content: UserContent::Text("hello".to_string()),
-                    timestamp: 0,
-                })])
+                Ok(vec![ai_user("hello")])
             })
         }),
     );
@@ -460,10 +464,7 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
         Arc::clone(&wiring),
         Arc::new(|_messages: Vec<AgentMessage>| {
             Box::pin(async move {
-                Ok(vec![Message::User(UserMessage {
-                    content: UserContent::Text("hello".to_string()),
-                    timestamp: 0,
-                })])
+                Ok(vec![ai_user("hello")])
             })
         }),
     );
@@ -473,10 +474,7 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
     // same wrapped stream seam.
     let side_context = LlmContext {
         system_prompt: None,
-        messages: vec![Message::User(UserMessage {
-            content: UserContent::Text("meanwhile".to_string()),
-            timestamp: 0,
-        })],
+        messages: vec![ai_user("meanwhile")],
         tools: Vec::new(),
     };
     drain(

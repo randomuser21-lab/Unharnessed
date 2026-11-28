@@ -419,12 +419,40 @@ fn session_llm_row_to_loop(message: &AgentMessage) -> Option<uh_agent::types::Me
     serde_json::from_value(serde_json::to_value(message).ok()?).ok()
 }
 
+/// The loop-boundary conversion that produces the shared AI wire messages
+/// directly, so the provider can move them into the request without a second
+/// per-message pass. Standard rows convert by reference; custom rows keep the
+/// exact session-wire rules of [`loop_convert_to_llm`] and are converted only
+/// after those rules have produced a loop message.
+#[must_use]
+pub fn loop_convert_to_llm_ai(
+    messages: Vec<uh_agent::types::AgentMessage>,
+) -> Vec<uh_types::ai::Message> {
+    let mut out = Vec::new();
+    for message in messages {
+        match message {
+            uh_agent::types::AgentMessage::Standard(message) => out.push((&message).into()),
+            uh_agent::types::AgentMessage::Custom(ref custom) => {
+                let Some(session_message) = custom_message_to_session(custom) else {
+                    continue;
+                };
+                for converted in convert_to_llm(std::slice::from_ref(&session_message)) {
+                    if let Some(message) = session_llm_row_to_loop(&converted) {
+                        out.push((&message).into());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The `ConvertToLlmFn` handed to the uh-agent loop: infallible by contract
 /// (a failed wire round-trip drops the row, mirroring the TS default arm).
 #[must_use]
 pub fn engine_convert_to_llm() -> uh_agent::agent_loop::ConvertToLlmFn {
     std::sync::Arc::new(|messages: Vec<uh_agent::types::AgentMessage>| {
-        Box::pin(async move { Ok(loop_convert_to_llm(messages)) })
+        Box::pin(async move { Ok(loop_convert_to_llm_ai(messages)) })
     })
 }
 

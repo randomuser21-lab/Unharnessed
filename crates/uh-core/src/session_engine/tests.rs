@@ -158,17 +158,17 @@ async fn wired_session(provider: Arc<ScriptedProvider>) -> (AgentSession, tempfi
     (session, tmp)
 }
 
-fn user_text(message: &uh_agent::types::Message) -> String {
-    let uh_agent::types::Message::User(user) = message else {
+fn user_text(message: &uh_types::ai::Message) -> String {
+    let uh_types::ai::Message::User(user) = message else {
         panic!("expected user message");
     };
     match &user.content {
-        uh_agent::types::UserContent::Text(text) => text.clone(),
-        uh_agent::types::UserContent::Parts(parts) => parts
+        uh_types::ai::UserContent::Text(text) => text.clone(),
+        uh_types::ai::UserContent::Blocks(blocks) => blocks
             .iter()
-            .filter_map(|part| match part {
-                uh_agent::types::UserPart::Text(text) => Some(text.text.clone()),
-                uh_agent::types::UserPart::Image(_) => None,
+            .filter_map(|block| match block {
+                uh_types::ai::UserContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
             })
             .collect::<Vec<_>>()
             .join(" "),
@@ -210,7 +210,7 @@ async fn prompt_injected_message_persists_one_custom_row() {
     let user_texts: Vec<String> = calls[0]
         .messages
         .iter()
-        .filter(|message| matches!(message, uh_agent::types::Message::User(_)))
+        .filter(|message| matches!(message, uh_types::ai::Message::User(_)))
         .map(user_text)
         .collect();
     assert_eq!(user_texts.len(), 1, "the notice alone: {calls:?}");
