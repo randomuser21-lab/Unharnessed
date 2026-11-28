@@ -236,15 +236,33 @@ class _BoundedBuffer:
         with self._lock:
             return len(self._head) + self._tail_size
 
-    def text(self) -> str:
-        with self._lock:
-            head = bytes(self._head)
-            tail = b"".join(self._tail)
-            dropped = self._dropped
+    def _render(self) -> str:
+        head = bytes(self._head)
+        tail = b"".join(self._tail)
+        dropped = self._dropped
         if not dropped:
             return (head + tail).decode("utf-8", errors="replace")
         marker = f"\n... [{dropped} bytes dropped] ...\n"
         return head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
+
+    def text(self) -> str:
+        with self._lock:
+            return self._render()
+
+    def take_text(self) -> str:
+        """Render the buffered text and release its byte storage.
+
+        Used at finalize: the result owns the text from then on, so keeping a
+        second 2 MiB copy per retained handle is wasted RSS. The (now empty)
+        buffer object stays alive for any output that arrives after finalize.
+        """
+        with self._lock:
+            text = self._render()
+            self._head = bytearray()
+            self._tail.clear()
+            self._tail_size = 0
+            self._dropped = 0
+            return text
 
 
 class BashHandle:
@@ -411,15 +429,29 @@ class BashHandle:
         self._released = True
         return not self._reaped
 
+    def _text(self) -> str:
+        """Full captured text: the result snapshot plus any post-finalize bytes.
+
+        At finalize the buffer hands its bytes to `_result.output`, so the
+        common finished-handle path returns the result's string outright.
+        Late output (a background child keeping the pipe open past the status)
+        still accumulates in the emptied buffer and is appended here.
+        """
+        late = self._buffer.text()
+        result = self._result
+        if result is None:
+            return late
+        return result.output if not late else result.output + late
+
     def output(self) -> str:
         self._released = True
         self._note_result_consumed()
-        return self._buffer.text()
+        return self._text()
 
     def tail(self, n: int = 50) -> str:
         self._released = True
         self._note_result_consumed()
-        return "\n".join(self._buffer.text().splitlines()[-n:])
+        return "\n".join(self._text().splitlines()[-n:])
 
     def poll(self) -> BashResult | None:
         self._released = True
@@ -531,7 +563,10 @@ class BashHandle:
             if marker_at >= 0:
                 self._buffer.write(data[:marker_at])
                 self._completion_pending = b""
-                self._completion_output = self._buffer.text()
+                # Hand the pre-marker bytes to the completion snapshot and free
+                # the buffer's copy right here; only post-marker bytes (usually
+                # none) remain buffered for handle.output()/tail().
+                self._completion_output = self._buffer.take_text()
                 self._completion_terminal.set()
                 self._buffer.write(data[marker_at + len(marker) :])
                 return
@@ -701,11 +736,19 @@ class BashHandle:
         with self._callback_lock:
             if self._done.is_set():
                 return
+            # Without a completion snapshot the buffer still owns the full
+            # text: hand it to the result and drop the byte copy. With a
+            # snapshot the buffer was already drained at the marker and only
+            # holds post-marker output, which stays reachable via _text().
+            if output is None:
+                output = self._buffer.take_text()
             self._result = BashResult(
                 exit_code=exit_code,
-                output=self._buffer.text() if output is None else output,
+                output=output,
                 duration=time.monotonic() - self._started,
             )
+            self._completion_output = None
+            self._completion_pending = b""
             self._done.set()
             callbacks = self._callbacks
             self._callbacks = []
@@ -1393,7 +1436,7 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
         if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 200:
             raise ValueError("lines must be an integer between 1 and 200")
         # Each retained buffer is bounded, and the response has a further byte cap.
-        tail = "\n".join(handle._buffer.text().splitlines()[-lines:])
+        tail = "\n".join(handle._text().splitlines()[-lines:])
         payload = tail.encode("utf-8")[-16_384:].decode("utf-8", errors="replace")
         # json escaping can expand one character to six bytes, so a
         # byte-slice of the decoded text cannot bound the serialized size
