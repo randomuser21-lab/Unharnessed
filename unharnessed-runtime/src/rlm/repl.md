@@ -79,8 +79,10 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
   callback or thread a cell started may still change the namespace, so the
   host must not reuse this snapshot later); a restore `done` adds `restored`,
   `failed`; a `list_names` `done` adds `names`; a failed snapshot/restore adds
-  `reason`. Bash activity `done` carries `activities` (list), `tail` (tail),
-  or `killed` (kill); `status:"error"` with `reason` on unknown IDs.
+  `reason`. An `execute` `done` also carries an optional `resource` object when
+  `UH_RESOURCE_STATS=1` (see the `Resource stats` section below). Bash activity
+  `done` carries `activities` (list), `tail` (tail) or `killed` (kill);
+  `status:"error"` with `reason` on unknown IDs.
   The daemon advertises `kernel_bash_activity`; clients poll `list_kernel_bash`
   for updates (no push events). Each row contains opaque `id`, `command`,
   `pid`, `durationMs`, and `status` (`running` or `finished`). Finished rows
@@ -96,6 +98,18 @@ with a marker byte sequence awaited in the pumps, so every byte the cell wrote
 synchronously — including direct fd writes — precedes its `done`. Ordering
 between a cell's Python-level writes and its raw fd writes is not guaranteed
 (two channels).
+
+## Resource stats (opt-in)
+
+`UH_RESOURCE_STATS=1` enables dependency-free resource sampling. It is opt-in,
+off by default, and a no-op when unset. On the kernel side, an `execute` `done`
+may then include a `resource` object with `rss_peak_kib` (peak resident set
+size, KiB), `cpu_self_s` (user + system CPU time in the REPL process) and
+`cpu_children_s` (the same for its child processes). The host relays that block
+to stderr (`UH_RESOURCE kernel ...`) but otherwise ignores it. On the host side,
+RSS and cumulative CPU ticks are sampled at run boundaries (`turn_start` /
+`turn_end`) to stderr (`UH_RESOURCE agent ...`) on Linux. These lines are
+diagnostic only: no protocol field or functional behavior depends on them.
 
 ## Execution
 
