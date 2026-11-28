@@ -2,8 +2,8 @@
 //!
 //! Implements the [`crate::stream::ModelStream`] protocol from a script of
 //! turns: each turn is a list of [`AssistantMessageEvent`] steps (with
-//! optional sleeps), a start-time failure, or a stall that resolves as an
-//! aborted stream when the abort signal fires. This mirrors how a real
+//! optional sleeps) or a stall that resolves as an aborted stream when the
+//! abort signal fires. This mirrors how a real
 //! provider behaves under abort (`proxy.ts` cancels the body read and emits a
 //! terminal `error` event with `stopReason: "aborted"`).
 //!
@@ -32,9 +32,6 @@ pub enum ScriptedTurn {
     /// Full event script; must end with a terminal `done`/`error` event
     /// (like a well-formed provider stream).
     Events(Vec<ScriptStep>),
-    /// The stream function call itself fails (violating the TS `StreamFn`
-    /// contract; exercises the loop's run-failure path).
-    FailStart(String),
     /// Emit the prelude, then stall until the abort signal fires, then emit a
     /// terminal `error` event with `stopReason: "aborted"` - how a provider
     /// stream behaves when the user aborts mid-stream.
@@ -113,11 +110,6 @@ impl ScriptedProvider {
         self.push_turn(ScriptedTurn::Stalled { prelude });
     }
 
-    /// Queue a start-time stream function failure.
-    pub fn push_fail_start_turn(&self, message: &str) {
-        self.push_turn(ScriptedTurn::FailStart(message.to_string()));
-    }
-
     /// Recorded LLM contexts (one per stream call).
     ///
     /// # Panics
@@ -144,7 +136,6 @@ impl ScriptedProvider {
                     anyhow::bail!("ScriptedProvider exhausted: no scripted turn available");
                 };
                 match turn {
-                    ScriptedTurn::FailStart(message) => Err(anyhow::anyhow!(message)),
                     ScriptedTurn::Events(steps) => Ok(Box::new(ScriptedStream::events(
                         provider.model.clone(),
                         steps,
