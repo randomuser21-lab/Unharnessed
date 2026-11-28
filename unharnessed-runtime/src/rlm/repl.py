@@ -67,7 +67,9 @@ _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} char
 # Oversized display and host_request payloads fail the cell instead of wedging host memory.
 _PAYLOAD_CAP = 16 * 1024 * 1024
 # Synthetic cell sources registered in linecache. Recent tracebacks keep their
-# source; sources for cells older than this may no longer be resolvable.
+# source; sources for cells older than this may no longer be resolvable. The
+# source is stored lazily and dropped when the cell finishes, so an error-free
+# cell retains no copy of its code.
 _CELL_LINECACHE_CAP = 256
 _cell_filenames: deque[str] = deque()
 
@@ -780,9 +782,55 @@ def _interrupt_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
     return {"event": "error", "id": cell_id, "ename": "KeyboardInterrupt", "evalue": "", "traceback": lines}
 
 
+class _LazyCellLines:
+    """Lazily split source for one synthetic cell, for `linecache` lookups.
+
+    A linecache entry keeps a line sequence at index 2. Holding the raw source
+    here instead of its split lines means a cell that never raises pays no
+    `splitlines` cost and retains no code once the next cell starts. Traceback
+    formatting is the reader: indexing the sequence materializes the lines
+    once, then drops the raw source.
+    """
+
+    __slots__ = ("_code", "_lines")
+
+    def __init__(self, code: str) -> None:
+        self._code: str | None = code
+        self._lines: list[str] | None = None
+
+    def release(self) -> None:
+        """Drop un-split source; lines already read by a traceback stay cached."""
+        self._code = None
+
+    def _materialize(self) -> list[str]:
+        if self._lines is None:
+            code = self._code
+            self._lines = code.splitlines(keepends=True) if code is not None else []
+            self._code = None
+        return self._lines
+
+    def __len__(self) -> int:
+        return len(self._materialize())
+
+    def __getitem__(self, index: int | slice) -> str | list[str]:
+        return self._materialize()[index]
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+
+# Source of the cell currently executing; released as the next cell starts.
+_active_cell_source: _LazyCellLines | None = None
+
+
 def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]:
     """Compile a cell; a trailing expression compiles separately in eval mode."""
-    linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+    global _active_cell_source
+    if _active_cell_source is not None:
+        _active_cell_source.release()
+    source = _LazyCellLines(code)
+    _active_cell_source = source
+    linecache.cache[filename] = (len(code), None, source, filename)
     _cell_filenames.append(filename)
     while len(_cell_filenames) > _CELL_LINECACHE_CAP:
         linecache.cache.pop(_cell_filenames.popleft(), None)
