@@ -1347,22 +1347,33 @@ def _restore_loaded(
     # Per name: the saved globals its functions carried that ns lacks.
     saved_backfill: dict[str, list[tuple[str, Any]]] = {}
     failed: list[dict[str, str]] = []
-    for name, blob in payload.items():
-        if name in _RESTORE_SKIP:
-            continue
-        saved_globals.clear()
+    for name in list(payload):
+        # Release each encoded record once it has been consumed: keeping every
+        # blob alive until the loop ends doubles restore peak RSS (encoded
+        # snapshot + decoded namespace). Iterate a saved key list so that
+        # popping preserves the snapshot's order: failed/backfill reporting
+        # and the backfill merge order depend on it (popitem() reverses it).
+        blob = payload.pop(name)
         try:
-            staged[name] = dill.loads(blob)
-        except Exception as err:  # noqa: BLE001 - revive every other name regardless
-            failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
-            continue
-        saved_backfill[name] = [
-            (dep_name, dep)
-            for fglobals in saved_globals
-            for dep_name, dep in fglobals.items()
-            # Snapshots never save _-prefixed or skip-listed names; backfill must not smuggle them past that policy.
-            if not (dep_name in ns or dep_name.startswith("_") or dep_name in _ALWAYS_SKIP or dep_name in _RESTORE_SKIP)
-        ]
+            if name in _RESTORE_SKIP:
+                continue
+            saved_globals.clear()
+            try:
+                staged[name] = dill.loads(blob)
+            except Exception as err:  # noqa: BLE001 - revive every other name regardless
+                failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
+                continue
+            saved_backfill[name] = [
+                (dep_name, dep)
+                for fglobals in saved_globals
+                for dep_name, dep in fglobals.items()
+                # Snapshots never save _-prefixed or skip-listed names; backfill must not smuggle them past that policy.
+                if not (dep_name in ns or dep_name.startswith("_") or dep_name in _ALWAYS_SKIP or dep_name in _RESTORE_SKIP)
+            ]
+        finally:
+            # Also drop the loop's own reference before the revive/apply phase,
+            # including on the skip and failed-load paths.
+            del blob
     # Revive every staged name before parking: a failure must never abort the
     # apply halfway and leave the namespace half old, half new.
     prepared: dict[str, Any] = {}
