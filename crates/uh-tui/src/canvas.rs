@@ -60,6 +60,18 @@ impl Canvas {
         }
     }
 
+    /// Make this an all-blank page of `width` by `height`, keeping the cells
+    /// already allocated when the size has not changed.
+    pub(crate) fn reset(&mut self, width: u16, height: u16) {
+        if (self.width, self.height) != (width, height) {
+            self.width = width;
+            self.height = height;
+            self.cells
+                .resize(usize::from(width) * usize::from(height), Cell::blank(BG));
+        }
+        self.cells.fill(Cell::blank(BG));
+    }
+
     fn at(&self, x: u16, y: u16) -> Option<usize> {
         (x < self.width && y < self.height)
             .then(|| usize::from(y) * usize::from(self.width) + usize::from(x))

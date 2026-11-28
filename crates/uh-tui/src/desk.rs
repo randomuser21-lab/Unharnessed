@@ -152,6 +152,8 @@ pub struct Desk {
     height: u16,
     /// The frame the terminal shows.
     shown: Option<Canvas>,
+    /// The page painted anew each frame, swapped with `shown` when it differs.
+    scratch: Canvas,
     /// What the last frame laid out, for the next.
     kept: Kept,
     depth: Depth,
@@ -182,6 +184,7 @@ impl Desk {
             pointer: None,
             height: 0,
             shown: None,
+            scratch: Canvas::new(0, 0),
             kept: Kept::default(),
             depth: Depth::detect(),
             revealing: None,
@@ -627,14 +630,19 @@ impl Desk {
         self.height = size.height;
         // Twice when the line under the pointer changed: it lifts in the same frame.
         for _ in 0..2 {
-            let mut canvas = Canvas::new(size.width, size.height);
-            self.screen = view::draw(&mut canvas, chat, &self.ui, now, &mut self.kept);
+            self.scratch.reset(size.width, size.height);
+            self.screen = view::draw(&mut self.scratch, chat, &self.ui, now, &mut self.kept);
             // Only a frame that differs from the last goes to the terminal, whole.
-            if self.shown.as_ref() != Some(&canvas) {
+            if self.shown.as_ref() != Some(&self.scratch) {
                 io::stdout().execute(BeginSynchronizedUpdate)?;
-                terminal.draw(|frame| canvas.render(frame.buffer_mut(), self.depth))?;
+                terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
                 io::stdout().execute(EndSynchronizedUpdate)?;
-                self.shown = Some(canvas);
+                // Keep the drawn page as what the terminal shows; the page it
+                // replaces becomes the scratch for the next frame, already sized.
+                let shown = self
+                    .shown
+                    .get_or_insert_with(|| Canvas::new(size.width, size.height));
+                std::mem::swap(&mut self.scratch, shown);
             }
             // The panel's rows left, or closed: it shows no further than its last.
             let most = self.screen.panel.map_or(0, |(_, most)| most);
