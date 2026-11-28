@@ -76,11 +76,6 @@ struct CatalogCost {
     cache_write: JsNumber,
 }
 
-#[derive(Debug, Deserialize)]
-struct CatalogEnvelope {
-    models: Vec<serde_json::Value>,
-}
-
 /// Parse a catalog payload against the strict schema.
 ///
 /// # Errors
@@ -88,7 +83,8 @@ struct CatalogEnvelope {
 /// Fails on an unsupported `schemaVersion` or payload shape, a `models`
 /// list that is empty or over the size limit, an invalid entry under
 /// [`InvalidEntries::Reject`], duplicate `(provider, id)` pairs, or when
-/// no entry survives validation.
+/// no entry survives validation. Unknown top-level keys are allowed
+/// (TS parity): only `schemaVersion` and the `models` array are read.
 pub fn parse_model_catalog(
     value: &serde_json::Value,
     policy: InvalidEntries,
@@ -109,12 +105,6 @@ pub fn parse_model_catalog(
     if models.is_empty() || models.len() > MAX_MODEL_CATALOG_MODELS {
         return Err("Invalid model catalog model count".into());
     }
-    // The envelope accepts only the declared keys (schemaVersion literal +
-    // the models array); unknown top-level keys are not rejected (TS parity).
-    let envelope: CatalogEnvelope = serde_json::from_value(value.clone())
-        .map_err(|_| "Invalid model catalog entry".to_string())?;
-    let _ = envelope.models.len();
-
     let mut parsed: Vec<Model> = Vec::with_capacity(models.len());
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for candidate in models {
