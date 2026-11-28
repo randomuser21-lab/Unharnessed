@@ -23,6 +23,7 @@ import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import host_request
 
@@ -31,6 +32,15 @@ __all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
 # Stored access tokens are treated as expired this many seconds early so a token
 # never dies mid-request. Mirrors the host's refresh buffer.
 _EXPIRY_SKEW_SECONDS = 30
+
+# A server that accepts the transport and then goes quiet must not wedge the
+# agent's Python cell. This bounds initialize/list_tools/call_tool on the
+# integration surface, mirroring mcp.py's startup/call deadlines.
+_SESSION_TIMEOUT = 60.0
+
+# Plaintext is only tolerable for a local server; a remote bearer must not be
+# handed to the network in the clear.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class NotEnabled(RuntimeError):
@@ -87,6 +97,33 @@ def _resolve_config_value(value: str) -> str:
     if not value or value.startswith("!"):
         return ""
     return (os.environ.get(value) or value).strip()
+
+
+def _bearer_headers(headers: dict[str, str], token: str) -> dict[str, str]:
+    """Return headers carrying exactly one Authorization: our own credential.
+
+    Configured headers are copied verbatim, but a differently-cased
+    ``authorization`` entry would otherwise travel alongside (and can shadow)
+    the real bearer.
+    """
+    cleaned = {
+        key: value
+        for key, value in headers.items()
+        if not (isinstance(key, str) and key.lower() == "authorization")
+    }
+    cleaned["Authorization"] = f"Bearer {token}"
+    return cleaned
+
+
+def _require_secure_url(url: str) -> None:
+    """Reject endpoints that would put a bearer on the wire in cleartext."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return
+    if scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS:
+        return
+    raise ValueError(f"MCP endpoint requires https:// (got {scheme or 'no'} scheme)")
 
 
 def _resolve_streamable_http():
@@ -210,10 +247,12 @@ class McpIntegration:
             raise ValueError(
                 f"{type(self).__name__} must set `url` or override `_open_session`"
             )
+        _require_secure_url(url)
         token = await self._resolve_token()
         transport = _resolve_streamable_http()
-        # Extra configured headers first, Authorization last so it always wins.
-        auth_header = {**extra_headers, "Authorization": f"Bearer {token}"}
+        # Strip every casing of a configured Authorization before attaching the
+        # real credential; duplicates on the wire let the wrong one win.
+        auth_header = _bearer_headers(extra_headers, token)
 
         # SDK signatures vary: some take headers=, others only http_client=.
         params = inspect.signature(transport).parameters
@@ -239,8 +278,11 @@ class McpIntegration:
             )
 
         read, write, *_ = await stack.enter_async_context(cm)
-        session = await stack.enter_async_context(ClientSession(read, write))
-        await session.initialize()
+        session = await stack.enter_async_context(
+            ClientSession(read, write, read_timeout_seconds=_SESSION_TIMEOUT)
+        )
+        async with asyncio.timeout(_SESSION_TIMEOUT):
+            await session.initialize()
         return session
 
     # -- tools --------------------------------------------------------------
@@ -258,7 +300,8 @@ class McpIntegration:
                 return
             async with AsyncExitStack() as stack:
                 session = await self._open_session(stack)
-                resp = await session.list_tools()
+                async with asyncio.timeout(_SESSION_TIMEOUT):
+                    resp = await session.list_tools()
                 tools: dict[str, Any] = {}
                 for t in resp.tools:
                     # mcp>=2 exposes the pydantic field input_schema; inputSchema is the wire alias.
@@ -280,8 +323,9 @@ class McpIntegration:
         idle sessions and token rotation at modest latency cost.
         """
         async with AsyncExitStack() as stack:
-            session = await self._open_session(stack)
-            result = await session.call_tool(tool, arguments or {})
+            async with asyncio.timeout(_SESSION_TIMEOUT):
+                session = await self._open_session(stack)
+                result = await session.call_tool(tool, arguments or {})
         return _parse_result(result)
 
     def __getattr__(self, name: str):

@@ -25,13 +25,13 @@ import os
 import re
 import threading
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from . import host_request
-from .mcp_base import McpToolError
+from .mcp_base import McpToolError, _bearer_headers, _require_secure_url
 
 __all__ = [
     "McpCredentialsUnavailable",
@@ -49,6 +49,10 @@ __all__ = [
 
 _DEFAULT_STARTUP_TIMEOUT = 20.0
 _DEFAULT_CALL_TIMEOUT = 60.0
+# Host-supplied timeouts must stay finite even when a config asks for days.
+_MAX_TIMEOUT_SECONDS = 300.0
+# Cross-loop dispatches need their own bound: the owner loop may be wedged.
+_DEFAULT_DISPATCH_TIMEOUT = _DEFAULT_CALL_TIMEOUT
 # Must stay strictly below the host's KERNEL_SHUTDOWN_TIMEOUT_MS (5s) kill deadline.
 _SHUTDOWN_TIMEOUT = 2.5
 _T = TypeVar("_T")
@@ -64,6 +68,11 @@ _MAX_TOOL_PAGES = 25
 _DEFAULT_TOOL_SEARCH_LIMIT = 20
 _MAX_TOOL_SEARCH_LIMIT = 50
 _MAX_TOOL_SEARCH_SERVERS = 8
+# The host's connections view must not open an unbounded number of MCP
+# connections (sockets, threads, stdio subprocesses) from one request.
+_MAX_STATUS_SERVERS = 8
+_STATUS_TIMEOUT_CAP_SECONDS = _DEFAULT_CALL_TIMEOUT
+_STATUS_OVERALL_TIMEOUT = _DEFAULT_CALL_TIMEOUT * 2
 # Defensive only: the host must already whitelist safe metadata in inventory
 # entries. Never applied to live tool schemas or results — argument names there
 # are server-defined and legitimately credential-like.
@@ -269,6 +278,7 @@ class _Generation:
         url = self.config.get("url")
         if not isinstance(url, str) or not url:
             raise ValueError(f"MCP server '{self.server}' requires a URL")
+        _require_secure_url(url)
         headers = await _headers(self.server, self.config)
         transport = _resolve_streamable_http()
         # SDK signatures vary: some take headers=, others only http_client=.
@@ -497,12 +507,12 @@ class _Registry:
 
     async def call(self, server: str, tool: str, arguments: dict[str, Any]) -> Any:
         async def operation() -> Any:
-            self._accepting_work()
-            _validate_name(server, "server")
-            lock = self._locks.setdefault(server, asyncio.Lock())
-            async with lock:
-                generation = await self._get_locked(server)
-                return await generation.call(tool, arguments)
+            # _get owns the per-server lock only for config/generation setup.
+            # Holding it across a (possibly minute-long) tool call would queue
+            # list_tools/describe_tool/search_tools/reload behind it and make a
+            # healthy server look timed out in the host's connections view.
+            generation = await self._get(server)
+            return await generation.call(tool, arguments)
 
         return await self._tracked(operation)
 
@@ -554,7 +564,7 @@ _registry = _Registry()
 
 
 async def _dispatch(
-    operation: Callable[[], Awaitable[_T]], *, timeout: float | None = None
+    operation: Callable[[], Awaitable[_T]], *, timeout: float | None = _DEFAULT_DISPATCH_TIMEOUT
 ) -> _T:
     current = asyncio.get_running_loop()
     owner = _registry.bind_owner()
@@ -563,22 +573,56 @@ async def _dispatch(
     if owner.is_closed() or not owner.is_running():
         raise RuntimeError("MCP owner loop is unavailable")
 
-    coroutine = operation()
+    owner_task: asyncio.Task[Any] | None = None
+
+    async def runner() -> _T:
+        nonlocal owner_task
+        owner_task = asyncio.current_task()
+        return await operation()
+
+    coroutine = runner()
     try:
         submitted = asyncio.run_coroutine_threadsafe(coroutine, owner)
     except BaseException:
         coroutine.close()
         raise RuntimeError("Could not schedule work on the MCP owner loop") from None
     wrapped = asyncio.wrap_future(submitted)
-    try:
-        done, _ = await asyncio.wait({wrapped}, timeout=timeout)
+
+    async def wait_for_owner() -> _T:
+        # No timeout kwarg on asyncio.wait: the owner's own deadlines remain the
+        # primary bound for in-loop callers. The enclosing asyncio.timeout is
+        # the cross-loop backstop for a wedged owner loop.
+        done, _ = await asyncio.wait({wrapped})
         if not done:
-            submitted.cancel()
             raise RuntimeError("Timed out waiting for the MCP owner loop")
         return await wrapped
+
+    try:
+        async with nullcontext() if timeout is None else asyncio.timeout(timeout):
+            return await wait_for_owner()
+    except TimeoutError:
+        _cancel_owner_work(owner, owner_task, submitted)
+        raise RuntimeError("Timed out waiting for the MCP owner loop") from None
     finally:
         if not wrapped.done():
             wrapped.cancel()
+            # External cancellation of the caller must not leave orphaned work
+            # running on the owner loop either.
+            _cancel_owner_work(owner, owner_task, submitted)
+
+
+def _cancel_owner_work(
+    owner: asyncio.AbstractEventLoop,
+    owner_task: asyncio.Task[Any] | None,
+    submitted: asyncio.Future[Any],
+) -> None:
+    """Cancelling the cross-loop future alone can leave the owner task running."""
+    submitted.cancel()
+    if owner_task is not None and not owner_task.done() and not owner.is_closed():
+        try:
+            owner.call_soon_threadsafe(owner_task.cancel)
+        except RuntimeError:  # owner loop closed between the check and the call
+            pass
 
 
 async def list_tools(server: str) -> list[dict[str, Any]]:
@@ -588,26 +632,42 @@ async def list_tools(server: str) -> list[dict[str, Any]]:
 async def status(servers: list[str], timeout_ms: float) -> list[dict[str, Any]]:
     """Per-server tool listing for the host's MCP connections view.
 
-    Each requested server is listed concurrently, bounded by `timeout_ms`
-    per server; a server that fails or times out reports its error instead
-    of failing the whole request. Opening a not-yet-connected server is
-    intended: the view exists to show what each connection offers.
+    Servers are listed with bounded concurrency (and a bounded per-server and
+    overall deadline); a server that fails or times out reports a redacted,
+    fixed error instead of failing the whole request. Opening a
+    not-yet-connected server is intended: the view exists to show what each
+    connection offers.
     """
-    timeout = max(timeout_ms, 1.0) / 1000.0
+    timeout = min(max(timeout_ms, 1.0), _STATUS_TIMEOUT_CAP_SECONDS * 1000) / 1000.0
+    loop = asyncio.get_running_loop()
+    overall_deadline = loop.time() + _STATUS_OVERALL_TIMEOUT
+    capacity = asyncio.Semaphore(_MAX_STATUS_SERVERS)
 
     async def _one(server: str) -> dict[str, Any]:
-        try:
-            tools = await asyncio.wait_for(list_tools(server), timeout=timeout)
-        except BaseException as exc:  # noqa: BLE001 - one broken server reports alone
-            return {"server": server, "tools": None, "error": f"{type(exc).__name__}: {exc}"}
-        return {
-            "server": server,
-            "tools": [
-                {"name": tool.get("name"), "description": tool.get("description") or ""}
-                for tool in tools
-            ],
-            "error": None,
-        }
+        async with capacity:
+            budget = min(timeout, overall_deadline - loop.time())
+            if budget <= 0:
+                # Queued behind earlier servers past the request deadline: do
+                # not open another connection just to report the timeout.
+                return {
+                    "server": server,
+                    "tools": None,
+                    "error": _bounded_error(TimeoutError()),
+                }
+            try:
+                tools = await asyncio.wait_for(list_tools(server), budget)
+            except Exception as exc:  # noqa: BLE001 - one broken server reports alone
+                # CancelledError is deliberately not caught: cancellation of
+                # the whole status request must propagate to its caller.
+                return {"server": server, "tools": None, "error": _bounded_error(exc)}
+            return {
+                "server": server,
+                "tools": [
+                    {"name": tool.get("name"), "description": tool.get("description") or ""}
+                    for tool in tools
+                ],
+                "error": None,
+            }
 
     results = await asyncio.gather(*(_one(server) for server in servers))
     return list(results)
@@ -893,6 +953,9 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
     raw = config.get("headers", {})
     if not isinstance(raw, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
         raise ValueError("MCP HTTP headers must contain strings")
+    url = config.get("url")
+    if isinstance(url, str) and url:
+        _require_secure_url(url)
     headers = dict(raw)
     if config.get("credentialSource") == "acp":
         return headers
@@ -900,15 +963,14 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
         token = _static_token(server, config)
         if not token:
             raise _credentials_unavailable(server)
-        headers["Authorization"] = f"Bearer {token}"
-        return headers
+        return _bearer_headers(headers, token)
     env_name = config.get("bearerTokenEnvVar")
     token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
     if config.get("oauth") is True and not token:
         cred = _bound_auth(f"mcp:{server}", config)
         token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
     if token:
-        headers["Authorization"] = f"Bearer {token}"
+        headers = _bearer_headers(headers, token)
     elif config.get("oauth") is True or env_name:
         raise _credentials_unavailable(server)
     return headers
@@ -999,7 +1061,10 @@ def _seconds(value: Any, default: float) -> float:
         return default
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise ValueError("MCP timeouts must be positive milliseconds")
-    return value / 1000
+    seconds = value / 1000
+    if seconds > _MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"MCP timeouts must be at most {_MAX_TIMEOUT_SECONDS:g} seconds")
+    return seconds
 
 
 def _strings(value: Any) -> bool:
