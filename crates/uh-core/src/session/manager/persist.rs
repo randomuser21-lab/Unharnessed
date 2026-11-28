@@ -178,5 +178,16 @@ pub(super) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
     }
-    crate::platform::rename_onto(&temp, path)
+    crate::platform::rename_onto(&temp, path)?;
+    // The rename itself is only durable once the parent directory entry is
+    // synced; without this the fsynced temp inode can be lost on a hard crash
+    // even though its bytes were flushed before the rename. Best effort: a
+    // filesystem that cannot sync a directory must not fail the rewrite.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }

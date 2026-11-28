@@ -62,14 +62,20 @@ impl Inner {
     /// Dispatch one typed request from kernel code to the registered handler
     /// and reply over the protocol. Unhandled requests answer with an error.
     pub(crate) fn start_host_request(self: &Arc<Self>, request_id: &str, data: Value) {
+        let inner = Arc::clone(self);
+        let request_id = request_id.to_string();
+        // Hold the guard from the dedup check through registration. A teardown
+        // taking `host_inflight` between the spawn and the push would drain a
+        // list without this task, run its handler past shutdown, and race its
+        // reply against the pipe teardown.
+        let mut g = lock(&self.guarded);
         {
-            let mut g = lock(&self.guarded);
             let (seen, order) = &mut g.handled_host_request_ids;
-            if seen.contains(request_id) {
+            if seen.contains(request_id.as_str()) {
                 return;
             }
-            seen.insert(request_id.to_string());
-            order.push_back(request_id.to_string());
+            seen.insert(request_id.clone());
+            order.push_back(request_id.clone());
             while seen.len() > MAX_HANDLED_HOST_REQUEST_IDS {
                 if let Some(oldest) = order.pop_front() {
                     seen.remove(&oldest);
@@ -78,8 +84,6 @@ impl Inner {
                 }
             }
         }
-        let inner = Arc::clone(self);
-        let request_id = request_id.to_string();
         let task = tokio::spawn(async move {
             let result = inner.handle_host_request(data).await;
             let reply = match &result {
@@ -115,7 +119,6 @@ impl Inner {
                 ));
             }
         });
-        let mut g = lock(&self.guarded);
         // Completed task handles are dropped so the inflight set stays bounded.
         g.host_inflight.retain(|handle| !handle.is_finished());
         g.host_inflight.push(task);

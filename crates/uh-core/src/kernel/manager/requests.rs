@@ -56,6 +56,18 @@ pub(crate) fn describe_failure(result: &ExecuteResult) -> String {
     result.stderr.trim_end().to_string()
 }
 
+/// Ends the abort watcher when `execute_inner` returns. Without this, a merged
+/// signal that is a clone of an un-fired caller signal (the caller-only case:
+/// no timeout signal to abort it on settle) leaves the watcher parked forever
+/// on `cancelled()`, leaking one task and one token clone per execution.
+struct AbortWatcherDone(AbortSignal);
+
+impl Drop for AbortWatcherDone {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl ReplKernelManager {
     /// Queue one protocol request (execute or state op) behind every other request.
     #[allow(clippy::too_many_lines)]
@@ -209,14 +221,21 @@ impl ReplKernelManager {
 
         // Abort watcher: interrupts the kernel out-of-band, then force-aborts
         // after the grace window if the runtime did not settle the cell.
+        // `watcher_done` ends it on every settle path (the guard drops with
+        // this function), so a caller-only signal that never fires cannot
+        // leave a task parked for the rest of the process's life.
+        let watcher_done = AbortSignal::new();
+        let _watcher_done_guard = AbortWatcherDone(watcher_done.clone());
         if let Some(signal) = execution.opts.signal.clone() {
-            // Weak on both sides: a never-fired signal leaves this watcher
-            // pending forever, and a strong manager would pin the kernel
-            // past the last manager's drop (the reader-retention class).
+            // Weak on both sides: a strong manager would pin the kernel past
+            // the last manager's drop (the reader-retention class).
             let inner = Arc::downgrade(&self.inner);
             let weak_exec = Arc::downgrade(&execution);
             tokio::spawn(async move {
-                signal.cancelled().await;
+                tokio::select! {
+                    () = signal.cancelled() => {}
+                    () = watcher_done.cancelled() => return,
+                }
                 let Some(execution) = weak_exec.upgrade() else {
                     return;
                 };
@@ -224,7 +243,10 @@ impl ReplKernelManager {
                     return;
                 };
                 let _ = inner.interrupt(Some(&execution.request_id)).await;
-                tokio::time::sleep(Duration::from_millis(KERNEL_ABORT_GRACE_MS)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(KERNEL_ABORT_GRACE_MS)) => {}
+                    () = watcher_done.cancelled() => return,
+                }
                 // The execution stays active until its done event arrives;
                 // clearing it early would let a new cell race the interrupted
                 // one (see busy-after-interrupt).
