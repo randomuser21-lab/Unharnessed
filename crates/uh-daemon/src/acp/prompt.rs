@@ -372,7 +372,7 @@ async fn run_prompt_turn(
         TurnStart::Wake(_) => false,
     };
     if !session_command {
-        let busy = mode.engine.session.agent().state().await.is_streaming;
+        let busy = mode.engine.session.agent().is_streaming().await;
         if !busy {
             session.run_pre_turn_compaction(&mode).await;
         }

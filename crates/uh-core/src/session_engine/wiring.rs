@@ -41,7 +41,7 @@ impl AgentSession {
         // guard leaves a mid-idle model switch alone, so the capture this
         // batch's decision reads is always the live session model, never
         // one from before a switch.
-        if !self.agent.state().await.is_streaming {
+        if !self.agent.is_streaming().await {
             (router.swap_target)(None);
             self.agent.set_model_override(None);
         }
@@ -50,8 +50,7 @@ impl AgentSession {
         // `output_reserve`'s read) rides the decision: a mid-run
         // `/effort` or model switch must not route with the build-time
         // level.
-        let live_level =
-            provider_adapter::model_thinking_level(self.agent.state().await.thinking_level);
+        let live_level = provider_adapter::model_thinking_level(self.agent.thinking_level().await);
         let route = (router.decide)(carries_images, live_level).map_err(anyhow::Error::msg)?;
         let Some(resolved) = route.as_ref() else {
             (router.swap_target)(None);

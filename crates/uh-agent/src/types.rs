@@ -602,9 +602,6 @@ pub struct ShouldStopAfterTurnContext {
     pub message: AssistantMessage,
     pub tool_results: Vec<ToolResultMessage>,
     pub context: Arc<AgentContext>,
-    /// Messages returned by this invocation; prompts include initial prompts,
-    /// continuations exclude prior context.
-    pub new_messages: Vec<AgentMessage>,
 }
 
 pub type GetContinuationMessagesContext = ShouldStopAfterTurnContext;

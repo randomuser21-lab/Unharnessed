@@ -53,8 +53,7 @@ impl AgentSession {
         &self,
         messages: &[uh_types::session::CustomMessage],
     ) -> anyhow::Result<PromptOutcome> {
-        let state = self.agent.state().await;
-        let busy = state.is_streaming;
+        let busy = self.agent.is_streaming().await;
         if busy {
             anyhow::bail!(
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
@@ -120,8 +119,7 @@ impl AgentSession {
             return Ok(PromptOutcome::SessionCommand(command));
         }
 
-        let state = self.agent.state().await;
-        let busy = state.is_streaming;
+        let busy = self.agent.is_streaming().await;
         if busy && options.streaming_behavior.is_none() {
             anyhow::bail!(
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
@@ -178,7 +176,7 @@ impl AgentSession {
                     ))
                     .await
                 {
-                    if !self.agent.state().await.is_streaming {
+                    if !self.agent.is_streaming().await {
                         if let Some(router) = self.image_model_router.as_ref() {
                             (router.swap_target)(None);
                             self.agent.set_model_override(None);
@@ -201,7 +199,7 @@ impl AgentSession {
                 // observe this race at all; the headless surfaces serialize
                 // prompt admissions (one ACP prompt turn per session, the
                 // print loop's sequential awaits) besides.
-                if !self.agent.state().await.is_streaming {
+                if !self.agent.is_streaming().await {
                     if let Some(router) = self.image_model_router.as_ref() {
                         (router.swap_target)(None);
                         self.agent.set_model_override(None);
@@ -233,9 +231,8 @@ impl AgentSession {
             anyhow::bail!("A command cannot join a running turn.");
         }
         if let (false, Some(router)) = (images.is_empty(), self.image_model_router.as_ref()) {
-            let level = super::provider_adapter::model_thinking_level(
-                self.agent.state().await.thinking_level,
-            );
+            let level =
+                super::provider_adapter::model_thinking_level(self.agent.thinking_level().await);
             if (router.decide)(true, level)
                 .map_err(anyhow::Error::msg)?
                 .is_some()

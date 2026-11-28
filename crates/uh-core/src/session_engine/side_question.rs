@@ -296,7 +296,7 @@ async fn run_attempts(
             AttemptOutcome::Aborted => break Ok(None),
             AttemptOutcome::Finished(turn) => match *turn {
                 None => {
-                    let error = side_agent.state().await.error_message.unwrap_or_else(|| {
+                    let error = side_agent.error_message().await.unwrap_or_else(|| {
                         "Side question produced no assistant message".to_string()
                     });
                     break Err(anyhow::anyhow!(error));

@@ -88,7 +88,7 @@ impl AgentSession {
                 let (Some(model), Some(agent)) = (model, agent.upgrade()) else {
                     return Ok(false);
                 };
-                let thinking_level = agent.state().await.thinking_level;
+                let thinking_level = agent.thinking_level().await;
                 let settings = *settings
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
