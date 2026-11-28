@@ -72,22 +72,6 @@ pub fn get_api_provider(api: &str) -> Option<Arc<dyn Provider>> {
         .map(|entry| entry.provider.clone())
 }
 
-/// All registered providers.
-///
-/// # Panics
-///
-/// Panics if the registry `RwLock` is poisoned (a thread panicked while
-/// holding it).
-#[must_use]
-pub fn get_api_providers() -> Vec<Arc<dyn Provider>> {
-    registry()
-        .read()
-        .unwrap()
-        .values()
-        .map(|entry| entry.provider.clone())
-        .collect()
-}
-
 /// Unregister providers installed with the given source id (extension teardown).
 ///
 /// # Panics
@@ -97,16 +81,6 @@ pub fn get_api_providers() -> Vec<Arc<dyn Provider>> {
 pub fn unregister_api_providers(source_id: &str) {
     let mut registry = registry().write().unwrap();
     registry.retain(|_, entry| entry.source_id.as_deref() != Some(source_id));
-}
-
-/// Remove all registered providers.
-///
-/// # Panics
-///
-/// Panics if the registry `RwLock` is poisoned (a thread panicked while
-/// holding it).
-pub fn clear_api_providers() {
-    registry().write().unwrap().clear();
 }
 
 /// Register the built-in providers (explicit Rust equivalent of the TS
@@ -143,53 +117,8 @@ pub fn register_builtin_api_providers() {
     }
 }
 
-/// Clear then re-register built-ins (test helper parity with `resetApiProviders`).
-pub fn reset_api_providers() {
-    clear_api_providers();
-    register_builtin_api_providers();
-}
-
 /// Ensure built-ins are present (idempotent; matches the TS import side effect).
 pub fn ensure_builtins() {
     static ENSURED: OnceLock<()> = OnceLock::new();
     ENSURED.get_or_init(register_builtin_api_providers);
-}
-
-/// Registry facade over the process-wide provider map: the type consumers
-/// hold and call (the free functions below remain for parity with the TS
-/// module surface).
-pub struct ProviderRegistry;
-
-impl ProviderRegistry {
-    /// Register (or replace) the provider for `provider.api()`.
-    pub fn register(&self, provider: Arc<dyn Provider>, source_id: Option<&str>) {
-        register_api_provider(provider, source_id);
-    }
-
-    /// Look up the provider for an api identifier.
-    #[must_use]
-    pub fn get(&self, api: &str) -> Option<Arc<dyn Provider>> {
-        get_api_provider(api)
-    }
-
-    /// All registered providers.
-    #[must_use]
-    pub fn all(&self) -> Vec<Arc<dyn Provider>> {
-        get_api_providers()
-    }
-
-    /// Unregister providers installed with the given source id.
-    pub fn unregister(&self, source_id: &str) {
-        unregister_api_providers(source_id);
-    }
-
-    /// Remove all registered providers.
-    pub fn clear(&self) {
-        clear_api_providers();
-    }
-
-    /// Clear then re-register built-ins.
-    pub fn reset(&self) {
-        reset_api_providers();
-    }
 }

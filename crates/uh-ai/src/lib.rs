@@ -8,7 +8,7 @@
 //! One owned area: providers, model registry, streaming. `uh-types` is the only
 //! dependency (one-way). Per-provider internals are `pub(crate)`; the public
 //! surface is the streaming facade ([`stream`]/[`complete`]/[`stream_simple`]/
-//! [`complete_simple`]), the [`Provider`] trait and [`ProviderRegistry`], the
+//! [`complete_simple`]), the [`Provider`] trait, the
 //! faux provider for tests/tooling, model helpers, env-key resolution, and the
 //! overflow / stream-failure / JSON-repair utilities consumed by the agent
 //! layer.
@@ -43,7 +43,7 @@ pub mod codex_debug {
     };
 }
 pub use providers::simple_options::{compaction_output_reserve, default_request_max_tokens};
-pub use registry::{Provider, ProviderRegistry};
+pub use registry::Provider;
 pub use stream::{complete, complete_simple, stream, stream_simple};
 
 // Cross-crate surface consumed by the agent layer (uh-ai owned).
