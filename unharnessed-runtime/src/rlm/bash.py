@@ -245,6 +245,50 @@ class _BoundedBuffer:
         marker = f"\n... [{dropped} bytes dropped] ...\n"
         return head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
 
+    def tail_text(self, n: int) -> str:
+        """Join the last ``n`` lines of ``text()`` without decoding the whole buffer.
+
+        ``_tail`` holds raw read chunks, so decoding a suffix that starts inside
+        a multi-byte UTF-8 character would change the text. Cutting immediately
+        after a literal newline (0x0A, never a UTF-8 continuation byte) is
+        always a character boundary. One extra newline is counted because
+        ``str.splitlines()`` does not produce a trailing empty line. Tails with
+        too few newlines — or with exotic line separators only — fall back to
+        the full decode, which keeps ``text()`` semantics exactly.
+        """
+        with self._lock:
+            needed = n + 1
+            found = 0
+            start_chunk = 0
+            start_offset = 0
+            chunks = list(self._tail)
+            for idx in range(len(chunks) - 1, -1, -1):
+                chunk = chunks[idx]
+                pos = len(chunk)
+                while pos > 0:
+                    pos = chunk.rfind(b"\n", 0, pos)
+                    if pos < 0:
+                        break
+                    found += 1
+                    if found >= needed:
+                        start_chunk = idx
+                        start_offset = pos + 1
+                        break
+                if found >= needed:
+                    break
+            if found < needed:
+                selected = None
+            else:
+                selected = chunks[start_chunk:]
+                if start_offset:
+                    selected[0] = chunks[start_chunk][start_offset:]
+        if selected is None:
+            return "\n".join(self.text().splitlines()[-n:])
+        lines = b"".join(selected).decode("utf-8", errors="replace").splitlines()
+        if len(lines) < n:
+            return "\n".join(self.text().splitlines()[-n:])
+        return "\n".join(lines[-n:])
+
     def text(self) -> str:
         with self._lock:
             return self._render()
@@ -451,6 +495,11 @@ class BashHandle:
     def tail(self, n: int = 50) -> str:
         self._released = True
         self._note_result_consumed()
+        # A finished handle's bytes were handed to `_result.output` by
+        # take_text(); only live handles still have their text in the buffer
+        # and can take the byte-suffix fast path.
+        if self._result is None:
+            return self._buffer.tail_text(n)
         return "\n".join(self._text().splitlines()[-n:])
 
     def poll(self) -> BashResult | None:
@@ -1425,27 +1474,48 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
         # until the response fits - finished rows drop before running ones,
         # so live processes never fall off the activity list while they
         # are still the ones the user can act on.
-        while len(json.dumps({"activities": rows})) > 16_384 and len(rows) > 1:
+        # json.dumps defaults to ensure_ascii=True and ", " / ": " separators,
+        # so each row's serialized length is known up front and dropping one
+        # removes exactly its length plus one ", " separator. This avoids a
+        # full re-dump of the shrinking frame on every eviction.
+        encoded_rows = [json.dumps(row) for row in rows]
+        frame_len = (
+            len('{"activities": [')
+            + sum(map(len, encoded_rows))
+            + 2 * (len(rows) - 1 if rows else 0)
+            + len("]}")
+        )
+        while frame_len > 16_384 and len(rows) > 1:
             victim = next(
                 (index for index, row in enumerate(rows) if row["status"] != "running"),
                 0,
             )
+            frame_len -= len(encoded_rows.pop(victim)) + 2
             rows.pop(victim)
         return {"activities": rows}
     if action == "tail":
         if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 200:
             raise ValueError("lines must be an integer between 1 and 200")
         # Each retained buffer is bounded, and the response has a further byte cap.
-        tail = "\n".join(handle._text().splitlines()[-lines:])
+        # Same split as BashHandle.tail(): live buffers use the byte-suffix
+        # fast path, finished handles read the result snapshot via _text().
+        if handle._result is None:
+            tail = handle._buffer.tail_text(lines)
+        else:
+            tail = "\n".join(handle._text().splitlines()[-lines:])
         payload = tail.encode("utf-8")[-16_384:].decode("utf-8", errors="replace")
         # json escaping can expand one character to six bytes, so a
         # byte-slice of the decoded text cannot bound the serialized size
         # alone. Trim the wrapped payload from the oldest end; the repl
         # handler enforces the same cap on the complete response frame.
-        while len(json.dumps({"tail": payload})) > 16_384:
-            excess = len(json.dumps({"tail": payload})) - 16_384
+        # Compute the serialized length once per step instead of dumping the
+        # same frame twice; the trim formula is unchanged.
+        frame_len = len(json.dumps({"tail": payload}))
+        while frame_len > 16_384:
+            excess = frame_len - 16_384
             keep = max(1, len(payload) - excess // 6 - 1)
             payload = payload[-keep:]
+            frame_len = len(json.dumps({"tail": payload}))
         return {"activityId": activity_id, "tail": payload}
     if action == "kill":
         if handle._reaped:

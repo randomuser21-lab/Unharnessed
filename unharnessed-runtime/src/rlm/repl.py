@@ -11,13 +11,13 @@ import ast
 import asyncio
 import codecs
 import contextvars
-import ctypes
 import inspect
 import io
 import json
 import linecache
 import os
 import platform
+import reprlib
 import signal
 import sys
 import tempfile
@@ -26,10 +26,26 @@ import time
 import traceback
 import types
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .bash import _kill_live_handles
+
+
+def __getattr__(name: str) -> Any:
+    """Expose `ctypes` lazily: the Windows-only watchdog needs it, POSIX does not.
+
+    Keeping the module attribute (rather than only a function-local import)
+    preserves the historical patch point used by the owner-watchdog tests.
+    """
+    if name == "ctypes":
+        import ctypes as _ctypes
+
+        globals()["ctypes"] = _ctypes
+        return _ctypes
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 PROTOCOL_VERSION = 3
 
@@ -50,6 +66,10 @@ _RESULT_TEXT_CAP = 1_048_576
 _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} characters ...]"
 # Oversized display and host_request payloads fail the cell instead of wedging host memory.
 _PAYLOAD_CAP = 16 * 1024 * 1024
+# Synthetic cell sources registered in linecache. Recent tracebacks keep their
+# source; sources for cells older than this may no longer be resolvable.
+_CELL_LINECACHE_CAP = 256
+_cell_filenames: deque[str] = deque()
 
 
 def _resource_fields() -> dict[str, Any]:
@@ -647,6 +667,62 @@ def _cap_text(text: str) -> str:
     return text
 
 
+def _min_repr_len(value: Any) -> int:
+    """A conservative lower bound on ``len(repr(value))``.
+
+    Unknown objects get 0: a user ``__repr__`` may return anything, including
+    an empty string, so they must never trigger the bounded-repr path.
+    """
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value)
+    kind = type(value)
+    if kind is int:
+        return 1
+    if kind is bool or value is None:
+        return 4
+    if kind in (list, tuple, set, frozenset, dict):
+        return 2
+    return 0
+
+
+def _needs_bounded_repr(value: Any) -> bool:
+    """True only when ``repr(value)`` provably exceeds the result-text cap.
+
+    The probe walks builtin containers once and accumulates *lower bounds* of
+    element repr lengths, never materializing the full repr. It stops at the
+    first lower bound over the cap, so short/medium values still take the exact
+    ``repr()`` path, and custom objects (whose repr can be anything) are never
+    touched.
+    """
+    kind = type(value)
+    if kind in (str, bytes, bytearray):
+        return len(value) > _RESULT_TEXT_CAP
+    if kind not in (list, tuple, set, frozenset, dict):
+        return False
+    total = 2  # outer brackets
+    if kind is dict:
+        for key, item in value.items():
+            total += _min_repr_len(key) + _min_repr_len(item) + 2  # ": " and ", "
+            if total > _RESULT_TEXT_CAP:
+                return True
+    else:
+        for item in value:
+            total += _min_repr_len(item) + 2  # ", "
+            if total > _RESULT_TEXT_CAP:
+                return True
+    return False
+
+
+def _bounded_repr(value: Any) -> str:
+    """Bounded stand-in for a provably oversized builtin container/string repr."""
+    limiter = reprlib.Repr()
+    limiter.maxstring = 256
+    limiter.maxother = 256
+    limiter.maxlist = limiter.maxtuple = limiter.maxset = limiter.maxfrozenset = 8
+    limiter.maxdict = 8
+    return limiter.repr(value) + _RESULT_TRUNCATION_MARKER
+
+
 def _cap_traceback_lines(lines: list[str]) -> list[str]:
     """Bound the aggregate, not just each entry: an exception chain can carry
     thousands of entries, and per-entry caps alone would still let one error
@@ -707,6 +783,9 @@ def _interrupt_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
 def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]:
     """Compile a cell; a trailing expression compiles separately in eval mode."""
     linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+    _cell_filenames.append(filename)
+    while len(_cell_filenames) > _CELL_LINECACHE_CAP:
+        linecache.cache.pop(_cell_filenames.popleft(), None)
     tree = ast.parse(code, filename)
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -783,7 +862,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if status == "ok" and has_trailing and value is not None:
                 try:
                     ns["_"] = value
-                    result_text = repr(value)
+                    result_text = _bounded_repr(value) if _needs_bounded_repr(value) else repr(value)
                 except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
                     status, error = "error", _error_event(cell_id, exc)
             if result_text is not None:
@@ -1783,6 +1862,10 @@ def _owner_alive_posix(owner: int, initial_ppid: int) -> bool:
 def _wait_owner_windows(owner: int) -> None:
     # Blocks until the owner exits. os.kill(pid, 0) on Windows TERMINATES the
     # target, so a SYNCHRONIZE handle wait is the only sound probe.
+    # Imported here so this module does not import ctypes eagerly. Note that
+    # rlm.bash -> _winjob still imports it on POSIX today.
+    import ctypes
+
     from ctypes import wintypes
 
     SYNCHRONIZE = 0x00100000
