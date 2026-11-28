@@ -345,6 +345,10 @@ impl SessionLease {
         {
             return;
         }
+        // Fold any rows appended since the last turn boundary into one fsync
+        // before giving up ownership: a clean close must not leave the
+        // session file's tail only in the page cache.
+        let _ = uh_core::session::window::sync_pending(&self.opened_path);
         let _ = uh_core::session::window::flush_cache(&self.opened_path);
         let _ = with_lease_guard(&self.directory, GuardWait::Fast, || {
             if let Ok(Some(owner)) = read_owner(&self.directory) {

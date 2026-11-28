@@ -141,6 +141,10 @@ impl Inner {
             g.start_generation += 1;
             g.state = KernelState::Starting;
         }
+        // A previous child's stderr reader leaves this latch set at its EOF.
+        // A fresh start needs a clean latch so `wait_for_ready` really drains
+        // the new child's final stderr tail when it dies before ready.
+        self.stderr_closed_flag.store(false, Ordering::SeqCst);
         // Tracked from the moment startup begins so cleanup can dispose a
         // kernel that is still booting.
         live_kernels::add(self);
@@ -349,11 +353,24 @@ impl Inner {
                                 buffered[scan_from..].iter().position(|&b| b == b'\n')
                             {
                                 let end = scan_from + rel;
-                                // An invalid-UTF-8 stream ends the reader, like
-                                // read_line's decode error did before.
                                 let Ok(trimmed) = std::str::from_utf8(&buffered[consumed..end])
                                 else {
-                                    return;
+                                    // Malformed framing is corruption, not EOF:
+                                    // take the same repair path as an oversized
+                                    // line instead of silently ending the reader
+                                    // (which strands the in-flight execution on
+                                    // a result frame that can never arrive).
+                                    poisoned = true;
+                                    buffered.clear();
+                                    consumed = 0;
+                                    let Some(inner) = inner.upgrade() else {
+                                        break;
+                                    };
+                                    inner.fail_protocol_frame(
+                                        generation,
+                                        "invalid UTF-8 in protocol line",
+                                    );
+                                    break;
                                 };
                                 consumed = end + 1;
                                 scan_from = consumed;
@@ -431,8 +448,13 @@ impl Inner {
                     }
                     // Both the natural EOF and the kill path end here; the ready
                     // handshake waits on this notification for the final tail.
-                    inner.stderr_closed_flag.store(true, Ordering::SeqCst);
-                    inner.stderr_closed.notify_waiters();
+                    // A superseded reader (old child killed for a respawn) must
+                    // not latch the flag for the new start: that would skip the
+                    // new child's own stderr drain in `wait_for_ready`.
+                    if !inner.start_stale(generation) {
+                        inner.stderr_closed_flag.store(true, Ordering::SeqCst);
+                        inner.stderr_closed.notify_waiters();
+                    }
                 }
             });
         }
