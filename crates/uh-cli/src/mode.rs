@@ -34,24 +34,6 @@ impl AppMode {
         }
     }
 
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AppMode::Interactive => "interactive",
-            AppMode::Print => "print",
-            AppMode::Json => "json",
-            AppMode::Acp => "acp",
-        }
-    }
-
-    /// The print output mode, mirroring `toPrintOutputMode`.
-    #[must_use]
-    pub fn print_output_mode(&self) -> Mode {
-        match self {
-            AppMode::Json => Mode::Json,
-            _ => Mode::Text,
-        }
-    }
 }
 
 /// A seeded persistent goal (`initialGoal` in the runtime config).
