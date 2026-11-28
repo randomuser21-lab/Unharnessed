@@ -128,6 +128,12 @@ struct AcpModeState {
     /// the trigger-consuming arms observe one another through it, so an
     /// arm never reads the pre-switch model mid-switch.
     config_queue: Arc<tokio::sync::Mutex<()>>,
+    /// Count of agent-end config refreshes still running. The turn's
+    /// terminal framing waits on this (not just the queue mutex): a refresh
+    /// task can be spawned but not yet have taken the mutex when the turn
+    /// settles, and waiting on the mutex alone would let its
+    /// `config_option_update` land after terminal quiescence.
+    config_refresh_pending: Arc<tokio::sync::watch::Sender<u64>>,
     agent_dir: Arc<PathBuf>,
     provider_target: ProviderTargetSlot,
     /// The service-tier preference (the fast-mode toggle, persisted as
@@ -214,6 +220,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     let service_tier =
         uh_core::settings::SettingsManager::create(&options.actual_cwd, &options.agent_dir)
             .get_default_service_tier();
+    let (config_refresh_pending, _) = tokio::sync::watch::channel(0u64);
     let mode = AcpModeState {
         engine: options.engine.clone(),
         actual_cwd: Arc::new(options.actual_cwd.clone()),
@@ -221,6 +228,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         model: Arc::new(Mutex::new(options.model.clone())),
         api_key: Arc::new(Mutex::new(options.api_key.clone())),
         config_queue: Arc::new(tokio::sync::Mutex::new(())),
+        config_refresh_pending: Arc::new(config_refresh_pending),
         agent_dir: Arc::new(options.agent_dir.clone()),
         provider_target: options.provider_target.clone(),
         service_tier: Arc::new(Mutex::new(service_tier)),

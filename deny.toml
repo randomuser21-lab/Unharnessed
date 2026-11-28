@@ -17,6 +17,10 @@ ignore = [
   # timing oracle exists. Reviewed 2026-09-17; drop rsa (uh-ai lane) or
   # re-triage when rsa publishes a fix.
   { id = "RUSTSEC-2023-0071", reason = "unpatched upstream; rsa is an unused uh-ai dep, no signing path executes it (reviewed 2026-09-17)" },
+  # unsafe-libyaml is archived upstream with no patch and no safe upgrade;
+  # serde_yaml reaches it only for skill frontmatter parsing (one call site).
+  # Re-triage if a safe drop-in parser replaces serde_yaml.
+  { id = "RUSTSEC-2024-0449", reason = "unmaintained upstream, no safe upgrade; only reached through serde_yaml for skill frontmatter parsing (reviewed 2026-11-28)" },
 ]
 
 [licenses]

@@ -767,6 +767,17 @@ async fn refresh_credentials(mode: &AcpModeState, current: &uh_types::ai::Model)
     *mode.api_key.lock().await = resolved.api_key;
 }
 
+/// Decrements the pending-refresh count even if a refresh unwinds, so a
+/// turn waiting for the count to reach zero can never hang on a panicked
+/// listener task.
+struct PendingRefresh(Arc<tokio::sync::watch::Sender<u64>>);
+
+impl Drop for PendingRefresh {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 /// Wire the picker refresh to the end of every agent run (the TS
 /// `agent_end` trigger): the refresh is fire-and-forget through the
 /// serialized queue, so the agent loop never waits on config work.
@@ -783,9 +794,16 @@ pub(super) async fn wire_config_refresh(
             let session = Arc::clone(&session);
             let config = Arc::clone(&config);
             let mode = mode.clone();
+            let pending = Arc::clone(&mode.config_refresh_pending);
             Box::pin(async move {
                 if matches!(event, uh_agent::types::AgentEvent::AgentEnd { .. }) {
+                    // Count the refresh before spawning it: the agent loop's
+                    // listener is awaited before the run returns, so the
+                    // turn's settlement sees every pending refresh and can
+                    // wait for its publication before terminal quiescence.
+                    pending.send_modify(|count| *count += 1);
                     tokio::spawn(async move {
+                        let _pending = PendingRefresh(pending);
                         let _guard = mode.config_queue.lock().await;
                         let _ = refresh_in_process_config(&session, &config, &mode).await;
                     });

@@ -421,8 +421,16 @@ async fn run_prompt_turn(
             match run_session_command_segment(&mode, &session, &command, &mut turn_failure).await {
                 Ok(ran) => ran_model_turn = ran,
                 Err(_) if session.cancel_requested() => {
-                    cancelled_before_start(&state, &session, id.as_ref(), &session_id, turn_id, tx)
-                        .await;
+                    cancelled_before_start(
+                        &state,
+                        &session,
+                        id.as_ref(),
+                        &session_id,
+                        turn_id,
+                        &mode.config_refresh_pending,
+                        tx,
+                    )
+                    .await;
                     return;
                 }
                 Err(error) => {
@@ -449,7 +457,16 @@ async fn run_prompt_turn(
             ran_model_turn = true;
         }
         Err(_) if session.cancel_requested() => {
-            cancelled_before_start(&state, &session, id.as_ref(), &session_id, turn_id, tx).await;
+            cancelled_before_start(
+                &state,
+                &session,
+                id.as_ref(),
+                &session_id,
+                turn_id,
+                &mode.config_refresh_pending,
+                tx,
+            )
+            .await;
             return;
         }
         Err(error) => {
@@ -668,6 +685,7 @@ async fn run_prompt_turn(
         id.as_ref(),
         &session_id,
         turn_id,
+        &mode.config_refresh_pending,
         turn_failure,
         autonomous_stop,
         tx,
@@ -683,9 +701,21 @@ async fn cancelled_before_start(
     id: Option<&Value>,
     session_id: &str,
     turn_id: u64,
+    config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     tx: producer::FrameSink,
 ) {
-    settle_turn(state, session, id, session_id, turn_id, None, None, tx).await;
+    settle_turn(
+        state,
+        session,
+        id,
+        session_id,
+        turn_id,
+        config_refresh_pending,
+        None,
+        None,
+        tx,
+    )
+    .await;
 }
 
 /// Execute one session command and publish its namespaced events:
@@ -857,6 +887,7 @@ async fn settle_turn(
     id: Option<&Value>,
     session_id: &str,
     turn_id: u64,
+    config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     turn_failure: Option<String>,
     autonomous_stop: Option<(
         uh_core::autonomous::AutonomousStopReason,
@@ -864,6 +895,14 @@ async fn settle_turn(
     )>,
     tx: producer::FrameSink,
 ) {
+    // The agent_end picker refresh is fire-and-forget. Wait for every
+    // refresh the run spawned before the turn's boundary/completion: a
+    // refresh landing after terminal quiescence would put a
+    // `config_option_update` after the turn's terminal frame. Counting the
+    // tasks (rather than locking the config queue) also covers a task that
+    // has been spawned but has not taken the mutex yet.
+    let mut refreshes = config_refresh_pending.subscribe();
+    let _ = refreshes.wait_for(|pending| *pending == 0).await;
     if session.cancel_requested() {
         // A cancellation before the response boundary resolves the request
         // with the protocol stop reason and no boundary frames.
