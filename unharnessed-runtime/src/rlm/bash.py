@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -73,9 +74,18 @@ _ASYNCIO_WRAPPER_CALLBACKS = {
 
 _live_handles: set["BashHandle"] = set()
 # Kernel-owned opaque IDs: retained results are bounded, never resolved by PID.
-_activity_handles: dict[str, "BashHandle"] = {}
+# The activity list needs only a row and a <=16 KiB tail from old handles, so it
+# holds them weakly plus a bounded snapshot. A handle the model still owns keeps
+# its full result (and output() semantics); one the model dropped is collectable
+# instead of pinning up to 2 MiB of result text per entry for 64 entries.
+_activity_handles: dict[str, "_ActivityEntry"] = {}
 _activity_order: deque[str] = deque()
 _ACTIVITY_HISTORY_CAP = 64
+# activity_request accepts lines=1..200; keep enough normalized tail lines to
+# reproduce the last-16-KiB payload for any of them. 32 KiB of text covers the
+# 16 KiB byte cap even for four-byte UTF-8 characters.
+_ACTIVITY_TAIL_LINES = 200
+_ACTIVITY_TAIL_SNAPSHOT_CHARS = 32 * 1024
 _live_lock = threading.Lock()
 _hook_installed = False
 _hook_lock = threading.Lock()
@@ -197,6 +207,35 @@ class BashResult:
     exit_code: int
     output: str
     duration: float
+
+
+@dataclass(frozen=True)
+class _ActivityEntry:
+    """Bounded activity record: weak handle plus the data list/tail need.
+
+    Live handles stay reachable through _live_handles, and finished handles the
+    model still owns stay reachable through the model. Only when neither does
+    the snapshot below serve activity_request, so output() never loses text for
+    a handle a caller can actually reach.
+    """
+
+    handle_ref: weakref.ReferenceType["BashHandle"]
+    command: str
+    pid: int
+    started_at: str
+    duration_ms: int
+    exit_code: int | None
+    background: bool
+    # A dropped handle's creating cell has necessarily finished by the time
+    # activity_request can see only the snapshot, so _is_background() would
+    # report true unless the handle was an owned one-shot. Keep that input.
+    owned: bool
+    killed: bool
+    reaped: bool
+    tail: str
+
+    def handle(self) -> "BashHandle | None":
+        return self.handle_ref()
 
 
 class _BoundedBuffer:
@@ -431,7 +470,22 @@ class BashHandle:
         self._released = False
         with _live_lock:
             _live_handles.add(self)
-            _activity_handles[self._activity_id] = self
+            # Live handles are also strongly held by _live_handles; the entry
+            # only needs a weak reference so a finished, dropped handle can be
+            # collected after reaping.
+            _activity_handles[self._activity_id] = _ActivityEntry(
+                handle_ref=weakref.ref(self),
+                command=self.command[:512],
+                pid=self._pid,
+                started_at=self._started_at,
+                duration_ms=0,
+                exit_code=None,
+                background=False,
+                owned=False,
+                killed=False,
+                reaped=False,
+                tail="",
+            )
         enrolled = _record_journal(self._pid, active=True)
         if not enrolled:
             # Fail closed: a configured journal that cannot enroll the pid must
@@ -698,6 +752,12 @@ class BashHandle:
             _record_journal(self._pid, active=False)
         with _live_lock:
             _live_handles.discard(self)
+            # Freeze the bounded activity record before the last strong
+            # reference can disappear. From here on activity_request serves a
+            # dropped handle from this snapshot; a handle the model still owns
+            # keeps its full result and is still used directly.
+            if self._activity_id in _activity_handles:
+                _activity_handles[self._activity_id] = self._activity_snapshot()
             _activity_order.append(self._activity_id)
             while len(_activity_order) > _ACTIVITY_HISTORY_CAP:
                 _activity_handles.pop(_activity_order.popleft(), None)
@@ -1113,6 +1173,30 @@ class BashHandle:
             self._background = self._released or cell_finished is None or cell_finished.is_set()
         return self._background
 
+    def _activity_snapshot(self) -> "_ActivityEntry":
+        """Bounded record for a reaped handle: row fields plus a tail that can
+        reproduce activity_request's payload for any lines=1..200."""
+        result = self._result
+        # _text() is exactly what activity_request reads for a finished handle,
+        # including any post-finalize bytes. Normalize through splitlines/join
+        # (like activity_request) and keep the newest 200 lines plus margin.
+        tail = "\n".join(self._text().splitlines()[-_ACTIVITY_TAIL_LINES:])
+        if len(tail) > _ACTIVITY_TAIL_SNAPSHOT_CHARS:
+            tail = tail[-_ACTIVITY_TAIL_SNAPSHOT_CHARS:]
+        return _ActivityEntry(
+            handle_ref=weakref.ref(self),
+            command=self.command[:512],
+            pid=self._pid,
+            started_at=self._started_at,
+            duration_ms=int((result.duration if result else time.monotonic() - self._started) * 1000),
+            exit_code=result.exit_code if result else None,
+            background=self._is_background(),
+            owned=self._owned,
+            killed=self._killed,
+            reaped=self._reaped,
+            tail=tail,
+        )
+
     def __repr__(self) -> str:
         state = f"exit_code={self._result.exit_code}" if self._result else "running"
         return f"<BashHandle pid={self._pid} {state} command={self.command!r}>"
@@ -1458,26 +1542,45 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
     """Inspect/stop only handles created by this kernel; called off the cell queue."""
     with _live_lock:
         if action in ("list", "kill_all"):
-            handles = list(_activity_handles.items())
+            entries = list(_activity_handles.items())
         else:
-            handle = _activity_handles.get(activity_id or "")
-            if handle is None:
+            entry = _activity_handles.get(activity_id or "")
+            if entry is None:
                 raise KeyError("Unknown kernel bash activity")
     if action == "list":
-        rows = [
-            {
-                "id": key,
-                "command": handle.command[:512],
-                "pid": handle._pid,
-                "startedAt": handle._started_at,
-                "durationMs": int((handle._result.duration if handle._result else time.monotonic() - handle._started) * 1000),
-                "status": "finished" if handle._reaped else "running",
-                "exitCode": handle._result.exit_code if handle._result else None,
-                "background": handle._is_background(),
-                "killed": handle._killed,
-            }
-            for key, handle in handles
-        ]
+        rows = []
+        for key, record in entries:
+            handle = record.handle()
+            if handle is not None:
+                rows.append(
+                    {
+                        "id": key,
+                        "command": handle.command[:512],
+                        "pid": handle._pid,
+                        "startedAt": handle._started_at,
+                        "durationMs": int((handle._result.duration if handle._result else time.monotonic() - handle._started) * 1000),
+                        "status": "finished" if handle._reaped else "running",
+                        "exitCode": handle._result.exit_code if handle._result else None,
+                        "background": handle._is_background(),
+                        "killed": handle._killed,
+                    }
+                )
+            else:
+                # A finished handle the model dropped: serve the same row from
+                # the bounded snapshot frozen at reap.
+                rows.append(
+                    {
+                        "id": key,
+                        "command": record.command,
+                        "pid": record.pid,
+                        "startedAt": record.started_at,
+                        "durationMs": record.duration_ms,
+                        "status": "finished" if record.reaped else "running",
+                        "exitCode": record.exit_code,
+                        "background": record.background or not record.owned,
+                        "killed": record.killed,
+                    }
+                )
         # The serialized list frame stays under the same 16 KiB cap as the
         # tail: long commands are truncated per row first, then rows drop
         # until the response fits - finished rows drop before running ones,
@@ -1507,11 +1610,17 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
             raise ValueError("lines must be an integer between 1 and 200")
         # Each retained buffer is bounded, and the response has a further byte cap.
         # Same split as BashHandle.tail(): live buffers use the byte-suffix
-        # fast path, finished handles read the result snapshot via _text().
-        if handle._result is None:
-            tail = handle._buffer.tail_text(lines)
+        # fast path, finished handles read the result snapshot via _text(). A
+        # dropped finished handle uses the bounded tail frozen at reap, which
+        # is the same normalized last-200-lines suffix _text() produced.
+        handle = entry.handle()
+        if handle is not None:
+            if handle._result is None:
+                tail = handle._buffer.tail_text(lines)
+            else:
+                tail = "\n".join(handle._text().splitlines()[-lines:])
         else:
-            tail = "\n".join(handle._text().splitlines()[-lines:])
+            tail = "\n".join(entry.tail.splitlines()[-lines:])
         payload = tail.encode("utf-8")[-16_384:].decode("utf-8", errors="replace")
         # json escaping can expand one character to six bytes, so a
         # byte-slice of the decoded text cannot bound the serialized size
@@ -1527,7 +1636,9 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
             frame_len = len(json.dumps({"tail": payload}))
         return {"activityId": activity_id, "tail": payload}
     if action == "kill":
-        if handle._reaped:
+        handle = entry.handle()
+        # A collected handle was already reaped: nothing left to stop.
+        if handle is None or handle._reaped:
             return {"activityId": activity_id, "killed": False}
         # The user's stop, not the agent's: the completion notice still goes out.
         handle._stop()
@@ -1535,7 +1646,11 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
     if action == "kill_all":
         # The host's cleanup once the work they served is over (a finished
         # goal): every command still running stops, without a notice.
-        running = [handle for _, handle in handles if not handle._reaped]
+        running = []
+        for _, record in entries:
+            handle = record.handle()
+            if handle is not None and not handle._reaped:
+                running.append(handle)
         for handle in running:
             handle.kill()
         return {"killed": len(running)}
