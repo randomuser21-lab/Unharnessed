@@ -65,5 +65,6 @@ pub mod session_engine;
 pub mod settings;
 pub mod skills;
 pub mod slash_command_args;
+pub mod todos;
 pub mod workspace_snapshot;
 pub use kernel::ReplKernelManager;

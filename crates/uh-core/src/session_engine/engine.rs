@@ -110,6 +110,9 @@ pub struct SessionEngine {
     /// host handlers reach, so `/goal` and `goal.complete()` in the kernel
     /// observe one state machine.
     pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
+    /// The same shared todo driver the kernel `todo.*` handlers reach, so
+    /// rewinds can adopt the plan of the branch they switch to.
+    pub todo_driver: std::sync::Arc<tokio::sync::Mutex<crate::todos::TodoDriver>>,
     /// The embedding's queued-goal-context purge (TS
     /// `_clearQueuedGoalContexts`): the session-command surfaces
     /// (`/goal` pause/clear/start) and the kernel's `goal.complete`
@@ -645,6 +648,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     turn_boundary.bind(super::turn_boundary::TurnBoundaryRuntime { model_info });
 
     let goal_driver = wiring.runtime.goal_driver().clone();
+    let todo_driver = wiring.runtime.todo_driver().clone();
     Ok(SessionEngine {
         session,
         skills: resources.skills,
@@ -654,6 +658,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         agents_files: resources.agents_files,
         system_prompt,
         goal_driver,
+        todo_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
         turn_boundary,
@@ -746,20 +751,23 @@ impl SessionEngine {
 
     /// Go back to `entry_id`, an entry on the current branch, while no
     /// turn runs: the conversation goes on from there, what came after
-    /// stays in the file on a branch of its own, and the goal state follows
-    /// the branch. The kernel keeps what it holds.
+    /// stays in the file on a branch of its own, and the goal and todo
+    /// state follow the branch. The kernel keeps what it holds.
     ///
     /// # Errors
     ///
     /// Returns an error when the full history cannot be read, or when
     /// `entry_id` is not on the current branch.
     pub async fn rewind_to(&self, entry_id: &str) -> anyhow::Result<()> {
-        // The driver-first lock order the goal arms use.
+        // The driver-first lock order the goal arms use, with todo ahead of
+        // goal to match the host-handler lock order (todo -> goal -> session).
+        let mut todo = self.todo_driver.lock().await;
         let mut driver = self.goal_driver.lock().await;
         self.session.rewind_to(entry_id).await?;
         let persistence = self.session.shared_persistence();
         let session = persistence.lock().await;
         driver.reload_from_branch(&session);
+        todo.reload_from_branch(&session);
         Ok(())
     }
 

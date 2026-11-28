@@ -171,6 +171,20 @@ impl SessionManager {
         })
     }
 
+    /// The branch's latest persisted todo list: the windowed snapshot's
+    /// hydrated value, else a newest-first scan over the active branch's
+    /// custom entries.
+    #[must_use]
+    pub fn active_todo_state(&self) -> Option<crate::todos::TodoState> {
+        if let Some(window) = &self.window {
+            return window.todo_state().cloned();
+        }
+        self.active_branch_entries()
+            .iter()
+            .rev()
+            .find_map(|entry| crate::todos::persisted_todo_state(entry))
+    }
+
     /// The branch's newest un-resumed quota park, reachable without
     /// hydration (TS `_restoreQuotaPark`'s scan, newest first): the
     /// loaded active branch entries first, then — for a windowed store —

@@ -270,6 +270,7 @@ impl WindowedSessionStore {
         let mut compaction_count = 0;
         let mut non_bootstrap = false;
         let mut goal = None;
+        let mut todo = None;
         // The Anthropic subscription warning's once-per-session-lifecycle
         // gate: set when the walk meets the marked-shown custom row (any
         // position on the active branch hydrates it, exactly like `goal`).
@@ -334,7 +335,11 @@ impl WindowedSessionStore {
                     (meta.kind.as_str(), meta.custom_type.as_deref()),
                     (
                         "custom",
-                        Some("provider_quota_park" | "provider_quota_resume")
+                        Some(
+                            "provider_quota_park"
+                                | "provider_quota_resume"
+                                | crate::todos::TODO_STATE_CUSTOM_TYPE
+                        )
                     )
                 ))
             {
@@ -441,6 +446,9 @@ impl WindowedSessionStore {
                     ) || (goal.is_none()
                         && meta.custom_type.as_deref()
                             == Some(crate::goals::GOAL_STATE_CUSTOM_TYPE))
+                        || (todo.is_none()
+                            && meta.custom_type.as_deref()
+                                == Some(crate::todos::TODO_STATE_CUSTOM_TYPE))
                         || (!anthropic_warning_shown
                             && meta.custom_type.as_deref()
                                 == Some(crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE))))
@@ -455,6 +463,9 @@ impl WindowedSessionStore {
             if on_path {
                 if goal.is_none() {
                     goal = entry.as_ref().and_then(valid_goal);
+                }
+                if todo.is_none() {
+                    todo = entry.as_ref().and_then(crate::todos::persisted_todo_state);
                 }
                 if !anthropic_warning_shown {
                     anthropic_warning_shown = entry.as_ref().is_some_and(valid_warning_shown);
@@ -542,6 +553,14 @@ impl WindowedSessionStore {
                 {
                     keep.insert(index);
                 }
+                // Only the newest todo row matters: keep one, not the whole
+                // mutation history, so compaction cannot bloat the metadata.
+                "custom"
+                    if value["customType"].as_str()
+                        == Some(crate::todos::TODO_STATE_CUSTOM_TYPE) =>
+                {
+                    latest.insert("custom:todo".to_owned(), index);
+                }
                 _ => {}
             }
         }
@@ -591,6 +610,7 @@ impl WindowedSessionStore {
             stats: older_path_stats.clone(),
             first_user: first_user_message.clone(),
             goal,
+            todo,
             anthropic_warning_shown,
             non_bootstrap,
         };
@@ -760,6 +780,11 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn goal_state(&self) -> Option<&crate::goals::GoalState> {
         self.snapshot.goal.as_ref()
+    }
+    /// The compacted branch's hydrated todo list (latest older-path row).
+    #[must_use]
+    pub fn todo_state(&self) -> Option<&crate::todos::TodoState> {
+        self.snapshot.todo.as_ref()
     }
     /// Whether the active branch already carries the Anthropic subscription
     /// warning's shown marker (the once-per-session-lifecycle gate's
@@ -990,6 +1015,9 @@ pub(super) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     }
     if let Some(goal) = valid_goal(entry) {
         snapshot.goal = Some(goal);
+    }
+    if let Some(todo) = crate::todos::persisted_todo_state(entry) {
+        snapshot.todo = Some(todo);
     }
     // A live append of the warning marker folds into the retained window's
     // snapshot the same way, so the sidecar the next reload serves stays
