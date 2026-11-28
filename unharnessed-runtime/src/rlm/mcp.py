@@ -181,11 +181,6 @@ class _Generation:
         self._diagnostic_private_values: tuple[str, ...] = ()
         self._close_requested = asyncio.Event()
         self._lifecycle: asyncio.Task[None] | None = None
-        # Discovery hands out isolated copies of each tool entry, but a
-        # server's schemas never change within a generation: deep-copy each
-        # distinct schema once (keyed by identity) instead of re-walking all
-        # of them on every tools/list call.
-        self._schema_copies: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
 
     @property
     def startup_timeout(self) -> float:
@@ -389,26 +384,6 @@ class _Generation:
 
         return await self.session.list_tools(params=PaginatedRequestParams(cursor=cursor))
 
-    def copy_tool(self, tool: dict[str, Any]) -> dict[str, Any]:
-        """An isolated copy of one cached tool entry for a discovery response.
-
-        The entry's own fields (``name``/``description``) are immutable in
-        practice, so the entry is copied shallowly; only ``inputSchema`` is
-        server-defined and legitimately nested, so it is the one value a caller
-        could mutate into the canonical inventory. Its deep copy is cached per
-        generation (schemas never change within one), which keeps the isolation
-        ``copy.deepcopy`` provided without re-copying every schema per call.
-        """
-        copied = dict(tool)
-        schema = copied.get("inputSchema")
-        if isinstance(schema, dict):
-            cached = self._schema_copies.get(id(schema))
-            if cached is None or cached[0] is not schema:
-                cached = (schema, copy.deepcopy(schema))
-                self._schema_copies[id(schema)] = cached
-            copied["inputSchema"] = cached[1]
-        return copied
-
     def allows(self, tool: str) -> bool:
         enabled = self.config.get("enabledTools")
         disabled = self.config.get("disabledTools")
@@ -514,9 +489,7 @@ class _Registry:
         async def operation() -> list[dict[str, Any]]:
             generation = await self._get(server)
             return [
-                generation.copy_tool(tool)
-                for name, tool in generation.tools.items()
-                if generation.allows(name)
+                copy.deepcopy(tool) for name, tool in generation.tools.items() if generation.allows(name)
             ]
 
         return await self._tracked(operation)
@@ -535,7 +508,7 @@ class _Registry:
                 raise KeyError(f"MCP server '{server}' has no tool '{tool}'")
             if not generation.allows(tool):
                 raise PermissionError(f"MCP tool '{tool}' is disabled for server '{server}'")
-            return generation.copy_tool(generation.tools[tool])
+            return copy.deepcopy(generation.tools[tool])
 
         return await self._tracked(operation)
 
