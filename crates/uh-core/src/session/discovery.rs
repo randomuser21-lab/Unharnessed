@@ -313,21 +313,7 @@ fn find_closest_session_id(
 /// Edit distance (`editDistance`), over char slices so multi-byte ids stay
 /// in-bounds.
 fn edit_distance(left: &[char], right: &[char]) -> usize {
-    let left_len = left.len();
-    let right_len = right.len();
-    let mut previous: Vec<usize> = (0..=right_len).collect();
-    for left_index in 1..=left_len {
-        let mut diagonal = previous[0];
-        previous[0] = left_index;
-        for right_index in 1..=right_len {
-            let above = previous[right_index];
-            previous[right_index] = (previous[right_index] + 1)
-                .min(previous[right_index - 1] + 1)
-                .min(diagonal + usize::from(left[left_index - 1] != right[right_index - 1]));
-            diagonal = above;
-        }
-    }
-    previous[right_len]
+    strsim::generic_levenshtein(&left.to_vec(), &right.to_vec())
 }
 
 #[cfg(test)]

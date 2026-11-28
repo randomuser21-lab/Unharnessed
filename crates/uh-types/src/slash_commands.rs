@@ -233,19 +233,7 @@ pub fn find_slash_command_suggestion<'a>(input: &str, candidates: &[&'a str]) ->
 
 /// Levenshtein edit distance (`slashCommandEditDistance`).
 fn slash_command_edit_distance(left: &str, right: &str) -> usize {
-    let left: Vec<char> = left.chars().collect();
-    let right: Vec<char> = right.chars().collect();
-    let mut previous: Vec<usize> = (0..=right.len()).collect();
-    let mut current = vec![0usize; right.len() + 1];
-    for i in 1..=left.len() {
-        current[0] = i;
-        for j in 1..=right.len() {
-            let substitution = previous[j - 1] + usize::from(left[i - 1] != right[j - 1]);
-            current[j] = (previous[j] + 1).min(current[j - 1] + 1).min(substitution);
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-    previous[right.len()]
+    strsim::levenshtein(left, right)
 }
 
 #[cfg(test)]
