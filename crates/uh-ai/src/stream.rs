@@ -1,7 +1,10 @@
 //! Public streaming facade.
 //! Ported from `packages/ai/src/stream.ts`.
 
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use crate::event_stream::AssistantMessageEventStream;
 use crate::providers::simple_options::default_request_max_tokens;
@@ -77,6 +80,128 @@ fn message_timestamp(message: &crate::types::Message) -> u64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Serialized-JSON char memo (S3)
+// ---------------------------------------------------------------------------
+//
+// Tool schemas (and tool-call arguments / opaque blocks) do not change
+// during a turn, but the estimator used to re-serialize them on every
+// request. The cache is keyed by a structural hash of the JSON, so a repeat
+// request pays only a hash walk. `chars().count()` is kept exactly — it is
+// the TS `String.length` parity the clamp depends on.
+
+const JSON_CHAR_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone, Copy)]
+struct JsonCharMemo {
+    chars: u64,
+    serializations: u64,
+}
+
+fn json_chars_cache() -> &'static Mutex<HashMap<u64, JsonCharMemo>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<u64, JsonCharMemo>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn memo_serializations(key: u64) -> u64 {
+    json_chars_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).map(|memo| memo.serializations))
+        .unwrap_or(0)
+}
+
+fn hash_number(number: &serde_json::Number, hasher: &mut DefaultHasher) {
+    if let Some(value) = number.as_i64() {
+        (0u8, value).hash(hasher);
+    } else if let Some(value) = number.as_u64() {
+        (1u8, value).hash(hasher);
+    } else {
+        (2u8, number.as_f64().unwrap_or(0.0).to_bits()).hash(hasher);
+    }
+}
+
+fn hash_json(value: &serde_json::Value, hasher: &mut DefaultHasher) {
+    match value {
+        serde_json::Value::Null => 0u8.hash(hasher),
+        serde_json::Value::Bool(value) => (1u8, value).hash(hasher),
+        serde_json::Value::Number(value) => {
+            2u8.hash(hasher);
+            hash_number(value, hasher);
+        }
+        serde_json::Value::String(value) => (3u8, value).hash(hasher),
+        serde_json::Value::Array(values) => {
+            (4u8, values.len()).hash(hasher);
+            for value in values {
+                hash_json(value, hasher);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            (5u8, values.len()).hash(hasher);
+            for (key, value) in values {
+                key.hash(hasher);
+                hash_json(value, hasher);
+            }
+        }
+    }
+}
+
+fn value_key(value: &serde_json::Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    10u8.hash(&mut hasher);
+    hash_json(value, &mut hasher);
+    hasher.finish()
+}
+
+fn arguments_key(arguments: &serde_json::Map<String, serde_json::Value>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    12u8.hash(&mut hasher);
+    arguments.len().hash(&mut hasher);
+    for (key, value) in arguments {
+        key.hash(&mut hasher);
+        hash_json(value, &mut hasher);
+    }
+    hasher.finish()
+}
+
+fn tool_key(tool: &crate::types::Tool) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    11u8.hash(&mut hasher);
+    tool.name.hash(&mut hasher);
+    tool.description.hash(&mut hasher);
+    hash_json(&tool.parameters, &mut hasher);
+    hasher.finish()
+}
+
+fn json_chars(
+    value: &impl serde::Serialize,
+    key: u64,
+    cache: &Mutex<HashMap<u64, JsonCharMemo>>,
+) -> u64 {
+    if let Some(chars) = cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).map(|memo| memo.chars))
+    {
+        return chars;
+    }
+    let chars = serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64);
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= JSON_CHAR_CACHE_LIMIT {
+            cache.clear();
+        }
+        let memo = cache.entry(key).or_insert(JsonCharMemo {
+            chars,
+            serializations: 0,
+        });
+        memo.chars = chars;
+        memo.serializations += 1;
+    }
+    chars
+}
+
 /// Chars/4 over the text the provider will serialize, images at 1,200
 /// tokens each.
 fn whole_request_tokens(context: &Context) -> u64 {
@@ -91,11 +216,9 @@ fn whole_request_tokens(context: &Context) -> u64 {
     // envelope on the wire (OpenAI-completions:
     // `{"type":"function","function":...}` plus flags like `strict`), so
     // every tool also counts the widest envelope's chars.
+    let cache = json_chars_cache();
     for tool in context.tools.iter().flatten() {
-        chars = chars.saturating_add(
-            serde_json::to_string(tool)
-                .map_or(0, |json| TOOL_ENVELOPE_CHARS + json.chars().count() as u64),
-        );
+        chars = chars.saturating_add(TOOL_ENVELOPE_CHARS + json_chars(tool, tool_key(tool), cache));
     }
     for message in &context.messages {
         chars = chars.saturating_add(message_chars(message));
@@ -119,8 +242,11 @@ fn message_chars(message: &crate::types::Message) -> u64 {
                 }
                 crate::types::AssistantContent::ToolCall(call) => {
                     call.name.chars().count() as u64
-                        + serde_json::to_string(&call.arguments)
-                            .map_or(0, |json| json.chars().count() as u64)
+                        + json_chars(
+                            &call.arguments,
+                            arguments_key(&call.arguments),
+                            json_chars_cache(),
+                        )
                 }
             })
             .sum(),
@@ -138,7 +264,7 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
             crate::types::UserOrToolContent::Text(text) => text.text.chars().count() as u64,
             crate::types::UserOrToolContent::Image(_) => 4_800,
             crate::types::UserOrToolContent::Raw(value) => {
-                serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64)
+                json_chars(value, value_key(value), json_chars_cache())
             }
         })
         .sum()
@@ -299,6 +425,41 @@ mod tests {
             estimated_input_tokens(&context),
             (3_000 + 48 + serialized.chars().count() as u64).div_ceil(4)
         );
+    }
+
+    /// S3 failure modes: (1) every request re-serializes an unchanged
+    /// schema; (2) a changed schema reuses the old size; (3) a cache key
+    /// collision mixes two different schemas. The cache counts the actual
+    /// serializations per schema key.
+    #[test]
+    fn an_unchanged_tool_schema_is_serialized_once_across_requests() {
+        let tool: crate::types::Tool = serde_json::from_value(json!({
+            "name": "memo-probe",
+            "description": "d".repeat(800),
+            "parameters": {"type": "object"}
+        }))
+        .expect("tool parses");
+        let key = tool_key(&tool);
+        let mut first_context = text_context(100);
+        first_context.tools = Some(vec![tool.clone()]);
+        let first = estimated_input_tokens(&first_context);
+        assert_eq!(memo_serializations(key), 1);
+        // A new request in the same turn builds a fresh Context with the
+        // same immutable tools.
+        let mut second_context = text_context(100);
+        second_context.tools = Some(vec![tool.clone()]);
+        assert_eq!(estimated_input_tokens(&second_context), first);
+        assert_eq!(memo_serializations(key), 1);
+        // A changed schema is a different key: its size is recomputed and
+        // the clamp estimate changes with it.
+        let mut changed = tool;
+        changed.description = "d".repeat(1_600);
+        let changed_key = tool_key(&changed);
+        let mut third_context = text_context(100);
+        third_context.tools = Some(vec![changed]);
+        assert!(estimated_input_tokens(&third_context) > first);
+        assert_eq!(memo_serializations(changed_key), 1);
+        assert_eq!(memo_serializations(key), 1);
     }
 
     #[test]
