@@ -283,24 +283,36 @@ async fn build_headless_engine_with(
 ) -> Result<HeadlessEngine, String> {
     let config = &options.config;
 
-    // Model registry: composed catalog + models.json with real auth.
-    let auth = uh_core::auth::AuthStorage::create(&config.agent_dir);
-    let mut registry =
-        uh_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
+    // Model registry: composed catalog + models.json with real auth. Auth
+    // resolution may refresh an expired subscription token (a thread join
+    // plus the cross-process refresh lock), so keep the whole blocking
+    // resolution off the async worker assembling the session.
+    let agent_dir = config.agent_dir.clone();
+    let cwd = config.cwd.clone();
+    let provider_flag = config.provider.clone();
+    let model_flag = config.model.clone();
+    let (model, resolved) = tokio::task::spawn_blocking(move || {
+        let auth = uh_core::auth::AuthStorage::create(&agent_dir);
+        let mut registry =
+            uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
+        registry.load_private_authorization_from_cache();
+        let settings = uh_core::settings::SettingsManager::create(&cwd, &agent_dir);
+        let model = select_model(
+            &mut registry,
+            provider_flag.as_deref(),
+            model_flag.as_deref(),
+            &settings,
+        )?;
+        // Resolve request auth once (single-shot mode): the merged headers
+        // ship on the request (the TS `getApiKeyAndHeaders` single-owner
+        // path; TS #2497 removed the provider-side team-header fallback, so
+        // the stored team / `PRIME_TEAM_ID` reach the wire through headers).
+        let resolved = registry.get_api_key_and_headers(&model, model.headers.as_ref());
+        Ok::<_, String>((model, resolved))
+    })
+    .await
+    .map_err(|error| format!("model resolution task failed: {error}"))??;
     let settings = uh_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
-    let model = select_model(
-        &mut registry,
-        config.provider.as_deref(),
-        config.model.as_deref(),
-        &settings,
-    )?;
-
-    // Resolve request auth once (single-shot mode): the merged headers
-    // ship on the request (the TS `getApiKeyAndHeaders` single-owner path;
-    // TS #2497 removed the provider-side team-header fallback, so the
-    // stored team / `PRIME_TEAM_ID` reach the wire through these headers).
-    let resolved = registry.get_api_key_and_headers(&model, model.headers.as_ref());
 
     // The stream reads the provider target per call (the switchable seam
     // the ACP pickers swap on a model switch; image-model routing swaps it

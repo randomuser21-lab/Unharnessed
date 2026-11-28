@@ -201,6 +201,13 @@ impl AuthStorage {
             self.reload();
             return Some(credential);
         }
+        // A recent failure already paid the join + refresh-lock wait; keep
+        // serving no key until the cooldown passes (rotated credentials
+        // fingerprint differently and bypass it).
+        if self.refresh_cooling_down(provider_id, &credential) {
+            self.reload();
+            return None;
+        }
         // FETCH: outside the document lock, one refresh per provider at a
         // time, in this process and across the processes sharing the
         // document, held until the new credential is written: a waiter
@@ -212,6 +219,7 @@ impl AuthStorage {
                 // Unfenced, it could spend the token a peer is spending;
                 // a peer may have refreshed meanwhile.
                 tracing::warn!("not refreshing {provider_id}: {error:#}");
+                self.record_refresh_failure(provider_id, &credential);
                 self.reload();
                 return self.data.credential(provider_id).filter(|credential| {
                     matches!(
@@ -246,8 +254,10 @@ impl AuthStorage {
             .oauth
             .refresh(provider_id, current.as_ref().unwrap_or(&data));
         let Some(new_credential) = fetched else {
-            // Refresh failed: keep credentials for a later retry; a peer
-            // may have refreshed meanwhile, so reload before failing.
+            // Refresh failed: keep credentials for a later retry, but do not
+            // pay the join/lock again on every subsequent lookup. A peer may
+            // have refreshed meanwhile, so reload before failing.
+            self.record_refresh_failure(provider_id, &credential);
             self.reload();
             return None;
         };
@@ -273,6 +283,7 @@ impl AuthStorage {
         });
         if result.is_err() {
             // A peer may have refreshed successfully; reload before failing.
+            self.record_refresh_failure(provider_id, &credential);
             self.reload();
             return self
                 .data

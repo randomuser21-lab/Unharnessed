@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::resolve_config_value::{resolve_config_value, resolve_config_value_uncached};
@@ -86,6 +87,44 @@ fn refresh_flight(provider: &str) -> std::sync::MutexGuard<'static, ()> {
     };
     lock.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Stale markings are process-shared per auth document: production surfaces
+/// rebuild their registry (and `AuthStorage`) on each lookup, so an instance-
+/// local marking would never reach the next resolution. The fingerprinted
+/// token keeps the marking tied to one credential value — a rotated token is
+/// a different candidate and resolves without an explicit clear.
+type SharedStaleSources =
+    std::sync::Mutex<HashMap<(Option<PathBuf>, String), Vec<AuthSourceToken>>>;
+
+fn shared_stale_sources() -> &'static SharedStaleSources {
+    static SHARED: std::sync::OnceLock<SharedStaleSources> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn shared_stale(provider: &str, namespace: &std::path::Path) -> Vec<AuthSourceToken> {
+    shared_stale_sources()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(Some(namespace.to_path_buf()), provider.to_string()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A failed OAuth refresh must not be re-attempted on every subsequent
+/// resolution: each attempt pays the token request's join plus the
+/// cross-process refresh lock. Cooldown is keyed by the credential's value
+/// fingerprint, so a rotated credential retries immediately. File-backed
+/// storages only — in-memory storages (tests, embedded hosts) keep their
+/// previous unthrottled behavior.
+const REFRESH_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn refresh_cooldowns() -> &'static std::sync::Mutex<HashMap<(PathBuf, String), std::time::Instant>>
+{
+    static COOLDOWNS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(PathBuf, String), std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 /// One candidate credential source.
@@ -263,6 +302,9 @@ pub struct AuthStorage {
     env_credentials: Arc<dyn EnvCredentialSource>,
     data: AuthStorageData,
     runtime_overrides: HashMap<String, String>,
+    /// The auth document this storage serves, when one exists. Key for the
+    /// process-shared stale markings; `None` for in-memory/test storages.
+    stale_namespace: Option<PathBuf>,
     stale_auth_sources: HashMap<String, Vec<AuthSourceToken>>,
     fallback_resolver: Option<FallbackResolver>,
     load_error: Option<String>,
@@ -287,6 +329,7 @@ impl AuthStorage {
             env_credentials: Arc::new(ProcessEnvCredentials),
             data: AuthStorageData::default(),
             runtime_overrides: HashMap::new(),
+            stale_namespace: None,
             stale_auth_sources: HashMap::new(),
             fallback_resolver: None,
             load_error: None,
@@ -318,7 +361,9 @@ impl AuthStorage {
         let backend: Arc<dyn AuthStorageBackend> = Arc::new(
             super::storage::FileAuthStorageBackend::new(agent_dir.as_ref().join("auth.json")),
         );
-        Self::from_storage(backend, oauth)
+        let mut auth = Self::from_storage(backend, oauth);
+        auth.stale_namespace = Some(agent_dir.as_ref().to_path_buf());
+        auth
     }
 
     pub fn in_memory(data: &AuthStorageData, oauth: Arc<dyn OAuthIntegration>) -> Self {
@@ -365,6 +410,7 @@ impl AuthStorage {
             env_credentials,
             data: AuthStorageData::default(),
             runtime_overrides: HashMap::new(),
+            stale_namespace: None,
             stale_auth_sources: HashMap::new(),
             fallback_resolver: None,
             load_error: None,
@@ -625,19 +671,24 @@ impl AuthStorage {
         &self,
         provider: &str,
         candidate: &AuthSourceCandidate,
-    ) -> Vec<&AuthSourceToken> {
-        self.stale_auth_sources
+    ) -> Vec<AuthSourceToken> {
+        let local = self
+            .stale_auth_sources
             .get(provider)
-            .map(|stale| {
-                stale
-                    .iter()
-                    .filter(|token| {
-                        token.source == candidate.source
-                            && token.identity_fingerprint == candidate.identity_fingerprint
-                    })
-                    .collect()
+            .cloned()
+            .unwrap_or_default();
+        let shared = self
+            .stale_namespace
+            .as_ref()
+            .map_or_else(Vec::new, |namespace| shared_stale(provider, namespace));
+        local
+            .into_iter()
+            .chain(shared)
+            .filter(|token| {
+                token.source == candidate.source
+                    && token.identity_fingerprint == candidate.identity_fingerprint
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     fn is_stale(&self, provider: &str, candidate: &AuthSourceCandidate) -> bool {
@@ -669,6 +720,42 @@ impl AuthStorage {
             identity_fingerprint: candidate.identity_fingerprint.clone(),
             value_fingerprint: candidate.resolved_value_fingerprint()?,
         })
+    }
+
+    /// Cooldown marker for a failed refresh of this exact credential, or
+    /// `None` for storages without a shared auth document.
+    fn refresh_cooldown_key(
+        &self,
+        provider: &str,
+        credential: &AuthCredential,
+    ) -> Option<(PathBuf, String)> {
+        let namespace = self.stale_namespace.clone()?;
+        let material = self.stored_value_material(credential)?;
+        Some((
+            namespace,
+            format!("{provider}:{}", fingerprint(AuthSource::Stored, &material)),
+        ))
+    }
+
+    fn refresh_cooling_down(&self, provider: &str, credential: &AuthCredential) -> bool {
+        let Some(key) = self.refresh_cooldown_key(provider, credential) else {
+            return false;
+        };
+        refresh_cooldowns()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|failed_at| failed_at.elapsed() < REFRESH_FAILURE_COOLDOWN)
+    }
+
+    fn record_refresh_failure(&self, provider: &str, credential: &AuthCredential) {
+        let Some(key) = self.refresh_cooldown_key(provider, credential) else {
+            return;
+        };
+        refresh_cooldowns()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, std::time::Instant::now());
     }
 
     // -- public surface ------------------------------------------------------
@@ -736,7 +823,18 @@ impl AuthStorage {
             .entry(token.provider.clone())
             .or_default();
         if !stale.contains(&token) {
-            stale.push(token);
+            stale.push(token.clone());
+        }
+        if let Some(namespace) = self.stale_namespace.clone() {
+            let mut shared = shared_stale_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = shared
+                .entry((Some(namespace), token.provider.clone()))
+                .or_default();
+            if !shared.contains(&token) {
+                shared.push(token);
+            }
         }
         true
     }
@@ -744,6 +842,12 @@ impl AuthStorage {
     /// Forget every stale marking for a provider.
     pub fn clear_auth_stale(&mut self, provider: &str) {
         self.stale_auth_sources.remove(provider);
+        if let Some(namespace) = self.stale_namespace.clone() {
+            shared_stale_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(Some(namespace), provider.to_string()));
+        }
     }
 
     fn clear_stale_auth_source(&mut self, provider: &str, source: AuthSource) {
@@ -751,6 +855,18 @@ impl AuthStorage {
             stale.retain(|token| token.source != source);
             if stale.is_empty() {
                 self.stale_auth_sources.remove(provider);
+            }
+        }
+        if let Some(namespace) = self.stale_namespace.clone() {
+            let mut shared = shared_stale_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (Some(namespace), provider.to_string());
+            if let Some(stale) = shared.get_mut(&key) {
+                stale.retain(|token| token.source != source);
+                if stale.is_empty() {
+                    shared.remove(&key);
+                }
             }
         }
     }

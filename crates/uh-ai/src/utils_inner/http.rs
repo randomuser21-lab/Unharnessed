@@ -61,6 +61,10 @@ pub struct HttpResponse {
     pub headers: std::collections::HashMap<String, String>,
     body: reqwest::Response,
     signal: Option<CancellationToken>,
+    /// Trailing bytes of a multibyte character split across two body reads.
+    /// Held until the next chunk completes it (or the stream ends) so a
+    /// streamed character is never turned into U+FFFD by a chunk boundary.
+    utf8_pending: Vec<u8>,
     /// The request's connection-error profile: body-read failures on the AWS
     /// http2 profile surface the TS bedrock transport's mid-stream texts.
     pub(crate) connection: ConnectionErrorProfile,
@@ -88,10 +92,54 @@ impl HttpResponse {
             None => self.body.chunk().await,
         };
         match chunk {
-            Ok(Some(bytes)) => Ok(Some(String::from_utf8_lossy(&bytes).to_string())),
+            Ok(Some(bytes)) => Ok(Some(self.decode_text_chunk(&bytes))),
+            // A genuinely truncated final character keeps the old lossy
+            // behavior: flush the held tail exactly once before reporting EOF.
+            Ok(None) if !self.utf8_pending.is_empty() => {
+                let tail = std::mem::take(&mut self.utf8_pending);
+                Ok(Some(String::from_utf8_lossy(&tail).into_owned()))
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(self.body_error(&error)),
         }
+    }
+
+    /// Decode one body chunk while carrying an incomplete trailing character
+    /// into the next chunk. Complete invalid sequences are replaced exactly as
+    /// `from_utf8_lossy` would (one U+FFFD per invalid sequence, using the
+    /// decoder's `error_len`); only an unexpected end of input is buffered.
+    fn decode_text_chunk(&mut self, bytes: &[u8]) -> String {
+        let mut combined = std::mem::take(&mut self.utf8_pending);
+        combined.extend_from_slice(bytes);
+        let mut out = String::new();
+        let mut offset = 0;
+        loop {
+            match std::str::from_utf8(&combined[offset..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(error) => {
+                    let valid_end = offset + error.valid_up_to();
+                    out.push_str(&String::from_utf8_lossy(&combined[offset..valid_end]));
+                    if let Some(len) = error.error_len() {
+                        // Invalid sequence: same replacement as the old
+                        // per-chunk lossy decode, then continue with its tail.
+                        out.push('\u{FFFD}');
+                        offset = valid_end + len;
+                        if offset == combined.len() {
+                            break;
+                        }
+                    } else {
+                        // Incomplete sequence at the end of this chunk: hold
+                        // it for the next read instead of replacing it.
+                        self.utf8_pending = combined[valid_end..].to_vec();
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Read the next raw byte chunk from the body (None at end of stream).
@@ -280,6 +328,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         headers,
         body: response,
         signal,
+        utf8_pending: Vec::new(),
         connection: request.connection,
     })
 }
