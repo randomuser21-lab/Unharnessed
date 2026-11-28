@@ -202,14 +202,80 @@ fn json_chars(
     chars
 }
 
+// ---------------------------------------------------------------------------
+// Message-text char memo (R8)
+// ---------------------------------------------------------------------------
+//
+// Prompt text is re-counted on every request of a turn. Key by a structural
+// hash and compare the stored content on a hit: a mutated string (or a hash
+// collision) recomputes instead of returning a stale size. The entry count is
+// capped like the JSON memo's.
+
+const TEXT_CHAR_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone)]
+struct TextCharMemo {
+    text: Box<str>,
+    chars: u64,
+    serializations: u64,
+}
+
+fn text_chars_cache() -> &'static Mutex<HashMap<u64, TextCharMemo>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<u64, TextCharMemo>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn text_key(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    13u8.hash(&mut hasher);
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn text_chars(text: &str) -> u64 {
+    text_chars_in(text, text_chars_cache())
+}
+
+fn text_chars_in(text: &str, cache: &Mutex<HashMap<u64, TextCharMemo>>) -> u64 {
+    let key = text_key(text);
+    if let Some(chars) = cache.lock().ok().and_then(|cache| {
+        cache
+            .get(&key)
+            .filter(|memo| &*memo.text == text)
+            .map(|memo| memo.chars)
+    }) {
+        return chars;
+    }
+    let chars = text.chars().count() as u64;
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= TEXT_CHAR_CACHE_LIMIT {
+            cache.clear();
+        }
+        match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let memo = entry.get_mut();
+                memo.text = text.into();
+                memo.chars = chars;
+                memo.serializations += 1;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(TextCharMemo {
+                    text: text.into(),
+                    chars,
+                    serializations: 1,
+                });
+            }
+        }
+    }
+    chars
+}
+
 /// Chars/4 over the text the provider will serialize, images at 1,200
 /// tokens each.
 fn whole_request_tokens(context: &Context) -> u64 {
     const TOOL_ENVELOPE_CHARS: u64 = 48;
-    let mut chars = context
-        .system_prompt
-        .as_deref()
-        .map_or(0, |text| text.chars().count()) as u64;
+    let mut chars = context.system_prompt.as_deref().map_or(0, text_chars);
     // Tool definitions serialize into every request (the provider sends
     // each schema on every call), so they claim input room like the
     // tool-call arguments below. Providers wrap each schema in their own
@@ -229,19 +295,19 @@ fn whole_request_tokens(context: &Context) -> u64 {
 fn message_chars(message: &crate::types::Message) -> u64 {
     match message {
         crate::types::Message::User(user) => match &user.content {
-            crate::types::UserMessageContent::Text(text) => text.chars().count() as u64,
+            crate::types::UserMessageContent::Text(text) => text_chars(text),
             crate::types::UserMessageContent::Blocks(blocks) => user_content_block_chars(blocks),
         },
         crate::types::Message::Assistant(assistant) => assistant
             .content
             .iter()
             .map(|block| match block {
-                crate::types::AssistantContent::Text(text) => text.text.chars().count() as u64,
+                crate::types::AssistantContent::Text(text) => text_chars(&text.text),
                 crate::types::AssistantContent::Thinking(thinking) => {
-                    thinking.thinking.chars().count() as u64
+                    text_chars(&thinking.thinking)
                 }
                 crate::types::AssistantContent::ToolCall(call) => {
-                    call.name.chars().count() as u64
+                    text_chars(&call.name)
                         + json_chars(
                             &call.arguments,
                             arguments_key(&call.arguments),
@@ -261,7 +327,7 @@ fn user_content_block_chars(blocks: &[crate::types::UserOrToolContent]) -> u64 {
     blocks
         .iter()
         .map(|block| match block {
-            crate::types::UserOrToolContent::Text(text) => text.text.chars().count() as u64,
+            crate::types::UserOrToolContent::Text(text) => text_chars(&text.text),
             crate::types::UserOrToolContent::Image(_) => 4_800,
             crate::types::UserOrToolContent::Raw(value) => {
                 json_chars(value, value_key(value), json_chars_cache())
@@ -406,6 +472,59 @@ mod tests {
             })],
             tools: None,
         }
+    }
+
+    /// R8 failure modes: repeated text is counted once; a mutated string (or
+    /// a colliding key holding different content) recomputes; growth is
+    /// capped. Each test uses its own cache so the global one is untouched.
+    #[test]
+    fn text_chars_memoizes_and_recomputes_on_mutation() {
+        let cache = Mutex::new(HashMap::new());
+        let text = "r8-mémo".repeat(20);
+        let expected = text.chars().count() as u64;
+        assert_eq!(text_chars_in(&text, &cache), expected);
+        assert_eq!(text_chars_in(&text, &cache), expected);
+        assert_eq!(
+            cache.lock().unwrap()[&text_key(&text)].serializations,
+            1,
+            "an unchanged text must be counted once"
+        );
+        let changed = format!("{text}!");
+        assert_eq!(text_chars_in(&changed, &cache), changed.chars().count() as u64);
+        assert_eq!(
+            cache.lock().unwrap()[&text_key(&text)].serializations,
+            1,
+            "a different text must not overwrite the old memo"
+        );
+    }
+
+    #[test]
+    fn a_text_cache_collision_recomputes_from_content() {
+        let cache = Mutex::new(HashMap::new());
+        let key = text_key("collision-a");
+        cache.lock().unwrap().insert(
+            key,
+            TextCharMemo {
+                text: "collision-b".into(),
+                chars: 999,
+                serializations: 0,
+            },
+        );
+        assert_eq!(
+            text_chars_in("collision-a", &cache),
+            "collision-a".chars().count() as u64
+        );
+        assert_eq!(cache.lock().unwrap()[&key].serializations, 1);
+    }
+
+    #[test]
+    fn the_text_cache_stays_bounded() {
+        let cache = Mutex::new(HashMap::new());
+        for n in 0..TEXT_CHAR_CACHE_LIMIT + 50 {
+            let text = format!("growth-{n}");
+            assert_eq!(text_chars_in(&text, &cache), text.chars().count() as u64);
+        }
+        assert!(cache.lock().unwrap().len() <= TEXT_CHAR_CACHE_LIMIT);
     }
 
     #[test]

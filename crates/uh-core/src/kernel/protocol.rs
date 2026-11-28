@@ -4,7 +4,9 @@
 //! events arrive as newline-delimited JSON objects on the runtime's private
 //! protocol dup of fd 1. See `unharnessed-runtime/src/rlm/repl.md`.
 
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap, Serializer as _};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// Protocol version the manager speaks; the runtime announces its own in the
@@ -212,6 +214,119 @@ impl Event {
     }
 }
 
+/// A lenient scalar: every JSON value is accepted, but only a string carries
+/// text. This is `Value::as_str().unwrap_or(default)` in typed form — null,
+/// numbers, objects and arrays all fall back to the caller's default.
+#[derive(Debug, Clone)]
+enum LenientString {
+    Text(String),
+    Null,
+    Other,
+}
+
+impl LenientString {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Null | Self::Other => None,
+        }
+    }
+
+    /// Restore the original wire value for `done.fields` (bulk kinds keep
+    /// every field the host reads, not just the typed ones).
+    fn into_value(self) -> Value {
+        match self {
+            Self::Text(text) => Value::String(text),
+            Self::Null | Self::Other => Value::Null,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LenientString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LenientVisitor;
+
+        impl<'de> Visitor<'de> for LenientVisitor {
+            type Value = LenientString;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string or any JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(LenientString::Text(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(LenientString::Text(value))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientString::Null)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientString::Null)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientString::Other)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientString::Other)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientString::Other)
+            }
+        }
+
+        deserializer.deserialize_any(LenientVisitor)
+    }
+}
+
+/// Keep the distinction between a missing `data` field (bulk kinds treat it
+/// as `Null`) and an explicit `"data": null` (a `done` frame keeps that key).
+fn present_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Common frames parse straight into typed fields: one string allocation per
+/// text field instead of a whole `Value` tree. Bulk payloads — `data` on
+/// `display/host_request` and the full field set of `done` — stay generic
+/// `Value`s, so nothing the host reads (attachments, host requests, `resource`)
+/// is dropped.
+#[derive(Deserialize)]
+struct Frame {
+    #[serde(default)]
+    event: Option<LenientString>,
+    #[serde(default)]
+    id: Option<LenientString>,
+    #[serde(default)]
+    text: Option<LenientString>,
+    #[serde(default, deserialize_with = "present_value")]
+    data: Option<Value>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
 /// Parse one protocol line into an event, or explain why the frame is invalid.
 ///
 /// `done` and `host_request` route strictly by non-empty string id (the
@@ -224,30 +339,21 @@ impl Event {
 /// is not a JSON object, names an unknown protocol event, or frames an
 /// id-less `done`, `result`, or `host_request`.
 pub fn parse_event(line: &str) -> Result<Event, String> {
-    let mut value: Value = serde_json::from_str(line)
-        .map_err(|_| format!("unparseable protocol line: {}", clip(line)))?;
-    // `display` and `host_request` carry bulk `data` payloads (attachments,
-    // agent messages); move the field out of the parsed map instead of
-    // deep-cloning it out of `value` below. Other kinds and non-object lines
-    // keep `Null`, and a missing field parses exactly as before.
-    let data = match value.as_object_mut() {
-        Some(map)
-            if matches!(
-                map.get("event").and_then(Value::as_str),
-                Some("display" | "host_request")
-            ) =>
-        {
-            map.remove("data").unwrap_or(Value::Null)
+    let frame: Frame = if let Ok(frame) = serde_json::from_str(line) {
+        frame
+    } else {
+        // A typed parse only fails on malformed JSON or a non-object root.
+        // Re-parse (the rare failure path) to keep the exact old diagnostic.
+        let value: Value = serde_json::from_str(line)
+            .map_err(|_| format!("unparseable protocol line: {}", clip(line)))?;
+        if !value.is_object() {
+            return Err(format!("non-object protocol line: {}", clip(line)));
         }
-        _ => Value::Null,
+        return Err(format!("unknown protocol event: {}", clip(line)));
     };
-    let obj = value
-        .as_object()
-        .ok_or_else(|| format!("non-object protocol line: {}", clip(line)))?;
-    let kind = obj
-        .get("event")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("unknown protocol event: {}", clip(line)))?;
+    let Some(kind) = frame.event.as_ref().and_then(LenientString::text) else {
+        return Err(format!("unknown protocol event: {}", clip(line)));
+    };
     let known = matches!(
         kind,
         "ready" | "stdout" | "stderr" | "result" | "display" | "host_request" | "error" | "done"
@@ -255,66 +361,88 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
     if !known {
         return Err(format!("unknown protocol event: {}", clip(line)));
     }
-    let id =
-        |key: &str| -> Option<String> { obj.get(key).and_then(Value::as_str).map(str::to_string) };
+    let id = frame
+        .id
+        .as_ref()
+        .and_then(LenientString::text)
+        .map(str::to_owned);
+    let text = frame
+        .text
+        .as_ref()
+        .and_then(LenientString::text)
+        .unwrap_or_default()
+        .to_owned();
     match kind {
         "ready" => Ok(Event::Ready {
-            protocol: obj.get("protocol").and_then(Value::as_i64).unwrap_or(-1),
+            protocol: frame
+                .extra
+                .get("protocol")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1),
         }),
-        "stdout" | "stderr" => {
-            let id = id("id");
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            Ok(if kind == "stdout" {
-                Event::Stdout { id, text }
-            } else {
-                Event::Stderr { id, text }
-            })
-        }
+        "stdout" | "stderr" => Ok(if kind == "stdout" {
+            Event::Stdout { id, text }
+        } else {
+            Event::Stderr { id, text }
+        }),
         "result" => {
-            let id = id("id").ok_or_else(|| format!("result frame without id: {}", clip(line)))?;
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let id = id.ok_or_else(|| format!("result frame without id: {}", clip(line)))?;
             Ok(Event::Result { id, text })
         }
-        "display" => Ok(Event::Display { id: id("id"), data }),
+        "display" => Ok(Event::Display {
+            id,
+            data: frame.data.unwrap_or(Value::Null),
+        }),
         "host_request" => {
-            let rid =
-                id("id").ok_or_else(|| format!("host_request frame without id: {}", clip(line)))?;
-            Ok(Event::HostRequest { id: rid, data })
+            let id =
+                id.ok_or_else(|| format!("host_request frame without id: {}", clip(line)))?;
+            Ok(Event::HostRequest {
+                id,
+                data: frame.data.unwrap_or(Value::Null),
+            })
         }
         "error" => Ok(Event::Error {
-            id: id("id"),
-            ename: obj
+            id,
+            ename: frame
+                .extra
                 .get("ename")
                 .and_then(Value::as_str)
                 .unwrap_or("Error")
-                .to_string(),
-            evalue: obj
+                .to_owned(),
+            evalue: frame
+                .extra
                 .get("evalue")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .to_string(),
-            traceback: obj
+                .to_owned(),
+            traceback: frame
+                .extra
                 .get("traceback")
                 .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
+                .map(|array| {
+                    array
+                        .iter()
                         .filter_map(Value::as_str)
-                        .map(str::to_string)
+                        .map(str::to_owned)
                         .collect()
                 })
                 .unwrap_or_default(),
         }),
         "done" => {
-            let id = id("id").ok_or_else(|| format!("done frame without id: {}", clip(line)))?;
-            Ok(Event::Done { id, fields: value })
+            let id = id.ok_or_else(|| format!("done frame without id: {}", clip(line)))?;
+            let mut fields = frame.extra;
+            fields.insert("event".to_owned(), Value::String(kind.to_owned()));
+            fields.insert("id".to_owned(), Value::String(id.clone()));
+            if let Some(text) = frame.text {
+                fields.insert("text".to_owned(), text.into_value());
+            }
+            if let Some(data) = frame.data {
+                fields.insert("data".to_owned(), data);
+            }
+            Ok(Event::Done {
+                id,
+                fields: Value::Object(fields),
+            })
         }
         _ => unreachable!("kind validated above"),
     }

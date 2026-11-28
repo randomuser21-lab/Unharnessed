@@ -12,6 +12,14 @@ use std::fmt::Write as _;
 impl Inner {
     /// Write one JSON-lines request frame; completes when the OS accepted the bytes.
     pub(crate) async fn write_line(&self, frame: &Value) -> anyhow::Result<()> {
+        let line = format!("{frame}\n");
+        self.write_line_bytes(line.as_bytes()).await
+    }
+
+    /// Write a frame that was serialized straight into a byte buffer (already
+    /// including its trailing newline). Used by replies whose key order must
+    /// match the wire byte-for-byte without building an intermediate `Value`.
+    pub(crate) async fn write_line_bytes(&self, line: &[u8]) -> anyhow::Result<()> {
         let stdin = {
             let child = lock(&self.child);
             child
@@ -23,9 +31,7 @@ impl Inner {
         let Some(stdin) = guard.as_mut() else {
             return Err(anyhow!("Kernel stdin is not connected"));
         };
-        let mut line = frame.to_string();
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(line).await?;
         stdin.flush().await?;
         Ok(())
     }

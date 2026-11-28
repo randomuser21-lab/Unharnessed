@@ -95,7 +95,7 @@ pub(crate) async fn run_loop(
                 })
                 .await?;
                 emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
+                    messages: Arc::new(new_messages.clone()),
                 })
                 .await?;
                 return Ok(());
@@ -146,7 +146,7 @@ pub(crate) async fn run_loop(
             .await?;
             if signal.is_some_and(AbortSignal::is_aborted) {
                 emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
+                    messages: Arc::new(new_messages.clone()),
                 })
                 .await?;
                 return Ok(());
@@ -174,7 +174,7 @@ pub(crate) async fn run_loop(
             match should_stop_result {
                 PostTurnResult::Aborted | PostTurnResult::Completed(true) => {
                     emit(AgentEvent::AgentEnd {
-                        messages: new_messages.clone(),
+                        messages: Arc::new(new_messages.clone()),
                     })
                     .await?;
                     return Ok(());
@@ -183,7 +183,7 @@ pub(crate) async fn run_loop(
             }
             if should_stop_before_turn!() {
                 emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
+                    messages: Arc::new(new_messages.clone()),
                 })
                 .await?;
                 return Ok(());
@@ -197,7 +197,7 @@ pub(crate) async fn run_loop(
             match steering_messages_result {
                 PostTurnResult::Aborted => {
                     emit(AgentEvent::AgentEnd {
-                        messages: new_messages.clone(),
+                        messages: Arc::new(new_messages.clone()),
                     })
                     .await?;
                     return Ok(());
@@ -208,7 +208,7 @@ pub(crate) async fn run_loop(
                     // stop only when it was empty.
                     if pending_messages.is_empty() && should_stop_before_turn!() {
                         emit(AgentEvent::AgentEnd {
-                            messages: new_messages.clone(),
+                            messages: Arc::new(new_messages.clone()),
                         })
                         .await?;
                         return Ok(());
@@ -228,7 +228,7 @@ pub(crate) async fn run_loop(
         let follow_up_messages = match follow_up_messages_result {
             PostTurnResult::Aborted => {
                 emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
+                    messages: Arc::new(new_messages.clone()),
                 })
                 .await?;
                 return Ok(());
@@ -257,7 +257,7 @@ pub(crate) async fn run_loop(
         let continuation_messages = match continuation_messages_result {
             PostTurnResult::Aborted => {
                 emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
+                    messages: Arc::new(new_messages.clone()),
                 })
                 .await?;
                 return Ok(());
@@ -273,7 +273,7 @@ pub(crate) async fn run_loop(
     }
 
     emit(AgentEvent::AgentEnd {
-        messages: new_messages.clone(),
+        messages: Arc::new(new_messages.clone()),
     })
     .await?;
     Ok(())

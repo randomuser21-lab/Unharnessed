@@ -537,8 +537,10 @@ pub struct AgentContext {
 pub enum AgentEvent {
     AgentStart,
     /// Last event of a run; carries all messages produced by the run.
+    /// The list is shared: each listener clone bumps one reference instead of
+    /// deep-copying every message the run produced.
     AgentEnd {
-        messages: Vec<AgentMessage>,
+        messages: Arc<Vec<AgentMessage>>,
     },
     TurnStart,
     TurnEnd {
