@@ -159,15 +159,8 @@ pub struct ThinkingLevelChangeEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceTierChangeEntry {
-    #[serde(default, deserialize_with = "deserialize_nullable_service_tier")]
+    #[serde(default)]
     pub service_tier: Option<ServiceTier>,
-}
-
-fn deserialize_nullable_service_tier<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ServiceTier>, D::Error> {
-    let value: Option<ServiceTier> = Option::deserialize(deserializer)?;
-    Ok(value)
 }
 
 /// `type: "model_change"`.
