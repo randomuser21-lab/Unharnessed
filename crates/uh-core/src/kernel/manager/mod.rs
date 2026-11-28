@@ -912,30 +912,6 @@ impl ReplKernelManager {
         Ok(result)
     }
 
-    /// Restart the kernel: shut it down with the default options, then start
-    /// it again. Does nothing when a concurrent teardown wins the shutdown.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a final dispose flush owns the queue tail, or
-    /// when the underlying shutdown or start fails.
-    pub async fn restart(&self) -> anyhow::Result<()> {
-        // A final dispose flush owns the queue tail. Taking a slot now and
-        // joining the in-flight shutdown would deadlock: the flush\'s snapshot
-        // waits on our slot while we wait on the flush\'s shutdown.
-        if lock(&self.inner.guarded).flushing_snapshot_for_dispose {
-            return Err(anyhow!("Kernel is shutting down"));
-        }
-        let _queue_guard = self.inner.execution_queue.lock().await;
-        let performed = self.shutdown(KernelShutdownOptions::default()).await?;
-        if !performed {
-            return Ok(());
-        }
-        lock(&self.inner.guarded).state = KernelState::Idle;
-        lock(&self.inner.guarded).kernel_stderr.clear();
-        self.start(KernelStartOptions::default()).await
-    }
-
     pub fn kill(&self) {
         self.supersede_protocol_repair();
         {
@@ -944,13 +920,5 @@ impl ReplKernelManager {
         }
         live_kernels::remove_inner(&self.inner);
         self.inner.cleanup_resources(Signal::Kill);
-    }
-
-    /// Synchronous best-effort cleanup. Safe to call from drop paths.
-    pub fn dispose_sync(&self) {
-        self.supersede_protocol_repair();
-        lock(&self.inner.guarded).state = KernelState::Shutdown;
-        live_kernels::remove_inner(&self.inner);
-        self.inner.cleanup_resources(Signal::Term);
     }
 }
