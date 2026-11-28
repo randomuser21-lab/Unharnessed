@@ -449,6 +449,86 @@ impl AgentSession {
     }
 }
 
+/// Whether the typed loop -> session conversion produces exactly the row the
+/// old JSON round-trip did. The agent types carry no `rest` catch-all, so the
+/// only values that need the slow path are ones the session wire types
+/// cannot represent: negative loop timestamps (session timestamps are
+/// `u64`), non-object tool-call arguments (`JsonMap`), non-finite usage costs
+/// (`JsNumber` rejects the `null` a non-finite `f64` serializes to), and
+/// diagnostics whose loosely typed `error`/`details` payloads do not fit
+/// the session diagnostic shape. Custom rows need no check: the typed helper
+/// converts them through the very same role gate and JSON round-trip.
+#[must_use]
+fn typed_session_conversion_safe(message: &AgentMessage) -> bool {
+    use uh_agent::types::{AgentMessage as LoopMessage, AssistantContent, Message};
+    match message {
+        LoopMessage::Custom(_) => true,
+        LoopMessage::Standard(Message::User(user)) => user.timestamp >= 0,
+        LoopMessage::Standard(Message::ToolResult(result)) => result.timestamp >= 0,
+        LoopMessage::Standard(Message::Assistant(assistant)) => {
+            assistant.timestamp >= 0
+                && [
+                    assistant.usage.cost.input,
+                    assistant.usage.cost.output,
+                    assistant.usage.cost.cache_read,
+                    assistant.usage.cost.cache_write,
+                    assistant.usage.cost.total,
+                ]
+                .iter()
+                .all(|value| value.is_finite())
+                && assistant.content.iter().all(|block| match block {
+                    AssistantContent::ToolCall(call) => call.arguments.is_object(),
+                    AssistantContent::Text(_) | AssistantContent::Thinking(_) => true,
+                })
+                && diagnostics_session_safe(assistant.diagnostics.as_deref())
+        }
+    }
+}
+
+/// Serde's exact requirements for an assistant diagnostic to survive the
+/// session round-trip (a malformed `error`/`details` used to drop the whole
+/// assistant message, while the typed conversion would keep it).
+#[must_use]
+fn diagnostics_session_safe(
+    diagnostics: Option<&[uh_agent::types::AssistantMessageDiagnostic]>,
+) -> bool {
+    diagnostics.is_none_or(|items| {
+        items.iter().all(|diagnostic| {
+            diagnostic.timestamp >= 0
+                && match &diagnostic.details {
+                    None | Some(serde_json::Value::Object(_)) => true,
+                    Some(_) => false,
+                }
+                && match &diagnostic.error {
+                    None => true,
+                    Some(serde_json::Value::Object(map)) => {
+                        map.get("message")
+                            .is_some_and(serde_json::Value::is_string)
+                            && map.get("code").is_none_or(|code| {
+                                code.is_string() || code.is_number() || code.is_null()
+                            })
+                            && ["name", "stack"]
+                                .iter()
+                                .all(|key| map.get(*key).is_none_or(serde_json::Value::is_string))
+                    }
+                    Some(_) => false,
+                }
+        })
+    })
+}
+
+/// One loop message in session shape for the threshold check: typed on the
+/// common path (no intermediate `Value` tree), with the old round-trip kept
+/// only for the loose values the typed conversion cannot reproduce.
+#[must_use]
+fn threshold_session_message(message: &AgentMessage) -> Option<SessionAgentMessage> {
+    if typed_session_conversion_safe(message) {
+        provider_adapter::agent_message_to_session(message)
+    } else {
+        serde_json::from_value(serde_json::to_value(message).ok()?).ok()
+    }
+}
+
 /// The threshold decision over loop messages: the context against the
 /// model's window with its request output budget.
 fn threshold_due(
@@ -457,12 +537,11 @@ fn threshold_due(
     thinking_level: uh_agent::types::ThinkingLevel,
     settings: &compaction::CompactionSettings,
 ) -> bool {
-    // The live loop context in session shape (the same JSON round-trip
-    // `compact` uses for its rebuilt context).
+    // The live loop context in session shape, converted field by field
+    // instead of serializing every message to `Value` twice per check.
     let messages: Vec<SessionAgentMessage> = messages
         .iter()
-        .filter_map(|message| serde_json::to_value(message).ok())
-        .filter_map(|value| serde_json::from_value(value).ok())
+        .filter_map(threshold_session_message)
         .collect();
     compaction::threshold_compaction_due(
         &messages,
