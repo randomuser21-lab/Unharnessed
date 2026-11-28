@@ -56,8 +56,7 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 - `schema::{parse_model_catalog, InvalidEntries, ModelCatalogV1}`
 - `compat::is_model_compat`
 - `pinning::{parse_provider_model_catalog, pin_catalog_models, PinnedTemplates}`
-- `transports::{compiled_models, compiled_transport_tuples,
-  prime_inference_offline_entries}`
+- `transports::{compiled_models, prime_inference_offline_entries}`
 - `additions::{ModelAdditions, parse_model_additions, merge_model_additions,
   MODEL_ADDITIONS_URL}`
 - `bundled::{BundledAssets, load_bundled_models, PACKAGED_MODEL_CATALOG_FILE,
