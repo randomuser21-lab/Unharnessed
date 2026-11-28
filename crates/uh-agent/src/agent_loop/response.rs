@@ -119,12 +119,7 @@ async fn stream_assistant_response_inner(
     };
 
     let llm_context = LlmContext {
-        system_prompt: Some(
-            config
-                .get_system_prompt
-                .as_ref()
-                .map_or_else(|| context.system_prompt.clone(), |hook| hook()),
-        ),
+        system_prompt: Some(context.system_prompt.clone()),
         messages: llm_messages,
         tools: context
             .tools

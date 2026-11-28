@@ -587,36 +587,12 @@ pub struct BeforeToolCallResult {
     pub reason: Option<String>,
 }
 
-/// Partial override returned from `afterToolCall` (field-by-field merge, no
-/// deep merge; `None` keeps the original executed value).
-#[derive(Debug, Clone, Default)]
-pub struct AfterToolCallResult {
-    pub content: Option<Vec<ToolResultContent>>,
-    pub details: Option<serde_json::Value>,
-    pub is_error: Option<bool>,
-    /// Hint that the agent should stop after the current tool batch. Early
-    /// termination only happens when every finalized tool result in the batch
-    /// sets this to true.
-    pub terminate: Option<bool>,
-}
-
 /// Context passed to `beforeToolCall` after arguments are validated.
 #[derive(Clone)]
 pub struct BeforeToolCallContext {
     pub assistant_message: AssistantMessage,
     pub tool_call: ToolCall,
     pub args: serde_json::Value,
-    pub context: Arc<AgentContext>,
-}
-
-/// Context passed to `afterToolCall`.
-#[derive(Clone)]
-pub struct AfterToolCallContext {
-    pub assistant_message: AssistantMessage,
-    pub tool_call: ToolCall,
-    pub args: serde_json::Value,
-    pub result: AgentToolResult,
-    pub is_error: bool,
     pub context: Arc<AgentContext>,
 }
 
