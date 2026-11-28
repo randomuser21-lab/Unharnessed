@@ -1,0 +1,714 @@
+//! Typed conversions between the loop's domain types and the shared
+//! `uh_types::ai` wire types.
+//!
+//! The stream boundary used to bridge the two crates with
+//! `serde_json::to_value` + `from_value` on **every** assistant message and
+//! every delta, i.e. an allocation-heavy `serde_json::Value` tree per token.
+//! These conversions are field-by-field: no intermediate `Value`, no
+//! ambiguous wire shapes, and the fallible `expect` calls on provider data are
+//! gone.
+//!
+//! Direction `uh_types::ai` -> `uh_agent` is expressed with `From` (the target
+//! is local). The reverse direction cannot be a `From` impl because the
+//! target `uh_types` type is foreign; `From<&Local> for Foreign` is allowed
+//! because `&Local` is a fundamental local type, so the reverse conversions
+//! take `&self` and clone the fields they need.
+//!
+//! The `rest` catch-alls on the `uh_types` side are intentionally *not*
+//! carried across: the agent types have no field for them, and the old
+//! JSON round-trip silently dropped those keys too.
+
+use serde_json::Value;
+use uh_types::ai as ai;
+use uh_types::JsonMap;
+
+use crate::stream::{AssistantMessageEvent, ToolDefinition};
+use crate::types::{
+    AssistantContent, AssistantMessage, AssistantMessageDiagnostic, ImageContent, Message,
+    Model, StopReason, ThinkingContent, ThinkingLevel, ToolCall, ToolResultContent,
+    ToolResultMessage, Usage, UsageCost, UserContent, UserPart, UserMessage,
+};
+
+/// The loop timestamps are `i64`; the wire type is `u64`. A value outside
+/// `i64` is clamped instead of panicking on provider data (the old
+/// `from_value` would have failed the whole conversion and the hot-path
+/// `expect` would have panicked).
+fn ts(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn back_ts(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+fn idx(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+fn number(value: f64) -> Value {
+    serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
+}
+
+// ---------------------------------------------------------------------------
+// Usage / stop reasons / thinking levels
+// ---------------------------------------------------------------------------
+
+impl From<ai::UsageCost> for UsageCost {
+    fn from(value: ai::UsageCost) -> Self {
+        Self {
+            input: value.input.as_f64(),
+            output: value.output.as_f64(),
+            cache_read: value.cache_read.as_f64(),
+            cache_write: value.cache_write.as_f64(),
+            total: value.total.as_f64(),
+        }
+    }
+}
+
+impl From<&UsageCost> for ai::UsageCost {
+    fn from(value: &UsageCost) -> Self {
+        Self {
+            input: value.input.into(),
+            output: value.output.into(),
+            cache_read: value.cache_read.into(),
+            cache_write: value.cache_write.into(),
+            total: value.total.into(),
+        }
+    }
+}
+
+impl From<ai::ModelCost> for UsageCost {
+    fn from(value: ai::ModelCost) -> Self {
+        Self {
+            input: value.input.as_f64(),
+            output: value.output.as_f64(),
+            cache_read: value.cache_read.as_f64(),
+            cache_write: value.cache_write.as_f64(),
+            total: 0.0,
+        }
+    }
+}
+
+impl From<&UsageCost> for ai::ModelCost {
+    fn from(value: &UsageCost) -> Self {
+        Self {
+            input: value.input.into(),
+            output: value.output.into(),
+            cache_read: value.cache_read.into(),
+            cache_write: value.cache_write.into(),
+        }
+    }
+}
+
+impl From<ai::Usage> for Usage {
+    fn from(value: ai::Usage) -> Self {
+        Self {
+            input: value.input,
+            output: value.output,
+            cache_read: value.cache_read,
+            cache_write: value.cache_write,
+            total_tokens: value.total_tokens,
+            cost: value.cost.into(),
+        }
+    }
+}
+
+impl From<&Usage> for ai::Usage {
+    fn from(value: &Usage) -> Self {
+        Self {
+            input: value.input,
+            output: value.output,
+            cache_read: value.cache_read,
+            cache_write: value.cache_write,
+            total_tokens: value.total_tokens,
+            cost: (&value.cost).into(),
+        }
+    }
+}
+
+impl From<ai::StopReason> for StopReason {
+    fn from(value: ai::StopReason) -> Self {
+        match value {
+            ai::StopReason::Stop => Self::Stop,
+            ai::StopReason::Length => Self::Length,
+            ai::StopReason::ToolUse => Self::ToolUse,
+            ai::StopReason::Error => Self::Error,
+            ai::StopReason::Aborted => Self::Aborted,
+        }
+    }
+}
+
+impl From<ai::DoneStopReason> for StopReason {
+    fn from(value: ai::DoneStopReason) -> Self {
+        match value {
+            ai::DoneStopReason::Stop => Self::Stop,
+            ai::DoneStopReason::Length => Self::Length,
+            ai::DoneStopReason::ToolUse => Self::ToolUse,
+        }
+    }
+}
+
+impl From<ai::ErrorStopReason> for StopReason {
+    fn from(value: ai::ErrorStopReason) -> Self {
+        match value {
+            ai::ErrorStopReason::Aborted => Self::Aborted,
+            ai::ErrorStopReason::Error => Self::Error,
+        }
+    }
+}
+
+impl From<StopReason> for ai::StopReason {
+    fn from(value: StopReason) -> Self {
+        match value {
+            StopReason::Stop => Self::Stop,
+            StopReason::Length => Self::Length,
+            StopReason::ToolUse => Self::ToolUse,
+            StopReason::Error => Self::Error,
+            StopReason::Aborted => Self::Aborted,
+        }
+    }
+}
+
+impl From<ai::ModelThinkingLevel> for ThinkingLevel {
+    fn from(value: ai::ModelThinkingLevel) -> Self {
+        match value {
+            ai::ModelThinkingLevel::Off => Self::Off,
+            ai::ModelThinkingLevel::Minimal => Self::Minimal,
+            ai::ModelThinkingLevel::Low => Self::Low,
+            ai::ModelThinkingLevel::Medium => Self::Medium,
+            ai::ModelThinkingLevel::High => Self::High,
+            ai::ModelThinkingLevel::Xhigh => Self::Xhigh,
+            ai::ModelThinkingLevel::Max => Self::Max,
+        }
+    }
+}
+
+impl From<ThinkingLevel> for ai::ModelThinkingLevel {
+    fn from(value: ThinkingLevel) -> Self {
+        match value {
+            ThinkingLevel::Off => Self::Off,
+            ThinkingLevel::Minimal => Self::Minimal,
+            ThinkingLevel::Low => Self::Low,
+            ThinkingLevel::Medium => Self::Medium,
+            ThinkingLevel::High => Self::High,
+            ThinkingLevel::Xhigh => Self::Xhigh,
+            ThinkingLevel::Max => Self::Max,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content blocks
+// ---------------------------------------------------------------------------
+
+impl From<ai::TextContent> for crate::types::TextContent {
+    fn from(value: ai::TextContent) -> Self {
+        Self {
+            text: value.text,
+            text_signature: value.text_signature,
+        }
+    }
+}
+
+impl From<&crate::types::TextContent> for ai::TextContent {
+    fn from(value: &crate::types::TextContent) -> Self {
+        Self {
+            text: value.text.clone(),
+            text_signature: value.text_signature.clone(),
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+impl From<ai::ThinkingContent> for ThinkingContent {
+    fn from(value: ai::ThinkingContent) -> Self {
+        Self {
+            thinking: value.thinking,
+            thinking_signature: value.thinking_signature,
+            redacted: value.redacted,
+        }
+    }
+}
+
+impl From<&ThinkingContent> for ai::ThinkingContent {
+    fn from(value: &ThinkingContent) -> Self {
+        Self {
+            thinking: value.thinking.clone(),
+            thinking_signature: value.thinking_signature.clone(),
+            redacted: value.redacted,
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+impl From<ai::ImageContent> for ImageContent {
+    fn from(value: ai::ImageContent) -> Self {
+        Self {
+            data: value.data,
+            mime_type: value.mime_type,
+        }
+    }
+}
+
+impl From<&ImageContent> for ai::ImageContent {
+    fn from(value: &ImageContent) -> Self {
+        Self {
+            data: value.data.clone(),
+            mime_type: value.mime_type.clone(),
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+impl From<ai::ToolCall> for ToolCall {
+    fn from(value: ai::ToolCall) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            arguments: Value::Object(value.arguments),
+            thought_signature: value.thought_signature,
+        }
+    }
+}
+
+impl From<&ToolCall> for ai::ToolCall {
+    fn from(value: &ToolCall) -> Self {
+        Self {
+            id: value.id.clone(),
+            name: value.name.clone(),
+            arguments: match &value.arguments {
+                Value::Object(map) => map.clone(),
+                _ => JsonMap::new(),
+            },
+            thought_signature: value.thought_signature.clone(),
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+impl From<ai::AssistantContentBlock> for AssistantContent {
+    fn from(value: ai::AssistantContentBlock) -> Self {
+        match value {
+            ai::AssistantContentBlock::Text(text) => Self::Text(text.into()),
+            ai::AssistantContentBlock::Thinking(thinking) => Self::Thinking(thinking.into()),
+            ai::AssistantContentBlock::ToolCall(call) => Self::ToolCall(call.into()),
+        }
+    }
+}
+
+impl From<&AssistantContent> for ai::AssistantContentBlock {
+    fn from(value: &AssistantContent) -> Self {
+        match value {
+            AssistantContent::Text(text) => Self::Text(text.into()),
+            AssistantContent::Thinking(thinking) => Self::Thinking(thinking.into()),
+            AssistantContent::ToolCall(call) => Self::ToolCall(call.into()),
+        }
+    }
+}
+
+/// A raw, un-modeled user block only crossed the old JSON round-trip when it
+/// carried a recognized `type` tag. Reproduce that: re-read the value as a
+/// typed block; anything else is dropped, exactly as the old
+/// `serde_json::from_value::<UserPart>` would have dropped it.
+fn user_block(value: ai::UserContentBlock) -> Option<UserPart> {
+    match value {
+        ai::UserContentBlock::Text(text) => Some(UserPart::Text(text.into())),
+        ai::UserContentBlock::Image(image) => Some(UserPart::Image(image.into())),
+        ai::UserContentBlock::Raw(raw) => match serde_json::from_value::<ai::UserContentBlock>(raw)
+        {
+            Ok(ai::UserContentBlock::Text(text)) => Some(UserPart::Text(text.into())),
+            Ok(ai::UserContentBlock::Image(image)) => Some(UserPart::Image(image.into())),
+            _ => None,
+        },
+    }
+}
+
+impl From<ai::UserContent> for UserContent {
+    fn from(value: ai::UserContent) -> Self {
+        match value {
+            ai::UserContent::Text(text) => Self::Text(text),
+            ai::UserContent::Blocks(blocks) => {
+                Self::Parts(blocks.into_iter().filter_map(user_block).collect())
+            }
+        }
+    }
+}
+
+impl From<&UserContent> for ai::UserContent {
+    fn from(value: &UserContent) -> Self {
+        match value {
+            UserContent::Text(text) => Self::Text(text.clone()),
+            UserContent::Parts(parts) => Self::Blocks(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        UserPart::Text(text) => ai::UserContentBlock::Text(text.into()),
+                        UserPart::Image(image) => ai::UserContentBlock::Image(image.into()),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl From<ai::UserMessage> for UserMessage {
+    fn from(value: ai::UserMessage) -> Self {
+        Self {
+            content: value.content.into(),
+            timestamp: ts(value.timestamp),
+        }
+    }
+}
+
+impl From<&UserMessage> for ai::UserMessage {
+    fn from(value: &UserMessage) -> Self {
+        Self {
+            content: (&value.content).into(),
+            timestamp: back_ts(value.timestamp),
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (rare; manual field mapping keeps even this path Value-free)
+// ---------------------------------------------------------------------------
+
+fn diagnostic_error_to_value(error: &ai::DiagnosticErrorInfo) -> Value {
+    let mut map = error.rest.clone();
+    if let Some(name) = &error.name {
+        map.insert("name".into(), Value::String(name.clone()));
+    }
+    map.insert("message".into(), Value::String(error.message.clone()));
+    if let Some(stack) = &error.stack {
+        map.insert("stack".into(), Value::String(stack.clone()));
+    }
+    if let Some(code) = &error.code {
+        map.insert(
+            "code".into(),
+            match code {
+                ai::DiagnosticCode::Str(text) => Value::String(text.clone()),
+                ai::DiagnosticCode::Num(value) => number(value.as_f64()),
+            },
+        );
+    }
+    Value::Object(map)
+}
+
+fn diagnostic_error_from_value(value: &Value) -> Option<ai::DiagnosticErrorInfo> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let message = map.get("message")?.as_str()?.to_owned();
+    let name = map.get("name").and_then(Value::as_str).map(str::to_owned);
+    let stack = map.get("stack").and_then(Value::as_str).map(str::to_owned);
+    let code = match map.get("code") {
+        Some(Value::String(text)) => Some(ai::DiagnosticCode::Str(text.clone())),
+        Some(value) => value
+            .as_f64()
+            .map(|value| ai::DiagnosticCode::Num(value.into())),
+        None => None,
+    };
+    let mut rest = map.clone();
+    for key in ["name", "message", "stack", "code"] {
+        rest.remove(key);
+    }
+    Some(ai::DiagnosticErrorInfo {
+        name,
+        message,
+        stack,
+        code,
+        rest,
+    })
+}
+
+impl From<ai::AssistantMessageDiagnostic> for AssistantMessageDiagnostic {
+    fn from(value: ai::AssistantMessageDiagnostic) -> Self {
+        Self {
+            kind: value.type_,
+            timestamp: ts(value.timestamp),
+            error: value.error.as_ref().map(diagnostic_error_to_value),
+            details: value.details.map(Value::Object),
+        }
+    }
+}
+
+impl From<&AssistantMessageDiagnostic> for ai::AssistantMessageDiagnostic {
+    fn from(value: &AssistantMessageDiagnostic) -> Self {
+        Self {
+            type_: value.kind.clone(),
+            timestamp: back_ts(value.timestamp),
+            error: value.error.as_ref().and_then(diagnostic_error_from_value),
+            details: match &value.details {
+                Some(Value::Object(map)) => Some(map.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+impl From<ai::AssistantMessage> for AssistantMessage {
+    fn from(value: ai::AssistantMessage) -> Self {
+        Self {
+            content: value.content.into_iter().map(Into::into).collect(),
+            api: value.api,
+            provider: value.provider,
+            model: value.model,
+            response_model: value.response_model,
+            response_id: value.response_id,
+            diagnostics: value
+                .diagnostics
+                .map(|items| items.into_iter().map(Into::into).collect()),
+            usage: value.usage.into(),
+            stop_reason: value.stop_reason.into(),
+            stop_reason_raw: value.stop_reason_raw,
+            error_message: value.error_message,
+            timestamp: ts(value.timestamp),
+        }
+    }
+}
+
+impl From<&AssistantMessage> for ai::AssistantMessage {
+    fn from(value: &AssistantMessage) -> Self {
+        Self {
+            content: value.content.iter().map(Into::into).collect(),
+            api: value.api.clone(),
+            provider: value.provider.clone(),
+            model: value.model.clone(),
+            response_model: value.response_model.clone(),
+            response_id: value.response_id.clone(),
+            diagnostics: value
+                .diagnostics
+                .as_ref()
+                .map(|items| items.iter().map(Into::into).collect::<Vec<_>>()),
+            usage: (&value.usage).into(),
+            stop_reason: value.stop_reason.into(),
+            stop_reason_raw: value.stop_reason_raw.clone(),
+            error_message: value.error_message.clone(),
+            timestamp: back_ts(value.timestamp),
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+impl From<ai::ToolResultMessage> for ToolResultMessage {
+    fn from(value: ai::ToolResultMessage) -> Self {
+        Self {
+            tool_call_id: value.tool_call_id,
+            tool_name: value.tool_name,
+            content: value
+                .content
+                .into_iter()
+                .filter_map(|block| match user_block(block)? {
+                    UserPart::Text(text) => Some(ToolResultContent::Text(text)),
+                    UserPart::Image(image) => Some(ToolResultContent::Image(image)),
+                })
+                .collect(),
+            details: value.details,
+            is_error: value.is_error,
+            timestamp: ts(value.timestamp),
+        }
+    }
+}
+
+impl From<&ToolResultMessage> for ai::ToolResultMessage {
+    fn from(value: &ToolResultMessage) -> Self {
+        Self {
+            tool_call_id: value.tool_call_id.clone(),
+            tool_name: value.tool_name.clone(),
+            content: value
+                .content
+                .iter()
+                .map(|content| match content {
+                    ToolResultContent::Text(text) => ai::UserContentBlock::Text(text.into()),
+                    ToolResultContent::Image(image) => ai::UserContentBlock::Image(image.into()),
+                })
+                .collect(),
+            details: value.details.clone(),
+            is_error: value.is_error,
+            timestamp: back_ts(value.timestamp),
+            rest: JsonMap::new(),
+        }
+    }
+}
+
+impl From<ai::Message> for Message {
+    fn from(value: ai::Message) -> Self {
+        match value {
+            ai::Message::User(user) => Self::User(user.into()),
+            ai::Message::Assistant(assistant) => Self::Assistant(assistant.into()),
+            ai::Message::ToolResult(result) => Self::ToolResult(result.into()),
+        }
+    }
+}
+
+impl From<&Message> for ai::Message {
+    fn from(value: &Message) -> Self {
+        match value {
+            Message::User(user) => Self::User(user.into()),
+            Message::Assistant(assistant) => Self::Assistant(assistant.into()),
+            Message::ToolResult(result) => Self::ToolResult(result.into()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Models, tools, and stream events
+// ---------------------------------------------------------------------------
+
+impl From<ai::Model> for Model {
+    fn from(value: ai::Model) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            api: value.api,
+            provider: value.provider,
+            base_url: value.base_url,
+            reasoning: value.reasoning,
+            cost: value.cost.into(),
+            context_window: value.context_window,
+            max_tokens: value.max_tokens,
+        }
+    }
+}
+
+impl From<&Model> for ai::Model {
+    fn from(value: &Model) -> Self {
+        Self {
+            id: value.id.clone(),
+            name: value.name.clone(),
+            api: value.api.clone(),
+            provider: value.provider.clone(),
+            base_url: value.base_url.clone(),
+            reasoning: value.reasoning,
+            thinking_level_map: None,
+            input: Vec::new(),
+            cost: (&value.cost).into(),
+            context_window: value.context_window,
+            max_tokens: value.max_tokens,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+}
+
+impl From<ai::Tool> for ToolDefinition {
+    fn from(value: ai::Tool) -> Self {
+        Self {
+            name: value.name,
+            description: value.description,
+            parameters: value.parameters,
+        }
+    }
+}
+
+impl From<&ToolDefinition> for ai::Tool {
+    fn from(value: &ToolDefinition) -> Self {
+        Self {
+            name: value.name.clone(),
+            description: value.description.clone(),
+            parameters: value.parameters.clone(),
+        }
+    }
+}
+
+/// Convert a wire stream event into the loop's event shape without any
+/// intermediate `serde_json::Value`. This is the per-token hot path.
+#[must_use]
+pub fn stream_event_from_ai(event: &ai::AssistantMessageEvent) -> Option<AssistantMessageEvent> {
+    use ai::AssistantMessageEvent as In;
+    use crate::stream::AssistantMessageEvent as Out;
+    let partial = |message: &ai::AssistantMessage| AssistantMessage::from(message.clone());
+    Some(match event {
+        In::Start { partial: message } => Out::Start {
+            partial: partial(message),
+        },
+        In::TextStart {
+            content_index,
+            partial: message,
+        } => Out::TextStart {
+            content_index: idx(*content_index),
+            partial: partial(message),
+        },
+        In::TextDelta {
+            content_index,
+            delta,
+            partial: message,
+        } => Out::TextDelta {
+            content_index: idx(*content_index),
+            delta: delta.clone(),
+            partial: partial(message),
+        },
+        In::TextEnd {
+            content_index,
+            content,
+            partial: message,
+        } => Out::TextEnd {
+            content_index: idx(*content_index),
+            content: content.clone(),
+            partial: partial(message),
+        },
+        In::ThinkingStart {
+            content_index,
+            partial: message,
+        } => Out::ThinkingStart {
+            content_index: idx(*content_index),
+            partial: partial(message),
+        },
+        In::ThinkingDelta {
+            content_index,
+            delta,
+            partial: message,
+        } => Out::ThinkingDelta {
+            content_index: idx(*content_index),
+            delta: delta.clone(),
+            partial: partial(message),
+        },
+        In::ThinkingEnd {
+            content_index,
+            partial: message,
+            ..
+        } => Out::ThinkingEnd {
+            content_index: idx(*content_index),
+            partial: partial(message),
+        },
+        In::ToolcallStart {
+            content_index,
+            partial: message,
+        } => Out::ToolCallStart {
+            content_index: idx(*content_index),
+            partial: partial(message),
+        },
+        In::ToolcallDelta {
+            content_index,
+            delta,
+            partial: message,
+        } => Out::ToolCallDelta {
+            content_index: idx(*content_index),
+            delta: delta.clone(),
+            partial: partial(message),
+        },
+        In::ToolcallEnd {
+            content_index,
+            tool_call,
+            partial: message,
+        } => Out::ToolCallEnd {
+            content_index: idx(*content_index),
+            tool_call: tool_call.clone().into(),
+            partial: partial(message),
+        },
+        In::Done { reason, message } => Out::Done {
+            reason: (*reason).into(),
+            message: partial(message),
+        },
+        In::Error { reason, error } => Out::Error {
+            reason: (*reason).into(),
+            error: partial(error),
+        },
+    })
+}

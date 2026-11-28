@@ -1,7 +1,8 @@
 //! Real-provider stream adapter: uh-ai completion streaming bridged into the
-//! uh-agent loop's `StreamFn`/`ModelStream`, crossing the crate boundary by
-//! wire-shape (JSON) round-trip. Shared by uh-cli (print/json modes) and
-//! uh-daemon (session workers).
+//! uh-agent loop's `StreamFn`/`ModelStream`. Messages, tools, models, and
+//! events cross the crate boundary through the typed field-by-field
+//! conversions in [`uh_agent::ai_convert`] — no `serde_json::Value` per token.
+//! Shared by uh-cli (print/json modes) and uh-daemon (session workers).
 
 use std::sync::Arc;
 
@@ -56,10 +57,8 @@ pub fn model_thinking_level(level: ThinkingLevel) -> uh_types::ai::ModelThinking
 /// unchanged — hooks are advisory and must never fail the request.
 fn agent_payload_hook_to_ai(hook: uh_agent::stream::OnPayloadHook) -> uh_ai::types::OnPayloadHook {
     std::sync::Arc::new(move |payload: serde_json::Value, model: &Model| {
-        match json_round_trip::<_, uh_agent::types::Model>(model) {
-            Some(agent_model) => hook(payload, &agent_model),
-            None => Some(payload),
-        }
+        let agent_model = uh_agent::types::Model::from(model.clone());
+        hook(payload, &agent_model)
     })
 }
 
@@ -75,9 +74,8 @@ fn agent_response_hook_to_ai(
                 status: response.status,
                 headers: response.headers,
             };
-            if let Some(agent_model) = json_round_trip::<_, uh_agent::types::Model>(model) {
-                hook(agent_response, &agent_model);
-            }
+            let agent_model = uh_agent::types::Model::from(model.clone());
+            hook(agent_response, &agent_model);
         },
     )
 }
@@ -145,12 +143,12 @@ pub fn stream_once(
     context: LlmContext,
     options: StreamRequestOptions,
 ) -> anyhow::Result<Box<dyn ModelStream>> {
-    let messages: Vec<uh_types::ai::Message> = context
-        .messages
-        .iter()
-        .filter_map(json_round_trip)
-        .collect();
-    let tools: Vec<uh_types::ai::Tool> = context.tools.iter().filter_map(json_round_trip).collect();
+    // Typed field-by-field conversion: one pass over the context, no
+    // `serde_json::Value` trees, and no silent dropping of a message whose
+    // JSON shape did not round-trip.
+    let messages: Vec<uh_types::ai::Message> =
+        context.messages.iter().map(Into::into).collect();
+    let tools: Vec<uh_types::ai::Tool> = context.tools.iter().map(Into::into).collect();
     let ai_context = uh_types::ai::Context {
         system_prompt: context.system_prompt,
         messages,
@@ -201,11 +199,7 @@ pub fn stream_once(
             }
         }
         let result = stream.result().await;
-        if let Some(converted) = json_round_trip::<_, uh_agent::types::AssistantMessage>(&result) {
-            handle.end(Some(converted));
-        } else {
-            handle.end(None);
-        }
+        handle.end(Some(uh_agent::types::AssistantMessage::from(result)));
     });
     // Keep the pump task alive as long as the stream lives.
     let (forwarder, consumer) = (forwarder, consumer);
@@ -224,111 +218,15 @@ pub fn real_stream_fn(api_key: Option<String>, model: Model) -> StreamFn {
     }))))
 }
 
-/// Convert one uh-ai stream event into the uh-agent loop's event enum.
-/// Payloads cross the boundary by wire-shape (JSON) round-trip.
-///
-/// # Panics
-///
-/// Panics when an assistant message cannot round-trip across the two
-/// crates' wire shapes (a structural shape-mismatch bug).
+/// Convert one uh-ai stream event into the uh-agent loop's event enum with
+/// typed field-by-field conversions. This is the per-token hot path: no
+/// `serde_json::Value`, no `expect` on wire data, no panic on a shape the
+/// agent types do not model.
 #[must_use]
 pub fn convert_stream_event(
     event: &uh_types::ai::AssistantMessageEvent,
 ) -> Option<uh_agent::stream::AssistantMessageEvent> {
-    use uh_agent::stream::AssistantMessageEvent as Out;
-    use uh_types::ai::AssistantMessageEvent as In;
-    fn convert_partial(
-        message: &uh_types::ai::AssistantMessage,
-    ) -> uh_agent::types::AssistantMessage {
-        json_round_trip(message).expect("assistant wire shapes match")
-    }
-    Some(match event {
-        In::Start { partial } => Out::Start {
-            partial: convert_partial(partial),
-        },
-        In::TextStart {
-            content_index,
-            partial,
-        } => Out::TextStart {
-            content_index: *content_index as usize,
-            partial: convert_partial(partial),
-        },
-        In::TextDelta {
-            content_index,
-            delta,
-            partial,
-        } => Out::TextDelta {
-            content_index: *content_index as usize,
-            delta: delta.clone(),
-            partial: convert_partial(partial),
-        },
-        In::TextEnd {
-            content_index,
-            content,
-            partial,
-        } => Out::TextEnd {
-            content_index: *content_index as usize,
-            content: content.clone(),
-            partial: convert_partial(partial),
-        },
-        In::ThinkingStart {
-            content_index,
-            partial,
-        } => Out::ThinkingStart {
-            content_index: *content_index as usize,
-            partial: convert_partial(partial),
-        },
-        In::ThinkingDelta {
-            content_index,
-            delta,
-            partial,
-        } => Out::ThinkingDelta {
-            content_index: *content_index as usize,
-            delta: delta.clone(),
-            partial: convert_partial(partial),
-        },
-        In::ThinkingEnd {
-            content_index,
-            partial,
-            ..
-        } => Out::ThinkingEnd {
-            content_index: *content_index as usize,
-            partial: convert_partial(partial),
-        },
-        In::ToolcallStart {
-            content_index,
-            partial,
-        } => Out::ToolCallStart {
-            content_index: *content_index as usize,
-            partial: convert_partial(partial),
-        },
-        In::ToolcallDelta {
-            content_index,
-            delta,
-            partial,
-        } => Out::ToolCallDelta {
-            content_index: *content_index as usize,
-            delta: delta.clone(),
-            partial: convert_partial(partial),
-        },
-        In::ToolcallEnd {
-            content_index,
-            tool_call,
-            partial,
-        } => Out::ToolCallEnd {
-            content_index: *content_index as usize,
-            tool_call: json_round_trip(tool_call).expect("tool call wire shapes match"),
-            partial: convert_partial(partial),
-        },
-        In::Done { reason, message } => Out::Done {
-            reason: json_round_trip(reason).expect("stop reason wire shapes match"),
-            message: convert_partial(message),
-        },
-        In::Error { reason, error } => Out::Error {
-            reason: json_round_trip(reason).expect("stop reason wire shapes match"),
-            error: convert_partial(error),
-        },
-    })
+    uh_agent::ai_convert::stream_event_from_ai(event)
 }
 
 /// Wrap the consumer so the pump task is aborted when the stream drops.
