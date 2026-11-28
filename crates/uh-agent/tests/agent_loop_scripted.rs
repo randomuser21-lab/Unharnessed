@@ -18,7 +18,7 @@ use uh_agent::stream::AssistantMessageEvent;
 use uh_agent::types::{
     AgentContext, AgentEvent, AgentMessage, AgentTool, AgentToolResult, AgentToolUpdateCallback,
     AssistantContent, AssistantMessage, Message, Model, StopReason, TextContent, ToolExecutionMode,
-    ToolResultContent, ToolResultMessage, UserContent,
+    ToolResultContent, ToolResultMessage,
 };
 
 fn test_model() -> Model {
@@ -165,6 +165,15 @@ fn single_text(content: &[ToolResultContent]) -> &str {
     }
 }
 
+/// Same assertion for the wire-level tool result `convert_to_llm` now hands
+/// the provider. The wire type names its text blocks `UserContentBlock`.
+fn single_wire_text(content: &[uh_types::ai::UserContentBlock]) -> &str {
+    match content {
+        [uh_types::ai::UserContentBlock::Text(uh_types::ai::TextContent { text, .. })] => text,
+        other => panic!("expected single text block, got {other:?}"),
+    }
+}
+
 fn event_type(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::AgentStart => "agent_start",
@@ -282,15 +291,21 @@ async fn tool_call_turn_dispatches_and_feeds_result_back() {
     assert_eq!(calls.len(), 2);
     let second = &calls[1];
     assert_eq!(second.messages.len(), 3);
-    assert!(matches!(&second.messages[0], Message::User(_)));
-    assert!(matches!(&second.messages[1], Message::Assistant(_)));
+    assert!(matches!(
+        &second.messages[0],
+        uh_types::ai::Message::User(_)
+    ));
+    assert!(matches!(
+        &second.messages[1],
+        uh_types::ai::Message::Assistant(_)
+    ));
     let result = match &second.messages[2] {
-        Message::ToolResult(result) => result,
+        uh_types::ai::Message::ToolResult(result) => result,
         other => panic!("expected toolResult, got {other:?}"),
     };
     assert_eq!(result.tool_call_id, "call-1");
     assert!(!result.is_error);
-    assert_eq!(single_text(&result.content), "echo:hi");
+    assert_eq!(single_wire_text(&result.content), "echo:hi");
 
     let state = agent.state().await;
     // user, assistant(toolUse), toolResult, assistant(final text)
@@ -631,9 +646,9 @@ async fn steering_message_injects_before_next_turn() {
         .messages
         .iter()
         .filter_map(|m| match m {
-            Message::User(u) => match &u.content {
-                UserContent::Text(t) => Some(t.as_str()),
-                UserContent::Parts(_) => None,
+            uh_types::ai::Message::User(u) => match &u.content {
+                uh_types::ai::UserContent::Text(t) => Some(t.as_str()),
+                uh_types::ai::UserContent::Blocks(_) => None,
             },
             _ => None,
         })

@@ -126,7 +126,10 @@ pub struct ToolDefinition {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmContext {
     pub system_prompt: Option<String>,
-    pub messages: Vec<crate::types::Message>,
+    /// Already-converted wire messages (the output of `convert_to_llm`). The
+    /// provider moves this array straight into the request without another
+    /// per-message conversion pass.
+    pub messages: Vec<uh_types::ai::Message>,
     pub tools: Vec<ToolDefinition>,
 }
 
