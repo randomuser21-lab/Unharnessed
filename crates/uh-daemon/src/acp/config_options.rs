@@ -16,6 +16,7 @@
 //! `get_available_models` / `set_model` / `set_thinking_level` wire
 //! commands — the rust forms of the TS `AgentConnection` seams.
 
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -138,61 +139,145 @@ pub fn model_value(provider: &str, model_id: &str) -> String {
     serde_json::json!([provider, model_id]).to_string()
 }
 
+/// The immutable discovered-model part of the `model` select (TS
+/// `sessionConfigOptions`'s discovered `Map`): the rendered options in
+/// discovery order, computed once per catalog and reused across the
+/// per-turn refreshes. The current model is *not* part of it — it is
+/// upserted live each refresh (an out-of-band failover switch, an
+/// auth-revoked or undiscovered current model stays selectable), so the
+/// cached head never goes stale on a model move.
+///
+/// The cache is keyed by a fingerprint over exactly the fields the
+/// rendered options observe (model value, label name, and the `_meta`
+/// payload: context window, input kinds, price). A catalog refresh, an
+/// auth change that alters the available set, or a `models.json` edit
+/// changes the fingerprint and rebuilds; an unchanged catalog (the
+/// `AgentEnd` common case) reuses the head and only recomputes the small
+/// current-model / thinking-level parts.
+#[derive(Debug, Default)]
+pub(crate) struct ModelOptionsCache {
+    fingerprint: String,
+    options: Vec<SessionConfigSelectOption>,
+}
+
+impl ModelOptionsCache {
+    /// The discovered-model options, recomputed only when `models`
+    /// changed since the last call (the fingerprint compare).
+    fn discovered(&mut self, models: &[Model]) -> &[SessionConfigSelectOption] {
+        let fingerprint = discovered_fingerprint(models);
+        if self.fingerprint != fingerprint {
+            self.options = discovered_model_options(models);
+            self.fingerprint = fingerprint;
+        }
+        &self.options
+    }
+}
+
+/// The discovered models' rendered-option fingerprint: every field the
+/// rendered options read, in discovery order, with unit separators that
+/// cannot appear in a model field. A change here is exactly a change to
+/// the rendered head (or its order), so the compare is both necessary
+/// and sufficient.
+fn discovered_fingerprint(models: &[Model]) -> String {
+    let mut fingerprint = String::with_capacity(models.len() * 48);
+    for model in models {
+        fingerprint.push_str(&model.provider);
+        fingerprint.push('\u{1f}');
+        fingerprint.push_str(&model.id);
+        fingerprint.push('\u{1f}');
+        fingerprint.push_str(&model.name);
+        fingerprint.push('\u{1f}');
+        fingerprint.push_str(&model.context_window.to_string());
+        fingerprint.push('\u{1f}');
+        for input in &model.input {
+            let _ = write!(fingerprint, "{input:?},");
+        }
+        fingerprint.push('\u{1f}');
+        fingerprint.push_str(&model.cost.input.0.to_string());
+        fingerprint.push('\u{1e}');
+    }
+    fingerprint
+}
+
+/// The discovered models rendered as `model` select options in discovery
+/// order (TS `sessionConfigOptions`'s discovered `Map` iteration): the
+/// per-model value, label, and `_meta`. The upsert collapses a duplicate
+/// `(provider, id)` to its first slot, exactly like the TS `Map`.
+fn discovered_model_options(models: &[Model]) -> Vec<SessionConfigSelectOption> {
+    let mut available: Vec<(String, PickerModel)> = Vec::new();
+    let upsert =
+        |available: &mut Vec<(String, PickerModel)>, value: String, entry: PickerModel| {
+            match available.iter_mut().find(|(key, _)| *key == value) {
+                Some(slot) => slot.1 = entry,
+                None => available.push((value, entry)),
+            }
+        };
+    for candidate in models {
+        upsert(
+            &mut available,
+            model_value(&candidate.provider, &candidate.id),
+            PickerModel::from_model(candidate),
+        );
+    }
+    available
+        .iter()
+        .map(|(value, model)| SessionConfigSelectOption {
+            value: value.clone(),
+            name: format!("{} ({})", model.name, model.provider),
+            meta: model.meta.as_ref().map(model_meta),
+        })
+        .collect()
+}
+
 /// Build the session's configuration options (TS `sessionConfigOptions`):
 /// a `model` select over the discovered models (the current model always
 /// selectable), plus a `thought_level` select when the model has
 /// selectable levels (#2858's map-driven capability — see the gate below).
 /// No model resolves to no options, exactly like the TS builder.
+///
+/// The discovered-model head is reused from `cache` across refreshes (only
+/// recomputed when the catalog changed); the current model is upserted
+/// into a copy of it live, so a failover switch, a revoked or undiscovered
+/// current model, and a thinking-level resize are all observed without a
+/// full rebuild.
 pub fn session_config_options(
     model: Option<PickerModel>,
     thinking_level: &str,
     available_levels: &[String],
     models: &[Model],
+    cache: &mut ModelOptionsCache,
 ) -> Vec<SessionConfigOption> {
     let Some(model) = model else {
         return Vec::new();
     };
-    // The available map (TS `new Map` keyed by model value): discovered
-    // models in discovery order, the current model always present (an
-    // auth-revoked or undiscovered current model stays selectable).
-    let mut available: Vec<(String, PickerModel)> = Vec::new();
-    // An entry without details (the agent-state view of the current
-    // model) keeps the discovered entry's.
-    let upsert =
-        |available: &mut Vec<(String, PickerModel)>, value: String, mut entry: PickerModel| {
-            match available.iter_mut().find(|(key, _)| *key == value) {
-                Some(slot) => {
-                    if entry.meta.is_none() {
-                        entry.meta = slot.1.meta.take();
-                    }
-                    slot.1 = entry;
-                }
-                None => available.push((value, entry)),
+    // The discovered head (cached), then the current model upserted live:
+    // the current model is always present (an auth-revoked or undiscovered
+    // current model stays selectable), and an entry without details (the
+    // agent-state view) keeps the discovered entry's.
+    let mut available = cache.discovered(models).to_vec();
+    let value = model_value(&model.provider, &model.id);
+    let name = format!("{} ({})", model.name, model.provider);
+    let meta = model.meta.as_ref().map(model_meta);
+    match available.iter_mut().find(|option| option.value == value) {
+        Some(slot) => {
+            if slot.meta.is_none() {
+                slot.meta = meta;
             }
-        };
-    for candidate in models {
-        let value = model_value(&candidate.provider, &candidate.id);
-        upsert(&mut available, value, PickerModel::from_model(candidate));
+            slot.name = name;
+        }
+        None => available.push(SessionConfigSelectOption {
+            value: value.clone(),
+            name,
+            meta,
+        }),
     }
-    upsert(
-        &mut available,
-        model_value(&model.provider, &model.id),
-        model.clone(),
-    );
     let mut options = vec![SessionConfigOption {
         id: "model".to_string(),
         name: "Model".to_string(),
         kind: "select",
         category: "model".to_string(),
-        current_value: model_value(&model.provider, &model.id).into(),
-        options: available
-            .iter()
-            .map(|(value, model)| SessionConfigSelectOption {
-                value: value.clone(),
-                name: format!("{} ({})", model.name, model.provider),
-                meta: model.meta.as_ref().map(model_meta),
-            })
-            .collect(),
+        current_value: value.into(),
+        options: available,
     }];
     // #2858's map-driven capability: the levels list is the capability on
     // both transports (the in-process side computes
@@ -342,7 +427,7 @@ mod tests {
 
     #[test]
     fn no_model_yields_no_options() {
-        assert!(session_config_options(None, "medium", &levels(&["off"]), &[]).is_empty());
+        assert!(session_config_options(None, "medium", &levels(&["off"]), &[], &mut ModelOptionsCache::default()).is_empty());
     }
 
     /// #2858's map-driven capability: the effort picker follows the
@@ -355,7 +440,7 @@ mod tests {
         let flagged_false =
             PickerModel::from_model(&model("faux", "map-model", "Map Model", false));
         let mapped = levels(&["minimal", "low", "medium", "high", "xhigh"]);
-        let options = session_config_options(Some(flagged_false.clone()), "high", &mapped, &[]);
+        let options = session_config_options(Some(flagged_false.clone()), "high", &mapped, &[], &mut ModelOptionsCache::default());
         assert_eq!(
             options.len(),
             2,
@@ -366,10 +451,10 @@ mod tests {
         // A model with no selectable surface (`off` only) hides the
         // picker even when the list is non-empty.
         let off_only =
-            session_config_options(Some(flagged_false.clone()), "off", &levels(&["off"]), &[]);
+            session_config_options(Some(flagged_false.clone()), "off", &levels(&["off"]), &[], &mut ModelOptionsCache::default());
         assert_eq!(off_only.len(), 1, "no surface, no picker: {off_only:?}");
         // An empty levels list hides it too.
-        let none = session_config_options(Some(flagged_false), "off", &[], &[]);
+        let none = session_config_options(Some(flagged_false), "off", &[], &[], &mut ModelOptionsCache::default());
         assert_eq!(none.len(), 1, "no levels, no picker: {none:?}");
     }
 
@@ -385,6 +470,7 @@ mod tests {
             "medium",
             &levels(&["off", "medium", "high"]),
             &models,
+            &mut ModelOptionsCache::default(),
         );
         assert_eq!(options.len(), 2);
         let model_option = &options[0];
@@ -429,7 +515,7 @@ mod tests {
         // A discovered model with the same (provider, id): the current
         // model replaces the discovered entry in place (TS `Map.set`).
         let models = vec![model("faux", "shared", "Discovered Name", false)];
-        let options = session_config_options(Some(current), "off", &levels(&["off"]), &models);
+        let options = session_config_options(Some(current), "off", &levels(&["off"]), &models, &mut ModelOptionsCache::default());
         assert_eq!(options[0].options.len(), 1);
         assert_eq!(options[0].options[0].name, "Live Name (faux)");
         // Non-reasoning current model: no effort option.
@@ -439,7 +525,7 @@ mod tests {
     #[test]
     fn response_value_carries_config_options() {
         let current = PickerModel::from_model(&model("faux", "faux-1", "Faux Model", false));
-        let options = session_config_options(Some(current), "off", &[], &[]);
+        let options = session_config_options(Some(current), "off", &[], &[], &mut ModelOptionsCache::default());
         let value = config_options_value(&options);
         assert_eq!(value["configOptions"][0]["id"], "model");
         assert_eq!(
