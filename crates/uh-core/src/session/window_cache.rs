@@ -56,7 +56,7 @@ impl Generation {
 /// aggregate — so the window's prefix totals match a full read. The
 /// sidecar is plain serde JSON without `deny_unknown_fields`: keys this
 /// format does not read are ignored on load.
-pub(super) const SNAPSHOT_VERSION: u32 = 7;
+pub(super) const SNAPSHOT_VERSION: u32 = 8;
 
 #[derive(Clone, Serialize, Deserialize)]
 // The mirrored TS API shape is deliberate (the booleans are the
@@ -80,6 +80,12 @@ pub(super) struct Snapshot {
     pub stats: WindowStats,
     pub first_user: Option<serde_json::Value>,
     pub goal: Option<crate::goals::GoalState>,
+    /// The latest `thread_todo_state` row on the older path (hydrated like
+    /// `goal`, so a compacted session resumes with its plan intact).
+    /// Absent in a v7 sidecar; the version bump forces a re-walk rather than
+    /// serving a snapshot built before this field existed.
+    #[serde(default)]
+    pub todo: Option<crate::todos::TodoState>,
     /// Whether the active branch already carries an
     /// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] row: the
     /// subscription warning's once-per-session-lifecycle gate, hydrated

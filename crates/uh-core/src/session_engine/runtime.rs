@@ -8,12 +8,13 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::goals::GoalHostResponse;
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::session::manager::SessionManager;
+use crate::todos::TodoDriver;
 
 use super::goal_driver::GoalDriver;
 use super::host_requests::handle_goal_host_request;
+use super::todo_host_requests::handle_todo_host_request;
 
 /// The host-side purge of queued goal-context turns (TS
 /// `_clearQueuedGoalContexts` at the `_completeGoalFromHost` site): the
@@ -25,6 +26,8 @@ pub type QueuedGoalContextPurge = Arc<dyn Fn() + Send + Sync>;
 /// Session-scoped runtime state the kernel bridge reaches.
 pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
+    /// The host-side todo list, rehydrated from the session on every build.
+    todo_driver: Arc<Mutex<TodoDriver>>,
     /// Invoked after a kernel `goal.complete` or `goal.block` settles the goal (TS
     /// `_completeGoalFromHost` -> `_clearQueuedGoalContexts`); `None` when
     /// the embedding owns no queued goal contexts.
@@ -37,6 +40,7 @@ impl SessionRuntime {
     pub fn new(session: &SessionManager) -> Self {
         Self {
             goal_driver: Arc::new(Mutex::new(GoalDriver::load_persisted(session))),
+            todo_driver: Arc::new(Mutex::new(TodoDriver::load_persisted(session))),
             goal_complete_purge: None,
         }
     }
@@ -50,6 +54,11 @@ impl SessionRuntime {
     #[must_use]
     pub fn goal_driver(&self) -> &Arc<Mutex<GoalDriver>> {
         &self.goal_driver
+    }
+
+    #[must_use]
+    pub fn todo_driver(&self) -> &Arc<Mutex<TodoDriver>> {
+        &self.todo_driver
     }
 
     /// Register the `goal.*` handlers onto a handler map.
@@ -102,6 +111,43 @@ impl SessionRuntime {
                 })
             }),
         );
+        // The todo bridge shares one driver and one session lock, so a
+        // read-modify-write is atomic with respect to other todo requests.
+        // The goal driver is read-only here: it supplies the objective the
+        // list is planned around.
+        for request_type in [
+            "todo.list",
+            "todo.add",
+            "todo.update",
+            "todo.complete",
+            "todo.remove",
+            "todo.clear",
+        ] {
+            let todo = self.todo_driver.clone();
+            let goal = self.goal_driver.clone();
+            let session = session.clone();
+            handlers.register(
+                request_type,
+                host_handler(move |payload| {
+                    let todo = todo.clone();
+                    let goal = goal.clone();
+                    let session = session.clone();
+                    Box::pin(async move {
+                        let mut todo = todo.lock().await;
+                        let goal = goal.lock().await;
+                        let mut session = session.lock().await;
+                        let response = handle_todo_host_request(
+                            request_type,
+                            &payload.data,
+                            &mut todo,
+                            &goal,
+                            &mut session,
+                        )?;
+                        host_ok(&response)
+                    })
+                }),
+            );
+        }
         self.register_settling_handler("goal.complete", session.clone(), handlers);
         self.register_settling_handler("goal.block", session, handlers);
     }
@@ -145,7 +191,7 @@ impl SessionRuntime {
     }
 }
 
-fn host_ok(response: &GoalHostResponse) -> anyhow::Result<Value> {
+fn host_ok<T: serde::Serialize>(response: &T) -> anyhow::Result<Value> {
     serde_json::to_value(response).map_err(anyhow::Error::new)
 }
 
