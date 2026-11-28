@@ -38,4 +38,4 @@ compatible.
 
 ## Depends on
 
-serde, serde_json, thiserror, anyhow, tokio, libc (memory release). No workspace crates.
+serde, serde_json, thiserror, anyhow, libc (memory release). No workspace crates.
