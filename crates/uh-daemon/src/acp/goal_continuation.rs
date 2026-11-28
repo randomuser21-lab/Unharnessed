@@ -318,7 +318,9 @@ mod tests {
                     config: std::sync::Arc::new(super::super::InProcessConfig {
                         published: tokio::sync::Mutex::new(Vec::new()),
                         models: tokio::sync::Mutex::new(Vec::new()),
-                        model_options: tokio::sync::Mutex::new(Default::default()),
+                        model_options: tokio::sync::Mutex::new(
+                            crate::acp::config_options::ModelOptionsCache::default(),
+                        ),
                     }),
                     config_refresh: None,
                 }),
