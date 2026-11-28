@@ -3,7 +3,7 @@
 
 use crate::theme::{Rgb, ACCENT, WHITE};
 
-/// The extension's soft curve (`--uh-soft`), near enough: fast, then settling.
+/// The soft curve (`--uh-soft`): fast, then settling.
 #[must_use]
 pub fn soft(p: f64) -> f64 {
     1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(4)
@@ -102,7 +102,7 @@ const WAVE_GAP_MAX: f64 = 0.25;
 const WAVE_MAX_LAG: f64 = 0.15;
 const WAVE_MIN_SPAN: f64 = 0.03;
 
-/// The front that brings a streaming text in (the extension's `wave.ts`):
+/// The front that brings a streaming text in:
 /// each update's characters are spread, in order, over the time until the
 /// next update is expected, and fade in from the page behind the front. The
 /// effect follows the stream, never the reverse.

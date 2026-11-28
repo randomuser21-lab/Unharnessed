@@ -3,10 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://marketplace.visualstudio.com/items?itemName=Unharnessed.unharnessed-agent"><img alt="VS Code" src="https://img.shields.io/badge/VS_Code-Marketplace-86defc?style=for-the-badge&labelColor=1a1a1b&logo=visualstudiocode&logoColor=white"></a>
   <a href="#architecture"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.98-86defc?style=for-the-badge&labelColor=1a1a1b&logo=rust&logoColor=white"></a>
   <a href="#architecture"><img alt="Python" src="https://img.shields.io/badge/Python-3.11+-86defc?style=for-the-badge&labelColor=1a1a1b&logo=python&logoColor=white"></a>
-  <a href="#architecture"><img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-webview-86defc?style=for-the-badge&labelColor=1a1a1b&logo=typescript&logoColor=white"></a>
   <a href="#providers-and-failover"><img alt="Providers" src="https://img.shields.io/badge/Providers-30+-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
 </p>
@@ -18,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://marketplace.visualstudio.com/items?itemName=Unharnessed.unharnessed-agent"><b>Install in VS Code</b></a>
+  <a href="#install"><b>Install for the terminal</b></a>
   &nbsp;·&nbsp;
   <a href="#three-ways-to-run"><b>Three ways to run</b></a>
   &nbsp;·&nbsp;
@@ -28,14 +26,14 @@
 </p>
 
 <p align="center">
-  <code>rust</code> · <code>python kernel</code> · <code>vs code</code> · <code>acp</code> · <code>mcp</code> · <code>open source</code>
+  <code>rust</code> · <code>python kernel</code> · <code>terminal</code> · <code>acp</code> · <code>mcp</code> · <code>open source</code>
 </p>
 
 ---
 
 Unharnessed is a coding agent harness built on one idea: **the model gets exactly one tool**, `ipython`, a persistent CPython REPL. There is no `read`, no `grep`, no `edit_file`, no `web_fetch`. Reading a file, searching a repository, patching forty call sites, starting a dev server or calling an MCP service: all of it is Python the model writes, in a kernel that stays alive for the whole session.
 
-The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions, the VS Code panel. It ships as a VS Code extension, a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent.
+The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent.
 
 > [!WARNING]
 > Unharnessed never asks before running a command. The model's Python and shell commands run with your user permissions, and the kernel is **not** a sandbox. Use it in a container, a VM or a disposable checkout. [Why there are no permission prompts](#no-permission-prompts).
@@ -57,7 +55,7 @@ The harness around it (Rust) does the rest of the job: the agent loop, compactio
 - [Skills](#skills) · [`AGENTS.md`](#agentsmd--claudemd) · [MCP](#mcp-inside-the-kernel)
 - [Providers and failover](#providers-and-failover): your subscription, any key, local models
 - [What we left out](#what-we-left-out): no sub-agents, no memory, no permission prompts
-- [Surfaces](#surfaces): VS Code, terminal, CLI, ACP
+- [Surfaces](#surfaces): terminal, CLI, ACP
 - [Architecture](#architecture) · [Install](#install) · [Build from source](#build-from-source) · [Development](#development)
 
 ---
@@ -192,7 +190,7 @@ await goal.block("reason")     # only the user or an outside change can lift thi
 ```
 
 - **Optional token budget** (`--goal-token-budget`, or `goal.create(..., token_budget=)`): when it runs out, the goal turns `budget_limited` and the model is told to wrap up, not to declare victory.
-- **Pause, resume, clear** from `/goal` or from the message box in VS Code, which shows the goal's line and its timer.
+- **Pause, resume, clear** from `/goal` or from the terminal UI's message box, which shows the goal's line and its timer.
 - **It can't loop forever.** A turn is *idle* when it calls no tool while no `bash()` command runs. After **3 idle turns in a row**, the harness marks the goal `blocked` with the model's last words as the reason, and the hand comes back (`-p` exits 0).
 
   Why: on Terminal-Bench, before this rule, a model that was truly stuck kept answering *"Operator action is required, I will not falsely mark the goal complete"* to every continuation: 440 replies and $37 on a task where the official Codex run spent $4.82.
@@ -230,7 +228,7 @@ An idle session doesn't need you to start its next turn. Three events do it:
 2. **A goal's backoff ends**, or its wait on a running command does.
 3. **A provider quota resets** (see [Providers and failover](#providers-and-failover)).
 
-In VS Code and ACP, the agent starts the turn itself and streams it like any other. With `-p`, the process waits for them before exiting, at most `--background-wait-ms` per wait (10 minutes by default, `0` for no wait), then kills what is still running.
+In the terminal UI and ACP, the agent starts the turn itself and streams it like any other. With `-p`, the process waits for them before exiting, at most `--background-wait-ms` per wait (10 minutes by default, `0` for no wait), then kills what is still running.
 
 ---
 
@@ -293,7 +291,7 @@ unharnessed mcp add docs --url https://example.com/mcp --oauth          # HTTP
 unharnessed mcp add fs -- npx -y @modelcontextprotocol/server-filesystem .  # stdio
 ```
 
-In VS Code, the settings screen also lists a catalog of services to connect in one click.
+The terminal UI's settings screen also lists a catalog of services to connect in one click.
 
 ---
 
@@ -363,17 +361,9 @@ Every rule in a system prompt is a decision made for the model, and it sits in t
 
 ## Surfaces
 
-### VS Code
-
-[**Unharnessed Agent**](https://marketplace.visualstudio.com/items?itemName=Unharnessed.unharnessed-agent) puts the agent in the secondary side bar: sign-in, model and reasoning pickers, the conversation, and a **kernel panel** that shows the running `bash()` commands (with their live tail, and a stop button) and the variables in the kernel.
-
-- **Conversations run in the background.** Each one has its own agent process and its own kernel: switching conversations stops nothing, and several can work at once. The history menu marks the ones working and the ones that finished since you last looked.
-- **Idle conversations sleep** after 90 minutes without work: the agent stops and saves its kernel's variables; opening the conversation brings them back. It never sleeps while a turn, a goal or a `bash()` command runs.
-- **A context ring** next to send shows how full the window is and how much the provider's cache took, and tells when a compaction is coming.
-
 ### Terminal
 
-`unharnessed`, run in a terminal with no `-p`, opens the same panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the providers' sign-ins, the model and effort menus, the saved conversations, the settings, MCP servers and skills. It is an ACP client of its own agent process, like the extension. [Install](#install) it with one command.
+`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the providers' sign-ins, the model and effort menus, the saved conversations, the settings, MCP servers and skills. It is an ACP client of its own agent process. [Install](#install) it with one command.
 
 ```bash
 unharnessed                       # a new conversation in this folder
@@ -398,7 +388,7 @@ unharnessed prompt                                # the assembled system prompt
 
 ### ACP
 
-`unharnessed --mode acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio, so any ACP client (Zed, ...) can drive it: model, reasoning-effort and fast-mode pickers as config options, follow-up queueing, and wake-up turns streamed as `session/update`. The VS Code extension is itself an ACP client.
+`unharnessed --mode acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) over stdio, so any ACP client (Zed, ...) can drive it: model, reasoning-effort and fast-mode pickers as config options, follow-up queueing, and wake-up turns streamed as `session/update`. The terminal UI is itself an ACP client of this same surface.
 
 ---
 
@@ -406,12 +396,11 @@ unharnessed prompt                                # the assembled system prompt
 
 ```text
 ┌─────────────────────────┐   ACP (JSON-RPC, stdio)   ┌────────────────────────────────┐
-│ VS Code extension       │ ────────────────────────▶ │ unharnessed  (Rust)            │
-│ TypeScript + React      │                           │                                │
-└─────────────────────────┘                           │ uh-cli      binary, -p, logins │
-                                                      │ uh-tui      terminal UI        │
-                                                      │ uh-daemon   ACP transport      │
-              unharnessed -p / --mode json  ────────▶ │ uh-core     session engine     │
+│ uh-tui  terminal UI     │ ────────────────────────▶ │ unharnessed  (Rust)            │
+└─────────────────────────┘                           │                                │
+              unharnessed -p / --mode json  ────────▶ │ uh-cli      binary, -p, logins │
+                     or --mode acp        ────────▶ │ uh-daemon   ACP transport      │
+                                                      │ uh-core     session engine     │
                                                       │ uh-agent    turn loop          │
                                                       │ uh-ai       providers          │
                                                       │ uh-models   model catalog      │
@@ -436,7 +425,6 @@ unharnessed prompt                                # the assembled system prompt
 | [`crates/uh-cli`](crates/uh-cli) | the `unharnessed` binary: flags, `-p` runtime, provider sign-ins |
 | [`unharnessed-runtime`](unharnessed-runtime) | the Python kernel: the REPL protocol, `bash()`, the MCP client, snapshots |
 | [`skills`](skills) | the built-in skills: `goal`, `mcp`, `attach-image` |
-| [`vscode`](vscode) | the extension and its React webview |
 
 Dependencies go one way, from `uh-types` up to `uh-cli`. Each crate's README states its scope, its non-goals and its public API.
 
@@ -458,9 +446,7 @@ irm https://unharnessed.dev/install.ps1 | iex
 
 [`install.sh`](install.sh) downloads the latest release's build for your machine, checks its SHA-256, puts it in `~/.local/share/unharnessed/<version>/`, links `~/.local/bin/unharnessed` to it and builds the kernel. Then `unharnessed`, in a project's folder, opens the terminal UI. The same command updates; `... | sh -s -- --version <v>` installs one release, `... | sh -s -- --uninstall` removes the agent and keeps `~/.unharnessed` (your conversations, keys and settings). It edits no shell file: when `~/.local/bin` is not on your `PATH`, it prints the line that adds it. On Windows, [`install.ps1`](install.ps1) does the same in `%LOCALAPPDATA%\unharnessed\<version>\`, points the junction `%LOCALAPPDATA%\unharnessed\current` to it and puts that on your user `PATH`; `& ([scriptblock]::Create((irm <url>))) -Uninstall` removes it.
 
-**VS Code**: install [Unharnessed Agent](https://marketplace.visualstudio.com/items?itemName=Unharnessed.unharnessed-agent) from the Marketplace, open the panel and sign in. The agent binary ships inside the extension.
-
-Both need [uv](https://docs.astral.sh/uv/) to build the kernel the first time:
+It needs [uv](https://docs.astral.sh/uv/) to build the kernel the first time:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -468,14 +454,11 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ## Build from source
 
-Rust 1.98.1 (pinned in `rust-toolchain.toml`), [uv](https://docs.astral.sh/uv/), and Node for the extension.
+Rust 1.98.1 (pinned in `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 cargo build --release -p uh-cli --bin unharnessed
 ./target/release/unharnessed --unharnessed-bootstrap     # build the kernel venv
-
-cd vscode && npm install && npm run build                 # the extension; F5 runs it against the debug binary
-npm run package                                           # a .vsix for this platform, agent included
 ```
 
 Credentials come from `~/.unharnessed/auth.json` (written by the sign-ins) or the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
@@ -489,7 +472,4 @@ Credentials come from `~/.unharnessed/auth.json` (written by the sign-ins) or th
 - `uv run scripts/unharnessed-tui-e2e.py <dir>`: the terminal UI on a recorded conversation: frames drawn without a terminal, and the replay in a pseudo-terminal. `unharnessed --tui-replay crates/uh-tui/recordings/demo.out` plays it; `scripts/unharnessed-tui-record.py <dir>` records another.
 - `uv run scripts/unharnessed-tui-live-e2e.py <dir>`: the live terminal UI in a pseudo-terminal, over its own agent with the faux provider and a real kernel, its providers' screen (a key saved and removed, a sign-in started, stopped and failing, nothing reachable), its message box (the `@` menu and the links of the files mentioned, the `/` menu of the commands, prompts and skills, a message sent into the running turn, the messages sent before), its model and effort menus, its saved conversations (a new one, one opened, one deleted, `--resume` alone), its kernel's panel (a server's port opened and the server stopped, the panel scrolled), a goal (paused, coming back with its conversation, resumed, ended), its settings (a switch, a number and a model written, the agent restarted; an MCP server added, changed, turned off, signed in to and removed; a Marketplace service added by a token; a skill made and turned off, a folder of skills added; groups of instructions per model), a sent message changed (the conversation gone back), and images (dropped, pasted, sent, refused). It leaves the frames each session exchanged (`<dir>/live-*.rec`), which `--tui-replay` plays.
 - `uv run scripts/unharnessed-install-e2e.py <dir>`: the terminal install on the release binary (`cargo build --release -p uh-cli` first): the archive `scripts/unharnessed-package.sh` makes of it, then `install.sh` on machines of its own (a HOME under `<dir>`, a PATH of the installer's tools), the archives served over HTTP on this machine: installed under `sh`, `dash` and `bash`, updated, gone back, refused (an archive changed, cut short, of another version, of something else, a build that does not run, a file where the link goes, a script cut short), each platform's archive asked for, the kernel built with uv and said without, a session in the installed terminal UI, uninstalled.
-- `cd vscode && npm run typecheck`: the extension's types. F5 opens an Extension Development Host with `UNHARNESSED_BIN` pointing at the debug binary.
-- `cd vscode && npm run test:e2e`: drives a real VS Code through each scenario of `test/e2e/run.mjs` with the faux provider (`UNHARNESSED_E2E_ONLY=<name>` runs one).
-- `UNHARNESSED_E2E_VSIX=<the .vsix> node test/e2e/run.mjs` (from `vscode/`): the same scenarios on a packaged `.vsix`, installed by VS Code.
-- A pushed tag `vscode-v<version>` releases the extension and the terminal's archives: [`extension-release.yml`](.github/workflows/extension-release.yml) builds the `.vsix` and the terminal's `unharnessed-<target>.tar.gz` of macOS, Linux and Windows (installed on its runner by `install.sh`, or `install.ps1`), attaches them to a GitHub release, then publishes the `.vsix` files to the Marketplace through Trusted Publishing (the publisher trusts this workflow: no token is kept). Run by hand, the workflow only builds them. `unharnessed.dev/install.sh` and `unharnessed.dev/install.ps1` redirect to `install.sh` and `install.ps1` on `main`, which install the latest release.
+- A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows (installed on its runner by `install.sh`, or `install.ps1`), checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them. `unharnessed.dev/install.sh` and `unharnessed.dev/install.ps1` redirect to `install.sh` and `install.ps1` on `main`, which install the latest release.

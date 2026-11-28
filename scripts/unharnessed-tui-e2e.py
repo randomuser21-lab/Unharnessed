@@ -13,7 +13,7 @@ sequences, controls, wide and combining characters); one of servers the
 panel is asked to stop, the agent refusing or not; and the replay in a
 pseudo-terminal, its output read by a terminal emulator: what a terminal
 shows is the frame drawn without one, the keys work, the mouse opens and
-closes what folds and scrolls, the colours are the extension's (24 bits,
+closes what folds and scrolls, the colours are the TUI's (24 bits,
 else the 256-colour palette, NO_COLOR or not), and the terminal is given
 back.
 
@@ -58,7 +58,7 @@ FAILED = []
 # streams; the turn has just ended and its work folds; all is settled, past the recording's end.
 THINKING, RUNNING, SERVING, AGAIN, ANSWERING, FOLDING, DONE = 1.5, 5.6, 12.2, 18.1, 20.75, 24.5, 27.6
 
-# The extension's colours (vscode/webview/styles.css, the dark theme).
+# The TUI's colours (the dark theme).
 BG, RAISED, BUBBLE, INK, ACCENT = "1a1a1b", "222223", "2a2a2c", "ececee", "86defc"
 
 
@@ -215,7 +215,7 @@ def scenario_colours():
     trace = Trace("colours")
     frames = trace.frames(DEMO, [SERVING, ANSWERING, DONE], "--ansi", "--size", "120x34")
     behind = colours(frames[SERVING], 48)
-    check("colours: the page, the panel, the message box and the user's message are the extension's greys",
+    check("colours: the page, the panel, the message box and the user's message are the TUI's greys",
           {sgr(BG), sgr(RAISED), sgr(BUBBLE)} <= behind, behind)
     check("colours: the page's grey is behind every row's first cell",
           all(row.startswith(f"\x1b[0;38;2;{sgr(INK)};48;2;{sgr(BG)}") for row in frames[SERVING]))
@@ -601,7 +601,7 @@ def scenario_terminal():
     check("terminal: what the terminal shows is the frame drawn without one",
           term.shows(want("--size", "120x34"), "paused while the answer streams"))
     said = term.rows()[3].index("Serve the pages")
-    check("terminal: the page, the wordmark and the user's message have the extension's colours",
+    check("terminal: the page, the wordmark and the user's message have the TUI's colours",
           (term.cell(0, 0).bg, term.cell(0, 2).fg, term.cell(0, 3).fg, term.cell(3, said).bg) == (BG, ACCENT, INK, BUBBLE),
           (term.cell(0, 0).bg, term.cell(0, 2).fg, term.cell(0, 3).fg, term.cell(3, said).bg))
     check("terminal: each frame reaches the terminal whole (synchronized updates)",

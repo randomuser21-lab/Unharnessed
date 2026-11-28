@@ -1,6 +1,6 @@
 //! The agent: one `unharnessed --mode acp` process, and the JSON-RPC lines
-//! exchanged with it over its input and output, as the VS Code extension
-//! does (`vscode/src/agent.ts`). It runs in a process group of its own, so
+//! exchanged with it over its input and output. It runs in a process group
+//! of its own, so
 //! what the terminal sends its foreground programs (an interrupt, a hangup
 //! when the window closes) does not reach it: it ends when its input
 //! closes, its kernel saved.

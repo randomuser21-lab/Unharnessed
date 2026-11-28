@@ -28,7 +28,7 @@ its name so the ACP code stays where it was.
   `bash()` finishes, a goal backoff or its wait on a command ends, or a quota resets while no prompt
   runs, the agent starts the turn itself (`acp/prompt.rs`, `start_wake_turn`):
   it streams like a prompt turn but answers no request, and a client prompt
-  waits for it to settle. The `_unharnessed/providers/*` extension methods
+  waits for it to settle. The `_unharnessed/providers/*` ACP methods
   (`acp/providers.rs`) list the providers, save or remove an API key, and run
   a browser sign-in, relaying its steps (sign-in URL, paste prompts, Prime team
   picker) as `_unharnessed/providers/login_update` notifications.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end checks of what the panel's chat reads over ACP on the real
-binary (VSCODE_PLAN.md step 6): a streamed turn (reasoning, text, a Python
+binary: a streamed turn (reasoning, text, a Python
 cell and its output), each reasoning block's start and end, what started
 each turn (the prompt, or a wake the agent runs on its own), a cancelled
 turn, the slash commands the session advertises (session commands, prompt

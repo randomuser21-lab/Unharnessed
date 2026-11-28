@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end checks of the model pickers over ACP on the real binary
-(VSCODE_PLAN.md step 4): the `model`, `thought_level` and `fast_mode`
+the `model`, `thought_level` and `fast_mode`
 config options of `session/new`, each model's details in `_meta`, a
 selection applied, persisted and restored by the next process, the fast
 mode reaching the provider request, and the pickers following a login

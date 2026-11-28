@@ -71,7 +71,7 @@ kernel_check "goal.get()" $rc json "$OUT/runtime_api.out" "'remaining_tokens'"
 kernel_check "mcp.list_connections()" $rc json "$OUT/runtime_api.out" 'mcp: list'
 
 # 4. A kernel variable survives a session resume (kernel state snapshot):
-# an ACP session (the VS Code transport) sets it and closes, then a print
+# an ACP session (the terminal UI's transport) sets it and closes, then a print
 # run continues that session and reads it back.
 echo "\$ unharnessed-acp-session.py (sets smoke_var, then session/close)" > "$OUT/state_set.out"
 python3 "$ROOT/scripts/unharnessed-acp-session.py" "$BIN" "$WORK" "$OUT/sessions" "$MODEL" \

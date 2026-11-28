@@ -1,5 +1,5 @@
 //! The session's folder as the `@` menu lists it: its files, less the ones
-//! git ignores (the extension lists them with git). Outside a repository
+//! git ignores, listed with git. Outside a repository
 //! the hidden ones are left out too.
 
 use std::path::Path;

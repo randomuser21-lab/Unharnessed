@@ -16,7 +16,7 @@
 //! what it asks for goes to the agent, a sign-in to an MCP server takes
 //! the providers' sign-in screen, and a restart starts another agent on
 //! the conversation. A message goes with the images attached to it (files
-//! dropped on the terminal, the paths VS Code's terminal types for them
+//! dropped on the terminal, the paths a terminal types for them
 //! taken as such; the clipboard's image, at Ctrl+V or at a Cmd+V the
 //! terminal pastes nothing for); one that takes an
 //! earlier message's place goes once the agent went back to before that
@@ -64,11 +64,11 @@ const SETTLE: f64 = 4.0;
 /// The most frames taken between two drawings.
 const BATCH: usize = 2000;
 /// How long the agent has to save its kernel and exit once its input
-/// closed (the extension's), and after how long the wait is told.
+/// closed, and after how long the wait is told.
 const EXIT_WAIT: Duration = Duration::from_secs(40);
 const EXIT_QUIET: Duration = Duration::from_millis(1200);
 /// How long a button of the goal's waits for the goal to move before it
-/// acts again (the extension's).
+/// acts again.
 const GOAL_WAIT: f64 = 5.0;
 /// How many of the agent's last error lines are kept, to show if it stops.
 const SAID: usize = 20;
@@ -79,7 +79,7 @@ const SECRETS: [(&str, &str); 3] = [
     (settings::MCP_SET_TOKEN, "token"),
 ];
 /// How long a letter of what the terminal writes at once waits for the
-/// next, and for how long it is held so: VS Code's terminal types the
+/// next, and for how long it is held so: some terminals type the
 /// path of a file dropped on it, in pieces of 50 characters 5 ms apart.
 const RUN_GAP: Duration = Duration::from_millis(25);
 const RUN_MOST: Duration = Duration::from_millis(400);
@@ -1979,7 +1979,7 @@ fn reader(tell: mpsc::Sender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinH
                 let _ = tell.send(Came::Gone);
                 break;
             };
-            // A path starts so: what follows at once may be a file dropped on VS Code's terminal.
+            // A path starts so: what follows at once may be a dropped file's path.
             let mut events = vec![event];
             if typed(&events[0]).is_some_and(|first| matches!(first, '\'' | '"' | '/')) {
                 next = at_once(&mut events, home.as_deref());
@@ -2007,7 +2007,7 @@ fn typed(event: &Event) -> Option<char> {
 }
 
 /// What the terminal writes at once after the first of `keys`, read into
-/// them: the path of a file dropped on VS Code's terminal comes so, typed
+/// them: the path of a dropped file comes so, typed
 /// and not pasted. When they are the paths of images, they turn into the
 /// paste the other terminals make of them. Answers what came after them.
 fn at_once(keys: &mut Vec<Event>, home: Option<&Path>) -> Option<Event> {

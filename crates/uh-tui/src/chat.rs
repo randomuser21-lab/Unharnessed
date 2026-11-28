@@ -4,8 +4,8 @@
 //! use, its settings, the models and the reasoning efforts its session can
 //! be set to, and the folder's saved conversations. It can go back to
 //! before a message (`REWIND`): that message and what came after then
-//! leave it. It reads the frames the VS Code extension reads
-//! (`vscode/src/chat.ts`, `session.ts`, `history.ts`), a part of them for
+//! leave it. It reads the frames the agent sends over ACP, a part of them
+//! for
 //! now: one prompt at a time, the messages sent into its turn, the turns
 //! the agent starts on its own, a saved conversation coming back, where
 //! the conversation was compacted. A new agent is a new conversation: it

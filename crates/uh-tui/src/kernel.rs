@@ -1,7 +1,7 @@
 //! The kernel's panel: the commands the agent left serving in the
 //! background, with their last lines, and the variables of its REPL
 //! (`_unharnessed/kernel/*`, crates/uh-daemon/src/acp/kernel.rs). The rows
-//! follow the extension's (`vscode/webview/Kernel.tsx`): only a command that
+//! follow what the panel shows: only a command that
 //! listens on a port is listed, while it runs; one that ends well lights up
 //! and goes, any other goes at once; a variable lights up when it is made
 //! or bound to another object, and opens on the start of its value

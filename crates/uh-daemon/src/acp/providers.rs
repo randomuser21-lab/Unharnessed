@@ -1,5 +1,5 @@
-//! Provider login over ACP: the `_unharnessed/providers/*` extension methods
-//! the VS Code extension's login screens drive. The flows are the
+//! Provider login over ACP: the `_unharnessed/providers/*` methods the
+//! terminal UI's login screens drive. The flows are the
 //! composition root's ([`ProviderAuthCommands`], implemented in uh-cli);
 //! this module lists the providers, stores and removes credentials, and
 //! relays a running login's panel requests (the sign-in URL, the paste

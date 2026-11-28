@@ -26,7 +26,7 @@
 // runtime boundary below (see crates/uh-cli/README.md).
 pub(crate) mod args;
 // The provider logins serve the ACP `_unharnessed/providers/*` methods
-// (the VS Code extension's login screens); their contract (the flow's
+// (the terminal UI's login screens); their contract (the flow's
 // request channel and the command trait) lives in uh-daemon next to the
 // ACP handlers. The `#[allow(dead_code)]` modules below hold the MCP
 // login flows, which no frontend exposes yet; they are kept on purpose

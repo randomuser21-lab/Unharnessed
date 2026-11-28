@@ -2,8 +2,7 @@
 //! (connected, the servers of this machine, subscriptions, API keys), a
 //! row opening on its key or on a question before its credential changes;
 //! and the screen of a browser sign-in under way. It takes the place of the
-//! conversation, as in the extension (`vscode/webview/Providers.tsx`,
-//! `SignIn.tsx`). This file holds what the user set on it and how it is
+//! conversation. This file holds what the user set on it and how it is
 //! drawn; what the agent says of its providers is in `providers`.
 
 use std::cell::Cell;
@@ -21,7 +20,7 @@ use crate::view::{caret, with_caret, Area, Screen, Ui, MARGIN};
 
 /// The widest the screen's column runs.
 const PAGE_MAX: u16 = 80;
-/// From this many providers on, a field filters them (the extension's).
+/// From this many providers on, a field filters them.
 const SEARCH_FROM: usize = 9;
 /// How long a copy says it was made, in seconds.
 const COPIED: f64 = 1.2;
@@ -533,7 +532,7 @@ pub fn field(
     ]
 }
 
-/// How a row is connected, or why it is not (the extension's words).
+/// How a row is connected, or why it is not.
 fn status(provider: &Provider) -> Vec<Glyph> {
     let muted = |text: &str| glyphs(text, Ink::muted(), 0);
     if let Some(models) = &provider.local {

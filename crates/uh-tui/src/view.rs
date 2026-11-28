@@ -1,9 +1,8 @@
 //! The screen: the conversation on the left, the kernel's panel on the
-//! right, the message box under the conversation. It follows the
-//! extension's look (`vscode/webview/Chat.tsx`, `Kernel.tsx`, `styles.css`):
-//! the same page, surfaces told apart by a step of lightness, the cyan for
-//! what is live. On top of the message box, the conversation's goal while
-//! it has one (`Goal.tsx`). Over the message box, while an `@` word is written, the
+//! right, the message box under the conversation. Its look: one page,
+//! surfaces told apart by a step of lightness, the cyan for what is live.
+//! On top of the message box, the conversation's goal while it has one.
+//! Over the message box, while an `@` word is written, the
 //! folder's files it may name; while the message starts with a `/`, the
 //! commands, prompts and skills it may run (`slash`); or the menu the user
 //! opened from the bar under it, of the models or of the reasoning effort
@@ -67,7 +66,7 @@ const QUIET: f64 = 0.9;
 /// The most rows an open cell shows of its code and of what it printed.
 const CODE_ROWS: usize = 24;
 const OUTPUT_ROWS: usize = 12;
-/// What the message box asks for while nothing is written in it (the extension's).
+/// What the message box asks for while nothing is written in it.
 const PLACEHOLDER: &str = "Ask Unharnessed";
 /// The mark that stops the agent: a click on it does.
 const STOP: char = '■';
@@ -619,7 +618,7 @@ fn conversation(
 }
 
 /// `glyphs`, drawn from `text`, with each mention of a file or a folder
-/// the session's has lying on the accent, as the extension's pill.
+/// the session's has lying on the accent, as a pill.
 fn marked(glyphs: &mut [Glyph], text: &str, files: Option<&Paths>) {
     let Some(files) = files else {
         return;
@@ -1224,10 +1223,10 @@ pub fn with_caret(mut row: Vec<Glyph>, at: usize, caret: Ink) -> Vec<Glyph> {
 }
 
 /// What stands in the bar for the model while no provider is connected: a
-/// click on it leads to the providers' screen (the extension's).
+/// click on it leads to the providers' screen.
 const CONNECT: &str = "Connect a provider";
 
-/// A reasoning effort as the extension names it.
+/// A reasoning effort's name.
 #[must_use]
 pub fn effort_name(level: &str) -> String {
     match level {
@@ -1243,7 +1242,7 @@ pub fn effort_name(level: &str) -> String {
 }
 
 /// The reasoning effort as a track, a stretch per level, lit up to the
-/// current one (the extension's slider, at rest); then its name.
+/// current one (the slider, at rest); then its name.
 fn effort(chat: &Chat) -> Vec<Glyph> {
     let Some(current) = chat.effort.as_deref() else {
         return Vec::new();
@@ -1919,7 +1918,7 @@ fn item_lines(turn: &Turn, index: usize, at: usize, ui: &Ui, width: usize, now: 
 /// How long a compaction's rules take to grow out of it.
 const SEAMS: f64 = 0.7;
 
-/// Where the conversation was compacted (the extension's mark), across
+/// Where the conversation was compacted, across
 /// the conversation. While it runs, its words shine beside the spinner;
 /// once over, "Compacted" and how many tokens it summarized, between two
 /// rules. Landing, its letters come in blue and settle, the rules grow out

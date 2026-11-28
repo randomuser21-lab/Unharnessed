@@ -1,5 +1,5 @@
 //! The MCP servers on the settings screen: the `_unharnessed/mcp/*`
-//! extension methods. They read the agent dir's files afresh on each call,
+//! methods. They read the agent dir's files afresh on each call,
 //! so they show what the agent will use when it next starts.
 //!
 //! - `_unharnessed/mcp/list` answers `{ servers }`: the `mcpServers`

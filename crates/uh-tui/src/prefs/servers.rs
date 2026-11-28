@@ -1,8 +1,7 @@
-//! An MCP server of the `mcpServers` setting as its form writes it (the
-//! extension's `vscode/webview/SettingsMcp.tsx`): reached by a URL, with
-//! its sign-in, or by a command, with the variables it gets. What the form
-//! does not show of an entry (headers, tool filters, timeouts) stays as
-//! the file has it.
+//! An MCP server of the `mcpServers` setting as its form writes it:
+//! reached by a URL, with its sign-in, or by a command, with the variables
+//! it gets. What the form does not show of an entry (headers, tool filters,
+//! timeouts) stays as the file has it.
 
 use serde_json::{json, Map, Value};
 

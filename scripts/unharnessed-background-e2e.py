@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end checks of what the VS Code extension needs to keep one agent per
+"""End-to-end checks of what keeps one agent per
 conversation alive (BACKGROUND_PLAN.md step 0), on the real binary, a real
 kernel and the faux provider (no network).
 
@@ -202,7 +202,7 @@ def stop_after_cell(name, how, code="b = 2"):
 
 
 def host_gone(name):
-    """The client dies (VS Code closing): the agent's input, output and
+    """The client dies (the terminal closing): the agent's input, output and
     error pipes all close at once, mid-work. It still saves its kernel."""
     work = workdir(name)
     agent_dir = str(work.parent / "agent")

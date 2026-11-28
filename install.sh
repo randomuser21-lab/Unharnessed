@@ -195,7 +195,7 @@ main() {
   if [ -n "${UNHARNESSED_INSTALL_FROM:-}" ]; then
     from=${UNHARNESSED_INSTALL_FROM%/}
   elif [ -n "$version" ]; then
-    from=https://github.com/$REPOSITORY/releases/download/vscode-v$version
+    from=https://github.com/$REPOSITORY/releases/download/v$version
   else
     from=https://github.com/$REPOSITORY/releases/latest/download
   fi

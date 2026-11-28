@@ -37,7 +37,7 @@ The `unharnessed` binary and composition root.
   `codex_subscription_login.rs`, `prime_inference_login.rs`): the provider
   list, the API-key store and the browser sign-ins, implementing uh-daemon's
   `provider_auth` contract over the auth-panel channel. The ACP
-  `_unharnessed/providers/*` methods drive them (the VS Code extension's
+  `_unharnessed/providers/*` methods drive them (the terminal UI's
   login screens).
 - **MCP login logic** kept for a future front-end (`mcp_login.rs`,
   `client_auth.rs`): the MCP auth flows, driven through the same channel.

@@ -3,9 +3,8 @@
 #   scripts/unharnessed-package.sh [target] [out-dir]
 # `target` is one of: darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64
 # (default: this machine; Windows builds under Git Bash, for install.ps1); `out-dir` defaults to target/package/. The agent is built for it with
-# cargo, like vscode/scripts/package.mjs does (a platform other than this
-# machine's needs its Rust target and linker), and archived with what it looks
-# for beside itself, the same files the extension ships in its bin/:
+# cargo (a platform other than this machine's needs its Rust target and
+# linker), and archived with what it looks for beside itself:
 #   unharnessed/unharnessed            the agent (unharnessed.exe on Windows)
 #   unharnessed/package.json           the version `unharnessed --version` says
 #   unharnessed/unharnessed-runtime/   the kernel's Python package
@@ -13,8 +12,8 @@
 #   unharnessed/LICENSE
 # Of the runtime and the skills, the files git tracks are shipped.
 # It writes <out-dir>/unharnessed-<target>.tar.gz and, beside it, its
-# .sha256. The version is the extension's (vscode/package.json), whose
-# release the archive is attached to.
+# .sha256. The version is the workspace's ([workspace.package] in
+# Cargo.toml), whose release the archive is attached to.
 #   UNHARNESSED_BIN=<file>           archive this binary, build nothing
 #   UNHARNESSED_PACKAGE_VERSION=<v>  the version to say, instead
 set -eu
@@ -50,8 +49,8 @@ case "$target" in
   *) exe=unharnessed ;;
 esac
 
-version=${UNHARNESSED_PACKAGE_VERSION:-$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$repo/vscode/package.json" | head -n 1)}
-[ -n "$version" ] || { echo "no version in vscode/package.json" >&2; exit 1; }
+version=${UNHARNESSED_PACKAGE_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)}
+[ -n "$version" ] || { echo "no version in Cargo.toml" >&2; exit 1; }
 
 built=${UNHARNESSED_BIN:-}
 if [ -z "$built" ]; then

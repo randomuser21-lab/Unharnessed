@@ -1,5 +1,4 @@
-//! The settings of the General tab, as the extension lays them out
-//! (`vscode/webview/Settings.tsx`): compaction, retries, switching
+//! The settings of the General tab: compaction, retries, switching
 //! providers, usage limits, images; and how a number is shown and typed in
 //! its unit.
 

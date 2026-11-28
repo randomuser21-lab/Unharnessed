@@ -166,7 +166,7 @@ param(
     if ($env:UNHARNESSED_INSTALL_FROM) {
       $from = $env:UNHARNESSED_INSTALL_FROM.TrimEnd('/', '\')
     } elseif ($wanted) {
-      $from = "https://github.com/$repository/releases/download/vscode-v$wanted"
+      $from = "https://github.com/$repository/releases/download/v$wanted"
     } else {
       $from = "https://github.com/$repository/releases/latest/download"
     }

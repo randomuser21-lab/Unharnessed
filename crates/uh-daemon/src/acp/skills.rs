@@ -1,5 +1,5 @@
 //! The skills on the settings screen: the `_unharnessed/skills/*`
-//! extension methods. They read the skill folders and the settings afresh
+//! methods. They read the skill folders and the settings afresh
 //! on each call, and write the global settings file only.
 //!
 //! - `_unharnessed/skills/list` answers

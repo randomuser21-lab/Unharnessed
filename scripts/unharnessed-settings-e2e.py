@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end checks of the settings screen's methods over ACP on the real
-binary (VSCODE_PLAN.md step 5): `_unharnessed/settings/get` and `set` on
+binary: `_unharnessed/settings/get` and `set` on
 the global settings.json, what a write keeps and refuses, a live key (the
 retries) reaching the next request without a restart, a restart key
 (modelInstructions) reaching the next process, the settings removed
@@ -129,7 +129,7 @@ class Agent:
         self.agent_dir = OUT / name / "agent"
         work = OUT / name / "work"
         if at_home:
-            # VS Code without a folder open: the agent runs in the home
+            # no folder open: the agent runs in the home
             # folder, its agent dir the default ~/.unharnessed.
             home = work = OUT / name / "home"
             self.agent_dir = home / ".unharnessed"

@@ -1,11 +1,10 @@
 //! The settings' screen: the agent's global settings, its MCP servers, its
 //! skills and its instructions per model, a tab each, in the
-//! conversation's place (the extension's `vscode/webview/Settings.tsx`,
-//! `SettingsMcp.tsx`, `SettingsSkills.tsx`, `SettingsInstructions.tsx`). A
-//! change is written at once; the ones the agent reads when it starts
-//! wait for a restart, which the screen offers. This file holds what the
-//! user set on the screen and what a key or a click on it asks for;
-//! `draw` shows it; what the agent says of its settings is in `settings`.
+//! conversation's place. A change is written at once; the ones the agent
+//! reads when it starts wait for a restart, which the screen offers. This
+//! file holds what the user set on the screen and what a key or a click on
+//! it asks for; `draw` shows it; what the agent says of its settings is in
+//! `settings`.
 
 use std::cell::Cell;
 
@@ -32,7 +31,7 @@ pub use draw::draw;
 use general::{Control, Unit};
 use servers::Written;
 
-/// From this many skills on, a field filters them (the extension's).
+/// From this many skills on, a field filters them.
 const SEARCH_FROM: usize = 9;
 /// The most rows a list of models shows in a form.
 pub const LIST_ROWS: usize = 8;

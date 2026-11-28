@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end checks of the provider logins over ACP on the real binary
-(`_unharnessed/providers/*`, VSCODE_PLAN.md step 3): the provider list, an
+(`_unharnessed/providers/*`): the provider list, an
 API key saved and removed, a key from the environment, a stored Anthropic
 subscription and its warning, and the browser logins up to their first
 network call (the sign-in URL, the paste prompts, a bad paste, a cancel, a

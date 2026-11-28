@@ -2,9 +2,7 @@
 //! them (`session/list`, `crates/uh-daemon/src/acp/history.rs`), and the
 //! screen that shows them, the newest first, in the conversation's place:
 //! one opens (its agent starts on its file), the one that is open has the
-//! check, and one can be deleted once the row asked again. It follows the
-//! extension's history menu (`vscode/src/history.ts`,
-//! `vscode/webview/History.tsx`).
+//! check, and one can be deleted once the row asked again.
 
 use std::cell::Cell;
 
@@ -23,7 +21,7 @@ use crate::view::{Screen, Ui};
 
 /// Deletes a saved conversation.
 pub const DELETE: &str = "_unharnessed/sessions/delete";
-/// From this many conversations on, a field filters them (the extension's).
+/// From this many conversations on, a field filters them.
 const SEARCH_FROM: usize = 8;
 
 /// One saved conversation.

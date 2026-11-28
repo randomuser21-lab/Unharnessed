@@ -8,7 +8,7 @@
 //! drives one engine turn with follow-up queueing semantics,
 //! `session/set_config_option` applies a picker selection, and
 //! `session/cancel` / `session/close` stop work. The
-//! `_unharnessed/providers/*` extension methods list the providers and run
+//! `_unharnessed/providers/*` methods list the providers and run
 //! their logins (`providers.rs`); the `_unharnessed/settings/*` ones read
 //! and write the global settings file (`settings.rs`), the
 //! `_unharnessed/mcp/*` ones list the MCP servers and remove their

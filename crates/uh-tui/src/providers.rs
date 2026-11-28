@@ -2,9 +2,8 @@
 //! `_unharnessed/providers/*` methods
 //! (`crates/uh-daemon/src/acp/providers.rs`): the rows of its list, the
 //! browser sign-in under way with its steps, and what saving a key or
-//! removing a credential came to. It follows the extension's
-//! `vscode/src/providers.ts`, without the servers of this machine being
-//! added from here.
+//! removing a credential came to, without the servers of this machine
+//! being added from here.
 
 use std::collections::HashMap;
 
