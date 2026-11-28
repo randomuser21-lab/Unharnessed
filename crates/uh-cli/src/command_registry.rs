@@ -81,12 +81,18 @@ and prints the per-layer breakdown (cached static layers, then the dynamic tail)
         "--cwd <dir>         Assemble for this working directory (default: current)",
         "--json              Print segments and prompt as JSON",
     ]),
-    CommandSpec::new(&["update"], "update", "Update to the latest release"),
 ];
 
 /// Command names that once existed and now print removal guidance.
-pub const REMOVED_COMMAND_NAMES: &[&str] =
-    &["app", "daemon", "install", "manage", "remove", "uninstall"];
+pub const REMOVED_COMMAND_NAMES: &[&str] = &[
+    "app",
+    "daemon",
+    "install",
+    "manage",
+    "remove",
+    "uninstall",
+    "update",
+];
 
 /// The top-level public command names.
 pub fn public_command_names() -> Vec<&'static str> {
