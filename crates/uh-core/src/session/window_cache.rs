@@ -198,12 +198,21 @@ fn sync_counts() -> &'static Mutex<std::collections::HashMap<PathBuf, u64>> {
 
 #[cfg(test)]
 pub(crate) fn sync_call_count(path: &Path) -> u64 {
-    sync_counts().lock().unwrap().get(path).copied().unwrap_or(0)
+    sync_counts()
+        .lock()
+        .unwrap()
+        .get(path)
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 fn note_sync(path: &Path) {
-    *sync_counts().lock().unwrap().entry(path.to_owned()).or_insert(0) += 1;
+    *sync_counts()
+        .lock()
+        .unwrap()
+        .entry(path.to_owned())
+        .or_insert(0) += 1;
 }
 
 #[cfg(not(test))]

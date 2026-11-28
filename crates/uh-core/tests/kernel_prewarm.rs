@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use uh_core::session_engine::compact_session::CompactOutcome;
 use uh_core::session_engine::engine::{create_session, SessionEngine, SessionEngineConfig};
-use uh_core::session_engine::provider_adapter::{real_stream_fn};
+use uh_core::session_engine::provider_adapter::real_stream_fn;
 use uh_core::session_engine::{PromptOptions, PromptOutcome};
 use uh_types::session::FileEntry;
 

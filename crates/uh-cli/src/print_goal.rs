@@ -721,7 +721,7 @@ impl PrintGoalSurface {
 mod tests {
     use super::*;
     use serde_json::json;
-    
+
     /// One test at a time over the global faux registry.
     static FAUX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

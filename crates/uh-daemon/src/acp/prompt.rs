@@ -506,9 +506,7 @@ async fn run_prompt_turn(
         let final_message = if final_message.stop_reason == uh_types::ai::StopReason::Error {
             match retry_failed_turn(&mode, &session, &final_message).await {
                 Ok(retried) if retried.parked => break,
-                Ok(retried) => {
-                    uh_types::ai::AssistantMessage::from(&retried.message)
-                }
+                Ok(retried) => uh_types::ai::AssistantMessage::from(&retried.message),
                 Err(error) => {
                     turn_failure = Some(format!("{error:#}"));
                     break;

@@ -11,7 +11,7 @@ const FAUX_REQUEST_BUDGET: u64 = 16_384;
 use serde_json::json;
 use tokio::sync::{mpsc, Mutex};
 use uh_core::session_engine::engine::{create_session, SessionEngineConfig};
-use uh_core::session_engine::provider_adapter::{real_stream_fn};
+use uh_core::session_engine::provider_adapter::real_stream_fn;
 
 use super::super::producer::UpdateProducer;
 use super::super::prompt::handle_session_prompt;

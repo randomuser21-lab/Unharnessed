@@ -863,7 +863,8 @@ fn turn_rows_share_one_durability_sync() {
     let before = super::super::window_cache::sync_call_count(&path);
     let mut parent = "leaf".to_owned();
     for id in ["r1", "r2", "r3"] {
-        let row = json!({"type":"thinking_level_change","id":id,"parentId":parent,"thinkingLevel":"low"});
+        let row =
+            json!({"type":"thinking_level_change","id":id,"parentId":parent,"thinkingLevel":"low"});
         append_cached(
             &path,
             format!("{row}\n").as_bytes(),
@@ -877,7 +878,13 @@ fn turn_rows_share_one_durability_sync() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.lines().any(|line| line.contains("\"id\":\"r3\"")));
     sync_pending(&path).unwrap();
-    assert_eq!(super::super::window_cache::sync_call_count(&path), before + 1);
+    assert_eq!(
+        super::super::window_cache::sync_call_count(&path),
+        before + 1
+    );
     sync_pending(&path).unwrap();
-    assert_eq!(super::super::window_cache::sync_call_count(&path), before + 1);
+    assert_eq!(
+        super::super::window_cache::sync_call_count(&path),
+        before + 1
+    );
 }

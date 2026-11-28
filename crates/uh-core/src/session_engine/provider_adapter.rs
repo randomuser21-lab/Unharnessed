@@ -147,8 +147,7 @@ pub fn stream_once(
     // Typed field-by-field conversion: one pass over the context, no
     // `serde_json::Value` trees, and no silent dropping of a message whose
     // JSON shape did not round-trip.
-    let messages: Vec<uh_types::ai::Message> =
-        context.messages.iter().map(Into::into).collect();
+    let messages: Vec<uh_types::ai::Message> = context.messages.iter().map(Into::into).collect();
     let tools: Vec<uh_types::ai::Tool> = context.tools.iter().map(Into::into).collect();
     let ai_context = uh_types::ai::Context {
         system_prompt: context.system_prompt,
@@ -231,7 +230,9 @@ pub fn agent_message_to_session(
         AgentMessage::Standard(inner) => {
             let ai: uh_types::ai::Message = inner.into();
             Some(match ai {
-                uh_types::ai::Message::User(message) => uh_types::session::AgentMessage::User(message),
+                uh_types::ai::Message::User(message) => {
+                    uh_types::session::AgentMessage::User(message)
+                }
                 uh_types::ai::Message::Assistant(message) => {
                     uh_types::session::AgentMessage::Assistant(message)
                 }

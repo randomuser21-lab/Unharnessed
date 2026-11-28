@@ -722,7 +722,7 @@ fn the_settings_flag_round_trips_and_defaults_off() {
 #[tokio::test]
 async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
     use crate::session_engine::engine::{create_session, SessionEngineConfig};
-    use crate::session_engine::provider_adapter::{real_stream_fn};
+    use crate::session_engine::provider_adapter::real_stream_fn;
 
     // The engine reads the env half of the flag at session build, so the
     // ambient/parallel-test env is pinned for the duration (TS deletes
