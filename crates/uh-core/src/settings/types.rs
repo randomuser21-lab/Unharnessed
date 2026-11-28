@@ -68,6 +68,17 @@ pub struct CompactionSettings {
     pub keep_recent_tokens: Option<u64>,
 }
 
+/// Goal-mode bounds (settings `goal`). A goal with no token budget mints a
+/// continuation each time the model ends a turn; `maxContinuations` bounds
+/// that loop independently of the token budget and the no-progress caps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalSettings {
+    /// Hard ceiling on continuations minted for one goal. `None`/0 uses the
+    /// driver's generous built-in default; a lower value caps earlier.
+    pub max_continuations: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderWaitSettings {
@@ -186,6 +197,8 @@ pub struct Settings {
     pub steering_mode: Option<QueueModeSetting>,
     pub follow_up_mode: Option<QueueModeSetting>,
     pub compaction: Option<CompactionSettings>,
+    /// Goal-mode bounds (`goal.maxContinuations`).
+    pub goal: Option<GoalSettings>,
     pub retry: Option<RetrySettings>,
     /// Model ("provider/model-id" or a bare model id) that serves turns
     /// attaching images when the session model does not accept image

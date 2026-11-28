@@ -483,7 +483,16 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: Option<R>) 
                         if chunk.len() <= remaining {
                             kept.push_str(&chunk);
                         } else {
-                            kept.push_str(&chunk[..remaining]);
+                            // `remaining` is a byte count and may fall inside
+                            // a multi-byte character: slice at the last char
+                            // boundary that fits instead of panicking.
+                            let boundary = chunk
+                                .char_indices()
+                                .take_while(|(byte, ch)| byte + ch.len_utf8() <= remaining)
+                                .map(|(byte, _)| byte)
+                                .last()
+                                .unwrap_or(0);
+                            kept.push_str(&chunk[..boundary]);
                             truncated = true;
                         }
                     } else {
