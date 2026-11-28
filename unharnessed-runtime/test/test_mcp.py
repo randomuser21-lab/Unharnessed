@@ -131,7 +131,12 @@ class McpRegistryTest(unittest.TestCase):
         with mock.patch.object(mcp, "list_tools", failing_listing):
             result = run(mcp.status(["broken"], 60_000.0))
         self.assertIsNone(result[0]["tools"])
-        self.assertEqual(result[0]["error"], "RuntimeError: no config for broken")
+        # status() must not echo raw exception text: it can carry credential-bearing
+        # URLs or bodies from the MCP bridge into the UI. Only the type and a fixed
+        # hint are surfaced (see mcp._bounded_error).
+        self.assertEqual(
+            result[0]["error"], "RuntimeError: the connection could not be opened or searched"
+        )
 
         with mock.patch.object(mcp, "list_tools", slow_listing):
             result = run(mcp.status(["slow"], 50.0))
