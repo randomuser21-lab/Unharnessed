@@ -4,7 +4,6 @@
 pub mod diagnostics;
 pub mod h2_classify;
 pub mod hash;
-pub mod headers;
 pub mod http;
 pub mod json_parse;
 pub mod log;
