@@ -388,6 +388,7 @@ class BashHandle:
         self._status_known = threading.Event()
         self._reaped = False
         self._result: BashResult | None = None
+        self._tail_lines: tuple[str, ...] = ()
         self._callbacks: list[Callable[[], None]] = []
         self._reap_callback: Callable[[], None] | None = None
         self._result_consumed = False
@@ -549,11 +550,21 @@ class BashHandle:
     def tail(self, n: int = 50) -> str:
         self._released = True
         self._note_result_consumed()
-        # A finished handle's bytes were handed to `_result.output` by
-        # take_text(); only live handles still have their text in the buffer
-        # and can take the byte-suffix fast path.
+        return self._tail_text(n)
+
+    def _tail_text(self, n: int) -> str:
+        """Last ``n`` normalized lines, reusing the bounded snapshot taken at reap.
+
+        Live handles still take the buffer's byte-suffix fast path. A finished
+        handle's retained lines are exactly the splitlines/join suffix ``_text()``
+        produced, so they stand in for the full re-split; late bytes or a
+        request beyond the snapshot fall back to the exact original path.
+        """
         if self._result is None:
             return self._buffer.tail_text(n)
+        lines = self._tail_lines
+        if lines and 1 <= n <= len(lines) and not self._buffer.size():
+            return "\n".join(lines[-n:])
         return "\n".join(self._text().splitlines()[-n:])
 
     def poll(self) -> BashResult | None:
@@ -674,10 +685,14 @@ class BashHandle:
                 self._buffer.write(data[marker_at + len(marker) :])
                 return
             retained = 0
-            for size in range(min(len(data), len(marker) - 1), 0, -1):
-                if data.endswith(marker[:size]):
-                    retained = size
-                    break
+            # The marker starts with 0x1e. A retained suffix must contain that
+            # byte within the last len(marker)-1 bytes, so skip the (up to 86
+            # slices) endswith scan entirely for ordinary output chunks.
+            if data.rfind(marker[0], max(0, len(data) - len(marker) + 1)) >= 0:
+                for size in range(min(len(data), len(marker) - 1), 0, -1):
+                    if data.endswith(marker[:size]):
+                        retained = size
+                        break
             self._buffer.write(data[:-retained] if retained else data)
             self._completion_pending = data[-retained:] if retained else b""
 
@@ -1180,9 +1195,16 @@ class BashHandle:
         # _text() is exactly what activity_request reads for a finished handle,
         # including any post-finalize bytes. Normalize through splitlines/join
         # (like activity_request) and keep the newest 200 lines plus margin.
-        tail = "\n".join(self._text().splitlines()[-_ACTIVITY_TAIL_LINES:])
+        kept = self._text().splitlines()[-_ACTIVITY_TAIL_LINES:]
+        tail = "\n".join(kept)
         if len(tail) > _ACTIVITY_TAIL_SNAPSHOT_CHARS:
             tail = tail[-_ACTIVITY_TAIL_SNAPSHOT_CHARS:]
+            # Unbounded lines would pin more memory than the snapshot itself:
+            # fall back to the full re-split on this handle.
+            kept = []
+        # Reuse the very lines the snapshot was built from for tail(): no second
+        # decode/split on later reads, and no copy beyond the bounded tail.
+        self._tail_lines = tuple(kept)
         return _ActivityEntry(
             handle_ref=weakref.ref(self),
             command=self.command[:512],
@@ -1610,15 +1632,12 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
             raise ValueError("lines must be an integer between 1 and 200")
         # Each retained buffer is bounded, and the response has a further byte cap.
         # Same split as BashHandle.tail(): live buffers use the byte-suffix
-        # fast path, finished handles read the result snapshot via _text(). A
-        # dropped finished handle uses the bounded tail frozen at reap, which
-        # is the same normalized last-200-lines suffix _text() produced.
+        # fast path, finished handles reuse the bounded tail frozen at reap. A
+        # dropped finished handle uses that same snapshot, which is the
+        # normalized last-200-lines suffix _text() produced.
         handle = entry.handle()
         if handle is not None:
-            if handle._result is None:
-                tail = handle._buffer.tail_text(lines)
-            else:
-                tail = "\n".join(handle._text().splitlines()[-lines:])
+            tail = handle._tail_text(lines)
         else:
             tail = "\n".join(entry.tail.splitlines()[-lines:])
         payload = tail.encode("utf-8")[-16_384:].decode("utf-8", errors="replace")
