@@ -4,6 +4,7 @@
 //! events arrive as newline-delimited JSON objects on the runtime's private
 //! protocol dup of fd 1. See `unharnessed-runtime/src/rlm/repl.md`.
 
+use serde::ser::{Error as _, SerializeMap, Serializer as _};
 use serde_json::{json, Value};
 
 /// Protocol version the manager speaks; the runtime announces its own in the
@@ -100,6 +101,60 @@ impl Request {
             }),
             Request::Shutdown => json!({ "type": "shutdown" }),
         }
+    }
+
+    /// Serialize one wire frame, including its request id, in the exact field
+    /// order `to_json` plus `frame["id"]` produces. Writing straight into the
+    /// output buffer avoids building a `Value` (and cloning the cell code or
+    /// the host reply payload) for every request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `serde_json::Error` when a payload cannot be serialized.
+    pub fn to_frame(&self, id: &str) -> serde_json::Result<String> {
+        let mut buffer = Vec::with_capacity(128);
+        {
+            let mut serializer = serde_json::Serializer::new(&mut buffer);
+            let mut map = serializer.serialize_map(None)?;
+            map.serialize_entry("type", self.type_name())?;
+            match self {
+                Request::Execute { code } => map.serialize_entry("code", code)?,
+                Request::Interrupt | Request::ListNames | Request::Shutdown => {}
+                Request::HostReply { data } => map.serialize_entry("data", data)?,
+                Request::Snapshot {
+                    path,
+                    manifest_path,
+                    max_bytes,
+                    max_variable_bytes,
+                    prune_oversized,
+                } => {
+                    map.serialize_entry("path", path)?;
+                    map.serialize_entry("manifest_path", manifest_path)?;
+                    map.serialize_entry("max_bytes", max_bytes)?;
+                    map.serialize_entry("max_variable_bytes", max_variable_bytes)?;
+                    map.serialize_entry("prune_oversized", prune_oversized)?;
+                }
+                Request::Restore {
+                    path,
+                    max_bytes,
+                    max_variable_bytes,
+                } => {
+                    map.serialize_entry("path", path)?;
+                    map.serialize_entry("max_bytes", max_bytes)?;
+                    map.serialize_entry("max_variable_bytes", max_variable_bytes)?;
+                }
+                Request::McpStatus {
+                    servers,
+                    timeout_ms,
+                } => {
+                    map.serialize_entry("servers", servers)?;
+                    map.serialize_entry("timeout_ms", timeout_ms)?;
+                }
+            }
+            map.serialize_entry("id", id)?;
+            map.end()?;
+        }
+        String::from_utf8(buffer).map_err(serde_json::Error::custom)
     }
 }
 
@@ -329,6 +384,44 @@ mod tests {
         let v = req.to_json();
         assert_eq!(v["type"], "snapshot");
         assert_eq!(v["prune_oversized"], true);
+    }
+
+    /// Every wire variant must serialize byte-for-byte as the `Value` path did:
+    /// field order, string escaping, nested payloads and the trailing id.
+    #[test]
+    fn request_frame_matches_value_serialization() {
+        let requests = [
+            Request::Execute {
+                code: "print(\"hi\")\n🌸\\".to_string(),
+            },
+            Request::Interrupt,
+            Request::HostReply {
+                data: json!({"z": 1, "a": [true, null, "🌸"]}),
+            },
+            Request::Snapshot {
+                path: "/tmp/s.dill".into(),
+                manifest_path: "/tmp/s.json".into(),
+                max_bytes: 1,
+                max_variable_bytes: 2,
+                prune_oversized: true,
+            },
+            Request::Restore {
+                path: "/tmp/s.dill".into(),
+                max_bytes: 3,
+                max_variable_bytes: 4,
+            },
+            Request::ListNames,
+            Request::McpStatus {
+                servers: vec!["a".into(), "b\"".into()],
+                timeout_ms: 42,
+            },
+            Request::Shutdown,
+        ];
+        for request in requests {
+            let mut frame = request.to_json();
+            frame["id"] = json!("cell-1");
+            assert_eq!(request.to_frame("cell-1").unwrap(), frame.to_string());
+        }
     }
 
     #[test]

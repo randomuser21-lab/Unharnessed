@@ -2,7 +2,7 @@
 //! description helpers.
 
 use super::{
-    anyhow, json, lock, merge_signals, oneshot, AbortSignal, ActiveExecution, Arc, AsyncWriteExt,
+    anyhow, lock, merge_signals, oneshot, AbortSignal, ActiveExecution, Arc, AsyncWriteExt,
     Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus, Instant,
     InternalExecuteResult, KernelStartOptions, KernelState, Mutex, ReplKernelManager, Request,
     DEFAULT_MAX_OUTPUT_CHARS, KERNEL_ABORT_GRACE_MS,
@@ -236,8 +236,15 @@ impl ReplKernelManager {
             lock(&self.inner.guarded).last_cell_code = Some(code.to_string());
         }
 
-        let mut frame = request.to_json();
-        frame["id"] = json!(request_id);
+        let mut line = match request.to_frame(&request_id) {
+            Ok(line) => line,
+            Err(error) => {
+                let mut g = lock(&self.inner.guarded);
+                g.active_execution = None;
+                return Err(anyhow!("{error}"));
+            }
+        };
+        line.push('\n');
 
         let mut send_task = {
             let writer = lock(&self.inner.child).as_ref().map(|c| c.stdin.clone());
@@ -248,8 +255,6 @@ impl ReplKernelManager {
                 }
                 return Err(anyhow!("Kernel stdin is not connected"));
             };
-            let mut line = frame.to_string();
-            line.push('\n');
             tokio::spawn(async move {
                 let mut guard = stdin.lock().await;
                 let Some(stdin) = guard.as_mut() else {
