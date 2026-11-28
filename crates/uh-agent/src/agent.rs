@@ -872,6 +872,33 @@ impl Agent {
         }
     }
 
+    /// Current requested reasoning level, without cloning the transcript.
+    pub async fn thinking_level(&self) -> ThinkingLevel {
+        self.inner.shared.lock().await.state.thinking_level
+    }
+
+    /// Whether a run is streaming, without cloning the transcript.
+    pub async fn is_streaming(&self) -> bool {
+        self.inner.shared.lock().await.state.is_streaming
+    }
+
+    /// Current model, without cloning the transcript.
+    pub async fn model(&self) -> Model {
+        self.inner.shared.lock().await.state.model.clone()
+    }
+
+    /// Model and reasoning level under one lock (a model switch writes both
+    /// together), without cloning the transcript.
+    pub async fn model_and_thinking_level(&self) -> (Model, ThinkingLevel) {
+        let shared = self.inner.shared.lock().await;
+        (shared.state.model.clone(), shared.state.thinking_level)
+    }
+
+    /// Terminal error message, without cloning the transcript.
+    pub async fn error_message(&self) -> Option<String> {
+        self.inner.shared.lock().await.state.error_message.clone()
+    }
+
     /// Set the system prompt used for future turns.
     pub async fn set_system_prompt(&self, system_prompt: impl Into<String>) {
         self.inner.shared.lock().await.state.system_prompt = system_prompt.into();

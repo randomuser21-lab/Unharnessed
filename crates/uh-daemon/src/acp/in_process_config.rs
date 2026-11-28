@@ -56,11 +56,11 @@ pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessCo
     .unwrap_or_default();
     let published = {
         let current = mode.current_model().await;
-        let state = mode.engine.session.agent().state().await;
-        let thinking_level =
-            uh_core::session_engine::provider_adapter::model_thinking_level(state.thinking_level)
-                .wire_name()
-                .to_string();
+        let thinking_level = uh_core::session_engine::provider_adapter::model_thinking_level(
+            mode.engine.session.agent().thinking_level().await,
+        )
+        .wire_name()
+        .to_string();
         let levels = supported_levels(current.as_ref());
         let mut options = session_config_options(
             current.as_ref().map(PickerModel::from_model),
@@ -193,8 +193,8 @@ async fn apply_in_process_config(
             // `getState().model`): the current model re-selected refreshes
             // only, no discovery (a resync during a discovery outage
             // still answers).
-            let live = session.agent().state().await;
-            if model_value(&live.model.provider, &live.model.id) == value {
+            let live = session.agent().model().await;
+            if model_value(&live.provider, &live.id) == value {
                 return Ok(refresh_in_process_config(session, config, mode).await);
             }
             // Discover the available models (TS `getAvailableModels`): the
@@ -393,7 +393,7 @@ async fn apply_in_process_model_switch(
     // #2858's map-driven one: an addressable thinking-level map marks
     // the model thinking-capable even when the coarse `reasoning` flag
     // is false.
-    let current_level = session.agent().state().await.thinking_level;
+    let current_level = session.agent().thinking_level().await;
     let requested = if previous_model
         .as_ref()
         .is_some_and(uh_ai::models::supports_thinking)
@@ -483,7 +483,7 @@ async fn apply_in_process_thinking_level(
         .is_some_and(uh_ai::models::supports_thinking);
     // The standalone change's fallback is the level it replaces — the
     // model did not change, so it is supported.
-    let restore = session.agent().state().await.thinking_level;
+    let restore = session.agent().thinking_level().await;
     apply_level_change(session, mode, parsed, thinking, restore).await
 }
 
@@ -504,7 +504,7 @@ async fn apply_level_change(
     restore: uh_agent::types::ThinkingLevel,
 ) -> Result<(), ConfigOptionError> {
     let mapped = uh_core::session_engine::provider_adapter::map_thinking_level(level);
-    let current = session.agent().state().await.thinking_level;
+    let current = session.agent().thinking_level().await;
     if current == mapped {
         return Ok(());
     }
@@ -552,17 +552,16 @@ async fn refresh_in_process_config(
     mode: &AcpModeState,
 ) -> Vec<SessionConfigOption> {
     let tracked = mode.current_model().await;
-    let state = session.agent().state().await;
-    let thinking_level =
-        uh_core::session_engine::provider_adapter::model_thinking_level(state.thinking_level)
-            .wire_name()
-            .to_string();
+    let (agent_model, level) = session.agent().model_and_thinking_level().await;
+    let thinking_level = uh_core::session_engine::provider_adapter::model_thinking_level(level)
+        .wire_name()
+        .to_string();
     // The picker's identity is the agent's live model (an out-of-band
     // failover switch moves it without the picker slot); the supported
     // levels need the full registry model, so the discovered list (or the
     // tracked slot) supplies the map when the agent's view matches.
     let models = config.models.lock().await;
-    let live_model = PickerModel::from_agent_model(&state.model);
+    let live_model = PickerModel::from_agent_model(&agent_model);
     let full_model = models
         .iter()
         .find(|model| model.provider == live_model.provider && model.id == live_model.id)

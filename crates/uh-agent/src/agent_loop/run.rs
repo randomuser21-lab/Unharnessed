@@ -155,7 +155,6 @@ pub(crate) async fn run_loop(
                 message: message.clone(),
                 tool_results: tool_results.clone(),
                 context: clone_context(current_context),
-                new_messages: new_messages.clone(),
             });
 
             let should_stop_result = settle_post_turn(

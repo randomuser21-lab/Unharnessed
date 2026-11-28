@@ -109,13 +109,14 @@ fn coerce(schema: &Value, value: &mut Value) {
 }
 
 fn coerce_children(schema: &Value, value: &mut Value) {
-    let properties = match schema.get("properties") {
-        Some(Value::Object(p)) => p.clone(),
-        _ => return,
+    // The schema and the arguments are distinct values, so borrow the
+    // property table instead of cloning it at every node of the schema.
+    let Some(Value::Object(properties)) = schema.get("properties") else {
+        return;
     };
     match value {
         Value::Object(map) => {
-            for (key, sub_schema) in &properties {
+            for (key, sub_schema) in properties {
                 if let Some(v) = map.get_mut(key) {
                     coerce(sub_schema, v);
                 }

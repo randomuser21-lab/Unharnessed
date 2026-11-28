@@ -226,7 +226,7 @@ impl SessionEngine {
                 let captured = primary.borrow().is_some();
                 let agent_dir = host.agent_dir.to_path_buf();
                 async move {
-                    let level = agent.state().await.thinking_level;
+                    let level = agent.thinking_level().await;
                     if !captured {
                         *primary.borrow_mut() = Some((primary_target.clone(), level));
                     }
