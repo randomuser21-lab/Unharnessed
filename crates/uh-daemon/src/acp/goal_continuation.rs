@@ -331,6 +331,7 @@ mod tests {
                 model: std::sync::Arc::new(Mutex::new(Some(model))),
                 api_key: std::sync::Arc::new(Mutex::new(None)),
                 config_queue: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                config_refresh_pending: std::sync::Arc::new(tokio::sync::watch::channel(0u64).0),
                 agent_dir: std::sync::Arc::new(agent_dir),
                 provider_target: std::sync::Arc::new(std::sync::RwLock::new(None)),
                 service_tier: std::sync::Arc::new(Mutex::new(uh_types::ai::ServiceTier::Default)),

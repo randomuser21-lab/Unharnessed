@@ -93,15 +93,15 @@ impl UpdateProducer {
     /// Open admission: the `session/new` response has been queued on the
     /// sink, so held updates may now flow behind it.
     pub async fn commit_session_new_response(&self) {
-        let held = {
-            let mut state = self.state.lock().await;
-            if state.admission.mode != AdmissionMode::Buffering {
-                return;
-            }
-            state.admission.mode = AdmissionMode::Open;
-            std::mem::take(&mut state.admission.held)
-        };
-        for frame in held {
+        let mut state = self.state.lock().await;
+        if state.admission.mode != AdmissionMode::Buffering {
+            return;
+        }
+        state.admission.mode = AdmissionMode::Open;
+        // Flush while still holding the lock that opened admission: the
+        // channel is unbounded, so these sends are synchronous and no later
+        // publish can slip a higher-sequence frame ahead of a held one.
+        for frame in std::mem::take(&mut state.admission.held) {
             self.send(frame);
         }
     }
@@ -124,8 +124,12 @@ impl UpdateProducer {
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> bool {
-        let frame = self.correlate(update, turn_id, phase, outcome).await;
+        // Stamping and delivery must happen under one lock hold. Two
+        // concurrent publishers otherwise stamp 7 then 8 but can deliver 8
+        // first, breaking the strictly increasing sequence of delivered
+        // notifications (the sink is shared with the response writer).
         let mut state = self.state.lock().await;
+        let frame = self.correlate(&mut state, update, turn_id, phase, outcome);
         match state.admission.mode {
             AdmissionMode::Buffering => {
                 state.admission.held.push(frame);
@@ -140,24 +144,24 @@ impl UpdateProducer {
     }
 
     /// Stamp the update with its `eventSequence` and namespace payload.
-    async fn correlate(
+    /// Called with `state` locked so the stamp cannot be reordered against
+    /// the send that follows in [`Self::publish`].
+    fn correlate(
         &self,
+        state: &mut ProducerState,
         update: &AcpSessionUpdate,
         turn_id: u64,
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> Value {
         let mut value = update.to_bare_value();
-        let correlation = {
-            let mut state = self.state.lock().await;
-            state.event_sequence += 1;
-            UnharnessedSessionMeta {
-                prompt_turn_id: Some(turn_id),
-                event_sequence: Some(state.event_sequence),
-                phase: Some(phase),
-                outcome,
-                ..Default::default()
-            }
+        state.event_sequence += 1;
+        let correlation = UnharnessedSessionMeta {
+            prompt_turn_id: Some(turn_id),
+            event_sequence: Some(state.event_sequence),
+            phase: Some(phase),
+            outcome,
+            ..Default::default()
         };
         // Merge with any namespace payload the update already carries
         // (e.g. ipython rich output): correlation fields are stamped onto
