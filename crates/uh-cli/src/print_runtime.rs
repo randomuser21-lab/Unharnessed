@@ -144,9 +144,13 @@ fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
 
 async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     let config = &options.config;
-    let engine = build_headless_engine_parts(options).await?;
+    // Unlike the one-shot print modes, ACP keeps the lease: it belongs to
+    // the admitted session, which `session/close` ends before this process
+    // exits (a client may admit a replacement on the same connection).
+    let (engine, session_lease) = build_headless_engine_parts_with_lease(options).await?;
     let exit_code = uh_daemon::acp::run_acp_mode(uh_daemon::acp::AcpOptions {
         engine: std::sync::Arc::new(engine.engine),
+        session_lease,
         actual_cwd: config.cwd.clone(),
         product_version: crate::config::version().to_string(),
         model: Some(engine.model),
@@ -236,9 +240,9 @@ async fn build_headless_engine_parts(options: &RunOptions) -> Result<HeadlessEng
 }
 
 /// The same assembly, returning the opened session's runtime lease
-/// alongside (a long-lived connection holds it on the engine handle so a
-/// replacement releases it with the engine it guarded; the one-shot
-/// modes forget it for the process lifetime).
+/// alongside: the one-shot print modes hold it for the process lifetime,
+/// while ACP hands it to the connection, which releases it on
+/// `session/close` and re-acquires it for a replacement session.
 async fn build_headless_engine_parts_with_lease(
     options: &RunOptions,
 ) -> Result<(HeadlessEngine, Option<uh_daemon::lease::SessionLease>), String> {
@@ -770,8 +774,8 @@ fn resolve_thinking_level(
 /// TS `createSessionManager` (noSession -> fork -> resume -> continue ->
 /// create). `--no-session` never reaches here: the caller passes `None` to
 /// the engine, which builds the in-memory manager itself. The opened
-/// session's runtime lease returns alongside (a long-lived connection
-/// holds it on the engine handle; the one-shot modes forget it for the
+/// session's runtime lease returns alongside (a long-lived ACP connection
+/// holds it for the admitted session; the one-shot modes hold it for the
 /// process lifetime).
 fn build_session_manager_with_lease(
     options: &RunOptions,
@@ -906,8 +910,8 @@ fn lease_fresh_manager(
 /// Guard an in-process open of a persisted session file: acquire the
 /// runtime lease. Returns the HELD lease — the caller owns its lifetime
 /// (the one-shot print paths forget it for the process lifetime; a
-/// long-lived connection holds it per session and drops it with the
-/// engine it guards).
+/// long-lived ACP connection holds it per session and releases it on
+/// `session/close`).
 fn session_open_guard(
     session_path: &std::path::Path,
 ) -> Result<uh_daemon::lease::SessionLease, String> {
@@ -924,7 +928,8 @@ fn session_open_guard(
     // holder answers with the session-hold refusal, and the returned
     // lease is the caller's to hold (the one-shot print run IS the
     // writer and forgets it for the process lifetime, whose dead pid
-    // the liveness probes treat as released).
+    // the liveness probes treat as released; ACP instead releases it on
+    // `session/close`).
     match uh_daemon::lease::acquire_runtime_session_lease(session_path, &agent_dir) {
         Ok(lease) => Ok(lease),
         Err(error) => {
