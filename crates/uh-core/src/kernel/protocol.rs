@@ -232,6 +232,15 @@ impl LenientString {
         }
     }
 
+    /// Move the text out instead of copying it, for callers that need an
+    /// owned `String` (the `text` field in typed events).
+    fn into_text(self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Null | Self::Other => None,
+        }
+    }
+
     /// Restore the original wire value for `done.fields` (bulk kinds keep
     /// every field the host reads, not just the typed ones).
     fn into_value(self) -> Value {
@@ -361,17 +370,9 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
     if !known {
         return Err(format!("unknown protocol event: {}", clip(line)));
     }
-    let id = frame
-        .id
-        .as_ref()
-        .and_then(LenientString::text)
-        .map(str::to_owned);
-    let text = frame
-        .text
-        .as_ref()
-        .and_then(LenientString::text)
-        .unwrap_or_default()
-        .to_owned();
+    // Classify through the borrowed `kind`, then consume each field by value:
+    // `into_text` moves the already-allocated `String` instead of copying it,
+    // and `text` is only built for the kinds that need it (notably not `done`).
     match kind {
         "ready" => Ok(Event::Ready {
             protocol: frame
@@ -380,29 +381,45 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
                 .and_then(Value::as_i64)
                 .unwrap_or(-1),
         }),
-        "stdout" | "stderr" => Ok(if kind == "stdout" {
-            Event::Stdout { id, text }
-        } else {
-            Event::Stderr { id, text }
-        }),
+        "stdout" | "stderr" => {
+            let id = frame.id.and_then(LenientString::into_text);
+            let text = frame
+                .text
+                .and_then(LenientString::into_text)
+                .unwrap_or_default();
+            Ok(if kind == "stdout" {
+                Event::Stdout { id, text }
+            } else {
+                Event::Stderr { id, text }
+            })
+        }
         "result" => {
-            let id = id.ok_or_else(|| format!("result frame without id: {}", clip(line)))?;
+            let id = frame
+                .id
+                .and_then(LenientString::into_text)
+                .ok_or_else(|| format!("result frame without id: {}", clip(line)))?;
+            let text = frame
+                .text
+                .and_then(LenientString::into_text)
+                .unwrap_or_default();
             Ok(Event::Result { id, text })
         }
         "display" => Ok(Event::Display {
-            id,
+            id: frame.id.and_then(LenientString::into_text),
             data: frame.data.unwrap_or(Value::Null),
         }),
         "host_request" => {
-            let id =
-                id.ok_or_else(|| format!("host_request frame without id: {}", clip(line)))?;
+            let id = frame
+                .id
+                .and_then(LenientString::into_text)
+                .ok_or_else(|| format!("host_request frame without id: {}", clip(line)))?;
             Ok(Event::HostRequest {
                 id,
                 data: frame.data.unwrap_or(Value::Null),
             })
         }
         "error" => Ok(Event::Error {
-            id,
+            id: frame.id.and_then(LenientString::into_text),
             ename: frame
                 .extra
                 .get("ename")
@@ -429,9 +446,20 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
                 .unwrap_or_default(),
         }),
         "done" => {
-            let id = id.ok_or_else(|| format!("done frame without id: {}", clip(line)))?;
+            let id = frame
+                .id
+                .and_then(LenientString::into_text)
+                .ok_or_else(|| format!("done frame without id: {}", clip(line)))?;
             let mut fields = frame.extra;
-            fields.insert("event".to_owned(), Value::String(kind.to_owned()));
+            fields.insert(
+                "event".to_owned(),
+                Value::String(
+                    frame
+                        .event
+                        .and_then(LenientString::into_text)
+                        .unwrap_or_default(),
+                ),
+            );
             fields.insert("id".to_owned(), Value::String(id.clone()));
             if let Some(text) = frame.text {
                 fields.insert("text".to_owned(), text.into_value());
