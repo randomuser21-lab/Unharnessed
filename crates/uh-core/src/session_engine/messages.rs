@@ -405,7 +405,9 @@ pub fn loop_convert_to_llm(
 /// One loop custom row as its session wire shape, when the row matches a
 /// known session role (`custom`, `bashExecution`, `compactionSummary`). Unknown shapes read as unconvertible (TS drops
 /// them via the exhaustive-switch default).
-fn custom_message_to_session(custom: &uh_agent::types::CustomAgentMessage) -> Option<AgentMessage> {
+pub(crate) fn custom_message_to_session(
+    custom: &uh_agent::types::CustomAgentMessage,
+) -> Option<AgentMessage> {
     let wire = serde_json::to_value(custom).ok()?;
     serde_json::from_value(wire).ok()
 }

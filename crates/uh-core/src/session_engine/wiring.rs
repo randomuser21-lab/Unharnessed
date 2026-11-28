@@ -59,17 +59,8 @@ impl AgentSession {
             return Ok(());
         };
         (router.swap_target)(Some(resolved));
-        // The conversion failure happens AFTER the swap armed the routed
-        // target: unwind the route so the failed turn does not leave it
-        // serving the next batch (the same unwind the admission race and
-        // the refusal paths perform).
-        let Some(agent_model) =
-            crate::session_engine::provider_adapter::json_round_trip(&resolved.model)
-        else {
-            (router.swap_target)(None);
-            self.agent.set_model_override(None);
-            return Err(anyhow::anyhow!("model conversion failed"));
-        };
+        // Typed conversion is infallible (no wire-shape failure to unwind).
+        let agent_model = uh_agent::types::Model::from(resolved.model.clone());
         self.agent
             .set_model_override(Some(uh_agent::agent::AgentModelOverride {
                 model: agent_model,

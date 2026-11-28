@@ -19,7 +19,6 @@ use uh_core::autonomous::{
     AutonomousDriver, AutonomousFollowUp, AutonomousRuntimeState, ShellAutonomousDriver,
 };
 use uh_core::session_engine::engine::SessionEngine;
-use uh_core::session_engine::provider_adapter::json_round_trip;
 use uh_types::ai::Model;
 use uh_types::session::CustomMessage;
 
@@ -110,8 +109,7 @@ impl HeadlessAutonomous {
                             ),
                     } = &event
                     {
-                        if let Some(message) =
-                            json_round_trip::<_, uh_types::ai::AssistantMessage>(assistant)
+                        let message = uh_types::ai::AssistantMessage::from(assistant);
                         {
                             let mut state = state.lock().await;
                             driver.account_message(&mut state, &message);
@@ -133,7 +131,7 @@ impl HeadlessAutonomous {
         &self,
         message: &uh_agent::types::AssistantMessage,
     ) -> Option<String> {
-        let message = json_round_trip::<_, uh_types::ai::AssistantMessage>(message)?;
+        let message = uh_types::ai::AssistantMessage::from(message);
         let follow_up = {
             let mut state = self.state.lock().await;
             self.driver.after_turn(&mut state, &message).await
@@ -241,7 +239,7 @@ async fn latest_assistant(engine: &SessionEngine) -> Option<uh_types::ai::Assist
         .find_map(|message| match message {
             uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::Assistant(
                 assistant,
-            )) => json_round_trip(assistant),
+            )) => Some(uh_types::ai::AssistantMessage::from(assistant)),
             _ => None,
         })
 }

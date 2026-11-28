@@ -10,8 +10,9 @@ use uh_agent::stream::{LlmContext, ModelStream, StreamFn, StreamRequestOptions};
 use uh_agent::types::{Model as AgentModel, ThinkingLevel};
 use uh_types::ai::Model;
 
-/// Wire-shape conversion at the uh-agent/uh-ai boundary: both sides serialize
-/// to the same camelCase wire shapes.
+/// Generic wire-shape round-trip, retained only for the wire-shape regression
+/// tests in this module and the cross-crate test suites. Every production
+/// boundary uses the typed [`uh_agent::ai_convert`] conversions instead.
 pub fn json_round_trip<T, U>(value: &T) -> Option<U>
 where
     T: serde::Serialize,
@@ -216,6 +217,35 @@ pub fn real_stream_fn(api_key: Option<String>, model: Model) -> StreamFn {
         service_tier: None,
         headers: None,
     }))))
+}
+
+/// Convert a loop message into its durable session form via typed wire
+/// conversions. Custom app messages have no session counterpart (the old
+/// round-trip dropped them too) and yield `None`.
+#[must_use]
+pub fn agent_message_to_session(
+    message: &uh_agent::types::AgentMessage,
+) -> Option<uh_types::session::AgentMessage> {
+    use uh_agent::types::AgentMessage;
+    match message {
+        AgentMessage::Standard(inner) => {
+            let ai: uh_types::ai::Message = inner.into();
+            Some(match ai {
+                uh_types::ai::Message::User(message) => uh_types::session::AgentMessage::User(message),
+                uh_types::ai::Message::Assistant(message) => {
+                    uh_types::session::AgentMessage::Assistant(message)
+                }
+                uh_types::ai::Message::ToolResult(message) => {
+                    uh_types::session::AgentMessage::ToolResult(message)
+                }
+            })
+        }
+        // Custom rows cross through the existing session-role gate (the
+        // headless terminal result is a custom row).
+        AgentMessage::Custom(custom) => {
+            crate::session_engine::messages::custom_message_to_session(custom)
+        }
+    }
 }
 
 /// Convert one uh-ai stream event into the uh-agent loop's event enum with

@@ -722,7 +722,7 @@ fn the_settings_flag_round_trips_and_defaults_off() {
 #[tokio::test]
 async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
     use crate::session_engine::engine::{create_session, SessionEngineConfig};
-    use crate::session_engine::provider_adapter::{json_round_trip, real_stream_fn};
+    use crate::session_engine::provider_adapter::{real_stream_fn};
 
     // The engine reads the env half of the flag at session build, so the
     // ambient/parallel-test env is pinned for the duration (TS deletes
@@ -763,7 +763,7 @@ async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
         ),
     )]);
     let model = registration.get_model();
-    let agent_model = json_round_trip(&model).unwrap();
+    let agent_model = uh_agent::types::Model::from(model.clone());
     let stream_fn = real_stream_fn(None, model.clone());
     let engine = create_session(SessionEngineConfig {
         cwd: dir.path().to_path_buf(),
@@ -826,7 +826,7 @@ async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
     let engine = create_session(SessionEngineConfig {
         cwd: off_dir.path().to_path_buf(),
         agent_dir: off_dir.path().to_path_buf(),
-        model: Some(json_round_trip(&model).unwrap()),
+        model: Some(uh_agent::types::Model::from(model.clone())),
         stream_fn: Some(real_stream_fn(None, model.clone())),
         tools: Vec::new(),
         ..Default::default()

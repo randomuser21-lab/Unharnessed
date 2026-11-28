@@ -155,7 +155,7 @@ impl SessionEngine {
             .await
             .and_then(|wire| match wire {
                 uh_types::session::AgentMessage::Assistant(assistant) => {
-                    super::provider_adapter::json_round_trip(&assistant)
+                    Some(uh_agent::types::AssistantMessage::from(assistant))
                 }
                 _ => None,
             });
@@ -191,7 +191,7 @@ impl SessionEngine {
         let last_turn: Option<uh_agent::types::AssistantMessage> =
             match self.session.last_assistant_message().await {
                 Some(uh_types::session::AgentMessage::Assistant(assistant)) => {
-                    super::provider_adapter::json_round_trip(&assistant)
+                    Some(uh_agent::types::AssistantMessage::from(assistant))
                 }
                 _ => None,
             };

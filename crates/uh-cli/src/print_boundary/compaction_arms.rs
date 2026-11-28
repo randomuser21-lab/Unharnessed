@@ -5,7 +5,7 @@
 
 use super::{
     compaction_end_success_event, compaction_start_event, is_context_overflow_failure,
-    json_round_trip, CompactOutcome, CompactionOutcomeKind, CompactionOutcomeReason, Model,
+    CompactOutcome, CompactionOutcomeKind, CompactionOutcomeReason, Model,
     SessionAgentMessage, SessionEngine, TrailingAssistantFilter, TurnBoundary,
 };
 
@@ -156,9 +156,7 @@ impl TurnBoundary {
             return Ok(OverflowOutcome::NotApplicable);
         }
         // The shared overflow classifier (TS `isContextOverflow`).
-        let Some(assistant) = json_round_trip::<_, uh_agent::types::AssistantMessage>(&wire) else {
-            return Ok(OverflowOutcome::NotApplicable);
-        };
+        let assistant = uh_agent::types::AssistantMessage::from(wire.clone());
         if !is_context_overflow_failure(&assistant, model.context_window) {
             return Ok(OverflowOutcome::NotApplicable);
         }

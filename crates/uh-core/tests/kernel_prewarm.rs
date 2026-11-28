@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use uh_core::session_engine::compact_session::CompactOutcome;
 use uh_core::session_engine::engine::{create_session, SessionEngine, SessionEngineConfig};
-use uh_core::session_engine::provider_adapter::{json_round_trip, real_stream_fn};
+use uh_core::session_engine::provider_adapter::{real_stream_fn};
 use uh_core::session_engine::{PromptOptions, PromptOutcome};
 use uh_types::session::FileEntry;
 
@@ -104,7 +104,7 @@ fn faux_session(responses: Vec<String>) -> FauxSession {
 
 /// The agent-loop model shape the engine config takes.
 fn agent_model(model: &uh_types::ai::Model) -> uh_agent::types::Model {
-    json_round_trip(model).expect("model conversion")
+    uh_agent::types::Model::from(model.clone())
 }
 
 /// Whether the session's kernel finished booting and is running (the

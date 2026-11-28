@@ -41,7 +41,6 @@ use serde_json::{json, Value};
 use uh_core::session_engine::compact_session::{CompactOutcome, CompactRun};
 use uh_core::session_engine::engine::SessionEngine;
 use uh_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
-use uh_core::session_engine::provider_adapter::json_round_trip;
 use uh_core::session_engine::provider_retry::is_context_overflow_failure;
 use uh_core::session_engine::turn_retry::{auto_retry_event_json, TurnRetryHost};
 use uh_core::session_engine::TrailingAssistantFilter;

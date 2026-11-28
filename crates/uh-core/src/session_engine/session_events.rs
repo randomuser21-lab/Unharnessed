@@ -8,7 +8,6 @@
 use uh_agent::stream::AssistantMessageEvent;
 use uh_agent::types::AgentEvent;
 
-use super::provider_adapter::json_round_trip;
 
 /// The wire shape of one streaming delta (the TS `AssistantMessageEvent`
 /// as the daemon wire carries it: `partial` dropped — the partial
@@ -139,7 +138,7 @@ pub fn agent_event_json(event: &AgentEvent) -> Option<serde_json::Value> {
         } => serde_json::json!({
             "type": "turn_end",
             "message": message_value(message),
-            "toolResults": tool_results.iter().map(|r| json_round_trip(r).unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>(),
+            "toolResults": tool_results.iter().map(|r| serde_json::to_value(r).unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>(),
         }),
         AgentEvent::MessageStart { message: m } => serde_json::json!({
             "type": "message_start",
@@ -182,7 +181,7 @@ pub fn agent_event_json(event: &AgentEvent) -> Option<serde_json::Value> {
             "toolCallId": tool_call_id,
             "toolName": tool_name,
             "args": args,
-            "partialResult": json_round_trip(partial_result).unwrap_or(serde_json::Value::Null),
+            "partialResult": serde_json::to_value(partial_result).unwrap_or(serde_json::Value::Null),
         }),
         AgentEvent::ToolExecutionEnd {
             tool_call_id,
@@ -193,7 +192,7 @@ pub fn agent_event_json(event: &AgentEvent) -> Option<serde_json::Value> {
             "type": "tool_execution_end",
             "toolCallId": tool_call_id,
             "toolName": tool_name,
-            "result": json_round_trip(result).unwrap_or(serde_json::Value::Null),
+            "result": serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
         }),
     };
     Some(value)
