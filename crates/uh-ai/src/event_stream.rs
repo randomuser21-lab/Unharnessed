@@ -19,7 +19,7 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use futures::Stream;
 use serde_json::Map;
 
-pub use crate::types::{AssistantContent, AssistantMessage, AssistantMessageEvent, StopReason};
+pub use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
 
 /// Provider-side helpers over the shared [`AssistantMessageEvent`] wire enum.
 pub trait AssistantMessageEventExt {
@@ -338,12 +338,6 @@ pub fn initial_assistant_message(api: &str, provider: &str, model_id: &str) -> A
         timestamp: timestamp_ms,
         rest: Map::default(),
     }
-}
-
-/// Empty assistant content helper for stream constructors.
-#[allow(dead_code)] // provider constructors use this once each port lands
-pub fn empty_content() -> Vec<AssistantContent> {
-    Vec::new()
 }
 
 #[cfg(test)]
