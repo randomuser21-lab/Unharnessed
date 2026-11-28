@@ -456,7 +456,7 @@ async fn persist_event(
         // The persist check lives inside `record_git_state_if_changed`.
         AgentEvent::AgentStart | AgentEvent::AgentEnd { .. } => {
             let mut session = session.lock().await;
-            session.record_git_state_if_changed();
+            session.record_git_state_if_changed_async().await;
             // One fsync for every row appended since the previous boundary.
             if let Err(error) = session.sync_pending() {
                 eprintln!("uh-core: turn durability sync failed: {error}");

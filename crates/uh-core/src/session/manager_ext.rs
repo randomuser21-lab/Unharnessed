@@ -73,6 +73,21 @@ impl SessionManager {
             return None;
         }
         let git = super::manager::capture_git_context(self.get_cwd())?;
+        self.record_git_state_if_different(git)
+    }
+
+    /// Turn-boundary twin: three probes run concurrently instead of
+    /// blocking the session worker three times in a row.
+    pub async fn record_git_state_if_changed_async(&mut self) -> Option<String> {
+        if !self.is_persisted() {
+            return None;
+        }
+        let cwd = self.get_cwd().to_owned();
+        let git = super::manager::capture_git_context_async(&cwd).await?;
+        self.record_git_state_if_different(git)
+    }
+
+    fn record_git_state_if_different(&mut self, git: GitContext) -> Option<String> {
         if let Some(last) = self.active_git_context() {
             if git_contexts_equal(&last, &git) {
                 return None;

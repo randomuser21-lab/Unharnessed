@@ -21,18 +21,29 @@ fn run_git_probe(cwd: &Path, args: &[&str]) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Capture git context for the header (best effort; None outside a repo).
-///
-/// Contract (TS `captureGitContext`): every field is independently optional;
-/// the context exists when at least one probe succeeds. `branch` is
-/// `--show-current`, so a detached HEAD yields no branch. The remote URL is
-/// normalized through the git-source parser when it parses, else kept
-/// verbatim.
-#[must_use]
-pub fn capture_git_context(cwd: &Path) -> Option<GitContext> {
-    let commit = run_git_probe(cwd, &["rev-parse", "HEAD"]);
-    let branch = run_git_probe(cwd, &["branch", "--show-current"]);
-    let remote = run_git_probe(cwd, &["remote", "get-url", "origin"]);
+/// The async twin of [`run_git_probe`]: same quiet flags, same best-effort
+/// `None`, but spawned through tokio so the three probes of one capture can
+/// run concurrently.
+async fn run_git_probe_async(cwd: &Path, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|stdout| stdout.trim().to_string())
+        .filter(|value| !value.is_empty());
+    output
+}
+
+/// Shared assembly of the three independently optional probe results.
+fn git_context(commit: Option<String>, branch: Option<String>, remote: Option<String>) -> Option<GitContext> {
     if commit.is_none() && branch.is_none() && remote.is_none() {
         return None;
     }
@@ -45,4 +56,33 @@ pub fn capture_git_context(cwd: &Path) -> Option<GitContext> {
         commit,
         branch,
     })
+}
+
+/// Capture git context for the header (best effort; None outside a repo).
+///
+/// Contract (TS `captureGitContext`): every field is independently optional;
+/// the context exists when at least one probe succeeds. `branch` is
+/// `--show-current`, so a detached HEAD yields no branch. The remote URL is
+/// normalized through the git-source parser when it parses, else kept
+/// verbatim.
+#[must_use]
+pub fn capture_git_context(cwd: &Path) -> Option<GitContext> {
+    git_context(
+        run_git_probe(cwd, &["rev-parse", "HEAD"]),
+        run_git_probe(cwd, &["branch", "--show-current"]),
+        run_git_probe(cwd, &["remote", "get-url", "origin"]),
+    )
+}
+
+/// Async turn-boundary capture: the three quiet probes are spawned at once
+/// (`join!` rather than `try_join!` because each probe is independently
+/// optional and cannot fail the whole capture) and joined here. The context
+/// is byte-identical to [`capture_git_context`]'s.
+pub async fn capture_git_context_async(cwd: &Path) -> Option<GitContext> {
+    let (commit, branch, remote) = futures::join!(
+        run_git_probe_async(cwd, &["rev-parse", "HEAD"]),
+        run_git_probe_async(cwd, &["branch", "--show-current"]),
+        run_git_probe_async(cwd, &["remote", "get-url", "origin"]),
+    );
+    git_context(commit, branch, remote)
 }

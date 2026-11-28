@@ -86,7 +86,7 @@ pub use header::read_session_header;
 // (manager_ext.rs + the git-context integration tests) and the
 // constructors bare calls.
 mod git;
-pub use git::capture_git_context;
+pub use git::{capture_git_context, capture_git_context_async};
 
 // The crash-repair + load concern (the serialized entry wire, the
 // bounded damage scan, the torn-tail repair, and the header-validating
