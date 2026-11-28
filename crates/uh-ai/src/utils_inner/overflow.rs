@@ -5,7 +5,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::types::{AssistantContent, AssistantMessage, StopReason};
+use crate::types::{AssistantMessage, StopReason};
 
 fn overflow_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -112,18 +112,6 @@ pub fn error_message_has_overflow(error_message: &str) -> bool {
         && overflow_patterns()
             .iter()
             .any(|p| p.is_match(error_message))
-}
-
-#[allow(dead_code)]
-fn content_text(message: &AssistantMessage) -> String {
-    message
-        .content
-        .iter()
-        .map(|block| match block {
-            AssistantContent::Text(text) => text.text.clone(),
-            _ => String::new(),
-        })
-        .collect()
 }
 
 #[cfg(test)]
