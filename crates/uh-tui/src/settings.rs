@@ -2,10 +2,9 @@
 //! `mcp/*` and `skills/*` methods
 //! (`crates/uh-daemon/src/acp/{settings,mcp_servers,skills}.rs`): the
 //! global settings file's values and their defaults, the MCP servers, the
-//! skills; what is being changed, and why a change was refused. It follows
-//! the extension's `vscode/src/settings.ts`. An agent keeps what it
-//! started with of some of them: what a restart would apply is told from
-//! what its first answer said.
+//! skills; what is being changed, and why a change was refused. An agent
+//! keeps what it started with of some of them: what a restart would apply
+//! is told from what its first answer said.
 
 use std::collections::HashMap;
 

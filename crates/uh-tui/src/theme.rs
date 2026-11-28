@@ -1,4 +1,4 @@
-//! The extension's colours (`vscode/webview/styles.css`, the dark theme): a
+//! The dark theme's colours: a
 //! neutral grey page, surfaces a step lighter or deeper, near-white ink at a
 //! few strengths, and the cyan as the only colour.
 

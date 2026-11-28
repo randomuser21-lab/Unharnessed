@@ -1,6 +1,5 @@
 //! The `/` menu: what a `/` at the start of the message opens over the
-//! message box (the extension's `slashCommands` and `SlashMenu`,
-//! `vscode/webview/Composer.tsx`). It offers the agent's commands, prompt
+//! message box. It offers the agent's commands, prompt
 //! templates and skills, as its `available_commands_update` lists them
 //! (`crates/uh-daemon/src/acp/commands.rs`), then the screen's own
 //! (`/new`, `/history`, ...). This file holds how they are read, which of

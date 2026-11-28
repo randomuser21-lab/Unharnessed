@@ -1,7 +1,5 @@
-//! `@` mentions in a message, as the extension has them
-//! (`vscode/src/mentions.ts`, `vscode/webview/mentions.tsx`,
-//! `vscode/src/files.ts`): a path of the session's folder after an `@` that
-//! starts a word, quoted when it holds a space (`@"docs/read me.md"`), a
+//! `@` mentions in a message: a path of the session's folder after an `@`
+//! that starts a word, quoted when it holds a space (`@"docs/read me.md"`), a
 //! folder ending with `/`. The message box offers the folder's files for the
 //! `@` word being written and marks each mention it knows; a message goes
 //! to the agent with a link for each one that exists, and comes back from a

@@ -68,7 +68,7 @@ const TUI_RECORD_ENV: &str = "UNHARNESSED_TUI_RECORD";
 
 /// The terminal UI (crates/uh-tui): it starts this binary again as its
 /// agent (`--mode acp`, with the launch's own options) and is its ACP
-/// client, as the VS Code extension is.
+/// client, as the terminal UI is.
 fn run_interactive(options: &RunOptions) -> i32 {
     let program = match std::env::current_exe() {
         Ok(program) => program,

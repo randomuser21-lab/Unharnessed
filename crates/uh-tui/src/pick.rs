@@ -1,9 +1,8 @@
 //! The menus that open over the message box, on the conversation's last
 //! rows: the models the session can run on, with a field that searches
-//! them, and the reasoning effort's levels on a track (the extension's
-//! `vscode/webview/models.tsx` and `Effort.tsx`). This file holds what the
-//! user set on them and how they are drawn; `frame` is the surface they
-//! share with the `@` menu.
+//! them, and the reasoning effort's levels on a track. This file holds
+//! what the user set on them and how they are drawn; `frame` is the
+//! surface they share with the `@` menu.
 
 use crate::canvas::Canvas;
 use crate::chat::Chat;
@@ -403,7 +402,7 @@ fn effort_entries(chat: &Chat, ui: &Ui, column: usize) -> (usize, Vec<Entry>) {
             cell += 1;
         }
         let ink = match (used == Some(at), over) {
-            // The top level stays in the accent, as the extension's does.
+            // The top level stays in the accent.
             (true, _) if at == top => Ink::accent(),
             (true, _) => Ink::text(),
             (false, true) => Ink::of(INK, 0.78),

@@ -523,7 +523,7 @@ def scenario_platforms(state):
     stand_in_curl(machine)
     code, printed = machine.install("--no-kernel", "--version", "1.2.3")
     check("platforms: a version asked for is that release's archive, and its absence names the release",
-          asked(machine)[:1] == [f"https://github.com/unharnessed-agent/Unharnessed/releases/download/vscode-v1.2.3/"
+          asked(machine)[:1] == [f"https://github.com/unharnessed-agent/Unharnessed/releases/download/v1.2.3/"
                                  f"{state['archive']}"]
           and code != 0 and f"release 1.2.3 has no terminal build for {state['target']}" in printed, printed)
     for name, system, machine_name, words in (

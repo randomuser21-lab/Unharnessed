@@ -173,5 +173,5 @@ l'installateur manuel, pas au binaire :
 Le reste des occurrences de `install.sh` / `install.ps1` concerne
 l'installateur manuel (`README.md`, `.gitattributes`, workflow de release,
 `scripts/unharnessed-package.sh`, E2E d'install) et l'instruction d'installation
-d'uv (`crates/uh-core/src/kernel/bootstrap/venv/uv.rs`, `README.md`,
-`vscode/README.md`) : aucun phone-home du binaire pour sa propre version.
+d'uv (`crates/uh-core/src/kernel/bootstrap/venv/uv.rs`, `README.md`) : aucun
+phone-home du binaire pour sa propre version.

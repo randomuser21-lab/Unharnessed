@@ -1,14 +1,13 @@
 # uh-tui
 
 The terminal UI: `unharnessed` in a terminal opens a session on the screen,
-over an agent process of its own, as the VS Code extension does. It also
+over an agent process of its own. It also
 replays a recorded conversation on the same screen.
 
 ## Scope
 
-- **The screen** (`view.rs`): full screen, on the extension's page
-  (`vscode/webview/styles.css`, the dark theme: the same greys, ink and
-  cyan). The conversation on the left: the user's message, the model's
+- **The screen** (`view.rs`): full screen, on the dark theme's page (the
+  same greys, ink and cyan). The conversation on the left: the user's message, the model's
   reasoning (a window of its newest lines while it thinks, folded into
   "Thought for 6s" as soon as it is over), the answer as Markdown (headings, emphasis,
   lists, quotes, code, tables with their columns aligned), each Python cell as one line
@@ -44,8 +43,7 @@ replays a recorded conversation on the same screen.
   the message puts the caret there. A paste comes whole (bracketed paste),
   its line ends kept, cleaned like any text from outside. In a live session
   Enter sends it; a replay sends nothing.
-- **The mentions** (`mention.rs`, `files.rs`), as the extension has them
-  (`vscode/src/mentions.ts`, `files.ts`, `vscode/webview/mentions.tsx`): in
+- **The mentions** (`mention.rs`, `files.rs`): in
   a live session an `@` that starts a word opens the session's folder's
   files over the message box (the ones git does not ignore; outside a
   repository, the ones that are not hidden; listed again each time the menu
@@ -57,8 +55,7 @@ replays a recorded conversation on the same screen.
   it whole. A message goes to the agent with a link (`resource_link`) for
   each mention that names something, and a conversation that comes back
   shows its messages without the links the agent kept under them.
-- **The commands** (`slash.rs`), as the extension's `/` menu
-  (`vscode/webview/Composer.tsx`): in a live session a `/` first in the
+- **The commands** (`slash.rs`): in a live session a `/` first in the
   message opens, over the message box, what the agent lists
   (`available_commands_update`): `/compact` and `/goal`, the prompt
   templates, the skills under the name the agent has for them
@@ -78,20 +75,19 @@ replays a recorded conversation on the same screen.
   and a name typed in another case as the agent has it. A path
   (`/tmp/notes.md`) opens no menu, and a message brought back with `↑`
   none either.
-- **The images** (`message.rs`, `clipboard.rs`), as the extension's
-  attachments (`vscode/webview/attachments.ts`): in a live session a paste
+- **The images** (`message.rs`, `clipboard.rs`): in a live session a paste
   that is nothing but the paths of image files (what a terminal writes for
   files dropped on it: whole paths, `~/`, `file://`, a space quoted or
   after a backslash, the narrow space macOS puts before `PM` kept)
   attaches them to the message instead of writing them; so do the paths
-  VS Code's terminal types, not pastes, for a dropped file (read as one
+  a terminal types, not pastes, for a dropped file (read as one
   when they come at once), and a screenshot's thumbnail dropped while
   macOS still holds it (read at once: it is gone moments later, and said
   to be). `Ctrl+V` attaches the image on the clipboard (asked of the
   system's own tool, `osascript`, `wl-paste` or `xclip`: a terminal pastes
   text only), and so does `Cmd+V` when the terminal pastes nothing for it
-  (VS Code's) or reports the key; a file copied in Finder comes as the
-  file, by `Ctrl+V` or as the name VS Code pastes of it. An image is told
+  or reports the key; a file copied in Finder comes as the
+  file, by `Ctrl+V` or as the name the terminal pastes of it. An image is told
   by its first bytes (PNG, JPEG, GIF, WebP), not by its name, and goes by
   its file's name, or as `Image 1`, `Image 2` (the clipboard's). The
   message box shows each by its name with the `×` that
@@ -104,7 +100,7 @@ replays a recorded conversation on the same screen.
   (`image` blocks), alone or with words, and shows them by their names
   under its words; a conversation that comes back shows each as `image`.
   A cell that loaded images into the context says how many.
-- **A message changed** (`chat.rs`, `live.rs`), as the extension's edit of
+- **A message changed** (`chat.rs`, `live.rs`), on the edit of
   a sent message (`_unharnessed/session/rewind`): while the agent is idle,
   a click on a message of the conversation, or `Shift+↑` (back through
   them, `Shift+↓` forth), brings it back to the message box with its
@@ -126,8 +122,7 @@ replays a recorded conversation on the same screen.
   variable the start of its value, as the kernel formats it
   (`_unharnessed/kernel/preview`). A fold moves on the screen's own clock,
   so it opens over a paused replay too.
-- **The panel's servers** (`kernel.rs`), as the extension's
-  (`vscode/webview/Kernel.tsx`): in a live session a click on the `×` at a
+- **The panel's servers** (`kernel.rs`): in a live session a click on the `×` at a
   running server's row stops it (`_unharnessed/kernel/kill`): the row
   shows stopped at once, then leaves when the agent says it ended (and
   runs on if the agent refused). A click on a port opens
@@ -135,8 +130,7 @@ replays a recorded conversation on the same screen.
   else the platform's). With more rows than the screen, the panel keeps
   its last one to say how many are under it, and the wheel over it
   scrolls it; elsewhere the wheel scrolls the conversation.
-- **The goal** (`goal.rs`), as the extension's (`vscode/webview/Goal.tsx`,
-  `vscode/src/chat.ts`), from what the agent's updates say of it
+- **The goal** (`goal.rs`), from what the agent's updates say of it
   (`_meta.unharnessed.goal`): the message box's first row has its mark,
   where it stands (Goal, Paused, Blocked, Budget reached, Done, Failed),
   what it is after (blocked: why) and the `×` that ends it; the bar has
@@ -150,7 +144,7 @@ replays a recorded conversation on the same screen.
   wait. Each change of the goal is a line of the conversation. A goal
   comes back with its conversation.
 - **What moves** (`motion.rs`): the streaming wave that brings the words in
-  (the extension's `wave.ts`); the reasoning's words come in as bright as
+  (the soft wave); the reasoning's words come in as bright as
   the answer's, then cool to their grey (from the page to grey alone, the
   front hardly shows in a terminal); the light crossing a live word, the light
   running through a variable that changed, the folds; a line that lands
@@ -193,8 +187,7 @@ replays a recorded conversation on the same screen.
   With `UNHARNESSED_TUI_RECORD=<file>` the frames exchanged are recorded,
   in the format the replay plays.
 - **The providers** (`providers.rs`, `connect.rs`): their screen takes the
-  conversation's place, as in the extension (`vscode/webview/Providers.tsx`,
-  `SignIn.tsx`), over the agent's `_unharnessed/providers/*` methods. A new
+  conversation's place, over the agent's `_unharnessed/providers/*` methods. A new
   conversation that nothing can answer (no provider connected, and the
   session's model is one of theirs) opens on it; `/login` opens it, and so
   does a click on "Connect a provider", which stands in the bar for the
@@ -217,9 +210,7 @@ replays a recorded conversation on the same screen.
   round the buttons, Esc steps back (the form, the filter, then the
   conversation), a click on the screen's title leaves it. A key and what a
   sign-in was answered are left out of a recording.
-- **The settings** (`settings.rs`, `prefs/`), as the extension's
-  (`vscode/webview/Settings*.tsx`, `vscode/src/settings.ts`,
-  `instructions.ts`), over the agent's `_unharnessed/settings/*`, `mcp/*`
+- **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
   and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
   `/settings` opens their screen in the conversation's place, a tab each.
   *General*: compaction, retries, switching providers, usage limits,
@@ -246,9 +237,7 @@ replays a recorded conversation on the same screen.
   agent on the conversation, the settings staying on the screen. The
   arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
   form: through its fields and buttons), Esc steps back.
-- **The model and the effort** (`pick.rs`, `models.rs`), as the
-  extension's menus (`vscode/src/session.ts`, `vscode/webview/models.tsx`,
-  `Effort.tsx`), over the session's `model` and `thought_level` options
+- **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
   provider's name, its context window and what a million tokens cost
@@ -262,8 +251,7 @@ replays a recorded conversation on the same screen.
   beside it, closes a menu. The screen shows the choice at once, and what
   the agent answers then: the effort follows the model, and a change it
   refuses is put back and told in the conversation.
-- **The saved conversations** (`history.rs`), as the extension's history
-  menu (`vscode/src/history.ts`, `vscode/webview/History.tsx`): "History"
+- **The saved conversations** (`history.rs`): "History"
   on the wordmark's row, `Ctrl+R`, `/resume` or `/history` opens their
   screen in the conversation's place, and `--resume` alone starts on it.
   The folder's conversations (`session/list`), the newest first, each
@@ -280,11 +268,11 @@ replays a recorded conversation on the same screen.
   conversation); what waited to be sent comes back to the message box.
   One whose agent has not exited yet waits for it, and says so.
 - **The conversation** (`chat.rs`, `kernel.rs`): built from the ACP frames
-  the extension reads (`session/update`, `_unharnessed/kernel/changed` and
+  the agent sends (`session/update`, `_unharnessed/kernel/changed` and
   `restored`, the answers to `session/new`, `session/load`,
   `session/prompt`, `_unharnessed/session/rewind`,
   `_unharnessed/kernel/tail`, `kill` and `preview`), a
-  part of what `vscode/src/chat.ts` handles, its compactions with it (the
+  part of what the conversation handles, its compactions with it (the
   usage's `compacting`, then `_meta.unharnessed.compaction`: one that did
   not run leaves). A conversation that comes back shows settled: nothing of it
   moves in but the kernel's line, and its turns carry no time (how long
@@ -327,7 +315,7 @@ cannot be added or have its models picked again, only removed; the
 credentials another agent changed meanwhile show once the screen is opened
 again. No fast mode switch. On the settings' screen: a skill's file is
 named, not opened (no editor is started from here); the compaction's token
-counts are not shown (as in the extension); a form's fields beyond the
+counts are not shown; a form's fields beyond the
 ones it shows (a server's headers, its tool filters) are kept, not
 edited; the rows are not the wheel's to choose, and a list of models in a
 form shows eight at a time. A restart stops the turn that runs, as leaving
@@ -341,12 +329,12 @@ box's buttons come back as the user's messages with a saved conversation
 (the agent keeps them as prompts), and its time is counted from what the
 agent last said of it, not from the clock: a goal left active overnight
 does not count the night. A conversation left
-does not go on working in the background, as the extension's do: its
+does not go on working in the background: its
 turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
 conversations bring it back. The `/` menu leaves out the agent's
-`/autonomous`, as the extension's does (it runs typed), and shows a dozen
+`/autonomous` (it runs typed), and shows a dozen
 rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the
@@ -354,10 +342,9 @@ saved ones): the agent keeps no trace of what was typed. The messages sent
 in other conversations are
 not brought back. The `@` menu offers files, not folders (a folder typed
 whole is a mention all the same). A cell's kind (edit, write, read,
-search) and an edit's changed lines are not read from its code yet
-(`vscode/src/cell.ts`). A
+search) and an edit's changed lines are not read from its code yet. A
 command the agent left running that listens on no port is not on the
-panel (as in the extension), so it cannot be stopped from it; the panel's
+panel, so it cannot be stopped from it; the panel's
 rows are the mouse's only. One theme, the dark one. The mouse is the application's: the terminal's own selection
 needs the key the terminal has for that (Fn in Terminal.app, Option in
 iTerm2), and there is no selection or copy of the application's own yet. No
@@ -393,5 +380,5 @@ and a skill made, changed and removed, the Marketplace over the catalog
 the repository's tests read, groups of instructions, a restart; a message
 changed and the conversation gone back; images dropped, pasted from a
 clipboard the test stands in for, sent and refused; `Cmd+V`, a file copied
-in Finder, a path typed as VS Code does, a screenshot's thumbnail). `ignore` lists the folder's files as
+in Finder, a path typed into the terminal, a screenshot's thumbnail). `ignore` lists the folder's files as
 git sees them, `url` writes a mention's link.

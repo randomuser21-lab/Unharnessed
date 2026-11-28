@@ -1,5 +1,5 @@
-//! The settings screen over ACP: the `_unharnessed/settings/*` extension
-//! methods the VS Code extension's settings screen drives. They read and
+//! The settings screen over ACP: the `_unharnessed/settings/*` methods the
+//! terminal UI drives. They read and
 //! write the global settings file (`<agent dir>/settings.json`) only.
 //!
 //! - `_unharnessed/settings/get` answers `{ values, defaults, restart }`:

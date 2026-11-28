@@ -1,8 +1,7 @@
 //! The conversation's goal (`/goal`), as the agent reports it on its
 //! updates (`_meta.unharnessed.goal`): what it is after, where it stands,
-//! and how long it has run. The message box shows it on top, as the
-//! extension's does (`vscode/webview/Goal.tsx`): one reached or failed stays
-//! until the next message.
+//! and how long it has run. The message box shows it on top: one reached
+//! or failed stays until the next message.
 
 use serde_json::Value;
 

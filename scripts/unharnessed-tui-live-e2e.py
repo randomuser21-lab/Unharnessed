@@ -1955,7 +1955,7 @@ def scenario_images(state):
 def scenario_clipboard(state):
     """How an image could still be missed, listed before the code: Cmd+V on a clipboard of an image alone pastes
     nothing (the terminal finds no text), or Cmd+V comes as a key; a file copied in Finder brings its icon, or is
-    pasted as its name (VS Code); a name pasted that the clipboard does not hold is lost; the path VS Code's terminal
+    pasted as its name; a name pasted that the clipboard does not hold is lost; the path a terminal
     types for a dropped file is written, not attached, or the keys held to see it are lost (`/` opens nothing); a
     screenshot's thumbnail dropped is cut at the narrow space macOS puts before `PM`, or is written once macOS put it
     away; an image without a name is called "pasted image"."""
@@ -1989,9 +1989,9 @@ def scenario_clipboard(state):
     paste = lambda text, label: term.keys(f"\x1b[200~{text}\x1b[201~", label)  # noqa: E731
 
     def typed(text, label):
-        """What VS Code's terminal writes for a file dropped on it: the path typed, not pasted, in pieces of 50
+        """What a terminal writes for a file dropped on it: the path typed, not pasted, in pieces of 50
         characters 5 ms apart."""
-        trace.note(f"-- typed at once, as VS Code does for a drop: {label}")
+        trace.note(f"-- typed at once, as a terminal does for a drop: {label}")
         data = text.encode()
         for at in range(0, len(data), 50):
             os.write(term.fd, data[at:at + 50])
@@ -2022,7 +2022,7 @@ def scenario_clipboard(state):
     term.keys("\x16", "Ctrl+V, a screenshot copied in Finder")
     finder = term.until(lambda: len(chips()[0]) == 3, "the file on the message box")
     holds(f"file {shots / 'red one.png'}\n")
-    paste("red one.png", "Cmd+V in VS Code of a file copied in Finder: its name pasted")
+    paste("red one.png", "Cmd+V with a file copied in Finder: its name pasted")
     named = term.until(lambda: len(chips()[0]) == 4, "the file on the message box")
     check("clipboard: a file copied in Finder attaches the file, by its name, whether it comes by Ctrl+V or as its name",
           finder and named and chips()[0][2:] == [capture.name, "red one.png"] and box() == "Ask Unharnessed",
@@ -2046,9 +2046,9 @@ def scenario_clipboard(state):
           and request["_meta"] == {"unharnessedTui": {"images": ["Image 1", "Image 2", capture.name, "red one.png"]}},
           request.get("_meta"))
 
-    typed(f"'{shots}/it\\'s.png'", "a file dropped on VS Code's terminal, quoted as it quotes it")
+    typed(f"'{shots}/it\\'s.png'", "a file dropped on the terminal, quoted as it quotes it")
     dropped = term.until(lambda: chips()[0] == ["it's.png"], "the image on the message box")
-    check("clipboard: the path VS Code's terminal types for a dropped image attaches it, and nothing is written",
+    check("clipboard: the path a terminal types for a dropped image attaches it, and nothing is written",
           dropped and box() == "Ask Unharnessed", (chips(), box()))
     typed("/nowhere/at/all.png", "a path typed at once that is no file")
     written = term.until(lambda: box() == "/nowhere/at/all.png", "the path written")

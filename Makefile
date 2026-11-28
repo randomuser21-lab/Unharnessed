@@ -25,6 +25,6 @@ windows-cross:
 # Lints the live workflow files (.github/workflows/).
 actionlint:
 	@command -v actionlint >/dev/null 2>&1 || { echo "actionlint not installed (see rhysd/actionlint releases)"; exit 1; }
-	actionlint .github/workflows/ci.yml .github/workflows/model-additions.yml .github/workflows/extension-release.yml
+	actionlint .github/workflows/ci.yml .github/workflows/model-additions.yml .github/workflows/terminal-release.yml
 
 .PHONY: check deny windows-cross actionlint

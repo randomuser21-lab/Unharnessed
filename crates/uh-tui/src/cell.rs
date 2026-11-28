@@ -1,6 +1,5 @@
 //! A Python cell on the page: its code quietly coloured, and what it does
-//! in a few words. A part of the extension's reading of a cell
-//! (`vscode/src/cell.ts`): a command it runs, else its telling line.
+//! in a few words: a command it runs, else its telling line.
 
 use crate::text::{glyphs, Glyph, Ink};
 use crate::theme::{ACCENT, INK};

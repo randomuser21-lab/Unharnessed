@@ -1,8 +1,7 @@
 //! The `modelInstructions` setting: groups of models, each with a text
-//! the agent's system prompt carries when it runs on one of them (the
-//! extension's `vscode/src/instructions.ts`). A group shows only the
-//! models of connected providers; the others stay in the file and come
-//! back with their provider.
+//! the agent's system prompt carries when it runs on one of them. A group
+//! shows only the models of connected providers; the others stay in the
+//! file and come back with their provider.
 
 use serde_json::{json, Value};
 

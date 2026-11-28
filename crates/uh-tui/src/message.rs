@@ -1,5 +1,5 @@
-//! A message as the user sends it: its text, and the images it carries
-//! (the extension's `vscode/webview/attachments.ts`). An image comes from
+//! A message as the user sends it: its text, and the images it carries.
+//! An image comes from
 //! a file whose path was pasted or dropped on the terminal (a screenshot's
 //! thumbnail too, while macOS still holds it), or from the clipboard; it
 //! is told by its first bytes, not by its name, and goes by its file's
@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The most images a message carries (the extension's).
+/// The most images a message carries.
 pub const MOST: usize = 10;
 /// The base64 payload the agent takes of an image while `images.autoResize`
 /// is on (`crates/uh-daemon/src/acp/prompt.rs`).
@@ -164,7 +164,7 @@ pub fn images(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
 }
 
 /// Whether a paste is only an image file's name: what a terminal pastes
-/// of a file copied in Finder (VS Code's does), the file being on the
+/// of a file copied in Finder, the file being on the
 /// clipboard.
 #[must_use]
 pub fn named(text: &str) -> bool {
@@ -237,7 +237,7 @@ fn unescaped(path: &str) -> Option<String> {
 /// The words of a paste as a shell would read them: apart by spaces and
 /// line ends, a quote keeping those in, a backslash keeping the next
 /// character. In quotes, a backslash keeps a quote or a backslash after
-/// it: VS Code's terminal writes a dropped file's path so. `None` when a
+/// it: a terminal writes a dropped file's path so. `None` when a
 /// quote is left open.
 fn words(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
@@ -365,7 +365,7 @@ mod tests {
     // - the narrow space macOS writes before `PM` in a screenshot's name
     //   (or a no-break space) parts the path, as a terminal leaves it
     //   unescaped;
-    // - VS Code's quoted path keeps the backslash it put before a quote or
+    // - a quoted path keeps the backslash it put before a quote or
     //   a backslash of the name, or ends at that quote;
     // - a tab between two paths is not a space.
     #[test]

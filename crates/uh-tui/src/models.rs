@@ -1,7 +1,6 @@
 //! The models the session can run on, as its `model` option lists them
 //! (`crates/uh-daemon/src/acp/config_options.rs`), and how the menu that
-//! picks one orders and describes them: the extension's
-//! `vscode/webview/models.tsx`.
+//! picks one orders and describes them.
 
 use serde_json::Value;
 
