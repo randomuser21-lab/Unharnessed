@@ -98,9 +98,8 @@ _finishing_rid: str | None = None
 _handoff_interrupted = False
 
 
-def _send(event: dict[str, Any]) -> None:
-    """Write one protocol frame; the locked single write keeps frames atomic."""
-    data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
+def _write_frame(data: bytes) -> None:
+    """Write one encoded frame; the locked single write keeps frames atomic."""
     with _write_lock:
         view = memoryview(data)
         try:
@@ -110,17 +109,32 @@ def _send(event: dict[str, Any]) -> None:
             pass
 
 
-def _check_payload(event: str, data: dict[str, Any]) -> None:
+def _send(event: dict[str, Any]) -> None:
+    """Serialize and write one protocol frame."""
+    _write_frame((json.dumps(event, separators=(",", ":")) + "\n").encode())
+
+
+def _send_with_payload(event: str, event_id: str | None, payload: str) -> None:
+    """Write one frame whose `data` was already serialized and validated."""
+    head = json.dumps({"event": event, "id": event_id}, separators=(",", ":"))
+    # The head ends in `}`; appending data last preserves the frame's key order.
+    _write_frame((head[:-1] + ',"data":' + payload + "}\n").encode())
+
+
+def _serialize_payload(event: str, data: dict[str, Any]) -> str:
     """Fail the calling cell when a `data` payload would not fit one protocol frame.
 
     Strict-dumps validation: default allow_nan=True would let NaN/Infinity
     serialize as non-JSON text and tear the host's protocol framing (a
     non-serializable value raises TypeError here before any bytes are
     written, so NaN is the only corruption vector). The encoded length
-    enforces the frame cap; _send re-serializes.
+    enforces the frame cap; the returned string is shipped verbatim by
+    _send_with_payload instead of being serialized a second time.
     """
-    if len(json.dumps(data, allow_nan=False)) > _PAYLOAD_CAP:
+    payload = json.dumps(data, allow_nan=False)
+    if len(payload) > _PAYLOAD_CAP:
         raise ValueError(f"{event} payload exceeds the {_PAYLOAD_CAP}-character frame cap")
+    return payload
 
 
 def emit(data: dict[str, Any]) -> None:
@@ -130,8 +144,8 @@ def emit(data: dict[str, Any]) -> None:
     """
     if not isinstance(data, dict) or not data or not all(isinstance(k, str) for k in data):
         raise TypeError("emit() requires a non-empty dict keyed by MIME type strings")
-    _check_payload("display", data)
-    _send({"event": "display", "id": _current_cell.get(), "data": data})
+    payload = _serialize_payload("display", data)
+    _send_with_payload("display", _current_cell.get(), payload)
 
 
 def is_active() -> bool:
@@ -161,12 +175,12 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("repl runtime is not serving")
     if _host_closed:
         raise RuntimeError("host connection closed; host_request cannot be answered")
-    _check_payload("host_request", data)
+    payload = _serialize_payload("host_request", data)
     rid = uuid.uuid4().hex
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
     try:
-        _send({"event": "host_request", "id": rid, "data": data})
+        _send_with_payload("host_request", rid, payload)
         return await future
     finally:
         _pending_host.pop(rid, None)
