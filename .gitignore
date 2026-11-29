@@ -13,3 +13,6 @@ test-compile-*.log
 
 # Editor local-history snapshots
 /.history/
+
+# Local agent state (credentials, sessions, kernel venv, tool logs)
+.unharnessed/
