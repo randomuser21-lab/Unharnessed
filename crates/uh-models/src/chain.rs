@@ -17,7 +17,10 @@
 //! catalog repo's last update), when fetched, extend whichever layer served.
 //!
 //! The live `OpenRouter` list (`crate::openrouter`), when one was fetched,
-//! overlays the `OpenRouter` entries of whichever layer served.
+//! overlays the `OpenRouter` entries of whichever layer served. That overlay
+//! is auth-scoped: every credentialed refresh invalidates the last-good
+//! snapshot, and only the signed-in `refresh_openrouter` path re-arms it, so
+//! a logout can never keep showing the previous account's list.
 //!
 //! Refresh cadence: hourly, at startup, on picker open, and on auth change;
 //! fire-and-forget — errors are caught and last-good retained, never
@@ -30,6 +33,7 @@
 //! a refresh here can never clobber user config.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::additions::{merge_model_additions, ModelAdditions, MODEL_ADDITIONS_URL};
@@ -93,6 +97,11 @@ pub struct ModelCatalog {
     /// The live `OpenRouter` list; `None` keeps the catalog's entries (the
     /// hermetic [`ModelCatalog::with_urls`] seam never reaches `OpenRouter`).
     openrouter: Option<OpenRouterCatalog>,
+    /// Whether the last-good `OpenRouter` snapshot may be overlaid at all.
+    /// A fresh process serves its disk snapshot (no cold start), but any
+    /// credentialed refresh re-observes auth and invalidates it; only the
+    /// caller-gated [`ModelCatalog::refresh_openrouter`] re-arms it.
+    openrouter_enabled: AtomicBool,
     /// The model additions; `None` leaves the catalog as fetched (the
     /// hermetic [`ModelCatalog::with_urls`] seam never fetches them).
     additions: Option<ModelAdditions>,
@@ -106,8 +115,8 @@ pub struct ModelCatalog {
     models_dir: Option<PathBuf>,
     /// Guards [`ModelCatalog::spawn_hourly_refresh`]: one loop per instance.
     hourly_loop: OnceLock<()>,
-    /// The Prime Inference credential scope the last catalog request in
-    /// this process observed ([`ModelCatalog::credentials_changed`]'s
+    /// The Prime Inference credential scope the last observation in this
+    /// process recorded ([`ModelCatalog::credentials_changed`]'s
     /// state): `None` until the first observation (the disk snapshot's
     /// stored scope seeds it, so a login or logout that predates this
     /// process's first request is still detected), then the live scope
@@ -175,6 +184,7 @@ impl ModelCatalog {
             ),
             prime_inference: PrimeInferenceCatalog::with_base_url(models_dir.clone(), pi_base_url),
             openrouter: None,
+            openrouter_enabled: AtomicBool::new(true),
             additions: None,
             models_dir,
             bundled: bundled_dir
@@ -211,6 +221,25 @@ impl ModelCatalog {
         self
     }
 
+    /// Whether the last-good live `OpenRouter` list may be overlaid on the
+    /// resolved catalog ([`ModelCatalog::resolve`]). `true` on a fresh
+    /// process (the validated disk snapshot is served without a cold start),
+    /// cleared on every credentialed refresh, and re-armed by
+    /// [`ModelCatalog::refresh_openrouter`], which callers run only while
+    /// signed in to `OpenRouter`.
+    #[must_use]
+    pub fn openrouter_overlay_enabled(&self) -> bool {
+        self.openrouter_enabled.load(Ordering::SeqCst)
+    }
+
+    /// Invalidate (or explicitly re-arm) the live `OpenRouter` overlay.
+    /// Callers observing an auth change can invalidate immediately; the
+    /// signed-in fetch path re-arms it on its own. Failing closed here is
+    /// intentional: a stale overlay is worse than losing live-only ids.
+    pub fn set_openrouter_enabled(&self, enabled: bool) {
+        self.openrouter_enabled.store(enabled, Ordering::SeqCst);
+    }
+
     /// The Prime Inference API base URL: the same endpoint the public
     /// catalog fetch uses, for callers that fetch other credential-scoped
     /// views of it (the private-authorization lane).
@@ -219,10 +248,11 @@ impl ModelCatalog {
     }
 
     /// Whether the live Prime Inference credential scope changed since the
-    /// last catalog request this process served — the split-process port
+    /// last observation this process made — the split-process port
     /// of TS `authStorage.onChange` (the client process writes auth.json;
-    /// the daemon observes the change on the next request). The
-    /// comparison is always live credentials against the last observed
+    /// the daemon observes the change on its next hourly tick). The hourly
+    /// loop calls this once per tick and forces its refresh when it returns
+    /// `true`. The comparison is always live credentials against the last observed
     /// LIVE scope; the disk PI snapshot's stored scope only seeds the
     /// FIRST observation of a process (so a login or logout that happened
     /// before this process's first request is still detected), and is
@@ -280,6 +310,9 @@ impl ModelCatalog {
             Some(live) => merge_prime_inference_models(&base, Some(&live)),
             None => base,
         };
+        if !self.openrouter_overlay_enabled() {
+            return models;
+        }
         match self.openrouter.as_ref().and_then(OpenRouterCatalog::get) {
             Some(openrouter) => merge_openrouter_models(models, &openrouter),
             None => models,
@@ -288,10 +321,17 @@ impl ModelCatalog {
 
     /// Awaited refresh of the live `OpenRouter` list (`force` for the forced
     /// triggers). Callers run it only for users signed in to `OpenRouter`:
-    /// nobody else's client contacts openrouter.ai.
+    /// nobody else's client contacts openrouter.ai. That same gate is what
+    /// re-arms the overlay invalidated by [`Self::refresh_with_credentials`],
+    /// so a signed-out refresh can never serve the old snapshot.
     pub async fn refresh_openrouter(&self, force: bool) {
         if let Some(openrouter) = &self.openrouter {
             let refreshed = openrouter.refresh(force).await;
+            // Re-arm only once the signed-in refresh settles; a cancelled
+            // refresh leaves the overlay invalidated (fail closed). A failed
+            // fetch keeps its last-good snapshot, which is correct here
+            // because the caller has already confirmed the user is signed in.
+            self.set_openrouter_enabled(true);
             tracing::debug!(
                 refreshed = refreshed.map(|models| models.len()),
                 "openrouter list refresh settled"
@@ -312,11 +352,22 @@ impl ModelCatalog {
         trigger: RefreshTrigger,
         credentials: Option<PrimeCredentials>,
     ) {
+        self.spawn_refresh(trigger, trigger.forced(), credentials);
+    }
+
+    /// [`Self::trigger_refresh_with_credentials`] with an explicit gate:
+    /// the hourly loop forces its tick when [`Self::credentials_changed`]
+    /// observes a login or logout.
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        trigger: RefreshTrigger,
+        force: bool,
+        credentials: Option<PrimeCredentials>,
+    ) {
         let catalog = Arc::clone(self);
         // Fire-and-forget: the spawned task must never keep the runtime
         // alive on its own and must never propagate errors.
         tokio::spawn(async move {
-            let force = trigger.forced();
             let refreshed = catalog.refresh(force).await;
             if let Some(credentials) = credentials {
                 let inference = credentials.as_inference();
@@ -350,7 +401,12 @@ impl ModelCatalog {
             loop {
                 interval.tick().await;
                 let credentials = credentials();
-                catalog.trigger_refresh_with_credentials(RefreshTrigger::Hourly, credentials);
+                // Consuming auth-scope observation: a login or logout that
+                // happened since the last tick (including one that predates
+                // this process, seeded from the disk snapshot) skips the
+                // hourly gate, so the new scope's snapshot is fetched now.
+                let changed = catalog.credentials_changed(credentials.as_ref());
+                catalog.spawn_refresh(RefreshTrigger::Hourly, changed, credentials);
             }
         });
     }
@@ -385,11 +441,18 @@ impl ModelCatalog {
     /// (fire-and-forget), `resolve` reflects the refreshed state as soon
     /// as this future returns. Gating: pass `force` for the forced triggers
     /// (startup, auth change).
+    ///
+    /// This is also the auth re-observation point: the last-good `OpenRouter`
+    /// overlay is invalidated here because it may belong to the previous
+    /// auth state. Only [`ModelCatalog::refresh_openrouter`], which callers
+    /// run while signed in to `OpenRouter`, re-arms it. After a logout the
+    /// caller skips that refresh, so `resolve` serves base models only.
     pub async fn refresh_with_credentials(
         &self,
         force: bool,
         credentials: Option<&PrimeCredentials>,
     ) {
+        self.set_openrouter_enabled(false);
         self.refresh(force).await;
         if let Some(credentials) = credentials {
             let inference = credentials.as_inference();
@@ -650,5 +713,111 @@ mod tests {
         let account_a = account("sk-a", "team-a");
         assert!(catalog.credentials_changed(Some(&account_a)));
         assert!(!catalog.credentials_changed(Some(&account_a)));
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .try_into()
+            .unwrap_or_default()
+    }
+
+    /// A raw public `/models` payload that survives the strict OpenRouter
+    /// mapping (tool-capable, finite prices, with token limits).
+    fn openrouter_payload() -> serde_json::Value {
+        json!({"data": [{
+            "id": "live-openrouter-model",
+            "name": "Live OpenRouter Model",
+            "supported_parameters": ["tools", "max_tokens"],
+            "pricing": {
+                "prompt": "0.000001",
+                "completion": "0.000002",
+                "input_cache_read": "0",
+                "input_cache_write": "0",
+            },
+            "context_length": 128_000,
+            "top_provider": {"max_completion_tokens": 4_096},
+        }]})
+    }
+
+    const OPENROUTER_TEST_URL: &str = "http://openrouter.test/api/v1";
+    // Mirrors `openrouter::CACHE_FILE` (private to that module).
+    const OPENROUTER_TEST_CACHE_FILE: &str = "openrouter-models-cache.json";
+
+    /// A catalog with a validated last-good provider snapshot inside the
+    /// hourly gate (so `refresh(false)` stays hermetic) and a last-good
+    /// OpenRouter snapshot from a signed-in session.
+    fn catalog_with_live_openrouter(dir: &std::path::Path) -> ModelCatalog {
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let provider = json!({
+            "url": "http://catalog.test/catalog",
+            "scope": PUBLIC_SCOPE,
+            "fetchedAt": now_ms(),
+            "payload": serde_json::from_str::<serde_json::Value>(&models_json(&["base-a"])).unwrap(),
+        });
+        std::fs::write(
+            models_dir.join(PROVIDER_CATALOG_CACHE_FILE),
+            serde_json::to_string(&provider).unwrap(),
+        )
+        .unwrap();
+        let openrouter = json!({
+            "url": format!("{OPENROUTER_TEST_URL}/models"),
+            "scope": PUBLIC_SCOPE,
+            "fetchedAt": now_ms(),
+            "payload": openrouter_payload(),
+        });
+        std::fs::write(
+            models_dir.join(OPENROUTER_TEST_CACHE_FILE),
+            serde_json::to_string(&openrouter).unwrap(),
+        )
+        .unwrap();
+        ModelCatalog::with_urls(
+            Some(models_dir),
+            Some(dir.to_path_buf()),
+            "http://catalog.test/catalog",
+            "http://catalog.test/api/v1",
+        )
+        .with_openrouter_url(OPENROUTER_TEST_URL)
+    }
+
+    /// A fresh process serves its validated OpenRouter disk snapshot (no
+    /// cold start), but the awaited credentialed refresh — the daemon's and
+    /// the CLI's auth-change path — invalidates it. A logout skips the
+    /// signed-in `refresh_openrouter`, so resolution falls back to base
+    /// models only, even though the old snapshot is still on disk.
+    #[tokio::test]
+    async fn logout_drops_the_live_openrouter_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = catalog_with_live_openrouter(dir.path());
+        assert!(
+            catalog
+                .resolve(None)
+                .iter()
+                .any(|model| model.id == "live-openrouter-model"),
+            "the last-good snapshot is served before the auth re-observation"
+        );
+
+        // Logout: the caller re-reads auth, sees no OpenRouter credential,
+        // and therefore skips `refresh_openrouter` after this refresh.
+        catalog.refresh_with_credentials(false, None).await;
+        let after = catalog.resolve(None);
+        assert!(
+            !after
+                .iter()
+                .any(|model| model.id == "live-openrouter-model"),
+            "the signed-out account's overlay is gone"
+        );
+        assert!(after.iter().any(|model| model.id == "base-a"));
+
+        // The signed-in path re-arms the overlay: the catalog never guesses
+        // auth itself, it only applies the explicit re-arm.
+        catalog.set_openrouter_enabled(true);
+        assert!(catalog
+            .resolve(None)
+            .iter()
+            .any(|model| model.id == "live-openrouter-model"));
     }
 }
