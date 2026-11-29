@@ -135,6 +135,26 @@ impl Wave {
         self.updates.push((end, start, to));
     }
 
+    /// Drop updates the front has fully left behind. `alpha`/`since` only
+    /// read the first update past a character's byte and the one just before
+    /// it, so an update older than `fade` can go — but the predecessor of the
+    /// first still-live update must stay, or that update would lose its true
+    /// `start` and the frame would jump. The last update stays too: it
+    /// carries `settled`/`last`.
+    pub fn prune(&mut self, now: f64, fade: f64) {
+        // `to` grows with every update, so the front of this partition is the
+        // first update whose fade has not finished.
+        let live = self
+            .updates
+            .partition_point(|&(_, _, to)| to + fade < now);
+        let keep_from = live
+            .saturating_sub(1)
+            .min(self.updates.len().saturating_sub(1));
+        if keep_from > 0 {
+            self.updates.drain(..keep_from);
+        }
+    }
+
     /// When the text last grew.
     #[must_use]
     pub fn last(&self) -> Option<f64> {

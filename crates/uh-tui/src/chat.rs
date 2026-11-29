@@ -22,7 +22,7 @@ use crate::kernel::{Kernel, Preview};
 use crate::mention::without_links;
 use crate::message::{Attached, Message, UNNAMED};
 use crate::models::{self, Model};
-use crate::motion::Wave;
+use crate::motion::{Wave, WAVE_FADE, THOUGHT_COOL};
 use crate::providers::{self, Providers};
 use crate::settings::Settings;
 use crate::slash::{self, Command};
@@ -58,6 +58,11 @@ pub fn named(images: &[Attached]) -> Value {
 /// How long before it came a saved conversation is dated: it happened
 /// before, so nothing of it moves in, and the panel opens on its variables.
 const LONG_AGO: f64 = 1.0e5;
+/// The longest a streamed wave can still change a frame: a thought cools
+/// over `WAVE_FADE + THOUGHT_COOL`. Past that, `since` is far enough along
+/// that `warmed` leaves the glyph alone and `alpha` is fully in, so an update
+/// older than this can be pruned without changing a pixel.
+const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 
 /// A text as it streams in.
 #[derive(Clone, Debug, Default)]
@@ -1285,6 +1290,22 @@ impl Chat {
     /// Time passed: what finished leaving goes.
     pub fn tick(&mut self, now: f64) {
         self.kernel.tick(now);
+        self.prune_waves(now);
+    }
+
+    /// Keep streaming waves from growing with every chunk. Each one only
+    /// needs the updates its front has not left behind, plus one predecessor
+    /// to keep `alpha`/`since` starting where they did; `prune` keeps both.
+    fn prune_waves(&mut self, now: f64) {
+        for turn in &mut self.turns {
+            for item in &mut turn.items {
+                match &mut item.kind {
+                    Kind::Text(stream) => stream.wave.prune(now, WAVE_KEEP),
+                    Kind::Thought { stream, .. } => stream.wave.prune(now, WAVE_KEEP),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

@@ -45,7 +45,7 @@ use crate::desk::{self, Click, Desk, FRAME, FRAME_LEAST};
 use crate::files;
 use crate::goal::{Goal, Status};
 use crate::history::{self, History};
-use crate::kernel::TAIL_LINES;
+use crate::kernel::{Phase, TAIL_LINES};
 use crate::mention::{self, Paths};
 use crate::message::{self, Attached, Message, MOST, UNNAMED};
 use crate::pick::{self, Models, Pick};
@@ -55,8 +55,8 @@ use crate::settings;
 use crate::slash::{self, Command};
 use crate::view::{Edited, Editing, Ui};
 
-/// How often the screen is drawn again while nothing moves: a running
-/// command's time goes on.
+/// How often the screen is drawn again while something breathes but the
+/// agent is idle: a command left running, or an active goal.
 const IDLE: u64 = 250;
 /// How long after something happened the screen keeps the pace of what
 /// moves: what came in finishes coming in, what leaves the panel leaves.
@@ -185,6 +185,10 @@ struct Session {
     clock: Instant,
     /// When something last happened.
     stirred: f64,
+    /// The wall-clock second the screen was last drawn for. While nothing is
+    /// lively this is the only thing that can change on the screen, so no
+    /// need to rebuild until it moves on.
+    drawn_clock: Option<i64>,
     /// What the agent last wrote for whoever reads its errors.
     said: Vec<String>,
     /// Why the agent ended before a session opened.
@@ -229,6 +233,16 @@ struct Reading {
 impl Session {
     fn now(&self) -> f64 {
         self.clock.elapsed().as_secs_f64()
+    }
+
+    /// How long until the wall clock's second turns over: what the screen
+    /// shows of the time while nothing else moves. Waking then keeps the
+    /// clock right without rebuilding four times for one visible change.
+    fn next_tick() -> Duration {
+        let frac = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64().fract());
+        Duration::from_secs_f64((1.0 - frac).max(0.001))
     }
 
     /// A frame to the agent: the conversation reads it, the recording keeps it.
@@ -1907,18 +1921,40 @@ impl Session {
             self.tick();
             let now = self.now();
             self.desk.ui.wall = now;
-            self.desk.ui.clock = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
+            let clock = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |since| since.as_secs().cast_signed());
-            self.desk.draw(terminal, &self.chat, now)?;
-            let drawn = Instant::now();
+            // A second that turned since the last draw is the only thing
+            // that can change the screen while nothing is lively.
+            let turned = self.drawn_clock != Some(clock);
+            self.drawn_clock = Some(clock);
+            self.desk.ui.clock = clock;
             // The saved conversations are being read: their screen says so, turning.
             let reading = self.desk.ui.history.is_some() && self.chat.history.is_none();
+            // A command left running breathes on the panel, and so does an
+            // active goal: both keep moving with no agent working, but a slow
+            // breath needs only the old idle pace, not a full frame rate.
+            let breathing = (self.chat.kernel.commands.iter())
+                .any(|command| command.phase == Phase::Running)
+                || self.chat.goal.as_ref().is_some_and(|goal| goal.going());
             let lively = self.chat.busy()
                 || self.desk.moving()
                 || self.chat.providers.signing_in()
                 || reading
                 || now - self.stirred < SETTLE;
-            let wait = Duration::from_millis(if lively { FRAME } else { IDLE });
+            // No rebuild when nothing moved: the diff in `draw` already kept
+            // unchanged frames off the terminal, now it also keeps the whole
+            // screen from being laid out four times for one visible change.
+            if lively || breathing || turned {
+                self.desk.draw(terminal, &self.chat, now)?;
+            }
+            let drawn = Instant::now();
+            let wait = if lively {
+                Duration::from_millis(FRAME)
+            } else if breathing {
+                Duration::from_millis(IDLE)
+            } else {
+                Self::next_tick()
+            };
             match comes.recv_timeout(wait) {
                 Ok(came) => {
                     if !self.take(came) {
@@ -2101,6 +2137,7 @@ pub fn run(start: Start) -> i32 {
         asked: 0,
         clock: Instant::now(),
         stirred: 0.0,
+        drawn_clock: None,
         said: Vec::new(),
         failed: None,
         offered: false,
