@@ -99,6 +99,9 @@ pub(super) struct TurnFacts {
     command_running: bool,
     /// A running command started during it.
     command_started: bool,
+    /// When the newest still-running command started (Unix ms). Used to date
+    /// the owed continuation's wait from the command, not the settle boundary.
+    pub(super) command_started_ms: Option<u64>,
 }
 
 impl TurnFacts {
@@ -153,6 +156,7 @@ impl TurnFacts {
             command_running: !running_commands.is_empty(),
             command_started: first_tool_call_ms
                 .is_some_and(|at| running_commands.iter().any(|started| *started >= at)),
+            command_started_ms: running_commands.iter().copied().max(),
         }
     }
 
