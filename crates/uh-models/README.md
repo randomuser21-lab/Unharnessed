@@ -1,11 +1,10 @@
 # uh-models
 
 The live model catalog subsystem: fetch layer, no-cold-start chain, strict
-schemas, transport pinning, and the credentialed Prime Inference catalog.
-Port of the TS catalog client (branch `feat/catalog-client`:
-`model-catalog-cache.ts`, `model-catalog.ts`, `model-compat-schema.ts`,
-`provider-model-catalog.ts`, `bundled-model-catalog.ts`,
-`prime-inference-model-catalog.ts`).
+schemas and transport pinning. Port of the TS catalog client (branch
+`feat/catalog-client`: `model-catalog-cache.ts`, `model-catalog.ts`,
+`model-compat-schema.ts`, `provider-model-catalog.ts`,
+`bundled-model-catalog.ts`).
 
 ## Scope
 
@@ -13,8 +12,7 @@ Port of the TS catalog client (branch `feat/catalog-client`:
   8 MiB cap (content-length AND streaming), redirects refused, ETag
   `If-None-Match` with 304 snapshot reuse; `UNHARNESSED_OFFLINE` disables the network.
 - No-cold-start chain: validated last-good disk cache -> build-time bundled
-  snapshot -> compiled fallback (42 transport tuples + 110 offline Prime
-  Inference entries).
+  snapshot -> compiled fallback (42 transport tuples).
 - Strict schemas: serde `deny_unknown_fields`, version gates (models
   `schemaVersion == 1`), skip-invalid for remote model refresh, compat
   validation per `api`. Unsupported future versions keep last-good
@@ -27,8 +25,6 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 - Transport pinning: every remote model must match a compiled
   `(provider, api, baseUrl)` tuple; catalog data never carries request
   headers.
-- Prime Inference: live credentialed fetch, scope-keyed disk cache
-  (HMAC-SHA256 of key over team), 401/403 clears only that scope.
 - Refresh: hourly + startup + picker open + auth change; fire-and-forget;
   coalesced per source; a mid-session refresh never retargets the active
   model.
@@ -46,8 +42,7 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 
 ## Public API
 
-- `ModelCatalog` (chain resolution + refresh cadence),
-  `RefreshTrigger`, `PrimeCredentials`
+- `ModelCatalog` (chain resolution + refresh cadence), `RefreshTrigger`
 - `cache::CatalogCache<T>` (generic last-good cache; the plugins lane
   instantiates it with its own fail-closed parser),
   `cache::{RefreshOptions, PUBLIC_SCOPE}`
@@ -56,15 +51,11 @@ Port of the TS catalog client (branch `feat/catalog-client`:
 - `schema::{parse_model_catalog, InvalidEntries, ModelCatalogV1}`
 - `compat::is_model_compat`
 - `pinning::{parse_provider_model_catalog, pin_catalog_models, PinnedTemplates}`
-- `transports::{compiled_models, prime_inference_offline_entries}`
+- `transports::compiled_models`
 - `additions::{ModelAdditions, parse_model_additions, merge_model_additions,
   MODEL_ADDITIONS_URL}`
 - `bundled::{BundledAssets, load_bundled_models, PACKAGED_MODEL_CATALOG_FILE,
   PACKAGED_MCP_CATALOG_FILE}`
-- `prime_inference::{PrimeInferenceCatalog, PrimeInferenceCredentials,
-  build_prime_inference_models, merge_prime_inference_models,
-  parse_prime_inference_model_catalog, is_private_prime_inference_model_id,
-  scope_key, PRIME_INFERENCE_BASE_URL}`
 - `offline::is_catalog_offline`
 
 ## Dependencies (direction compliance)

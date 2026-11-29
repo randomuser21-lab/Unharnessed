@@ -61,7 +61,7 @@ Several `ipython` tool calls emitted in the same assistant message are coalesced
 - [Compaction](#compaction): the context is summarised, the kernel is not
 - [Sessions](#sessions): JSONL, resume, kernel snapshots
 - [Skills](#skills) · [`AGENTS.md`](#agentsmd--claudemd) · [MCP](#mcp-inside-the-kernel)
-- [Providers and failover](#providers-and-failover): your subscription, any key, local models
+- [Providers and failover](#providers-and-failover): OpenAI-compatible endpoints, API keys, local models
 - [What we left out](#what-we-left-out): no sub-agents, no memory, no permission prompts
 - [Surfaces](#surfaces): terminal, CLI, ACP
 - [Architecture](#architecture) · [Install](#install) · [Build from source](#build-from-source) · [Development](#development)
@@ -92,7 +92,7 @@ The kernel is a CPython process (`unharnessed-runtime`, Python 3.11+) in a [uv](
 - **Output is attributed to the cell that wrote it**, even from an asyncio task the cell spawned. Raw fd writes (subprocesses, C extensions) are shipped separately and never misattributed.
 - **The trailing expression is the result**, Jupyter style, capped at 1 MiB of `repr`.
 - **Interrupts are real**: `KeyboardInterrupt` lands in the running cell, whether it is in sync code or suspended on an `await`.
-- **Pre-installed**: `requests`, `httpx`, `pandas`, `numpy`, `scipy`, `bs4`, `lxml`, `pydantic`, `pyyaml`, ... The model adds more with `uv pip install`, and runs your project through its own environment (`uv run`, `.venv/bin/python`), never by polluting the kernel.
+- **Pre-installed**: `requests`, `httpx`, `bs4`, `pydantic`, `pyyaml`, `tomli`, `dotenv`, `tyro` — a lean ~54 MiB venv. The model adds what it needs with `uv pip install`, and runs your project through its own environment (`uv run`, `.venv/bin/python`), never by polluting the kernel.
 
 ### The whole system prompt
 
@@ -326,48 +326,32 @@ unharnessed mcp add docs --url https://example.com/mcp --oauth          # HTTP
 unharnessed mcp add fs -- npx -y @modelcontextprotocol/server-filesystem .  # stdio
 ```
 
-The terminal UI's settings screen also lists a catalog of services to connect in one click.
+MCP servers can also be configured in `~/.unharnessed/settings.json`.
 
 ---
 
 ## Providers and failover
 
-### Use the subscription you already pay for
+### OpenAI-compatible providers
 
-Unharnessed is free. Sign in with your browser from the panel, and requests draw on your plan's limits: no API key, no second bill.
+Only the `openai-completions` API is supported. Point the provider at any
+OpenAI-compatible endpoint (a local server, a gateway, `ovh-proxy`, Ollama,
+LM Studio) with a base URL and, if needed, an API key in
+`~/.unharnessed/models.json`. There are no browser sign-ins and no
+provider-specific SDKs: the same one client speaks to every endpoint.
 
-| Sign in with | Plan |
-|---|---|
-| **Claude** | Pro / Max |
-| **ChatGPT** | Plus / Pro |
-| **GitHub Copilot** | your Copilot plan |
-| **Google AI** | Pro / Ultra |
-| **Grok** | xAI account |
-
-<details>
-<summary><b>Or bring a key</b>: 25 providers and gateways</summary>
-<br>
-
-Anthropic · OpenAI · Google Gemini · Google Vertex AI · Amazon Bedrock · Azure OpenAI · Mistral · xAI · DeepSeek · Groq · Cerebras · Fireworks · Hugging Face · OpenRouter · Vercel AI Gateway · Cloudflare AI Gateway · Cloudflare Workers AI · Moonshot AI · Kimi For Coding · MiniMax · ZAI · Xiaomi MiMo · OpenCode Zen · OpenCode Go · Prime Inference
-
-</details>
-
-<details>
-<summary><b>Or run it yourself</b>: local model servers</summary>
-<br>
-
-Ollama · LM Studio · llama.cpp · vLLM · any OpenAI-compatible server
-
-</details>
-
-The model catalog is fetched live (hourly, with a disk cache and a bundled fallback, so there is no cold start offline). A model that Anthropic, Google or OpenAI just released (through their APIs, a Claude subscription or a ChatGPT subscription) reaches the picker before the catalog lists it: every hour a script compares the catalog with models.dev and with the Codex CLI's model list, and publishes what is missing in [`catalog/models.additions.v1.json`](catalog/models.additions.v1.json), which the client adds to its catalog. A local `~/.unharnessed/models.json` takes precedence.
+The model catalog is fetched live (hourly, with a disk cache and a bundled
+fallback, so there is no cold start offline). Models published since the
+catalog repo's last update are kept in
+[`catalog/models.additions.v1.json`](catalog/models.additions.v1.json). A local
+`~/.unharnessed/models.json` takes precedence.
 
 ### When a provider fails
 
 A long goal shouldn't die on a 529. A failed turn goes through a chain before it reaches you:
 
 1. **Retry** the same provider: 3 times, with exponential backoff from 2 s, honouring the server's `Retry-After`.
-2. **Fail over** to another configured provider serving the same model (say, Claude through your subscription, then through Bedrock): 1 s doubling backoff up to 30 s, at most 8 retries for the whole chain.
+2. **Fail over** to another configured endpoint serving the same model: 1 s doubling backoff up to 30 s, at most 8 retries for the whole chain.
 3. **Wait out a quota.** When a plan's usage limit is hit and the provider says when it resets, the session parks (up to 24 h by default, 7 days at most) and [wakes itself](#wake-ups) when it does, with a note telling the model to pick up where it stopped.
 
 ---
@@ -498,7 +482,7 @@ cargo build --release -p uh-cli --bin unharnessed
 
 The `release` profile is the shipping one: full LTO, a single codegen unit and `opt-level = 3`, with `debug = false` and `strip = "symbols"`. The binary is about 24 MiB, stripped, with no DWARF or symbol table. The default `dev`/`test` profiles are kept fast for iteration (`cargo check -p <crate>`, `cargo test -p <crate> --lib`); build release only for the shippable binary or a performance measurement.
 
-Credentials come from `~/.unharnessed/auth.json` (written by the sign-ins) or the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
+Credentials live in `~/.unharnessed/models.json` (per provider) or in the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
 
 ## Development
 

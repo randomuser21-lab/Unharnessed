@@ -17,7 +17,7 @@ Wire and domain types + serde only:
 - `skill_blocks`: the `<skill ...>` block parse shared by expansion and
   admission.
 - `themes`: the bundled theme files (`unharnessed`/`dark`/`light`) as pure data,
-  read by the session HTML exporter.
+  read by the terminal renderer.
 - `usage`, `memory_release`: small shared data helpers.
 - `platform`: process identity and home-dir helpers (`platform::dirs::home_dir`:
   `HOME`, then `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` on Windows), and the
