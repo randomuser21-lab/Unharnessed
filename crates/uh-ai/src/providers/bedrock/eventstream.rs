@@ -19,10 +19,18 @@ pub struct EventStreamMessage {
     pub payload: Vec<u8>,
 }
 
+/// Consumed bytes are only compacted once this many of them have accumulated
+/// and they make up at least half the buffer, so the memmove is amortized over
+/// all frames consumed instead of happening on every chunk or frame.
+const COMPACT_THRESHOLD: usize = 4096;
+
 /// Incremental decoder fed with raw response body chunks.
 #[derive(Default)]
 pub struct EventStreamDecoder {
     buffer: Vec<u8>,
+    /// Start of the next frame inside `buffer`; everything before it has
+    /// already been decoded into an emitted message (or skipped as corrupt).
+    start: usize,
 }
 
 /// CRC-32 (IEEE, reflected 0xEDB88320) used by the event-stream framing.
@@ -135,28 +143,36 @@ impl EventStreamDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<EventStreamMessage> {
         self.buffer.extend_from_slice(bytes);
         let mut messages = Vec::new();
-        while self.buffer.len() >= 16 {
-            let total_len = read_u32(&self.buffer) as usize;
+        loop {
+            // Frames before `start` are already consumed; parse only the tail.
+            let start = self.start;
+            let available = &self.buffer[start..];
+            if available.len() < 16 {
+                break;
+            }
+            let total_len = read_u32(available) as usize;
             if total_len < 16 {
                 // Corrupt framing; drop everything to avoid an infinite loop.
                 self.buffer.clear();
+                self.start = 0;
                 break;
             }
-            if self.buffer.len() < total_len {
+            if available.len() < total_len {
                 break;
             }
-            let headers_len = read_u32(&self.buffer[4..]) as usize;
-            let prelude_crc = read_u32(&self.buffer[8..]);
-            if crc32(&self.buffer[..8]) != prelude_crc {
+            let headers_len = read_u32(&available[4..]) as usize;
+            let prelude_crc = read_u32(&available[8..]);
+            if crc32(&available[..8]) != prelude_crc {
                 // Corrupt prelude; drop the buffered bytes.
                 self.buffer.clear();
+                self.start = 0;
                 break;
             }
-            let message = &self.buffer[..total_len];
+            let message = &available[..total_len];
             let message_crc = read_u32(&message[total_len - 4..]);
             if crc32(&message[..total_len - 4]) != message_crc {
-                // Corrupt message; skip past it.
-                self.buffer.drain(..total_len);
+                // Corrupt message; skip past it without moving the tail.
+                self.start = start + total_len;
                 continue;
             }
             let headers = parse_headers(&message[12..12 + headers_len]);
@@ -173,7 +189,13 @@ impl EventStreamDecoder {
                 exception_type: header(":exception-type"),
                 payload,
             });
-            self.buffer.drain(..total_len);
+            self.start = start + total_len;
+        }
+        // One compaction per push, and only when the consumed prefix is at
+        // least half the buffer, keeps the total bytes moved linear in input.
+        if self.start >= COMPACT_THRESHOLD && self.start >= self.buffer.len() / 2 {
+            self.buffer.drain(..self.start);
+            self.start = 0;
         }
         messages
     }

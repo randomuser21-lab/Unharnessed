@@ -1,6 +1,7 @@
 //! Message normalization shared by providers.
 //! Ported from `packages/ai/src/providers/transform-messages.ts`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Map;
@@ -39,35 +40,68 @@ fn replace_images_with_placeholder(
     result
 }
 
-fn downgrade_unsupported_images(messages: &[Message], model: &Model) -> Vec<Message> {
+/// Borrows the whole conversation when the model accepts images, or when no
+/// message actually needs downgrading. An owned vector is built lazily (only
+/// once a replacement is found) so the common vision path performs no clones.
+fn downgrade_unsupported_images<'a>(messages: &'a [Message], model: &Model) -> Cow<'a, [Message]> {
     if model.supports_image_input() {
-        return messages.to_vec();
+        return Cow::Borrowed(messages);
     }
-    messages
-        .iter()
-        .map(|msg| match msg {
+
+    let mut owned: Vec<Message> = Vec::new();
+    // Index of the last message copied into `owned`; `None` means no
+    // replacement has been found yet, so nothing has been materialized.
+    let mut appended_through: Option<usize> = None;
+
+    for (index, msg) in messages.iter().enumerate() {
+        let replacement = match msg {
             Message::User(user) => {
                 let UserMessageContent::Blocks(blocks) = &user.content else {
-                    return msg.clone();
+                    continue;
                 };
+                let new_blocks =
+                    replace_images_with_placeholder(blocks, NON_VISION_USER_IMAGE_PLACEHOLDER);
+                if new_blocks == *blocks {
+                    continue;
+                }
                 Message::User(UserMessage {
-                    content: UserMessageContent::Blocks(replace_images_with_placeholder(
-                        blocks,
-                        NON_VISION_USER_IMAGE_PLACEHOLDER,
-                    )),
+                    content: UserMessageContent::Blocks(new_blocks),
                     ..user.clone()
                 })
             }
-            Message::ToolResult(tool_result) => Message::ToolResult(ToolResultMessage {
-                content: replace_images_with_placeholder(
+            Message::ToolResult(tool_result) => {
+                let new_content = replace_images_with_placeholder(
                     &tool_result.content,
                     NON_VISION_TOOL_IMAGE_PLACEHOLDER,
-                ),
-                ..tool_result.clone()
-            }),
-            other @ Message::Assistant(_) => other.clone(),
-        })
-        .collect()
+                );
+                if new_content == tool_result.content {
+                    continue;
+                }
+                Message::ToolResult(ToolResultMessage {
+                    content: new_content,
+                    ..tool_result.clone()
+                })
+            }
+            Message::Assistant(_) => continue,
+        };
+
+        // Materialize only the untouched messages between replacements,
+        // starting with the prefix before the first one.
+        match appended_through {
+            None => owned.extend(messages[..index].iter().cloned()),
+            Some(last) => owned.extend(messages[last + 1..index].iter().cloned()),
+        }
+        owned.push(replacement);
+        appended_through = Some(index);
+    }
+
+    match appended_through {
+        Some(last) => {
+            owned.extend(messages[last + 1..].iter().cloned());
+            Cow::Owned(owned)
+        }
+        None => Cow::Borrowed(messages),
+    }
 }
 
 type Normalizer<'a> = dyn Fn(&str, &Model, &AssistantMessage) -> Option<String> + 'a;
@@ -85,20 +119,26 @@ pub fn transform_messages_with_normalizer(
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
     let image_aware = downgrade_unsupported_images(messages, model);
 
-    let transformed: Vec<Message> = image_aware
-        .iter()
-        .map(|msg| match msg {
-            Message::User(_) => msg.clone(),
+    // Normalize into borrowed/owned messages: unchanged messages are not
+    // cloned here, and the ID map is fully built before the filtering pass
+    // below, preserving the original two-phase semantics exactly.
+    let mut transformed: Vec<Cow<'_, Message>> = Vec::with_capacity(image_aware.len());
+    for msg in &*image_aware {
+        transformed.push(match msg {
+            Message::User(_) => Cow::Borrowed(msg),
             Message::ToolResult(tool_result) => {
                 if let Some(normalized) = tool_call_id_map.get(&tool_result.tool_call_id) {
                     if normalized != &tool_result.tool_call_id {
-                        return Message::ToolResult(ToolResultMessage {
+                        Cow::Owned(Message::ToolResult(ToolResultMessage {
                             tool_call_id: normalized.clone(),
                             ..tool_result.clone()
-                        });
+                        }))
+                    } else {
+                        Cow::Borrowed(msg)
                     }
+                } else {
+                    Cow::Borrowed(msg)
                 }
-                msg.clone()
             }
             Message::Assistant(assistant) => {
                 let is_same_model = assistant.provider == model.provider
@@ -155,15 +195,15 @@ pub fn transform_messages_with_normalizer(
                     })
                     .collect();
 
-                Message::Assistant(crate::types::AssistantMessage {
+                Cow::Owned(Message::Assistant(crate::types::AssistantMessage {
                     content: transformed_content,
                     ..assistant.clone()
-                })
+                }))
             }
-        })
-        .collect();
+        });
+    }
 
-    // This preserves thinking signatures and satisfies API requirements
+    // This preserves thinking signatures and satisfies API requirements.
     let mut result: Vec<Message> = Vec::new();
     let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
     let mut existing_tool_result_ids: HashSet<String> = HashSet::new();
@@ -196,7 +236,7 @@ pub fn transform_messages_with_normalizer(
         };
 
     for msg in transformed {
-        match &msg {
+        match &*msg {
             Message::Assistant(assistant) => {
                 insert_synthetic_tool_results(
                     &mut result,
@@ -225,7 +265,6 @@ pub fn transform_messages_with_normalizer(
                     pending_tool_calls = tool_calls;
                     existing_tool_result_ids.clear();
                 }
-                result.push(msg);
             }
             Message::ToolResult(tool_result) => {
                 if !pending_tool_calls
@@ -235,7 +274,6 @@ pub fn transform_messages_with_normalizer(
                     continue;
                 }
                 existing_tool_result_ids.insert(tool_result.tool_call_id.clone());
-                result.push(msg);
             }
             Message::User(_) => {
                 insert_synthetic_tool_results(
@@ -243,9 +281,9 @@ pub fn transform_messages_with_normalizer(
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
-                result.push(msg);
             }
         }
+        result.push(msg.into_owned());
     }
 
     insert_synthetic_tool_results(

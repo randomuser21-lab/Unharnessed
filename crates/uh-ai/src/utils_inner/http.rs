@@ -256,8 +256,8 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     for (name, value) in &request.headers {
         builder = builder.header(name, value);
     }
-    if let Some(body) = &request.body {
-        builder = builder.body(body.clone());
+    if let Some(body) = request.body {
+        builder = builder.body(body);
     }
 
     let send_future = builder.send();
