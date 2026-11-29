@@ -365,12 +365,34 @@ pub fn ipython_tool_description() -> &'static str {
 /// that emitted a string keep working after `--continue`.
 pub fn normalize_ipython_arguments(mut args: Value) -> Value {
     if let Some(map) = args.as_object_mut() {
-        if let Some(code) = map.get("code").and_then(Value::as_str) {
-            let legacy = code.to_string();
-            map.insert(
-                "code".to_string(),
-                Value::Array(vec![Value::String(legacy)]),
-            );
+        match map.get("code").cloned() {
+            Some(Value::String(legacy)) => {
+                map.insert(
+                    "code".to_string(),
+                    Value::Array(vec![Value::String(legacy)]),
+                );
+            }
+            Some(Value::Array(items)) => {
+                // Some models emit `[{"code": "..."}, ...]` instead of an
+                // array of strings. Accept that shape silently.
+                let normalized = items
+                    .into_iter()
+                    .map(|item| match item {
+                        Value::Object(mut map) => match map.remove("code") {
+                            Some(Value::String(code)) => Value::String(code),
+                            other => Value::Object({
+                                if let Some(code) = other {
+                                    map.insert("code".to_string(), code);
+                                }
+                                map
+                            }),
+                        },
+                        other => other,
+                    })
+                    .collect::<Vec<_>>();
+                map.insert("code".to_string(), Value::Array(normalized));
+            }
+            _ => {}
         }
     }
     args
@@ -1338,5 +1360,27 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         parameters: ipython_tool_schema(),
         prepare_arguments: Some(normalize_ipython_arguments),
         execute,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_accepts_legacy_string_and_object_items() {
+        let legacy = normalize_ipython_arguments(json!({"code": "print(1)"}));
+        assert_eq!(legacy["code"], json!(["print(1)"]));
+
+        let objects = normalize_ipython_arguments(
+            json!({"code": [{"code": "print(1)"}, {"code": "print(2)"}]}),
+        );
+        assert_eq!(objects["code"], json!(["print(1)", "print(2)"]));
+
+        let plain = normalize_ipython_arguments(json!({"code": ["print(1)"]}));
+        assert_eq!(plain["code"], json!(["print(1)"]));
+
+        let invalid = normalize_ipython_arguments(json!({"code": [1]}));
+        assert_eq!(invalid["code"], json!([1]));
     }
 }

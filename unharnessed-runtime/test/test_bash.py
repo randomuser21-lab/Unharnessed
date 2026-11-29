@@ -412,6 +412,14 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bad.ok)
         self.assertTrue(bad.failed)
 
+    async def test_handle_output_works_without_parentheses(self):
+        handle = bash("printf handle-both")
+        self.assertIn("still running", handle.output)
+        result = await asyncio.wait_for(handle, timeout=5)
+        self.assertEqual(handle.output, "handle-both")
+        self.assertEqual(handle.output(), "handle-both")
+        self.assertEqual(result.output, "handle-both")
+
     async def test_result_output_is_callable_and_result_awaitable(self):
         result = await asyncio.wait_for(bash("printf dual"), timeout=5)
         self.assertIs(await result, result)

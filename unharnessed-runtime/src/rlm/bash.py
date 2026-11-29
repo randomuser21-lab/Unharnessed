@@ -209,6 +209,13 @@ class _OutputText(str):
         return str(self)
 
 
+class _HandleOutput(str):
+    """A handle's output: printable directly or called like ``output()``."""
+
+    def __call__(self) -> str:
+        return str(self)
+
+
 @dataclass(frozen=True)
 class BashResult:
     exit_code: int
@@ -574,10 +581,19 @@ class BashHandle:
             return late
         return result.output if not late else result.output + late
 
-    def output(self) -> str:
+    def _output_call(self) -> str:
         self._released = True
         self._note_result_consumed()
-        return self._text()
+        text = self._text()
+        if not self._done.is_set():
+            suffix = "[still running - await the handle to get the result]"
+            text = f"{text}\n{suffix}" if text else suffix
+        return text
+
+    @property
+    def output(self) -> str:
+        # Both `print(h.output)` and `await h; h.output()` work.
+        return _HandleOutput(self._output_call())
 
     def tail(self, n: int = 50) -> str:
         self._released = True
