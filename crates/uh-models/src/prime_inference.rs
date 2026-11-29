@@ -13,8 +13,9 @@
 //!   offline fallback so onboarding works before the first credentialed
 //!   fetch;
 //! - entries without a compiled template are accepted only when they carry
-//!   full specs; the coverage gate (>= 50% of compiled entries) keeps a
-//!   partial/failed fetch from replacing a good snapshot;
+//!   full specs; the live coverage gate (>= 50% of the compiled ids the
+//!   payload carries, waived for private-scoped payloads) keeps a degraded
+//!   fetch from replacing a good snapshot;
 //! - the live routes' `supported_parameters`/`reasoning` declarations drive
 //!   their reasoning request controls (effort routes, reasoning-object
 //!   toggles, `enable_thinking` routes), so stale bundled templates never
@@ -577,6 +578,49 @@ pub fn build_prime_inference_models(
     (covered >= minimum_models).then_some(models)
 }
 
+/// Build the live snapshot for a credentialed `/models` payload.
+///
+/// The 50% gate in [`build_prime_inference_models`] is meaningful only for a
+/// public subset of the compiled catalog. A credentialed response can be
+/// private-only or a partial rollout, so the floor is derived from the
+/// compiled ids the payload carries: private ids waive the gate entirely,
+/// and a public-only payload must still cover half of its own compiled ids.
+/// Callers that do not supply a payload-derived floor keep the general gate.
+fn build_live_models(
+    bundled: &[Model],
+    payload: &serde_json::Value,
+    entries: &[PrimeInferenceEntry],
+) -> Option<Vec<Model>> {
+    let compiled_ids: std::collections::HashSet<String> = bundled
+        .iter()
+        .map(|model| model.id.to_ascii_lowercase())
+        .collect();
+    let mut candidates = 0usize;
+    let mut has_private = false;
+    if let Some(items) = payload.get("data").and_then(serde_json::Value::as_array) {
+        for item in items {
+            let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if is_private_prime_inference_model_id(id) {
+                has_private = true;
+            } else if compiled_ids.contains(&id.to_ascii_lowercase()) {
+                candidates += 1;
+            }
+        }
+    }
+    if has_private {
+        return build_prime_inference_models(bundled, entries, false, Some(0));
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    let floor = ((candidates as f64) * MIN_CATALOG_COVERAGE).ceil() as usize;
+    build_prime_inference_models(bundled, entries, false, Some(floor))
+}
+
 /// Replace the base list's prime-inference section with the live models.
 #[must_use]
 pub fn merge_prime_inference_models(bundled: &[Model], live: Option<&[Model]>) -> Vec<Model> {
@@ -611,7 +655,7 @@ impl PrimeInferenceCatalog {
         let parse_templates = Arc::clone(&templates);
         let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
             let entries = parse_prime_inference_model_catalog(payload, false)?;
-            build_prime_inference_models(&parse_templates, &entries, false, None)
+            build_live_models(&parse_templates, payload, &entries)
                 .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
         });
         Self {
@@ -636,7 +680,7 @@ impl PrimeInferenceCatalog {
         let parse_templates = Arc::clone(&templates);
         let parse: crate::cache::CatalogParse<Vec<Model>> = Arc::new(move |payload, _scope| {
             let entries = parse_prime_inference_model_catalog(payload, false)?;
-            build_prime_inference_models(&parse_templates, &entries, false, None)
+            build_live_models(&parse_templates, payload, &entries)
                 .ok_or_else(|| "Prime Inference catalog coverage gate failed".to_string())
         });
         Self {
@@ -802,6 +846,51 @@ mod tests {
         assert!(
             build_prime_inference_models(&compiled, &entries, false, None).is_none(),
             "coverage gate rejects thin fetches"
+        );
+    }
+
+    /// A credentialed live payload may be a partial rollout: the floor is
+    /// computed from the compiled ids the payload actually carries, not
+    /// from the whole compiled table. The general gate (`None`) is left
+    /// intact for callers that do not supply a payload-derived floor.
+    #[test]
+    fn live_coverage_floor_tracks_the_payloads_compiled_ids() {
+        let compiled = transports::prime_inference_offline_entries();
+        let ids: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(10).collect();
+        let live_payload = payload(&ids);
+        let entries = parse_prime_inference_model_catalog(&live_payload, false).expect("entries");
+        let built = build_live_models(&compiled, &live_payload, &entries).expect("live snapshot");
+        assert_eq!(built.len(), 10, "a small healthy live catalog survives");
+
+        // The compiled table's 50% gate still rejects a thin public-only
+        // fetch when no payload-derived floor is supplied.
+        let thin: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
+        let entries = parse_prime_inference_model_catalog(&payload(&thin), false).expect("entries");
+        assert!(
+            build_prime_inference_models(&compiled, &entries, false, None).is_none(),
+            "general coverage gate unchanged"
+        );
+    }
+
+    /// Private ids mean a credential-scoped payload: it cannot be expected
+    /// to cover half of the compiled public table, so the gate is waived
+    /// and the public portion of the live snapshot is kept.
+    #[test]
+    fn live_coverage_gate_waives_private_payloads() {
+        let compiled = transports::prime_inference_offline_entries();
+        let ids: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
+        let mut payload = payload(&ids);
+        payload
+            .get_mut("data")
+            .and_then(Value::as_array_mut)
+            .expect("data array")
+            .push(wire_entry("internal/team-secret", 1.0, 2.0));
+        let entries = parse_prime_inference_model_catalog(&payload, false).expect("entries");
+        let built = build_live_models(&compiled, &payload, &entries).expect("live snapshot");
+        assert_eq!(built.len(), 5, "public entries survive the private payload");
+        assert!(
+            built.iter().all(|m| m.id != "internal/team-secret"),
+            "the public lane still filters private ids"
         );
     }
 

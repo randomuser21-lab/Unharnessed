@@ -39,6 +39,34 @@ pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
     })
 }
 
+/// The provider's default model *as carried by the resolved catalog*.
+///
+/// The compiled table above is only a hint: a catalog can rename, drop or
+/// overlay its id. Pick the first featured catalog entry for the provider,
+/// then the compiled id when the catalog actually carries it, then the
+/// first catalog entry for that provider. Every result comes from the
+/// catalog, so no default names a model the user cannot select.
+fn catalog_default_model<'a>(provider: &str, available_models: &'a [Model]) -> Option<&'a Model> {
+    let compiled_id = default_model_per_provider(provider);
+    let mut first = None;
+    let mut compiled_match = None;
+    for model in available_models
+        .iter()
+        .filter(|model| model.provider == provider)
+    {
+        if first.is_none() {
+            first = Some(model);
+        }
+        if compiled_match.is_none() && compiled_id.is_some_and(|id| model.id == id) {
+            compiled_match = Some(model);
+        }
+        if model.featured == Some(true) {
+            return Some(model);
+        }
+    }
+    compiled_match.or(first)
+}
+
 /// A resolved model plus an explicit thinking level from the pattern.
 #[derive(Debug, Clone)]
 pub struct ScopedModel {
@@ -154,12 +182,10 @@ pub fn build_fallback_model(
             })
         })?
     } else {
-        let default_id = default_model_per_provider(provider)?;
-        provider_models
-            .iter()
-            .copied()
-            .find(|model| model.id == default_id)
-            .unwrap_or(provider_models[0])
+        // Derive the template from the resolved catalog, not from the
+        // compiled id alone: a provider missing from the table (or whose
+        // compiled id was renamed upstream) still has catalog carriers.
+        catalog_default_model(provider, available_models)?
     };
     let mut model = template.clone();
     model.id = model_id.to_string();
@@ -178,7 +204,8 @@ fn wire_skeleton() -> Model {
     .expect("skeleton model serializes")
 }
 
-/// Preferred default: prime-inference glm-5.3 first, then per-provider defaults.
+/// Preferred default: prime-inference glm-5.3 first, then the catalog-
+/// derived default of the first provider in catalog order.
 #[must_use]
 pub fn find_preferred_default_model(available_models: &[Model]) -> Option<&Model> {
     if let Some(model) = available_models.iter().find(|model| {
@@ -186,9 +213,20 @@ pub fn find_preferred_default_model(available_models: &[Model]) -> Option<&Model
     }) {
         return Some(model);
     }
-    available_models
-        .iter()
-        .find(|model| default_model_per_provider(&model.provider).is_some_and(|id| model.id == id))
+    // Walk providers in catalog order, deriving each provider's default
+    // from the catalog (featured entry, compiled id when present, else the
+    // first entry) so the result is always a model the catalog carries.
+    let mut seen_providers = Vec::new();
+    for model in available_models {
+        if seen_providers.contains(&model.provider) {
+            continue;
+        }
+        seen_providers.push(model.provider.clone());
+        if let Some(default) = catalog_default_model(&model.provider, available_models) {
+            return Some(default);
+        }
+    }
+    None
 }
 
 fn is_valid_thinking_level(value: &str) -> bool {
@@ -759,6 +797,37 @@ mod tests {
             resolved.model.as_ref().map(|m| m.provider.as_str()),
             Some("openrouter")
         );
+    }
+
+    /// The compiled per-provider id is only a hint: a default must come
+    /// from the resolved catalog so a renamed/dropped catalog entry never
+    /// sends resolution to a model the catalog does not carry.
+    #[test]
+    fn provider_defaults_are_derived_from_the_resolved_catalog() {
+        let mut catalog = vec![
+            model("anthropic", "claude-sonnet-4-5", "Sonnet"),
+            model("anthropic", "claude-future", "Future"),
+        ];
+        catalog[1].featured = Some(true);
+        catalog[1].cost.input = uh_types::JsNumber::from(7.0);
+
+        // The compiled id (claude-opus-4-7) is absent: the featured
+        // catalog entry is the provider default instead.
+        let preferred = find_preferred_default_model(&catalog).expect("preferred default");
+        assert_eq!(preferred.id, "claude-future");
+
+        // An unknown id inherits that catalog-carried template, not
+        // catalog[0]'s, and not a table-only id.
+        let fallback = build_fallback_model("anthropic", "custom-id", &catalog).expect("fallback");
+        assert_eq!(fallback.id, "custom-id");
+        assert_eq!(fallback.cost.input.0, 7.0);
+
+        // A provider absent from the compiled table still resolves a
+        // fallback from its own catalog entry.
+        let unlisted = vec![model("new-provider", "base-model", "Base")];
+        let fallback = build_fallback_model("new-provider", "custom-id", &unlisted)
+            .expect("unlisted provider fallback");
+        assert_eq!(fallback.id, "custom-id");
     }
 
     #[test]
