@@ -17,6 +17,7 @@ and re-reads. Interactive login runs host-side, never here.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import time
@@ -38,8 +39,8 @@ _EXPIRY_SKEW_SECONDS = 30
 # integration surface, mirroring mcp.py's startup/call deadlines.
 _SESSION_TIMEOUT = 60.0
 
-# Plaintext is only tolerable for a local server; a remote bearer must not be
-# handed to the network in the clear.
+# Plaintext is tolerable for a local or private-network server; a remote bearer
+# must not be handed to the public internet in the clear.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
@@ -140,13 +141,35 @@ def _bearer_headers(headers: dict[str, str], token: str) -> dict[str, str]:
     return cleaned
 
 
+def _allows_plaintext_http(host: str) -> bool:
+    """Whether a bearer may travel in cleartext to ``host``.
+
+    Loopback names and addresses, RFC1918 ranges (10/8, 172.16/12, 192.168/16),
+    link-local 169.254/16, and the IPv6 loopback/link-local/private ranges are
+    all local-network destinations, so the https requirement (which exists to
+    protect credentials on the public internet) does not apply. Anything else —
+    in particular a global address — and any hostname we cannot classify stays
+    https-only, except the explicit loopback names above.
+    """
+    host = host.lower()
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Not a numeric address (a hostname, or empty): keep the conservative
+        # behavior — only the well-known loopback names are allowed in cleartext.
+        return False
+    return bool(address.is_loopback or address.is_private or address.is_link_local)
+
+
 def _require_secure_url(url: str) -> None:
     """Reject endpoints that would put a bearer on the wire in cleartext."""
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
     if scheme == "https":
         return
-    if scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS:
+    if scheme == "http" and _allows_plaintext_http(parsed.hostname or ""):
         return
     raise ValueError(f"MCP endpoint requires https:// (got {scheme or 'no'} scheme)")
 

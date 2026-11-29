@@ -288,5 +288,44 @@ class McpIntegrationTest(unittest.TestCase):
             self.assertEqual(headers, {})
 
 
+class _RequireSecureUrlTest(unittest.TestCase):
+    """The https gate protects credentials, not a private-network endpoint.
+
+    The failing case is a user-declared anonymous MCP server on the LAN
+    (http://192.168.1.15:8000/mcp): it must open, while a global host must
+    stay https-only even when a bearer would be attached.
+    """
+
+    def test_private_and_loopback_plain_http_is_allowed(self):
+        for url in (
+            "http://192.168.1.15:8000/mcp",  # the reported LAN server
+            "http://10.0.0.5/mcp",
+            "http://172.16.0.1/mcp",
+            "http://169.254.169.254/mcp",
+            "http://localhost:8000/mcp",
+            "http://127.0.0.1:8000/mcp",
+            "http://[::1]:8000/mcp",
+            "http://[fd12:3456::1]:8000/mcp",
+        ):
+            with self.subTest(url=url):
+                mcp_base._require_secure_url(url)
+
+    def test_public_plain_http_and_unknown_hostnames_are_rejected(self):
+        for url in (
+            "http://8.8.8.8/mcp",
+            "http://93.184.216.34/mcp",
+            "http://172.32.0.1/mcp",
+            "http://example.com/mcp",
+            "http://[2001:4860:4860::8888]/mcp",
+            "ftp://192.168.1.15/mcp",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    mcp_base._require_secure_url(url)
+
+    def test_https_is_always_allowed(self):
+        mcp_base._require_secure_url("https://api.example.com/mcp")
+
+
 if __name__ == "__main__":
     unittest.main()
