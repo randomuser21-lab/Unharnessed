@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::config_options::{
-    acp_model_registry, config_options_value, discover_available_models, fast_mode_option,
-    model_value, publish_config_options, session_config_options, ModelOptionsCache, PickerModel,
+    acp_model_registry, config_options_value, fast_mode_option, model_value,
+    publish_config_options, session_config_options, ModelOptionsCache, PickerModel,
     SessionConfigOption, FAST_MODE,
 };
 use super::jsonrpc;
@@ -46,14 +46,14 @@ pub(crate) struct InProcessConfig {
 /// from the live model, its supported levels, and the agent's resolved
 /// thinking level.
 pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessConfig> {
-    let models = tokio::task::spawn_blocking({
-        let agent_dir = Arc::clone(&mode.agent_dir);
-        move || discover_available_models(&agent_dir)
-    })
-    .await
-    .ok()
-    .and_then(std::result::Result::ok)
-    .unwrap_or_default();
+    // The first discovery populates the connection's cache; later
+    // refreshes reuse it until the auth document or models.json changes.
+    let models = {
+        let mut catalog = mode.model_catalog.lock().await;
+        catalog
+            .discover(&mode.agent_dir, true)
+            .map_or_else(|_| Vec::new(), <[uh_types::ai::Model]>::to_vec)
+    };
     let published = {
         let current = mode.current_model().await;
         let thinking_level = uh_core::session_engine::provider_adapter::model_thinking_level(
@@ -200,15 +200,21 @@ async fn apply_in_process_config(
             // Discover the available models (TS `getAvailableModels`): the
             // registry the composition resolved against. Discovery failures
             // are the handler's "try again later" invalid-params.
-            let models = tokio::task::spawn_blocking({
-                let agent_dir = Arc::clone(&mode.agent_dir);
-                move || discover_available_models(&agent_dir)
-            })
-            .await
-            .map_err(|_| ConfigOptionError::Internal("model discovery task failed".to_string()))?
-            .map_err(|_| {
-                ConfigOptionError::invalid_params("Model discovery is unavailable; try again later")
-            })?;
+            // The cached discovery (a fresh registry rebuilds the whole
+            // catalog): reused until the auth document or models.json
+            // changes. Discovery failures are the handler's "try again
+            // later" invalid-params.
+            let models = {
+                let mut catalog = mode.model_catalog.lock().await;
+                catalog
+                    .discover(&mode.agent_dir, false)
+                    .map(<[uh_types::ai::Model]>::to_vec)
+                    .map_err(|_| {
+                        ConfigOptionError::invalid_params(
+                            "Model discovery is unavailable; try again later",
+                        )
+                    })?
+            };
             let model = models
                 .iter()
                 .find(|model| model_value(&model.provider, &model.id) == value)
@@ -717,16 +723,15 @@ pub(super) async fn refresh_after_auth_change(
     if !live {
         return;
     }
-    // A failed discovery keeps the last list.
-    let discovered = tokio::task::spawn_blocking({
-        let agent_dir = Arc::clone(&mode.agent_dir);
-        move || discover_available_models(&agent_dir)
-    })
-    .await
-    .ok()
-    .and_then(std::result::Result::ok);
-    let Some(models) = discovered else {
-        return;
+    // A failed discovery keeps the last list. The auth change (or the
+    // catalog refresh that called us) forces a rediscovery even when the
+    // auth document is untouched, so the refreshed catalog is observed.
+    let models = {
+        let mut catalog = mode.model_catalog.lock().await;
+        match catalog.discover(&mode.agent_dir, true) {
+            Ok(models) => models.to_vec(),
+            Err(_) => return,
+        }
     };
     (*config.models.lock().await).clone_from(&models);
     if let Some(current) = mode.current_model().await {

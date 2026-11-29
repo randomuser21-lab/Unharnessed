@@ -156,20 +156,42 @@ pub fn model_value(provider: &str, model_id: &str) -> String {
 /// current-model / thinking-level parts.
 #[derive(Debug, Default)]
 pub(crate) struct ModelOptionsCache {
-    fingerprint: String,
-    options: Vec<SessionConfigSelectOption>,
+    /// The discovered-model options' fingerprint (see
+    /// [`discovered_fingerprint`]) and the generation it was built from.
+    /// The `AgentEnd` common case hands back the same models slice, so the
+    /// cheap generation/len compare answers without rebuilding the ~97 KB
+    /// fingerprint string (the catalog is stable between refreshes); a
+    /// different slice recomputes the fingerprint and rebuilds the head.
+    fingerprint: Option<(u64, usize, String)>,
+    /// The rendered head, shared: the per-refresh current-model upsert
+    /// clones the `Arc` (a refcount bump) instead of deep-copying ~1334
+    /// options.
+    options: Option<Arc<[SessionConfigSelectOption]>>,
 }
 
 impl ModelOptionsCache {
     /// The discovered-model options, recomputed only when `models`
-    /// changed since the last call (the fingerprint compare).
-    fn discovered(&mut self, models: &[Model]) -> &[SessionConfigSelectOption] {
-        let fingerprint = discovered_fingerprint(models);
-        if self.fingerprint != fingerprint {
-            self.options = discovered_model_options(models);
-            self.fingerprint = fingerprint;
+    /// changed since the last call (the generation/len fast path, then the
+    /// fingerprint compare).
+    fn discovered(&mut self, models: &[Model]) -> Arc<[SessionConfigSelectOption]> {
+        let generation = models.as_ptr() as usize as u64;
+        if let Some((seen_generation, seen_len, _)) = &self.fingerprint {
+            if *seen_generation == generation && *seen_len == models.len() {
+                if let Some(options) = &self.options {
+                    return Arc::clone(options);
+                }
+            }
         }
-        &self.options
+        let fingerprint = discovered_fingerprint(models);
+        let changed = self
+            .fingerprint
+            .as_ref()
+            .is_none_or(|(_, _, seen)| *seen != fingerprint);
+        if changed {
+            self.options = Some(Arc::from(discovered_model_options(models)));
+        }
+        self.fingerprint = Some((generation, models.len(), fingerprint));
+        Arc::clone(self.options.as_ref().expect("the head was just built"))
     }
 }
 
@@ -254,30 +276,40 @@ pub fn session_config_options(
     // the current model is always present (an auth-revoked or undiscovered
     // current model stays selectable), and an entry without details (the
     // agent-state view) keeps the discovered entry's.
-    let mut available = cache.discovered(models).to_vec();
+    let head = cache.discovered(models);
     let value = model_value(&model.provider, &model.id);
     let name = format!("{} ({})", model.name, model.provider);
     let meta = model.meta.as_ref().map(model_meta);
-    match available.iter_mut().find(|option| option.value == value) {
-        Some(slot) => {
+    // The current model upserted into the shared head: an `Arc` clone of
+    // the head (a refcount bump, not a ~1334-option deep copy) when the
+    // current model is already discovered, else the head plus the appended
+    // entry. The discovered slot keeps its `_meta` when the live view has
+    // none (the agent-state view), and its name follows the live model.
+    let available: Arc<[SessionConfigSelectOption]> =
+        if let Some(index) = head.iter().position(|option| option.value == value) {
+            let mut updated = Arc::clone(&head);
+            let slot = Arc::make_mut(&mut updated).get_mut(index).expect("the slot exists");
             if slot.meta.is_none() {
                 slot.meta = meta;
             }
             slot.name = name;
-        }
-        None => available.push(SessionConfigSelectOption {
-            value: value.clone(),
-            name,
-            meta,
-        }),
-    }
+            updated
+        } else {
+            let mut updated = head.to_vec();
+            updated.push(SessionConfigSelectOption {
+                value: value.clone(),
+                name,
+                meta,
+            });
+            Arc::from(updated)
+        };
     let mut options = vec![SessionConfigOption {
         id: "model".to_string(),
         name: "Model".to_string(),
         kind: "select",
         category: "model".to_string(),
         current_value: value.into(),
-        options: available,
+        options: available.to_vec(),
     }];
     // #2858's map-driven capability: the levels list is the capability on
     // both transports (the in-process side computes
@@ -379,6 +411,88 @@ pub(crate) fn discover_available_models(agent_dir: &Path) -> anyhow::Result<Vec<
         anyhow::bail!("{error}");
     }
     Ok(registry.get_available().into_iter().cloned().collect())
+}
+
+/// The in-process transport's cached discovery (the TS
+/// `refreshAvailableModels` memo): a fresh [`ModelRegistry`] per
+/// discovery rebuilds the whole catalog (auth storage + `models.json` +
+/// the private-authorization cache), which is pure overhead when nothing
+/// the registry reads changed. The available list is cached against the
+/// auth document's identity (device/inode/mtime/length — a login, logout
+/// or key edit rewrites it) and the `models.json` identity; only a change
+/// re-runs discovery. `refresh_after_auth_change` passes `force` so a
+/// catalog refresh (the hourly/startup `ModelCatalog` reload) is always
+/// observed even when the auth document is untouched.
+pub(crate) struct ModelCatalogCache {
+    auth: Option<FileIdentity>,
+    models_json: Option<FileIdentity>,
+    available: Vec<Model>,
+}
+
+/// A file's stat identity (Unix device/inode/mtime/length): a login,
+/// logout or key edit rewrites `auth.json` (a new inode via the atomic
+/// rename, or a new mtime), so a matching identity means the cached
+/// discovery is still current. `None` when the file is absent or the
+/// platform has no stat identity (the cache then always rediscovers).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    len: u64,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            len: metadata.len(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+impl ModelCatalogCache {
+    /// An empty cache: the first discovery populates it.
+    pub(crate) fn new() -> Self {
+        Self {
+            auth: None,
+            models_json: None,
+            available: Vec::new(),
+        }
+    }
+
+    /// The available models, rediscovering only when the auth document or
+    /// `models.json` changed (or when `force`, the post-catalog-refresh
+    /// path). A discovery failure keeps the last list, exactly like the
+    /// previous "a failed discovery keeps the last list" behaviour.
+    pub(crate) fn discover(
+        &mut self,
+        agent_dir: &Path,
+        force: bool,
+    ) -> anyhow::Result<&[Model]> {
+        let auth = file_identity(&agent_dir.join("auth.json"));
+        let models_json = file_identity(&agent_dir.join("models.json"));
+        if !force && self.auth == auth && self.models_json == models_json {
+            return Ok(&self.available);
+        }
+        let discovered = discover_available_models(agent_dir)?;
+        self.auth = auth;
+        self.models_json = models_json;
+        self.available = discovered;
+        Ok(&self.available)
+    }
 }
 
 /// The switchable provider target the in-process session's stream reads

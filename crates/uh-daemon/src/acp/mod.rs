@@ -154,6 +154,12 @@ struct AcpModeState {
     /// The session file's runtime lease, released by `session/close` and
     /// re-taken before a replacement session is admitted.
     session_lease: Arc<Mutex<AcpSessionLease>>,
+    /// The cached model discovery (TS `refreshAvailableModels`'s memo): a
+    /// fresh registry per discovery rebuilds the whole catalog, so the
+    /// available list is reused until the auth document or `models.json`
+    /// changes (or a catalog refresh forces it). Guarded by the config
+    /// queue like the rest of the picker state.
+    model_catalog: Arc<tokio::sync::Mutex<config_options::ModelCatalogCache>>,
 }
 
 impl AcpModeState {
@@ -342,6 +348,9 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         mcp_owner_id: Arc::new(uuid::Uuid::new_v4().to_string()),
         mcp_server_names: Arc::new(Mutex::new(Vec::new())),
         session_lease: Arc::new(Mutex::new(AcpSessionLease::new(options.session_lease))),
+        model_catalog: Arc::new(tokio::sync::Mutex::new(
+            config_options::ModelCatalogCache::new(),
+        )),
     };
     // The idle wakes (UNHARNESSED_PLAN.md Q7): the agent starts a turn on
     // its own when a detached `bash()` finishes, a goal backoff passes or
