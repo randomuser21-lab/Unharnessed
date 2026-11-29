@@ -1,3 +1,4 @@
 [alias]
-# cargo p "explore the project using parallel tool use"
-p = "run -p uh-cli --bin unharnessed -- -p"
+# From the project: cargo unharnessed -p "mon prompt"
+# Same binary, same -p flag as the globally installed: unharnessed -p "mon prompt"
+unharnessed = "run -p uh-cli --bin unharnessed --"
