@@ -2,11 +2,9 @@
 //!
 //! The compiled model catalog (`uh_ai::models_generated`, ported from the TS
 //! `models.generated.ts`) is the hand-maintained table of transports the
-//! client implements: 42 `(provider, api, baseUrl)` tuples across 31 public
-//! providers, plus the 110 offline Prime Inference entries (live-fetch
-//! domain, one transport tuple of its own). It only changes with a client
-//! release — the catalog can select among these transports but never
-//! introduce one.
+//! client implements, including the offline catalog entries compiled into
+//! the binary. It only changes with a client release — the catalog can
+//! select among these transports but never introduce one.
 
 use std::sync::LazyLock;
 
@@ -28,17 +26,22 @@ pub fn compiled_models() -> &'static [Model] {
     &COMPILED
 }
 
-/// The compiled offline Prime Inference entries (the onboarding fallback
-/// before the first credentialed fetch). Private ids (internal/, dev/, ids
-/// containing `:`) never ship compiled.
+/// Private routing ids are not shipped as compiled onboarding entries.
 #[must_use]
-pub fn prime_inference_offline_entries() -> Vec<Model> {
+fn is_private_catalog_id(model_id: &str) -> bool {
+    let normalized = model_id.to_ascii_lowercase();
+    normalized.starts_with("internal/")
+        || normalized.starts_with("dev/")
+        || normalized.contains(':')
+}
+
+/// The compiled offline catalog entries (the onboarding fallback before the
+/// first live catalog fetch).
+#[must_use]
+pub fn offline_catalog_entries() -> Vec<Model> {
     compiled_models()
         .iter()
-        .filter(|model| {
-            model.provider == "prime-inference"
-                && !crate::prime_inference::is_private_prime_inference_model_id(&model.id)
-        })
+        .filter(|model| model.provider == "prime-inference" && !is_private_catalog_id(&model.id))
         .cloned()
         .collect()
 }

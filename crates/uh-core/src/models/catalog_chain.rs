@@ -13,10 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use uh_models::{ModelCatalog, PrimeCredentials};
-
-use crate::auth::types::PRIME_INFERENCE_PROVIDER_ID;
-use crate::auth::AuthStorage;
+use uh_models::ModelCatalog;
 
 /// The models cache dir for a `models.json` path: `<agent-dir>/models`
 /// (the TS cache dir — both catalog caches live beside `models.json`).
@@ -42,10 +39,6 @@ fn shared() -> &'static Mutex<HashMap<Option<PathBuf>, Arc<ModelCatalog>>> {
 /// Panics if the shared catalog registry mutex is poisoned.
 pub fn catalog_for(models_json_path: Option<&Path>) -> Arc<ModelCatalog> {
     let key = models_json_path.map(models_dir);
-    // The claimed client versions are cached beside the catalogs.
-    if let Some(dir) = &key {
-        uh_ai::client_versions::set_cache_dir(dir);
-    }
     let mut shared = shared().lock().unwrap();
     Arc::clone(
         shared
@@ -67,26 +60,11 @@ pub fn install_catalog(models_json_path: &Path, catalog: Arc<ModelCatalog>) {
         .insert(Some(models_dir(models_json_path)), catalog);
 }
 
-/// The Prime Inference credentials from the auth stored under `agent_dir`.
-/// The supervisor's hourly loop re-reads auth from disk before each tick,
-/// so a login or logout between ticks is picked up by the next refresh
-/// (the scope-keyed caches discard the previous account's view on the
-/// credential change).
-#[must_use]
-pub fn prime_credentials_for_dir(agent_dir: &Path) -> Option<PrimeCredentials> {
-    let mut auth = AuthStorage::create(agent_dir);
-    let api_key = auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID)?;
-    let team_id = auth
-        .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
-        .and_then(|headers| headers.get("X-Prime-Team-ID").cloned());
-    Some(PrimeCredentials { api_key, team_id })
-}
-
 /// Whether the auth stored under `agent_dir` (or the environment) signs in
 /// to `OpenRouter`: only then does the catalog fetch `OpenRouter`'s live list.
 #[must_use]
 pub fn openrouter_signed_in(agent_dir: &Path) -> bool {
-    AuthStorage::create(agent_dir).has_auth(uh_models::openrouter::OPENROUTER_PROVIDER)
+    crate::auth::AuthStorage::create(agent_dir).has_auth(uh_models::openrouter::OPENROUTER_PROVIDER)
 }
 
 /// The daemon's warm-up: the shared catalog for `agent_dir` with a forced
@@ -97,20 +75,12 @@ pub fn openrouter_signed_in(agent_dir: &Path) -> bool {
 #[must_use]
 pub fn startup_refresh(agent_dir: &Path) -> Arc<ModelCatalog> {
     let catalog = catalog_for(Some(&agent_dir.join("models.json")));
-    catalog.trigger_refresh_with_credentials(
-        uh_models::RefreshTrigger::Startup,
-        prime_credentials_for_dir(agent_dir),
-    );
+    catalog.trigger_refresh(uh_models::RefreshTrigger::Startup);
     catalog
 }
 
 /// The daemon's hourly refresh loop (one per process — the shared
-/// catalog's own guard coalesces repeated calls). The credentials closure
-/// re-reads auth from disk on every tick, so a CLI login or logout between
-/// ticks changes the next refresh's scope and the scope-keyed caches
-/// discard the previous account's view.
+/// catalog's own guard coalesces repeated calls).
 pub fn spawn_hourly_refresh(agent_dir: &Path) {
-    let catalog = catalog_for(Some(&agent_dir.join("models.json")));
-    let dir = agent_dir.to_path_buf();
-    catalog.spawn_hourly_refresh(move || prime_credentials_for_dir(&dir));
+    catalog_for(Some(&agent_dir.join("models.json"))).spawn_hourly_refresh();
 }

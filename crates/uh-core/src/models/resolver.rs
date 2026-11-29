@@ -673,7 +673,6 @@ fn is_private_prime_inference_reference(provider: &str, model_id: &str) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use super::super::prime_inference::private_prime_inference_models;
     use super::*;
 
     fn model(provider: &str, id: &str, name: &str) -> Model {
@@ -828,50 +827,6 @@ mod tests {
         let fallback = build_fallback_model("new-provider", "custom-id", &unlisted)
             .expect("unlisted provider fallback");
         assert_eq!(fallback.id, "custom-id");
-    }
-
-    #[test]
-    fn fallback_model_prefers_private_template_for_private_ids() {
-        let mut catalog = catalog();
-        catalog.extend(private_prime_inference_models());
-        let fallback = build_fallback_model("prime-inference", "internal/glm-5.9-turbo", &catalog);
-        let fallback = fallback.expect("private template exists");
-        assert_eq!(fallback.id, "internal/glm-5.9-turbo");
-        // Inherited the private template's compat (max_tokens field).
-        assert!(fallback.compat.is_some());
-        // Inherited the private template's ZERO pricing: an unknown
-        // internal id must never bill the public provider default's rate.
-        assert_eq!(fallback.cost.input.0, 0.0);
-        assert_eq!(fallback.cost.output.0, 0.0);
-    }
-
-    /// Port of the TS regression (#2459): Prime Inference rejects
-    /// `enable_thinking` with a 400, so a fallback model — public or
-    /// private — must never inherit the zai thinking format from its
-    /// template.
-    #[test]
-    fn fallback_models_never_inherit_the_zai_thinking_format() {
-        use uh_ai::types::ModelExt;
-        use uh_types::ai::{CompatKind, ThinkingFormat};
-        let mut catalog: Vec<Model> =
-            vec![
-                uh_ai::models_generated::get_model("prime-inference", "z-ai/glm-5.3")
-                    .expect("the compiled prime-inference default")
-                    .clone(),
-            ];
-        catalog.extend(private_prime_inference_models());
-        for model_id in ["z-ai/glm-9", "internal/glm-5.9-turbo"] {
-            let fallback = build_fallback_model("prime-inference", model_id, &catalog)
-                .unwrap_or_else(|| panic!("{model_id} has a fallback template"));
-            let Some(CompatKind::OpenAiCompletions(compat)) = fallback.compat_kind() else {
-                panic!("{model_id}: fallback inherits a compat object");
-            };
-            assert_ne!(
-                compat.thinking_format,
-                Some(ThinkingFormat::Zai),
-                "{model_id}: fallback must not inherit the zai thinking format"
-            );
-        }
     }
 
     #[test]

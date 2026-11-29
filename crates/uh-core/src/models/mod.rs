@@ -1,18 +1,12 @@
-//! Model subsystem: resolver and Prime Inference private models.
+//! Model subsystem: catalog resolution and per-provider request auth.
 
 pub use allowlist::{model_allowed, ModelAllowlistRefusal};
-pub use private_auth::{
-    get_private_prime_inference_models, private_prime_authorization_fingerprint,
-    read_private_prime_authorization_cache, write_private_prime_authorization_cache,
-    PrivatePrimeAuthorizationCache, PRIVATE_PRIME_AUTHORIZATION_CACHE_TTL_MS,
-};
 pub use registry::{
     ModelRegistry, ProviderRequestConfig, ResolvedRequestAuth, SetModelSelectionError,
 };
 
 pub use catalog_chain::{
-    catalog_for, install_catalog, openrouter_signed_in, prime_credentials_for_dir,
-    spawn_hourly_refresh, startup_refresh,
+    catalog_for, install_catalog, openrouter_signed_in, spawn_hourly_refresh, startup_refresh,
 };
 /// The refresh triggers (`uh-models`' own enum — the daemon's picker-open
 /// and auth-change wiring selects it; uh-daemon's runtime surface goes
@@ -25,8 +19,6 @@ pub(crate) mod custom;
 pub mod image_model_routing;
 pub mod local;
 pub(crate) mod prime_inference;
-pub(crate) mod prime_inference_catalog;
-pub(crate) mod private_auth;
 pub(crate) mod registry;
 pub(crate) mod resolver;
 pub(crate) mod session_restore;
@@ -39,18 +31,10 @@ pub use custom::{
 pub use image_model_routing::{
     resolve_image_model_override, ImageModelRoutingInputs, ResolvedImageModel,
 };
-pub use prime_inference::{
-    is_private_prime_inference_model, is_private_prime_inference_model_id,
-    private_prime_inference_models, PRIME_INFERENCE_BASE_URL,
-};
-pub use prime_inference_catalog::{
-    build_prime_inference_models, parse_prime_inference_model_catalog, PrimeInferenceCatalogEntry,
-};
 pub use resolver::{
     build_fallback_model, failover_candidates, find_exact_model_reference_match,
     find_initial_model, find_preferred_default_model, resolve_cli_model,
     resolve_model_scope_from_models, InitialModelOptions, ResolveCliModelResult, ScopedModel,
-    PRIME_INFERENCE_DEFAULT_MODEL_ID,
 };
 pub use session_restore::{
     find_session_model_with_readiness_wait, SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS,
