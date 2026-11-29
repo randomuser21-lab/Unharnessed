@@ -88,8 +88,18 @@ impl Inner {
                 }
             }
         }
+        // Correlate the request with its cell at *emit* time, under the same
+        // guard as the dedup. Reading `active_execution` inside the detached
+        // task can attribute a late-scheduled request from cell A to cell B
+        // once B has become active; the last cell's source is the fallback for
+        // detached asyncio spawns that fire after their cell went idle.
+        let cell_source = g
+            .active_execution
+            .as_ref()
+            .map(|e| Arc::clone(&e.code))
+            .or_else(|| g.last_cell_code.as_ref().map(Arc::clone));
         let task = tokio::spawn(async move {
-            let result = inner.handle_host_request(data).await;
+            let result = inner.handle_host_request(data, cell_source).await;
             let reply = match &result {
                 Ok(value) => ReplyData::Ok(value),
                 Err(error) => {
@@ -128,7 +138,11 @@ impl Inner {
         g.host_inflight.push(task);
     }
 
-    async fn handle_host_request(&self, mut data: Value) -> anyhow::Result<Value> {
+    async fn handle_host_request(
+        &self,
+        mut data: Value,
+        cell_source: Option<Arc<str>>,
+    ) -> anyhow::Result<Value> {
         // Take ownership of the payload: cell source is appended in place,
         // preserving the runtime's key order without cloning the whole object.
         if !data.is_object() {
@@ -149,26 +163,20 @@ impl Inner {
                 anyhow!("host request type \"{request_type}\" is not available in this session")
             })?
             .clone();
-        // Tag the request with the cell that triggered it. A blocking call is
-        // still the in-flight execution; detached spawns fire after the
-        // scheduling cell goes idle, so fall back to that last cell's source.
-        let cell_source_code = {
-            let g = lock(&self.guarded);
-            g.active_execution
-                .as_ref()
-                .map(|e| cap_cell_source(&e.code))
-                .or_else(|| g.last_cell_code.as_deref().map(cap_cell_source))
-        };
-        if let Some(code) = cell_source_code {
+        // Tag the request with the cell captured when its event was emitted:
+        // the detached task may run after a different cell became active.
+        // Both retention sources are already capped, and the cap is idempotent.
+        let cell_source_code = cell_source.as_deref().map(cap_cell_source);
+        if let Some(code) = &cell_source_code {
             // `preserve_order` maps append at the end, exactly where the old
             // clone-then-insert put the key.
             if let Some(obj) = data.as_object_mut() {
-                obj.insert("cellSourceCode".to_string(), Value::String(code));
+                obj.insert("cellSourceCode".to_string(), Value::String(code.clone()));
             }
         }
         handler(HostRequestPayload {
             data,
-            cell_source_code: None,
+            cell_source_code,
         })
         .await
     }

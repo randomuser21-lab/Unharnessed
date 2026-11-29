@@ -30,16 +30,30 @@ impl Inner {
                         && matches!(active, Some(true | false))
                     {
                         let mut settled = false;
+                        let mut changed = false;
                         {
                             let mut g = lock(&self.guarded);
                             if active == Some(true) {
-                                g.background_bash_handles
-                                    .entry(activity_id.to_string())
-                                    .or_insert(pid as i32);
+                                // The id identifies the handle: a repeated
+                                // start with a new pid replaces the stale one,
+                                // so the matching release can still settle it.
+                                match g.background_bash_handles.get_mut(activity_id) {
+                                    Some(stored) if *stored == pid as i32 => {}
+                                    Some(stored) => {
+                                        *stored = pid as i32;
+                                        changed = true;
+                                    }
+                                    None => {
+                                        g.background_bash_handles
+                                            .insert(activity_id.to_string(), pid as i32);
+                                        changed = true;
+                                    }
+                                }
                             } else if g.background_bash_handles.get(activity_id)
                                 == Some(&(pid as i32))
                             {
                                 g.background_bash_handles.remove(activity_id);
+                                changed = true;
                                 // The last live handle settled: the completion
                                 // notice for it is already admitted, so owed
                                 // continuations may resume. The settlement is
@@ -50,7 +64,12 @@ impl Inner {
                         if settled {
                             self.notify_background_work_settled();
                         }
-                        self.notify_change(KernelChange::Bash);
+                        // Only a real change to the handle set is worth a
+                        // host wake-up: a no-op release (unknown id or stale
+                        // pid) and a duplicate start with the same pid are not.
+                        if changed {
+                            self.notify_change(KernelChange::Bash);
+                        }
                     }
                     return;
                 }
