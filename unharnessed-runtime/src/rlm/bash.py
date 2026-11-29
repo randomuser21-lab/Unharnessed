@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import uuid
@@ -1429,7 +1430,7 @@ def _child_env() -> dict[str, str]:
     per-command inline assignment (`GIT_EDITOR=vim git commit`) still wins
     because it replaces the exported value for that command.
     """
-    return {
+    env = {
         **os.environ,
         "NO_COLOR": "1",
         "TERM": "dumb",
@@ -1446,6 +1447,18 @@ def _child_env() -> dict[str, str]:
         "GIT_PAGER": "cat",
         "DEBIAN_FRONTEND": "noninteractive",
     }
+    # Shell children must see the same uv-managed venv as the REPL. Without
+    # this, `python` is "command not found" (uv venvs expose python/python3 but
+    # are not on the ambient PATH) and venv CLI tools are unreachable. Only the
+    # scripts dir is prepended; an explicit per-command PATH assignment still
+    # wins because it replaces the exported value for that command.
+    scripts = sysconfig.get_path("scripts")
+    if scripts and os.path.isdir(scripts):
+        current = env.get("PATH", "")
+        parts = current.split(os.pathsep) if current else []
+        if scripts not in parts:
+            env["PATH"] = os.pathsep.join([scripts, *parts])
+    return env
 
 
 def _signal_group(pid: int, sig: int) -> bool:
