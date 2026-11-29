@@ -20,7 +20,6 @@ pub mod platform;
 pub mod session;
 pub mod skill_blocks;
 pub mod slash_commands;
-pub mod themes;
 pub mod usage;
 
 use serde::{Deserialize, Serialize};
