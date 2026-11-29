@@ -272,8 +272,10 @@ async fn golden_ipython_group_matches_ts() {
             jobs: Arc::new(
                 crate::session_engine::ipython_jobs::IpythonJobRegistry::new(
                     crate::session_engine::ipython_jobs::DEFAULT_MAX_PARALLEL_CELLS,
+                    None,
                 ),
             ),
+            session_id: "golden".to_string(),
         };
         let result =
             ipython::execute_ipython(&options, case["code"].as_str().expect("code"), None, None)
@@ -349,8 +351,10 @@ fn golden_schema_group_matches_ts() {
                     jobs: Arc::new(
                         crate::session_engine::ipython_jobs::IpythonJobRegistry::new(
                             crate::session_engine::ipython_jobs::DEFAULT_MAX_PARALLEL_CELLS,
+                            None,
                         ),
                     ),
+                    session_id: "golden".to_string(),
                 },
             ),
             other => panic!("unknown tool {other}"),

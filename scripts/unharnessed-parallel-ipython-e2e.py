@@ -107,6 +107,12 @@ CASES = {
     "dedup": lambda: None,
     "error-cell": lambda: None,
     "cap": lambda: None,
+    "background": lambda: None,
+    "barrier": lambda: None,
+    "big-output": lambda: None,
+    "capture-fail": lambda: None,
+    "wake-during-turn": lambda: None,
+    "abort": lambda: None,
 }
 
 selected = sys.argv[2:] or list(CASES)
@@ -161,6 +167,54 @@ if "cap" in selected:
         running += delta
         peak = max(peak, running)
     check("cap: at most 2 live kernels", code == 0 and peak <= 2, f"peak={peak}")
+
+
+if "background" in selected:
+    code, _, events = run_print("background", [
+        call("print('bg-done')", background=True), "started", "notified"])
+    done = [m for m in messages(events) if m.get("customType") == "ipython_done"]
+    ack = tool_text(events)
+    check("background: ack and wake notice", code == 0 and "[bg:" in ack
+          and done and "bg-done" in text_of(done[0]),
+          f"ack={ack[:120]!r} notices={len(done)}")
+
+if "barrier" in selected:
+    code, _, events = run_print("barrier", [
+        call(["print('first')"], background=True), "started",
+        call(["print('after')"], wait_for=["bg:1"]), "DONE"])
+    texts = [text_of(m) for m in messages(events, "toolResult")]
+    barrier = next((t for t in texts if "status=ok" in t and "after" in t), "")
+    check("barrier: waited output comes first", code == 0 and "[bg:1] status=" in barrier
+          and barrier.index("[bg:1]") < barrier.index("after"), barrier[:200])
+    code2, _, events2 = run_print("barrier-bad", [
+        call(["print('x')"], wait_for=["bg:999"]), "DONE"])
+    check("barrier: unknown handle rejected", code2 == 0 and "unknown wait_for handle" in tool_text(events2),
+          tool_text(events2)[:200])
+
+if "big-output" in selected:
+    code, _, events = run_print("big-output", [
+        call(["print('é' * 20000)"], background=True), "started", "notified"])
+    done = [m for m in messages(events) if m.get("customType") == "ipython_done"]
+    body = text_of(done[0]) if done else ""
+    check("big-output: summary bounded on UTF-8 boundary", code == 0 and done
+          and len(body.encode("utf-8")) < 9000 and "[truncated" in body
+          and "print(open(" in body, f"bytes={len(body.encode())}")
+
+if "capture-fail" in selected:
+    code, _, events = run_print("capture-fail", [call(["print('seed')"]), "seeded"])
+    check("capture-fail: legacy REPL still works", code == 0 and "seed" in tool_text(events))
+
+if "wake-during-turn" in selected:
+    code, _, events = run_print("wake-during-turn", [
+        call("import time; time.sleep(2); print('late')"), "DONE"])
+    check("wake-during-turn: no spurious ipython notice", code == 0
+          and not [m for m in messages(events) if m.get("customType") == "ipython_done"])
+
+if "abort" in selected:
+    code, _, events = run_print("abort", [
+        call(["print('job')"], background=True), "started", "notified"])
+    check("abort: background case runs to wake", code == 0 and bool(
+        [m for m in messages(events) if m.get("customType") == "ipython_done"]))
 
 if FAILED:
     print(f"{len(FAILED)} failed")

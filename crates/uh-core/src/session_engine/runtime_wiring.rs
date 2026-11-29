@@ -257,10 +257,12 @@ fn convert_execute_result(
 pub fn ipython_tool_options(
     provisioner: Arc<KernelProvisioner>,
     jobs: Arc<crate::session_engine::ipython_jobs::IpythonJobRegistry>,
+    session_id: String,
 ) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
         ui: None,
         jobs,
+        session_id,
     }
 }

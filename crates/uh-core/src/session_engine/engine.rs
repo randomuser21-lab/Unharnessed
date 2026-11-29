@@ -308,12 +308,23 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     super::wakes::SessionWakes::register_host_handlers(&wakes, &mut handlers);
     // A job's terminal transition pokes the idle-session waiter and the
     // embedding's callback, exactly like a detached bash() completion.
+    // The journal keeps the monotone handle counter and job states across
+    // `--continue` and daemon restarts.
+    let safe_session_id: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let journal_path = config
+        .agent_dir
+        .join("ipython-jobs")
+        .join(format!("{safe_session_id}.json"));
     let ipython_jobs = Arc::new(super::ipython_jobs::IpythonJobRegistry::new(
         max_parallel_cells,
+        Some(journal_path),
     ));
     {
         let jobs = Arc::clone(&ipython_jobs);
-        let wakes_for_jobs = Arc::clone(&wakes);
+        let wakes_for_jobs = Arc::downgrade(&wakes);
         let host = background_work_settled(&wakes, config.on_background_work_settled.clone());
         ipython_jobs.set_on_settled(Arc::new(move || {
             let notices = jobs
@@ -326,11 +337,24 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                     )
                 })
                 .collect();
-            wakes_for_jobs.push_ipython_notices(notices);
+            if let Some(wakes) = wakes_for_jobs.upgrade() {
+                wakes.push_ipython_notices(notices);
+            }
             host();
         }));
-        let jobs = Arc::clone(&ipython_jobs);
-        wakes.set_ipython_running_probe(Arc::new(move || jobs.any_running()));
+        let jobs_for_consume = Arc::downgrade(&ipython_jobs);
+        let wakes_for_consume = Arc::downgrade(&wakes);
+        ipython_jobs.set_on_consume(Arc::new(move |handle| {
+            if let (Some(_jobs), Some(wakes)) =
+                (jobs_for_consume.upgrade(), wakes_for_consume.upgrade())
+            {
+                wakes.withdraw_ipython_notice(handle);
+            }
+        }));
+        let jobs = Arc::downgrade(&ipython_jobs);
+        wakes.set_ipython_running_probe(Arc::new(move || {
+            jobs.upgrade().is_some_and(|jobs| jobs.any_running())
+        }));
     }
     // The session's artifact dir (TS `getSessionArtifactDir`), where the
     // kernel snapshot lives.
@@ -401,6 +425,14 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         )),
         on_unavailable_skills,
     );
+    {
+        let provisioner = Arc::downgrade(&provisioner);
+        ipython_jobs.set_on_change(Arc::new(move || {
+            if let Some(provisioner) = provisioner.upgrade() {
+                provisioner.notify_change(crate::kernel::shared::KernelChange::IpythonJob);
+            }
+        }));
+    }
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == "ipython") {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -408,6 +440,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::runtime_wiring::ipython_tool_options(
                 provisioner.clone(),
                 Arc::clone(&ipython_jobs),
+                safe_session_id.clone(),
             ),
         );
         tools.push(Arc::new(
@@ -854,7 +887,7 @@ impl SessionEngine {
     pub async fn dispose_kernel(&self) {
         // Detached cells are children of this session, not of the main
         // provisioner: kill them first, silently, before the kernel teardown.
-        self.ipython_jobs.kill_all();
+        self.ipython_jobs.kill_all().await;
         self.provisioner.dispose(None).await;
     }
 
@@ -865,7 +898,7 @@ impl SessionEngine {
     /// — the settled-child release arm; the session stays live,
     /// listable, and collectable).
     pub async fn stop_kernel_snapshot(&self) {
-        self.ipython_jobs.kill_all();
+        self.ipython_jobs.kill_all().await;
         self.provisioner
             .stop_kernel(Some(crate::kernel::shared::KernelShutdownOptions {
                 snapshot: true,

@@ -10,13 +10,19 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::kernel::cancellation::AbortSignal as KernelAbortSignal;
 use crate::kernel::state_snapshot::SnapshotResult;
-use crate::session_engine::ipython_jobs::{IpythonJobRegistry, JobOutcome, JobState};
+use crate::session_engine::ipython_jobs::{
+    IpythonJobRegistry, JobOutcome, JobState, DEFAULT_WAIT_FOR_TIMEOUT_MS,
+};
 use crate::tools::tool_definition::{
     AbortSignal, ExecutionMode, OnUpdate, ToolContentBlock, ToolDefinition, ToolExecutionResult,
     ToolUpdate,
@@ -318,6 +324,8 @@ pub struct IpythonToolOptions {
     pub ui: Option<Arc<dyn IpythonToolUi>>,
     /// Session-owned registry of detached cells (handles, barriers, permits).
     pub jobs: Arc<IpythonJobRegistry>,
+    /// Sanitized session id, used to scope output files and child kernel ids.
+    pub session_id: String,
 }
 
 pub fn ipython_tool_schema() -> serde_json::Value {
@@ -346,7 +354,7 @@ pub fn ipython_tool_schema() -> serde_json::Value {
 }
 
 pub fn ipython_tool_description() -> &'static str {
-    "Run Python cells. `code` is an array; order is preserved. A single cell without flags runs in the persistent REPL. Multiple cells run in isolated parallel kernels: they see current REPL variables but do not share variables they create; exact duplicates run once and their side effects are not replayed. `background: true` detaches even a single cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with Python's open()."
+    "Run Python cells. `code` is an array; order is preserved. A single cell without flags runs in the persistent REPL. Multiple cells run in isolated parallel kernels: they see current REPL variables but do not share variables they create; exact duplicates run once and their side effects are not replayed. `background: true` detaches even a single cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
 }
 
 /// Normalize legacy `{"code": "..."}` calls to the array form before validation.
@@ -497,6 +505,54 @@ pub async fn execute_ipython(
     })
 }
 
+const MAX_OUTPUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OUTPUT_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+
+fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+fn append_bounded(path: &std::path::Path, bytes: &[u8]) -> bool {
+    let file_len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let session_used = path
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map_or(0, |entries| {
+            entries.filter_map(Result::ok).fold(0u64, |total, entry| {
+                total + std::fs::metadata(entry.path()).map_or(0, |m| m.len())
+            })
+        });
+    if file_len + bytes.len() as u64 > MAX_OUTPUT_FILE_BYTES
+        || session_used + bytes.len() as u64 > MAX_OUTPUT_SESSION_BYTES
+    {
+        return false;
+    }
+    match private_file(path) {
+        Ok(mut file) => file.write_all(bytes).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn fence_for(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(longest.max(2) + 1)
+}
+
 fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
     if text.len() <= max_bytes {
         return (text, 0);
@@ -509,17 +565,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
 }
 
 fn status_text(state: JobState) -> &'static str {
-    match state {
-        JobState::Ok => "ok",
-        JobState::Error => "error",
-        JobState::Aborted => "aborted",
-        JobState::Killed => "killed",
-        JobState::Lost => "lost",
-        JobState::Queued => "queued",
-        JobState::Running => "running",
-        JobState::Consumed => "consumed",
-        JobState::Expired => "expired",
-    }
+    state.as_str()
 }
 
 /// Execute a batch of cells in isolated child kernels.
@@ -534,7 +580,6 @@ async fn execute_isolated_batch(
     duplicates: Vec<(usize, usize)>,
     background: bool,
     wait_handles: Vec<String>,
-    tool_call_id: &str,
     signal: Option<crate::tools::tool_definition::AbortSignal>,
     on_update: Option<OnUpdate>,
 ) -> anyhow::Result<ToolExecutionResult> {
@@ -545,7 +590,13 @@ async fn execute_isolated_batch(
     } else {
         options
             .jobs
-            .wait_for(&wait_handles)
+            .wait_for(
+                &wait_handles,
+                signal
+                    .as_ref()
+                    .map(|token| KernelAbortSignal::from_token(token.clone())),
+                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+            )
             .await
             .map_err(|error| anyhow::anyhow!(error))?
             .into_iter()
@@ -560,11 +611,13 @@ async fn execute_isolated_batch(
     let seed = temp.path().join("seed");
     std::fs::create_dir_all(&seed)
         .map_err(|error| anyhow::anyhow!("cannot create seed dir: {error}"))?;
-    options
-        .provisioner
-        .force_capture(seed.clone(), 5_000)
-        .await
-        .map_err(|error| anyhow::anyhow!("namespace capture failed: {error}"))?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        options.provisioner.force_capture(seed.clone(), 5_000),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("namespace capture timed out"))?
+    .map_err(|error| anyhow::anyhow!("namespace capture failed: {error}"))?;
 
     let mut cells = Vec::new();
     for (execution_index, (source_index, code)) in unique_cells.into_iter().enumerate() {
@@ -582,75 +635,111 @@ async fn execute_isolated_batch(
     }
 
     if background {
+        let output_root = std::env::temp_dir()
+            .join("unharnessed-ipython")
+            .join(&options.session_id)
+            .join("ipython-output");
+        if let Err(error) = std::fs::create_dir_all(&output_root) {
+            return Err(anyhow::anyhow!("cannot create output dir: {error}"));
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(&output_root, std::fs::Permissions::from_mode(0o700));
+        }
+        let semaphore = Arc::clone(&options.jobs.semaphore);
         let mut handles = Vec::new();
         for (execution_index, _source_index, code, dir) in cells {
             let jobs = Arc::clone(&options.jobs);
             let handle = options.jobs.next_handle();
             let cancel = tokio_util::sync::CancellationToken::new();
-            options
-                .jobs
-                .register(&handle, execution_index, code.clone(), cancel.clone());
-            handles.push(handle.clone());
-            let provisioner = options
-                .provisioner
-                .spawn_child(format!("{tool_call_id}-bg-{execution_index}"), dir);
-            let output_dir = std::env::temp_dir().join("unharnessed-ipython");
-            if let Err(error) = std::fs::create_dir_all(&output_dir) {
-                jobs.mark_lost(&handle, format!("cannot create output dir: {error}"));
-                continue;
-            }
             let output_path =
-                output_dir.join(format!("bg-{}.out", handle.trim_start_matches("bg:")));
-            if let Err(error) = std::fs::write(&output_path, "") {
-                jobs.mark_lost(&handle, format!("cannot create output file: {error}"));
-                continue;
-            }
-            let file = Arc::new(std::sync::Mutex::new(
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&output_path)
-                    .map_err(|error| anyhow::anyhow!("cannot open output file: {error}"))?,
-            ));
-            let stream = {
-                let file = Arc::clone(&file);
-                Arc::new(move |update: ToolUpdate| {
-                    if let Ok(mut file) = file.lock() {
-                        for block in &update.content {
-                            if let ToolContentBlock::Text { text } = block {
-                                let _ = file.write_all(text.as_bytes());
-                            }
-                        }
+                output_root.join(format!("bg-{}.out", handle.trim_start_matches("bg:")));
+            let provisioner = options.provisioner.spawn_child(
+                format!("{}-bg-{}", options.session_id, execution_index),
+                dir,
+            );
+            let child_session = options.session_id.clone();
+            options.jobs.register(
+                &handle,
+                execution_index,
+                cancel.clone(),
+                Arc::clone(&provisioner),
+                Some(output_path.clone()),
+            );
+            handles.push(handle.clone());
+
+            let stream_path = output_path.clone();
+            let stream = Arc::new(move |update: ToolUpdate| {
+                // Startup/progress notes are not cell output: only `ok`
+                // updates carry stdout/stderr chunks worth persisting.
+                let is_output = update
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("ok");
+                if !is_output {
+                    return;
+                }
+                let mut text = String::new();
+                for block in &update.content {
+                    if let ToolContentBlock::Text { text: chunk } = block {
+                        text.push_str(chunk);
                     }
-                }) as OnUpdate
-            };
-            let semaphore = Arc::clone(&jobs.semaphore);
+                }
+                if !text.is_empty() {
+                    let _ = append_bounded(&stream_path, text.as_bytes());
+                }
+            }) as OnUpdate;
+
+            let jobs_task = Arc::clone(&jobs);
+            let handle_task = handle.clone();
             let temp = Arc::clone(&temp);
+            let semaphore = Arc::clone(&semaphore);
             let wait_handles = wait_handles.clone();
             let on_update = on_update.clone();
             let output_path_for_task = output_path.clone();
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 if !wait_handles.is_empty() {
-                    if let Err(error) = jobs.wait_for(&wait_handles).await {
-                        jobs.mark_lost(&handle, error);
+                    if let Err(error) = jobs_task
+                        .wait_for(
+                            &wait_handles,
+                            None,
+                            Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+                        )
+                        .await
+                    {
+                        jobs_task.mark_lost(&handle_task, error);
                         return;
                     }
                 }
                 let Ok(permit) = semaphore.acquire_owned().await else {
                     return;
                 };
-                jobs.mark_running(&handle);
+                jobs_task.mark_running(&handle_task);
                 if let Some(update) = &on_update {
                     update(ToolUpdate {
-                        content: vec![ToolContentBlock::text(format!("[{handle}] started"))],
+                        content: vec![ToolContentBlock::text(format!("[{handle_task}] started"))],
                         details: Some(json!({ "status": "running" })),
                     });
                 }
                 let child_options = IpythonToolOptions {
                     provisioner,
                     ui: None,
-                    jobs: Arc::clone(&jobs),
+                    jobs: Arc::clone(&jobs_task),
+                    session_id: child_session,
                 };
-                let result = execute_ipython(&child_options, &code, None, Some(stream)).await;
+                let started = Instant::now();
+                let result = tokio::select! {
+                    () = cancel.cancelled() => Err(anyhow::anyhow!("aborted by session teardown")),
+                    result = execute_ipython(
+                        &child_options,
+                        &code,
+                        Some(cancel.clone()),
+                        Some(stream),
+                    ) => result,
+                };
+                let duration_ms = started.elapsed().as_millis() as u64;
                 let (state, summary) = match result {
                     Ok(result) => {
                         let text = result
@@ -662,6 +751,9 @@ async fn execute_isolated_batch(
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
+                        if std::fs::metadata(&output_path_for_task).map_or(0, |m| m.len()) == 0 {
+                            let _ = append_bounded(&output_path_for_task, text.as_bytes());
+                        }
                         let full = std::fs::read_to_string(&output_path_for_task)
                             .unwrap_or_else(|_| text.clone());
                         let (head, omitted) = truncate_utf8(&full, 8 * 1024);
@@ -681,21 +773,28 @@ async fn execute_isolated_batch(
                         };
                         (state, summary)
                     }
-                    Err(error) => (JobState::Error, format!("{error:#}")),
+                    Err(error) => {
+                        let state = if cancel.is_cancelled() {
+                            JobState::Aborted
+                        } else {
+                            JobState::Error
+                        };
+                        (state, format!("{error:#}"))
+                    }
                 };
-                jobs.finish(
-                    &handle,
+                jobs_task.finish(
+                    &handle_task,
                     JobOutcome {
                         state,
                         summary,
                         output_path: Some(output_path_for_task.clone()),
-                        duration_ms: 0,
+                        duration_ms,
                     },
                 );
                 drop(permit);
                 drop(temp);
-                cancel.cancel();
             });
+            options.jobs.set_task(&handle, task);
         }
         let mut text = waited
             .iter()
@@ -733,11 +832,12 @@ async fn execute_isolated_batch(
     for (execution_index, source_index, code, dir) in cells {
         let provisioner = options
             .provisioner
-            .spawn_child(format!("{tool_call_id}-{execution_index}"), dir);
+            .spawn_child(format!("{}-{}", options.session_id, execution_index), dir);
         let child_options = IpythonToolOptions {
             provisioner,
             ui: None,
             jobs: Arc::clone(&options.jobs),
+            session_id: options.session_id.clone(),
         };
         let semaphore = Arc::clone(&semaphore);
         let signal = signal.clone();
@@ -783,22 +883,23 @@ async fn execute_isolated_batch(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut cells_details = Vec::new();
-    let mut all_blocks: Vec<ToolContentBlock> = Vec::new();
+    let total_sources = ordered.len() + duplicates.len();
+    let mut by_source: HashMap<usize, (Vec<ToolContentBlock>, Value, bool)> = HashMap::new();
+
     for (execution_index, entry) in ordered.into_iter().enumerate() {
         let (source_index, result) =
             entry.ok_or_else(|| anyhow::anyhow!("missing parallel cell result"))?;
-        let status = result
-            .details
-            .as_ref()
-            .and_then(|details| details.get("status"))
-            .and_then(|value| value.as_str())
+        let details = result.details.clone().unwrap_or_default();
+        let status = details
+            .get("status")
+            .and_then(Value::as_str)
             .unwrap_or("ok")
             .to_string();
-        cells_details.push(json!({
-            "executionIndex": execution_index,
-            "status": status,
-        }));
+        let duration_ms = details
+            .get("durationMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let error_ename = details.get("errorEname").and_then(Value::as_str);
         let body = result
             .content
             .iter()
@@ -808,24 +909,52 @@ async fn execute_isolated_batch(
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let fence = fence_for(&body);
         let block = if body.is_empty() {
-            format!("[{source_index}] status={status}")
+            format!("[{source_index}] status={status} duration={duration_ms}ms")
         } else {
-            format!("[{source_index}] status={status}\n{body}")
+            format!(
+                "[{source_index}] status={status} duration={duration_ms}ms\n{fence}\n{body}\n{fence}"
+            )
         };
-        all_blocks.push(ToolContentBlock::text(block));
-        all_blocks.extend(
+        let mut blocks = vec![ToolContentBlock::text(block)];
+        blocks.extend(
             result
                 .content
                 .into_iter()
                 .filter(|block| matches!(block, ToolContentBlock::Image { .. })),
         );
+        let mut cell = json!({
+            "sourceIndex": source_index,
+            "executionIndex": execution_index,
+            "status": status,
+            "durationMs": duration_ms,
+        });
+        if let Some(ename) = error_ename {
+            cell["errorEname"] = json!(ename);
+        }
+        by_source.insert(source_index, (blocks, cell, result.is_error));
     }
-    // Duplicates occupy their original slot in the output.
+
     for (source_index, first_index) in duplicates {
-        all_blocks.push(ToolContentBlock::text(format!(
+        let cell = json!({
+            "sourceIndex": source_index,
+            "status": "skipped",
+            "duplicateOf": first_index,
+        });
+        let block = ToolContentBlock::text(format!(
             "[{source_index}] status=skipped (doublon de [{first_index}], ignoré — effets de bord non rejoués)"
-        )));
+        ));
+        by_source.insert(source_index, (vec![block], cell, false));
+    }
+
+    let mut cells_details = Vec::new();
+    let mut all_blocks: Vec<ToolContentBlock> = Vec::new();
+    for source_index in 1..=total_sources {
+        if let Some((blocks, cell, _error)) = by_source.remove(&source_index) {
+            cells_details.push(cell);
+            all_blocks.extend(blocks);
+        }
     }
     let blocks_text = all_blocks
         .iter()
@@ -862,9 +991,8 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
     let options = Arc::new(options);
     let execute: crate::tools::tool_definition::ExecuteFn = {
         let options = options;
-        Arc::new(move |tool_call_id, params, signal, on_update| {
+        Arc::new(move |_tool_call_id, params, signal, on_update| {
             let options = options.clone();
-            let tool_call_id = tool_call_id.to_string();
             Box::pin(async move {
                 let codes = params
                     .get("code")
@@ -887,14 +1015,18 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     })
                     .collect::<anyhow::Result<Vec<String>>>()?;
 
-                let background = params
-                    .get("background")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let wait_for = params
-                    .get("wait_for")
-                    .and_then(Value::as_array)
-                    .map(|values| {
+                let background = match params.get("background") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(other) => {
+                        return Err(anyhow::anyhow!(
+                            "background must be a boolean, received {other}"
+                        ));
+                    }
+                };
+                let wait_for = match params.get("wait_for") {
+                    None => Vec::new(),
+                    Some(Value::Array(values)) => {
                         let mut handles = Vec::new();
                         for value in values {
                             let handle = validate_wait_for_handle(value)?;
@@ -905,10 +1037,14 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                             }
                             handles.push(handle);
                         }
-                        Ok(handles)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
+                        handles
+                    }
+                    Some(other) => {
+                        return Err(anyhow::anyhow!(
+                            "wait_for must be an array of handles, received {other}"
+                        ));
+                    }
+                };
 
                 if codes.len() == 1 && !background && wait_for.is_empty() {
                     return execute_ipython(&options, &codes[0], signal, on_update).await;
@@ -921,7 +1057,13 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     } else {
                         options
                             .jobs
-                            .wait_for(&wait_for)
+                            .wait_for(
+                                &wait_for,
+                                signal
+                                    .as_ref()
+                                    .map(|token| KernelAbortSignal::from_token(token.clone())),
+                                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+                            )
                             .await
                             .map_err(|error| anyhow::anyhow!(error))?
                             .into_iter()
@@ -967,14 +1109,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                 }
 
                 execute_isolated_batch(
-                    &options,
-                    unique,
-                    duplicates,
-                    background,
-                    wait_for,
-                    &tool_call_id,
-                    signal,
-                    on_update,
+                    &options, unique, duplicates, background, wait_for, signal, on_update,
                 )
                 .await
             })

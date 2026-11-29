@@ -36,6 +36,7 @@ use super::{internal_error, jsonrpc, producer, AcpModeState, ConnectionState};
 pub(super) const TAIL: &str = "_unharnessed/kernel/tail";
 pub(super) const KILL: &str = "_unharnessed/kernel/kill";
 pub(super) const PREVIEW: &str = "_unharnessed/kernel/preview";
+const JOBS: &str = "_unharnessed/kernel/jobs";
 const CHANGED: &str = "_unharnessed/kernel/changed";
 const RESTORED: &str = "_unharnessed/kernel/restored";
 
@@ -59,6 +60,7 @@ pub(super) async fn watch(
     }));
     let mut sent_commands: Option<Value> = None;
     let mut sent_variables: Option<Value> = None;
+    let mut sent_jobs: Option<Value> = None;
     // When each running command was first seen, for the port probes.
     let mut seen: HashMap<String, Instant> = HashMap::new();
     let mut next: Option<Duration> = None;
@@ -102,6 +104,24 @@ pub(super) async fn watch(
                 }
             }
         }
+        let jobs: Value = json!(mode
+            .engine
+            .kernel_jobs()
+            .list()
+            .into_iter()
+            .map(|job| json!({
+                "id": job.handle,
+                "status": job.state.as_str(),
+                "sourceIndex": job.source_index,
+                "durationMs": job.duration_ms,
+            }))
+            .collect::<Vec<_>>());
+        let has_jobs = jobs.as_array().is_some_and(|rows| !rows.is_empty());
+        if sent_jobs.as_ref() != Some(&jobs) {
+            let params = json!({ "sessionId": session_id, "jobs": jobs });
+            let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
+            sent_jobs = Some(jobs);
+        }
         let commands = commands(&mode.engine).await;
         let now = Instant::now();
         seen.retain(|id, _| commands.iter().any(|row| row["id"] == json!(id)));
@@ -119,7 +139,7 @@ pub(super) async fn watch(
         }
         next = if probing {
             Some(PORT_PROBE_EVERY)
-        } else if running {
+        } else if running || has_jobs {
             Some(HEARTBEAT)
         } else {
             None
@@ -258,7 +278,7 @@ pub(super) async fn handle_request(
     mode: &AcpModeState,
     tx: &producer::FrameSink,
 ) -> bool {
-    if ![TAIL, KILL, PREVIEW].contains(&method) {
+    if ![TAIL, KILL, PREVIEW, JOBS].contains(&method) {
         return false;
     }
     let session_id = session_id_params(params);
@@ -301,10 +321,26 @@ pub(super) async fn handle_request(
                     .await
                     .map(|fields| json!({ "tail": fields["tail"] }))
             }
-            KILL => engine
-                .bash_activity("kill", Some(text("id")), 50)
-                .await
-                .map(|fields| json!({ "killed": fields["killed"] == true })),
+            KILL => {
+                let job_id = text("id");
+                if job_id.starts_with("bg:") {
+                    engine.kernel_jobs().kill(job_id).await;
+                    Ok(json!({ "killed": true }))
+                } else {
+                    engine
+                        .bash_activity("kill", Some(job_id), 50)
+                        .await
+                        .map(|fields| json!({ "killed": fields["killed"] == true }))
+                }
+            }
+            JOBS => Ok(json!({
+                "jobs": engine.kernel_jobs().list().into_iter().map(|job| json!({
+                    "id": job.handle,
+                    "status": job.state.as_str(),
+                    "sourceIndex": job.source_index,
+                    "durationMs": job.duration_ms,
+                })).collect::<Vec<_>>()
+            })),
             _ => engine
                 .kernel_variable_preview(text("name"))
                 .await
