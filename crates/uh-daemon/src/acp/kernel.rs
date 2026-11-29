@@ -73,7 +73,12 @@ pub(super) async fn watch(
             None => false,
         };
         // A cell's end and its handles' events come in a burst: read once.
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // The kernel's event path sends a cell's handle events before its end
+        // (the runtime emits the activity frame synchronously, before the
+        // cell's done frame), and `send` does not yield: by the time the watcher
+        // runs they are already queued. One yield lets an event path still
+        // running hand over the rest of its burst; no fixed timer is needed.
+        tokio::task::yield_now().await;
         while let Ok(change) = changes.try_recv() {
             cell |= change == KernelChange::Cell;
         }
