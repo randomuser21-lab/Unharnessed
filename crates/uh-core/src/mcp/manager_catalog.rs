@@ -31,10 +31,17 @@ use super::{McpManager, ResolvedIntegration};
 use crate::auth::types::AuthCredential;
 
 /// Derived paste labels are pure display copy of one resolved descriptor.
-/// Cached for the life of a catalog resolution; `resolve_service_catalog`
-/// clears it before publishing a new descriptor set (construction/refresh).
-fn paste_label_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+/// The key carries the identity of the resolved catalog (the address of this
+/// manager's `service_catalog`) alongside the server id, so two live managers
+/// with divergent catalogs can never serve each other a label under the same
+/// server name. Cached for the life of a catalog resolution;
+/// `resolve_service_catalog` clears it before publishing a new descriptor set
+/// (construction/refresh), which both invalidates changed labels, retires the
+/// identity of any dropped manager, and keeps the cache bounded.
+type PasteLabelKey = (usize, String);
+
+fn paste_label_cache() -> &'static Mutex<HashMap<PasteLabelKey, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PasteLabelKey, Option<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -211,15 +218,20 @@ impl McpManager {
     /// What a pasteable token service asks for ("GitHub personal access
     /// token"); `None` for any other server.
     pub fn paste_token_label(&self, server: &str) -> Option<String> {
+        // The resolved catalog is this manager's cache identity: two managers
+        // may hold divergent descriptor sets under the same server id, so a
+        // label must be scoped to the catalog it was derived from.
+        let key = (std::ptr::from_ref(&self.service_catalog) as usize, server.to_string());
         {
             let cache = paste_label_cache().lock().unwrap();
-            if let Some(cached) = cache.get(server) {
+            if let Some(cached) = cache.get(&key) {
                 return cached.clone();
             }
         }
         let Some(service) = self.service_descriptor(server) else {
             // Unknown names are not cached (the cache is keyed by service
-            // id, and callers may probe names that are not in the catalog).
+            // id and catalog identity, and callers may probe names that are
+            // not in the catalog).
             return None;
         };
         let label = if is_pasteable_token_service(service) {
@@ -229,10 +241,7 @@ impl McpManager {
         } else {
             None
         };
-        paste_label_cache()
-            .lock()
-            .unwrap()
-            .insert(server.to_string(), label.clone());
+        paste_label_cache().lock().unwrap().insert(key, label.clone());
         label
     }
 
