@@ -48,16 +48,23 @@ fn tail_looks_damaged(target_path: &Path) -> bool {
     if window.last() != Some(&0x0a) {
         return true;
     }
-    let previous_newline = window[..window_bytes - 1]
-        .iter()
-        .rposition(|byte| *byte == 0x0a);
-    match previous_newline {
-        None => window_bytes < size,
-        Some(position) => {
-            let last_line = &window[position + 1..window_bytes - 1];
-            !last_line.is_empty() && !parses_as_json(last_line)
+    // A torn row anywhere in the window leaves the file damaged on every
+    // open, so the suspicion check must see interior rows too — not just a
+    // bad final line. A window that starts mid-file has a partial first
+    // slice: skip it, or every large clean file would look damaged.
+    let mut lines = window[..window_bytes].split(|byte| *byte == 0x0a);
+    if window_bytes < size {
+        let _ = lines.next();
+    }
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if !parses_as_json(line) {
+            return true;
         }
     }
+    false
 }
 
 /// Repair crash damage (torn tail, zero-filled append) once at open.
@@ -104,7 +111,12 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) {
             } else {
                 dropped_lines += 1;
             }
-        } else if end + 1 >= buffer.len() && !line.is_empty() && !parses_as_json(line) {
+        } else if !line.is_empty() && !parses_as_json(line) {
+            // A terminated but torn row has no JSON to recover. Drop it at
+            // any position: keeping the bytes verbatim left the window
+            // suspicious forever, so every open rewrote the file without
+            // ever converging. Every row that still parses is kept here
+            // and in the zero-prefix / unterminated-tail arms above.
             dirty = true;
             dropped_lines += 1;
         } else {
