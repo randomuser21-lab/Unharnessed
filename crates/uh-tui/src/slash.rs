@@ -51,7 +51,7 @@ const TOLD: [(&str, &str, &str, &str); 2] = [
 ];
 /// The screen's own commands: the name of each, the other names it goes
 /// by, and what it does.
-const OWN: [(&str, &[&str], &str); 7] = [
+const OWN: [(&str, &[&str], &str); 6] = [
     ("new", &[], "Starts a new conversation."),
     (
         "history",
@@ -60,11 +60,6 @@ const OWN: [(&str, &[&str], &str); 7] = [
     ),
     ("model", &[], "Chooses the model."),
     ("effort", &[], "Sets the reasoning effort."),
-    (
-        "settings",
-        &[],
-        "Opens the settings, the MCP servers and the skills.",
-    ),
     ("login", &[], "Connects a provider, or removes one."),
     ("quit", &["exit"], "Leaves Unharnessed."),
 ];
@@ -512,7 +507,6 @@ mod tests {
                 "history",
                 "model",
                 "effort",
-                "settings",
                 "login",
                 "quit"
             ]
@@ -550,7 +544,7 @@ mod tests {
             names("/re").unwrap(),
             ["review", "regoal", "skill:review", "history"]
         );
-        assert_eq!(names("/ti").unwrap(), ["skill:tidy", "settings"]);
+        assert_eq!(names("/ti").unwrap(), ["skill:tidy"]);
         assert_eq!(names("/lou").unwrap(), ["skill:Loud"]);
         assert_eq!(names("/ex").unwrap(), ["quit"]);
         assert_eq!(names("/auto").unwrap(), Vec::<String>::new());

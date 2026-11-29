@@ -33,10 +33,13 @@ mod models;
 mod motion;
 mod past;
 mod pick;
-mod prefs;
 mod providers;
 mod recording;
 pub mod replay;
+// The agent's effective settings are still read here: the chat and the
+// renderer consult them for images. Only the settings *screen* was removed;
+// some accessors of the shared data served that screen alone.
+#[allow(dead_code)]
 mod settings;
 mod slash;
 mod text;

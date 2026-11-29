@@ -1,11 +1,10 @@
-//! The settings-screen accessors (TS settings-manager getters and setters
-//! behind the `/settings` rows). Every getter reads the merged effective
-//! settings with the TS defaults — the value the agent actually uses, the
-//! same value the ACP screen reports. Every setter writes one key into the
+//! Settings-document accessors (TS settings-manager getters and setters).
+//! Every getter reads the merged effective settings with the TS defaults —
+//! the value the agent actually uses. Every setter writes one key into the
 //! global scope (the durable split: project settings are host-written and
-//! win the merge), through the same guarded path as the screen. That keeps
-//! the read and write surfaces in step and never overwrites a global file
-//! that failed to parse.
+//! win the merge), through the same guarded path. That keeps the read and
+//! write surfaces in step and never overwrites a global file that failed to
+//! parse.
 
 use anyhow::Result;
 use serde_json::json;

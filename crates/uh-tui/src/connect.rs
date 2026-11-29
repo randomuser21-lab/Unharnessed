@@ -12,7 +12,6 @@ use crate::chat::Chat;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
 use crate::motion::spinner;
-use crate::prefs::{Item, Tab};
 use crate::providers::{Key, Prompt, Provider, Providers, SignIn, Teams};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{ACCENT, DANGER, INK, RAISED};
@@ -105,8 +104,6 @@ pub enum Spot {
     /// it as it was.
     Detach(usize),
     Keep,
-    /// Beside the wordmark: the settings.
-    Settings,
     /// On top of the message box, the messages that wait: their head,
     /// which folds them or opens them; a message's row, which brings it
     /// back to the box to be changed, as its pencil does; what sends it
@@ -118,18 +115,6 @@ pub enum Spot {
     Rush(u64),
     Hold(u64),
     Unqueue(u64),
-    /// On the settings' screen: a tab; a row, to act on it; the switch at
-    /// the end of a row that also opens; what removes a row. In an open
-    /// form: where the keys go, by its place among the form's stops (a
-    /// button is pressed); an option of the choice at that place; a row
-    /// of its list.
-    Tab(Tab),
-    Pref(Item),
-    Flip(Item),
-    Drop(Item),
-    Stop(usize),
-    Opt(usize, usize),
-    Entry(usize),
 }
 
 /// A row's form.
