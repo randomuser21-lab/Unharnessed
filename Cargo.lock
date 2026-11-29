@@ -2336,7 +2336,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uh-agent"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "futures",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "uh-ai"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "base64",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "uh-cli"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "base64",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "uh-core"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "base64",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "uh-daemon"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "serde",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "uh-models"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "hex",
  "hmac",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "uh-tui"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "ignore",
  "pulldown-cmark",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "uh-types"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "anyhow",
  "libc",
