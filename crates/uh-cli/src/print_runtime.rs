@@ -1292,7 +1292,11 @@ async fn run_prompts_and_emit(
         .await?;
     }
     // The idle wakes, each run as one more turn until none is left or a
-    // wait runs out (UNHARNESSED_PLAN.md Q7).
+    // wait runs out (UNHARNESSED_PLAN.md Q7). When the wait limit expires
+    // with a handle still open, remember it: the exit is then bounded by
+    // `--background-wait-ms`, not by that handle, and the user should see
+    // why the run stopped before the command did.
+    let mut wait_expired_with_background = false;
     if command_failure.is_none() {
         loop {
             // A finished goal ends the run: a completed one first stops the
@@ -1307,6 +1311,15 @@ async fn run_prompts_and_emit(
                 .await
                 .map_or(wake_limit, |remaining| remaining.min(wake_limit));
             let Some(wake) = engine.next_wake(Some(limit)).await else {
+                // `next_wake` only returns `None` early when nothing can wake
+                // the session. With an open handle it returns `None` at the
+                // limit instead, so a still-open handle here is exactly the
+                // timeout case worth reporting.
+                wait_expired_with_background = engine
+                    .kernel_provisioner_weak()
+                    .upgrade()
+                    .and_then(|provisioner| provisioner.manager())
+                    .is_some_and(|manager| manager.has_background_work());
                 break;
             };
             boundary
@@ -1342,6 +1355,12 @@ async fn run_prompts_and_emit(
             )
             .await?;
         }
+    }
+    if wait_expired_with_background {
+        eprintln!(
+            "Background work was still running after {} ms; exiting now and stopping it with the kernel. Use --background-wait-ms <n> to wait longer.",
+            wake_limit.as_millis()
+        );
     }
     goal_accounting.unsubscribe().await;
     accounting.unsubscribe().await;

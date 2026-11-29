@@ -120,7 +120,7 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
             ("--cwd <dir>", "Use a specific working directory"),
             (
                 "--background-wait-ms <n>",
-                "Wait for background work before -p exits (default: 600000)",
+                "With -p, wait up to <n> ms for pending background bash()/ipython wakes (default: 600000); at the limit, remaining work stops with the kernel",
             ),
             ("--offline", "Disable startup network operations"),
             ("--verbose", "Force verbose startup"),
