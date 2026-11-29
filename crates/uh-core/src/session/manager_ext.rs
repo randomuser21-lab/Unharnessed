@@ -1,6 +1,8 @@
 //! `SessionManager` part 2: queries, branches, labels, status entries.
 //! Port of the tail of core/session-manager.ts (getBranch/getTree/branch*).
 
+use std::collections::HashSet;
+
 use uh_types::session::{
     AgentMessage, CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry,
     SessionStateStatus,
@@ -212,12 +214,36 @@ impl SessionManager {
 
     /// The ancestor path (file order) ending at `from_id` (default: leaf).
     pub fn get_branch(&self, from_id: Option<&str>) -> Vec<&FileEntry> {
+        // An absent (or empty) leaf means the file's last row, the same
+        // default `build_session_context` uses. After `reset_leaf()` the
+        // durable leaf is None even though the served context still ends at
+        // that row, so without this fallback the branch view would be empty
+        // and `rewind_to` could never find a target.
         let start = from_id
+            .filter(|id| !id.is_empty())
             .map(str::to_string)
-            .or_else(|| self.get_leaf_id().map(str::to_string));
+            .or_else(|| {
+                self.get_leaf_id()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.retained_entries()
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.id().map(str::to_string))
+            });
         let mut path = Vec::new();
+        let mut visited = HashSet::new();
         let mut current = start;
         while let Some(id) = current {
+            // A corrupt file can hold a parent cycle; the walk must
+            // terminate anyway. Match `build_session_context` and
+            // `active_branch_entries`: stop at the first repeated id and
+            // keep the partial path collected so far.
+            if !visited.insert(id.clone()) {
+                break;
+            }
             let Some(entry) = self.get_entry_by_id(&id) else {
                 break;
             };
