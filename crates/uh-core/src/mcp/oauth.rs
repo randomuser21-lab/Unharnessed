@@ -82,11 +82,16 @@ fn to_credentials(
         refresh: token
             .refresh_token
             .or_else(|| previous_refresh.map(str::to_string)),
+        // `expires_in` is unvalidated input from the token endpoint; a
+        // huge or negative value must saturate, never overflow into a
+        // wrapped expiry.
         expires: now_ms()
-            + token
-                .expires_in
-                .map_or(3600 * 1000, |seconds| seconds * 1000)
-            - TOKEN_EXPIRY_BUFFER_MS,
+            .saturating_add(
+                token
+                    .expires_in
+                    .map_or(3600 * 1000, |seconds| seconds.saturating_mul(1000)),
+            )
+            .saturating_sub(TOKEN_EXPIRY_BUFFER_MS),
         account_id: None,
         endpoint: endpoint.map(str::to_string),
         token_endpoint: Some(token_endpoint.to_string()),
@@ -600,6 +605,36 @@ mod tests {
             client_id: None,
             scopes: None,
         }
+    }
+
+    #[test]
+    fn token_expiry_uses_saturating_arithmetic() {
+        let expiry_for = |seconds: i64| {
+            let credential = to_credentials(
+                TokenResponse {
+                    access_token: "access".to_string(),
+                    refresh_token: None,
+                    expires_in: Some(seconds),
+                },
+                "https://srv.test/token",
+                "",
+                None,
+                None,
+                None,
+                None,
+            );
+            match credential {
+                AuthCredential::Oauth { expires, .. } => expires,
+                other => panic!("oauth credential expected, got {other:?}"),
+            }
+        };
+        // Hostile/absurd `expires_in` values from the token endpoint must
+        // saturate, never overflow into a wrapped or never-expiring value.
+        assert_eq!(expiry_for(i64::MAX), i64::MAX - TOKEN_EXPIRY_BUFFER_MS);
+        // Adding the current time to MIN stays just above MIN (no wrap);
+        // the buffered expiry must remain in the far past.
+        assert!(expiry_for(i64::MIN) < 0);
+        assert!(expiry_for(-1) < now_ms());
     }
 
     /// PRM metadata, its issuer's metadata, DCR, and the token endpoint —
