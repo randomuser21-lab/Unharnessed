@@ -13,6 +13,16 @@ use super::{
 // Startup and child wiring
 // ---------------------------------------------------------------------------
 
+/// Byte index where the last `n` chars of `s` begin (0 when `s` has <= `n`
+/// chars). Walks at most `n` chars from the end — no `Vec<char>` allocation —
+/// and always lands on a valid UTF-8 char boundary.
+fn tail_start(s: &str, n: usize) -> usize {
+    if n == 0 {
+        return s.len();
+    }
+    s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
+}
+
 impl Inner {
     /// True when a teardown (or newer start) superseded the start that
     /// captured `generation`.
@@ -22,10 +32,9 @@ impl Inner {
 
     /// Child stderr tail for error messages: at most the last 1024 chars.
     fn stderr_tail(&self, limit: usize) -> String {
-        let stderr = lock(&self.guarded).kernel_stderr.clone();
-        let chars: Vec<char> = stderr.chars().collect();
-        let start = chars.len().saturating_sub(limit);
-        chars[start..].iter().collect()
+        let g = lock(&self.guarded);
+        let start = tail_start(&g.kernel_stderr, limit);
+        g.kernel_stderr[start..].to_owned()
     }
 
     /// Append raw kernel stderr text to the diagnostics tail (last 8 KiB).
@@ -33,9 +42,8 @@ impl Inner {
         let mut g = lock(&self.guarded);
         g.kernel_stderr.push_str(text);
         if g.kernel_stderr.len() > MAX_KERNEL_STDERR_CHARS {
-            let chars: Vec<char> = g.kernel_stderr.chars().collect();
-            let start = chars.len().saturating_sub(MAX_KERNEL_STDERR_CHARS);
-            g.kernel_stderr = chars[start..].iter().collect();
+            let start = tail_start(&g.kernel_stderr, MAX_KERNEL_STDERR_CHARS);
+            g.kernel_stderr.drain(..start);
         }
     }
 

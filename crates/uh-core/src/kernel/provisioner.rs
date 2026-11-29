@@ -32,6 +32,16 @@ use crate::kernel::shared::{
 use crate::kernel::state_snapshot::RestoreResult;
 use crate::kernel::state_snapshot::{manifest_path_in, snapshot_path_in};
 
+/// Byte index where the last `n` chars of `s` begin (0 when `s` has <= `n`
+/// chars). Walks at most `n` chars from the end — no `Vec<char>` allocation —
+/// and always lands on a valid UTF-8 char boundary.
+fn tail_start(s: &str, n: usize) -> usize {
+    if n == 0 {
+        return s.len();
+    }
+    s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
+}
+
 /// Above core count because boots are IO-bound, capped so a fan-out can't
 /// thrash the FS past the ready-handshake window.
 fn default_kernel_boot_concurrency() -> usize {
@@ -734,9 +744,8 @@ async fn start_kernel(
         // surfaced error must stay readable.
         let stderr_tail = {
             let tail = manager.kernel_stderr();
-            let chars: Vec<char> = tail.chars().collect();
-            let start = chars.len().saturating_sub(2048);
-            chars[start..].iter().collect::<String>()
+            let start = tail_start(&tail, 2048);
+            tail[start..].to_owned()
         };
         let error = if stderr_tail.trim().is_empty() {
             error.context("kernel start")
