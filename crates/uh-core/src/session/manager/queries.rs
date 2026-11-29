@@ -213,9 +213,10 @@ impl SessionManager {
         &self,
     ) -> Option<crate::session_engine::provider_park::PersistedQuotaPark> {
         use crate::session_engine::provider_park::{scan_quota_park_entries, BranchParkScan};
-        // The loaded branch is a borrow scan (once per build); the windowed
-        // fallback below reads the older metadata records line by line.
-        let branch: Vec<FileEntry> = self.active_branch_entries().into_iter().cloned().collect();
+        // Both scans borrow the branch: no deep clone of its rows just to
+        // read ids/status. The windowed fallback below reads the older
+        // metadata records line by line.
+        let branch = self.active_branch_entries();
         match scan_quota_park_entries(&branch) {
             BranchParkScan::Park(park) => return Some(park),
             // A newer resume entry ends the episode; older records cannot
@@ -228,7 +229,7 @@ impl SessionManager {
             let Ok(entry) = serde_json::from_str::<FileEntry>(line) else {
                 continue;
             };
-            match scan_quota_park_entries(std::slice::from_ref(&entry)) {
+            match scan_quota_park_entries(&[&entry]) {
                 BranchParkScan::Park(park) => return Some(park),
                 BranchParkScan::Resumed => return None,
                 BranchParkScan::None => {}
@@ -271,7 +272,7 @@ impl SessionManager {
     /// state instead of resurrecting the active row.
     #[must_use]
     pub fn stale_active_goal_failure(&self) -> Option<String> {
-        let branch: Vec<FileEntry> = self.active_branch_entries().into_iter().cloned().collect();
+        let branch = self.active_branch_entries();
         crate::goals::stale_active_goal_failure(&branch)
     }
 

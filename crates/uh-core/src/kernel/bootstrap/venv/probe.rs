@@ -10,29 +10,81 @@ use super::{
     DEFAULT_RLM_EXTRA_PACKAGES,
 };
 
-/// One interpreter start for every import a caller needs, in place of one
-/// start per module: the interpreter start dominates the cost (a cold
-/// `import pandas` alone is ~1 s), so a dozen sequential `python -c
-/// "import x"` probes cost seconds where a single process costs one start.
+/// One interpreter start for the caller-owned `UNHARNESSED_KERNEL_PYTHON`
+/// path, shared by the runtime-ready check and every caller-facing import:
+/// the interpreter start dominates the cost (a cold `import pandas` alone is
+/// ~1 s), so three sequential `python -c` probes (runtime, extras, skills)
+/// cost seconds where one process costs a single start.
 ///
-/// `imports` is `(module, label)` — the label is what the caller reports
-/// for a missing module. Returns the labels whose import raised, in input
-/// order. A module already in `sys.modules` counts as present without a
-/// second import, and every import failure is caught so the remaining
-/// modules are still probed. A spawn failure or a non-zero exit (the
-/// interpreter itself died) reports every label: the caller's
-/// any-missing verdict is then the same "not ready" the per-module
-/// probes produced.
-///
-/// The child prints only a sentinel plus the import's index, never the
-/// label: labels are caller-facing text (skill names in particular are
-/// user supplied) and must survive verbatim, whatever their quoting or
-/// newlines, without being embedded in generated Python or parsed back.
+/// The child prints only sentinels — one for a failed runtime check, plus
+/// one and the import's index for each failed import — never a label: labels
+/// are caller-facing text (skill names in particular are user supplied) and
+/// must survive verbatim, whatever their quoting or newlines, without ever
+/// being embedded in generated Python or parsed back. A spawn failure or a
+/// non-zero exit (the interpreter itself died) reports "not ready" and every
+/// label: the caller's verdict is then the same "not ready" the separate
+/// probes produced. No memo is read or written here — a caller-owned Python
+/// is outside the managed venv's two-layer cache (the d14 ruling).
 const MISSING_IMPORT_MARKER: &str = "__UH_MISSING_IMPORT__";
+const RUNTIME_NOT_READY_MARKER: &str = "__UH_RUNTIME_NOT_READY__";
 
-fn missing_imports<'a>(python: &str, imports: &[(&'a str, &'a str)]) -> Vec<&'a str> {
-    let mut code = String::from("import sys\nimport importlib\n");
-    for (index, (module_name, _)) in imports.iter().enumerate() {
+/// One missing import as the caller will report it. `label` is preserved
+/// verbatim; `is_skill` is decided in Rust and never sent to the
+/// interpreter, so a missing default extra stays a hard error while a
+/// missing Python skill stays a warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverrideMissingImport {
+    pub label: String,
+    pub is_skill: bool,
+}
+
+/// The `(ready, missing_labels)` result of the batched override probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverrideProbeResult {
+    pub ready: bool,
+    pub missing: Vec<OverrideMissingImport>,
+}
+
+/// Every label, used only when the interpreter could not be started or died:
+/// the caller's any-missing verdict then matches the separate probes.
+fn every_label_missing(imports: &[(String, String, bool)]) -> Vec<OverrideMissingImport> {
+    imports
+        .iter()
+        .map(|(_, label, is_skill)| OverrideMissingImport {
+            label: label.clone(),
+            is_skill: *is_skill,
+        })
+        .collect()
+}
+
+/// The batched probe: the runtime-ready assertions plus every default-extra
+/// and Python-skill import in ONE interpreter. Returns the ready verdict and
+/// the missing labels in input order (default extras first, then skills).
+fn batched_override_probe(
+    python: &str,
+    python_skills: &[KernelPythonSkill],
+) -> (bool, Vec<OverrideMissingImport>) {
+    let imports: Vec<(String, String, bool)> = DEFAULT_RLM_EXTRA_PACKAGES
+        .iter()
+        .map(|(_, import, label)| ((*import).to_string(), (*label).to_string(), false))
+        .chain(python_skills.iter().map(|skill| {
+            (
+                skill.import_name.clone(),
+                format!("{} ({})", skill.name, skill.import_name),
+                true,
+            )
+        }))
+        .collect();
+
+    // The imports only run when the runtime check passed — the separate
+    // probes short-circuited the same way. The flag decided in the child
+    // keeps that ordering inside one interpreter.
+    let mut code = String::from("import sys\nimport importlib\n_uh_ready = True\ntry:\n    ");
+    let _ = write!(
+        code,
+        "{RUNTIME_READY_CHECK}\nexcept BaseException:\n    _uh_ready = False\n    print(\"{RUNTIME_NOT_READY_MARKER}\")\nif _uh_ready:\n    pass\n"
+    );
+    for (index, (module_name, _, _)) in imports.iter().enumerate() {
         // `{:?}` on a &str is a quoted Rust literal, which is also a
         // valid Python one for the module names we generate here; using
         // it as data (rather than syntax) keeps a name with odd bytes
@@ -40,20 +92,24 @@ fn missing_imports<'a>(python: &str, imports: &[(&'a str, &'a str)]) -> Vec<&'a 
         let module = format!("{module_name:?}");
         let _ = write!(
             code,
-            "if {module} not in sys.modules:\n    try:\n        importlib.import_module({module})\n    except BaseException:\n        print(\"{MISSING_IMPORT_MARKER}{index}\")\n"
+            "    if {module} not in sys.modules:\n        try:\n            importlib.import_module({module})\n        except BaseException:\n            print(\"{MISSING_IMPORT_MARKER}{index}\")\n"
         );
     }
+
     let mut child = std::process::Command::new(python);
     child.arg("-c").arg(&code).stdin(Stdio::null());
     // Hidden window on Windows (TS `spawnHidden`).
     crate::platform::process::set_no_window(&mut child);
     let Ok(output) = child.output() else {
-        return imports.iter().map(|(_, label)| *label).collect();
+        return (false, every_label_missing(&imports));
     };
     if !output.status.success() {
-        return imports.iter().map(|(_, label)| *label).collect();
+        return (false, every_label_missing(&imports));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let ready = !stdout
+        .lines()
+        .any(|line| line.trim() == RUNTIME_NOT_READY_MARKER);
     let mut missing = vec![false; imports.len()];
     for line in stdout.lines() {
         if let Some(index) = line.trim().strip_prefix(MISSING_IMPORT_MARKER) {
@@ -64,12 +120,13 @@ fn missing_imports<'a>(python: &str, imports: &[(&'a str, &'a str)]) -> Vec<&'a 
             }
         }
     }
-    imports
-        .iter()
+    let missing_labels = imports
+        .into_iter()
         .zip(missing)
         .filter(|(_, is_missing)| *is_missing)
-        .map(|((_, label), _)| *label)
-        .collect()
+        .map(|((_, label, is_skill), _)| OverrideMissingImport { label, is_skill })
+        .collect();
+    (ready, missing_labels)
 }
 
 fn run_quiet(command: &str, args: &[&str]) -> bool {
@@ -89,8 +146,15 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
 /// protocol version 3.
 const RUNTIME_READY_CHECK: &str = "import rlm; from rlm import McpIntegration; import rlm.mcp as mcp; _mcp_discovery_methods = ['list_connections', 'search_tools', 'describe_tool']; assert callable(mcp.list_tools); assert callable(mcp.call_tool); assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), \"rlm.mcp is missing MCP discovery methods (list_connections, search_tools, describe_tool); the kernel venv needs a current unharnessed-runtime\"; assert not hasattr(mcp, 'list_plugins'); assert callable(rlm.host_request); assert not hasattr(rlm, 'background'); from rlm.bash import BashHandle, BashResult; assert callable(rlm.bash); assert all(callable(getattr(BashHandle, _m, None)) for _m in ('tail', 'output', 'poll', 'kill')); assert {'exit_code', 'output', 'duration'} <= set(BashResult.__dataclass_fields__); import rlm.repl as _repl; assert callable(_repl.main); assert callable(_repl.emit); assert callable(_repl.host_request); assert callable(_repl.is_active); assert _repl.PROTOCOL_VERSION == 3; assert callable(rlm.emit); assert not hasattr(rlm, 'HOST_COMM_TARGET'); assert not hasattr(mcp, 'install_shutdown_hook')";
 
-pub(crate) fn has_unharnessed_runtime(python: &str) -> bool {
-    run_quiet(python, &["-c", RUNTIME_READY_CHECK])
+/// The caller-owned override entry point: one interpreter for the runtime
+/// verdict and every import. Its result is unpacked by the caller-facing
+/// accessors below; no memo file is read or written (d14).
+pub(crate) fn has_unharnessed_runtime(
+    python: &str,
+    python_skills: &[KernelPythonSkill],
+) -> OverrideProbeResult {
+    let (ready, missing) = batched_override_probe(python, python_skills);
+    OverrideProbeResult { ready, missing }
 }
 
 /// The memoized path's probe: the runtime-ready assertions and the
@@ -105,33 +169,24 @@ fn runtime_and_dill_ready(python: &str) -> bool {
     )
 }
 
-pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str> {
-    let imports: Vec<(&str, &str)> = DEFAULT_RLM_EXTRA_PACKAGES
+/// Missing default extras from an already-run batched probe, in input order.
+pub(crate) fn missing_rlm_extra_import_labels(probe: &OverrideProbeResult) -> Vec<&str> {
+    probe
+        .missing
         .iter()
-        .map(|(_, import, label)| (*import, *label))
-        .collect();
-    missing_imports(python, &imports)
+        .filter(|item| !item.is_skill)
+        .map(|item| item.label.as_str())
+        .collect()
 }
 
-pub(crate) fn missing_python_skill_import_labels(
-    python: &str,
-    python_skills: &[KernelPythonSkill],
-) -> Vec<String> {
-    // Keep the caller-facing label exactly as the per-module probes built
-    // it: the batched probe reports indices, so the label is only ever
-    // formatted here, in Rust.
-    let labels: Vec<String> = python_skills
+/// Missing Python skills from an already-run batched probe, in input order.
+/// The labels are returned exactly as the batched probe built them in Rust.
+pub(crate) fn missing_python_skill_import_labels(probe: &OverrideProbeResult) -> Vec<&str> {
+    probe
+        .missing
         .iter()
-        .map(|skill| format!("{} ({})", skill.name, skill.import_name))
-        .collect();
-    let imports: Vec<(&str, &str)> = python_skills
-        .iter()
-        .zip(labels.iter())
-        .map(|(skill, label)| (skill.import_name.as_str(), label.as_str()))
-        .collect();
-    missing_imports(python, &imports)
-        .into_iter()
-        .map(str::to_string)
+        .filter(|item| item.is_skill)
+        .map(|item| item.label.as_str())
         .collect()
 }
 
@@ -413,4 +468,62 @@ pub fn invalidate_runtime_probe_cache() {
 #[cfg(all(test, unix))]
 pub(crate) fn clear_in_process_probe_memo_for_tests() {
     *lock_probe_memo() = None;
+}
+
+/// The failure modes this pins: three separate interpreter starts coming
+/// back; a user-supplied skill label (quotes, newline) leaking into the
+/// generated `-c` code or getting mangled on the way back; and extras vs
+/// skills losing their distinct labels. A fake interpreter that records its
+/// invocations and the code it was handed makes all three observable.
+#[cfg(unix)]
+#[test]
+fn override_probe_uses_one_interpreter_and_keeps_labels_verbatim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let count_path = dir.path().join("count");
+    let code_path = dir.path().join("code");
+    let python = dir.path().join("python");
+    let skill_index = DEFAULT_RLM_EXTRA_PACKAGES.len();
+    let script = format!(
+        "#!/bin/sh\nprintf 'x\\n' >> '{}'\nprintf '%s\\n' \"$2\" >> '{}'\nprintf '__UH_MISSING_IMPORT__0\\n'\nprintf '__UH_MISSING_IMPORT__{}\\n'\n",
+        count_path.display(),
+        code_path.display(),
+        skill_index
+    );
+    std::fs::write(&python, script).unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let skill = KernelPythonSkill {
+        name: "odd \"quoted\"\nname".to_string(),
+        import_name: "odd_skill".to_string(),
+        package_path: dir.path().join("pkg"),
+        pyproject_path: dir.path().join("pkg/pyproject.toml"),
+    };
+    let result = has_unharnessed_runtime(&python.to_string_lossy(), &[skill.clone()]);
+
+    assert!(result.ready, "the fake emitted no not-ready marker");
+    assert_eq!(
+        std::fs::read_to_string(&count_path)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "one interpreter start for runtime + extras + skills"
+    );
+    assert_eq!(
+        missing_rlm_extra_import_labels(&result),
+        [DEFAULT_RLM_EXTRA_PACKAGES[0].2]
+    );
+    let expected_skill = format!("{} ({})", skill.name, skill.import_name);
+    assert_eq!(
+        missing_python_skill_import_labels(&result),
+        [expected_skill.as_str()]
+    );
+    let generated = std::fs::read_to_string(&code_path).unwrap();
+    assert!(
+        !generated.contains("quoted"),
+        "caller-facing labels never enter generated Python: {generated}"
+    );
+    assert!(generated.contains(&format!("__UH_MISSING_IMPORT__{skill_index}")));
 }

@@ -25,31 +25,25 @@ impl SessionManager {
     /// creation prefix (`model_change`, `thinking_level_change`, `service_tier_change`).
     #[must_use]
     pub fn has_user_content(&self) -> bool {
-        let owned_entries = self.get_entries();
-        let content_entries: Vec<&FileEntry> = owned_entries
-            .iter()
-            .filter(|entry| CONTENT_ENTRY_TYPES.contains(&entry_type(entry)))
-            .collect();
-        let mut start = 0usize;
-        if matches!(
-            content_entries.get(start),
-            Some(FileEntry::ModelChange { .. })
-        ) {
-            start += 1;
+        // Direct borrowed scan of the entry slice (`retained_entries()` is
+        // `&self.file_entries`): `get_entries()` cloned every row just to
+        // answer a presence question. Non-content rows (header, git/session
+        // state, unknown) never consume a prefix slot, exactly as the old
+        // filter-then-skip did, and the first content row that is not the
+        // next expected prefix row ends the scan as user content.
+        let mut prefix = 0usize;
+        for entry in self.retained_entries() {
+            if !CONTENT_ENTRY_TYPES.contains(&entry_type(entry)) {
+                continue;
+            }
+            match prefix {
+                0 if matches!(entry, FileEntry::ModelChange { .. }) => prefix = 1,
+                1 if matches!(entry, FileEntry::ThinkingLevelChange { .. }) => prefix = 2,
+                2 if matches!(entry, FileEntry::ServiceTierChange { .. }) => prefix = 3,
+                _ => return true,
+            }
         }
-        if matches!(
-            content_entries.get(start),
-            Some(FileEntry::ThinkingLevelChange { .. })
-        ) {
-            start += 1;
-        }
-        if matches!(
-            content_entries.get(start),
-            Some(FileEntry::ServiceTierChange { .. })
-        ) {
-            start += 1;
-        }
-        content_entries.len() > start
+        false
     }
 
     /// Append a `git_state` row; returns the new entry id.

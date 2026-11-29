@@ -193,8 +193,13 @@ pub enum BranchParkScan {
 /// The park this branch ended on (TS `_restoreQuotaPark`'s scan): the
 /// newest `provider_quota_park` entry not followed by a
 /// `provider_quota_resume` entry, newest first.
-pub fn scan_quota_park_entries(entries: &[uh_types::session::FileEntry]) -> BranchParkScan {
-    for entry in entries.iter().rev() {
+///
+/// Takes borrowed entries so the active branch can be scanned without
+/// cloning its rows; `copied()` keeps each loop binding a plain
+/// `&FileEntry`, so the newest-first walk and its early exits are exactly
+/// the ones a `&[FileEntry]` caller used to get.
+pub fn scan_quota_park_entries(entries: &[&uh_types::session::FileEntry]) -> BranchParkScan {
+    for entry in entries.iter().rev().copied() {
         let uh_types::session::FileEntry::Custom { payload, .. } = entry else {
             continue;
         };
@@ -521,7 +526,8 @@ mod tests {
                 })),
             ),
         ];
-        match scan_quota_park_entries(&entries) {
+        let refs: Vec<&FileEntry> = entries.iter().collect();
+        match scan_quota_park_entries(&refs) {
             BranchParkScan::Park(park) => {
                 assert_eq!(park.park_count, 2);
                 assert_eq!(park.resume_at_ms, 1_789_516_800_000 + 3 * 3_600_000);
@@ -548,7 +554,8 @@ mod tests {
                 })),
             ),
         ];
-        assert_eq!(scan_quota_park_entries(&entries), BranchParkScan::Resumed);
+        let refs: Vec<&FileEntry> = entries.iter().collect();
+        assert_eq!(scan_quota_park_entries(&refs), BranchParkScan::Resumed);
     }
 
     #[test]
@@ -562,8 +569,9 @@ mod tests {
                 })),
             ),
         ];
-        assert_eq!(scan_quota_park_entries(&entries), BranchParkScan::None);
-        let empty: Vec<FileEntry> = Vec::new();
+        let refs: Vec<&FileEntry> = entries.iter().collect();
+        assert_eq!(scan_quota_park_entries(&refs), BranchParkScan::None);
+        let empty: Vec<&FileEntry> = Vec::new();
         assert_eq!(scan_quota_park_entries(&empty), BranchParkScan::None);
     }
 }
