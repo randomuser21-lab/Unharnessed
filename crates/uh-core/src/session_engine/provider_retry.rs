@@ -12,7 +12,7 @@
 
 use serde_json::Value;
 use uh_agent::abort::AbortSignal;
-use uh_agent::types::{AssistantMessage, StopReason};
+use uh_agent::types::{AssistantContent, AssistantMessage, StopReason};
 
 /// The shared retry policy (TS `ProviderRetryPolicy`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +155,27 @@ pub fn has_provider_stream_failure(message: &AssistantMessage) -> bool {
     !is_faux_provider_queue_exhausted(message) && provider_stream_failure_details(message).is_some()
 }
 
+/// Whether a failed turn already emitted model-visible output to the client.
+///
+/// A stream that produced text/thinking/tool blocks and then failed has
+/// already had those deltas rendered (and the output tokens billed). Re-issuing
+/// the whole turn would show the partial response a second time and bill the
+/// tokens twice, so the retry chains surface it instead of regenerating it.
+/// A bare error message (empty text placeholder, like the error fixtures)
+/// has emitted nothing and stays retryable.
+#[must_use]
+pub fn has_emitted_model_output(message: &AssistantMessage) -> bool {
+    message.content.iter().any(|content| match content {
+        AssistantContent::Text(text) => !text.text.trim().is_empty(),
+        AssistantContent::Thinking(thinking) => {
+            !thinking.thinking.trim().is_empty() || thinking.redacted == Some(true)
+        }
+        // A tool call is model-visible and may already have been executed:
+        // replaying it would duplicate the side effect.
+        AssistantContent::ToolCall(_) => true,
+    })
+}
+
 /// How many retries an auth failure gets before it is marked stale: another
 /// process sharing the login may be mid-refresh (an OAuth refresh revokes the
 /// access token the others hold), and the retries reread the stored login, so
@@ -223,6 +244,19 @@ pub fn retry_jitter_rand01() -> f64 {
     (x % 10_000) as f64 / 10_000.0
 }
 
+/// The server-requested wait when it exceeds the policy cap (0 disables it).
+fn exceeds_cap(retry_after_ms: Option<u64>, policy: &ProviderRetryPolicy) -> Option<u64> {
+    retry_after_ms.filter(|ms| policy.max_retry_delay_ms > 0 && *ms > policy.max_retry_delay_ms)
+}
+
+/// The exponential backoff for retry `attempt` (1-based), before any floor.
+fn exponential_delay(attempt: u32, policy: &ProviderRetryPolicy) -> u64 {
+    policy
+        .base_delay_ms
+        .saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1)))
+        .min(policy.max_delay_ms)
+}
+
 /// Delay before retry `attempt` (1-based), honoring a server-requested wait.
 #[must_use]
 pub fn provider_retry_delay(
@@ -230,16 +264,34 @@ pub fn provider_retry_delay(
     retry_after_ms: Option<u64>,
     policy: &ProviderRetryPolicy,
 ) -> ProviderRetryDelay {
-    if let Some(retry_after_ms) = retry_after_ms {
-        if policy.max_retry_delay_ms > 0 && retry_after_ms > policy.max_retry_delay_ms {
-            return ProviderRetryDelay::ExceedsCap { retry_after_ms };
-        }
+    if let Some(retry_after_ms) = exceeds_cap(retry_after_ms, policy) {
+        return ProviderRetryDelay::ExceedsCap { retry_after_ms };
     }
-    let exponential = policy
-        .base_delay_ms
-        .saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1)))
-        .min(policy.max_delay_ms);
-    let delay_ms = exponential
+    let delay_ms = exponential_delay(attempt, policy)
+        .max(retry_after_ms.unwrap_or(0))
+        .min(MAX_TIMER_DELAY_MS);
+    ProviderRetryDelay::Wait { delay_ms }
+}
+
+/// Jittered delay before retry `attempt` (1-based).
+///
+/// `Retry-After` is a FLOOR the server mandated, not a target to jitter: only
+/// the exponential backoff is jittered, then the server wait is re-applied with
+/// `max`. Jittering a 9000ms floor by -20% used to produce an actual 7200ms
+/// wait — retrying before the server's deadline and re-hitting a rate limit.
+/// The cap check stays before jitter, and the timer ceiling after the floor.
+#[must_use]
+pub fn provider_retry_delay_jittered(
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+    policy: &ProviderRetryPolicy,
+    rand01: f64,
+) -> ProviderRetryDelay {
+    if let Some(retry_after_ms) = exceeds_cap(retry_after_ms, policy) {
+        return ProviderRetryDelay::ExceedsCap { retry_after_ms };
+    }
+    let jittered = jittered_delay_ms(exponential_delay(attempt, policy), rand01);
+    let delay_ms = jittered
         .max(retry_after_ms.unwrap_or(0))
         .min(MAX_TIMER_DELAY_MS);
     ProviderRetryDelay::Wait { delay_ms }
@@ -299,15 +351,15 @@ where
         if is_permanent_provider_failure_kind(kind.as_deref(), retries_performed, status) {
             return Ok(message);
         }
-        let delay = provider_retry_delay(
+        let delay = provider_retry_delay_jittered(
             retries_performed + 1,
             provider_stream_failure_retry_after_ms(&message),
             policy,
+            retry_jitter_rand01(),
         );
         let ProviderRetryDelay::Wait { delay_ms } = delay else {
             return Ok(message);
         };
-        let delay_ms = jittered_delay_ms(delay_ms, retry_jitter_rand01());
         if !wait(std::time::Duration::from_millis(delay_ms)).await {
             return Ok(with_stop_reason_aborted(message));
         }
@@ -323,7 +375,9 @@ fn with_stop_reason_aborted(mut message: AssistantMessage) -> AssistantMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uh_agent::types::{AssistantContent, AssistantMessageDiagnostic, TextContent, Usage};
+    use uh_agent::types::{
+        AssistantContent, AssistantMessageDiagnostic, TextContent, ThinkingContent, ToolCall, Usage,
+    };
 
     fn error_message(
         kind: Option<&str>,
@@ -453,6 +507,57 @@ mod tests {
         assert_eq!(
             provider_retry_delay(1, Some(120_000), &uncapped),
             ProviderRetryDelay::Wait { delay_ms: 120_000 }
+        );
+    }
+
+    /// `Retry-After` is a floor, never a jitter target: the server's 9000ms
+    /// deadline must survive both ends of the ±20% band, while the exponential
+    /// backoff alone is jittered when no (or a smaller) floor is present.
+    #[test]
+    fn jitter_never_undercuts_the_server_retry_after_floor() {
+        let policy = DEFAULT_PROVIDER_RETRY_POLICY;
+        for rand01 in [0.0, 0.5, 1.0] {
+            assert_eq!(
+                provider_retry_delay_jittered(1, Some(9000), &policy, rand01),
+                ProviderRetryDelay::Wait { delay_ms: 9000 },
+                "floor undercut at rand01={rand01}"
+            );
+        }
+        // No floor: jitter the exponential (2000ms) as before.
+        assert_eq!(
+            provider_retry_delay_jittered(1, None, &policy, 0.0),
+            ProviderRetryDelay::Wait { delay_ms: 1600 }
+        );
+        assert_eq!(
+            provider_retry_delay_jittered(1, None, &policy, 1.0),
+            ProviderRetryDelay::Wait { delay_ms: 2400 }
+        );
+        // A smaller floor does not raise the jittered exponential to itself.
+        assert_eq!(
+            provider_retry_delay_jittered(1, Some(100), &policy, 0.0),
+            ProviderRetryDelay::Wait { delay_ms: 1600 }
+        );
+        // Cap rejection happens before any jitter; the timer ceiling after.
+        assert_eq!(
+            provider_retry_delay_jittered(1, Some(60001), &policy, 0.0),
+            ProviderRetryDelay::ExceedsCap {
+                retry_after_ms: 60001
+            }
+        );
+        let uncapped = ProviderRetryPolicy {
+            max_retry_delay_ms: 0,
+            ..policy
+        };
+        assert_eq!(
+            provider_retry_delay_jittered(
+                1,
+                Some(MAX_TIMER_DELAY_MS + 1),
+                &uncapped,
+                0.0
+            ),
+            ProviderRetryDelay::Wait {
+                delay_ms: MAX_TIMER_DELAY_MS
+            }
         );
     }
 
@@ -780,6 +885,48 @@ mod tests {
         assert_eq!(provider_stream_failure_retry_after_ms(&message), Some(120));
         let retry_after = provider_retry_delay(1, Some(120), &DEFAULT_PROVIDER_RETRY_POLICY);
         assert_eq!(retry_after, ProviderRetryDelay::Wait { delay_ms: 2000 });
+    }
+
+    /// A failed message that already streamed output must be surfaced, not
+    /// regenerated (doubled transcript + doubled output billing). Empty text
+    /// placeholders — what a failure with no emitted tokens carries — stay
+    /// retryable.
+    #[test]
+    fn emitted_output_is_detected_from_content_blocks() {
+        let bare = error_message(Some("server_error"), Some(500), None);
+        assert!(!has_emitted_model_output(&bare));
+
+        let mut partial = bare.clone();
+        partial.content = vec![AssistantContent::Text(TextContent {
+            text: "half a sentence".to_string(),
+            text_signature: None,
+        })];
+        assert!(has_emitted_model_output(&partial));
+
+        let mut thinking = bare.clone();
+        thinking.content = vec![AssistantContent::Thinking(ThinkingContent {
+            thinking: "reasoning trace".to_string(),
+            thinking_signature: None,
+            redacted: None,
+        })];
+        assert!(has_emitted_model_output(&thinking));
+
+        let mut redacted = bare.clone();
+        redacted.content = vec![AssistantContent::Thinking(ThinkingContent {
+            thinking: String::new(),
+            thinking_signature: Some("opaque".to_string()),
+            redacted: Some(true),
+        })];
+        assert!(has_emitted_model_output(&redacted));
+
+        let mut tool = bare;
+        tool.content = vec![AssistantContent::ToolCall(ToolCall {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::json!({}),
+            thought_signature: None,
+        })];
+        assert!(has_emitted_model_output(&tool));
     }
 
     /// The router's tool-use rejection (the dogfood incident text) is

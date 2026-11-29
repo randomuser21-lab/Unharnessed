@@ -20,11 +20,12 @@ use uh_agent::types::{AssistantMessage, StopReason};
 
 use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
-    has_provider_stream_failure, is_agent_lifecycle_failure, is_context_overflow_failure,
-    is_faux_provider_queue_exhausted, is_permanent_provider_failure_kind,
-    is_unsupported_tool_failure, jittered_delay_ms, provider_retry_delay,
-    provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
-    provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
+    has_emitted_model_output, has_provider_stream_failure, is_agent_lifecycle_failure,
+    is_context_overflow_failure, is_faux_provider_queue_exhausted,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure,
+    provider_retry_delay_jittered, provider_stream_failure_kind,
+    provider_stream_failure_retry_after_ms, provider_stream_failure_status, retry_jitter_rand01,
+    ProviderRetryDelay, ProviderRetryPolicy,
 };
 
 /// Why one `auto_retry_start` fired (the TS wire `reason` field).
@@ -126,6 +127,10 @@ where
             // `_isRetryableError`): the compact-and-retry recovery owns it.
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
+            // Partial output was already streamed/billed: regenerating the
+            // whole turn duplicates it in the transcript (and the usage).
+            // Surface the failed message instead of re-issuing the turn.
+            || has_emitted_model_output(&message)
             || is_permanent_provider_failure_kind(
                 provider_stream_failure_kind(&message).as_deref(),
                 retries_performed,
@@ -159,16 +164,17 @@ where
         // TS `_handleRetryableError` bumps the attempt counter before
         // deciding, so the exhaustion check compares past `max_retries`.
         retries_performed += 1;
-        let delay = provider_retry_delay(
+        // Jitter applies to the exponential backoff only; a server-requested
+        // Retry-After is a floor re-applied AFTER jitter so the retry never
+        // undercuts the server's deadline. The jittered value is both waited
+        // and reported, so the interactive countdown stays honest.
+        let delay = provider_retry_delay_jittered(
             retries_performed,
             provider_stream_failure_retry_after_ms(&message),
             policy,
+            retry_jitter_rand01(),
         );
         let delay_ms = match delay {
-            // Jittered (SANCTIONED DIVERGENCE, operator ruling 2026-09-23):
-            // the jittered value is both waited and reported, so the
-            // interactive countdown stays honest while a fleet of retried
-            // sessions spreads off the same exponential-ladder ticks.
             ProviderRetryDelay::Wait { delay_ms } => {
                 // TS routes the server-requested-wait arms to the bounded
                 // wait path BEFORE the quick-retry exhaustion check (the
@@ -186,7 +192,7 @@ where
                     .await?;
                     return Ok(message);
                 }
-                jittered_delay_ms(delay_ms, retry_jitter_rand01())
+                delay_ms
             }
             ProviderRetryDelay::ExceedsCap { retry_after_ms } => {
                 // The give-up sentence of this arm is the park's abort
@@ -783,6 +789,104 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(message.stop_reason, StopReason::Error);
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    /// A stream that emitted text and then failed is surfaced as-is: re-issuing
+    /// the whole turn would show the partial response twice and bill its output
+    /// tokens twice. A bare error (empty text) still enters the retry ladder.
+    #[tokio::test]
+    async fn partial_output_failure_is_surfaced_without_retrying() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let attempts_for_attempt = Arc::clone(&attempts);
+        let events_for_emit = Arc::clone(&events);
+        let message = run_turn_with_auto_retry(
+            &fast_policy(),
+            0,
+            None,
+            move || {
+                let attempts = Arc::clone(&attempts_for_attempt);
+                async move {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut partial = error_message(Some("server_error"), Some(500), None);
+                    partial.content = vec![AssistantContent::Text(TextContent {
+                        text: "half a sentence".to_string(),
+                        text_signature: None,
+                    })];
+                    Ok(partial)
+                }
+            },
+            move |event| {
+                let events = Arc::clone(&events_for_emit);
+                async move {
+                    events.lock().unwrap().push(event);
+                    Ok(())
+                }
+            },
+            |_| async { true },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[AutoRetryEvent::End {
+                success: false,
+                attempt: 0,
+                final_error: Some("provider down".to_string()),
+                restored_model: None,
+            }]
+        );
+    }
+
+    /// A server-requested wait within the cap is a floor: the 5ms exponential
+    /// jittered down to 4ms must still wait the server's full 40ms, and the
+    /// reported delay must match the waited one.
+    #[tokio::test]
+    async fn server_retry_after_floor_survives_jitter() {
+        let policy = ProviderRetryPolicy {
+            max_retry_delay_ms: 100,
+            ..fast_policy()
+        };
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waited = Arc::new(Mutex::new(Vec::new()));
+        let attempts_for_attempt = Arc::clone(&attempts);
+        let waited_for_wait = Arc::clone(&waited);
+        let message = run_turn_with_auto_retry(
+            &policy,
+            0,
+            None,
+            move || {
+                let attempts = Arc::clone(&attempts_for_attempt);
+                async move {
+                    let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if attempt == 1 {
+                        Ok(error_message(Some("rate_limit"), Some(429), Some(40)))
+                    } else {
+                        Ok(ok_message())
+                    }
+                }
+            },
+            |_| async { Ok(()) },
+            move |delay| {
+                let waited = Arc::clone(&waited_for_wait);
+                async move {
+                    waited.lock().unwrap().push(delay.as_millis() as u64);
+                    true
+                }
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        assert_eq!(
+            waited.lock().unwrap().as_slice(),
+            &[40],
+            "the server's floor must not be undercut by jitter"
+        );
     }
 
     #[tokio::test]
