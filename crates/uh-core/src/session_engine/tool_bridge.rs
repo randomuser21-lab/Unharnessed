@@ -292,7 +292,32 @@ impl AgentTool for ToolDefinitionBridge {
                 }
             });
             let f = definition.execute.clone();
-            let combined = f("batch", params, Some(abort), None).await?;
+            let executed = f("batch", params, Some(abort), None).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let combined = match executed {
+                Ok(combined) => combined,
+                Err(error) => {
+                    // A merged batch still stands for every call in it: log
+                    // each one as failed with its own id/params, just like the
+                    // single-call error path, before returning the error.
+                    if let Some(log) = &log {
+                        let message = format!("{error:#}");
+                        for (id, params) in calls {
+                            log.record(super::tool_usage_log::ToolUsageLog::entry(
+                                &definition.name,
+                                &session_id,
+                                &id,
+                                &params,
+                                duration_ms,
+                                false,
+                                Some(&message),
+                                "",
+                            ));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
             let text = combined
                 .content
                 .iter()
@@ -305,7 +330,6 @@ impl AgentTool for ToolDefinitionBridge {
                 .collect::<Vec<_>>()
                 .join("\n");
             let blocks = split_result_blocks(&text);
-            let duration_ms = started.elapsed().as_millis() as u64;
             let mut out = Vec::with_capacity(calls.len());
             for (index, (id, params)) in calls.into_iter().enumerate() {
                 let body = blocks
