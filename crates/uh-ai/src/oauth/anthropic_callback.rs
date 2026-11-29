@@ -377,10 +377,16 @@ fn percent_decode(value: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(byte);
-                index += 3;
-                continue;
+            // Decode the two following bytes as bytes: slicing the
+            // UTF-8 `str` there could split a multi-byte character
+            // and panic, so malformed escapes fall through to the
+            // literal byte instead.
+            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
             }
         }
         out.push(bytes[index]);
@@ -598,5 +604,38 @@ mod tests {
         // TS `URLSearchParams` keeps the bare key with an empty value
         // (`""` is falsy in the flow's missing-params check).
         assert_eq!(query_param("code&state=2", "code"), Some(String::new()));
+    }
+
+    /// The multi-byte regression: a `%` followed by bytes inside a
+    /// 2-byte (`%9\u{e9}`) or 3-byte (`%\u{20ac}`) code point used to
+    /// slice the UTF-8 string at a non-char boundary and panic. The
+    /// decoder works on bytes now, so those escapes fall through as
+    /// literals while valid escapes and valid UTF-8 decode as before.
+    #[test]
+    fn percent_decoding_never_splits_a_multibyte_character() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("\u{20ac}"), "\u{20ac}");
+        assert_eq!(percent_decode("%9\u{e9}"), "%9\u{e9}");
+        assert_eq!(percent_decode("%\u{20ac}"), "%\u{20ac}");
+        // Truncated / non-hex escapes stay literal (no panic).
+        assert_eq!(percent_decode("bad%2"), "bad%2");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    /// The same regression through the real request path: the old
+    /// slice panicked the handler task, dropping the connection (an
+    /// empty response). The callback now answers normally.
+    #[tokio::test]
+    async fn a_multibyte_percent_sequence_does_not_panic_the_handler() {
+        let (server, port) = live("the-state");
+        let response = request(port, "/callback?code=%\u{20ac}&state=the-state").await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert_eq!(
+            server.wait_for_code().await,
+            Some(CallbackCode {
+                code: "%\u{20ac}".to_string(),
+                state: "the-state".to_string(),
+            })
+        );
     }
 }
