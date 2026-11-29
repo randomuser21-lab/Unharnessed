@@ -50,12 +50,9 @@ The `unharnessed` binary and composition root.
   for it: it gets the same arguments without what chose the launch's
   (`--continue`, `--resume`, `--fork`; `--no-session` too for a saved
   one). `--resume` without a session starts on a new conversation, the UI
-  open on the saved ones. `UNHARNESSED_TUI_RECORD=<file>` records
-  the frames exchanged. The UI opens a server's port in the browser with
+  open on the saved ones. The UI opens a server's port in the browser with
   the command `BROWSER` names (its words, then the address), else as the
-  sign-ins do (`uh_core::platform::browser`). The hidden `--tui-replay <recording>` flag hands
-  its arguments to uh-tui (a recorded conversation on the screen, or drawn
-  into text with `--at`).
+  sign-ins do (`uh_core::platform::browser`).
 - **Packaged layout**: the binary plus `package.json`, `unharnessed-runtime/`
   and `skills/`, resolved from the executable's directory (a link to the
   binary is followed to it: `uh_types::platform::executable_dir`); the hidden

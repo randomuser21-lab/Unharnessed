@@ -13,4 +13,4 @@
 - Une seule branche `main`, un seul worktree. Supprimer chaque worktree après intégration de ses commits.
 - Ne pas committer de fichiers de rapport `.md` : les traces rejouables (commande + sortie) vont dans la conversation et l'historique git.
 - Surface livrée : terminal uniquement (TUI + ACP + MCP). Préserver `--model`, `--append-system-prompt`, `--session-dir` et `--continue`, utilisés par `mx`.
-- Le catalogue de modèles et la compatibilité avec les abonnements (Claude Code / Antigravity) sont conservés : ne pas les retirer.
+- Seule la compatibilité OpenAI-compatible est conservée (`openai-completions`) : les providers et les abonnements propriétaires (Claude Code, Antigravity, Codex, Copilot, Prime) sont retirés. Le catalogue de modèles est conservé.

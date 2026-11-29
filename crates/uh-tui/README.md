@@ -60,7 +60,7 @@ replays a recorded conversation on the same screen.
   (`available_commands_update`): `/compact` and `/goal`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
+  screen's own (`/new`, `/history`, `/model`, `/effort`,
   `/login`, `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
@@ -184,8 +184,6 @@ replays a recorded conversation on the same screen.
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
   another agent.
-  With `UNHARNESSED_TUI_RECORD=<file>` the frames exchanged are recorded,
-  in the format the replay plays.
 - **The providers** (`providers.rs`, `connect.rs`): their screen takes the
   conversation's place, over the agent's `_unharnessed/providers/*` methods. A new
   conversation that nothing can answer (no provider connected, and the
@@ -210,33 +208,6 @@ replays a recorded conversation on the same screen.
   round the buttons, Esc steps back (the form, the filter, then the
   conversation), a click on the screen's title leaves it. A key and what a
   sign-in was answered are left out of a recording.
-- **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
-  and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
-  `/settings` opens their screen in the conversation's place, a tab each.
-  *General*: compaction, retries, switching providers, usage limits,
-  images; a switch flips at Enter, Space or a click, a number is typed in
-  its unit in its row (seconds and hours are stored as the file's
-  milliseconds; emptied, the default is back and the key leaves the file),
-  a model is picked from a list under its row (the image model among those
-  that read images); a group's other settings dim while its switch is off.
-  *MCP*: the user's servers (the `mcpServers` setting, each with how it
-  stands, where it is and its switch; a form to add or change one, reached
-  by a URL with its sign-in or by a command with the variables it gets,
-  what the form does not show of an entry kept; removed once asked again),
-  the catalog's services signed in to, and the Marketplace, searched,
-  whose services are added by a token (written as dots, left out of a
-  recording) or by a sign-in, which runs on the providers' sign-in screen
-  and comes back. *Skills*: the skills the agent finds, the user's with a
-  switch, a form that makes one (its file is told), the folders added to
-  the ones it reads. *Instructions*: the groups of the
-  `modelInstructions` setting, each a list of models to check and a text;
-  the models of providers that are not connected stay in the file unseen.
-  A change is written at once and shows before the agent answers; refused,
-  why shows under its row. What the agent reads when it starts is told
-  from what its first answer said: "Restart agent" then starts another
-  agent on the conversation, the settings staying on the screen. The
-  arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
-  form: through its fields and buttons), Esc steps back.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
@@ -291,23 +262,6 @@ replays a recorded conversation on the same screen.
   are kept while it is in view, their count while it is not, so a long
   conversation costs a frame no more than a short one. The alternate
   screen, raw mode and the mouse are given back on exit and on a panic.
-- **The replay** (`unharnessed --tui-replay <recording>`): plays a
-  recording at the pace it happened. Letters go to the message box, so
-  the replay's keys are chords: `Ctrl+P` pauses, `Shift+←` `Shift+→` seek,
-  `Ctrl+R` restarts, `Ctrl+O` opens or closes the conversation's folds,
-  `Ctrl+K` closes or opens the panel (a click on it too), `Ctrl+C`,
-  `Ctrl+Q` or `Esc` leaves; `PgUp`
-  `PgDn` and the wheel scroll (`↑` `↓` too, from the message's first and
-  last rows; `Home` `End` while it is empty), a click opens or closes a
-  fold (`--speed`,
-  `--from`, `--paused`, `--open`, `--no-panel`). The screen shows none of
-  these keys. With `--at <seconds>[,...]` it prints the screen
-  at those moments instead, as text or with its colours (`--ansi`), at
-  `--size <columns>x<rows>`: no terminal needed. A recording is an ACP
-  trace (`scripts/unharnessed-tui-record.py` writes one from the real
-  binary, asking for the servers' last lines and the variables' values as
-  an open panel does; `recordings/demo.out` is one).
-
 ## Non-goals, for now
 
 On the providers' screen, a server of this machine (Ollama, LM Studio)
@@ -359,8 +313,6 @@ images.
   one), the session's folder, whether the launch was on a saved
   conversation or left it to choose, the launch's messages and images,
   where to record, and what opens an address in the browser.
-- `replay::run(args) -> i32`: the `--tui-replay` command, given what
-  followed the flag.
 
 Everything else is crate-private.
 
