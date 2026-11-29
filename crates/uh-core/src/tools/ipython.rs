@@ -614,7 +614,7 @@ async fn execute_shared_concurrent_cells(
         .collect::<Vec<_>>();
     let sources = serde_json::to_string(&encoded)?;
     let wrapper = format!(
-        r"import asyncio, ast, base64, contextvars, io, json, sys, traceback
+        r"import asyncio, ast, base64, contextvars, io, json, sys, time, traceback
 _uh_buf = contextvars.ContextVar('uh_buf_{token}', default=None)
 _uh_real = sys.stdout
 class _UHProxy:
@@ -631,6 +631,7 @@ class _UHProxy:
         return getattr(_uh_real, name)
 async def _uh_cell(i, src_b64, proxy):
     src = base64.b64decode(src_b64).decode('utf-8')
+    started = time.monotonic()
     buf = io.StringIO()
     mark = _uh_buf.set(buf)
     # A cell may rebind sys.stdout (e.g. `sys.stdout = open(path, 'w')`).
@@ -650,7 +651,8 @@ async def _uh_cell(i, src_b64, proxy):
     finally:
         sys.stdout = cell_stdout
         _uh_buf.reset(mark)
-    print('{token} ' + json.dumps({{'i': i, 'status': status, 'out': buf.getvalue()}}), file=_uh_real)
+    ms = int((time.monotonic() - started) * 1000)
+    print('{token} ' + json.dumps({{'i': i, 'status': status, 'ms': ms, 'out': buf.getvalue()}}), file=_uh_real)
 async def _uh_main():
     cells = {sources}
     previous = sys.stdout
@@ -672,7 +674,7 @@ await _uh_main()
         .unwrap_or_default()
         .to_string();
     let prefix = format!("{token} ");
-    let mut outcomes: HashMap<usize, (String, String)> = HashMap::new();
+    let mut outcomes: HashMap<usize, (String, String, u64)> = HashMap::new();
     // Raw fd writes (os.write, C extensions, inherited subprocess handles)
     // never carry a cell token. Surface them instead of silently dropping
     // them, like the single-cell path does with `[background output ...]`.
@@ -703,7 +705,8 @@ await _uh_main()
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        outcomes.insert(index as usize, (status, body));
+        let duration_ms = value.get("ms").and_then(Value::as_u64).unwrap_or(0);
+        outcomes.insert(index as usize, (status, body, duration_ms));
     }
     if let Some(stderr) = details.get("stderr").and_then(Value::as_str) {
         unattributed.push_str(stderr);
@@ -748,9 +751,13 @@ await _uh_main()
             )));
             continue;
         }
-        let (status, body) = outcomes
-            .remove(&index)
-            .unwrap_or_else(|| ("error".to_string(), "cell produced no result".to_string()));
+        let (status, body, duration_ms) = outcomes.remove(&index).unwrap_or_else(|| {
+            (
+                "error".to_string(),
+                "cell produced no result".to_string(),
+                0,
+            )
+        });
         any_error |= status == "error";
         let fence = fence_for(&body);
         let block = if body.is_empty() {
@@ -763,6 +770,7 @@ await _uh_main()
             "sourceIndex": source_index,
             "executionIndex": index,
             "status": status,
+            "durationMs": duration_ms,
         }));
     }
     any_error |= result.is_error;
@@ -821,9 +829,11 @@ async fn execute_isolated_batch(
     signal: Option<crate::tools::tool_definition::AbortSignal>,
     on_update: Option<OnUpdate>,
 ) -> anyhow::Result<ToolExecutionResult> {
-    // A synchronous barrier resolves before the batch; a background barrier
-    // resolves inside the detached task so the ack can stay immediate.
-    let waited = if background || wait_handles.is_empty() {
+    // Resolve the barrier ONCE, before any child starts. `wait_for` consumes
+    // handles (marks them consumed, withdraws their notices), so resolving it
+    // in every detached task made all but the first task fail with "is
+    // consumed" and lose their result.
+    let waited = if wait_handles.is_empty() {
         Vec::new()
     } else {
         options
@@ -849,6 +859,15 @@ async fn execute_isolated_batch(
     let seed = temp.path().join("seed");
     std::fs::create_dir_all(&seed)
         .map_err(|error| anyhow::anyhow!("cannot create seed dir: {error}"))?;
+    // `force_capture` starts the parent kernel via ensure() before snapshotting.
+    // A cold boot can take the full startup budget (90s), so warm it outside
+    // the short capture deadline; otherwise the very first background call of
+    // a session always fails with "namespace capture timed out".
+    options
+        .provisioner
+        .ensure(None, signal.clone())
+        .await
+        .map_err(|error| anyhow::anyhow!("namespace capture failed: {error}"))?;
     tokio::time::timeout(
         Duration::from_secs(15),
         options.provisioner.force_capture(seed.clone(), 15_000),
@@ -885,8 +904,9 @@ async fn execute_isolated_batch(
             let _ = std::fs::set_permissions(&output_root, std::fs::Permissions::from_mode(0o700));
         }
         let semaphore = Arc::clone(&options.jobs.semaphore);
-        let mut handles = Vec::new();
-        for (execution_index, _source_index, code, dir) in cells {
+        let total_sources = cells.len() + duplicates.len();
+        let mut ack_lines: HashMap<usize, String> = HashMap::new();
+        for (execution_index, source_index, code, dir) in cells {
             let jobs = Arc::clone(&options.jobs);
             let handle = options.jobs.next_handle();
             let cancel = tokio_util::sync::CancellationToken::new();
@@ -904,7 +924,12 @@ async fn execute_isolated_batch(
                 Arc::clone(&provisioner),
                 Some(output_path.clone()),
             );
-            handles.push(handle.clone());
+            let line = if wait_handles.is_empty() {
+                format!("[{handle}] started")
+            } else {
+                format!("[{handle}] queued (waiting on {})", wait_handles.join(", "))
+            };
+            ack_lines.insert(source_index, line);
 
             let stream_path = output_path.clone();
             let stream = Arc::new(move |update: ToolUpdate| {
@@ -934,24 +959,16 @@ async fn execute_isolated_batch(
             let handle_task = handle.clone();
             let temp = Arc::clone(&temp);
             let semaphore = Arc::clone(&semaphore);
-            let wait_handles = wait_handles.clone();
             let on_update = on_update.clone();
             let output_path_for_task = output_path.clone();
             let task = tokio::spawn(async move {
-                if !wait_handles.is_empty() {
-                    if let Err(error) = jobs_task
-                        .wait_for(
-                            &wait_handles,
-                            None,
-                            Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
-                        )
-                        .await
-                    {
-                        jobs_task.mark_lost(&handle_task, error);
-                        return;
-                    }
-                }
+                // The barrier was consumed once by the caller before the
+                // tasks were spawned; waiting again here would mark the
+                // handles `consumed` for every task after the first.
                 let Ok(permit) = semaphore.acquire_owned().await else {
+                    jobs_task.mark_lost(&handle_task, "cell semaphore closed".to_string());
+                    jobs_task.reap(&handle_task).await;
+                    drop(temp);
                     return;
                 };
                 jobs_task.mark_running(&handle_task);
@@ -989,8 +1006,41 @@ async fn execute_isolated_batch(
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
+                        // Streaming persisted stdout/stderr chunks already.
+                        // The trailing expression and the traceback never
+                        // ride that channel, so append them even when the
+                        // file is non-empty — otherwise a cell that prints
+                        // and then fails loses its traceback.
+                        let details = result.details.clone().unwrap_or_default();
+                        let mut final_text = String::new();
                         if std::fs::metadata(&output_path_for_task).map_or(0, |m| m.len()) == 0 {
-                            let _ = append_bounded(&output_path_for_task, text.as_bytes());
+                            final_text.push_str(&text);
+                        } else {
+                            if let Some(value) = details.get("result").and_then(Value::as_str) {
+                                final_text.push_str(value);
+                                final_text.push('\n');
+                            }
+                            if let Some(traceback) = details
+                                .get("error")
+                                .and_then(|error| error.get("traceback"))
+                                .and_then(Value::as_array)
+                            {
+                                for line in traceback.iter().filter_map(Value::as_str) {
+                                    final_text.push_str(line);
+                                    final_text.push('\n');
+                                }
+                            }
+                            if let Some(background) =
+                                details.get("backgroundOutput").and_then(Value::as_str)
+                            {
+                                final_text.push_str(background);
+                                if !background.ends_with('\n') {
+                                    final_text.push('\n');
+                                }
+                            }
+                        }
+                        if !final_text.is_empty() {
+                            let _ = append_bounded(&output_path_for_task, final_text.as_bytes());
                         }
                         let full = std::fs::read_to_string(&output_path_for_task)
                             .unwrap_or_else(|_| text.clone());
@@ -1030,6 +1080,10 @@ async fn execute_isolated_batch(
                     },
                 );
                 drop(permit);
+                // The job is settled: reap its child kernel and detach the
+                // task handle instead of keeping the process resident until
+                // session teardown.
+                jobs_task.reap(&handle_task).await;
                 drop(temp);
             });
             options.jobs.set_task(&handle, task);
@@ -1045,17 +1099,22 @@ async fn execute_isolated_batch(
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        for handle in handles {
-            let line = if wait_handles.is_empty() {
-                format!("[{handle}] started")
-            } else {
-                format!("[{handle}] queued (waiting on {})", wait_handles.join(", "))
-            };
-            text = if text.is_empty() {
-                line
-            } else {
-                format!("{text}\n{line}")
-            };
+        for (source_index, first) in duplicates {
+            ack_lines.insert(
+                source_index,
+                format!(
+                    "[{source_index}] status=skipped (doublon de [{first}], ignoré — effets de bord non rejoués)"
+                ),
+            );
+        }
+        for index in 1..=total_sources {
+            if let Some(line) = ack_lines.remove(&index) {
+                text = if text.is_empty() {
+                    line
+                } else {
+                    format!("{text}\n{line}")
+                };
+            }
         }
         return Ok(ToolExecutionResult {
             content: vec![ToolContentBlock::text(text)],
