@@ -215,9 +215,16 @@ async fn ensure_kernel_python_uncached(
                     }
                 }
             } else {
-                missing.push(
-                    "a current unharnessed-runtime with callable rlm.host_request".to_string(),
-                );
+                // Name the exact assertion that failed when the probe could
+                // read it: a caller-owned Python that merely lacks an import
+                // or has an old runtime otherwise gets a vague "missing a
+                // runtime" verdict and a long wait before anything surfaces.
+                let mut reason =
+                    "a current unharnessed-runtime with callable rlm.host_request".to_string();
+                if let Some(error) = probe.runtime_error.as_deref() {
+                    let _ = write!(reason, " ({error})");
+                }
+                missing.push(reason);
             }
             if missing.is_empty() {
                 return Ok(python);
