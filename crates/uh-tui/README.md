@@ -1,8 +1,7 @@
 # uh-tui
 
 The terminal UI: `unharnessed` in a terminal opens a session on the screen,
-over an agent process of its own. It also
-replays a recorded conversation on the same screen.
+over an agent process of its own.
 
 ## Scope
 
@@ -42,7 +41,7 @@ replays a recorded conversation on the same screen.
   Enter (the kitty keyboard protocol, asked of every terminal). A click in
   the message puts the caret there. A paste comes whole (bracketed paste),
   its line ends kept, cleaned like any text from outside. In a live session
-  Enter sends it; a replay sends nothing.
+  Enter sends it.
 - **The mentions** (`mention.rs`, `files.rs`): in
   a live session an `@` that starts a word opens the session's folder's
   files over the message box (the ones git does not ignore; outside a
@@ -60,7 +59,7 @@ replays a recorded conversation on the same screen.
   (`available_commands_update`): `/compact` and `/goal`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`,
+  screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
   `/login`, `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
@@ -120,8 +119,7 @@ replays a recorded conversation on the same screen.
   line clicked stays where it is and the line under the pointer comes up.
   On the panel, a click on a server opens its last lines, and a click on a
   variable the start of its value, as the kernel formats it
-  (`_unharnessed/kernel/preview`). A fold moves on the screen's own clock,
-  so it opens over a paused replay too.
+  (`_unharnessed/kernel/preview`). A fold moves on the screen's own clock.
 - **The panel's servers** (`kernel.rs`): in a live session a click on the `×` at a
   running server's row stops it (`_unharnessed/kernel/kill`): the row
   shows stopped at once, then leaves when the agent says it ended (and
@@ -139,8 +137,8 @@ replays a recorded conversation on the same screen.
   a goal that waits has `▶` there, which lets it go on (`/goal resume`);
   the `×` stops the turn and clears it (`/goal clear`), and one reached or
   failed just leaves the box, as it does with the next message. These
-  commands go as prompts the user did not write (marked so in the frame,
-  for the recording): they show no message, and go before the ones that
+  commands go as prompts the user did not write (marked so in the frame):
+  they show no message, and go before the ones that
   wait. Each change of the goal is a line of the conversation. A goal
   comes back with its conversation.
 - **What moves** (`motion.rs`): the streaming wave that brings the words in
@@ -207,7 +205,34 @@ replays a recorded conversation on the same screen.
   leaves, when none is chosen) or presses the form's button, Tab goes
   round the buttons, Esc steps back (the form, the filter, then the
   conversation), a click on the screen's title leaves it. A key and what a
-  sign-in was answered are left out of a recording.
+  sign-in was answered are never shown.
+- **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
+  and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
+  `/settings` opens their screen in the conversation's place, a tab each.
+  *General*: compaction, retries, switching providers, usage limits,
+  images; a switch flips at Enter, Space or a click, a number is typed in
+  its unit in its row (seconds and hours are stored as the file's
+  milliseconds; emptied, the default is back and the key leaves the file),
+  a model is picked from a list under its row (the image model among those
+  that read images); a group's other settings dim while its switch is off.
+  *MCP*: the user's servers (the `mcpServers` setting, each with how it
+  stands, where it is and its switch; a form to add or change one, reached
+  by a URL with its sign-in or by a command with the variables it gets,
+  what the form does not show of an entry kept; removed once asked again),
+  the catalog's services signed in to, and the Marketplace, searched,
+  whose services are added by a token (written as dots, left out of a
+  token entry) or by a sign-in, which runs on the providers' sign-in screen
+  and comes back. *Skills*: the skills the agent finds, the user's with a
+  switch, a form that makes one (its file is told), the folders added to
+  the ones it reads. *Instructions*: the groups of the
+  `modelInstructions` setting, each a list of models to check and a text;
+  the models of providers that are not connected stay in the file unseen.
+  A change is written at once and shows before the agent answers; refused,
+  why shows under its row. What the agent reads when it starts is told
+  from what its first answer said: "Restart agent" then starts another
+  agent on the conversation, the settings staying on the screen. The
+  arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
+  form: through its fields and buttons), Esc steps back.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
@@ -248,8 +273,7 @@ replays a recorded conversation on the same screen.
   not run leaves). A conversation that comes back shows settled: nothing of it
   moves in but the kernel's line, and its turns carry no time (how long
   they took was not kept).
-  A new agent is a new conversation (`initialize` starts it from nothing),
-  so a recording of several replays to the last.
+  A new agent is a new conversation (`initialize` starts it from nothing).
 - **Text** (`text.rs`, `markdown.rs`, `cell.rs`): one glyph per grapheme
   cluster with the cells it fills; whatever comes from outside is cleaned
   before it is drawn (no escape sequence, no control character reaches the
@@ -312,17 +336,15 @@ images.
   folder; and its arguments for another conversation, a new one or a saved
   one), the session's folder, whether the launch was on a saved
   conversation or left it to choose, the launch's messages and images,
-  where to record, and what opens an address in the browser.
+  and what opens an address in the browser.
 
 Everything else is crate-private.
 
 ## Depends on
 
 No other crate of the workspace: the agent is a process, started by its
-path. Verifiers, both on the real binary:
-`scripts/unharnessed-tui-e2e.py` (frames drawn without a terminal, and the
-replay in a pseudo-terminal read by a terminal emulator, its keys and its
-mouse) and `scripts/unharnessed-tui-live-e2e.py` (a live session in a
+path. Verifier, on the real binary:
+`scripts/unharnessed-tui-live-e2e.py` (a live session in a
 pseudo-terminal over its own agent, the faux provider answering and a real
 kernel running its cells; the providers' screen and the models' menu over
 the real providers, none of them reachable; a server stopped and a goal

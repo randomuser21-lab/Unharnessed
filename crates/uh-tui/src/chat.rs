@@ -32,14 +32,14 @@ use crate::text::clean;
 pub const STEER: &str = "_unharnessed/session/steer";
 /// What stops a command the agent left running (`crates/uh-daemon/src/acp/kernel.rs`).
 pub const KILL: &str = "_unharnessed/kernel/kill";
-/// Where a prompt says, for this screen and its recordings, that the user
-/// did not write it (a button sent it): it shows no message.
+/// Where a prompt says, for this screen, that the user did not write it
+/// (a button sent it): it shows no message.
 pub const QUIET: &str = "/_meta/unharnessedTui/quiet";
 /// Takes the conversation back to before a prompt, to send it again
 /// changed (`crates/uh-daemon/src/acp/rewind.rs`).
 pub const REWIND: &str = "_unharnessed/session/rewind";
-/// Where a prompt names its images, for this screen and its recordings:
-/// the agent takes their bytes only.
+/// Where a prompt names its images, for this screen: the agent takes their
+/// bytes only.
 const NAMES: &str = "/_meta/unharnessedTui/images";
 
 /// What a prompt the user did not write carries beside its blocks (`_meta`).

@@ -2,14 +2,15 @@
 """End-to-end checks of the path the terminal driver takes on the real debug
 binary: one full ACP prompt whose model calls the `ipython` tool, then a
 terminal relaunch with `--continue` and the same `--session-dir`, which must
-load that conversation instead of starting a new one.
+load that conversation instead of starting a new one (no second session file
+is written).
 
 usage: scripts/unharnessed-terminal-path-e2e.py <out-dir>
 
 The faux provider answers both parts; nothing reaches the network. Each part
 gets its own agent dir and HOME under <out-dir>, and the kernel venv is shared
-there. The first part writes <out-dir>/acp.out, the second the terminal's
-recordings and <out-dir>/tui.out. Exits non-zero when a check fails.
+there. The first part writes <out-dir>/acp.out, the second <out-dir>/tui.out.
+Exits non-zero when a check fails.
 """
 import json
 import os
@@ -145,15 +146,12 @@ def acp_part():
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 
-def terminal(env, work, sessions, args, record=None):
-    """`unharnessed ...` in a pseudo-terminal; the raw frames are kept."""
-    child_env = dict(env)
-    if record:
-        child_env["UNHARNESSED_TUI_RECORD"] = str(record)
+def terminal(env, work, sessions, args):
+    """`unharnessed ...` in a pseudo-terminal; its screen is kept."""
     pid, fd = os.forkpty()
     if pid == 0:
         os.chdir(work)
-        os.execve(BIN, [BIN, *args], child_env)
+        os.execve(BIN, [BIN, *args], env)
     import fcntl
     import struct
     import termios
@@ -202,15 +200,6 @@ def terminal(env, work, sessions, args, record=None):
     return wait_for, quit, shown
 
 
-def sent(record, method):
-    frames = []
-    for line in Path(record).read_text().splitlines():
-        parts = line.strip().split(" ", 2)
-        if len(parts) == 3 and parts[1] == ">":
-            frames.append(json.loads(parts[2]))
-    return [frame for frame in frames if frame.get("method") == method]
-
-
 def tui_part():
     _, env, work, sessions = sandbox("tui", SCRIPT)
     args = [FIRST, *[str(sessions) if a is None else a for a in FLAGS]]
@@ -222,15 +211,14 @@ def tui_part():
     saved = list(sessions.rglob("*.jsonl"))
     check("terminal: --session-dir holds the conversation", len(saved) == 1, saved)
 
-    record = OUT / "tui-resume.rec"
     resume = ["--continue", *[str(sessions) if a is None else a for a in FLAGS]]
-    wait_for, quit_, screen = terminal(env, work, sessions, resume, record=record)
+    wait_for, quit_, screen = terminal(env, work, sessions, resume)
     back = wait_for([FIRST, ANSWER])
-    check("terminal: --continue replays the conversation in the same --session-dir",
+    check("terminal: --continue brings the conversation back in the same --session-dir",
           back, screen()[-400:])
+    after = list(sessions.rglob("*.jsonl"))
     check("terminal: it loads that session, it does not start a new one",
-          len(sent(record, "session/load")) == 1 and sent(record, "session/new") == [],
-          [f["method"] for f in sent(record, "session/load") + sent(record, "session/new")])
+          len(after) == 1 and after == saved, after)
     check("terminal: the resumed TUI leaves cleanly", quit_() == 0)
 
 

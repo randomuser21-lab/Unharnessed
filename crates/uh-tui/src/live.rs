@@ -18,11 +18,9 @@
 //! taken as such; the clipboard's image, at Ctrl+V or at a Cmd+V the
 //! terminal pastes nothing for); one that takes an
 //! earlier message's place goes once the agent went back to before that
-//! one. The frames exchanged can be recorded, in the format `--tui-replay`
-//! plays.
+//! one.
 
-use std::fs::File;
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -69,12 +67,6 @@ const EXIT_QUIET: Duration = Duration::from_millis(1200);
 const GOAL_WAIT: f64 = 5.0;
 /// How many of the agent's last error lines are kept, to show if it stops.
 const SAID: usize = 20;
-/// The requests whose parameter of that name is a secret: recorded, it is left out.
-const SECRETS: [(&str, &str); 3] = [
-    ("_unharnessed/providers/set_api_key", "apiKey"),
-    ("_unharnessed/providers/login_answer", "answer"),
-    (settings::MCP_SET_TOKEN, "token"),
-];
 /// How long a letter of what the terminal writes at once waits for the
 /// next, and for how long it is held so: some terminals type the
 /// path of a file dropped on it, in pieces of 50 characters 5 ms apart.
@@ -113,8 +105,6 @@ pub struct Start {
     pub first: Option<String>,
     pub images: Vec<Image>,
     pub then: Vec<String>,
-    /// Where to record the frames exchanged.
-    pub record: Option<PathBuf>,
     /// Opens an address in the user's browser: a port a server of the
     /// agent's listens on.
     pub open: fn(&str),
@@ -180,7 +170,6 @@ struct Session {
     agent: Option<Agent>,
     stage: Stage,
     start: Start,
-    record: Option<BufWriter<File>>,
     /// The last request's id.
     asked: i64,
     clock: Instant,
@@ -245,11 +234,10 @@ impl Session {
         Duration::from_secs_f64((1.0 - frac).max(0.001))
     }
 
-    /// A frame to the agent: the conversation reads it, the recording keeps it.
+    /// A frame to the agent: the conversation reads it.
     fn out(&mut self, frame: &Value) {
         let now = self.now();
         self.chat.sent(now, frame);
-        self.keep(now, '>', frame);
         if let Some(agent) = &self.agent {
             agent.send(frame);
         }
@@ -265,30 +253,6 @@ impl Session {
 
     fn notify(&mut self, method: &str, params: &Value) {
         self.out(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
-    }
-
-    /// A line of the recording; a recording that cannot be written stops.
-    fn keep(&mut self, now: f64, arrow: char, frame: &Value) {
-        let Some(record) = &mut self.record else {
-            return;
-        };
-        let method = frame.get("method").and_then(Value::as_str);
-        let secret = SECRETS
-            .iter()
-            .find(|(secret, _)| Some(*secret) == method)
-            .map(|(_, param)| *param);
-        let line = match secret {
-            Some(param) if frame.pointer(&format!("/params/{param}")).is_some() => {
-                let mut frame = frame.clone();
-                frame["params"][param] = json!("<redacted>");
-                frame.to_string()
-            }
-            _ => frame.to_string(),
-        };
-        let written = writeln!(record, "{now:7.3} {arrow} {line}").and_then(|()| record.flush());
-        if written.is_err() {
-            self.record = None;
-        }
     }
 
     /// The first request: who the client is.
@@ -327,7 +291,6 @@ impl Session {
     /// A frame from the agent.
     fn frame(&mut self, frame: &Value) {
         let now = self.now();
-        self.keep(now, '<', frame);
         let answers = frame.get("id").and_then(Value::as_i64);
         match self.stage {
             Stage::Starting(id) if answers == Some(id) => {
@@ -1722,7 +1685,7 @@ impl Session {
                 }
             }
             Spot::Port(port) => (self.start.open)(&format!("http://localhost:{port}/")),
-            // The desk opens and closes the panel itself, in a replay too.
+            // The desk opens and closes the panel itself.
             Spot::Panel => self.desk.toggle_panel(),
             Spot::Play => self.resume_goal(),
             Spot::EndGoal => self.end_goal(),
@@ -1884,21 +1847,6 @@ impl Session {
     }
 }
 
-/// The recording's file, its first line written: the command.
-fn recording(start: &Start) -> io::Result<Option<BufWriter<File>>> {
-    let Some(path) = &start.record else {
-        return Ok(None);
-    };
-    let mut file = BufWriter::new(File::create(path)?);
-    // Without the launch's arguments: a key may be among them.
-    writeln!(
-        file,
-        "$ cd {} && unharnessed  # the terminal UI's frames with its agent",
-        start.cwd
-    )?;
-    Ok(Some(file))
-}
-
 /// The terminal read from a thread of its own, until `left` says the
 /// session is over: the session then waits for the terminal and for the
 /// agent at once.
@@ -1973,14 +1921,8 @@ fn at_once(keys: &mut Vec<Event>, home: Option<&Path>) -> Option<Event> {
 }
 
 /// Builds the session the live loop drives: the UI it was handed, the agent
-/// it started, and the recording it writes, all in the state `run` seeds.
-fn new_session(
-    start: Start,
-    record: Option<BufWriter<File>>,
-    agent: Agent,
-    tell: mpsc::Sender<Came>,
-    ui: Ui,
-) -> Session {
+/// it started, all in the state `run` seeds.
+fn new_session(start: Start, agent: Agent, tell: mpsc::Sender<Came>, ui: Ui) -> Session {
     Session {
         desk: Desk::new(ui),
         chat: Chat::default(),
@@ -1992,7 +1934,6 @@ fn new_session(
         commands: Arc::default(),
         edit: None,
         start,
-        record,
         asked: 0,
         clock: Instant::now(),
         stirred: 0.0,
@@ -2017,14 +1958,6 @@ pub fn run(start: Start) -> i32 {
         );
         return 1;
     }
-    let record = match recording(&start) {
-        Ok(record) => record,
-        Err(error) => {
-            let path = start.record.as_deref().unwrap_or_else(|| "".as_ref());
-            eprintln!("Error: cannot record to {}: {error}", path.display());
-            return 1;
-        }
-    };
     let (tell, comes) = mpsc::channel::<Came>();
     let agent = Agent::start(&start.launch, {
         let tell = tell.clone();
@@ -2061,7 +1994,7 @@ pub fn run(start: Start) -> i32 {
     for text in &start.then {
         ui.wait(Message::of(text));
     }
-    let mut session = new_session(start, record, agent, tell, ui);
+    let mut session = new_session(start, agent, tell, ui);
     session.begin();
     session.list();
     let played = session.play(&mut terminal, &comes);

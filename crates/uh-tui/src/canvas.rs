@@ -1,8 +1,6 @@
 //! The screen as the views paint it: a grid of cells in true colours. It
 //! goes to the terminal through ratatui's buffer (in the colours the
-//! terminal has), or to a file as text, for the checks.
-
-use std::fmt::Write as _;
+//! terminal has).
 
 use ratatui::buffer::Buffer;
 use ratatui::style::{Modifier, Style};
@@ -183,70 +181,5 @@ impl Canvas {
                 );
             }
         }
-    }
-
-    /// The screen as plain text, a line per row, without the spaces that end a row.
-    #[must_use]
-    pub fn text(&self) -> String {
-        let mut out = String::new();
-        for y in 0..self.height {
-            let mut row = String::new();
-            for x in 0..self.width {
-                let Some(at) = self.at(x, y) else { continue };
-                let cell = &self.cells[at];
-                if cell.tail {
-                    continue;
-                }
-                row.push(cell.ch);
-                if let Some(more) = &cell.more {
-                    row.push_str(more);
-                }
-            }
-            out.push_str(row.trim_end());
-            out.push('\n');
-        }
-        out
-    }
-
-    /// The screen as text with its colours (24-bit SGR), a line per row:
-    /// `cat` shows the frame in a terminal.
-    #[must_use]
-    pub fn ansi(&self) -> String {
-        let mut out = String::new();
-        for y in 0..self.height {
-            let mut style = None;
-            for x in 0..self.width {
-                let Some(at) = self.at(x, y) else { continue };
-                let cell = &self.cells[at];
-                if cell.tail {
-                    continue;
-                }
-                let next = (cell.fg, cell.bg, cell.marks);
-                if style != Some(next) {
-                    style = Some(next);
-                    let _ = write!(
-                        out,
-                        "\x1b[0;38;2;{};{};{};48;2;{};{};{}",
-                        cell.fg.0, cell.fg.1, cell.fg.2, cell.bg.0, cell.bg.1, cell.bg.2
-                    );
-                    for (on, code) in [
-                        (cell.marks.bold, ";1"),
-                        (cell.marks.italic, ";3"),
-                        (cell.marks.underline, ";4"),
-                    ] {
-                        if on {
-                            out.push_str(code);
-                        }
-                    }
-                    out.push('m');
-                }
-                out.push(cell.ch);
-                if let Some(more) = &cell.more {
-                    out.push_str(more);
-                }
-            }
-            out.push_str("\x1b[0m\n");
-        }
-        out
     }
 }

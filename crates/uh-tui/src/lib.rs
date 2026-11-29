@@ -8,8 +8,7 @@
 )]
 
 //! uh-tui: the terminal UI. A live session over a running agent, as its
-//! ACP client (`live`), and a recorded conversation replayed on the same
-//! screen (`unharnessed --tui-replay`).
+//! ACP client (`live`).
 
 pub mod agent;
 mod canvas;
@@ -33,13 +32,8 @@ mod models;
 mod motion;
 mod past;
 mod pick;
+mod prefs;
 mod providers;
-mod recording;
-pub mod replay;
-// The agent's effective settings are still read here: the chat and the
-// renderer consult them for images. Only the settings *screen* was removed;
-// some accessors of the shared data served that screen alone.
-#[allow(dead_code)]
 mod settings;
 mod slash;
 mod text;
