@@ -103,7 +103,9 @@ struct ExecBuffers {
 
 pub(crate) struct ActiveExecution {
     request_id: String,
-    code: String,
+    /// Shared with `last_cell_code` so the capped source is built once per
+    /// execution instead of being capped and copied twice.
+    code: Arc<str>,
     started: Instant,
     max_chars: usize,
     opts: ExecuteOptions,
@@ -347,8 +349,9 @@ struct Guarded {
     active_execution: Option<Arc<ActiveExecution>>,
     /// Source of the most recently started cell, retained after it finishes so
     /// rlm.run spawns from detached asyncio tasks (cell already idle) can
-    /// still attribute their spawning program.
-    last_cell_code: Option<String>,
+    /// still attribute their spawning program. Shares the capped allocation
+    /// with the in-flight execution's `code`.
+    last_cell_code: Option<Arc<str>>,
     ready_tx: Option<oneshot::Sender<anyhow::Result<i64>>>,
 }
 

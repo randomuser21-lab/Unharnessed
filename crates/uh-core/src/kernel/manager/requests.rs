@@ -32,7 +32,16 @@ pub(crate) fn append_truncated(
         return;
     }
     let remaining = max_chars - *chars;
-    let text_chars = text.chars().count();
+    // Counting every scalar in a large frame is expensive. ASCII text has one
+    // scalar per byte, so `len()` is already the exact count; for non-ASCII
+    // text (or frames that may cross the cap) a bounded count stops after
+    // `remaining + 1` scalars, which is enough to pick the same branch and
+    // yields the exact count whenever the whole frame fits.
+    let text_chars = if text.len() <= remaining && text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().take(remaining + 1).count()
+    };
     if text_chars <= remaining {
         buffer.push_str(text);
         *chars += text_chars;
@@ -204,9 +213,14 @@ impl ReplKernelManager {
             Request::Restore { .. } => (false, true),
             _ => (false, false),
         };
+        // Both retention readers cap the source again on attachment, so they
+        // can share this single capped allocation (an `Arc<str>` clone costs
+        // ~30 ns). The kernel wire still receives the unmodified full source
+        // through `Request::Execute`.
+        let capped_code = Arc::<str>::from(cap_cell_source(code));
         let execution = Arc::new(ActiveExecution {
             request_id: request_id.clone(),
-            code: cap_cell_source(code),
+            code: capped_code.clone(),
             started,
             max_chars,
             namespace_code,
@@ -256,7 +270,7 @@ impl ReplKernelManager {
         }
 
         if !execution.opts.internal {
-            lock(&self.inner.guarded).last_cell_code = Some(cap_cell_source(code));
+            lock(&self.inner.guarded).last_cell_code = Some(capped_code);
         }
 
         let mut line = match request.to_frame(&request_id) {
