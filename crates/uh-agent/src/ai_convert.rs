@@ -617,98 +617,110 @@ impl From<&ToolDefinition> for ai::Tool {
     }
 }
 
-/// Convert a wire stream event into the loop's event shape without any
-/// intermediate `serde_json::Value`. This is the per-token hot path.
+/// Convert an owned wire stream event into the loop's event shape without any
+/// intermediate `serde_json::Value`. This is the per-token hot path: every
+/// field — including the whole accumulating partial message and each delta —
+/// is moved out of `event`, so no copy of the partial is made here.
 #[must_use]
-pub fn stream_event_from_ai(event: &ai::AssistantMessageEvent) -> Option<AssistantMessageEvent> {
+pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<AssistantMessageEvent> {
     use crate::stream::AssistantMessageEvent as Out;
     use ai::AssistantMessageEvent as In;
-    let partial = |message: &ai::AssistantMessage| AssistantMessage::from(message.clone());
     Some(match event {
-        In::Start { partial: message } => Out::Start {
-            partial: partial(message),
+        In::Start { partial } => Out::Start {
+            partial: AssistantMessage::from(partial),
         },
         In::TextStart {
             content_index,
-            partial: message,
+            partial,
         } => Out::TextStart {
-            content_index: idx(*content_index),
-            partial: partial(message),
+            content_index: idx(content_index),
+            partial: AssistantMessage::from(partial),
         },
         In::TextDelta {
             content_index,
             delta,
-            partial: message,
+            partial,
         } => Out::TextDelta {
-            content_index: idx(*content_index),
-            delta: delta.clone(),
-            partial: partial(message),
+            content_index: idx(content_index),
+            delta,
+            partial: AssistantMessage::from(partial),
         },
         In::TextEnd {
             content_index,
             content,
-            partial: message,
+            partial,
         } => Out::TextEnd {
-            content_index: idx(*content_index),
-            content: content.clone(),
-            partial: partial(message),
+            content_index: idx(content_index),
+            content,
+            partial: AssistantMessage::from(partial),
         },
         In::ThinkingStart {
             content_index,
-            partial: message,
+            partial,
         } => Out::ThinkingStart {
-            content_index: idx(*content_index),
-            partial: partial(message),
+            content_index: idx(content_index),
+            partial: AssistantMessage::from(partial),
         },
         In::ThinkingDelta {
             content_index,
             delta,
-            partial: message,
+            partial,
         } => Out::ThinkingDelta {
-            content_index: idx(*content_index),
-            delta: delta.clone(),
-            partial: partial(message),
+            content_index: idx(content_index),
+            delta,
+            partial: AssistantMessage::from(partial),
         },
         In::ThinkingEnd {
             content_index,
-            partial: message,
+            partial,
             ..
         } => Out::ThinkingEnd {
-            content_index: idx(*content_index),
-            partial: partial(message),
+            content_index: idx(content_index),
+            partial: AssistantMessage::from(partial),
         },
         In::ToolcallStart {
             content_index,
-            partial: message,
+            partial,
         } => Out::ToolCallStart {
-            content_index: idx(*content_index),
-            partial: partial(message),
+            content_index: idx(content_index),
+            partial: AssistantMessage::from(partial),
         },
         In::ToolcallDelta {
             content_index,
             delta,
-            partial: message,
+            partial,
         } => Out::ToolCallDelta {
-            content_index: idx(*content_index),
-            delta: delta.clone(),
-            partial: partial(message),
+            content_index: idx(content_index),
+            delta,
+            partial: AssistantMessage::from(partial),
         },
         In::ToolcallEnd {
             content_index,
             tool_call,
-            partial: message,
+            partial,
         } => Out::ToolCallEnd {
-            content_index: idx(*content_index),
-            tool_call: tool_call.clone().into(),
-            partial: partial(message),
+            content_index: idx(content_index),
+            tool_call: tool_call.into(),
+            partial: AssistantMessage::from(partial),
         },
         In::Done { reason, message } => Out::Done {
-            reason: (*reason).into(),
-            message: partial(message),
+            reason: reason.into(),
+            message: AssistantMessage::from(message),
         },
         In::Error { reason, error } => Out::Error {
-            reason: (*reason).into(),
-            error: partial(error),
+            reason: reason.into(),
+            error: AssistantMessage::from(error),
         },
     })
+}
+
+/// Borrowed adapter for callers that only hold a wire event by reference
+/// (wire-shape tests and host-side inspection). The production stream pump
+/// uses [`stream_event_from_ai`] with the event it already owns, so this copy
+/// is never on the per-token path.
+#[must_use]
+pub fn stream_event_from_ai_ref(
+    event: &ai::AssistantMessageEvent,
+) -> Option<AssistantMessageEvent> {
+    stream_event_from_ai(event.clone())
 }

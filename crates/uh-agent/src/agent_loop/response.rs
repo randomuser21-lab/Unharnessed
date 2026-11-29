@@ -182,11 +182,19 @@ async fn stream_assistant_response_inner(
                 emit(AgentEvent::MessageStart { message }).await?;
             }
             event if event.is_delta() => {
-                let event = Arc::new(event);
-                if let Some(partial) = event_partial(&event) {
+                let mut event = event;
+                if let Some(partial) = event_partial_mut(&mut event) {
+                    // The stream handed us the event by value. Move its
+                    // accumulated partial into the snapshot listeners share;
+                    // the delta event keeps an identical copy (the wire
+                    // serializer reads it for `thinking_end`).
+                    let replacement = (*partial).clone();
+                    let original = std::mem::replace(partial, replacement);
+                    let message = Arc::new(AgentMessage::from(original));
+                    let event = Arc::new(event);
                     *partial_event = Some(Arc::clone(&event));
                     emit(AgentEvent::MessageUpdate {
-                        message: Arc::new(AgentMessage::from(partial.clone())),
+                        message,
                         assistant_message_event: event,
                     })
                     .await?;
@@ -250,6 +258,26 @@ async fn stream_assistant_response_inner(
 }
 
 fn event_partial(event: &crate::stream::AssistantMessageEvent) -> Option<&AssistantMessage> {
+    match event {
+        crate::stream::AssistantMessageEvent::Start { partial }
+        | crate::stream::AssistantMessageEvent::TextStart { partial, .. }
+        | crate::stream::AssistantMessageEvent::TextDelta { partial, .. }
+        | crate::stream::AssistantMessageEvent::TextEnd { partial, .. }
+        | crate::stream::AssistantMessageEvent::ThinkingStart { partial, .. }
+        | crate::stream::AssistantMessageEvent::ThinkingDelta { partial, .. }
+        | crate::stream::AssistantMessageEvent::ThinkingEnd { partial, .. }
+        | crate::stream::AssistantMessageEvent::ToolCallStart { partial, .. }
+        | crate::stream::AssistantMessageEvent::ToolCallDelta { partial, .. }
+        | crate::stream::AssistantMessageEvent::ToolCallEnd { partial, .. } => Some(partial),
+        _ => None,
+    }
+}
+
+/// Mutable twin of [`event_partial`], used to move an owned delta's partial
+/// into the shared `AgentMessage` snapshot.
+fn event_partial_mut(
+    event: &mut crate::stream::AssistantMessageEvent,
+) -> Option<&mut AssistantMessage> {
     match event {
         crate::stream::AssistantMessageEvent::Start { partial }
         | crate::stream::AssistantMessageEvent::TextStart { partial, .. }

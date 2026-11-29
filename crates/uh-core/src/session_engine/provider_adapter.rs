@@ -193,7 +193,9 @@ pub fn stream_once(
     let forwarder = tokio::spawn(async move {
         let mut stream = stream;
         while let Some(event) = stream.next_event().await {
-            if let Some(converted) = convert_stream_event(&event) {
+            // The provider produced `event` by value: move it into the loop
+            // conversion so the accumulating partial is never cloned here.
+            if let Some(converted) = convert_stream_event_owned(event) {
                 handle.push(converted);
             }
         }
@@ -255,6 +257,16 @@ pub fn agent_message_to_session(
 #[must_use]
 pub fn convert_stream_event(
     event: &uh_types::ai::AssistantMessageEvent,
+) -> Option<uh_agent::stream::AssistantMessageEvent> {
+    uh_agent::ai_convert::stream_event_from_ai_ref(event)
+}
+
+/// Owned form of [`convert_stream_event`] for the stream pump: the event
+/// arrives by value from `next_event`, so its partial and delta fields move
+/// straight into the loop types (no per-token copy).
+#[must_use]
+pub fn convert_stream_event_owned(
+    event: uh_types::ai::AssistantMessageEvent,
 ) -> Option<uh_agent::stream::AssistantMessageEvent> {
     uh_agent::ai_convert::stream_event_from_ai(event)
 }
