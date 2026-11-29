@@ -477,6 +477,40 @@ async fn kernel_teardown_with_live_handles_settles_the_callback_once() {
 }
 
 #[tokio::test]
+async fn host_can_inspect_and_stop_background_work() {
+    let Some(options) = test_options(None) else {
+        return;
+    };
+    let manager = started_manager(options).await;
+
+    let listed = tokio::time::timeout(Duration::from_secs(5), manager.task_activity("list", None))
+        .await
+        .expect("task_activity list must settle")
+        .expect("task_activity list must succeed");
+    assert!(
+        listed["background"].is_array(),
+        "list must carry the background rows: {listed}"
+    );
+    assert!(
+        manager.task_activity("nope", None).await.is_err(),
+        "unknown actions are rejected before reaching the kernel"
+    );
+
+    let stopped = tokio::time::timeout(Duration::from_secs(5), manager.task_activity("kill_all", None))
+        .await
+        .expect("task_activity kill_all must settle")
+        .expect("task_activity kill_all must succeed");
+    assert!(stopped["cancelled"].is_array());
+
+    let cell = execute(&manager, "1 + 1").await;
+    assert_eq!(cell.status, ExecuteStatus::Ok);
+    manager
+        .shutdown(KernelShutdownOptions::default())
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
 async fn graceful_shutdown_flushes_the_final_snapshot() {
     let dir = tempfile::tempdir().expect("tempdir");
     let Some(options) = test_options(Some(dir.path())) else {

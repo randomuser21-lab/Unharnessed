@@ -81,7 +81,7 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
                 if let Some(rest) = inner.strip_prefix("@:") {
                     let mut parts = rest.splitn(2, ':');
                     let start = parts.next().unwrap_or("0").parse::<usize>().unwrap_or(1);
-                    let start = start.saturating_sub1_or_zero();
+                    let start = start.saturating_sub(1);
                     let length = parts.next().and_then(|l| l.parse::<usize>().ok());
                     let slice: Vec<&str> = match length {
                         Some(length) => args
@@ -129,19 +129,6 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
         i += 1;
     }
     out
-}
-
-trait SaturatingSub1OrZero {
-    fn saturating_sub1_or_zero(self) -> usize;
-}
-impl SaturatingSub1OrZero for usize {
-    fn saturating_sub1_or_zero(self) -> usize {
-        if self == 0 {
-            0
-        } else {
-            self - 1
-        }
-    }
 }
 
 fn load_template_from_file(file_path: &Path, source_info: SourceInfo) -> Option<PromptTemplate> {

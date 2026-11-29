@@ -2870,6 +2870,60 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
                 dill.load(fh)
 
 
+
+class SnapshotCodecTagTest(unittest.TestCase):
+    """The optional cloudpickle fast path is tagged and round-trips."""
+
+    def setUp(self):
+        sys.path.insert(0, SRC)
+        self.addCleanup(sys.path.remove, SRC)
+        from rlm.repl import _snapshot_state
+
+        self.snapshot = _snapshot_state
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.path = os.path.join(self.dir, "kernel-state.dill")
+        self.manifest_path = os.path.join(self.dir, "kernel-state.json")
+
+    def _snap(self, ns):
+        return self.snapshot(
+            ns,
+            self.path,
+            self.manifest_path,
+            max_bytes=1 << 20,
+            max_variable_bytes=1 << 20,
+            prune_oversized=False,
+        )
+
+    def test_large_builtin_container_uses_tagged_cloudpickle_record(self):
+        try:
+            import cloudpickle
+        except ImportError:
+            self.skipTest("cloudpickle is an optional accelerator")
+        from rlm.repl import _SNAPSHOT_MAGIC, _read_snapshot_records
+
+        big = list(range(5_000))
+        result = self._snap({"big": big})
+        self.assertEqual(result["saved"], ["big"])
+        with open(self.path, "rb") as fh:
+            self.assertEqual(fh.read(len(_SNAPSHOT_MAGIC)), _SNAPSHOT_MAGIC)
+            records = _read_snapshot_records(fh, 1 << 20, 1 << 20)
+        blob = records["big"]
+        self.assertEqual(blob[:1], b"c", "large builtin containers use the fast codec tag")
+        self.assertEqual(cloudpickle.loads(blob[1:]), big)
+
+    def test_small_value_keeps_the_dill_codec_tag(self):
+        from rlm.repl import _SNAPSHOT_MAGIC, _read_snapshot_records
+
+        result = self._snap({"small": 42})
+        self.assertEqual(result["saved"], ["small"])
+        with open(self.path, "rb") as fh:
+            self.assertEqual(fh.read(len(_SNAPSHOT_MAGIC)), _SNAPSHOT_MAGIC)
+            records = _read_snapshot_records(fh, 1 << 20, 1 << 20)
+        self.assertEqual(records["small"][:1], b"d")
+
+
 class ErrorEventCapTest(unittest.TestCase):
     """The error event's traceback must fit one protocol frame in aggregate."""
 
