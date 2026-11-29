@@ -496,10 +496,13 @@ async fn host_can_inspect_and_stop_background_work() {
         "unknown actions are rejected before reaching the kernel"
     );
 
-    let stopped = tokio::time::timeout(Duration::from_secs(5), manager.task_activity("kill_all", None))
-        .await
-        .expect("task_activity kill_all must settle")
-        .expect("task_activity kill_all must succeed");
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.task_activity("kill_all", None),
+    )
+    .await
+    .expect("task_activity kill_all must settle")
+    .expect("task_activity kill_all must succeed");
     assert!(stopped["cancelled"].is_array());
 
     let cell = execute(&manager, "1 + 1").await;

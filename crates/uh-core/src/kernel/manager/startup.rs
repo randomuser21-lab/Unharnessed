@@ -194,7 +194,8 @@ impl Inner {
         // product's other settings; the runtime reads UH_CELL_*. A directly
         // set UH_CELL_CPU_BUDGET_S still wins (useful for diagnostics).
         if let Ok(budget) = std::env::var("UNHARNESSED_CELL_CPU_BUDGET_S") {
-            env.entry("UH_CELL_CPU_BUDGET_S".to_string()).or_insert(budget);
+            env.entry("UH_CELL_CPU_BUDGET_S".to_string())
+                .or_insert(budget);
         }
         let cwd = self.options.cwd.clone();
         let mut command = tokio::process::Command::new(&python);

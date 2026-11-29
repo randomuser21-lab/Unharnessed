@@ -735,11 +735,7 @@ impl ReplKernelManager {
     ///
     /// Returns an error when the kernel is not running, the action is
     /// unknown, `cancel` is missing its target, or the request fails.
-    pub async fn task_activity(
-        &self,
-        action: &str,
-        target: Option<&str>,
-    ) -> anyhow::Result<Value> {
+    pub async fn task_activity(&self, action: &str, target: Option<&str>) -> anyhow::Result<Value> {
         if !self.is_running() {
             return Err(anyhow!("Kernel is not running"));
         }
