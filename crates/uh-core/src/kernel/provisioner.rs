@@ -137,11 +137,88 @@ struct StartupFailure {
     duration_ms: u64,
 }
 
+/// A one-shot latch for the memoized startup, mirroring the manager's
+/// `MemoSlot`/`start_memo` (`manager/mod.rs`). Every `ensure()` caller awaits
+/// this latch before reading `manager` / `last_startup_failure`, so concurrent
+/// callers join one boot and see one settled result. An abort abandons only
+/// the wait; the boot keeps running for the other callers.
+struct StartupSlot {
+    settled: tokio::sync::watch::Sender<bool>,
+}
+
+impl StartupSlot {
+    fn new() -> Arc<Self> {
+        let (settled, _receiver) = tokio::sync::watch::channel(false);
+        Arc::new(Self { settled })
+    }
+
+    async fn wait_or_abort(
+        &self,
+        signal: Option<&AbortSignal>,
+        message: &str,
+    ) -> anyhow::Result<()> {
+        let mut receiver = self.settled.subscribe();
+        // `wait_for` checks the current value before waiting, so a caller
+        // arriving after `finish()` settles immediately (no lost wakeup).
+        let wait = async {
+            let _ = receiver.wait_for(|settled| *settled).await;
+        };
+        match signal {
+            None => {
+                wait.await;
+                Ok(())
+            }
+            Some(signal) => {
+                if signal.is_aborted() {
+                    return Err(anyhow!("{message}"));
+                }
+                tokio::select! {
+                    () = wait => Ok(()),
+                    () = signal.cancelled() => Err(anyhow!("{message}")),
+                }
+            }
+        }
+    }
+
+    fn finish(&self) {
+        // `true` stays visible to late subscribers; a repeated finish (e.g.
+        // from the unwind guard below) is harmless.
+        let _ = self.settled.send_replace(true);
+    }
+}
+
+/// Finishes the latch and releases the memo on *any* exit — including an
+/// unwind through a user callback — so joined `ensure()` callers can neither
+/// wait on a dead boot forever nor find a stale, permanently-latched memo.
+struct FinishStartupSlot {
+    inner: Arc<ProvisionerInner>,
+    slot: Arc<StartupSlot>,
+}
+
+impl Drop for FinishStartupSlot {
+    fn drop(&mut self) {
+        // Publish the settled state before releasing the memo: a caller that
+        // saw the memo while the boot was live cannot miss the wakeup.
+        self.slot.finish();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only evict our own memo — a stale boot must never clear a newer
+        // one, and `stop_kernel` may have taken this one in the meantime.
+        if matches!(state.startup.as_ref(), Some(current) if Arc::ptr_eq(current, &self.slot)) {
+            state.startup = None;
+        }
+    }
+}
+
 struct ProvisionerState {
     manager: Option<ReplKernelManager>,
-    /// The memoized startup: a task that settles by setting `manager`
-    /// (success) or clearing itself (failure).
-    startup: Option<tokio::task::JoinHandle<()>>,
+    /// The memoized startup: a one-shot latch that stays in place until
+    /// `run_startup` has published the manager (success) or the failure, so
+    /// concurrent callers join one boot instead of spawning duplicates.
+    startup: Option<Arc<StartupSlot>>,
     startup_listeners: Vec<KernelBootstrapProgressHandler>,
     last_startup_message: Option<String>,
     /// The most recent startup failure; surfaced by `ensure()` until a new
@@ -283,8 +360,9 @@ impl IpythonKernelProvisioner {
         }
         // The guard is strictly scoped to this decision block: a
         // conditionally-dropped non-Send MutexGuard would make ensure()
-        // non-Send.
-        let decision = {
+        // non-Send. Whoever installs the memo owns the boot task; everyone
+        // else joins it through the shared latch.
+        let (slot, owner) = {
             let mut state = self.lock_state();
             if state.disposed {
                 return Err(anyhow!("Kernel provisioner disposed"));
@@ -300,12 +378,17 @@ impl IpythonKernelProvisioner {
             if let Some(manager) = state.manager.clone() {
                 return Ok(manager);
             }
-            state.startup.is_some()
+            match state.startup.clone() {
+                // A boot is in flight: join the very same latch.
+                Some(existing) => (existing, false),
+                None => {
+                    let slot = StartupSlot::new();
+                    state.startup = Some(Arc::clone(&slot));
+                    (slot, true)
+                }
+            }
         };
-        if decision {
-            return self.settled_manager(signal).await;
-        }
-        {
+        if owner {
             let mut state = self.lock_state();
             if let Some(progress) = &on_progress {
                 if let Some(message) = state.last_startup_message.as_deref() {
@@ -313,20 +396,19 @@ impl IpythonKernelProvisioner {
                 }
                 state.startup_listeners.push(progress.clone());
             }
+            tokio::spawn(run_startup(
+                Arc::clone(&self.inner),
+                on_progress,
+                Arc::clone(&slot),
+            ));
         }
-        let task = tokio::spawn(run_startup(Arc::clone(&self.inner), on_progress));
-        self.lock_state().startup = Some(task);
-        let _ = self.wait_for_startup_task(signal.clone()).await;
+        // Every caller — owner included — awaits the same latch before
+        // reading the settled manager/failure. On abort we abandon only this
+        // wait; the boot keeps running for the other callers.
+        let _ = slot
+            .wait_or_abort(signal.as_ref(), "Kernel startup aborted")
+            .await;
         self.settled_manager(signal).await
-    }
-
-    /// After the memoized startup task handle: on abort the task keeps
-    /// running for other callers, mirroring the TS race-with-abort.
-    async fn wait_for_startup_task(&self, signal: Option<AbortSignal>) -> anyhow::Result<()> {
-        let Some(task) = self.lock_state().startup.take() else {
-            return Ok(());
-        };
-        race_startup(task, signal).await
     }
 
     /// After the memoized startup settles, return the manager it produced —
@@ -402,7 +484,10 @@ impl IpythonKernelProvisioner {
                 Some(manager)
             } else {
                 if let Some(startup) = startup {
-                    let _ = startup.await;
+                    // The memo is a latch now (not a JoinHandle): it settles
+                    // once `run_startup` has published the manager, which is
+                    // exactly the point at which this stop can take it.
+                    let _ = startup.wait_or_abort(None, "Kernel startup aborted").await;
                 }
                 inner
                     .state
@@ -460,12 +545,19 @@ fn emit_startup_progress(
     on_progress: Option<&KernelBootstrapProgressHandler>,
     message: &str,
 ) {
-    let mut state = inner
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.last_startup_message = Some(message.to_string());
-    for listener in &state.startup_listeners {
+    // Callbacks are arbitrary user code: clone the listeners and drop the
+    // non-reentrant state guard before invoking them (the same pattern as
+    // the change-listener wrapper), so a handler may re-enter the
+    // provisioner on this thread without self-deadlocking.
+    let listeners = {
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_startup_message = Some(message.to_string());
+        state.startup_listeners.clone()
+    };
+    for listener in listeners {
         listener(message);
     }
     if let Some(on_progress) = on_progress {
@@ -527,7 +619,14 @@ fn startup_failure_is_retryable(error: &anyhow::Error) -> bool {
 async fn run_startup(
     inner: Arc<ProvisionerInner>,
     on_progress: Option<KernelBootstrapProgressHandler>,
+    slot: Arc<StartupSlot>,
 ) {
+    // Scoped guard: settles the latch and releases the memo on every exit,
+    // normal or panicking. It drops after all state writes below.
+    let _finish_on_exit = FinishStartupSlot {
+        inner: Arc::clone(&inner),
+        slot: Arc::clone(&slot),
+    };
     let started = std::time::Instant::now();
     let budget = std::time::Duration::from_millis(resolve_startup_budget_ms());
     let mut remaining_retries = resolve_startup_retries();
@@ -569,7 +668,6 @@ async fn run_startup(
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.startup = None;
         state.startup_listeners.clear();
         state.last_startup_message = None;
         if let Err(error) = &outcome {
@@ -595,33 +693,17 @@ async fn run_startup(
                     drain_host_requests: true,
                 })
                 .await;
-            return;
-        }
-        let mut state = inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.last_startup_failure = None;
-        state.manager = Some(manager);
-    }
-}
-
-async fn race_startup(
-    task: tokio::task::JoinHandle<()>,
-    signal: Option<AbortSignal>,
-) -> anyhow::Result<()> {
-    match signal {
-        None => {
-            let _ = task.await;
-            Ok(())
-        }
-        Some(signal) => {
-            tokio::select! {
-                _ = task => Ok(()),
-                () = signal.cancelled() => Err(anyhow!("Kernel startup aborted")),
-            }
+        } else {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.last_startup_failure = None;
+            state.manager = Some(manager);
         }
     }
+    // `_finish_on_exit` now publishes the settled latch and evicts our memo
+    // (in that order) as this function returns.
 }
 
 /// Boot one kernel, restore the prior namespace, then run the runtime
@@ -721,7 +803,32 @@ async fn start_kernel(
         })
         .await
     };
-    if let Err(error) = boot.await {
+    let mut boot_future = Box::pin(boot);
+    let boot = tokio::select! {
+        result = &mut boot_future => result,
+        () = dispose_signal.cancelled() => {
+            // A terminal dispose during the ready handshake must tear the
+            // child down now, not ride out start()'s 30 s timeout. kill() is
+            // a no-op until the manager has wired the child, so wait for the
+            // child to become visible (or for the start attempt to settle on
+            // its own) before killing it — a child spawned *after* the kill
+            // could otherwise reach Running and outlive dispose.
+            tokio::select! {
+                _ = async {
+                    while manager.process_id().is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+                _ = &mut boot_future => {}
+            }
+            manager.kill();
+            Err(anyhow!("Kernel provisioner disposed during startup"))
+        }
+    };
+    // The pinned future borrowed `manager` (through `start()`); release it
+    // before the success path moves the manager out to its caller.
+    drop(boot_future);
+    if let Err(error) = boot {
         // Never leak the kernel process if startup fails after spawn — and
         // never surface the failure before the teardown (final snapshot flush
         // included) finished.
