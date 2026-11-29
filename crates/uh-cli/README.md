@@ -54,11 +54,9 @@ The `unharnessed` binary and composition root.
   and `skills/`, resolved from the executable's directory (a link to the
   binary is followed to it: `uh_types::platform::executable_dir`); the hidden
   `--unharnessed-bootstrap` flag pre-builds the kernel venv. Verifier:
-  `tests/packaged_layout_e2e.rs`. The terminal install is this layout:
-  `scripts/unharnessed-package.sh` archives it, `install.sh` at the
-  repository's root puts it in `~/.local/share/unharnessed/<version>/` behind
-  the link `~/.local/bin/unharnessed`. Verifier:
-  `scripts/unharnessed-install-e2e.py`.
+  `tests/packaged_layout_e2e.rs`. `scripts/unharnessed-package.sh` archives
+  this layout; the release attaches the archive and its SHA-256. There is no
+  installer: unpack the archive and run the binary from there.
 
 ## Non-goals
 

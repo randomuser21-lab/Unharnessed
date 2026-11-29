@@ -451,19 +451,12 @@ Dependencies go one way, from `uh-types` up to `uh-cli`. Each crate's README sta
 
 ## Install
 
-**Terminal** (macOS and Linux):
-
-```bash
-curl -fsSL https://unharnessed.dev/install.sh | sh
-```
-
-**Terminal** (Windows, in PowerShell):
-
-```powershell
-irm https://unharnessed.dev/install.ps1 | iex
-```
-
-[`install.sh`](install.sh) downloads the latest release's build for your machine, checks its SHA-256, puts it in `~/.local/share/unharnessed/<version>/`, links `~/.local/bin/unharnessed` to it and builds the kernel. Then `unharnessed`, in a project's folder, opens the terminal UI. The same command updates; `... | sh -s -- --version <v>` installs one release, `... | sh -s -- --uninstall` removes the agent and keeps `~/.unharnessed` (your conversations, keys and settings). It edits no shell file: when `~/.local/bin` is not on your `PATH`, it prints the line that adds it. On Windows, [`install.ps1`](install.ps1) does the same in `%LOCALAPPDATA%\unharnessed\<version>\`, points the junction `%LOCALAPPDATA%\unharnessed\current` to it and puts that on your user `PATH`; `& ([scriptblock]::Create((irm <url>))) -Uninstall` removes it.
+Download `unharnessed-<target>.tar.gz` from the latest release for your
+platform, check its `.sha256`, and unpack it. The archive contains
+`unharnessed/` with the binary, `unharnessed-runtime/`, `skills/`,
+`package.json` and `LICENSE`. Put that directory wherever you like and call
+the binary directly, or add it to your `PATH`. There is no installer and no
+state outside the archive except the agent dir described below.
 
 It needs [uv](https://docs.astral.sh/uv/) to build the kernel the first time:
 
@@ -495,5 +488,4 @@ Credentials live in `~/.unharnessed/models.json` (per provider) or in the provid
 - `scripts/unharnessed-terminal-path-e2e.py <dir>`: the path `mx` uses — a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - `uv run scripts/unharnessed-tui-live-e2e.py <dir>`: the live terminal UI in a pseudo-terminal, over its own agent with the faux provider and a real kernel, its providers' screen (a key saved and removed, a sign-in started, stopped and failing, nothing reachable), its message box (the `@` menu and the links of the files mentioned, the `/` menu of the commands, prompts and skills, a message sent into the running turn, the messages sent before), its model and effort menus, its saved conversations (a new one, one opened, one deleted, `--resume` alone), its kernel's panel (a server's port opened and the server stopped, the panel scrolled), a goal (paused, coming back with its conversation, resumed, ended), its settings (a switch, a number and a model written, the agent restarted; an MCP server added, changed, turned off, signed in to and removed; a Marketplace service added by a token; a skill made and turned off, a folder of skills added; groups of instructions per model), a sent message changed (the conversation gone back), and images (dropped, pasted, sent, refused). It writes what each session showed on the terminal under `<dir>`.
-- `uv run scripts/unharnessed-install-e2e.py <dir>`: the terminal install on the release binary (`cargo build --release -p uh-cli` first): the archive `scripts/unharnessed-package.sh` makes of it, then `install.sh` on machines of its own (a HOME under `<dir>`, a PATH of the installer's tools), the archives served over HTTP on this machine: installed under `sh`, `dash` and `bash`, updated, gone back, refused (an archive changed, cut short, of another version, of something else, a build that does not run, a file where the link goes, a script cut short), each platform's archive asked for, the kernel built with uv and said without, a session in the installed terminal UI, uninstalled.
-- A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows (installed on its runner by `install.sh`, or `install.ps1`), checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them. `unharnessed.dev/install.sh` and `unharnessed.dev/install.ps1` redirect to `install.sh` and `install.ps1` on `main`, which install the latest release.
+- A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.

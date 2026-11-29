@@ -1,8 +1,8 @@
 #!/bin/sh
-# Builds the archive install.sh installs: the terminal app for one platform.
+# Builds the release archive: the terminal app for one platform.
 #   scripts/unharnessed-package.sh [target] [out-dir]
 # `target` is one of: darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64
-# (default: this machine; Windows builds under Git Bash, for install.ps1); `out-dir` defaults to target/package/. The agent is built for it with
+# (default: this machine; Windows builds under Git Bash); `out-dir` defaults to target/package/. The agent is built for it with
 # cargo (a platform other than this machine's needs its Rust target and
 # linker), and archived with what it looks for beside itself:
 #   unharnessed/unharnessed            the agent (unharnessed.exe on Windows)
