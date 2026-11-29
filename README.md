@@ -209,6 +209,19 @@ await todo.list()          # items plus the current goal, if any
 
 Items carry an integer `id` and a status (`pending`, `in_progress`, `done`). Ids are never reused after `remove` or `clear`. A list is capped at 50 items of at most 500 characters each; invalid ids, types and statuses are rejected with an explicit error. No goal is required, and `goal.*` is unchanged — `todo.list()` simply reports the active goal alongside the items. The skill is pre-imported in the kernel like `goal`, so no tool schema reaches the model.
 
+### Task ledger
+
+A todo list says *what* remains; it does not say *why*. For decisions that would be expensive to re-derive, the model can keep a durable ledger in the same host-side store. A compaction summary is lossy by design — the ledger is not: it is spliced into the committed summary **verbatim**, and shown again on `--resume`, instead of being left to the summarizer's paraphrase.
+
+```python
+await ledger.decide("Use the v2 API — v1 fails above 8k tokens")
+await ledger.rule_out("JSON round-trip", "loses Decimal, see test_inventory.py:42")
+await ledger.exact("normalize_sku raises ValueError on an empty string")
+await ledger.list()
+```
+
+Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled_out`, `exact_string`, `open_question`, `artifact`) and verbatim `text`. Ids are never reused; at most 24 entries of 300 characters each. The ledger is written from the kernel like `todo`, survives compaction, `--resume` and a rewind to the current branch, and an explicit `/compact <instructions>` still takes precedence over its compaction guidance.
+
 ### Autonomous
 
 Autonomous mode replaces the model's judgement with **yours**: after each turn, the harness runs your gate commands, and the run ends only when they all pass or a limit is hit. A failing gate's output (up to 6,000 characters) is sent back as the next continuation.
@@ -485,6 +498,8 @@ Credentials come from `~/.unharnessed/auth.json` (written by the sign-ins) or th
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
 - `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
+- `scripts/unharnessed-ledger-e2e.py <dir>`: the ledger skill on the real binary — durable notes, validation errors and the entry cap, verbatim splicing into the compaction summary, then survival across `/compact` and `--resume` in a new process.
+- `scripts/unharnessed-ledger-real-e2e.py <dir>`: the same path against the **real configured model** (global `~/.unharnessed` model/provider, no faux provider): the model writes the notes, the real summarizer receives the ledger as guidance and the notes come back verbatim, then `--resume` in a new process. The global model config is copied into an isolated agent dir with a narrow `keepRecentTokens` so a short session can be summarised.
 - `scripts/unharnessed-terminal-path-e2e.py <dir>`: the path `mx` uses — a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - `uv run scripts/unharnessed-tui-e2e.py <dir>`: the terminal UI on a recorded conversation: frames drawn without a terminal, and the replay in a pseudo-terminal. `unharnessed --tui-replay crates/uh-tui/recordings/demo.out` plays it; `scripts/unharnessed-tui-record.py <dir>` records another.

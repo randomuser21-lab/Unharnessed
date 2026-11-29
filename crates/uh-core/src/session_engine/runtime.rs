@@ -9,11 +9,13 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
+use crate::ledger::LedgerDriver;
 use crate::session::manager::SessionManager;
 use crate::todos::TodoDriver;
 
 use super::goal_driver::GoalDriver;
 use super::host_requests::handle_goal_host_request;
+use super::ledger_host_requests::handle_ledger_host_request;
 use super::todo_host_requests::handle_todo_host_request;
 
 /// The host-side purge of queued goal-context turns (TS
@@ -28,6 +30,8 @@ pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
     /// The host-side todo list, rehydrated from the session on every build.
     todo_driver: Arc<Mutex<TodoDriver>>,
+    /// The host-side task ledger, rehydrated from the session on every build.
+    ledger_driver: Arc<Mutex<LedgerDriver>>,
     /// Invoked after a kernel `goal.complete` or `goal.block` settles the goal (TS
     /// `_completeGoalFromHost` -> `_clearQueuedGoalContexts`); `None` when
     /// the embedding owns no queued goal contexts.
@@ -41,6 +45,7 @@ impl SessionRuntime {
         Self {
             goal_driver: Arc::new(Mutex::new(GoalDriver::load_persisted(session))),
             todo_driver: Arc::new(Mutex::new(TodoDriver::load_persisted(session))),
+            ledger_driver: Arc::new(Mutex::new(LedgerDriver::load_persisted(session))),
             goal_complete_purge: None,
         }
     }
@@ -59,6 +64,11 @@ impl SessionRuntime {
     #[must_use]
     pub fn todo_driver(&self) -> &Arc<Mutex<TodoDriver>> {
         &self.todo_driver
+    }
+
+    #[must_use]
+    pub fn ledger_driver(&self) -> &Arc<Mutex<LedgerDriver>> {
+        &self.ledger_driver
     }
 
     /// Register the `goal.*` handlers onto a handler map.
@@ -141,6 +151,30 @@ impl SessionRuntime {
                             &payload.data,
                             &mut todo,
                             &goal,
+                            &mut session,
+                        )?;
+                        host_ok(&response)
+                    })
+                }),
+            );
+        }
+        // One driver and one session lock per ledger request, so a
+        // read-modify-write is atomic with respect to other ledger requests.
+        for request_type in ["ledger.list", "ledger.add", "ledger.remove", "ledger.clear"] {
+            let ledger = self.ledger_driver.clone();
+            let session = session.clone();
+            handlers.register(
+                request_type,
+                host_handler(move |payload| {
+                    let ledger = ledger.clone();
+                    let session = session.clone();
+                    Box::pin(async move {
+                        let mut ledger = ledger.lock().await;
+                        let mut session = session.lock().await;
+                        let response = handle_ledger_host_request(
+                            request_type,
+                            &payload.data,
+                            &mut ledger,
                             &mut session,
                         )?;
                         host_ok(&response)

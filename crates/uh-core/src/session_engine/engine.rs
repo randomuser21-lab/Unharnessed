@@ -113,6 +113,9 @@ pub struct SessionEngine {
     /// The same shared todo driver the kernel `todo.*` handlers reach, so
     /// rewinds can adopt the plan of the branch they switch to.
     pub todo_driver: std::sync::Arc<tokio::sync::Mutex<crate::todos::TodoDriver>>,
+    /// The same shared task-ledger driver the kernel `ledger.*` handlers
+    /// reach, so rewinds and compaction guidance observe one state.
+    pub ledger_driver: std::sync::Arc<tokio::sync::Mutex<crate::ledger::LedgerDriver>>,
     /// The embedding's queued-goal-context purge (TS
     /// `_clearQueuedGoalContexts`): the session-command surfaces
     /// (`/goal` pause/clear/start) and the kernel's `goal.complete`
@@ -653,6 +656,16 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // boots (a lazy first-call start) push straight into the live
     // session's queue.
     session.adopt_next_turn_rows(boot_notice_rows);
+    // A durable ledger survives the process that wrote it. Show it before
+    // the first turn of a reopened session, so the model doesn't discover
+    // the notes a turn late. This goes straight into the session's queue:
+    // the kernel-state notice fires only when a snapshot was revived, and
+    // a ledger can be restored without one.
+    if let Some(ledger) = wiring.session.lock().await.active_ledger_state() {
+        if let Some(row) = crate::ledger::restored_notice(&ledger) {
+            session.queue_next_turn_row(row);
+        }
+    }
 
     // Bind the model facts `model.info` reports.
     turn_boundary.bind(super::turn_boundary::TurnBoundaryRuntime { model_info });
@@ -662,6 +675,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         goal_driver.lock().await.set_max_continuations(max);
     }
     let todo_driver = wiring.runtime.todo_driver().clone();
+    let ledger_driver = wiring.runtime.ledger_driver().clone();
     Ok(SessionEngine {
         session,
         skills: resources.skills,
@@ -672,6 +686,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         system_prompt,
         goal_driver,
         todo_driver,
+        ledger_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
         turn_boundary,
@@ -772,8 +787,10 @@ impl SessionEngine {
     /// Returns an error when the full history cannot be read, or when
     /// `entry_id` is not on the current branch.
     pub async fn rewind_to(&self, entry_id: &str) -> anyhow::Result<()> {
-        // The driver-first lock order the goal arms use, with todo ahead of
-        // goal to match the host-handler lock order (todo -> goal -> session).
+        // The driver-first lock order the goal arms use, with ledger and todo
+        // ahead of goal to match the host-handler lock order (ledger/todo ->
+        // goal -> session).
+        let mut ledger = self.ledger_driver.lock().await;
         let mut todo = self.todo_driver.lock().await;
         let mut driver = self.goal_driver.lock().await;
         self.session.rewind_to(entry_id).await?;
@@ -781,6 +798,7 @@ impl SessionEngine {
         let session = persistence.lock().await;
         driver.reload_from_branch(&session);
         todo.reload_from_branch(&session);
+        ledger.reload_from_branch(&session);
         Ok(())
     }
 

@@ -295,10 +295,24 @@ impl AgentSession {
         api_key: Option<String>,
         abort: Option<&uh_agent::abort::AbortSignal>,
     ) -> anyhow::Result<CompactOutcome> {
+        // An explicit `/compact <focus>` wins. Otherwise the durable task
+        // ledger becomes the summarizer's guidance: decisions, ruled-out
+        // approaches and exact strings the model wrote from tool evidence
+        // are authoritative and must not be paraphrased away.
+        let ledger_instructions = if custom_instructions.is_none() {
+            let session = self.session.lock().await;
+            session
+                .active_ledger_state()
+                .as_ref()
+                .and_then(crate::ledger::compaction_instructions)
+        } else {
+            None
+        };
+        let instructions = custom_instructions.or(ledger_instructions.as_deref());
         compaction_trace::trace(
             "compact.enter",
             &serde_json::json!({
-                "customInstructions": custom_instructions.is_some(),
+                "customInstructions": instructions.is_some(),
             }),
         );
         let mut outcome = {
@@ -313,7 +327,7 @@ impl AgentSession {
                 crate::session_engine::compact_session::CompactOptions {
                     model: model.clone(),
                     api_key,
-                    custom_instructions,
+                    custom_instructions: instructions,
                     settings: self.compaction_settings(),
                     abort,
                     auxiliary: self.auxiliary_model.as_ref(),
