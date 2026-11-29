@@ -47,9 +47,23 @@ impl ToolUsageLog {
         else {
             return;
         };
-        if let Ok(line) = serde_json::to_string(&entry) {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.write_all(b"\n");
+        let Ok(line) = serde_json::to_string(&entry) else {
+            return;
+        };
+        // One record = one atomic append. Two `write_all` calls (line, then
+        // newline) let a second process interleave its own record between them,
+        // producing lines with two concatenated JSON objects. The in-process
+        // Mutex above only serializes threads of this process, so hold an
+        // exclusive OS file lock as well for the many-agents case.
+        if file.lock().is_err() {
+            return;
+        }
+        let mut buf = line;
+        buf.push('\n');
+        let written = file.write_all(buf.as_bytes());
+        let _ = file.unlock();
+        if let Err(error) = written {
+            tracing::warn!(?error, "could not append tool usage log entry");
         }
     }
 
