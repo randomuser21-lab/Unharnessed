@@ -81,7 +81,23 @@ fn code_from_params(params: &serde_json::Value) -> String {
 fn split_result_blocks(text: &str) -> Vec<(usize, String)> {
     let mut positions = Vec::new();
     let mut offset = 0usize;
+    let mut fence: Option<String> = None;
     for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(marker) = &fence {
+            // Cell bodies are fenced with a run longer than any backtick run
+            // they contain, so only the exact marker closes the block.
+            if trimmed == marker {
+                fence = None;
+            }
+            offset += line.len();
+            continue;
+        }
+        if trimmed.len() >= 2 && trimmed.bytes().all(|byte| byte == b'`') {
+            fence = Some(trimmed.to_string());
+            offset += line.len();
+            continue;
+        }
         let trimmed = line.trim_start();
         if let Some(stripped) = trimmed.strip_prefix('[') {
             if let Some(end) = stripped.find("] status=") {
@@ -105,6 +121,64 @@ fn split_result_blocks(text: &str) -> Vec<(usize, String)> {
         .into_iter()
         .zip(ends)
         .map(|((number, start, _), end)| (number, text[start..end].trim_end().to_string()))
+        .collect()
+}
+
+/// Calls sharing one merged engine request: `(background, wait_for)` plus the
+/// original position, id and parameters of each call.
+type BatchGroup = ((bool, Vec<String>), Vec<(usize, String, serde_json::Value)>);
+
+/// Per-call execution options for the merged ipython request.
+fn batch_mode(params: &serde_json::Value) -> (bool, Vec<String>) {
+    let background = params
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let wait_for = params
+        .get("wait_for")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (background, wait_for)
+}
+
+fn cell_status(details: Option<&serde_json::Value>, source_index: usize) -> Option<String> {
+    let cells = details?.get("cells")?.as_array()?;
+    cells
+        .iter()
+        .find(|cell| {
+            cell.get("sourceIndex").and_then(serde_json::Value::as_u64) == Some(source_index as u64)
+        })?
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn cell_duration_ms(details: Option<&serde_json::Value>, source_index: usize) -> Option<u64> {
+    let cells = details?.get("cells")?.as_array()?;
+    cells
+        .iter()
+        .find(|cell| {
+            cell.get("sourceIndex").and_then(serde_json::Value::as_u64) == Some(source_index as u64)
+        })?
+        .get("durationMs")
+        .and_then(serde_json::Value::as_u64)
+}
+
+/// Detached-cell acknowledgements emitted by the background branch.
+fn background_ack_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("[bg:") && (line.contains("] started") || line.contains("] queued"))
+        })
+        .map(str::to_string)
         .collect()
 }
 
@@ -275,96 +349,174 @@ impl AgentTool for ToolDefinitionBridge {
         let log = self.log.clone();
         let session_id = self.session_id.clone();
         Box::pin(async move {
-            let started = Instant::now();
-            let codes = calls
-                .iter()
-                .map(|(_, params)| code_from_params(params))
-                .collect::<Vec<_>>();
-            let params = serde_json::json!({ "code": codes });
-            let abort = crate::tools::tool_definition::AbortSignal::new();
-            let settled = crate::tools::tool_definition::AbortSignal::new();
-            let _settled_guard = settled.clone().drop_guard();
-            let relay_abort = abort.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    () = signal.aborted() => relay_abort.cancel(),
-                    () = settled.cancelled() => {}
+            let total = calls.len();
+            // Calls with different execution modes cannot share one request:
+            // `background`/`wait_for` used to be dropped by the merge, so a
+            // detached call silently ran in the foreground. Group by mode and
+            // pass each group's own options to the engine.
+            let mut groups: Vec<BatchGroup> = Vec::new();
+            for (index, (id, params)) in calls.into_iter().enumerate() {
+                let mode = batch_mode(&params);
+                if let Some(group) = groups.iter_mut().find(|(candidate, _)| *candidate == mode) {
+                    group.1.push((index, id, params));
+                } else {
+                    groups.push((mode, vec![(index, id, params)]));
                 }
-            });
+            }
+            let mut results: Vec<Option<(String, AgentToolResult)>> =
+                (0..total).map(|_| None).collect();
             let f = definition.execute.clone();
-            let executed = f("batch", params, Some(abort), None).await;
-            let duration_ms = started.elapsed().as_millis() as u64;
-            let combined = match executed {
-                Ok(combined) => combined,
-                Err(error) => {
-                    // A merged batch still stands for every call in it: log
-                    // each one as failed with its own id/params, just like the
-                    // single-call error path, before returning the error.
-                    if let Some(log) = &log {
-                        let message = format!("{error:#}");
-                        for (id, params) in calls {
-                            log.record(super::tool_usage_log::ToolUsageLog::entry(
-                                &definition.name,
-                                &session_id,
-                                &id,
-                                &params,
-                                duration_ms,
-                                false,
-                                Some(&message),
-                                "",
-                            ));
+            for ((background, wait_for), group) in groups {
+                let codes = group
+                    .iter()
+                    .map(|(_, _, params)| code_from_params(params))
+                    .collect::<Vec<_>>();
+                let params = serde_json::json!({
+                    "code": codes,
+                    "background": background,
+                    "wait_for": wait_for,
+                });
+                let abort = crate::tools::tool_definition::AbortSignal::new();
+                let settled = crate::tools::tool_definition::AbortSignal::new();
+                let _settled_guard = settled.clone().drop_guard();
+                let relay_abort = abort.clone();
+                let signal = signal.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = signal.aborted() => relay_abort.cancel(),
+                        () = settled.cancelled() => {}
+                    }
+                });
+                let combined = match f("batch", params, Some(abort), None).await {
+                    Ok(combined) => combined,
+                    Err(error) => {
+                        // A merged request still stands for every call in it:
+                        // log each one as failed with its own id/params.
+                        if let Some(log) = &log {
+                            let message = format!("{error:#}");
+                            for (_, id, params) in group {
+                                // No per-cell timing survives a failed merged
+                                // request; never present the batch wall time
+                                // as if it belonged to each call.
+                                log.record(super::tool_usage_log::ToolUsageLog::entry(
+                                    &definition.name,
+                                    &session_id,
+                                    &id,
+                                    &params,
+                                    0,
+                                    false,
+                                    Some(&message),
+                                    "",
+                                ));
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                let text = combined
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        crate::tools::tool_definition::ToolContentBlock::Text { text } => {
+                            Some(text.clone())
+                        }
+                        crate::tools::tool_definition::ToolContentBlock::Image { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let blocks = split_result_blocks(&text);
+                let skipped = blocks
+                    .iter()
+                    .filter(|(_, body)| body.contains("status=skipped"))
+                    .map(|(number, _)| *number)
+                    .collect::<Vec<_>>();
+                let mut acks = background_ack_lines(&text).into_iter();
+                let group_len = group.len();
+                for (local_index, (global_index, id, params)) in group.into_iter().enumerate() {
+                    let local = local_index + 1;
+                    let body = blocks
+                        .iter()
+                        .find(|(number, _)| *number == local)
+                        .map(|(_, body)| body.clone())
+                        .or_else(|| {
+                            if background && !skipped.contains(&local) {
+                                acks.next()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            // A single foreground cell is executed directly by
+                            // the engine and emits no `[n] status=` block: its
+                            // whole output belongs to that one call.
+                            if group_len == 1 && blocks.is_empty() {
+                                text.trim().to_string()
+                            } else {
+                                "parallel cell produced no output".to_string()
+                            }
+                        });
+                    // A failed cell must not mark every other call in the
+                    // batch as failed: consult this call's own cell status.
+                    let status = cell_status(combined.details.as_ref(), local);
+                    let is_error = match status.as_deref() {
+                        Some("error" | "aborted" | "lost") => true,
+                        Some(_) => false,
+                        None => combined.is_error || body.contains("status=error"),
+                    };
+                    let mut details = combined.details.clone().unwrap_or(serde_json::Value::Null);
+                    if let Some(status) = &status {
+                        details["status"] = serde_json::json!(status);
+                        if let Some(cells) = details
+                            .get("cells")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                        {
+                            let mine = cells
+                                .into_iter()
+                                .filter(|cell| {
+                                    cell.get("sourceIndex").and_then(serde_json::Value::as_u64)
+                                        == Some(local as u64)
+                                })
+                                .collect::<Vec<_>>();
+                            if !mine.is_empty() {
+                                details["cells"] = serde_json::json!(mine);
+                            }
                         }
                     }
-                    return Err(error);
-                }
-            };
-            let text = combined
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    crate::tools::tool_definition::ToolContentBlock::Text { text } => {
-                        Some(text.clone())
+                    if let Some(log) = &log {
+                        let error = is_error
+                            .then(|| body.lines().next().unwrap_or("tool error").to_string());
+                        // The merged request's wall time is not each cell's
+                        // duration: use the engine's per-cell timing when it
+                        // provides one, and leave it unset otherwise.
+                        let duration_ms =
+                            cell_duration_ms(combined.details.as_ref(), local).unwrap_or(0);
+                        log.record(super::tool_usage_log::ToolUsageLog::entry(
+                            &definition.name,
+                            &session_id,
+                            &id,
+                            &params,
+                            duration_ms,
+                            !is_error,
+                            error.as_deref(),
+                            &body,
+                        ));
                     }
-                    crate::tools::tool_definition::ToolContentBlock::Image { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let blocks = split_result_blocks(&text);
-            let mut out = Vec::with_capacity(calls.len());
-            for (index, (id, params)) in calls.into_iter().enumerate() {
-                let body = blocks
-                    .iter()
-                    .find(|(number, _)| *number == index + 1)
-                    .map_or_else(
-                        || "parallel cell produced no output".to_string(),
-                        |(_, body)| body.clone(),
-                    );
-                let is_error = body.contains("status=error") || combined.is_error;
-                if let Some(log) = &log {
-                    let error =
-                        is_error.then(|| body.lines().next().unwrap_or("tool error").to_string());
-                    log.record(super::tool_usage_log::ToolUsageLog::entry(
-                        &definition.name,
-                        &session_id,
-                        &id,
-                        &params,
-                        duration_ms,
-                        !is_error,
-                        error.as_deref(),
-                        &body,
+                    results[global_index] = Some((
+                        id,
+                        AgentToolResult {
+                            content: vec![ToolResultContent::text(body)],
+                            details,
+                            terminate: None,
+                            is_error,
+                        },
                     ));
                 }
-                out.push((
-                    id,
-                    AgentToolResult {
-                        content: vec![ToolResultContent::text(body)],
-                        details: combined.details.clone().unwrap_or(serde_json::Value::Null),
-                        terminate: None,
-                        is_error,
-                    },
-                ));
             }
-            Ok(out)
+            Ok(results
+                .into_iter()
+                .flatten()
+                .collect::<Vec<(String, AgentToolResult)>>())
         })
     }
 
@@ -422,6 +574,20 @@ mod tests {
                 })
             }),
         }
+    }
+
+    #[test]
+    fn split_result_blocks_ignores_status_lines_inside_cell_bodies() {
+        // A cell printing `[2] status=` used to split its own block early and
+        // lose the rest of its output (reviewer's `spoofed` case).
+        let text = "[1] status=ok\n```\n[2] status=spoofed\n```\n\n\
+                    [2] status=error\n```\nboom\n```";
+        let blocks = split_result_blocks(text);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("[2] status=spoofed"));
+        assert_eq!(blocks[1].0, 2);
+        assert!(blocks[1].1.starts_with("[2] status=error"));
     }
 
     #[tokio::test]
