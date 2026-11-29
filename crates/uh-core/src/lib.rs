@@ -54,6 +54,7 @@ pub mod autonomous;
 pub mod export_html;
 pub mod goals;
 pub mod kernel;
+pub mod ledger;
 pub mod mcp;
 pub mod models;
 pub mod platform;

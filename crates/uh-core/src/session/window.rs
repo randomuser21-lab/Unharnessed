@@ -278,6 +278,7 @@ impl WindowedSessionStore {
         let mut non_bootstrap = false;
         let mut goal = None;
         let mut todo = None;
+        let mut ledger = None;
         // The Anthropic subscription warning's once-per-session-lifecycle
         // gate: set when the walk meets the marked-shown custom row (any
         // position on the active branch hydrates it, exactly like `goal`).
@@ -347,6 +348,7 @@ impl WindowedSessionStore {
                             "provider_quota_park"
                                 | "provider_quota_resume"
                                 | crate::todos::TODO_STATE_CUSTOM_TYPE
+                                | crate::ledger::LEDGER_STATE_CUSTOM_TYPE
                         )
                     )
                 ))
@@ -457,6 +459,9 @@ impl WindowedSessionStore {
                         || (todo.is_none()
                             && meta.custom_type.as_deref()
                                 == Some(crate::todos::TODO_STATE_CUSTOM_TYPE))
+                        || (ledger.is_none()
+                            && meta.custom_type.as_deref()
+                                == Some(crate::ledger::LEDGER_STATE_CUSTOM_TYPE))
                         || (!anthropic_warning_shown
                             && meta.custom_type.as_deref()
                                 == Some(crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE))))
@@ -474,6 +479,11 @@ impl WindowedSessionStore {
                 }
                 if todo.is_none() {
                     todo = entry.as_ref().and_then(crate::todos::persisted_todo_state);
+                }
+                if ledger.is_none() {
+                    ledger = entry
+                        .as_ref()
+                        .and_then(crate::ledger::persisted_ledger_state);
                 }
                 if !anthropic_warning_shown {
                     anthropic_warning_shown = entry.as_ref().is_some_and(valid_warning_shown);
@@ -614,6 +624,7 @@ impl WindowedSessionStore {
             first_user: first_user_message.clone(),
             goal,
             todo,
+            ledger,
             anthropic_warning_shown,
             non_bootstrap,
         };
@@ -773,6 +784,11 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn todo_state(&self) -> Option<&crate::todos::TodoState> {
         self.snapshot.todo.as_ref()
+    }
+    /// The compacted branch's hydrated task ledger (latest older-path row).
+    #[must_use]
+    pub fn ledger_state(&self) -> Option<&crate::ledger::LedgerState> {
+        self.snapshot.ledger.as_ref()
     }
     /// Whether the active branch already carries the Anthropic subscription
     /// warning's shown marker (the once-per-session-lifecycle gate's
@@ -1004,6 +1020,9 @@ pub(super) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     }
     if let Some(todo) = crate::todos::persisted_todo_state(entry) {
         snapshot.todo = Some(todo);
+    }
+    if let Some(ledger) = crate::ledger::persisted_ledger_state(entry) {
+        snapshot.ledger = Some(ledger);
     }
     // A live append of the warning marker folds into the retained window's
     // snapshot the same way, so the sidecar the next reload serves stays
