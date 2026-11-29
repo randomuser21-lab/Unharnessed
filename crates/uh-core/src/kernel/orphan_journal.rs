@@ -11,11 +11,74 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use serde_json::json;
 
 /// Environment variable naming the journal file.
 pub const ORPHAN_PROCESS_JOURNAL_ENV: &str = "UNHARNESSED_INTERNAL_ORPHAN_PROCESS_JOURNAL";
+
+/// Process-wide journal path, published once at the first kernel spawn so
+/// `journal_path()` (and the child's inherited environment) always resolves.
+/// All kernels of one host share the file: records carry the owning pid and
+/// the reaper filters by kernel pid, so one kernel cannot reap a sibling's
+/// `bash()` groups.
+static JOURNAL: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// Number of started kernels still using the journal. The file is removed
+/// when the last one tears down - not per kernel, since siblings share it.
+static JOURNAL_USERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Set up the host-owned journal and register one kernel as a user.
+///
+/// The path is process-scoped (and truncated on first use, so a recycled pid
+/// cannot inherit another process's records), created under an owner-only
+/// directory with an owner-only file mode, and published to the environment
+/// before the kernel is spawned. `None` means setup failed; tracking then
+/// stays best-effort just as it was before the journal was wired.
+#[must_use]
+pub fn acquire_journal() -> Option<PathBuf> {
+    let path = JOURNAL.get_or_init(|| {
+        let path = std::env::temp_dir()
+            .join("unharnessed-orphans")
+            .join(format!("{}.jsonl", std::process::id()));
+        if let Some(parent) = path.parent() {
+            if crate::platform::perms::create_dir_all_private(parent).is_err() {
+                return None;
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        crate::platform::perms::set_private_mode(&mut options);
+        let Ok(file) = options.open(&path) else {
+            return None;
+        };
+        // Exact bits despite the umask, and tightens a pre-existing file.
+        if crate::platform::perms::restrict_file(&path).is_err() {
+            return None;
+        }
+        drop(file);
+        std::env::set_var(ORPHAN_PROCESS_JOURNAL_ENV, &path);
+        Some(path)
+    });
+    let Some(path) = path else {
+        return None;
+    };
+    JOURNAL_USERS.fetch_add(1, Ordering::SeqCst);
+    Some(path.clone())
+}
+
+/// Unregister one kernel and, when the last one is gone, remove the journal.
+/// Called from the kernel manager's teardown after reaping, so no active
+/// record is discarded with the file.
+pub fn release_journal() {
+    if JOURNAL_USERS.fetch_sub(1, Ordering::SeqCst) != 1 {
+        return;
+    }
+    if let Some(Some(path)) = JOURNAL.get() {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveOrphanProcess {

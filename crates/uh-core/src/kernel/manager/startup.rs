@@ -182,9 +182,19 @@ impl Inner {
 
         // bash.py journals its process groups under this pid so the host can
         // reap them if the runtime dies without running its shutdown hook.
+        // The host owns the file: publish its path before the spawn, then
+        // pass it explicitly in the child's env (no process-wide mutation
+        // after this point can misdirect a later kernel).
+        let journal = orphan_journal::acquire_journal();
         let mut env: HashMap<String, String> = std::env::vars().collect();
         for (key, value) in &self.options.env {
             env.insert(key.clone(), value.clone());
+        }
+        if let Some(path) = &journal {
+            env.insert(
+                orphan_journal::ORPHAN_PROCESS_JOURNAL_ENV.to_string(),
+                path.to_string_lossy().to_string(),
+            );
         }
         env.insert(
             "UNHARNESSED_KERNEL_OWNER_PID".to_string(),
@@ -228,6 +238,9 @@ impl Inner {
                 if let Some(tx) = lock(&self.guarded).ready_tx.take() {
                     let _ = tx.send(Err(anyhow!("spawn error: {error}")));
                 }
+                if journal.is_some() {
+                    orphan_journal::release_journal();
+                }
                 self.cleanup_resources(Signal::Term);
                 return Err(anyhow!(
                     "failed to spawn kernel python {}: {error}",
@@ -236,6 +249,8 @@ impl Inner {
             }
         };
         let pid = child.id().map_or(-1, |p| p as i32);
+        self.journal_registered
+            .store(journal.is_some(), Ordering::SeqCst);
         orphan_journal::record_orphan_process_state(pid, true);
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<i64>>();
         {

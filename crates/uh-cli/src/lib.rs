@@ -197,6 +197,10 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     };
 
     let agent_dir = crate::config::get_agent_dir();
+    // Startup sweep: reclaim leases of owners killed while the host was
+    // away. The per-acquisition sweep covers later crashes; this one keeps
+    // a long-lived daemon's shared agent dir from accumulating dead leases.
+    uh_daemon::lease::reclaim_orphaned_leases(&agent_dir);
     let session_dir = parsed
         .session_dir
         .as_deref()

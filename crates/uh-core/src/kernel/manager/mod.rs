@@ -401,6 +401,9 @@ pub(crate) struct Inner {
     stderr_closed_flag: AtomicBool,
     /// File receiving pre-ready kernel stderr, with its remaining write budget.
     stderr_log: Mutex<Option<Arc<Mutex<StderrLog>>>>,
+    /// Whether this manager registered a user of the process-wide orphan
+    /// journal; the teardown releases it exactly once (even on Drop).
+    journal_registered: std::sync::atomic::AtomicBool,
     /// The host's live view of the kernel (`set_change_listener`).
     change_listener: Mutex<Option<KernelChangeListener>>,
 }
@@ -522,6 +525,7 @@ impl ReplKernelManager {
             stderr_closed: Notify::new(),
             stderr_closed_flag: AtomicBool::new(false),
             stderr_log: Mutex::new(None),
+            journal_registered: std::sync::atomic::AtomicBool::new(false),
             change_listener: Mutex::new(None),
         });
         Self { inner }

@@ -2,8 +2,8 @@
 
 use super::{
     json, live_kernels, lock, oneshot, orphan_journal, Arc, Duration, Inner, KernelChange,
-    KernelShutdownOptions, KernelState, MemoSlot, Signal, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS,
-    KERNEL_SHUTDOWN_TIMEOUT_MS,
+    KernelShutdownOptions, KernelState, MemoSlot, Ordering, Signal,
+    HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS,
 };
 
 // ---------------------------------------------------------------------------
@@ -190,6 +190,12 @@ impl Inner {
             if pid > 0 {
                 orphan_journal::reap_kernel_orphan_processes(pid);
             }
+        }
+        // The journal is shared by every kernel of this host: release this
+        // manager's registration only after its own reaping above. The last
+        // teardown removes the file, so stale records cannot accumulate.
+        if self.journal_registered.swap(false, Ordering::SeqCst) {
+            orphan_journal::release_journal();
         }
         *lock(&self.start_memo) = None;
     }

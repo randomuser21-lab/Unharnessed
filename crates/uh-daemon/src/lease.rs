@@ -145,6 +145,52 @@ fn owner_alive(owner: &LeaseOwner) -> bool {
     }
 }
 
+/// Reclaim every lease in `agent_dir` whose owner is provably gone.
+///
+/// `release()` only knows its own token and `acquire_runtime_session_lease`
+/// only reclaimed the one path it was re-acquiring; a killed/crashed holder
+/// left its directory behind forever. This sweeps the whole table so one
+/// session open also cleans up the other abandoned sessions. A pid that is
+/// still alive - including a live pid whose recorded start identity still
+/// matches - is never touched; an unverifiable liveness answer counts as
+/// alive. Returns the number of directories reclaimed.
+pub fn reclaim_orphaned_leases(agent_dir: &Path) -> usize {
+    let root = agent_dir.join("session-leases");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut reclaimed = 0;
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        // Only settled leases (`<hash>.lock`) are owners. Candidate and
+        // `.stale-*` rename targets are transient and picked up by their
+        // own code paths.
+        if !directory.is_dir()
+            || !directory
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(".lock"))
+        {
+            continue;
+        }
+        let stale = match read_owner(&directory) {
+            Ok(Some(owner)) => !owner_alive(&owner),
+            // A missing or unreadable owner is not provably dead: an
+            // acquirer may have created the directory but not written
+            // owner.json yet. Its own contention path handles that.
+            _ => false,
+        };
+        if stale
+            && with_lease_guard(&directory, GuardWait::Fast, || {
+                Ok(reclaim_stale(&directory))
+            })
+            .unwrap_or(false)
+        {
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
 /// Whether a failed candidate-onto-lease-directory rename means the lease
 /// directory already exists (TS `isRenameTargetContention`).
 ///
@@ -442,6 +488,10 @@ pub fn acquire_runtime_session_lease(
     let canonical = canonical_session_path(session_path);
     let root = agent_dir.join("session-leases");
     fs::create_dir_all(&root)?;
+    // Every acquisition sweeps the shared table: a crashed session's lease
+    // is not reclaimed by its own dead `release()`, so without this pass
+    // the directory accumulates forever. Never reclaims a live owner.
+    reclaim_orphaned_leases(agent_dir);
     let directory = lease_directory(agent_dir, &canonical);
 
     // The open path outlasts the stale window: a guard left by a holder

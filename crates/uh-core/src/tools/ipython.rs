@@ -562,6 +562,51 @@ fn append_bounded(path: &std::path::Path, bytes: &[u8]) -> bool {
     }
 }
 
+/// Remove background-output directories an exited session left behind.
+///
+/// A directory is only removed when it contains nothing but an empty
+/// `ipython-output` leaf: a job with a `.out` file still owns its directory,
+/// so a live session's output is never deleted. Called from engine teardown
+/// and Drop, where a killed engine cannot run `kill_all` itself.
+pub fn purge_orphan_output_dirs() {
+    let root = std::env::temp_dir().join("unharnessed-ipython");
+    let Ok(sessions) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for session in sessions.flatten() {
+        let dir = session.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let children = children.flatten().collect::<Vec<_>>();
+        let output = children
+            .iter()
+            .find(|entry| entry.file_name() == std::ffi::OsStr::new("ipython-output"));
+        if children.len() > usize::from(output.is_some())
+            || !output.is_some_and(|entry| entry.path().is_dir())
+        {
+            continue;
+        }
+        let Some(output) = output else {
+            // An empty session directory (the output leaf was purged by
+            // `kill_all`) is an orphan too.
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        };
+        let has_file = std::fs::read_dir(output.path()).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "out"))
+        });
+        if !has_file {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 fn fence_for(text: &str) -> String {
     let mut longest = 0usize;
     let mut run = 0usize;
