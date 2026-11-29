@@ -89,10 +89,18 @@ impl AgentTool for ToolDefinitionBridge {
                 let signal = signal.clone();
                 tokio::spawn(async move {
                     // Park on the signal's watch channel: an abort fires the
-                    // cancellation token immediately.
+                    // cancellation token immediately. When the call is dropped
+                    // by an abort, `settled` and `signal.aborted()` can both be
+                    // ready at once — check the abort first and re-check it in
+                    // the settled arm so the token is never left uncancelled.
                     tokio::select! {
+                        biased;
                         () = signal.aborted() => abort.cancel(),
-                        () = settled.cancelled() => {}
+                        () = settled.cancelled() => {
+                            if signal.is_aborted() {
+                                abort.cancel();
+                            }
+                        }
                     }
                 });
             }
