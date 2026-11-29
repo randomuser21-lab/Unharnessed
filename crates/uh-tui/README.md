@@ -188,7 +188,7 @@ over an agent process of its own.
   session's model is one of theirs) opens on it; `/login` opens it, and so
   does a click on "Connect a provider", which stands in the bar for the
   model meanwhile. The providers come in groups: connected, the servers of
-  this machine, subscriptions, API keys; what is typed filters them. A row
+  this machine and API keys; what is typed filters them. A row
   opens on its key (a field that shows dots; saved with `set_api_key`), on
   the question before a sign-in replaces a credential, or straight on its
   browser sign-in; "Disconnect" asks, then removes the credential
@@ -196,9 +196,8 @@ over an agent process of its own.
   each step as the agent tells it (`login_update`): the page to open
   (`login_open`: the agent opens it, nothing does unasked) with its address
   in full and what copies it through the terminal (OSC 52), a device code
-  to enter, what the provider asks to be written (`login_answer`), its
-  other way behind a link (the address the browser ended on, a Prime key),
-  the teams to choose from; it stops with `login_cancel`, and a failure
+  to enter, what the provider asks to be written (`login_answer`); it
+  stops with `login_cancel`, and a failure
   stays with its reason until left or tried again. Once a credential
   changed, the agent moves the session to a model it can use and the bar
   follows. The arrows choose a row, Enter opens it (the first the filter
@@ -236,8 +235,8 @@ over an agent process of its own.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
-  provider's name, its context window and what a million tokens cost
-  (none where a subscription pays), the provider in use first, the model
+  provider's name, its context window and what a million tokens cost,
+  the provider in use first, the model
   in use with the check. What is typed searches them (name, id,
   provider), the arrows choose one, Enter or a click picks it. A click on
   the bar's effort, `Ctrl+T` or `/effort` opens the model's levels on a

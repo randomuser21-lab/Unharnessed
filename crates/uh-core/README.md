@@ -26,11 +26,10 @@ The session engine.
 - `prompts` — the system prompt: the `core.md` layer plus the model's
   instructions (settings `modelInstructions`), then the dynamic tail (packages, project context, skills, MCP servers,
   environment). `prompt_guards` keeps `core.md` equal to the real surface.
-- `mcp` — the host side of MCP: the `mcpServers` setting, Prime's service
-  catalog (the settings screen's Marketplace, fetched at most hourly) and the
-  connection views, the OAuth flow and pasted tokens, and the `mcp.*` host
-  requests the kernel's MCP client calls. The MCP protocol itself runs in the
-  kernel.
+- `mcp` — the host side of MCP: the `mcpServers` setting, the service catalog
+  (fetched at most hourly) and the connection views, the OAuth flow and pasted
+  tokens, and the `mcp.*` host requests the kernel's MCP client calls. The MCP
+  protocol itself runs in the kernel.
 - `autonomous` — autonomous-mode state, limits, quality gates (with
   `workspace_snapshot` for git worktree capture).
 - `auth`, `models`, `settings`, `goals`, `platform` (process

@@ -33,12 +33,9 @@ The `unharnessed` binary and composition root.
   executor instead of reaching the model.
 - **ACP** (`--mode acp`): wires uh-daemon's ACP transport to the same headless
   engine builder, and hands it the provider logins.
-- **Provider logins** (`provider_login.rs`, `subscription_login.rs`,
-  `codex_subscription_login.rs`, `prime_inference_login.rs`): the provider
-  list, the API-key store and the browser sign-ins, implementing uh-daemon's
-  `provider_auth` contract over the auth-panel channel. The ACP
-  `_unharnessed/providers/*` methods drive them (the terminal UI's
-  login screens).
+- **Provider credentials**: API keys for OpenAI-compatible endpoints, read
+  from `~/.unharnessed/models.json` or the provider's environment. No browser
+  sign-ins, no provider-specific login flows.
 - **MCP login logic** kept for a future front-end (`mcp_login.rs`,
   `client_auth.rs`): the MCP auth flows, driven through the same channel.
 - **Terminal UI**: a terminal launch without `-p`/`--mode` opens uh-tui's

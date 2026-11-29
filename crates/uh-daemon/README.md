@@ -30,8 +30,7 @@ its name so the ACP code stays where it was.
   it streams like a prompt turn but answers no request, and a client prompt
   waits for it to settle. The `_unharnessed/providers/*` ACP methods
   (`acp/providers.rs`) list the providers, save or remove an API key, and run
-  a browser sign-in, relaying its steps (sign-in URL, paste prompts, Prime team
-  picker) as `_unharnessed/providers/login_update` notifications.
+  saving an API key for the configured OpenAI-compatible endpoint.
 - `provider_auth`, `auth_panel` — the provider-login contract the ACP methods
   drive: the `ProviderAuthCommands` trait (implemented by uh-cli, the
   composition root) and the flow's request channel (`AuthPanelHandle`).
