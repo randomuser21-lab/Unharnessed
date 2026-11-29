@@ -214,10 +214,10 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2, "cold call probes runtime and dill");
+    assert_eq!(probe_count(), 1, "cold call probes runtime and dill in one interpreter");
 
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2, "unchanged venv hits the memo");
+    assert_eq!(probe_count(), 1, "unchanged venv hits the memo");
 
     // Out-of-band mutation of the installed rlm: the memo must miss and
     // the probe must re-run (the detection the parity review demands).
@@ -225,8 +225,8 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        4,
-        "installed-rlm mutation probes runtime and dill instead of masking"
+        2,
+        "installed-rlm mutation re-probes once instead of masking"
     );
 
     // Out-of-band interpreter replacement: same detection.
@@ -242,8 +242,8 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
-        "interpreter replacement probes runtime and dill"
+        3,
+        "interpreter replacement re-probes once"
     );
 
     // Fingerprint-invisible damage (the fake's verdict file, standing in
@@ -253,20 +253,20 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     // the provisioner retry re-probes).
     std::fs::write(&control, "broken\n").unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 6, "invisible damage alone does not re-probe");
+    assert_eq!(probe_count(), 3, "invisible damage alone does not re-probe");
 
     // After a failed start (the invalidation it performs), the next
     // readiness check re-probes and DETECTS the damage.
     invalidate_runtime_probe_cache();
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 7, "a failing probe is never memoized");
+    assert_eq!(probe_count(), 4, "a failing probe is never memoized");
 
     // Healing plus another invalidation restores readiness through a
     // real probe, never a stale memo.
     std::fs::remove_file(&control).unwrap();
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 9, "invalidation probes runtime and dill");
+    assert_eq!(probe_count(), 5, "invalidation re-probes once");
 
     // An uninstalled runtime (the out-of-band uninstall class) must
     // re-probe rather than mask: the installed-rlm witness disappears,
@@ -275,8 +275,8 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        11,
-        "an uninstalled rlm probes runtime and dill"
+        6,
+        "an uninstalled rlm re-probes once"
     );
 
     // A deleted interpreter must miss the memo without a probe
@@ -286,7 +286,7 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        11,
+        6,
         "a deleted interpreter misses on stat without running"
     );
 }
@@ -330,8 +330,8 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
-        "the cold call probes runtime and dill and publishes the disk memo"
+        1,
+        "the cold call probes runtime and dill in one interpreter and publishes the disk memo"
     );
     // A fresh process: the in-process map is empty, the verdict lives
     // on disk under the same key.
@@ -339,7 +339,7 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "a fresh process hits the disk memo with zero interpreter invocations"
     );
     // Invalidation drops both layers.
@@ -351,7 +351,7 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        4,
+        2,
         "the next start after invalidation re-probes"
     );
 }
@@ -392,7 +392,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2);
+    assert_eq!(probe_count(), 1);
 
     // An out-of-band rlm mutation: process B misses and re-probes.
     clear_in_process_probe_memo_for_tests();
@@ -400,7 +400,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        4,
+        2,
         "process B re-probes after the out-of-band rlm mutation"
     );
 
@@ -412,7 +412,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "process B re-probes after the rlm uninstall"
     );
 
@@ -426,7 +426,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "a repair to the already-published content hits the disk memo without re-probing"
     );
 
@@ -438,7 +438,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "a version-file rewrite fails the cheap check before any probe"
     );
 
@@ -448,7 +448,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "a deleted interpreter misses without running"
     );
 }
@@ -497,7 +497,7 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2);
+    assert_eq!(probe_count(), 1);
 
     // Fingerprint-invisible damage: the verdict file stands in for
     // interpreter-internal breakage the witnesses cannot see.
@@ -506,7 +506,7 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "the disk hit masks the invisible damage — the widened window"
     );
 
@@ -520,15 +520,15 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        3,
-        "the retry re-probes (runtime fails, dill short-circuits) and detects"
+        2,
+        "the retry re-probes in one combined interpreter and detects"
     );
 
     // Healing republishes through a real probe, never a stale memo.
     std::fs::remove_file(&control).unwrap();
     clear_in_process_probe_memo_for_tests();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 5);
+    assert_eq!(probe_count(), 3);
 }
 
 /// The write-vs-invalidate race: a late atomic write landing after an
@@ -569,7 +569,7 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2);
+    assert_eq!(probe_count(), 1);
 
     // The failed start invalidates both layers...
     invalidate_runtime_probe_cache();
@@ -589,7 +589,7 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "the late write's key-valid entry serves the retry without a probe"
     );
     // The next failed start re-invalidates.
@@ -757,7 +757,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         &identity,
         &[]
     ));
-    assert_eq!(probe_count(), 2, "cold call probes runtime and dill");
+    assert_eq!(probe_count(), 1, "cold call probes runtime and dill in one interpreter");
 
     assert!(kernel_ready(
         &python.to_string_lossy(),
@@ -765,7 +765,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         &identity,
         &[]
     ));
-    assert_eq!(probe_count(), 2, "unchanged venv hits the memo");
+    assert_eq!(probe_count(), 1, "unchanged venv hits the memo");
 
     std::fs::remove_dir_all(&rlm).unwrap();
     assert!(
@@ -774,8 +774,8 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     );
     assert_eq!(
         probe_count(),
-        3,
-        "the out-of-band rlm uninstall re-probed the runtime (the dill probe short-circuits)"
+        2,
+        "the out-of-band rlm uninstall re-probed once (the dill check is combined)"
     );
 
     let mut files = Vec::new();
@@ -794,8 +794,8 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     ));
     assert_eq!(
         probe_count(),
-        5,
-        "the restored runtime re-probed runtime and dill after invalidation"
+        3,
+        "the restored runtime re-probed once after invalidation"
     );
 
     std::fs::remove_dir_all(&dill).unwrap();
@@ -805,8 +805,8 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     );
     assert_eq!(
         probe_count(),
-        7,
-        "the removed dill re-probed runtime and dill"
+        4,
+        "the removed dill re-probed once"
     );
 
     // EXTENDED SEQUENCE (the cross-process layer): restore dill,
@@ -830,8 +830,8 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     ));
     assert_eq!(
         probe_count(),
-        9,
-        "the restored dill re-probes runtime and dill after invalidation"
+        5,
+        "the restored dill re-probes once after invalidation"
     );
     // The fresh-process leg: the in-process map is empty, the verdict
     // lives on disk under the real content-walk key.
@@ -844,7 +844,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     ));
     assert_eq!(
         probe_count(),
-        9,
+        5,
         "a fresh process hits the disk memo with ZERO real interpreter invocations"
     );
 }
