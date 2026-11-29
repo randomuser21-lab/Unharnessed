@@ -35,6 +35,8 @@ Unharnessed is a coding agent harness built on one idea: **the model gets exactl
 
 The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent. This fork is terminal-only: it has no IDE extension and no webview.
 
+Run a one-shot prompt with `unharnessed -p "mon prompt"` (globally installed binary), or from this checkout with `cargo unharnessed -p "mon prompt"` (Cargo alias for the local debug binary).
+
 Every tool execution is appended as one JSON line to `tool-usage.jsonl` in the agent directory (with arguments, duration, `ok`, error and a short output excerpt) so tool regressions can be inspected later.
 
 `ipython` takes an array of cells. One cell runs in the persistent REPL; several cells run in parallel in isolated kernels seeded from a copy of the namespace (variables created in a cell are not shared, filesystem side effects are not sandboxed). `background: true` detaches the cells and returns `[bg:n]` handles immediately; their output arrives later as `[ipython-done]` notices and can be awaited with `wait_for: ["bg:n"]`. Concurrency is bounded by `maxParallelCells` in `settings.json` (default 4, max 16). The old string form of `code` is still accepted for saved sessions.
