@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
-from rlm import bash
+from rlm import bash, gather
 
 # The package re-exports the bash() function under the same name, so reach the
 # module through sys.modules for internals.
@@ -401,6 +401,16 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(value, 42)
         results = await asyncio.gather(*tasks)
         self.assertTrue(all(r.exit_code == 0 for r in results))
+
+    async def test_gather_keeps_order_and_ok_flags(self):
+        handles = [bash("printf ok") for _ in range(3)]
+        bad = bash("exit 7")
+        handles.append(bad)
+        results = await asyncio.wait_for(gather(*handles), timeout=5)
+        self.assertEqual([r.exit_code for r in results], [0, 0, 0, 7])
+        self.assertTrue(all(r.ok for r in results[:3]))
+        self.assertFalse(bad.ok)
+        self.assertTrue(bad.failed)
 
     def test_buffer_tail_retention_is_exact(self):
         buffer = bash_module._BoundedBuffer()
