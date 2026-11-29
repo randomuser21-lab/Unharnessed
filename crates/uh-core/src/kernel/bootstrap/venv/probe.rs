@@ -3,13 +3,73 @@
 //! two-layer memo (in-process map + the cross-process on-disk verdict)
 //! that skips re-probing a venv nobody damaged.
 
+use std::fmt::Write as _;
+
 use super::{
     collect_python_files, Digest, HashMap, KernelPythonSkill, Mutex, Path, PathBuf, Stdio,
     DEFAULT_RLM_EXTRA_PACKAGES,
 };
 
-fn python_imports(python: &str, module_name: &str) -> bool {
-    run_quiet(python, &["-c", &format!("import {module_name}")])
+/// One interpreter start for every import a caller needs, in place of one
+/// start per module: the interpreter start dominates the cost (a cold
+/// `import pandas` alone is ~1 s), so a dozen sequential `python -c
+/// "import x"` probes cost seconds where a single process costs one start.
+///
+/// `imports` is `(module, label)` — the label is what the caller reports
+/// for a missing module. Returns the labels whose import raised, in input
+/// order. A module already in `sys.modules` counts as present without a
+/// second import, and every import failure is caught so the remaining
+/// modules are still probed. A spawn failure or a non-zero exit (the
+/// interpreter itself died) reports every label: the caller's
+/// any-missing verdict is then the same "not ready" the per-module
+/// probes produced.
+///
+/// The child prints only a sentinel plus the import's index, never the
+/// label: labels are caller-facing text (skill names in particular are
+/// user supplied) and must survive verbatim, whatever their quoting or
+/// newlines, without being embedded in generated Python or parsed back.
+const MISSING_IMPORT_MARKER: &str = "__UH_MISSING_IMPORT__";
+
+fn missing_imports<'a>(python: &str, imports: &[(&'a str, &'a str)]) -> Vec<&'a str> {
+    let mut code = String::from("import sys\nimport importlib\n");
+    for (index, (module_name, _)) in imports.iter().enumerate() {
+        // `{:?}` on a &str is a quoted Rust literal, which is also a
+        // valid Python one for the module names we generate here; using
+        // it as data (rather than syntax) keeps a name with odd bytes
+        // from becoming Python code.
+        let module = format!("{module_name:?}");
+        let _ = write!(
+            code,
+            "if {module} not in sys.modules:\n    try:\n        importlib.import_module({module})\n    except BaseException:\n        print(\"{MISSING_IMPORT_MARKER}{index}\")\n"
+        );
+    }
+    let mut child = std::process::Command::new(python);
+    child.arg("-c").arg(&code).stdin(Stdio::null());
+    // Hidden window on Windows (TS `spawnHidden`).
+    crate::platform::process::set_no_window(&mut child);
+    let Ok(output) = child.output() else {
+        return imports.iter().map(|(_, label)| *label).collect();
+    };
+    if !output.status.success() {
+        return imports.iter().map(|(_, label)| *label).collect();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut missing = vec![false; imports.len()];
+    for line in stdout.lines() {
+        if let Some(index) = line.trim().strip_prefix(MISSING_IMPORT_MARKER) {
+            if let Ok(index) = index.parse::<usize>() {
+                if let Some(flag) = missing.get_mut(index) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    imports
+        .iter()
+        .zip(missing)
+        .filter(|(_, is_missing)| *is_missing)
+        .map(|((_, label), _)| *label)
+        .collect()
 }
 
 fn run_quiet(command: &str, args: &[&str]) -> bool {
@@ -33,22 +93,45 @@ pub(crate) fn has_unharnessed_runtime(python: &str) -> bool {
     run_quiet(python, &["-c", RUNTIME_READY_CHECK])
 }
 
+/// The memoized path's probe: the runtime-ready assertions and the
+/// `dill` import in ONE interpreter start (they used to be two, and the
+/// start is the cost). A non-zero exit is a failure of whichever check
+/// raised — the same verdict the two separate probes produced, since the
+/// `dill` import only ever ran when the ready check had passed.
+fn runtime_and_dill_ready(python: &str) -> bool {
+    run_quiet(
+        python,
+        &["-c", &format!("{RUNTIME_READY_CHECK}\nimport dill")],
+    )
+}
+
 pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str> {
-    DEFAULT_RLM_EXTRA_PACKAGES
+    let imports: Vec<(&str, &str)> = DEFAULT_RLM_EXTRA_PACKAGES
         .iter()
-        .filter(|(_, import, _)| !python_imports(python, import))
-        .map(|(_, _, label)| *label)
-        .collect()
+        .map(|(_, import, label)| (*import, *label))
+        .collect();
+    missing_imports(python, &imports)
 }
 
 pub(crate) fn missing_python_skill_import_labels(
     python: &str,
     python_skills: &[KernelPythonSkill],
 ) -> Vec<String> {
-    python_skills
+    // Keep the caller-facing label exactly as the per-module probes built
+    // it: the batched probe reports indices, so the label is only ever
+    // formatted here, in Rust.
+    let labels: Vec<String> = python_skills
         .iter()
-        .filter(|skill| !python_imports(python, &skill.import_name))
         .map(|skill| format!("{} ({})", skill.name, skill.import_name))
+        .collect();
+    let imports: Vec<(&str, &str)> = python_skills
+        .iter()
+        .zip(labels.iter())
+        .map(|(skill, label)| (skill.import_name.as_str(), label.as_str()))
+        .collect();
+    missing_imports(python, &imports)
+        .into_iter()
+        .map(str::to_string)
         .collect()
 }
 
@@ -293,7 +376,9 @@ pub(super) fn has_unharnessed_runtime_memoized(
         entries.insert(key, memo_path);
         return true;
     }
-    if !has_unharnessed_runtime(python) || !python_imports(python, "dill") {
+    // One interpreter for both verdicts: the runtime-ready assertions and
+    // the `dill` import share a process instead of paying two starts.
+    if !runtime_and_dill_ready(python) {
         return false;
     }
     let mut memo = lock_probe_memo();
