@@ -88,8 +88,12 @@ fn resolve_dropped_ancestor(
         }
         if !seen.insert(id.clone()) {
             // The first repeated id of THIS walk — the outcome for this
-            // child, memoized for no one else.
-            return Some(id.clone());
+            // child, memoized for no one else. The cycle consists entirely
+            // of DROPPED git_state ids, so there is no kept ancestor to
+            // re-link to; returning the dropped id would leave the child
+            // parented to a row that does not exist in the fork. Re-root
+            // the child instead.
+            return None;
         }
         if let Some(next) = dropped_parent.get(id.as_str()) {
             path.push(id.clone());
@@ -424,6 +428,7 @@ impl SessionManager {
         self.labels_by_id.clear();
         self.label_timestamps_by_id.clear();
         self.leaf_id = None;
+        self.unpersisted_leaf_id = None;
         self.flushed = false;
         if self.persist {
             self.session_file.clone_from(&session_file);

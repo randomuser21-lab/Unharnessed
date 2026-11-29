@@ -22,15 +22,7 @@ impl SessionManager {
     /// consistent snapshot — re-call after a mutation for a fresh one.
     #[must_use]
     pub fn active_context(&self) -> Arc<super::SessionContext> {
-        // A retained row whose disk write failed is still served to the
-        // model: only the durable tip is withheld from `next_base`, not the
-        // row the operator was told about. Withholding it from the context
-        // too would silently drop the message from the live conversation.
-        let served_leaf = self
-            .unpersisted_leaf_id
-            .as_deref()
-            .or_else(|| self.get_leaf_id());
-        let leaf_id = served_leaf;
+        let leaf_id = self.served_leaf_id();
         let revision = self.file_entries.len() as u64;
         // The cache is a `OnceLock` because the read takes `&self`: the
         // invalidation arms take `&mut self` and clear it, so a stale memo
@@ -57,6 +49,17 @@ impl SessionManager {
             .context_cache
             .set((revision, leaf_id.map(str::to_string), Arc::clone(&context)));
         context
+    }
+
+    /// The tip the served views walk from. A retained row whose disk write
+    /// failed stays visible to the model, while `next_base` keeps using the
+    /// durable `leaf_id` for parent links. Branch reads and
+    /// the context resolve this the same way so usage, cost and settings
+    /// cannot disagree about which turn is active.
+    fn served_leaf_id(&self) -> Option<&str> {
+        self.unpersisted_leaf_id
+            .as_deref()
+            .or_else(|| self.get_leaf_id())
     }
 
     /// Drop the memoized [`Self::active_context`]; every arm that changes
@@ -175,8 +178,19 @@ impl SessionManager {
     fn active_branch_entries(&self) -> Vec<&FileEntry> {
         let mut branch = Vec::new();
         let mut visited = std::collections::HashSet::new();
-        let mut id = self.leaf_id.as_deref();
-        while let Some(index) = id.and_then(|id| self.by_id.get(id)).copied() {
+        // Same served tip as `active_context`: a retained-but-unpersisted
+        // row is part of the active branch for cost/cache/settings scans
+        // even though it is deliberately absent from the durable id index.
+        let mut id = self.served_leaf_id();
+        while let Some(current_id) = id {
+            let index = self.by_id.get(current_id).copied().or_else(|| {
+                self.file_entries
+                    .iter()
+                    .position(|entry| entry.id() == Some(current_id))
+            });
+            let Some(index) = index else {
+                break;
+            };
             // A corrupt file can hold a parent cycle; opening must not hang.
             if !visited.insert(index) {
                 break;
@@ -341,12 +355,24 @@ impl SessionManager {
                 .filter(|entry| entry.id().is_some_and(|id| !loaded_ids.contains(id)))
                 .cloned(),
         );
-        let leaf = self.leaf_id.clone();
+        let durable_leaf = self.leaf_id.clone();
+        let served_leaf = self
+            .unpersisted_leaf_id
+            .clone()
+            .or_else(|| durable_leaf.clone());
         self.refresh_has_assistant_entry(&entries);
         self.file_entries = entries;
         self.build_index();
-        self.leaf_id = leaf;
-        self.unpersisted_leaf_id = None;
+        // `build_index` derives the tip from the merged rows, so an
+        // unpersisted retained row would wrongly become the durable parent
+        // here. Keep the last row actually written on disk instead.
+        self.leaf_id = durable_leaf;
+        // Keep the served tip only while its row survived the merge:
+        // hydration must not drop the disclosure the operator was told
+        // about, but must not pin a leaf that no longer exists either.
+        self.unpersisted_leaf_id = served_leaf.filter(|id| {
+            self.by_id.contains_key(id) && self.leaf_id.as_deref() != Some(id.as_str())
+        });
         self.window = None;
         Ok(())
     }
