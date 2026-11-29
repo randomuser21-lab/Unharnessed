@@ -52,7 +52,6 @@ pub(crate) mod prime_inference_login;
 pub(crate) mod prompt_command;
 pub(crate) mod provider_login;
 pub(crate) mod public_command;
-pub(crate) mod session_export;
 pub(crate) mod subscription_login;
 
 /// The runtime boundary: everything a mode-runner crate implements to plug
@@ -140,13 +139,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     if parsed.help {
         println!("{}", command_registry::format_top_level_help());
         return Ok(0);
-    }
-
-    if parsed.export.is_some() {
-        // The TS product only reaches the export subsystem through the
-        // `session export <file> [output]` rewrite; a standalone `--export`
-        // already exited as a removed-flag diagnostic above.
-        return session_export::run(&parsed, &crate::config::get_agent_dir());
     }
 
     if parsed.mode == Some(args::Mode::Acp) && !parsed.file_args.is_empty() {

@@ -31,8 +31,8 @@ const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
 /// Prompt value flags whose text may look like a long option (YAML frontmatter).
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
-/// Marker argv token that re-enables internal runtime-only flags
-/// (`--export`, `--list-models`) after the public command rewrite.
+/// Marker argv token that re-enables the internal runtime-only flag
+/// (`--list-models`) after the public command rewrite.
 pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0unharnessed-runtime-command";
 
 /// Output mode selected by `--mode`.
@@ -155,7 +155,6 @@ pub struct Args {
     pub no_tools: bool,
     pub no_builtin_tools: bool,
     pub print: bool,
-    pub export: Option<String>,
     pub no_skills: bool,
     pub skills: Vec<String>,
     pub prompt_templates: Vec<String>,
@@ -393,25 +392,6 @@ pub fn parse_args(args: &[String]) -> Args {
                     }
                 }
             }
-            "--export" => {
-                if !internal_runtime_command {
-                    result.diagnostics.push(Diagnostic::error(
-                        "--export was removed. Use \"unharnessed session export <file> [output]\".",
-                    ));
-                    if let Some(next) = args.get(i + 1) {
-                        if !next.starts_with('-') {
-                            i += 1;
-                        }
-                    }
-                } else if let Some(next) = args.get(i + 1) {
-                    result.export = Some(next.clone());
-                    i += 1;
-                } else {
-                    result
-                        .diagnostics
-                        .push(Diagnostic::error("--export requires a value"));
-                }
-            }
             "--skill" => {
                 let value = require_value!(arg);
                 result.skills.push(value);
@@ -514,11 +494,6 @@ pub fn parse_args(args: &[String]) -> Args {
                 } else {
                     result.resume = Some(value.to_string());
                 }
-            }
-            _ if arg.starts_with("--export=") => {
-                result.diagnostics.push(Diagnostic::error(
-                    "--export was removed. Use \"unharnessed session export <file> [output]\".",
-                ));
             }
             _ if arg.starts_with("--list-models=") => {
                 result.diagnostics.push(Diagnostic::error(
@@ -789,22 +764,6 @@ mod tests {
     fn end_of_options_marker() {
         let parsed = parse(&["--", "-x", "--mode"]);
         assert_eq!(parsed.messages, vec!["-x", "--mode"]);
-    }
-
-    #[test]
-    fn export_removed_without_internal_marker() {
-        let parsed = parse(&["--export", "foo"]);
-        assert_eq!(
-            last_error(&parsed),
-            "--export was removed. Use \"unharnessed session export <file> [output]\"."
-        );
-        let marker: Vec<String> = vec![
-            INTERNAL_RUNTIME_COMMAND_MARKER.into(),
-            "--export".into(),
-            "foo".into(),
-        ];
-        let parsed = parse_args(&marker);
-        assert_eq!(parsed.export.as_deref(), Some("foo"));
     }
 
     #[test]
