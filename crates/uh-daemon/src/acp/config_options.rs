@@ -163,9 +163,9 @@ pub(crate) struct ModelOptionsCache {
     /// fingerprint string (the catalog is stable between refreshes); a
     /// different slice recomputes the fingerprint and rebuilds the head.
     fingerprint: Option<(u64, usize, String)>,
-    /// The rendered head, shared: the per-refresh current-model upsert
-    /// clones the `Arc` (a refcount bump) instead of deep-copying ~1334
-    /// options.
+    /// The rendered head, shared: a refresh takes an `Arc` refcount bump
+    /// and clones the ~1334 option elements once into the owned output Vec,
+    /// instead of deep-copying them twice (`make_mut` then `to_vec`).
     options: Option<Arc<[SessionConfigSelectOption]>>,
 }
 
@@ -258,10 +258,10 @@ fn discovered_model_options(models: &[Model]) -> Vec<SessionConfigSelectOption> 
 /// No model resolves to no options, exactly like the TS builder.
 ///
 /// The discovered-model head is reused from `cache` across refreshes (only
-/// recomputed when the catalog changed); the current model is upserted
-/// into a copy of it live, so a failover switch, a revoked or undiscovered
-/// current model, and a thinking-level resize are all observed without a
-/// full rebuild.
+/// recomputed when the catalog changed); the current model is upserted into
+/// the single owned copy of it built for the output, so a failover switch, a
+/// revoked or undiscovered current model, and a thinking-level resize are
+/// all observed without a full rebuild or a second deep copy.
 pub fn session_config_options(
     model: Option<PickerModel>,
     thinking_level: &str,
@@ -280,36 +280,35 @@ pub fn session_config_options(
     let value = model_value(&model.provider, &model.id);
     let name = format!("{} ({})", model.name, model.provider);
     let meta = model.meta.as_ref().map(model_meta);
-    // The current model upserted into the shared head: an `Arc` clone of
-    // the head (a refcount bump, not a ~1334-option deep copy) when the
-    // current model is already discovered, else the head plus the appended
-    // entry. The discovered slot keeps its `_meta` when the live view has
-    // none (the agent-state view), and its name follows the live model.
-    let available: Arc<[SessionConfigSelectOption]> =
-        if let Some(index) = head.iter().position(|option| option.value == value) {
-            let mut updated = Arc::clone(&head);
-            let slot = Arc::make_mut(&mut updated).get_mut(index).expect("the slot exists");
-            if slot.meta.is_none() {
-                slot.meta = meta;
-            }
-            slot.name = name;
-            updated
-        } else {
-            let mut updated = head.to_vec();
-            updated.push(SessionConfigSelectOption {
-                value: value.clone(),
-                name,
-                meta,
-            });
-            Arc::from(updated)
-        };
+    // Build the owned option list directly from the shared head: one clone
+    // of its elements, with the current model upserted in place. No
+    // `Arc::make_mut` deep copy of the head and no second `to_vec()` for the
+    // published option — `available` is moved into the output below. The
+    // discovered slot keeps its `_meta` when the live view has none (the
+    // agent-state view), and its name follows the live model.
+    let mut available: Vec<SessionConfigSelectOption> = head.iter().cloned().collect();
+    if let Some(slot) = available
+        .iter_mut()
+        .find(|option| option.value == value)
+    {
+        if slot.meta.is_none() {
+            slot.meta = meta;
+        }
+        slot.name = name;
+    } else {
+        available.push(SessionConfigSelectOption {
+            value: value.clone(),
+            name,
+            meta,
+        });
+    }
     let mut options = vec![SessionConfigOption {
         id: "model".to_string(),
         name: "Model".to_string(),
         kind: "select",
         category: "model".to_string(),
         current_value: value.into(),
-        options: available.to_vec(),
+        options: available,
     }];
     // #2858's map-driven capability: the levels list is the capability on
     // both transports (the in-process side computes
