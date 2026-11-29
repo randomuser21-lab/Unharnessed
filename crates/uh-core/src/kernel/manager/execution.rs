@@ -64,7 +64,14 @@ impl Inner {
     ) -> anyhow::Result<()> {
         let started = Instant::now();
         loop {
+            // Register the waiter before reading the state. `notify_waiters`
+            // wakes the waiters that exist at the time of the call: an idle
+            // notification landing between the guard check below and the
+            // first poll of this future must not be lost (it used to cost a
+            // full interrupt interval before the loop re-checked).
             let notified = self.busy_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let g = lock(&self.guarded);
                 if g.active_execution.is_none() {
@@ -73,6 +80,11 @@ impl Inner {
                 if g.state == KernelState::Shutdown {
                     return Err(anyhow!("Kernel has been shut down"));
                 }
+            }
+            // A settle may have landed after the check. Re-check from the top
+            // instead of interrupting an execution that is no longer active.
+            if notified.as_mut().enable() {
+                continue;
             }
             let elapsed = started.elapsed();
             if elapsed >= Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS) {
@@ -240,6 +252,7 @@ impl Inner {
                 let _ = tx.send(Ok(InternalExecuteResult {
                     result,
                     done_fields,
+                    reached_kernel: true,
                 }));
             }
         }

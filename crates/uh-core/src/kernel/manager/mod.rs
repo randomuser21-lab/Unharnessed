@@ -123,11 +123,16 @@ pub(crate) struct ActiveExecution {
 pub(crate) struct InternalExecuteResult {
     result: ExecuteResult,
     done_fields: Option<Value>,
+    /// Whether the request actually reached the kernel and was settled
+    /// there. Pre-start aborts and pre-write errors return without an
+    /// execution, so they must not announce a `KernelChange::Cell`.
+    reached_kernel: bool,
 }
 
 impl InternalExecuteResult {
     fn aborted(started: Instant) -> Self {
         Self {
+            reached_kernel: false,
             result: ExecuteResult {
                 stdout: String::new(),
                 stderr: String::new(),
@@ -648,8 +653,12 @@ impl ReplKernelManager {
     pub async fn execute(&self, code: &str, opts: ExecuteOptions) -> anyhow::Result<ExecuteResult> {
         self.wait_for_protocol_repair(opts.signal.as_ref()).await?;
         let result = self.enqueue_execute(code, opts, None).await;
-        // A failed cell may have bound names before it failed.
-        self.inner.notify_change(KernelChange::Cell);
+        if matches!(&result, Ok(r) if r.reached_kernel) {
+            // A cell that reached the kernel may have bound names even when
+            // it failed or was interrupted. A pre-start abort / pre-write
+            // error ran no user code, so there is nothing to announce.
+            self.inner.notify_change(KernelChange::Cell);
+        }
         let result = result?;
         if result.result.status == ExecuteStatus::Ok {
             self.schedule_snapshot();
