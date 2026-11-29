@@ -22,7 +22,15 @@ impl SessionManager {
     /// consistent snapshot — re-call after a mutation for a fresh one.
     #[must_use]
     pub fn active_context(&self) -> Arc<super::SessionContext> {
-        let leaf_id = self.get_leaf_id();
+        // A retained row whose disk write failed is still served to the
+        // model: only the durable tip is withheld from `next_base`, not the
+        // row the operator was told about. Withholding it from the context
+        // too would silently drop the message from the live conversation.
+        let served_leaf = self
+            .unpersisted_leaf_id
+            .as_deref()
+            .or_else(|| self.get_leaf_id());
+        let leaf_id = served_leaf;
         let revision = self.file_entries.len() as u64;
         // The cache is a `OnceLock` because the read takes `&self`: the
         // invalidation arms take `&mut self` and clear it, so a stale memo

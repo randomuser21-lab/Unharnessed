@@ -102,6 +102,12 @@ impl SessionManager {
                 self.by_id.insert(id.clone(), index);
                 self.leaf_id = Some(id);
             }
+            self.unpersisted_leaf_id = None;
+        } else {
+            // Keep the row in the served context even though it is not a
+            // durable parent: `active_context` walks from this id, while
+            // `next_base` still uses the durable `leaf_id` above.
+            self.unpersisted_leaf_id = Some(id.clone());
         }
         (id, write_error)
     }
@@ -365,6 +371,7 @@ impl SessionManager {
             "hydrate full session history before this operation"
         );
         self.leaf_id = leaf_id.map(str::to_string);
+        self.unpersisted_leaf_id = None;
     }
 
     /// Apply a label entry to the label index (last label wins).
