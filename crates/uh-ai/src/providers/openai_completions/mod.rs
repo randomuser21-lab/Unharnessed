@@ -25,6 +25,7 @@ use crate::types::{
 mod convert;
 mod errors;
 mod params;
+mod service_tier;
 mod stream;
 
 pub use stream::stream_openai_completions;

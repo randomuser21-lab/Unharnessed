@@ -1,41 +1,11 @@
-//! `OpenAI` Responses stream hooks, reasoning-summary options, and service-tier
-//! pricing. Section of the port of
-//! `packages/ai/src/providers/openai-responses.ts`.
+//! Service-tier pricing for OpenAI-compatible completions.
+//!
+//! The Responses-specific stream hooks were removed with the subscription
+//! providers; the price multiplier is still applied by the completions
+//! stream when a proxy reports a service tier on an OpenAI-compatible
+//! request.
 
 use crate::types::Usage;
-
-/// Reasoning summary mode requested from the Responses API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
-pub enum ReasoningSummary {
-    Auto,
-    Detailed,
-    Concise,
-}
-
-impl ReasoningSummary {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReasoningSummary::Auto => "auto",
-            ReasoningSummary::Detailed => "detailed",
-            ReasoningSummary::Concise => "concise",
-        }
-    }
-}
-
-/// Hook resolving the effective service tier from response and request tiers.
-pub type ResolveServiceTierFn =
-    Box<dyn Fn(Option<String>, Option<String>) -> Option<String> + Send>;
-/// Hook applying service-tier pricing to a usage block.
-pub type ApplyServiceTierPricingFn = Box<dyn Fn(&mut Usage, Option<String>) + Send>;
-
-/// Service-tier hooks mirroring the TS `OpenAIResponsesStreamOptions`.
-#[derive(Default)]
-pub struct ResponsesStreamHooks {
-    pub request_service_tier: Option<crate::types::ServiceTier>,
-    pub resolve_service_tier: Option<ResolveServiceTierFn>,
-    pub apply_service_tier_pricing: Option<ApplyServiceTierPricingFn>,
-}
 
 /// Multipliers per <https://developers.openai.com/api/docs/pricing>.
 pub fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {

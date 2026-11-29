@@ -14,8 +14,11 @@ use crate::utils_inner::ProviderError;
 
 fn resolve_provider(api: &str) -> Result<Arc<dyn crate::registry::Provider>, ProviderError> {
     ensure_builtins();
-    get_api_provider(api)
-        .ok_or_else(|| ProviderError::Message(format!("No API provider registered for api: {api}")))
+    get_api_provider(api).ok_or_else(|| {
+        ProviderError::Message(format!(
+            "Unsupported API: {api} (only openai-completions is supported)"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
