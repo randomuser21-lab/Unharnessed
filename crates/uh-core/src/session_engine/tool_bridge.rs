@@ -4,6 +4,7 @@
 //! loop unchanged.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use uh_agent::abort::AbortSignal;
 use uh_agent::types::{
@@ -16,12 +17,32 @@ use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecution
 /// A loop-visible tool backed by a uh-core definition.
 pub struct ToolDefinitionBridge {
     definition: ToolDefinition,
+    log: Option<Arc<super::tool_usage_log::ToolUsageLog>>,
+    session_id: String,
 }
 
 impl ToolDefinitionBridge {
     #[must_use]
     pub fn new(definition: ToolDefinition) -> Self {
-        Self { definition }
+        Self {
+            definition,
+            log: None,
+            session_id: String::new(),
+        }
+    }
+
+    /// Attach the session's tool-usage log so every execution is recorded.
+    #[must_use]
+    pub fn with_log(
+        definition: ToolDefinition,
+        log: Arc<super::tool_usage_log::ToolUsageLog>,
+        session_id: String,
+    ) -> Self {
+        Self {
+            definition,
+            log: Some(log),
+            session_id,
+        }
     }
 }
 
@@ -77,6 +98,9 @@ impl AgentTool for ToolDefinitionBridge {
         on_update: AgentToolUpdateCallback,
     ) -> uh_agent::BoxFut<'static, anyhow::Result<AgentToolResult>> {
         let definition = self.definition.clone();
+        let tool_name = definition.name.clone();
+        let log = self.log.clone();
+        let session_id = self.session_id.clone();
         Box::pin(async move {
             let abort = crate::tools::tool_definition::AbortSignal::new();
             // Ends the relay below when the call settles or is dropped: a
@@ -119,16 +143,77 @@ impl AgentTool for ToolDefinitionBridge {
                     });
                 }));
             let f = definition.execute.clone();
-            let result: ToolExecutionResult =
-                f(&tool_call_id, params, Some(abort), tool_on_update).await?;
-            let details = result.details.clone().unwrap_or(serde_json::Value::Null);
-            let is_error = result.is_error;
-            Ok(AgentToolResult {
-                content: convert_content(result),
-                details,
-                terminate: None,
-                is_error,
-            })
+            let logged_params = params.clone();
+            let started = Instant::now();
+            let executed: anyhow::Result<ToolExecutionResult> =
+                f(&tool_call_id, params, Some(abort), tool_on_update).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match executed {
+                Ok(result) => {
+                    if let Some(log) = &log {
+                        let excerpt = result
+                            .content
+                            .iter()
+                            .filter_map(|block| match block {
+                                crate::tools::tool_definition::ToolContentBlock::Text { text } => {
+                                    Some(text.clone())
+                                }
+                                crate::tools::tool_definition::ToolContentBlock::Image {
+                                    ..
+                                } => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let error_message = if result.is_error {
+                            let from_details = result
+                                .details
+                                .as_ref()
+                                .and_then(|details| details.get("errorEname"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string);
+                            Some(from_details.unwrap_or_else(|| {
+                                excerpt.lines().next().unwrap_or("tool error").to_string()
+                            }))
+                        } else {
+                            None
+                        };
+                        log.record(super::tool_usage_log::ToolUsageLog::entry(
+                            &tool_name,
+                            &session_id,
+                            &tool_call_id,
+                            &logged_params,
+                            duration_ms,
+                            !result.is_error,
+                            error_message.as_deref(),
+                            &excerpt,
+                        ));
+                    }
+                    let details = result.details.clone().unwrap_or(serde_json::Value::Null);
+                    let is_error = result.is_error;
+                    Ok(AgentToolResult {
+                        content: convert_content(result),
+                        details,
+                        terminate: None,
+                        is_error,
+                    })
+                }
+                Err(error) => {
+                    if let Some(log) = &log {
+                        let message = format!("{error:#}");
+                        log.record(super::tool_usage_log::ToolUsageLog::entry(
+                            &tool_name,
+                            &session_id,
+                            &tool_call_id,
+                            &logged_params,
+                            duration_ms,
+                            false,
+                            Some(&message),
+                            "",
+                        ));
+                    }
+                    Err(error)
+                }
+            }
         })
     }
 

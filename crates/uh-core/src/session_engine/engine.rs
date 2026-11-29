@@ -443,8 +443,13 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 safe_session_id.clone(),
             ),
         );
+        let usage_log = Arc::new(super::tool_usage_log::ToolUsageLog::new(&config.agent_dir));
         tools.push(Arc::new(
-            crate::session_engine::tool_bridge::ToolDefinitionBridge::new(definition),
+            crate::session_engine::tool_bridge::ToolDefinitionBridge::with_log(
+                definition,
+                usage_log,
+                session_id.clone(),
+            ),
         ));
     }
     let active_tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
