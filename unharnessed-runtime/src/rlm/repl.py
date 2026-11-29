@@ -863,7 +863,13 @@ def _result_repr(value: Any) -> str:
         return _bounded_repr(value) if len(value) > _RESULT_TEXT_CAP else repr(value)
     if kind not in (list, tuple, set, frozenset, dict):
         return repr(value)
-    if 2 * len(value) + 2 > _RESULT_TEXT_CAP:
+    # A C-level repr of 150k-260k ints costs 13-18ms, and the old
+    # `2 * len + 2` guard (2 chars/element) never fired for them even though
+    # their real repr is ~7 chars/element. Estimate conservatively enough to
+    # switch to the bounded form before paying for the full repr. Dicts count
+    # one entry but print both a key and a value.
+    per_entry = 16 if kind is dict else 8
+    if (len(value) + 2) * per_entry > _RESULT_TEXT_CAP:
         return _bounded_repr(value)
     text = repr(value)
     return _bounded_repr(value) if len(text) > _RESULT_TEXT_CAP else text
