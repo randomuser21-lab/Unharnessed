@@ -354,7 +354,7 @@ pub fn ipython_tool_schema() -> serde_json::Value {
 }
 
 pub fn ipython_tool_description() -> &'static str {
-    "Run Python cells. `code` is an array; order is preserved. A single cell without flags runs in the persistent REPL. Multiple cells run in isolated parallel kernels: they see current REPL variables but do not share variables they create; exact duplicates run once and their side effects are not replayed. `background: true` detaches even a single cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
+    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run at once in isolated kernels, so unrelated reads, searches, builds or checks finish together. They see the current REPL variables, so reading state is fine. Only variables they CREATE are private to each cell: do NOT put dependent steps in the same batch; when a later step needs an earlier result, use `wait_for` or a separate call. A single cell runs in the persistent REPL and keeps its state. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches even one cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
 }
 
 /// Normalize legacy `{"code": "..."}` calls to the array form before validation.
@@ -1120,7 +1120,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         label: "ipython".to_string(),
         description: ipython_tool_description().to_string(),
         prompt_snippet:
-            "ipython - persistent Python REPL for code, state, and bash() orchestration".to_string(),
+            "ipython - Python REPL; `code[]` runs independent cells in parallel; background and wait_for for detached work".to_string(),
         // The kernel is single-threaded; calls must not run in parallel.
         execution_mode: Some(ExecutionMode::Sequential),
         parameters: ipython_tool_schema(),
