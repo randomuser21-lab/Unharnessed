@@ -786,6 +786,16 @@ fn background_work_settled(
     })
 }
 
+impl Drop for SessionEngine {
+    fn drop(&mut self) {
+        // An engine can be abandoned without an explicit async dispose.
+        // Sweep the output directories such a session leaves in the shared
+        // temp root; `purge_orphan_output_dirs` only touches empty ones, so
+        // a job still writing (or another live session) is never disturbed.
+        crate::tools::ipython::purge_orphan_output_dirs();
+    }
+}
+
 impl SessionEngine {
     /// Live model-facts bookkeeping for the turn-boundary surface: after
     /// a model switch the registered `model.info` handler follows the
@@ -894,6 +904,7 @@ impl SessionEngine {
         // provisioner: kill them first, silently, before the kernel teardown.
         self.ipython_jobs.kill_all().await;
         self.provisioner.dispose(None).await;
+        crate::tools::ipython::purge_orphan_output_dirs();
     }
 
     /// Release the session's kernel now with a final namespace snapshot,
