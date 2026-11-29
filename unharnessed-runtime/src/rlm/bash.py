@@ -202,11 +202,26 @@ def _live_cell_owner() -> asyncio.Task[Any] | None:
     return None
 
 
+class _OutputText(str):
+    """Output that works both as text and as the legacy ``output()`` call."""
+
+    def __call__(self) -> str:
+        return str(self)
+
+
 @dataclass(frozen=True)
 class BashResult:
     exit_code: int
     output: str
     duration: float
+
+    def __await__(self):
+        # A model that awaits the result of gather() again gets the result
+        # itself instead of a TypeError.
+        async def _self() -> BashResult:
+            return self
+
+        return _self().__await__()
 
     @property
     def ok(self) -> bool:
@@ -902,7 +917,7 @@ class BashHandle:
                 output = self._buffer.take_text()
             self._result = BashResult(
                 exit_code=exit_code,
-                output=output,
+                output=_OutputText(output),
                 duration=time.monotonic() - self._started,
             )
             self._completion_output = None
