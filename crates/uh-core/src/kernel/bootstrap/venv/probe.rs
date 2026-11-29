@@ -27,6 +27,7 @@ use super::{
 /// is outside the managed venv's two-layer cache (the d14 ruling).
 const MISSING_IMPORT_MARKER: &str = "__UH_MISSING_IMPORT__";
 const RUNTIME_NOT_READY_MARKER: &str = "__UH_RUNTIME_NOT_READY__";
+const RUNTIME_ERROR_MARKER: &str = "__UH_RUNTIME_ERROR__";
 
 /// One missing import as the caller will report it. `label` is preserved
 /// verbatim; `is_skill` is decided in Rust and never sent to the
@@ -38,11 +39,15 @@ pub(crate) struct OverrideMissingImport {
     pub is_skill: bool,
 }
 
-/// The `(ready, missing_labels)` result of the batched override probe.
+/// The `(ready, missing_labels)` result of the batched override probe, plus
+/// the first line of the failing assertion's message when the runtime check
+/// itself rejected the interpreter (so the override error names the real
+/// cause instead of a generic "missing a runtime" verdict).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverrideProbeResult {
     pub ready: bool,
     pub missing: Vec<OverrideMissingImport>,
+    pub runtime_error: Option<String>,
 }
 
 /// Every label, used only when the interpreter could not be started or died:
@@ -58,12 +63,13 @@ fn every_label_missing(imports: &[(String, String, bool)]) -> Vec<OverrideMissin
 }
 
 /// The batched probe: the runtime-ready assertions plus every default-extra
-/// and Python-skill import in ONE interpreter. Returns the ready verdict and
-/// the missing labels in input order (default extras first, then skills).
+/// and Python-skill import in ONE interpreter. Returns the ready verdict,
+/// the missing labels in input order (default extras first, then skills),
+/// and the failing assertion message when the runtime check rejected it.
 fn batched_override_probe(
     python: &str,
     python_skills: &[KernelPythonSkill],
-) -> (bool, Vec<OverrideMissingImport>) {
+) -> (bool, Vec<OverrideMissingImport>, Option<String>) {
     let imports: Vec<(String, String, bool)> = DEFAULT_RLM_EXTRA_PACKAGES
         .iter()
         .map(|(_, import, label)| ((*import).to_string(), (*label).to_string(), false))
@@ -78,11 +84,17 @@ fn batched_override_probe(
 
     // The imports only run when the runtime check passed — the separate
     // probes short-circuited the same way. The flag decided in the child
-    // keeps that ordering inside one interpreter.
-    let mut code = String::from("import sys\nimport importlib\n_uh_ready = True\ntry:\n    ");
+    // keeps that ordering inside one interpreter. Every assertion gets its
+    // own (indented) line: the single `-c` then executes byte-for-byte the
+    // same statements as running them one at a time, and a failing one
+    // reports its own message instead of a whole semicolon chain.
+    let mut code = String::from("import sys\nimport importlib\n_uh_ready = True\ntry:\n");
+    for line in RUNTIME_READY_CHECK.lines() {
+        let _ = writeln!(code, "    {line}");
+    }
     let _ = write!(
         code,
-        "{RUNTIME_READY_CHECK}\nexcept BaseException:\n    _uh_ready = False\n    print(\"{RUNTIME_NOT_READY_MARKER}\")\nif _uh_ready:\n    pass\n"
+        "except BaseException as _uh_error:\n    _uh_ready = False\n    print(\"{RUNTIME_NOT_READY_MARKER}\")\n    print(\"{RUNTIME_ERROR_MARKER}\" + str(_uh_error)[:200].replace(\"\\n\", \" \").replace(\"\\r\", \" \"))\nif _uh_ready:\n    pass\n"
     );
     for (index, (module_name, _, _)) in imports.iter().enumerate() {
         // `{:?}` on a &str is a quoted Rust literal, which is also a
@@ -101,15 +113,25 @@ fn batched_override_probe(
     // Hidden window on Windows (TS `spawnHidden`).
     crate::platform::process::set_no_window(&mut child);
     let Ok(output) = child.output() else {
-        return (false, every_label_missing(&imports));
+        return (false, every_label_missing(&imports), None);
     };
     if !output.status.success() {
-        return (false, every_label_missing(&imports));
+        return (false, every_label_missing(&imports), None);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let ready = !stdout
         .lines()
         .any(|line| line.trim() == RUNTIME_NOT_READY_MARKER);
+    // Only the static assertion messages travel back through this sentinel:
+    // caller-facing labels never enter generated Python and are never parsed
+    // from it, so a quote or newline in a skill name cannot leak in here.
+    let runtime_error = stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(RUNTIME_ERROR_MARKER)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string)
+    });
     let mut missing = vec![false; imports.len()];
     for line in stdout.lines() {
         if let Some(index) = line.trim().strip_prefix(MISSING_IMPORT_MARKER) {
@@ -126,7 +148,7 @@ fn batched_override_probe(
         .filter(|(_, is_missing)| *is_missing)
         .map(|((_, label, is_skill), _)| OverrideMissingImport { label, is_skill })
         .collect();
-    (ready, missing_labels)
+    (ready, missing_labels, runtime_error)
 }
 
 fn run_quiet(command: &str, args: &[&str]) -> bool {
@@ -150,7 +172,34 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
 /// must accept a property descriptor there. The member is still required to
 /// exist, and the three methods are still required to be callable: a runtime
 /// missing or mangling any part of the handle surface still fails the probe.
-const RUNTIME_READY_CHECK: &str = "import rlm; from rlm import McpIntegration; import rlm.mcp as mcp; _mcp_discovery_methods = ['list_connections', 'search_tools', 'describe_tool']; assert callable(mcp.list_tools); assert callable(mcp.call_tool); assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), \"rlm.mcp is missing MCP discovery methods (list_connections, search_tools, describe_tool); the kernel venv needs a current unharnessed-runtime\"; assert not hasattr(mcp, 'list_plugins'); assert callable(rlm.host_request); assert not hasattr(rlm, 'background'); from rlm.bash import BashHandle, BashResult; assert callable(rlm.bash); assert all(hasattr(BashHandle, _m) for _m in ('tail', 'output', 'poll', 'kill')); assert all(callable(getattr(BashHandle, _m)) for _m in ('tail', 'poll', 'kill')); assert callable(getattr(BashHandle, 'output', None)) or isinstance(getattr(BashHandle, 'output', None), property); assert {'exit_code', 'output', 'duration'} <= set(BashResult.__dataclass_fields__); import rlm.repl as _repl; assert callable(_repl.main); assert callable(_repl.emit); assert callable(_repl.host_request); assert callable(_repl.is_active); assert _repl.PROTOCOL_VERSION == 3; assert callable(rlm.emit); assert not hasattr(rlm, 'HOST_COMM_TARGET'); assert not hasattr(mcp, 'install_shutdown_hook')";
+/// One statement per line, so the batched override probe executes exactly the
+/// same statements as separate `python -c` calls and a failure names its own
+/// assertion. Both this path and the memoized managed-venv path share it.
+const RUNTIME_READY_CHECK: &str = r#"import rlm
+from rlm import McpIntegration
+import rlm.mcp as mcp
+_mcp_discovery_methods = ['list_connections', 'search_tools', 'describe_tool']
+assert callable(mcp.list_tools)
+assert callable(mcp.call_tool)
+assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), "rlm.mcp is missing MCP discovery methods (list_connections, search_tools, describe_tool); the kernel venv needs a current unharnessed-runtime"
+assert not hasattr(mcp, 'list_plugins')
+assert callable(rlm.host_request)
+assert not hasattr(rlm, 'background')
+from rlm.bash import BashHandle, BashResult
+assert callable(rlm.bash)
+assert all(hasattr(BashHandle, _m) for _m in ('tail', 'output', 'poll', 'kill'))
+assert all(callable(getattr(BashHandle, _m)) for _m in ('tail', 'poll', 'kill'))
+assert callable(getattr(BashHandle, 'output', None)) or isinstance(getattr(BashHandle, 'output', None), property)
+assert {'exit_code', 'output', 'duration'} <= set(BashResult.__dataclass_fields__)
+import rlm.repl as _repl
+assert callable(_repl.main)
+assert callable(_repl.emit)
+assert callable(_repl.host_request)
+assert callable(_repl.is_active)
+assert _repl.PROTOCOL_VERSION == 3
+assert callable(rlm.emit)
+assert not hasattr(rlm, 'HOST_COMM_TARGET')
+assert not hasattr(mcp, 'install_shutdown_hook')"#;
 
 /// The caller-owned override entry point: one interpreter for the runtime
 /// verdict and every import. Its result is unpacked by the caller-facing
@@ -159,8 +208,12 @@ pub(crate) fn has_unharnessed_runtime(
     python: &str,
     python_skills: &[KernelPythonSkill],
 ) -> OverrideProbeResult {
-    let (ready, missing) = batched_override_probe(python, python_skills);
-    OverrideProbeResult { ready, missing }
+    let (ready, missing, runtime_error) = batched_override_probe(python, python_skills);
+    OverrideProbeResult {
+        ready,
+        missing,
+        runtime_error,
+    }
 }
 
 /// The memoized path's probe: the runtime-ready assertions and the pinned
