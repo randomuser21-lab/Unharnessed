@@ -394,6 +394,10 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
             providers.clone(),
             tx.clone(),
         );
+        // Handlers are awaited here to keep frames in request order. A
+        // prompt detaches its turn, and `session/close` bounds its teardown,
+        // so no request can park this loop indefinitely; SIGTERM also
+        // breaks it while a handler is in flight.
         tokio::select! {
             _ = handler => {}
             () = &mut terminated => break,
@@ -554,6 +558,9 @@ fn spawn_handler(
                     handle_notification(method, params, state).await;
                 }
             }
+            // A client's reply to a server-initiated request is not a
+            // request: there is nothing to answer, silently ignore it.
+            Incoming::Response => {}
         }
     })
 }
@@ -994,36 +1001,51 @@ async fn handle_session_close(
         ));
         return;
     };
-    entry.session.abort_auto_compaction();
-    entry.session.agent().abort();
-    entry.session.agent().clear_all_queues();
-    entry.session.agent().wait_for_idle().await;
-    // The cancelled prompt resolves before the close response: the turn task
-    // is awaited first and its frames already sit in the write queue.
-    if let Some(task) = entry.prompt_task.take() {
-        let _ = task.await;
-    }
-    // The refresh listener goes away with the session (no later agent
-    // run refreshes a closed session), then the serialized config work
-    // settles before the producer fences (TS `await configTask` in
-    // `session/close`).
-    if let Some(subscription) = entry.config_refresh.take() {
-        subscription.unsubscribe().await;
-    }
-    let _ = mode.config_queue.lock().await;
-    entry.session.unsubscribe().await;
-    // Keep the backing session fenced until a replacement ACP session is
-    // admitted.
-    entry.session.close_producer().await;
-    mcp::release_session_servers(&mode).await;
-    // Flush the namespace snapshot and release the kernel, revivable: a
-    // replacement session on this connection boots a fresh kernel that
-    // revives it, and so does a later process resuming the session.
-    mode.engine.stop_kernel_snapshot().await;
+    // Teardown is bounded like the process-exit teardown: a turn whose
+    // settlement never finishes (e.g. a stalled config refresh) must not
+    // park the stdin read loop and hide EOF forever. The prompt itself
+    // stays a detached task and keeps running; only this close's wait has
+    // a deadline.
+    let settled = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
+        entry.session.abort_auto_compaction();
+        entry.session.agent().abort();
+        entry.session.agent().clear_all_queues();
+        entry.session.agent().wait_for_idle().await;
+        // The cancelled prompt resolves before the close response: the
+        // turn task is awaited first and its frames already sit in the
+        // write queue.
+        if let Some(task) = entry.prompt_task.take() {
+            let _ = task.await;
+        }
+        // The refresh listener goes away with the session (no later agent
+        // run refreshes a closed session), then the serialized config work
+        // settles before the producer fences (TS `await configTask` in
+        // `session/close`).
+        if let Some(subscription) = entry.config_refresh.take() {
+            subscription.unsubscribe().await;
+        }
+        let _ = mode.config_queue.lock().await;
+        entry.session.unsubscribe().await;
+        // Keep the backing session fenced until a replacement ACP session
+        // is admitted.
+        entry.session.close_producer().await;
+        mcp::release_session_servers(&mode).await;
+        // Flush the namespace snapshot and release the kernel, revivable:
+        // a replacement session on this connection boots a fresh kernel
+        // that revives it, and so does a later process resuming it.
+        mode.engine.stop_kernel_snapshot().await;
+    })
+    .await
+    .is_ok();
     // The last write is flushed and the session fenced: give up the file
     // while this connection is still open, so another process can resume
-    // it without waiting for this ACP client to exit.
-    mode.release_session_lease().await;
+    // it without waiting for this ACP client to exit. A timed-out teardown
+    // leaves the release to the dead-owner reclaim, like exit teardown.
+    if settled {
+        mode.release_session_lease().await;
+    }
+    // Always answer: a stalled turn must not leave the client (or the
+    // read loop waiting on this handler) hanging on `session/close`.
     let _ = tx.send(jsonrpc::response(&id, &json!({})));
     let mut state = state.lock().await;
     state.session_close_in_flight = false;

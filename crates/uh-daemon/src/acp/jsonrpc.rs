@@ -30,6 +30,9 @@ pub enum Incoming {
         method: String,
         params: Value,
     },
+    /// A client's response to a server-initiated request (`result` or
+    /// `error`, no `method`). No reply is due.
+    Response,
 }
 
 /// Parse one line into an incoming message. `Err` carries the error
@@ -56,21 +59,35 @@ pub fn parse_line(line: &str) -> Result<Incoming, Value> {
         return Err(bad_request());
     }
     let Some(method) = object.get("method").and_then(Value::as_str) else {
-        // A bare response (no method) is client traffic; it is not an error,
-        // but it is also not a message the server can act on.
+        // A bare response (no method) is client traffic, not an error: it
+        // answers a request the server sent. Ignore it silently; a frame
+        // with neither `method` nor `result`/`error` is malformed.
+        if object.contains_key("result") || object.contains_key("error") {
+            return Ok(Incoming::Response);
+        }
         return Err(bad_request());
     };
     let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
     match object.get("id") {
-        Some(Value::Null) | None => Ok(Incoming::Notification {
+        // An absent id is a notification. A *present* null id is a request
+        // that must be answered with `id: null`.
+        None => Ok(Incoming::Notification {
             method: method.to_string(),
             params,
         }),
-        Some(id) => Ok(Incoming::Request {
+        Some(Value::Null) => Ok(Incoming::Request {
+            id: Value::Null,
+            method: method.to_string(),
+            params,
+        }),
+        // JSON-RPC 2.0 allows only string and number ids; echoing an
+        // object/array/bool id would produce an uncorrelatable frame.
+        Some(id) if id.is_string() || id.is_number() => Ok(Incoming::Request {
             id: id.clone(),
             method: method.to_string(),
             params,
         }),
+        Some(_) => Err(bad_request()),
     }
 }
 
@@ -124,6 +141,50 @@ mod tests {
         assert_eq!(parse_error["error"]["code"], PARSE_ERROR);
         let invalid = parse_line(r#"{"id":3,"result":null}"#).unwrap_err();
         assert_eq!(invalid["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn null_id_is_a_request_that_must_be_answered() {
+        let incoming = parse_line(
+            r#"{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            incoming,
+            Incoming::Request {
+                id: Value::Null,
+                method: "initialize".to_string(),
+                params: json!({"protocolVersion":1})
+            }
+        );
+    }
+
+    #[test]
+    fn non_scalar_ids_are_invalid_requests() {
+        for line in [
+            r#"{"jsonrpc":"2.0","id":{"a":1},"method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"initialize"}"#,
+        ] {
+            let error = parse_line(line).unwrap_err();
+            assert_eq!(error["error"]["code"], INVALID_REQUEST);
+            assert_eq!(error["id"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn client_responses_are_ignored_without_an_error_frame() {
+        assert_eq!(
+            parse_line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).unwrap(),
+            Incoming::Response
+        );
+        assert_eq!(
+            parse_line(
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"x"}}"#
+            )
+            .unwrap(),
+            Incoming::Response
+        );
     }
 
     #[test]
