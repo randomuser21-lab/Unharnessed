@@ -432,16 +432,28 @@ impl PrintGoalSurface {
             .store(true, Ordering::SeqCst);
     }
 
+    /// The live queue projection (TS `getSessionActionSnapshot`): a pending
+    /// turn's preview when one is still queued, the empty idle projection
+    /// otherwise. A completed action's drain must not claim an empty queue
+    /// while a follow-up turn is still pending.
+    async fn live_queue_snapshot(&self) -> Value {
+        match self.queued.lock().await.as_ref() {
+            Some(turn) => Self::queued_snapshot(turn),
+            None => json!({
+                "queuedCount": 0,
+                "steering": [],
+                "followUps": [],
+            }),
+        }
+    }
+
     /// The drained-queue frame (the admitted action completed; TS
-    /// `_emitQueueUpdate` with the empty projection).
+    /// `_emitQueueUpdate` with the queue's real remaining state — empty only
+    /// when nothing is still pending).
     async fn emit_action_drained(&self) {
         *self.active_label.lock().await = None;
-        self.emit_action_snapshot(json!({
-            "queuedCount": 0,
-            "steering": [],
-            "followUps": [],
-        }))
-        .await;
+        let snapshot = self.live_queue_snapshot().await;
+        self.emit_action_snapshot(snapshot).await;
     }
 
     /// Wire the goal usage accounting (and the phase/`goal_update`
@@ -678,10 +690,12 @@ impl PrintGoalSurface {
     /// queue drain: TS `resumeQueuedWork` -> `_createPreparedTurnAction`
     /// admission). The action's phase frames bookend the turn — `preparing`
     /// and `committing` ahead of it, the `running` frame on the loop's
-    /// `agent_start`, the drained-queue frame right after the run settles —
-    /// and the turn crosses the same boundary pair every print turn crosses
-    /// (TS `_prepareForCommit` -> `_runPreTurnCompaction` before, the
-    /// `agent_end` checks after).
+    /// `agent_start`, the drained-queue frame after the run settles — and the
+    /// turn crosses the same boundary pair every print turn crosses (TS
+    /// `_prepareForCommit` -> `_runPreTurnCompaction` before, the `agent_end`
+    /// checks after). The drained frame follows the settled boundary so any
+    /// compaction it records stays inside this action, matching
+    /// [`Self::run_session_command_continuation`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_queued_turn(
         &self,
@@ -708,8 +722,8 @@ impl PrintGoalSurface {
             .await
             .map_err(|error| format!("{error:#}"))?;
         engine.session.agent().wait_for_idle().await;
-        self.emit_action_drained().await;
         boundary.run_at_settled_turn(engine, model, api_key).await?;
+        self.emit_action_drained().await;
         Ok(())
     }
 }
