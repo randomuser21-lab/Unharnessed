@@ -56,8 +56,10 @@ pub struct RetriedTurn {
 impl SessionEngine {
     /// Re-issue a turn that settled with `failed` under the provider
     /// retry/failover policy (settings `retry`). `cancelled` stops the
-    /// backoff waits; `emit` observes the `auto_retry_start`/`_end` events.
-    /// A retry episode also leaves one durable `provider_retry_outcome` row.
+    /// backoff waits AND the failover switch (a cancellable checkpoint that
+    /// otherwise persists a model change); `emit` observes the
+    /// `auto_retry_start`/`_end` events. A retry episode also leaves one
+    /// durable `provider_retry_outcome` row.
     ///
     /// # Errors
     ///
@@ -158,6 +160,11 @@ impl SessionEngine {
             &candidates,
             primary_target.model.context_window,
             None,
+            // Production has no AbortSignal: the host's `cancelled()` is the
+            // abort source. Threading it in makes the failover loop's guards
+            // live — a cancel at the budget switch no longer persists a
+            // `model_change` row or starts a backup generation.
+            cancelled,
             || {
                 let first = first_attempt.replace(false);
                 let failed = failed.clone();

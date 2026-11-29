@@ -41,11 +41,12 @@ use uh_types::ai::Model;
 use super::auto_retry::{run_turn_with_auto_retry, AutoRetryEvent, RetryStartReason};
 use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
-    has_provider_stream_failure, is_agent_lifecycle_failure, is_context_overflow_failure,
-    is_faux_provider_queue_exhausted, is_permanent_provider_failure_kind,
-    is_unsupported_tool_failure, jittered_delay_ms, provider_retry_delay,
-    provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
-    provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
+    has_emitted_model_output, has_provider_stream_failure, is_agent_lifecycle_failure,
+    is_context_overflow_failure, is_faux_provider_queue_exhausted,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure,
+    provider_retry_delay, provider_retry_delay_jittered, provider_stream_failure_kind,
+    provider_stream_failure_retry_after_ms, provider_stream_failure_status, retry_jitter_rand01,
+    ProviderRetryDelay, ProviderRetryPolicy,
 };
 
 /// The provider-failover policy: per-provider retry budget and backoff
@@ -115,11 +116,45 @@ pub fn failover_retry_delay(
     failover: &ProviderFailoverPolicy,
     server_wait_cap_ms: u64,
 ) -> ProviderRetryDelay {
-    provider_retry_delay(
+    provider_retry_delay_maybe_jittered(
         attempt,
         retry_after_ms,
         &per_provider_policy(failover, server_wait_cap_ms),
+        None,
     )
+}
+
+/// Jittered form of [`failover_retry_delay`]: jitter the exponential backoff
+/// only, then re-apply the server's `Retry-After` as a floor so a retry never
+/// lands before the server's deadline.
+#[must_use]
+pub fn failover_retry_delay_jittered(
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+    failover: &ProviderFailoverPolicy,
+    server_wait_cap_ms: u64,
+    rand01: f64,
+) -> ProviderRetryDelay {
+    provider_retry_delay_maybe_jittered(
+        attempt,
+        retry_after_ms,
+        &per_provider_policy(failover, server_wait_cap_ms),
+        Some(rand01),
+    )
+}
+
+/// Shared implementation: `rand01 = None` keeps the plain (un-jittered)
+/// schedule, `Some` jitters only the exponential before the floor is applied.
+fn provider_retry_delay_maybe_jittered(
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+    policy: &ProviderRetryPolicy,
+    rand01: Option<f64>,
+) -> ProviderRetryDelay {
+    match rand01 {
+        None => provider_retry_delay(attempt, retry_after_ms, policy),
+        Some(rand) => provider_retry_delay_jittered(attempt, retry_after_ms, policy, rand),
+    }
 }
 
 /// Drive one turn through the provider-failover chain.
@@ -136,13 +171,21 @@ pub fn failover_retry_delay(
 /// reports it; every provider exhausting its budget surfaces the final
 /// failure like the single-provider loop does.
 ///
+/// `cancelled` is the host's abort source (in production, the `-p`/ACP
+/// cancellation callback — there is no `AbortSignal` to hand this driver).
+/// It is checked alongside `signal` at every loop checkpoint, including the
+/// budget-exhaustion switch: a cancelled turn never starts a new generation
+/// on a backup provider.
+///
 /// # Errors
 ///
 /// Returns the final attempt's error when every candidate provider exhausts
 /// its retry budget, or the `emit`/`switch`/`restore` callbacks' errors as
 /// they surface. An `attempt` that errors outright (instead of returning an
 /// error-stop message) propagates immediately, without spending any retry
-/// budget or invoking a callback.
+/// budget or invoking a callback — but if a switch already happened the
+/// primary is restored first, so a hard error never strands the session on
+/// the backup.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn_with_provider_failover<A, AF, E, EF, W, WF, S, SF, R, RF>(
     quick_policy: &ProviderRetryPolicy,
@@ -150,6 +193,7 @@ pub async fn run_turn_with_provider_failover<A, AF, E, EF, W, WF, S, SF, R, RF>(
     candidates: &[Model],
     context_window: u64,
     signal: Option<&AbortSignal>,
+    cancelled: &dyn Fn() -> bool,
     mut attempt: A,
     mut emit: E,
     mut wait: W,
@@ -183,12 +227,29 @@ where
         )
         .await;
     }
+    // The production host has no AbortSignal: its `cancelled` callback is the
+    // real abort source, and must be observed at every checkpoint (including
+    // the switch, which never waits and so never hits the wait-cancel guard).
+    let aborted = || signal.is_some_and(AbortSignal::is_aborted) || cancelled();
     let mut total_retries = 0u32;
     let mut retries_on_provider = 0u32;
     let mut candidate_index = 0usize;
     let mut switched = false;
     loop {
-        let message = attempt().await?;
+        let message = match attempt().await {
+            Ok(message) => message,
+            Err(error) => {
+                // A hard error on a post-switch attempt must not strand the
+                // live session on the backup provider/model: restore the
+                // primary before propagating the original error.
+                if switched {
+                    if let Err(restore_error) = restore().await {
+                        tracing::warn!("failover restore after attempt error failed: {restore_error}");
+                    }
+                }
+                return Err(error);
+            }
+        };
         if message.stop_reason != StopReason::Error {
             if switched {
                 let restored_model = restore().await?;
@@ -210,7 +271,7 @@ where
             }
             return Ok(message);
         }
-        if signal.is_some_and(AbortSignal::is_aborted) {
+        if aborted() {
             if switched {
                 let _ = restore().await?;
             }
@@ -225,6 +286,9 @@ where
             // `_isRetryableError`): the compact-and-retry recovery owns it.
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
+            // Already streamed/billed output: regenerating the turn would
+            // duplicate it in the transcript and the usage. Surface it.
+            || has_emitted_model_output(&message)
             || is_permanent_provider_failure_kind(
                 provider_stream_failure_kind(&message).as_deref(),
                 total_retries,
@@ -289,37 +353,62 @@ where
                 .await?;
                 return Ok(message);
             };
+            if aborted() {
+                // A cancelled turn must not pay for a blocking auth refresh
+                // or persist a `model_change` row, nor start a backup
+                // generation: bail out BEFORE the switch.
+                if switched {
+                    let _ = restore().await?;
+                }
+                return Ok(with_stop_reason_aborted(message));
+            }
             candidate_index += 1;
             retries_on_provider = 0;
             let backup_model = format!("{}/{}", next.provider, next.id);
-            switch(next).await?;
+            if let Err(error) = switch(next).await {
+                // The switch may have rebound the provider target before it
+                // failed (auth resolution / model persistence): restore the
+                // primary so a failed switch never strands the session.
+                let _ = restore().await;
+                return Err(error);
+            }
             switched = true;
-            // The TS backup-model retry re-issues immediately on the
-            // backup (`delayMs: 0`): no wait, no countdown.
-            emit(AutoRetryEvent::Start {
-                attempt: total_retries,
+            if aborted() {
+                // The switch blocks on auth resolution: a cancel that raced
+                // it must still stop before the backup generation starts.
+                let _ = restore().await?;
+                return Ok(with_stop_reason_aborted(message));
+            }
+            // The TS backup-model retry re-issues immediately on the backup
+            // (`delayMs: 0`): no wait, no countdown. `attempt` is the FIRST
+            // attempt on this provider, not the global retry counter — the
+            // wire event must never read "attempt 3 of 2".
+            if let Err(error) = emit(AutoRetryEvent::Start {
+                attempt: 1,
                 max_attempts: failover.max_retries,
                 delay_ms: 0,
                 error_message: final_error_of(&message),
                 reason: RetryStartReason::Backup { backup_model },
             })
-            .await?;
+            .await
+            {
+                let _ = restore().await;
+                return Err(error);
+            }
             continue;
         }
-        let delay = failover_retry_delay(
+        // Jitter only the exponential backoff; the server's `Retry-After`
+        // stays a floor re-applied after jitter. The jittered value is both
+        // waited and reported, so the countdown stays honest.
+        let delay = failover_retry_delay_jittered(
             retries_on_provider,
             provider_stream_failure_retry_after_ms(&message),
             failover,
             quick_policy.max_retry_delay_ms,
+            retry_jitter_rand01(),
         );
         let delay_ms = match delay {
-            // Jittered (SANCTIONED DIVERGENCE, operator ruling 2026-09-23):
-            // the jittered value is both waited and reported, so the
-            // interactive countdown stays honest while retried sessions
-            // spread off the same ladder ticks.
-            ProviderRetryDelay::Wait { delay_ms } => {
-                jittered_delay_ms(delay_ms, retry_jitter_rand01())
-            }
+            ProviderRetryDelay::Wait { delay_ms } => delay_ms,
             ProviderRetryDelay::ExceedsCap { retry_after_ms } => {
                 if switched {
                     let _ = restore().await?;
@@ -491,14 +580,35 @@ mod tests {
         restores: Vec<Option<String>>,
         waits: Vec<u64>,
         events: Vec<AutoRetryEvent>,
+        message: Option<AssistantMessage>,
     }
 
-    /// Run the driver over a scripted attempt sequence. Each entry is the
-    /// assistant message one attempt returns.
+    /// Run the driver over a scripted attempt sequence with no cancellation.
     async fn drive(
         failover: &ProviderFailoverPolicy,
         candidates: &[Model],
         script: Vec<AssistantMessage>,
+    ) -> Harness {
+        drive_inner(failover, candidates, script, &|| false).await
+    }
+
+    /// The same harness with an injectable host cancellation callback.
+    async fn drive_with_cancel(
+        failover: &ProviderFailoverPolicy,
+        candidates: &[Model],
+        script: Vec<AssistantMessage>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Harness {
+        drive_inner(failover, candidates, script, cancelled).await
+    }
+
+    /// Run the driver over a scripted attempt sequence. Each entry is the
+    /// assistant message one attempt returns.
+    async fn drive_inner(
+        failover: &ProviderFailoverPolicy,
+        candidates: &[Model],
+        script: Vec<AssistantMessage>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Harness {
         let script = Arc::new(Mutex::new(script));
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -506,12 +616,13 @@ mod tests {
         let restores: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let waits: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
         let events: Arc<Mutex<Vec<AutoRetryEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        run_turn_with_provider_failover(
+        let result = run_turn_with_provider_failover(
             &quick_policy(),
             failover,
             candidates,
             0,
             None,
+            cancelled,
             {
                 let script = Arc::clone(&script);
                 let attempts = Arc::clone(&attempts);
@@ -585,6 +696,7 @@ mod tests {
             restores: restores.lock().unwrap().clone(),
             waits: waits.lock().unwrap().clone(),
             events: events.lock().unwrap().clone(),
+            message: Some(result),
         };
         harness
     }
@@ -684,7 +796,9 @@ mod tests {
                     ..
                 },
                 AutoRetryEvent::Start {
-                    attempt: 3,
+                    // First attempt on the backup, not the global retry
+                    // counter: the wire event must not read "attempt 3 of 2".
+                    attempt: 1,
                     max_attempts: 2,
                     delay_ms: 0,
                     error_message: error_three,
@@ -705,6 +819,176 @@ mod tests {
                 && restored_model.as_deref() == Some("primary/glm-5.3")
         );
         assert!(shape_matches, "events: {:?}", harness.events);
+    }
+
+    /// Cancellation arriving exactly at the budget-exhaustion switch must
+    /// not pay for auth resolution, persist a `model_change` row, or start a
+    /// fresh generation on the backup. The injected `cancelled()` callback
+    /// turns true on the 4th `aborted()` check — the switch's own guard, after
+    /// the three post-attempt guards have already stayed false.
+    #[tokio::test]
+    async fn cancellation_at_the_switch_boundary_never_starts_a_backup() {
+        let candidates = vec![model("backup-a")];
+        let script = vec![
+            error_message(Some("server_error"), Some(500), "primary down 1"),
+            error_message(Some("server_error"), Some(500), "primary down 2"),
+            error_message(Some("server_error"), Some(500), "primary down 3"),
+            ok_message("never reached"),
+        ];
+        let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_calls_for_closure = Arc::clone(&cancel_calls);
+        let harness = drive_with_cancel(
+            &fast_failover(),
+            &candidates,
+            script,
+            &move || {
+                cancel_calls_for_closure.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
+            },
+        )
+        .await;
+        assert_eq!(harness.attempts, 3, "no attempt on the backup was issued");
+        assert!(
+            harness.switches.is_empty(),
+            "no provider switch was persisted: {:?}",
+            harness.switches
+        );
+        assert!(harness.restores.is_empty(), "nothing was switched away");
+        assert_eq!(
+            harness.message.expect("aborted message").stop_reason,
+            StopReason::Aborted
+        );
+    }
+
+    /// A hard error on the post-switch attempt used to `?` out of the loop
+    /// with the session permanently bound to the backup provider/model.
+    #[tokio::test]
+    async fn hard_error_after_a_switch_restores_the_primary() {
+        let candidates = vec![model("backup-a")];
+        let script = Arc::new(Mutex::new(vec![
+            Ok(error_message(Some("server_error"), Some(500), "primary down 1")),
+            Ok(error_message(Some("server_error"), Some(500), "primary down 2")),
+            Ok(error_message(Some("server_error"), Some(500), "primary down 3")),
+            Err(anyhow::anyhow!("No response produced.")),
+        ]));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let switches: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let restores: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let never = || false;
+        let error = run_turn_with_provider_failover(
+            &quick_policy(),
+            &fast_failover(),
+            &candidates,
+            0,
+            None,
+            &never,
+            {
+                let script = Arc::clone(&script);
+                let attempts = Arc::clone(&attempts);
+                move || {
+                    let script = Arc::clone(&script);
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        script.lock().unwrap().remove(0)
+                    }
+                }
+            },
+            |_| async { Ok(()) },
+            |_| async { true },
+            {
+                let switches = Arc::clone(&switches);
+                move |next: &Model| {
+                    let switches = Arc::clone(&switches);
+                    let next = next.clone();
+                    async move {
+                        switches
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}/{}", next.provider, next.id));
+                        Ok(())
+                    }
+                }
+            },
+            {
+                let restores = Arc::clone(&restores);
+                move || {
+                    let restores = Arc::clone(&restores);
+                    async move {
+                        restores.lock().unwrap().push(Some("primary/glm-5.3".to_string()));
+                        Ok(Some("primary/glm-5.3".to_string()))
+                    }
+                }
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "No response produced.");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(switches.lock().unwrap().len(), 1);
+        assert_eq!(switches.lock().unwrap()[0], "backup-a/glm-5.3");
+        assert_eq!(restores.lock().unwrap().len(), 1, "primary restored once");
+    }
+
+    /// A stream that emitted text and then failed must be surfaced once: no
+    /// retry wait and no provider switch (the partial is already in the
+    /// transcript and already billed).
+    #[tokio::test]
+    async fn partial_output_failure_never_switches_or_retries() {
+        let candidates = vec![model("backup-a")];
+        let mut partial = error_message(Some("server_error"), Some(500), "partial then 500");
+        partial.content = vec![AssistantContent::Text(TextContent {
+            text: "half a sentence".to_string(),
+            text_signature: None,
+        })];
+        let harness = drive(&fast_failover(), &candidates, vec![partial]).await;
+        assert_eq!(harness.attempts, 1);
+        assert!(harness.switches.is_empty());
+        assert!(harness.waits.is_empty());
+        assert_eq!(
+            harness.events.as_slice(),
+            &[AutoRetryEvent::End {
+                success: false,
+                attempt: 0,
+                final_error: Some("partial then 500".to_string()),
+                restored_model: None,
+            }]
+        );
+    }
+
+    /// The server's `Retry-After` is a floor on the failover schedule too:
+    /// a 40ms wait must not be jittered down to the 5ms exponential's ~4ms.
+    #[tokio::test]
+    async fn server_retry_after_floor_survives_failover_jitter() {
+        let candidates = vec![model("backup-a")];
+        let mut first = error_message(Some("rate_limit"), Some(429), "slow down");
+        first.diagnostics = Some(vec![AssistantMessageDiagnostic {
+            kind: "provider_stream_failure".to_string(),
+            timestamp: 0,
+            error: None,
+            details: Some(serde_json::json!({
+                "kind": "rate_limit", "status": 429, "retryAfterMs": 40,
+            })),
+        }]);
+        let harness = drive(
+            &fast_failover(),
+            &candidates,
+            vec![first, ok_message("done")],
+        )
+        .await;
+        assert_eq!(harness.attempts, 2);
+        assert_eq!(harness.waits, vec![40]);
+        assert!(
+            harness.events.iter().any(|event| matches!(
+                event,
+                AutoRetryEvent::Start {
+                    delay_ms: 40,
+                    ..
+                }
+            )),
+            "the reported delay must match the waited floor: {:?}",
+            harness.events
+        );
     }
 
     /// The whole-episode ceiling (operator ruling 2026-09-23: "30 retries
