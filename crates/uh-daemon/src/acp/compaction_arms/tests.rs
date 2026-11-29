@@ -9,11 +9,11 @@ use crate::FAUX_TEST_LOCK;
 const FAUX_REQUEST_BUDGET: u64 = 16_384;
 
 use serde_json::json;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 use uh_core::session_engine::engine::{create_session, SessionEngineConfig};
 use uh_core::session_engine::provider_adapter::real_stream_fn;
 
-use super::super::producer::UpdateProducer;
+use super::super::producer::{self, FrameStream, UpdateProducer};
 use super::super::prompt::handle_session_prompt;
 use super::super::session::AcpSession;
 use super::super::{AcpModeState, ConnectionState, SessionEntry};
@@ -29,7 +29,7 @@ struct AcpTestBed {
     state: std::sync::Arc<Mutex<ConnectionState>>,
     session_id: String,
     tx: super::super::producer::FrameSink,
-    frames: mpsc::UnboundedReceiver<serde_json::Value>,
+    frames: FrameStream,
     next_request_id: u64,
     engine: std::sync::Arc<SessionEngine>,
     /// Held so the engine's cwd outlives the test.
@@ -95,7 +95,7 @@ async fn acp_test_bed(
         .await
         .unwrap(),
     );
-    let (tx, frames) = mpsc::unbounded_channel::<serde_json::Value>();
+    let (tx, frames) = producer::frame_channel();
     let session_id = "acp-test-session".to_string();
     let producer = UpdateProducer::new(session_id.clone(), tx.clone());
     let autonomous = std::sync::Arc::new(Mutex::new(
@@ -151,6 +151,7 @@ async fn acp_test_bed(
         model_catalog: std::sync::Arc::new(tokio::sync::Mutex::new(
             super::super::config_options::ModelCatalogCache::new(),
         )),
+        counters: std::sync::Arc::new(producer::ConnectionCounters::new()),
     };
     AcpTestBed {
         mode,

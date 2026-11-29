@@ -97,7 +97,7 @@ pub(super) async fn watch(
             if let Ok(variables) = mode.engine.kernel_variables().await {
                 if sent_variables.as_ref() != Some(&variables) {
                     let params = json!({ "sessionId": session_id, "variables": variables });
-                    let _ = tx.send(jsonrpc::notification(CHANGED, &params));
+                    let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
                     sent_variables = Some(variables);
                 }
             }
@@ -127,7 +127,7 @@ pub(super) async fn watch(
         let commands = Value::Array(commands);
         if sent_commands.as_ref() != Some(&commands) {
             let params = json!({ "sessionId": session_id, "commands": commands });
-            let _ = tx.send(jsonrpc::notification(CHANGED, &params));
+            let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
             sent_commands = Some(commands);
         }
     }
@@ -159,7 +159,7 @@ pub(super) async fn report_restore(
         return;
     }
     let params = json!({ "sessionId": session_id, "restored": restored });
-    let _ = tx.send(jsonrpc::notification(RESTORED, &params));
+    let _ = tx.send(jsonrpc::notification(RESTORED, &params)).await;
 }
 
 /// The background commands, as the panel lists them; none while the kernel
@@ -270,10 +270,12 @@ pub(super) async fn handle_request(
             .is_some_and(|entry| entry.session.id == session_id)
     };
     if !open {
-        let _ = tx.send(internal_error(
-            id,
-            &format!("Unknown ACP session: {session_id}"),
-        ));
+        let _ = tx
+            .send(internal_error(
+                id,
+                &format!("Unknown ACP session: {session_id}"),
+            ))
+            .await;
         return true;
     }
     // A preview may take the kernel a moment: the requests after it do not
@@ -314,10 +316,12 @@ pub(super) async fn handle_request(
                     })
                 }),
         };
-        let _ = tx.send(match answer {
-            Ok(result) => jsonrpc::response(&id, &result),
-            Err(error) => internal_error(&id, &format!("{error:#}")),
-        });
+        let _ = tx
+            .send(match answer {
+                Ok(result) => jsonrpc::response(&id, &result),
+                Err(error) => internal_error(&id, &format!("{error:#}")),
+            })
+            .await;
     });
     true
 }

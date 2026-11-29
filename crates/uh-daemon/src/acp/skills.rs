@@ -90,7 +90,7 @@ pub(super) async fn handle_request(
     let action = match action {
         Ok(action) => action,
         Err(details) => {
-            let _ = tx.send(invalid_params(id, &details));
+            let _ = tx.send(invalid_params(id, &details)).await;
             return true;
         }
     };
@@ -115,7 +115,7 @@ pub(super) async fn handle_request(
         Ok(Err(details)) => invalid_params(id, &details),
         Err(_) => jsonrpc::error_response(id, jsonrpc::INTERNAL_ERROR, "skills task failed", None),
     };
-    let _ = tx.send(answer);
+    let _ = tx.send(answer).await;
     true
 }
 

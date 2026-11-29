@@ -1,16 +1,19 @@
 //! The settings screen over ACP: the `_unharnessed/settings/*` methods the
-//! terminal UI drives. They read and
-//! write the global settings file (`<agent dir>/settings.json`) only.
+//! terminal UI drives. `values` are the effective settings the agent uses
+//! (global + project, the project winning the merge); writes go to the
+//! global settings file (`<agent dir>/settings.json`) only, so the durable
+//! split between the two files is unchanged.
 //!
-//! - `_unharnessed/settings/get` answers `{ values, defaults, restart }`:
-//!   each key's value in the global file (`null` when unset or unusable),
-//!   the value the agent uses when it is unset (`null`: nothing), and the
-//!   keys whose change applies when the agent next starts. The other keys
-//!   are read again each time they are used.
-//! - `_unharnessed/settings/set` `{ key, value }` writes one key, or
-//!   removes it with `null` (its default applies again), and answers like
-//!   `get`. An unknown key or a value of the wrong kind is refused with
-//!   `-32602` and `data.details`; nothing is written then.
+//! - `_unharnessed/settings/get` answers `{ values, defaults, restart,
+//!   errors }`: each key's effective value (`null` when unset or unusable),
+//!   the value the agent uses when it is unset (`null`: nothing), the keys
+//!   whose change applies when the agent next starts, and any settings-file
+//!   load errors (a corrupt file must not look like a fresh install). The
+//!   other keys are read again each time they are used.
+//! - `_unharnessed/settings/set` `{ key, value }` writes one key into the
+//!   global file, or removes it with `null` (its default applies again),
+//!   and answers like `get`. An unknown key or a value of the wrong kind is
+//!   refused with `-32602` and `data.details`; nothing is written then.
 //!
 //! Keys are the file's dotted paths (`compaction.enabled`).
 
@@ -20,7 +23,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 use uh_core::session_engine::{compaction, provider_failover, provider_park, provider_retry};
-use uh_core::settings::SettingsManager;
+use uh_core::settings::{SettingsManager, SettingsScope};
 
 use super::jsonrpc;
 use super::producer::FrameSink;
@@ -173,7 +176,7 @@ pub(super) async fn handle_request(
         SET => match parse_set(params) {
             Ok(write) => Some(write),
             Err(details) => {
-                let _ = tx.send(invalid_params(id, &details));
+                let _ = tx.send(invalid_params(id, &details)).await;
                 return true;
             }
         },
@@ -201,7 +204,7 @@ pub(super) async fn handle_request(
             jsonrpc::error_response(id, jsonrpc::INTERNAL_ERROR, "settings task failed", None)
         }
     };
-    let _ = tx.send(answer);
+    let _ = tx.send(answer).await;
     true
 }
 
@@ -293,6 +296,13 @@ fn check_mcp_url(name: &str, url: &str) -> Result<(), String> {
         ));
     }
     if scheme == "https" {
+        // `urlsplit("https:foo").hostname` is `None`: the authority must be
+        // present, not just a path with a scheme in front of it. The kernel
+        // would fail to open such a URL at connect time.
+        let authority = rest.strip_prefix("//").unwrap_or_default();
+        if authority.starts_with(['/', '\\']) || url_host(authority).is_none() {
+            return Err(format!("MCP server {name}: the URL has no host"));
+        }
         return Ok(());
     }
     if scheme != "http" {
@@ -438,17 +448,19 @@ fn is_server_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// The answer to `get` and `set`.
+/// The answer to `get` and `set`: the effective values the agent uses, not
+/// just the global ones the screen writes.
 fn view(settings: &SettingsManager) -> Value {
-    // The global scope as the agent reads it: a value it cannot use reads
-    // as unset, like the agent does.
-    let global = serde_json::to_value(settings.global_settings()).unwrap_or_default();
+    // The merged scope the agent reads (a project file wins the merge): a
+    // picker that showed the global value would lie about what is in force
+    // and report a write the agent keeps ignoring.
+    let effective = serde_json::to_value(settings.settings()).unwrap_or_default();
     let mut values = Map::new();
     for key in KEYS {
         let value = key
             .name
             .split('.')
-            .try_fold(&global, |value, part| value.get(part))
+            .try_fold(&effective, |value, part| value.get(part))
             .cloned()
             .unwrap_or(Value::Null);
         values.insert(key.name.to_string(), value);
@@ -458,7 +470,21 @@ fn view(settings: &SettingsManager) -> Value {
         .filter(|key| key.restart)
         .map(|key| key.name)
         .collect();
-    json!({ "values": values, "defaults": defaults(), "restart": restart })
+    // A scope that failed to parse left its typed settings at the defaults;
+    // without this the page cannot be told from a fresh install. The load
+    // detail is already in `errors()`, so pass it through verbatim.
+    let errors: Vec<Value> = settings
+        .errors()
+        .iter()
+        .map(|error| {
+            let scope = match error.scope {
+                SettingsScope::Global => "global",
+                SettingsScope::Project => "project",
+            };
+            json!({ "scope": scope, "message": &error.message })
+        })
+        .collect();
+    json!({ "values": values, "defaults": defaults(), "restart": restart, "errors": errors })
 }
 
 /// What the agent uses for an unset key.
@@ -501,10 +527,27 @@ fn invalid_params(id: &Value, details: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use uh_core::settings::{InMemorySettingsStorage, SettingsScope, SettingsStorage};
+
     use super::*;
 
     fn check(servers: Value) -> Result<Value, String> {
         check_mcp_servers(&servers)
+    }
+
+    fn storage_with(global: &str, project: Option<&str>) -> Arc<dyn SettingsStorage> {
+        let storage: Arc<dyn SettingsStorage> = Arc::new(InMemorySettingsStorage::default());
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| Some(global.to_string()))
+            .unwrap();
+        if let Some(project) = project {
+            storage
+                .with_lock(SettingsScope::Project, &mut |_| Some(project.to_string()))
+                .unwrap();
+        }
+        storage
     }
 
     /// A plain-http endpoint outside the local network is written by the
@@ -544,6 +587,64 @@ mod tests {
         assert_eq!(
             check(json!({ "x": { "type": "http", "url": " " } })).unwrap_err(),
             "MCP server x: the URL is empty"
+        );
+    }
+
+    /// `https` without an authority is not a URL the transport can open;
+    /// a scheme with a path (but no `//`) is no better than an empty one.
+    #[test]
+    fn an_https_url_without_a_host_is_refused() {
+        for url in [
+            "https:",
+            "https://",
+            "https:foo",
+            "https:/foo",
+            "https:///foo",
+            "https:////mcp.example",
+        ] {
+            let error = check(json!({ "x": { "type": "http", "url": url } })).unwrap_err();
+            assert_eq!(error, "MCP server x: the URL has no host", "{url}");
+        }
+        // A real https authority, including userinfo and a port, still passes.
+        for url in [
+            "https://mcp.example/mcp",
+            "https://user:pw@mcp.example:443/mcp",
+        ] {
+            let servers = json!({ "x": { "type": "http", "url": url } });
+            assert_eq!(check(servers.clone()).unwrap(), servers, "{url}");
+        }
+    }
+
+    /// The picker must show the value the agent uses: a project file wins
+    /// the merge and hides the global value, so reading the global scope
+    /// here would show a state the agent does not have.
+    #[test]
+    fn view_shows_effective_values_not_global_ones() {
+        let storage = storage_with(
+            r#"{ "compaction": { "enabled": true }, "images": { "blockImages": false } }"#,
+            Some(r#"{ "compaction": { "enabled": false }, "images": { "blockImages": true } }"#),
+        );
+        let answer = view(&SettingsManager::from_storage(storage));
+        assert_eq!(answer["values"]["compaction.enabled"], json!(false));
+        assert_eq!(answer["values"]["images.blockImages"], json!(true));
+        // Unset keys still read `null`, the same wire shape as before.
+        assert!(answer["values"]["retry.maxRetries"].is_null());
+    }
+
+    /// A corrupt global file is not a fresh install: the answer carries the
+    /// load detail so the client can say the file is broken instead of
+    /// showing defaults and only failing on the first edit.
+    #[test]
+    fn view_reports_a_corrupt_global_file() {
+        let storage = storage_with("{ this is not json", None);
+        let answer = view(&SettingsManager::from_storage(storage));
+        let errors = answer["errors"].as_array().expect("errors array");
+        assert!(
+            errors.iter().any(|error| {
+                error["scope"] == "global"
+                    && error["message"].as_str().is_some_and(|message| !message.is_empty())
+            }),
+            "{answer}"
         );
     }
 }

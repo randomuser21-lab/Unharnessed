@@ -490,15 +490,17 @@ pub(super) async fn handle_request(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let _ = tx.send(match delete(engine, agent_dir, session_id).await {
-        Ok(()) => jsonrpc::response(id, &json!({})),
-        Err(details) => jsonrpc::error_response(
-            id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&json!({ "details": details })),
-        ),
-    });
+    let _ = tx
+        .send(match delete(engine, agent_dir, session_id).await {
+            Ok(()) => jsonrpc::response(id, &json!({})),
+            Err(details) => jsonrpc::error_response(
+                id,
+                jsonrpc::INVALID_PARAMS,
+                "Invalid params",
+                Some(&json!({ "details": details })),
+            ),
+        })
+        .await;
     true
 }
 

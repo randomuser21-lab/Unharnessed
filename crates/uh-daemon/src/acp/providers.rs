@@ -199,7 +199,7 @@ impl Providers {
             LOGIN => {
                 // The flow outlives this handler: it answers when it settles.
                 if let Err(details) = self.start_login(id, params, tx) {
-                    let _ = tx.send(invalid_params(id, &details));
+                    let _ = tx.send(invalid_params(id, &details)).await;
                 }
                 return true;
             }
@@ -211,10 +211,12 @@ impl Providers {
             LOCAL_REMOVE => self.local_remove(params).await,
             _ => return false,
         };
-        let _ = tx.send(match reply {
-            Ok(result) => jsonrpc::response(id, &result),
-            Err(details) => invalid_params(id, &details),
-        });
+        let _ = tx
+            .send(match reply {
+                Ok(result) => jsonrpc::response(id, &result),
+                Err(details) => invalid_params(id, &details),
+            })
+            .await;
         true
     }
 
@@ -305,7 +307,7 @@ impl Providers {
             let Some(row) = row else {
                 providers.logins.lock().expect("logins lock").running = None;
                 let details = format!("no browser login for provider {provider_id}");
-                let _ = tx.send(invalid_params(&id, &details));
+                let _ = tx.send(invalid_params(&id, &details)).await;
                 return;
             };
             let flow = providers.auth.login_on_panel(&row, panel);
@@ -315,7 +317,7 @@ impl Providers {
             let (outcome, ()) = tokio::join!(flow, relay);
             providers.logins.lock().expect("logins lock").running = None;
             let result = providers.settled(outcome).await;
-            let _ = tx.send(jsonrpc::response(&id, &result));
+            let _ = tx.send(jsonrpc::response(&id, &result)).await;
         });
         Ok(())
     }
@@ -385,7 +387,7 @@ impl Providers {
                 }
             };
             let params = json!({ "providerId": provider_id, "update": update });
-            let _ = tx.send(jsonrpc::notification(LOGIN_UPDATE, &params));
+            let _ = tx.send(jsonrpc::notification(LOGIN_UPDATE, &params)).await;
         }
     }
 
