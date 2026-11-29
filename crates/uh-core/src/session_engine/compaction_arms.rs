@@ -1,6 +1,8 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use serde::Deserialize;
+
 use super::compact_session::CompactOutcome;
 use super::{
     compaction, compaction_trace, ipython_state, provider_adapter, rebuilt_loop_messages,
@@ -17,12 +19,7 @@ impl AgentSession {
         state
             .messages
             .iter()
-            .filter_map(|message| serde_json::to_value(message).ok())
-            .filter_map(|value| serde_json::from_value::<SessionAgentMessage>(value).ok())
-            .filter_map(|message| match message {
-                SessionAgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
-                _ => None,
-            })
+            .filter_map(compaction_summary_timestamp)
             .max()
     }
 
@@ -446,6 +443,39 @@ impl AgentSession {
             .set_messages(rebuilt_loop_messages(rebuilt))
             .await;
         Ok(())
+    }
+}
+
+/// The compaction boundary timestamp one loop message carries, read as a
+/// typed field instead of serializing every message to `Value` and back:
+/// only a custom `compactionSummary` row can hold a summary, so every other
+/// row is skipped by shape.
+///
+/// A payload carrying its own `role` key keeps the old round-trip: a custom
+/// row serializes its `role` before the flattened payload, so such a payload
+/// decides the wire tag and can make the whole row unconvertible.
+#[must_use]
+fn compaction_summary_timestamp(message: &AgentMessage) -> Option<u64> {
+    let AgentMessage::Custom(custom) = message else {
+        return None;
+    };
+    if custom.role != "compactionSummary" {
+        return None;
+    }
+    if custom.payload.get("role").is_some() {
+        return legacy_compaction_summary_timestamp(message);
+    }
+    let summary = uh_types::session::CompactionSummaryMessage::deserialize(&custom.payload).ok()?;
+    Some(summary.timestamp)
+}
+
+/// The pre-accessor shape of [`compaction_summary_timestamp`], kept for the
+/// one payload shape the typed read cannot reproduce.
+fn legacy_compaction_summary_timestamp(message: &AgentMessage) -> Option<u64> {
+    let value = serde_json::to_value(message).ok()?;
+    match serde_json::from_value::<SessionAgentMessage>(value).ok()? {
+        SessionAgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
+        _ => None,
     }
 }
 
