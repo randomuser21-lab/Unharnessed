@@ -135,6 +135,7 @@ impl SessionManager {
             label_timestamps_by_id: HashMap::new(),
             leaf_id: None,
             persist_listeners: Vec::new(),
+            context_cache: std::sync::OnceLock::new(),
         };
         match session_file {
             Some(file) => manager.set_session_file(file, None),
@@ -366,6 +367,7 @@ impl SessionManager {
     /// Panics when an explicit session id is requested while persisting and
     /// a session file for that id already exists.
     pub fn new_session(&mut self, options: &NewSessionOptions) -> Option<PathBuf> {
+        self.invalidate_context_cache();
         let mut session_id = options.id.clone().unwrap_or_else(create_session_id);
         let mut session_file: Option<PathBuf> = None;
         if self.persist {

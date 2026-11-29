@@ -21,6 +21,9 @@ impl SessionManager {
     }
 
     pub(super) fn build_index(&mut self) {
+        // The index rebuild follows a whole-file replacement (open, adopt,
+        // hydrate): the memoized context describes the replaced entries.
+        self.invalidate_context_cache();
         self.by_id.clear();
         self.labels_by_id.clear();
         self.label_timestamps_by_id.clear();
