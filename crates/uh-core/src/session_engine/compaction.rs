@@ -82,9 +82,12 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
             uh_types::ai::UserContent::Blocks(blocks) => div4(
                 blocks
                     .iter()
-                    .filter_map(|block| match block {
-                        uh_types::ai::UserContentBlock::Text(text) => Some(chars(&text.text)),
-                        _ => None,
+                    .map(|block| match block {
+                        uh_types::ai::UserContentBlock::Text(text) => chars(&text.text),
+                        uh_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
+                        // Un-modeled blocks have no modeled size; TS sizes
+                        // only typed blocks, so estimate zero.
+                        uh_types::ai::UserContentBlock::Raw(_) => 0,
                     })
                     .sum(),
             ),
@@ -460,7 +463,10 @@ pub fn find_cut_point(
             break;
         }
     }
-    // Walk back to a message or compaction boundary.
+    // Walk back over non-message entries that sit *before* the cut: a
+    // custom-message row (an injected goal turn) belongs with its reply,
+    // so the cut must not land on the reply alone. Testing the entry
+    // before the cut pulls the boundary back to the whole-turn start.
     while cut_index > start_index {
         match &entries[cut_index - 1] {
             FileEntry::Compaction { .. } | FileEntry::Message { .. } => break,
@@ -886,6 +892,58 @@ mod tests {
         let keep_small = find_cut_point(&assistant_final, 0, 4, 1);
         assert!(keep_small.is_split_turn);
         assert_eq!(keep_small.turn_start_index, Some(2));
+    }
+
+    /// The retained tail must never start on a tool result whose paired
+    /// call is about to be summarized (the audit's orphan-ToolResult
+    /// repro: `[u1, a1(tool call), tr1, u2]` with a one-token keep budget).
+    #[test]
+    fn cut_point_never_retains_an_orphan_tool_result() {
+        let entries = vec![
+            user_entry("u1", "root", "turn one"),
+            assistant_entry("a1", "u1"),
+            message_entry(
+                "tr1",
+                "a1",
+                AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+                    tool_call_id: "c".to_string(),
+                    tool_name: "bash".to_string(),
+                    content: vec![uh_types::ai::UserContentBlock::Text(
+                        uh_types::ai::TextContent {
+                            text: "result".to_string(),
+                            text_signature: None,
+                            rest: serde_json::Map::default(),
+                        },
+                    )],
+                    details: None,
+                    is_error: false,
+                    timestamp: 0,
+                    rest: serde_json::Map::default(),
+                }),
+            ),
+            user_entry("u2", "tr1", "t"),
+        ];
+        let cut = find_cut_point(&entries, 0, 4, 1);
+        assert_eq!(cut.first_kept_entry_index, 3);
+        assert!(!cut.is_split_turn);
+    }
+
+    /// Images in a user message score the same 4,800 chars as in the
+    /// custom-message and tool-result arms (1,200 tokens after chars/4).
+    #[test]
+    fn estimate_tokens_scores_user_images() {
+        let user = AgentMessage::User(uh_types::ai::UserMessage {
+            content: uh_types::ai::UserContent::Blocks(vec![
+                uh_types::ai::UserContentBlock::Image(uh_types::ai::ImageContent {
+                    data: String::new(),
+                    mime_type: "image/png".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+            ]),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        });
+        assert_eq!(estimate_tokens(&user), 1_200);
     }
 
     #[test]

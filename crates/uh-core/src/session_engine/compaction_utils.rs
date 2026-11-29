@@ -35,8 +35,9 @@ const TOOL_RESULT_MAX_CHARS: usize = 2_000;
 /// Characters kept from the end of a truncated tool result.
 const TOOL_RESULT_TAIL_CHARS: usize = 500;
 
-/// Extract file ops from an assistant tool call (edit paths) or a tool
-/// result (kernel edit-skill diffs in `details`).
+/// Extract file ops from assistant tool calls (`edit`/`write`/`read`
+/// `path` arguments) or a tool result (kernel edit-skill diffs in
+/// `details`).
 pub fn extract_file_ops_from_message(message: &AgentMessage, file_ops: &mut FileOperations) {
     match message {
         AgentMessage::ToolResult(result) => {
@@ -65,8 +66,21 @@ pub fn extract_file_ops_from_message(message: &AgentMessage, file_ops: &mut File
                 let Some(path) = call.arguments.get("path").and_then(|p| p.as_str()) else {
                     continue;
                 };
-                if call.name == "edit" {
-                    file_ops.edited.insert(path.to_string());
+                match call.name.as_str() {
+                    "edit" => {
+                        file_ops.edited.insert(path.to_string());
+                    }
+                    // The write skill creates paths that must ride the
+                    // `<modified-files>` block; read paths are tracked for
+                    // `<read-files>` and drop out when a path is also
+                    // modified (TS `extractFileOps`).
+                    "write" => {
+                        file_ops.written.insert(path.to_string());
+                    }
+                    "read" => {
+                        file_ops.read.insert(path.to_string());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -407,6 +421,54 @@ mod tests {
         let (read, modified) = compute_file_lists(&ops);
         // Read-only list excludes modified files.
         assert!(read.iter().all(|path| !modified.contains(path)));
+    }
+
+    fn assistant_with_named_path_tool_call(name: &str, path: &str) -> AgentMessage {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("path".to_string(), serde_json::json!(path));
+        AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+            content: vec![uh_types::ai::AssistantContentBlock::ToolCall(
+                uh_types::ai::ToolCall {
+                    id: "tc".to_string(),
+                    name: name.to_string(),
+                    arguments,
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            api: "openai-completions".to_string(),
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: uh_types::ai::Usage::default(),
+            stop_reason: uh_types::ai::StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    /// Read and write tool calls fill the two previously dead sets, so the
+    /// summary carries `<read-files>` and newly created paths in
+    /// `<modified-files>` (the audit's file-operation repro).
+    #[test]
+    fn file_ops_from_read_and_write_tool_calls() {
+        let mut ops = FileOperations::default();
+        extract_file_ops_from_message(
+            &assistant_with_named_path_tool_call("read", "/tmp/read.rs"),
+            &mut ops,
+        );
+        extract_file_ops_from_message(
+            &assistant_with_named_path_tool_call("write", "/tmp/new.rs"),
+            &mut ops,
+        );
+        let (read, modified) = compute_file_lists(&ops);
+        assert_eq!(read, vec!["/tmp/read.rs".to_string()]);
+        assert_eq!(modified, vec!["/tmp/new.rs".to_string()]);
+        assert!(format_file_operations(&read, &modified).contains("<read-files>"));
     }
 
     #[test]

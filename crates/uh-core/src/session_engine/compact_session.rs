@@ -121,6 +121,36 @@ fn context_tokens(entries: &[FileEntry], leaf_id: Option<&str>) -> u64 {
     estimate_context_tokens(&context.messages).tokens
 }
 
+/// The loaded rows on the leaf's ancestor path, in file order. A local
+/// equivalent of `SessionManager::get_branch` that (a) resolves the leaf
+/// fallback without needing a durable marker and (b) works on a windowed
+/// load, where the index-based manager accessor asserts.
+fn branch_entries(entries: &[FileEntry], leaf_id: Option<&str>) -> Vec<FileEntry> {
+    let Some(leaf_id) = leaf_id else {
+        return Vec::new();
+    };
+    let by_id: std::collections::HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| entry.id().map(|id| (id, index)))
+        .collect();
+    let mut path = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut current = Some(leaf_id);
+    while let Some(id) = current {
+        let Some(&index) = by_id.get(id) else {
+            break;
+        };
+        if !visited.insert(index) {
+            break;
+        }
+        path.push(entries[index].clone());
+        current = entries[index].parent_id();
+    }
+    path.reverse();
+    path
+}
+
 /// One completed compaction run: the result plus the entry to persist.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactRun {
@@ -158,7 +188,19 @@ pub async fn execute_compaction(
     options: CompactOptions<'_>,
 ) -> anyhow::Result<CompactOutcome> {
     let started_at = std::time::Instant::now();
-    let entries = session.retained_entries().to_vec();
+    let all_entries = session.retained_entries();
+    // Resolve the cut over the active branch (the root-to-leaf path), never
+    // the whole session file: after a rewind the abandoned rows remain in
+    // the file, and a cut that lands on one names a `first_kept_entry_id`
+    // the live context walk cannot find — dropping the entire kept tail.
+    // A file loaded without a durable leaf marker falls back to its last
+    // row, matching `build_session_context`'s leaf resolution. The
+    // compaction row is still appended to the file by `append_compaction`
+    // below; only the cut input is branch-scoped.
+    let leaf_id = session
+        .get_leaf_id()
+        .or_else(|| all_entries.last().and_then(FileEntry::id));
+    let entries = branch_entries(all_entries, leaf_id);
     let preparation = match prepare_compaction(&entries, options.settings.keep_recent_tokens) {
         Ok(preparation) => preparation,
         Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
@@ -198,7 +240,7 @@ pub async fn execute_compaction(
             "turnPrefixMessages": turn_prefix_messages.len(),
         }),
     );
-    let tokens_before = context_tokens(&entries, session.get_leaf_id());
+    let tokens_before = context_tokens(all_entries, session.get_leaf_id());
     super::compaction_trace::trace(
         "compact.tokens_before_computed",
         &serde_json::json!({ "tokensBefore": tokens_before }),
@@ -455,6 +497,41 @@ pub async fn execute_compaction(
         duration_ms: started_at.elapsed().as_millis() as u64,
         ipython_state: None,
     })))
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    fn user(text: &str) -> AgentMessage {
+        AgentMessage::User(uh_types::ai::UserMessage {
+            content: uh_types::ai::UserContent::Text(text.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    /// A rewind leaves abandoned rows in the file; the cut input must
+    /// follow the leaf's parent chain instead (the audit's rewind repro).
+    #[test]
+    fn branch_entries_follows_the_rewound_leaf() {
+        let mut session = SessionManager::in_memory(std::path::Path::new("/tmp/uh-branch"));
+        let first = session.append_message(user("first")).unwrap();
+        let abandoned = session.append_message(user("abandoned")).unwrap();
+        session.branch(&first);
+        let kept = session.append_message(user("new prompt")).unwrap();
+        session.append_message(user("abandoned tip")).unwrap();
+        session.branch(&kept);
+
+        let branch = branch_entries(session.retained_entries(), Some(&kept));
+        let ids: Vec<&str> = branch.iter().filter_map(FileEntry::id).collect();
+        // This in-memory fixture has no header row: the kept branch is
+        // exactly `first` plus the new prompt appended after the rewind.
+        assert_eq!(branch.len(), 2, "first + new prompt");
+        assert!(ids.contains(&first.as_str()));
+        assert!(ids.contains(&kept.as_str()));
+        assert!(!ids.contains(&abandoned.as_str()));
+    }
 }
 
 /// Rebuild the live agent context after compaction. Keep session-only roles
