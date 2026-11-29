@@ -285,11 +285,19 @@ pub(crate) fn http_connection_status(
         return record_driven(record);
     }
     if options.declared_no_auth {
-        return HttpStatusResult {
-            status: McpConnectionStatus::Connected,
-            login_pending: false,
-            setup_hint: None,
-            record,
+        // No credential is needed to dispatch, but a real record still tells
+        // the truth about the last handshake: an Error or Pending verification
+        // must not be reported as Connected. Reuse the SAME record-driven
+        // states as the credential paths; only a connection with no record at
+        // all is unconditionally Connected (the kernel handshakes).
+        return match record {
+            Some(record) => record_driven(Some(record)),
+            None => HttpStatusResult {
+                status: McpConnectionStatus::Connected,
+                login_pending: false,
+                setup_hint: None,
+                record: None,
+            },
         };
     }
     HttpStatusResult {

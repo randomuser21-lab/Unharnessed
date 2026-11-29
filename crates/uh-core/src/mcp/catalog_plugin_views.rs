@@ -362,10 +362,14 @@ fn user_server_view(
         login_pending: state.login_pending.then_some(true),
         uses_oauth,
         source: ViewSource::User,
-        connection_ids: if records.contains_key(name) {
+        // A disabled server is never dispatchable, even when a stale record
+        // survives for it: the enabled/auth gate comes BEFORE the record
+        // lookup, so no dispatch id leaks from a leftover record.
+        connection_ids: if disabled {
+            Vec::new()
+        } else if records.contains_key(name) {
             vec![name.to_string()]
-        } else if disabled
-            || state.status == McpConnectionStatus::Error
+        } else if state.status == McpConnectionStatus::Error
             || state.status == McpConnectionStatus::NotConnected
         {
             Vec::new()
@@ -480,7 +484,23 @@ pub fn build_connection_views(
 ) -> Vec<McpConnectionView> {
     let user_servers = inputs.user_servers;
     let mut views: Vec<McpConnectionView> = Vec::new();
-    let mut connected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Every catalog service id and every user-declared server name owns its
+    // id on the cards, whether or not it is dispatchable today. Ownership is
+    // what shadows an ACP session server, so seed it up front rather than
+    // deriving it from the rows that happened to be emitted.
+    let mut owned_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for service in inputs.services {
+        owned_ids.insert(service.service_id.clone());
+    }
+    if let Some(servers) = user_servers {
+        for name in servers.keys() {
+            owned_ids.insert(name.clone());
+        }
+    }
+    // Only the FIRST row pushed for a dispatch id survives: a catalog alias
+    // may collide with another service's id or a user server's name, and an
+    // ambiguous dispatch id must never appear twice in the inventory.
+    let mut emitted_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for service in inputs.services {
         // A user-declared server owns the id (as on the cards).
         if user_servers.is_some_and(|servers| servers.contains_key(&service.service_id)) {
@@ -499,7 +519,10 @@ pub fn build_connection_views(
         // honestly-computed status (credential binding + expiry + record) —
         // never a raw record.status that could claim a stale Connected.
         for account in account_states_for(service, inputs.credentials, inputs.records) {
-            connected.insert(account.connection_id.clone());
+            if !emitted_ids.insert(account.connection_id.clone()) {
+                // An earlier catalog account already owns this dispatch id.
+                continue;
+            }
             let label = if account.connection_id == service.service_id {
                 service.label.clone()
             } else {
@@ -527,7 +550,11 @@ pub fn build_connection_views(
         if plugin.connection_ids.is_empty() {
             continue;
         }
-        connected.insert(name.clone());
+        if !emitted_ids.insert(name.clone()) {
+            // A catalog account alias already pushed this dispatch id; keep
+            // that row rather than emitting a second, ambiguous one.
+            continue;
+        }
         views.push(McpConnectionView {
             connection_id: name.clone(),
             service_id: None,
@@ -545,7 +572,10 @@ pub fn build_connection_views(
         });
     }
     for server in acp_servers {
-        if connected.contains(&server.name) {
+        if owned_ids.contains(&server.name) || emitted_ids.contains(&server.name) {
+            // A catalog id or a user name owns this id even when it produced
+            // no row (disabled / setup-required / no accounts); an emitted
+            // alias owns it too. The ACP session server stays shadowed.
             continue;
         }
         views.push(McpConnectionView {
