@@ -12,7 +12,7 @@ use super::{
 
 /// One interpreter start for the caller-owned `UNHARNESSED_KERNEL_PYTHON`
 /// path, shared by the runtime-ready check and every caller-facing import:
-/// the interpreter start dominates the cost (a cold `import pandas` alone is
+/// the interpreter start dominates the cost (a cold `import scipy` alone was
 /// ~1 s), so three sequential `python -c` probes (runtime, extras, skills)
 /// cost seconds where one process costs a single start.
 ///

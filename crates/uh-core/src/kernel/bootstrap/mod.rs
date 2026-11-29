@@ -43,18 +43,14 @@ pub struct KernelPythonSkill {
 
 /// The default extra packages pre-installed in the kernel venv and promised to
 /// the model in the system prompt.
-pub const DEFAULT_RLM_EXTRA_PACKAGES: [(&str, &str, &str); 12] = [
+pub const DEFAULT_RLM_EXTRA_PACKAGES: [(&str, &str, &str); 8] = [
     // (uvArg, importName, promptLabel)
     ("requests", "requests", "requests"),
     ("httpx", "httpx", "httpx"),
     ("pyyaml", "yaml", "yaml (PyYAML)"),
     ("tomli", "tomli", "tomli"),
     ("python-dotenv", "dotenv", "dotenv (python-dotenv)"),
-    ("pandas", "pandas", "pandas"),
-    ("numpy", "numpy", "numpy"),
-    ("scipy", "scipy", "scipy"),
     ("beautifulsoup4", "bs4", "bs4 (Beautiful Soup)"),
-    ("lxml", "lxml", "lxml"),
     ("pydantic", "pydantic", "pydantic"),
     ("tyro", "tyro", "tyro"),
 ];
