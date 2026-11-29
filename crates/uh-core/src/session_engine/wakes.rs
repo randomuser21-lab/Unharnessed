@@ -102,14 +102,20 @@ impl SessionWakes {
     }
 
     /// Withdraw a notice already delivered to the queue: the model saw the
-    /// handle through a `wait_for` barrier first.
+    /// handle through a `wait_for` barrier first. A wake the host took but
+    /// could not run carries the same rows in `requeued`; purge those too,
+    /// or the next boundary re-delivers the notice the model already saw.
     pub fn withdraw_ipython_notice(&self, handle: &str) {
-        self.state().ipython_notices.retain(|row| {
-            row.details
-                .as_ref()
-                .and_then(|d| d.get("handle"))
-                .and_then(Value::as_str)
-                != Some(handle)
+        let mut state = self.state();
+        state
+            .ipython_notices
+            .retain(|row| !ipython_notice_matches(row, handle));
+        state.requeued.retain_mut(|wake| match wake {
+            Wake::IpythonDone(rows) => {
+                rows.retain(|row| !ipython_notice_matches(row, handle));
+                !rows.is_empty()
+            }
+            _ => true,
         });
     }
 
@@ -191,12 +197,20 @@ impl SessionWakes {
                 let wakes = Arc::clone(&consumed);
                 async move {
                     let (pid, command) = bash_notice_identity(&payload.data)?;
-                    wakes
-                        .state()
-                        .notices
-                        .retain(|(notice_pid, notice_command, _)| {
-                            *notice_pid != pid || *notice_command != command
-                        });
+                    let mut state = wakes.state();
+                    state.notices.retain(|(notice_pid, notice_command, _)| {
+                        *notice_pid != pid || *notice_command != command
+                    });
+                    // The same rows may sit in a wake the host requeued
+                    // while a prompt turn held the session: drop them there
+                    // as well, or the completion is delivered twice.
+                    state.requeued.retain_mut(|wake| match wake {
+                        Wake::BashDone(rows) => {
+                            rows.retain(|row| !bash_notice_matches(row, pid, &command));
+                            !rows.is_empty()
+                        }
+                        _ => true,
+                    });
                     Ok(serde_json::json!({}))
                 }
             }),
@@ -227,6 +241,22 @@ impl SessionWakes {
     pub(crate) fn drop_notices(&self) {
         self.state().notices.clear();
     }
+}
+
+fn ipython_notice_matches(row: &uh_types::session::CustomMessage, handle: &str) -> bool {
+    row.details
+        .as_ref()
+        .and_then(|details| details.get("handle"))
+        .and_then(Value::as_str)
+        == Some(handle)
+}
+
+fn bash_notice_matches(row: &uh_types::session::CustomMessage, pid: u32, command: &str) -> bool {
+    let Some(details) = row.details.as_ref() else {
+        return false;
+    };
+    details.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+        && details.get("command").and_then(Value::as_str) == Some(command)
 }
 
 fn bash_notice_identity(data: &Value) -> anyhow::Result<(u32, String)> {
@@ -438,5 +468,76 @@ impl SessionEngine {
                 return self.take_due_wake().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::shared::HostRequestPayload;
+
+    fn ipython_row(handle: &str) -> uh_types::session::CustomMessage {
+        uh_types::session::CustomMessage {
+            custom_type: "ipython_done".to_string(),
+            content: uh_types::ai::UserContent::Text(format!("[ipython-done {handle}]")),
+            display: true,
+            details: Some(serde_json::json!({ "handle": handle })),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        }
+    }
+
+    /// The ACP host takes the batch, cannot start the wake turn behind a
+    /// prompt, requeues it, and the cell is then consumed by `wait_for`: the
+    /// requeued copy must not deliver the same `[ipython-done]` twice.
+    #[test]
+    fn consumed_ipython_notice_is_not_redelivered_from_requeue() {
+        let wakes = SessionWakes::default();
+        wakes.push_ipython_notices(vec![ipython_row("cell-1"), ipython_row("cell-2")]);
+        let taken = {
+            let mut state = wakes.state();
+            Wake::IpythonDone(std::mem::take(&mut state.ipython_notices))
+        };
+        wakes.requeue(taken);
+        wakes.withdraw_ipython_notice("cell-1");
+
+        let mut state = wakes.state();
+        assert!(state.ipython_notices.is_empty());
+        let Some(Wake::IpythonDone(rows)) = state.requeued.pop_front() else {
+            panic!("the unconsumed notice must stay requeued");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].details.as_ref().unwrap()["handle"], "cell-2");
+        assert!(state.requeued.is_empty());
+    }
+
+    /// Same sequence through the kernel's `bash.completed` / `bash.consumed`
+    /// handlers: the requeued `[bash-done]` row must go with the consumed one.
+    #[tokio::test]
+    async fn consumed_bash_notice_is_not_redelivered_from_requeue() {
+        let wakes = Arc::new(SessionWakes::default());
+        let mut handlers = HostRequestHandlers::new();
+        SessionWakes::register_host_handlers(&wakes, &mut handlers);
+        let payload = HostRequestPayload {
+            data: serde_json::json!({
+                "pid": 42,
+                "command": "sleep 1",
+                "exitCode": 0,
+            }),
+            cell_source_code: None,
+        };
+        handlers.get("bash.completed").unwrap()(payload.clone())
+            .await
+            .unwrap();
+        let taken = {
+            let mut state = wakes.state();
+            let rows = state.notices.drain(..).map(|(_, _, row)| row).collect();
+            Wake::BashDone(rows)
+        };
+        wakes.requeue(taken);
+        handlers.get("bash.consumed").unwrap()(payload)
+            .await
+            .unwrap();
+        assert!(wakes.state().requeued.is_empty());
     }
 }
