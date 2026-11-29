@@ -28,6 +28,10 @@ impl SessionManager {
         self.labels_by_id.clear();
         self.label_timestamps_by_id.clear();
         self.leaf_id = None;
+        // A whole-file replacement invalidates any retained-but-unpersisted
+        // tip: its id may name a row absent from the new entries, which
+        // would leave `active_context` serving an empty context.
+        self.unpersisted_leaf_id = None;
         for (index, entry) in self.file_entries.iter().enumerate() {
             if matches!(entry, FileEntry::Header { .. }) {
                 continue;
@@ -109,13 +113,49 @@ impl SessionManager {
 
     /// Force-write all in-memory entries immediately (pre-model durability).
     ///
+    /// A retained row whose append failed is retried here even when the
+    /// manager is already flushed and the file exists: those two facts only
+    /// describe the rows that *were* written, so they must not suppress the
+    /// force-write that heals the gap.
+    ///
     /// # Errors
     ///
     /// Returns the underlying I/O error when the session file rewrite
-    /// fails; unpersisted or already-flushed managers succeed without
+    /// (or the retry of an unpersisted row) fails; unpersisted or
+    /// already-flushed managers without a retained gap succeed without
     /// touching the disk.
     pub fn flush_now(&mut self) -> std::io::Result<()> {
         if !self.persist || self.session_file.is_none() {
+            return Ok(());
+        }
+        let retry_index = self.unpersisted_leaf_id.as_deref().and_then(|id| {
+            self.by_id.get(id).copied().or_else(|| {
+                self.file_entries
+                    .iter()
+                    .position(|entry| entry.id() == Some(id))
+            })
+        });
+        if let Some(index) = retry_index {
+            if self.window.is_some() {
+                // `try_rewrite_file` requires a hydrated manager; with a
+                // window attached, retry the single row through the durable
+                // append path instead.
+                self.persist_entry(index)?;
+            } else {
+                // Rewrite the whole file so the retained row keeps its
+                // position in the parent chain: a bare append would place
+                // it after rows written later.
+                self.try_rewrite_file()?;
+            }
+            // The row reached disk, so it can now serve as a durable parent
+            // and tip like any other successfully appended row.
+            if let Some(id) = self.file_entries[index].id().map(str::to_string) {
+                self.by_id.insert(id.clone(), index);
+                self.leaf_id = Some(id);
+            }
+            self.unpersisted_leaf_id = None;
+            self.invalidate_context_cache();
+            self.flushed = true;
             return Ok(());
         }
         self.sync_pending()?;

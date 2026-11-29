@@ -397,9 +397,22 @@ fn fork_from_terminates_on_cyclic_git_state_parents() {
         .iter()
         .find(|entry| entry.id() == Some("cyc03"))
         .expect("the surviving custom row copied");
-    // The walk stopped at the first repeated id (cyc01), so the survivor
-    // keeps its (dropped) parent instead of spinning on the cycle.
-    assert_eq!(survivor.parent_id(), Some("cyc01"));
+    // The cycle consists entirely of dropped git_state rows, so there is
+    // no kept ancestor to re-link to: the survivor is re-rooted rather
+    // than parented to a dropped id that the fork does not contain. This
+    // was previously asserted as `parent_id() == Some("cyc01")`, pinning
+    // the bug where the child became unreachable from any root on reload.
+    assert_eq!(survivor.parent_id(), None);
+    // Reachability is the contract: a child parented to a dropped id is
+    // not on the branch, so `get_branch` would lose it (and its
+    // descendants) from every read path.
+    assert!(
+        forked
+            .get_branch(None)
+            .iter()
+            .any(|entry| entry.id() == Some("cyc03")),
+        "the re-rooted survivor is reachable from the fork's active branch"
+    );
 }
 
 /// TS `forkFrom`'s failure contract: the loader (TS
