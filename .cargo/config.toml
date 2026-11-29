@@ -1,0 +1,3 @@
+[alias]
+# cargo p "explore the project using parallel tool use"
+p = "run -p uh-cli --bin unharnessed -- -p"
