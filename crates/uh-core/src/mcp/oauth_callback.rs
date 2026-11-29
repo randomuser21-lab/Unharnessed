@@ -61,16 +61,33 @@ impl CallbackShared {
         if slot.is_none() {
             *slot = Some(result);
             drop(slot);
-            self.notify.notify_waiters();
+            // `notify_one` stores a permit when no waiter is registered
+            // yet, so a wait that checked the empty slot just before the
+            // settle still wakes on its first poll — `notify_waiters`
+            // would miss that window and hang the wait forever.
+            self.notify.notify_one();
         }
     }
 }
 
 /// A running callback server: its redirect URI plus the settled result.
+///
+/// Dropping the server aborts its accept loop, releasing the bound port —
+/// a settled or cancelled login must not wedge one of the candidate
+/// redirect ports for the rest of the process.
 #[derive(Debug)]
 pub struct CallbackServer {
     shared: Arc<CallbackShared>,
     port: u16,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for CallbackServer {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl CallbackServer {
@@ -90,7 +107,7 @@ impl CallbackServer {
             };
             let shared = Arc::new(CallbackShared::default());
             let task_shared = Arc::clone(&shared);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
                         break;
@@ -101,7 +118,11 @@ impl CallbackServer {
                     });
                 }
             });
-            return Ok(CallbackServer { shared, port });
+            return Ok(CallbackServer {
+                shared,
+                port,
+                task: Some(task),
+            });
         }
         Err(anyhow!(
             "Could not start the OAuth callback server: ports {CALLBACK_PORT_BASE}-{} are all in use. \
@@ -203,15 +224,28 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
     }
 }
 
-/// Read one request head (until the connection goes quiet); the callback
-/// browser request carries no body worth parsing.
+/// Read one request head: accumulate until the head's closing blank
+/// line (a request split across TCP reads stays complete; the callback
+/// browser request carries no body worth parsing). The head is bounded
+/// so a peer that never sends the terminator cannot grow it forever.
 async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut head = Vec::with_capacity(1024);
     let mut buffer = [0u8; 8192];
-    let read = stream.read(&mut buffer).await.ok()?;
-    if read == 0 {
-        return None;
+    loop {
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&head).to_string());
+        }
+        if head.len() >= buffer.len() {
+            // An oversized head: parse what arrived (the route checks
+            // reject it).
+            return Some(String::from_utf8_lossy(&head).to_string());
+        }
+        let read = stream.read(&mut buffer).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        head.extend_from_slice(&buffer[..read]);
     }
-    Some(String::from_utf8_lossy(&buffer[..read]).to_string())
 }
 
 async fn write_response(
@@ -248,10 +282,15 @@ fn percent_decode(value: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(byte);
-                index += 3;
-                continue;
+            // Decode the two bytes after `%` as bytes — slicing the UTF-8
+            // string there could split a multi-byte character and panic,
+            // so malformed escapes fall through to the literal byte.
+            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
             }
         }
         out.push(bytes[index]);
@@ -331,6 +370,27 @@ mod tests {
         drop(blocker);
     }
 
+    /// Dropping the server releases its bound candidate port instead of
+    /// leaking the listener until process exit.
+    #[tokio::test]
+    async fn dropping_the_server_releases_the_port() {
+        let server = CallbackServer::start("Linear").await.unwrap();
+        let port = server.port;
+        drop(server);
+        // `abort` schedules cancellation, so give the runtime a few polls
+        // to drop the listener before rebinding the same port.
+        let mut rebound = None;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                rebound = Some(listener);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(rebound.is_some(), "port {port} stayed bound after drop");
+    }
+
     #[tokio::test]
     async fn all_candidates_bound_fails_clearly() {
         let blockers: Vec<std::net::TcpListener> = (0..CALLBACK_PORT_COUNT)
@@ -348,6 +408,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Could not start the OAuth callback server"));
+    }
+
+    /// A settle landing between the wait's empty-slot check and its
+    /// `notified` registration still wakes: `notify_one` stores a permit,
+    /// which completes the future's first poll. With `notify_waiters` this
+    /// wait hangs and the timeout fails.
+    #[tokio::test]
+    async fn a_settle_in_the_registration_window_still_wakes() {
+        let server = CallbackServer::start("Linear").await.unwrap();
+        let notified = server.shared.notify.notified();
+        assert!(server.shared.result.lock().await.is_none());
+        server.shared.settle(None).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("the wait wakes on the stored permit");
+        let settled = server.shared.result.lock().await.take();
+        assert_eq!(settled, Some(None));
     }
 
     #[tokio::test]
@@ -369,6 +446,32 @@ mod tests {
                 state: "the-state".to_string()
             })
         );
+    }
+
+    /// A request split across TCP reads stays complete: the head
+    /// accumulates until the closing blank line instead of parsing the
+    /// first fragment alone.
+    #[tokio::test]
+    async fn a_request_split_across_reads_settles() {
+        let server = CallbackServer::start("Linear").await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .expect("the callback server accepts the connection");
+        stream
+            .write_all(b"GET /call")
+            .await
+            .expect("the first fragment writes");
+        stream.flush().await.expect("the fragment flushes");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        stream
+            .write_all(b"back?code=split-code&state=the-state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("the rest of the request writes");
+        let code = tokio::time::timeout(std::time::Duration::from_secs(2), server.wait_for_code())
+            .await
+            .expect("the split request settles")
+            .expect("the code settles");
+        assert_eq!(code.code, "split-code");
     }
 
     #[tokio::test]
@@ -398,6 +501,16 @@ mod tests {
         // Unknown routes never settle the login; cancellation does.
         server.cancel().await;
         assert!(server.wait_for_code().await.is_none());
+    }
+
+    #[test]
+    fn percent_decoding_never_splits_a_multibyte_character() {
+        // A `%` followed by a multi-byte character used to slice the UTF-8
+        // string at `index+1..index+3`, splitting a character and panicking
+        // the handler task (the connection dropped, no settle happened).
+        assert_eq!(percent_decode("%\u{20ac}"), "%\u{20ac}");
+        assert_eq!(percent_decode("code=%\u{20ac}"), "code=%\u{20ac}");
+        assert_eq!(percent_decode("%9\u{e9}"), "%9\u{e9}");
     }
 
     #[test]
