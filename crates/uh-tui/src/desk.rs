@@ -279,10 +279,6 @@ impl Desk {
             connect.show(to);
             return;
         }
-        if let Some(prefs) = &mut self.ui.prefs {
-            prefs.show(to);
-            return;
-        }
         if let Some(history) = &mut self.ui.history {
             history.show(to);
             return;

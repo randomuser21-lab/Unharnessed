@@ -9,9 +9,9 @@
 //! (`pick`). The message box shows the images the message carries, and
 //! says when it holds an earlier message being changed; a message of the
 //! conversation shows its images by their names, and a click on it brings
-//! it back to be changed. The saved conversations (`history`), the
-//! settings (`prefs`) and the providers (`connect`) take the conversation's
-//! place while they are open. Everything drawn is a
+//! it back to be changed. The saved conversations (`history`) and the
+//! providers (`connect`) take the conversation's place while they are
+//! open. Everything drawn is a
 //! function of the conversation, what the user set on the screen, and the
 //! clocks.
 
@@ -36,7 +36,6 @@ use crate::motion::{
 };
 use crate::past::Past;
 use crate::pick::{self, Entry, Pick};
-use crate::prefs::{self, Prefs};
 use crate::slash::{self, Slash};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{sunk, Rgb, ACCENT, BG, INK, MUTED, PYTHON_BLUE, RAISED, RAISED_2};
@@ -228,8 +227,6 @@ pub struct Ui {
     pub connect: Option<Connect>,
     /// The saved conversations' screen, while it does.
     pub history: Option<History>,
-    /// The settings' screen, while it does.
-    pub prefs: Option<Prefs>,
     /// The menu open over the message box: the models, or the reasoning effort.
     pub pick: Option<Pick>,
     /// When the effort's track last moved, and the level it moved from
@@ -238,8 +235,7 @@ pub struct Ui {
     /// The screen is a live session's: an `@` in the message box opens the
     /// folder's files, the session's options can be set (the bar's model
     /// and effort open their menus), and its conversation left for another
-    /// (the wordmark's row leads to a new one, to the saved ones and to
-    /// the settings).
+    /// (the wordmark's row leads to a new one and to the saved ones).
     pub live: bool,
     /// What the pointer is on, of what a click acts on.
     pub over: Option<Spot>,
@@ -277,7 +273,6 @@ impl Default for Ui {
             hover: None,
             connect: None,
             history: None,
-            prefs: None,
             pick: None,
             slid: None,
             live: false,
@@ -424,10 +419,6 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept
     if let Some(connect) = &ui.connect {
         header(canvas, ui, false);
         return connect::draw(canvas, chat, ui, connect, now);
-    }
-    if let Some(prefs) = &ui.prefs {
-        header(canvas, ui, false);
-        return prefs::draw(canvas, chat, ui, prefs, now);
     }
     if let Some(history) = &ui.history {
         header(canvas, ui, false);
@@ -701,7 +692,6 @@ fn menu(
 /// the saved ones.
 const NEW: &str = "New chat";
 const HISTORY: &str = "History";
-const SETTINGS: &str = "Settings";
 
 /// The wordmark, its U in the cyan; on the right the note, or with
 /// `links`, in a session that can leave its conversation for another,
@@ -720,11 +710,7 @@ fn header(canvas: &mut Canvas, ui: &Ui, links: bool) -> Vec<Area> {
     }
     let mut areas = Vec::new();
     let mut end = canvas.width.saturating_sub(MARGIN);
-    let links = [
-        (SETTINGS, Spot::Settings),
-        (HISTORY, Spot::History),
-        (NEW, Spot::New),
-    ];
+    let links = [(HISTORY, Spot::History), (NEW, Spot::New)];
     for (word, spot) in links {
         let over = ui.over.as_ref() == Some(&spot);
         let word = glyphs(word, if over { Ink::text() } else { Ink::faint() }, 0);

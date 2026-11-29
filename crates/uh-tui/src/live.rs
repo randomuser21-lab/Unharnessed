@@ -12,11 +12,9 @@
 //! So do the menus of the session's model and reasoning effort, and the
 //! saved conversations' screen: opening one, or a new one, lets go of the
 //! agent (it saves its kernel and exits on its own) and starts another on
-//! it, one conversation at a time. The settings' screen acts through it:
-//! what it asks for goes to the agent, a sign-in to an MCP server takes
-//! the providers' sign-in screen, and a restart starts another agent on
-//! the conversation. A message goes with the images attached to it (files
-//! dropped on the terminal, the paths a terminal types for them
+//! it, one conversation at a time. The agent's effective settings are read
+//! as it starts, for how it takes images. A message goes with the images
+//! attached to it (files dropped on the terminal, the paths a terminal types for them
 //! taken as such; the clipboard's image, at Ctrl+V or at a Cmd+V the
 //! terminal pastes nothing for); one that takes an
 //! earlier message's place goes once the agent went back to before that
@@ -49,7 +47,6 @@ use crate::kernel::{Phase, TAIL_LINES};
 use crate::mention::{self, Paths};
 use crate::message::{self, Attached, Message, MOST, UNNAMED};
 use crate::pick::{self, Models, Pick};
-use crate::prefs::{Prefs, Tab, Wish};
 use crate::providers::{self, Key};
 use crate::settings;
 use crate::slash::{self, Command};
@@ -221,9 +218,6 @@ struct Session {
     commands: Arc<Vec<Command>>,
     /// The message that waits for the agent to go back to an earlier one.
     edit: Option<Edit>,
-    /// The sign-in on the screen is to an MCP server, started from the
-    /// settings: they come back when it is over.
-    serving: bool,
 }
 
 /// What the session reads on threads of their own, while it does.
@@ -417,14 +411,10 @@ impl Session {
         }
     }
 
-    /// The agent's settings are asked for; its servers and its skills too,
-    /// while their screen shows.
+    /// The agent's effective settings are asked for: the image handling reads
+    /// them.
     fn read_settings(&mut self) {
         self.ask(settings::GET, &json!({}));
-        if self.desk.ui.prefs.is_some() {
-            self.ask(settings::MCP_LIST, &json!({}));
-            self.ask(settings::SKILLS_LIST, &json!({}));
-        }
     }
 
     /// An agent is there to ask.
@@ -491,9 +481,8 @@ impl Session {
         let now = self.now();
         self.chat.stopped(now, &how, &said);
         self.unqueue();
-        // Its providers and its settings went with it: the conversation says what happened.
+        // Its providers went with it: the conversation says what happened.
         self.leave();
-        self.desk.ui.prefs = None;
         true
     }
 
@@ -636,15 +625,7 @@ impl Session {
         let command = self.desk.ui.draft.text().trim().to_string();
         let own = matches!(
             command.as_str(),
-            "/quit"
-                | "/exit"
-                | "/login"
-                | "/new"
-                | "/resume"
-                | "/history"
-                | "/model"
-                | "/effort"
-                | "/settings"
+            "/quit" | "/exit" | "/login" | "/new" | "/resume" | "/history" | "/model" | "/effort"
         );
         // Without an agent there is no one to send a message to: it stays written.
         if self.stage == Stage::Over && !own {
@@ -659,7 +640,6 @@ impl Session {
             "/resume" | "/history" => self.history(),
             "/model" => self.models(),
             "/effort" => self.effort(),
-            "/settings" => self.settings(),
             _ => {}
         }
         if own {
@@ -844,9 +824,6 @@ impl Session {
         if self.desk.ui.connect.is_some() {
             return self.page_key(key);
         }
-        if self.desk.ui.prefs.is_some() {
-            return self.prefs_key(key);
-        }
         if self.desk.ui.history.is_some() {
             return self.history_key(key);
         }
@@ -900,7 +877,6 @@ impl Session {
             KeyCode::Char('v') if ctrl || key.modifiers.contains(KeyModifiers::SUPER) => {
                 self.clip(None);
             }
-            KeyCode::Char('s') if ctrl => self.settings(),
             // On an empty message, the last image goes.
             KeyCode::Backspace if empty && !ui.images.is_empty() => {
                 self.desk.ui.images.pop();
@@ -1070,77 +1046,6 @@ impl Session {
         self.attach(vec![image]);
     }
 
-    /// The settings' screen opens, on what the agent now says of them.
-    fn settings(&mut self) {
-        if !self.asks() {
-            return;
-        }
-        self.leave();
-        (self.desk.ui.history, self.desk.ui.pick) = (None, None);
-        self.desk.ui.prefs = Some(Prefs::on(Tab::General));
-        self.ask(providers::LIST, &json!({}));
-        self.read_settings();
-    }
-
-    /// What the settings' screen asked for.
-    fn wishes(&mut self, wishes: Vec<Wish>) {
-        for wish in wishes {
-            match wish {
-                Wish::Ask(method, params) => {
-                    if self.asks() {
-                        self.ask(method, &params);
-                    }
-                }
-                Wish::SignIn(server) => {
-                    // Its screen takes over until it is done.
-                    if self.asks() && !self.chat.providers.signing_in() {
-                        self.serving = true;
-                        self.desk.ui.connect = Some(Connect::default());
-                        let provider = format!("mcp:{server}");
-                        self.ask(providers::LOGIN, &json!({ "providerId": provider }));
-                    }
-                }
-                Wish::Restart => self.restart(),
-                Wish::Leave => self.desk.ui.prefs = None,
-            }
-        }
-        self.follow();
-    }
-
-    /// The agent restarts on its conversation (a new one, when nothing was
-    /// asked in it yet): what it reads when it starts applies. The
-    /// settings stay on the screen.
-    fn restart(&mut self) {
-        let mut prefs = self.desk.ui.prefs.take();
-        if let Some(prefs) = &mut prefs {
-            prefs.restarted();
-        }
-        let saved = (self.chat.saved.clone()).filter(|(_, file)| Path::new(file).exists());
-        self.turn_to(saved);
-        self.desk.ui.prefs = prefs;
-    }
-
-    /// A key on the settings' screen; answers whether the session goes on.
-    fn prefs_key(&mut self, key: KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let page = self.desk.page();
-        let Some(prefs) = &mut self.desk.ui.prefs else {
-            return true;
-        };
-        match key.code {
-            KeyCode::Char('q') if ctrl => return false,
-            // What opened the screen closes it.
-            KeyCode::Char('s') if ctrl => self.desk.ui.prefs = None,
-            KeyCode::PageUp => self.desk.scroll(-page),
-            KeyCode::PageDown => self.desk.scroll(page),
-            _ => {
-                let wishes = prefs.key(key, &self.chat);
-                self.wishes(wishes);
-            }
-        }
-        true
-    }
-
     /// An agent starts with `args`: the session's, from now on.
     fn launch(&mut self, args: Vec<String>) {
         self.run += 1;
@@ -1210,7 +1115,7 @@ impl Session {
         self.said.clear();
         (self.next, self.owed) = (None, false);
         (self.control, self.pressed) = (None, None);
-        (self.edit, self.serving) = (None, false);
+        self.edit = None;
         self.start.first = None;
         self.start.images.clear();
         self.start.resumes = saved.is_some();
@@ -1492,16 +1397,8 @@ impl Session {
 
     /// The providers' screen follows what the agent said of them.
     fn follow(&mut self) {
-        // A sign-in to an MCP server is over: the settings come back.
-        if self.serving && self.chat.providers.sign_in.is_none() {
-            self.serving = false;
-            self.desk.ui.connect = None;
-        }
         if let Some(connect) = &mut self.desk.ui.connect {
             connect.follow(&self.chat.providers);
-        }
-        if let Some(prefs) = &mut self.desk.ui.prefs {
-            prefs.follow(&self.chat);
         }
     }
 
@@ -1771,21 +1668,7 @@ impl Session {
         match spot {
             Spot::Connect => self.connect(),
             Spot::Back if self.desk.ui.connect.is_some() => self.back(true),
-            Spot::Back if self.desk.ui.prefs.is_some() => self.desk.ui.prefs = None,
             Spot::Back => self.desk.ui.history = None,
-            Spot::Settings => self.settings(),
-            Spot::Tab(_)
-            | Spot::Pref(_)
-            | Spot::Flip(_)
-            | Spot::Drop(_)
-            | Spot::Stop(_)
-            | Spot::Opt(..)
-            | Spot::Entry(_) => {
-                if let Some(prefs) = &mut self.desk.ui.prefs {
-                    let wishes = prefs.click(&spot, &self.chat);
-                    self.wishes(wishes);
-                }
-            }
             Spot::Detach(at) => {
                 let images = &mut self.desk.ui.images;
                 if at < images.len() {
@@ -1889,18 +1772,6 @@ impl Session {
                 return true;
             }
         }
-        // Over a form's list of models, the wheel moves its rows.
-        let ui = &mut self.desk.ui;
-        if let (Some(prefs), Some(Spot::Entry(_))) = (&mut ui.prefs, &ui.over) {
-            let by = match mouse.kind {
-                MouseEventKind::ScrollUp => -3,
-                MouseEventKind::ScrollDown => 3,
-                _ => 0,
-            };
-            if by != 0 && prefs.roll(by, &self.chat) {
-                return true;
-            }
-        }
         match self.desk.mouse(mouse) {
             Some(Click::Stop) => self.halt(),
             Some(Click::Spot(spot)) => return self.spot(spot),
@@ -1920,8 +1791,6 @@ impl Session {
             if let Some(field) = connect.field(&self.chat.providers) {
                 field.insert(&line);
             }
-        } else if let Some(prefs) = &mut ui.prefs {
-            prefs.paste(text, &self.chat);
         } else if let Some(history) = &mut ui.history {
             history.query.insert(&line);
             history.searched();
@@ -2122,7 +1991,6 @@ fn new_session(
         pressed: None,
         commands: Arc::default(),
         edit: None,
-        serving: false,
         start,
         record,
         asked: 0,
