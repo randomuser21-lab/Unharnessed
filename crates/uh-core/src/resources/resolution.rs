@@ -71,7 +71,12 @@ pub(crate) fn find_source_info(
         }
     }
     for (key, info) in index {
-        if normalized.starts_with(&format!("{key}/")) {
+        // Compare path components, not string bytes: a source rooted at
+        // `/a/foo` must not claim `/a/foobar/x`.
+        if Path::new(&normalized)
+            .strip_prefix(Path::new(key))
+            .is_ok_and(|rest| !rest.as_os_str().is_empty())
+        {
             return Some(SkillSourceInfo {
                 path: normalized,
                 ..info.clone()
@@ -213,5 +218,36 @@ pub(crate) fn resolve_session_resources(
         skill_paths,
         prompt_paths,
         source_infos,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(path: &str) -> SkillSourceInfo {
+        SkillSourceInfo {
+            path: path.to_owned(),
+            source: "user".to_owned(),
+            scope: SkillSourceScope::User,
+            origin: SkillSourceOrigin::TopLevel,
+            base_dir: None,
+        }
+    }
+
+    #[test]
+    fn source_info_parent_match_respects_path_components() {
+        let root = "/skills/foo";
+        let index: SourceInfoIndex = vec![(root.to_owned(), info(root))];
+
+        assert_eq!(
+            find_source_info(&index, Path::new(root)).map(|found| found.path),
+            Some(root.to_owned())
+        );
+        assert_eq!(
+            find_source_info(&index, Path::new("/skills/foo/SKILL.md")).map(|found| found.path),
+            Some("/skills/foo/SKILL.md".to_owned())
+        );
+        assert!(find_source_info(&index, Path::new("/skills/foobar/SKILL.md")).is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Session tree: branches, labels, and path queries over parsed entries.
 //! Port of the tree/branch portion of core/session-manager.ts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uh_types::session::FileEntry;
 
@@ -64,8 +64,15 @@ impl SessionTree {
             .filter_map(|(index, entry)| entry.id().map(|id| (id, index)))
             .collect();
         let mut path = Vec::new();
+        let mut visited = HashSet::new();
         let mut current = by_id.get(leaf_id).copied();
         while let Some(index) = current {
+            // A corrupt file can hold a parent cycle; opening must not hang.
+            // Same guard as `build_session_context`: stop at the first
+            // repeated index and keep the partial path collected so far.
+            if !visited.insert(index) {
+                break;
+            }
             path.push(index);
             current = entries[index]
                 .parent_id()
