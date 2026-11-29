@@ -4,6 +4,19 @@
 
 use super::{expand_home, Digest, Path, PathBuf, RUNTIME_REQUIREMENT};
 
+/// The exact dill version pinned by the compiled snapshot requirement
+/// (`dill==X.Y.Z`), derived from the same requirement the bootstrap installs.
+/// It is never read from `.bootstrap-version`: that record is written from
+/// this very constant, so it cannot detect an out-of-band dill upgrade.
+/// `None` only when the requirement is not an exact `==` pin; in that case
+/// the probe keeps its import-only check instead of looping on a version it
+/// cannot parse.
+pub(super) fn pinned_dill_version() -> Option<&'static str> {
+    super::STATE_SNAPSHOT_REQUIREMENT
+        .split_once("==")
+        .map(|(_, version)| version)
+}
+
 /// Directory of the installed `unharnessed-runtime` sources. The Rust binary
 /// ships the same sidecar layout the compiled TS executable uses; an explicit
 /// `UNHARNESSED_PACKAGE_DIR` override wins (matching the TS `getPackageDir`).
@@ -45,34 +58,43 @@ pub(super) fn resolve_runtime_source_dir() -> Option<PathBuf> {
         .find(|candidate| candidate.join("pyproject.toml").exists())
 }
 
-/// Content identity of the runtime: a hash of every `rlm/*.py` file plus
-/// `pyproject.toml`, so any runtime change invalidates an existing venv.
-/// Falls back to the bare package name when the runtime resolves to a
-/// registry install (no local source).
+/// Content identity of the runtime: a hash of every behavior-affecting file
+/// under `src/rlm` (packaged data such as `repl.md` included), `pyproject.toml`,
+/// and the compiled dill pin, so any runtime change — including a new binary
+/// that requires a different dill — invalidates an existing venv. Falls back
+/// to the bare package name when the runtime resolves to a registry install
+/// (no local source).
 ///
-/// # Panics
-///
-/// Panics when hashing the resolved local runtime source fails (unreadable
-/// or missing runtime files).
+/// A source-hashing IO error is *not* fatal: it returns a sentinel that cannot
+/// equal any recorded identity, so the version gate fails and the venv is
+/// rebuilt — surfacing the real install error through
+/// `format_bootstrap_failure` — instead of unwinding past it.
 #[must_use]
 pub fn resolve_runtime_identity() -> String {
     let Some(source_dir) = resolve_runtime_source_dir() else {
         return RUNTIME_REQUIREMENT.to_string();
     };
-    hash_runtime_source(&source_dir).unwrap_or_else(|error| {
-        panic!(
-            "cannot hash runtime source at {}: {error}",
-            source_dir.display()
-        )
-    })
+    match hash_runtime_source(&source_dir) {
+        Ok(identity) => identity,
+        Err(error) => format!("hash-error:{}:{error}", source_dir.display()),
+    }
 }
 
 fn hash_runtime_source(source_dir: &Path) -> anyhow::Result<String> {
     let rlm_dir = source_dir.join("src").join("rlm");
     let mut files = vec![source_dir.join("pyproject.toml")];
-    collect_python_files(&rlm_dir, &mut files)?;
+    collect_runtime_files(&rlm_dir, &mut files)?;
     files.sort();
     let mut hasher = sha2::Sha256::new();
+    // The pin is compiled into the binary; when it changes, the source
+    // identity changes and no old memo/version record can match.
+    hasher.update(
+        format!(
+            "dill-pin:{}\u{0}",
+            pinned_dill_version().unwrap_or(super::STATE_SNAPSHOT_REQUIREMENT)
+        )
+        .as_bytes(),
+    );
     for file in &files {
         let relative = file.strip_prefix(source_dir)?;
         hasher.update(relative.to_string_lossy().as_bytes());
@@ -83,15 +105,28 @@ fn hash_runtime_source(source_dir: &Path) -> anyhow::Result<String> {
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
-pub(super) fn collect_python_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+/// Collect every behavior-affecting file under `dir`: Python bytecode caches
+/// are derived artifacts whose mtimes move on import, so they are skipped;
+/// every other packaged file (`.py`, `repl.md`, templates, catalogs, …) is an
+/// identity input because it can change runtime behavior.
+pub(super) fn collect_runtime_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            collect_python_files(&path, files)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("py") {
+            if entry.file_name().to_string_lossy() == "__pycache__" {
+                continue;
+            }
+            collect_runtime_files(&path, files)?;
+        } else if path.extension().and_then(|e| e.to_str()) != Some("pyc") {
             files.push(path);
         }
     }
     Ok(())
+}
+
+/// Historical name kept for the tree-copying test helper; now collects all
+/// behavior-affecting files through [`collect_runtime_files`].
+pub(super) fn collect_python_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    collect_runtime_files(dir, files)
 }
