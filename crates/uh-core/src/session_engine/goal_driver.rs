@@ -62,7 +62,11 @@ pub struct GoalDriver {
     /// the kernel and its commands.
     owed_continuation: bool,
     /// When the owed continuation goes even though a command still runs
-    /// (epoch ms; 0 outside a wait).
+    /// (epoch ms; 0 outside a wait). Dated from the running command's own
+    /// start, never from the settle boundary that noticed it, so a wake
+    /// owed ten minutes after the command began is not pushed past a
+    /// long command's end. Mirrored by
+    /// [`GoalDriver::owed_continuation_wake_at`].
     command_wait_until_ms: u64,
     /// The last turn that worked beside an older command and was relaunched
     /// at once (its timestamp): the next one in a row waits
@@ -835,7 +839,21 @@ impl GoalDriver {
         if facts.is_some_and(|facts| self.continuation_waits(facts, last_turn)) {
             self.mark_continuation_owed();
             if self.owed_continuation && self.command_wait_until_ms == 0 {
-                self.command_wait_until_ms = now + COMMAND_WAIT_MS;
+                // Date the wait from the command's own start, not from
+                // this settle boundary. A `bash("sleep 700")` that began
+                // before the boundary has already spent part of its
+                // ten-minute window: dating from the boundary would push
+                // the owed wake past the command's end (or past a `-p`
+                // limit) and silently drop it. The newest running command
+                // is the one this turn waited behind. If that window has
+                // already elapsed, the continuation is due now — a
+                // deadline must never be advertised in the past.
+                let started_at = facts
+                    .and_then(|facts| facts.command_started_ms)
+                    .unwrap_or(now);
+                self.command_wait_until_ms = started_at
+                    .saturating_add(COMMAND_WAIT_MS)
+                    .max(now);
             }
             return Ok(None);
         }
@@ -905,12 +923,34 @@ impl GoalDriver {
             && (!command_running || now >= self.command_wait_until_ms)
     }
 
+    /// The earliest instant every mint gate is open, on the same Unix-ms
+    /// clock [`GoalDriver::owed_continuation_due`] tests at `now`. Surfacing
+    /// the command-wait deadline alone would advertise a wake in the past
+    /// while a backoff or parked-refusal window keeps the take refused.
+    fn owed_continuation_gate_until(&self) -> u64 {
+        self.command_wait_until_ms
+            .max(self.no_progress_backoff_until_ms)
+            .max(self.parked_refusal_until_ms)
+    }
+
     /// When the owed continuation goes even if a command still runs: an idle
-    /// host wakes at this instant.
+    /// host wakes at this instant. The advertised instant mirrors every gate
+    /// in [`GoalDriver::owed_continuation_due`] (the command's start-derived
+    /// deadline plus the backoff and parked windows) and stays strictly
+    /// ahead of this clock reading: `next_wake` turns it into a
+    /// `sleep_until`, and a past deadline would spin while another gate (a
+    /// pending mint, say) still refuses the take. A wake already due is
+    /// delivered at the top of `take_due_wake` before this is consulted, so
+    /// the one-shot delivery is never delayed or duplicated here.
     #[must_use]
     pub fn owed_continuation_wake_at(&self) -> Option<u64> {
-        (self.owed_continuation && self.state.status == GoalStatus::Active)
-            .then_some(self.command_wait_until_ms)
+        if !self.owed_continuation || self.state.status != GoalStatus::Active {
+            return None;
+        }
+        Some(
+            self.owed_continuation_gate_until()
+                .max(now_millis().saturating_add(1)),
+        )
     }
 
     /// TS `_maybeResumeGoalContinuationAfterRlmWork`: deliver the owed
@@ -945,7 +985,13 @@ impl GoalDriver {
                 // finished, the pending guard, or the backoff window):
                 // an inactive goal drops the deferral (TS); a live goal
                 // in backoff keeps it, so a later boundary after the
-                // window still delivers the owed continuation.
+                // window still delivers the owed continuation. The
+                // command wait is NOT re-dated here: it stays anchored to
+                // the command's start, and `owed_continuation_wake_at`
+                // advertises the still-open gate on that same clock, so
+                // the re-owed take lands once the gate opens instead of
+                // being pushed another ten minutes out or lost in the
+                // past.
                 if self.state.status == GoalStatus::Active {
                     self.owed_continuation = true;
                 }
