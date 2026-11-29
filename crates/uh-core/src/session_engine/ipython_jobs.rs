@@ -336,6 +336,28 @@ impl IpythonJobRegistry {
         }
     }
 
+    /// Release a settled job's child kernel and task handle.
+    ///
+    /// `finish` keeps the record (its outcome stays readable and journaled),
+    /// but a finished job no longer needs a live provisioner. Without this,
+    /// every background cell left its Python child resident until session
+    /// teardown, even after its result had been consumed.
+    pub async fn reap(&self, handle: &str) {
+        let (provisioner, task) = {
+            let mut state = self.state.lock().expect("registry state lock");
+            let Some(job) = state.jobs.get_mut(handle) else {
+                return;
+            };
+            (job.provisioner.take(), job.task.take())
+        };
+        if let Some(provisioner) = provisioner {
+            provisioner.kill().await;
+        }
+        // Dropping the JoinHandle detaches it: the calling task is reaping
+        // itself, so awaiting it here would deadlock.
+        drop(task);
+    }
+
     pub fn mark_lost(&self, handle: &str, reason: String) {
         self.finish(
             handle,
@@ -437,6 +459,10 @@ impl IpythonJobRegistry {
         for handle in handles {
             self.kill(&handle).await;
         }
+        // A job can settle (state becomes terminal) before its task reaches
+        // `reap`. Teardown must still kill that child kernel: an open stdout
+        // pipe from a surviving kernel keeps the host process alive.
+        self.reap_all().await;
         // Purge the session-scoped output directory once all jobs are gone.
         if let Some(first) = self
             .lock_state()
@@ -451,6 +477,28 @@ impl IpythonJobRegistry {
             {
                 let _ = std::fs::remove_dir_all(first);
             }
+        }
+    }
+
+    /// Reap every job that still holds a child kernel, including ones that
+    /// already reached a terminal state.
+    pub async fn reap_all(&self) {
+        let entries: Vec<(
+            Option<Arc<dyn IpythonKernelProvisioner>>,
+            Option<JoinHandle<()>>,
+        )> = {
+            let mut state = self.state.lock().expect("registry state lock");
+            state
+                .jobs
+                .values_mut()
+                .map(|job| (job.provisioner.take(), job.task.take()))
+                .collect()
+        };
+        for (provisioner, task) in entries {
+            if let Some(provisioner) = provisioner {
+                provisioner.kill().await;
+            }
+            drop(task);
         }
     }
 

@@ -422,10 +422,15 @@ impl SessionEngine {
             }
             let owed_wake_at = self.goal_driver.lock().await.owed_continuation_wake_at();
             let give_up_at = limit_at.filter(|_| owed_wake_at.is_none());
+            // `background_work()` probes `wakes.state()` internally. Computing
+            // it before taking the guard below avoids a re-entrant std::sync
+            // Mutex lock, which deadlocked the wake loop as soon as an
+            // ipython notice arrived while background work was still running.
+            let background = self.background_work();
             let deadline_ms = {
                 let state = self.wakes.state();
                 let ipython_deadline = state.ipython_notices.first().map(|oldest| {
-                    if self.background_work() {
+                    if background {
                         oldest.timestamp + NOTICE_BATCH_MS
                     } else {
                         now_ms()
@@ -445,7 +450,6 @@ impl SessionEngine {
                 .flatten()
                 .min()
             };
-            let background = self.background_work();
             if give_up_at.is_some() && deadline_ms.is_none() && !background {
                 return None;
             }
