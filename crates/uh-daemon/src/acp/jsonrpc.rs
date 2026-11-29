@@ -179,10 +179,8 @@ mod tests {
             Incoming::Response
         );
         assert_eq!(
-            parse_line(
-                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"x"}}"#
-            )
-            .unwrap(),
+            parse_line(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"x"}}"#)
+                .unwrap(),
             Incoming::Response
         );
     }

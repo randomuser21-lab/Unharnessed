@@ -499,6 +499,13 @@ pub async fn execute_compaction(
     })))
 }
 
+/// Rebuild the live agent context after compaction. Keep session-only roles
+/// (especially the compaction boundary) until the provider conversion seam.
+#[must_use]
+pub fn rebuilt_context_after_compaction(session: &SessionManager) -> Vec<AgentMessage> {
+    session.active_context().messages.clone()
+}
+
 #[cfg(test)]
 mod branch_tests {
     use super::*;
@@ -532,11 +539,4 @@ mod branch_tests {
         assert!(ids.contains(&kept.as_str()));
         assert!(!ids.contains(&abandoned.as_str()));
     }
-}
-
-/// Rebuild the live agent context after compaction. Keep session-only roles
-/// (especially the compaction boundary) until the provider conversion seam.
-#[must_use]
-pub fn rebuilt_context_after_compaction(session: &SessionManager) -> Vec<AgentMessage> {
-    session.active_context().messages.clone()
 }

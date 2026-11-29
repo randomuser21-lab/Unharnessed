@@ -11,10 +11,7 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
     }
     // A Windows user writes `~\venvs\k`, a Unix user `~/venvs/k`. Accept
     // both separators so neither becomes a literal relative dir named `~`.
-    if let Some(rest) = path
-        .strip_prefix("~/")
-        .or_else(|| path.strip_prefix("~\\"))
-    {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         return home_dir().join(rest);
     }
     PathBuf::from(path)
@@ -93,7 +90,7 @@ fn writable_venv_location(venv: &Path) -> bool {
 pub(crate) fn resolve_writable_kernel_venv_dir() -> anyhow::Result<PathBuf> {
     let primary = kernel_venv_dir();
     if writable_venv_location(&primary) {
-        return Ok(primary.clone());
+        return Ok(primary);
     }
     if std::env::var("UNHARNESSED_KERNEL_VENV").is_ok_and(|v| !v.is_empty()) {
         return Err(anyhow!(

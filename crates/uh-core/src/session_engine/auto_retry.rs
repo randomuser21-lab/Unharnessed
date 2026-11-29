@@ -22,10 +22,9 @@ use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
     has_emitted_model_output, has_provider_stream_failure, is_agent_lifecycle_failure,
     is_context_overflow_failure, is_faux_provider_queue_exhausted,
-    is_permanent_provider_failure_kind, is_unsupported_tool_failure,
-    provider_retry_delay_jittered, provider_stream_failure_kind,
-    provider_stream_failure_retry_after_ms, provider_stream_failure_status, retry_jitter_rand01,
-    ProviderRetryDelay, ProviderRetryPolicy,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure, provider_retry_delay_jittered,
+    provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
+    provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
 };
 
 /// Why one `auto_retry_start` fired (the TS wire `reason` field).

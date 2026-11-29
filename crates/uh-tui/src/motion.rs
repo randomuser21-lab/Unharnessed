@@ -144,9 +144,7 @@ impl Wave {
     pub fn prune(&mut self, now: f64, fade: f64) {
         // `to` grows with every update, so the front of this partition is the
         // first update whose fade has not finished.
-        let live = self
-            .updates
-            .partition_point(|&(_, _, to)| to + fade < now);
+        let live = self.updates.partition_point(|&(_, _, to)| to + fade < now);
         let keep_from = live
             .saturating_sub(1)
             .min(self.updates.len().saturating_sub(1));

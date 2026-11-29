@@ -682,10 +682,7 @@ mod tests {
         );
         // A corpse with no error text still names the failure.
         // The quota-park class keeps the goal: not stale.
-        assert_eq!(
-            stale_active_goal_failure(&[&active, &rate_limited]),
-            None
-        );
+        assert_eq!(stale_active_goal_failure(&[&active, &rate_limited]), None);
         // A healthy turn after the mint: not stale.
         let healthy = uh_types::session::FileEntry::Message {
             message: uh_types::session::AgentMessage::Assistant(uh_types::ai::AssistantMessage {

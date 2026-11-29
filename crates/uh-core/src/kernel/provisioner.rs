@@ -378,14 +378,13 @@ impl IpythonKernelProvisioner {
             if let Some(manager) = state.manager.clone() {
                 return Ok(manager);
             }
-            match state.startup.clone() {
+            if let Some(existing) = state.startup.clone() {
                 // A boot is in flight: join the very same latch.
-                Some(existing) => (existing, false),
-                None => {
-                    let slot = StartupSlot::new();
-                    state.startup = Some(Arc::clone(&slot));
-                    (slot, true)
-                }
+                (existing, false)
+            } else {
+                let slot = StartupSlot::new();
+                state.startup = Some(Arc::clone(&slot));
+                (slot, true)
             }
         };
         if owner {
@@ -814,7 +813,7 @@ async fn start_kernel(
             // its own) before killing it — a child spawned *after* the kill
             // could otherwise reach Running and outlive dispose.
             tokio::select! {
-                _ = async {
+                () = async {
                     while manager.process_id().is_none() {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }

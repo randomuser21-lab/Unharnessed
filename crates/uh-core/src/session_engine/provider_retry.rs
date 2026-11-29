@@ -549,12 +549,7 @@ mod tests {
             ..policy
         };
         assert_eq!(
-            provider_retry_delay_jittered(
-                1,
-                Some(MAX_TIMER_DELAY_MS + 1),
-                &uncapped,
-                0.0
-            ),
+            provider_retry_delay_jittered(1, Some(MAX_TIMER_DELAY_MS + 1), &uncapped, 0.0),
             ProviderRetryDelay::Wait {
                 delay_ms: MAX_TIMER_DELAY_MS
             }

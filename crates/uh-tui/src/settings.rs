@@ -563,10 +563,10 @@ mod tests {
         assert!(settings.sent(1, GET, &json!({})));
         assert!(settings.answered(1, &answer));
         let view = settings.view.expect("the view is still read");
-        assert_eq!(
-            view.problems,
-            ["key must be a string at line 1 column 3"]
+        assert_eq!(view.problems, ["key must be a string at line 1 column 3"]);
+        assert!(
+            view.values.is_empty(),
+            "no value is invented for a broken file"
         );
-        assert!(view.values.is_empty(), "no value is invented for a broken file");
     }
 }

@@ -119,7 +119,9 @@ mod tests {
         let mut manager = SettingsManager::from_storage(Arc::clone(&storage));
         let error = manager.set_block_images(false).unwrap_err();
         assert!(
-            error.to_string().contains("the settings file failed to parse"),
+            error
+                .to_string()
+                .contains("the settings file failed to parse"),
             "{error}"
         );
         assert_eq!(

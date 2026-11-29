@@ -120,6 +120,7 @@ pub(crate) struct ExecutedToolCallOutcome {
 /// `tool_execution_update` events through a background emitter task, and
 /// return an error tool result when the tool fails (or aborts, with the TS
 /// message "Tool execution aborted").
+#[allow(clippy::too_many_lines)] // Long by design: a 1:1 port of `executePreparedToolCall`; the borrow/drop order is load-bearing.
 pub(crate) async fn execute_prepared_tool_call(
     prepared: &PreparedToolCall,
     signal: Option<&AbortSignal>,

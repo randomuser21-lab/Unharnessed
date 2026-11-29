@@ -50,11 +50,7 @@ impl BedrockStreamState {
     /// the wire (some proxies strip it), so the event is driven by the first
     /// frame rather than by that single event type; content-only streams
     /// still open with a `Start` before their first partial update.
-    fn ensure_started(
-        &mut self,
-        output: &AssistantMessage,
-        writer: &AssistantMessageEventWriter,
-    ) {
+    fn ensure_started(&mut self, output: &AssistantMessage, writer: &AssistantMessageEventWriter) {
         if self.started {
             return;
         }
@@ -554,12 +550,14 @@ mod tests {
         )
     }
 
-    fn frame(value: serde_json::Value) -> crate::providers::bedrock::eventstream::EventStreamMessage {
+    fn frame(
+        value: &serde_json::Value,
+    ) -> crate::providers::bedrock::eventstream::EventStreamMessage {
         crate::providers::bedrock::eventstream::EventStreamMessage {
             message_type: None,
             event_type: None,
             exception_type: None,
-            payload: serde_json::to_vec(&value).expect("frame serializes"),
+            payload: serde_json::to_vec(value).expect("frame serializes"),
         }
     }
 
@@ -575,7 +573,7 @@ mod tests {
             let mut state = BedrockStreamState::new();
 
             handle_event(
-                &frame(json!({"messageStart": {"role": role}})),
+                &frame(&json!({"messageStart": {"role": role}})),
                 &model,
                 &mut output,
                 &writer,
@@ -584,7 +582,9 @@ mod tests {
             )
             .unwrap();
             handle_event(
-                &frame(json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}})),
+                &frame(&
+                    json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}}),
+                ),
                 &model,
                 &mut output,
                 &writer,
@@ -593,7 +593,7 @@ mod tests {
             )
             .unwrap();
             handle_event(
-                &frame(json!({"contentBlockStop": {"contentBlockIndex": 0}})),
+                &frame(&json!({"contentBlockStop": {"contentBlockIndex": 0}})),
                 &model,
                 &mut output,
                 &writer,
@@ -602,7 +602,7 @@ mod tests {
             )
             .unwrap();
             handle_event(
-                &frame(json!({"messageStop": {"stopReason": "end_turn"}})),
+                &frame(&json!({"messageStop": {"stopReason": "end_turn"}})),
                 &model,
                 &mut output,
                 &writer,
@@ -613,7 +613,10 @@ mod tests {
             writer.end(None);
 
             let events = stream.collect().await;
-            let types: Vec<&str> = events.iter().map(|event| event.event_type()).collect();
+            let types: Vec<&str> = events
+                .iter()
+                .map(AssistantMessageEventExt::event_type)
+                .collect();
             assert_eq!(types, vec!["start", "text_start", "text_delta", "text_end"]);
             let AssistantContent::Text(text) = &output.content[0] else {
                 panic!("expected a text block");
@@ -633,7 +636,9 @@ mod tests {
         let mut state = BedrockStreamState::new();
 
         handle_event(
-            &frame(json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}})),
+            &frame(
+                &json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}}),
+            ),
             &model,
             &mut output,
             &writer,
@@ -644,7 +649,10 @@ mod tests {
         writer.end(None);
 
         let events = stream.collect().await;
-        let types: Vec<&str> = events.iter().map(|event| event.event_type()).collect();
+        let types: Vec<&str> = events
+            .iter()
+            .map(AssistantMessageEventExt::event_type)
+            .collect();
         assert_eq!(types, vec!["start", "text_start", "text_delta"]);
     }
 
@@ -659,7 +667,7 @@ mod tests {
         let request_id = "req-1".to_string();
 
         let error = handle_event(
-            &frame(json!({"messageStart": {"role": "system"}})),
+            &frame(&json!({"messageStart": {"role": "system"}})),
             &model,
             &mut output,
             &writer,

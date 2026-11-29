@@ -22,7 +22,7 @@ use crate::kernel::{Kernel, Preview};
 use crate::mention::without_links;
 use crate::message::{Attached, Message, UNNAMED};
 use crate::models::{self, Model};
-use crate::motion::{Wave, WAVE_FADE, THOUGHT_COOL};
+use crate::motion::{Wave, THOUGHT_COOL, WAVE_FADE};
 use crate::providers::{self, Providers};
 use crate::settings::Settings;
 use crate::slash::{self, Command};
@@ -1300,8 +1300,9 @@ impl Chat {
         for turn in &mut self.turns {
             for item in &mut turn.items {
                 match &mut item.kind {
-                    Kind::Text(stream) => stream.wave.prune(now, WAVE_KEEP),
-                    Kind::Thought { stream, .. } => stream.wave.prune(now, WAVE_KEEP),
+                    Kind::Text(stream) | Kind::Thought { stream, .. } => {
+                        stream.wave.prune(now, WAVE_KEEP);
+                    }
                     _ => {}
                 }
             }

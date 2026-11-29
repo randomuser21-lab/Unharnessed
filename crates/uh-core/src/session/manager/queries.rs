@@ -45,9 +45,9 @@ impl SessionManager {
         // is immutable, so the build stays `mut` and the sharing starts
         // here. `Arc::clone` into the memo, `context` out of it.
         let context = Arc::new(context);
-        let _ = self
-            .context_cache
-            .set((revision, leaf_id.map(str::to_string), Arc::clone(&context)));
+        let _ =
+            self.context_cache
+                .set((revision, leaf_id.map(str::to_string), Arc::clone(&context)));
         context
     }
 

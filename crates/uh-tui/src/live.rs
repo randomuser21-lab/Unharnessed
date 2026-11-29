@@ -1970,7 +1970,7 @@ impl Session {
             // breath needs only the old idle pace, not a full frame rate.
             let breathing = (self.chat.kernel.commands.iter())
                 .any(|command| command.phase == Phase::Running)
-                || self.chat.goal.as_ref().is_some_and(|goal| goal.going());
+                || self.chat.goal.as_ref().is_some_and(Goal::going);
             let lively = self.chat.busy()
                 || self.desk.moving()
                 || self.chat.providers.signing_in()
@@ -2103,6 +2103,43 @@ fn at_once(keys: &mut Vec<Event>, home: Option<&Path>) -> Option<Event> {
     after
 }
 
+/// Builds the session the live loop drives: the UI it was handed, the agent
+/// it started, and the recording it writes, all in the state `run` seeds.
+fn new_session(
+    start: Start,
+    record: Option<BufWriter<File>>,
+    agent: Agent,
+    tell: mpsc::Sender<Came>,
+    ui: Ui,
+) -> Session {
+    Session {
+        desk: Desk::new(ui),
+        chat: Chat::default(),
+        agent: Some(agent),
+        stage: Stage::Opening,
+        owed: start.choose,
+        control: None,
+        pressed: None,
+        commands: Arc::default(),
+        edit: None,
+        serving: false,
+        start,
+        record,
+        asked: 0,
+        clock: Instant::now(),
+        stirred: 0.0,
+        drawn_clock: None,
+        said: Vec::new(),
+        failed: None,
+        offered: false,
+        tell,
+        reading: Reading::default(),
+        run: 1,
+        leaving: Vec::new(),
+        next: None,
+    }
+}
+
 /// Runs a live session in the terminal; answers the process's exit code.
 #[must_use]
 pub fn run(start: Start) -> i32 {
@@ -2156,32 +2193,7 @@ pub fn run(start: Start) -> i32 {
     for text in &start.then {
         ui.wait(Message::of(text));
     }
-    let mut session = Session {
-        desk: Desk::new(ui),
-        chat: Chat::default(),
-        agent: Some(agent),
-        stage: Stage::Opening,
-        owed: start.choose,
-        control: None,
-        pressed: None,
-        commands: Arc::default(),
-        edit: None,
-        serving: false,
-        start,
-        record,
-        asked: 0,
-        clock: Instant::now(),
-        stirred: 0.0,
-        drawn_clock: None,
-        said: Vec::new(),
-        failed: None,
-        offered: false,
-        tell,
-        reading: Reading::default(),
-        run: 1,
-        leaving: Vec::new(),
-        next: None,
-    };
+    let mut session = new_session(start, record, agent, tell, ui);
     session.begin();
     session.list();
     let played = session.play(&mut terminal, &comes);

@@ -214,7 +214,11 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 1, "cold call probes runtime and dill in one interpreter");
+    assert_eq!(
+        probe_count(),
+        1,
+        "cold call probes runtime and dill in one interpreter"
+    );
 
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(probe_count(), 1, "unchanged venv hits the memo");
@@ -240,11 +244,7 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     )
     .unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(
-        probe_count(),
-        3,
-        "interpreter replacement re-probes once"
-    );
+    assert_eq!(probe_count(), 3, "interpreter replacement re-probes once");
 
     // Fingerprint-invisible damage (the fake's verdict file, standing in
     // for interpreter-internal breakage the witnesses cannot see): the
@@ -273,11 +273,7 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     // so the real probe runs again (this fake one still passes).
     std::fs::remove_dir_all(&rlm).unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(
-        probe_count(),
-        6,
-        "an uninstalled rlm re-probes once"
-    );
+    assert_eq!(probe_count(), 6, "an uninstalled rlm re-probes once");
 
     // A deleted interpreter must miss the memo without a probe
     // invocation (the interpreter stat witness fails): readiness flips
@@ -757,7 +753,11 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         &identity,
         &[]
     ));
-    assert_eq!(probe_count(), 1, "cold call probes runtime and dill in one interpreter");
+    assert_eq!(
+        probe_count(),
+        1,
+        "cold call probes runtime and dill in one interpreter"
+    );
 
     assert!(kernel_ready(
         &python.to_string_lossy(),
@@ -803,11 +803,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         !kernel_ready(&python.to_string_lossy(), &fake, &identity, &[]),
         "a removed dill import must not be hidden by the memo"
     );
-    assert_eq!(
-        probe_count(),
-        4,
-        "the removed dill re-probed once"
-    );
+    assert_eq!(probe_count(), 4, "the removed dill re-probed once");
 
     // EXTENDED SEQUENCE (the cross-process layer): restore dill,
     // re-probe through a real verdict, then simulate a fresh process

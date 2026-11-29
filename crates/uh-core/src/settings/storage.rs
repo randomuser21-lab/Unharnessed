@@ -452,7 +452,7 @@ impl SettingsStorage for InMemorySettingsStorage {
         // Each instance owns its own slot mutex, so the slot's address is its
         // lock identity: distinct instances stay independent, while re-entry
         // on this same slot self-deadlocks without the guard.
-        let _reentry = enter_lock(LockKey::Memory(slot as *const Mutex<Option<String>> as usize))?;
+        let _reentry = enter_lock(LockKey::Memory(std::ptr::from_ref(slot) as usize))?;
         let mut guard = slot.lock().unwrap();
         if let Some(next) = update(guard.clone()) {
             *guard = Some(next);

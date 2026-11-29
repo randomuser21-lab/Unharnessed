@@ -724,7 +724,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// A raw public `/models` payload that survives the strict OpenRouter
+    /// A raw public `/models` payload that survives the strict `OpenRouter`
     /// mapping (tool-capable, finite prices, with token limits).
     fn openrouter_payload() -> serde_json::Value {
         json!({"data": [{
@@ -748,7 +748,7 @@ mod tests {
 
     /// A catalog with a validated last-good provider snapshot inside the
     /// hourly gate (so `refresh(false)` stays hermetic) and a last-good
-    /// OpenRouter snapshot from a signed-in session.
+    /// `OpenRouter` snapshot from a signed-in session.
     fn catalog_with_live_openrouter(dir: &std::path::Path) -> ModelCatalog {
         let models_dir = dir.join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
@@ -783,7 +783,7 @@ mod tests {
         .with_openrouter_url(OPENROUTER_TEST_URL)
     }
 
-    /// A fresh process serves its validated OpenRouter disk snapshot (no
+    /// A fresh process serves its validated `OpenRouter` disk snapshot (no
     /// cold start), but the awaited credentialed refresh — the daemon's and
     /// the CLI's auth-change path — invalidates it. A logout skips the
     /// signed-in `refresh_openrouter`, so resolution falls back to base

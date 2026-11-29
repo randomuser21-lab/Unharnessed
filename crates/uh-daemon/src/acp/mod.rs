@@ -270,8 +270,7 @@ impl AcpSessionLease {
                 Ok(())
             }
             Err(error) => {
-                let Some(active) = error
-                    .downcast_ref::<crate::lease::SessionAlreadyActiveError>()
+                let Some(active) = error.downcast_ref::<crate::lease::SessionAlreadyActiveError>()
                 else {
                     return Err(format!(
                         "could not verify the session file is not held: {error:#}"

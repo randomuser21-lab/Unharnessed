@@ -33,7 +33,9 @@ use std::os::unix::fs::MetadataExt;
 
 use serde::Deserialize;
 
-use super::catalog_schema::{parse_plugins_catalog, CatalogCounts, McpServiceEntry, PluginsCatalog};
+use super::catalog_schema::{
+    parse_plugins_catalog, CatalogCounts, McpServiceEntry, PluginsCatalog,
+};
 use uh_models::cache::PUBLIC_SCOPE;
 use uh_models::fetch::MCP_SERVICE_CATALOG_URL;
 
@@ -402,7 +404,7 @@ mod tests {
         let fixture = include_str!("../../tests/fixtures/mcp/plugins-catalog.v2.json");
         let from_bytes = parse_plugins_catalog(fixture.as_bytes()).expect("fixture parses");
         let value: serde_json::Value = serde_json::from_str(fixture).expect("fixture is JSON");
-        let from_value = parse_plugins_catalog_value(value.clone()).expect("value parses");
+        let from_value = parse_plugins_catalog_value(value).expect("value parses");
         assert_eq!(from_value.version, from_bytes.version);
         assert_eq!(from_value.counts.total, from_bytes.counts.total);
         assert_eq!(from_value.entries, from_bytes.entries);
@@ -475,7 +477,10 @@ mod tests {
         ]));
         std::fs::write(&path, rewritten).expect("rewrite snapshot out of band");
         let fresh = cache_plugins_snapshot(&agent).expect("rewritten snapshot serves");
-        assert!(fresh.entries.iter().any(|entry| entry.server == "rewritten"));
+        assert!(fresh
+            .entries
+            .iter()
+            .any(|entry| entry.server == "rewritten"));
         assert_eq!(fresh.entries.len(), 2);
 
         // A corrupt rewrite must not surface the previous value.

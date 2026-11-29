@@ -2,6 +2,7 @@
 //! with the minimal `mcpServers` settings store it reads and writes.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -216,11 +217,7 @@ fn apply_set(
     })
 }
 
-fn set_global_mcp_server(
-    name: &str,
-    config: &McpServerConfig,
-    force: bool,
-) -> Result<SetOutcome> {
+fn set_global_mcp_server(name: &str, config: &McpServerConfig, force: bool) -> Result<SetOutcome> {
     let value = serde_json::to_value(config)?;
     mutate_global_settings(|settings| {
         let outcome = apply_set(settings, name, &value, force)?;
@@ -562,9 +559,10 @@ fn split_host_port<'a>(hostport: &'a str, value: &str) -> Result<(&'a str, Optio
     };
     let port = match raw_port {
         None | Some("") => None,
-        Some(raw) if raw.bytes().all(|byte| byte.is_ascii_digit()) => {
-            Some(raw.parse::<u16>().map_err(|_| anyhow!("Invalid MCP URL: {value}"))?)
-        }
+        Some(raw) if raw.bytes().all(|byte| byte.is_ascii_digit()) => Some(
+            raw.parse::<u16>()
+                .map_err(|_| anyhow!("Invalid MCP URL: {value}"))?,
+        ),
         Some(_) => bail!("Invalid MCP URL: {value}"),
     };
     Ok((host, port))
@@ -654,12 +652,12 @@ fn percent_encode(input: &str, component: UrlComponent) -> String {
             continue;
         }
         if must_percent_encode(byte, component) {
-            out.push_str(&format!("%{byte:02X}"));
+            write!(out, "%{byte:02X}").unwrap();
         } else if byte.is_ascii() {
             out.push(byte as char);
         } else {
             // Non-ASCII is emitted as its UTF-8 bytes, as `new URL()` does.
-            out.push_str(&format!("%{byte:02X}"));
+            write!(out, "%{byte:02X}").unwrap();
         }
         index += 1;
     }
