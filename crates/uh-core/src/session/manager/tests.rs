@@ -58,6 +58,21 @@ fn failed_retained_write_stays_in_the_served_context() {
         ,
         "the durable tip is still the last successful write"
     );
+    // A later successful strict append advances the durable tip and must
+    // supersede the unpersisted marker; otherwise the served context stays
+    // frozen on the old failed branch.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, "").unwrap();
+    manager.append_thinking_level_change("high").unwrap();
+    let context = manager.active_context();
+    assert!(
+        !context.messages.iter().any(|message| matches!(
+            message,
+            uh_types::session::AgentMessage::User(user)
+                if user.content.text() == "retained after the failed write"
+        )),
+        "a newer durable row supersedes the unpersisted tip"
+    );
 }
 
 #[test]
