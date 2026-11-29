@@ -3,7 +3,7 @@
 //! modes/print-mode.ts: pick the terminal result from a headless run and turn
 //! it into stdout/stderr/exit-code.
 
-use uh_types::session::{AgentMessage, FileEntry};
+use uh_types::session::AgentMessage;
 
 use super::messages::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
 
@@ -155,19 +155,6 @@ pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTer
         primary,
         compaction_outcomes,
     }
-}
-
-/// Terminal-selection over session entries (rebuilds the message list).
-#[must_use]
-pub fn select_from_entries(entries: &[FileEntry]) -> HeadlessTerminalResult {
-    let messages: Vec<AgentMessage> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            FileEntry::Message { message, .. } => Some(message.clone()),
-            _ => None,
-        })
-        .collect();
-    select_headless_terminal_result(&messages)
 }
 
 #[cfg(test)]
