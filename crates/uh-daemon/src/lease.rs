@@ -154,6 +154,7 @@ fn owner_alive(owner: &LeaseOwner) -> bool {
 /// still alive - including a live pid whose recorded start identity still
 /// matches - is never touched; an unverifiable liveness answer counts as
 /// alive. Returns the number of directories reclaimed.
+#[must_use]
 pub fn reclaim_orphaned_leases(agent_dir: &Path) -> usize {
     let root = agent_dir.join("session-leases");
     let Ok(entries) = fs::read_dir(&root) else {
@@ -491,7 +492,7 @@ pub fn acquire_runtime_session_lease(
     // Every acquisition sweeps the shared table: a crashed session's lease
     // is not reclaimed by its own dead `release()`, so without this pass
     // the directory accumulates forever. Never reclaims a live owner.
-    reclaim_orphaned_leases(agent_dir);
+    let _ = reclaim_orphaned_leases(agent_dir);
     let directory = lease_directory(agent_dir, &canonical);
 
     // The open path outlasts the stale window: a guard left by a holder
