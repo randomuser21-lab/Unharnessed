@@ -727,6 +727,36 @@ impl ReplKernelManager {
         .await
     }
 
+    /// Inspect or cancel background work a cell left running (asyncio tasks,
+    /// threads and bash handles). Like `bash_activity`, this bypasses the cell
+    /// queue, so it answers even while a detached task holds the loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the kernel is not running, the action is
+    /// unknown, `cancel` is missing its target, or the request fails.
+    pub async fn task_activity(
+        &self,
+        action: &str,
+        target: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        if !self.is_running() {
+            return Err(anyhow!("Kernel is not running"));
+        }
+        if !matches!(action, "list" | "cancel" | "kill_all") {
+            return Err(anyhow!("unknown task activity action"));
+        }
+        if action == "cancel" && target.map_or("", str::trim).is_empty() {
+            return Err(anyhow!("task activity cancel requires a target"));
+        }
+        self.side_request(
+            json!({"type": "task_activity", "action": action, "target": target}),
+            "task activity",
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
     /// The variables the cells made, as the host's panel lists them: name,
     /// type, and a size or a short value. Read off the cell queue; does not
     /// boot an idle kernel.

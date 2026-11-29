@@ -233,6 +233,9 @@ impl SessionEngine {
         if let Err(error) = self.bash_activity("kill_all", None, 50).await {
             tracing::debug!("no commands to stop after the goal completed: {error:#}");
         }
+        if let Err(error) = self.task_activity("kill_all", None).await {
+            tracing::debug!("no background tasks to stop after the goal completed: {error:#}");
+        }
         self.wakes.drop_notices();
         true
     }

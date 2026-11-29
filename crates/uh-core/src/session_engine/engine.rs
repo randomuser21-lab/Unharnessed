@@ -828,6 +828,25 @@ impl SessionEngine {
         manager.bash_activity(action, activity_id, lines).await
     }
 
+    /// Out-of-band kernel background-work inspection, scoped to this
+    /// session's live kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session has no running kernel, or the
+    /// kernel's task-activity validation or request fails.
+    pub async fn task_activity(
+        &self,
+        action: &str,
+        target: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let manager = self
+            .provisioner
+            .manager()
+            .ok_or_else(|| anyhow::anyhow!("Kernel is not running"))?;
+        manager.task_activity(action, target).await
+    }
+
     /// Hear what changes in the session's kernel (its `bash()` handles,
     /// its cells), across kernel restarts.
     pub fn watch_kernel(&self, listener: crate::kernel::shared::KernelChangeListener) {

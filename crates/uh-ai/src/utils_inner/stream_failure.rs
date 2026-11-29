@@ -892,8 +892,9 @@ pub fn record_stream_failure(
     );
     let raw_message = error.to_string();
     let error_message = output.error_message.clone().unwrap_or_default();
-    crate::utils_inner::log::get_logger("ai.provider").error(
-        "provider stream failure",
+    tracing::warn!(
+        target: "ai.provider",
+        "provider stream failure {}",
         serde_json::json!({
             "provider": model.0,
             "model": model.1,

@@ -26,6 +26,7 @@ import time
 import traceback
 import types
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -125,6 +126,12 @@ _current_cell_execution: contextvars.ContextVar[_CellExecution | None] = context
     "_current_cell_execution", default=None
 )
 _active: dict[str, Any] = {"task": None, "rid": None, "interrupted": False}
+# Cell-spawned asyncio tasks, registered by a task factory on the serve loop.
+# Weak refs + a bounded id->cell map: finished tasks disappear without keeping
+# their coroutine frames (and the namespace they close over) alive.
+_user_tasks: "weakref.WeakSet[asyncio.Task[Any]]" = weakref.WeakSet()
+_task_cells: dict[int, str] = {}
+_task_registry_lock = threading.Lock()
 _cell_counter = 0
 _pending_host: dict[str, "asyncio.Future[dict[str, Any]]"] = {}
 # Set on the loop thread once stdin hits EOF or a shutdown request arrives; no
@@ -138,6 +145,14 @@ _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
 _sigint_target: str | None = None
 _finishing_rid: str | None = None
 _handoff_interrupted = False
+
+# Opt-in CPU budget per cell. ITIMER_VIRTUAL counts process CPU (all threads),
+# excludes wall time spent sleeping/waiting, and resets on every cell, so it
+# bounds a runaway cell without killing the persistent kernel. 0 disables it.
+try:
+    _CPU_BUDGET_S = max(0.0, float(os.environ.get("UH_CELL_CPU_BUDGET_S", "0")))
+except ValueError:
+    _CPU_BUDGET_S = 0.0
 
 
 def _write_frame(data: bytes) -> None:
@@ -254,6 +269,118 @@ def active_cell_task() -> asyncio.Task[Any] | None:
     with _interrupt_lock:
         task = _active["task"]
     return task if isinstance(task, asyncio.Task) and not task.done() else None
+
+
+def _forget_user_task(task: asyncio.Task[Any]) -> None:
+    with _task_registry_lock:
+        _user_tasks.discard(task)
+        _task_cells.pop(id(task), None)
+
+
+def background(action: str, target: str | None = None) -> Any:
+    """Inspect or stop work a cell left running after its ``done``.
+
+    ``list`` returns rows with ids usable by ``cancel``; ``cancel`` takes one
+    such id; ``kill_all`` cancels every cell-spawned task and bash handle.
+    Threads expose their state but cannot be killed cooperatively, so they are
+    reported with ``cancellable: false`` and never claimed as stopped.
+    """
+    if action not in ("list", "cancel", "kill_all"):
+        raise ValueError("background action must be list, cancel or kill_all")
+
+    def task_rows() -> list[dict[str, Any]]:
+        with _task_registry_lock:
+            tasks = [t for t in _user_tasks if not t.done()]
+            cells = dict(_task_cells)
+        rows: list[dict[str, Any]] = []
+        for task in tasks:
+            if not _foreign_code(_task_code(task)):
+                continue
+            cell = cells.get(id(task))
+            rows.append(
+                {
+                    "id": f"task:{id(task):016x}",
+                    "kind": "task",
+                    "state": "running",
+                    "createdByCell": cell,
+                    "detached": cell is not None and cell != _active["rid"],
+                    "cancellable": True,
+                }
+            )
+        return rows
+
+    def thread_rows() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for thread in threading.enumerate():
+            if thread is threading.current_thread() or thread is threading.main_thread():
+                continue
+            code = getattr(thread, "_target", None) or type(thread).run
+            if _foreign_code(getattr(code, "__code__", None)):
+                rows.append(
+                    {
+                        "id": f"thread:{thread.ident:x}",
+                        "kind": "thread",
+                        "state": "running" if thread.is_alive() else "finished",
+                        "detached": True,
+                        "cancellable": False,
+                    }
+                )
+        return rows
+
+    def bash_rows() -> list[dict[str, Any]]:
+        from .bash import activity_request
+
+        return [
+            {
+                "id": f"bash:{row['id']}",
+                "kind": "bash",
+                "state": row.get("status"),
+                "command": row.get("command"),
+                "createdByCell": None,
+                "detached": True,
+                "cancellable": True,
+            }
+            for row in activity_request("list", None, 50).get("activities", [])
+        ]
+
+    if action == "list":
+        return task_rows() + thread_rows() + bash_rows()
+
+    from .bash import activity_request
+
+    if action == "kill_all":
+        with _task_registry_lock:
+            tasks = [t for t in _user_tasks if not t.done()]
+        stopped: list[str] = []
+        active = active_cell_task()
+        for task in tasks:
+            if task is active or not _foreign_code(_task_code(task)):
+                continue
+            if _loop is not None:
+                _loop.call_soon_threadsafe(task.cancel)
+            stopped.append(f"task:{id(task):016x}")
+        for row in activity_request("list", None, 50).get("activities", []):
+            if row.get("status") == "running" and activity_request("kill", row["id"]).get("killed"):
+                stopped.append(f"bash:{row['id']}")
+        return stopped
+
+    if not isinstance(target, str):
+        raise ValueError("background cancel requires a string id")
+    if target.startswith("task:"):
+        with _task_registry_lock:
+            tasks = [t for t in _user_tasks if not t.done()]
+        for task in tasks:
+            if target != f"task:{id(task):016x}":
+                continue
+            if task is active_cell_task() or not _foreign_code(_task_code(task)):
+                return False
+            if _loop is not None:
+                _loop.call_soon_threadsafe(task.cancel)
+            return True
+        return False
+    if target.startswith("bash:"):
+        return bool(activity_request("kill", target[5:]).get("killed"))
+    return False  # threads are cooperative-only; never claim a kill we cannot do
 
 
 async def host_request(data: dict[str, Any]) -> dict[str, Any]:
@@ -520,6 +647,12 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def _task_code(task: asyncio.Task[Any]) -> Any:
+    """The Python code object backing a task's coroutine/generator, if any."""
+    coro = task.get_coro()
+    return getattr(coro, "cr_code", None) or getattr(coro, "gi_code", None)
+
+
 def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
     global _handoff_interrupted
     task = _active["task"]
@@ -528,14 +661,30 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
     if task is None or task.done() or _active["rid"] != _sigint_target:
         if _sigint_target is not None and _sigint_target == _active["rid"]:
             # Handoff: the task is done but _run_guarded's finally has not run
-            # yet, so the main thread may be inside loop internals where raising
-            # would kill the serve loop. Record it; the finishing phase consumes it.
+            # yet. Record it; the finishing phase consumes it. A detached cell
+            # task may hold the loop in its own step, so also break into that
+            # step: raising into loop internals is forbidden, into user code is
+            # the only way to let the finishing phase run at all.
             _handoff_interrupted = True
+            running = asyncio.current_task(_loop) if _loop is not None else None
+            if running is not None and running is not _serve_task and running is not task:
+                if _foreign_code(_task_code(running)):
+                    running.add_done_callback(_consume_task_exception)
+                    raise KeyboardInterrupt
             return
         # Post-run repr/drain is synchronous main-thread work: raise into it.
         # The equality revalidation drops a SIGINT delayed past the done send.
         if _sigint_target is not None and _sigint_target == _finishing_rid:
             raise KeyboardInterrupt
+        # No active cell task (already done, or none yet), but a task a cell
+        # detached may be spinning on the only loop thread and starving the
+        # finishing phase. Raise into that task: otherwise its done callback
+        # never runs and the host's interrupt is silently lost.
+        running = asyncio.current_task(_loop) if _loop is not None else None
+        if running is not None and running is not _serve_task and running is not task:
+            if _foreign_code(_task_code(running)):
+                running.add_done_callback(_consume_task_exception)
+                raise KeyboardInterrupt
         return
     _active["interrupted"] = True
     # Handler runs in the main (loop) thread: current_task is whose step the signal interrupted.
@@ -550,6 +699,23 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
         # cancel from ever running: raise into it to unwind its step; it dies with the KI.
         running.add_done_callback(_consume_task_exception)
         raise KeyboardInterrupt
+
+
+def _cpu_budget_handler(signum: int, frame: types.FrameType | None) -> None:
+    """A per-cell CPU budget expired: feed it through the interrupt path.
+
+    The timer has no client-supplied target, so bind it to the cell that is
+    active at expiry. `_finish_locked` clears it when that cell finishes, which
+    also prevents a late signal from hitting the next request.
+    """
+    global _sigint_target
+    with _interrupt_lock:
+        rid = _active["rid"]
+        if rid is None:
+            return
+        _sigint_target = rid
+        _active["interrupted"] = True
+    _sigint_handler(signum, frame)
 
 
 def _request_interrupt(target: str | None) -> None:
@@ -578,7 +744,10 @@ def _request_interrupt(target: str | None) -> None:
             return
         elif _inflight:
             _pending_interrupts["any"] = True
-            return
+            # Fall through and send SIGINT even without an active cell: a
+            # detached spinning task can hold the loop in the handoff after
+            # the cell task is done, so only a signal into the loop thread can
+            # unblock the finishing phase and let this interrupt be consumed.
         else:
             return
     # SIGINT must land on the main thread, where cells execute. Windows has no
@@ -669,52 +838,6 @@ def _cap_text(text: str) -> str:
     return text
 
 
-def _min_repr_len(value: Any) -> int:
-    """A conservative lower bound on ``len(repr(value))``.
-
-    Unknown objects get 0: a user ``__repr__`` may return anything, including
-    an empty string, so they must never trigger the bounded-repr path.
-    """
-    if isinstance(value, (str, bytes, bytearray)):
-        return len(value)
-    kind = type(value)
-    if kind is int:
-        return 1
-    if kind is bool or value is None:
-        return 4
-    if kind in (list, tuple, set, frozenset, dict):
-        return 2
-    return 0
-
-
-def _needs_bounded_repr(value: Any) -> bool:
-    """True only when ``repr(value)`` provably exceeds the result-text cap.
-
-    The probe walks builtin containers once and accumulates *lower bounds* of
-    element repr lengths, never materializing the full repr. It stops at the
-    first lower bound over the cap, so short/medium values still take the exact
-    ``repr()`` path, and custom objects (whose repr can be anything) are never
-    touched.
-    """
-    kind = type(value)
-    if kind in (str, bytes, bytearray):
-        return len(value) > _RESULT_TEXT_CAP
-    if kind not in (list, tuple, set, frozenset, dict):
-        return False
-    total = 2  # outer brackets
-    if kind is dict:
-        for key, item in value.items():
-            total += _min_repr_len(key) + _min_repr_len(item) + 2  # ": " and ", "
-            if total > _RESULT_TEXT_CAP:
-                return True
-    else:
-        for item in value:
-            total += _min_repr_len(item) + 2  # ", "
-            if total > _RESULT_TEXT_CAP:
-                return True
-    return False
-
-
 def _bounded_repr(value: Any) -> str:
     """Bounded stand-in for a provably oversized builtin container/string repr."""
     limiter = reprlib.Repr()
@@ -723,6 +846,27 @@ def _bounded_repr(value: Any) -> str:
     limiter.maxlist = limiter.maxtuple = limiter.maxset = limiter.maxfrozenset = 8
     limiter.maxdict = 8
     return limiter.repr(value) + _RESULT_TRUNCATION_MARKER
+
+
+def _result_repr(value: Any) -> str:
+    """Render a trailing expression with one C-level ``repr``.
+
+    The old guard walked builtin containers in Python to decide whether the
+    repr would exceed the cap. That walk cost several times the repr itself on
+    large containers, and the resulting boolean was not reproducible with a
+    cheaper guard (it depends on each element's repr length). Oversized
+    builtins now get the bounded stand-in; custom objects keep their own repr
+    and are capped by `_cap_text` as before.
+    """
+    kind = type(value)
+    if kind in (str, bytes, bytearray):
+        return _bounded_repr(value) if len(value) > _RESULT_TEXT_CAP else repr(value)
+    if kind not in (list, tuple, set, frozenset, dict):
+        return repr(value)
+    if 2 * len(value) + 2 > _RESULT_TEXT_CAP:
+        return _bounded_repr(value)
+    text = repr(value)
+    return _bounded_repr(value) if len(text) > _RESULT_TEXT_CAP else text
 
 
 def _cap_traceback_lines(lines: list[str]) -> list[str]:
@@ -895,7 +1039,11 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     execution = _CellExecution()
     cell_token = _current_cell.set(cell_id)
     execution_token = _current_cell_execution.set(execution)
+    cpu_budget_armed = False
     try:
+        if _CPU_BUDGET_S > 0 and hasattr(signal, "setitimer"):
+            signal.setitimer(signal.ITIMER_VIRTUAL, _CPU_BUDGET_S)
+            cpu_budget_armed = True
         codes, has_trailing = _compile_cell(req["code"], filename)
         assert _loop is not None
         task = _loop.create_task(_run_codes(codes, ns))
@@ -910,7 +1058,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if status == "ok" and has_trailing and value is not None:
                 try:
                     ns["_"] = value
-                    result_text = _bounded_repr(value) if _needs_bounded_repr(value) else repr(value)
+                    result_text = _result_repr(value)
                 except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
                     status, error = "error", _error_event(cell_id, exc)
             if result_text is not None:
@@ -926,6 +1074,13 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             _send(error)
         _send({"event": "done", "id": cell_id, "status": status, **_resource_fields()})
     finally:
+        if cpu_budget_armed:
+            # Disarm before the next request can start; a signal already in
+            # flight is bound to this cell's rid and is cleared by _finish_locked.
+            signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+            with _interrupt_lock:
+                if _sigint_target == cell_id:
+                    _sigint_target = None
         execution.owner = None
         execution.finished.set()
         _current_cell_execution.reset(execution_token)
@@ -1005,6 +1160,45 @@ def _read_snapshot_records(fh: Any, max_bytes: int, max_variable_bytes: int) -> 
     return records
 
 
+def _snapshot_serializers() -> tuple[Any, Any | None]:
+    """Snapshot codecs: dill is always available, cloudpickle is opportunistic.
+
+    Blobs carry a one-byte codec tag so old snapshots (bare dill pickles) keep
+    restoring. cloudpickle is dramatically faster on builtin containers; dill
+    stays the fallback for objects cloudpickle cannot represent (notably locks).
+    """
+    import dill
+
+    try:
+        import cloudpickle
+    except Exception:  # noqa: BLE001 - an optional accelerator, not a hard dependency
+        cloudpickle = None
+    return dill, cloudpickle
+
+
+def _cloudpickle_safe(value: Any) -> bool:
+    """Only large builtin containers of atoms take the fast serializer.
+
+    Everything else (functions, closures, locks, small values) stays on dill:
+    the existing revival hooks and per-variable tests are built around it, and
+    cloudpickle's 74x win only appears on dill's pathological per-element
+    dispatch over big builtin containers.
+    """
+    kind = type(value)
+    if kind not in (list, tuple, set, frozenset, dict) or len(value) < 4096:
+        return False
+    atoms = (int, float, str, bytes, bool, type(None))
+    stack = list(value.items()) if kind is dict else list(value)
+    while stack:
+        item = stack.pop()
+        if kind is dict:
+            if type(item[0]) not in atoms or type(item[1]) not in atoms:
+                return False
+        elif type(item) not in atoms:
+            return False
+    return True
+
+
 def _snapshot_state(
     ns: dict[str, Any],
     path: str,
@@ -1017,7 +1211,7 @@ def _snapshot_state(
     import datetime
 
     try:
-        import dill
+        dill, cloudpickle = _snapshot_serializers()
     except Exception as err:  # noqa: BLE001 - dill is provisioned by the host, not a hard dep
         return {"error": f"dill unavailable: {err}"}
     dill.settings["recurse"] = True
@@ -1091,8 +1285,19 @@ def _snapshot_state(
                     limit = max_variable_bytes if prune_oversized else min(max_variable_bytes, budget)
                     buffer = io.BytesIO()
                     try:
-                        dill.dump(value, _CappedWriter(buffer, limit))
-                        blob = buffer.getvalue()
+                        if cloudpickle is not None and _cloudpickle_safe(value):
+                            try:
+                                cloudpickle.dump(value, _CappedWriter(buffer, limit - 1))
+                                blob = b"c" + buffer.getvalue()
+                            except _SnapshotSizeLimitExceeded:
+                                raise
+                            except Exception:  # noqa: BLE001 - codec mismatch, fall back
+                                buffer = io.BytesIO()
+                                dill.dump(value, _CappedWriter(buffer, limit - 1))
+                                blob = b"d" + buffer.getvalue()
+                        else:
+                            dill.dump(value, _CappedWriter(buffer, limit - 1))
+                            blob = b"d" + buffer.getvalue()
                     except _SnapshotSizeLimitExceeded:
                         if not prune_oversized and budget < max_variable_bytes:
                             skipped.append({"name": name, "reason": "exceeds aggregate snapshot size cap"})
@@ -1314,13 +1519,15 @@ def _restore_state(
     if not os.path.exists(path):
         return {"restored": [], "failed": [], "reason": "snapshot not found"}
     try:
-        import dill
+        dill, cloudpickle = _snapshot_serializers()
     except Exception as err:  # noqa: BLE001
         return {"error": f"dill unavailable: {err}"}
     saved_globals: list[dict[str, Any]] = []
     unhook = _hook_restore_unpickling(dill, ns, saved_globals)
     try:
-        return _restore_loaded(ns, path, committed, max_bytes, max_variable_bytes, dill, saved_globals)
+        return _restore_loaded(
+            ns, path, committed, max_bytes, max_variable_bytes, dill, saved_globals, cloudpickle
+        )
     finally:
         unhook()
 
@@ -1369,6 +1576,7 @@ def _restore_loaded(
     max_variable_bytes: int | None,
     dill: Any,
     saved_globals: list[dict[str, Any]],
+    cloudpickle: Any | None = None,
 ) -> dict[str, Any]:
     try:
         with open(path, "rb") as fh:
@@ -1407,7 +1615,16 @@ def _restore_loaded(
                 continue
             saved_globals.clear()
             try:
-                staged[name] = dill.loads(blob)
+                tag = blob[:1]
+                if tag == b"c":
+                    if cloudpickle is None:
+                        raise RuntimeError("cloudpickle unavailable for tagged snapshot record")
+                    staged[name] = cloudpickle.loads(blob[1:])
+                elif tag == b"d":
+                    staged[name] = dill.loads(blob[1:])
+                else:
+                    # Pre-tag snapshots are plain dill pickles.
+                    staged[name] = dill.loads(blob)
             except Exception as err:  # noqa: BLE001 - revive every other name regardless
                 failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
                 continue
@@ -1678,6 +1895,9 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
         # protocol handler must own it before each request. Mid-cell rebinds remain
         # that cell's own problem for that cell only.
         signal.signal(signal.SIGINT, _sigint_handler)
+        if _CPU_BUDGET_S > 0 and hasattr(signal, "SIGVTALRM"):
+            if signal.getsignal(signal.SIGVTALRM) is not _cpu_budget_handler:
+                signal.signal(signal.SIGVTALRM, _cpu_budget_handler)
         rtype = req.get("type")
         if rtype == "shutdown":
             rid = req.get("id")
@@ -1714,6 +1934,32 @@ def _handle_bash_activity(req: dict[str, Any]) -> None:
     rid = req["id"]
     try:
         response = activity_request(req["action"], req.get("activityId"), req.get("lines", 50))
+        frame = {"event": "done", "id": rid, "status": "ok", **response}
+        _write_frame((_cap_bash_activity_frame(frame) + "\n").encode())
+    except (KeyError, ValueError) as exc:
+        _send({"event": "done", "id": rid, "status": "error", "reason": str(exc)})
+
+
+def _handle_task_activity(req: dict[str, Any]) -> None:
+    """Out-of-band background-work inspection, like bash_activity."""
+    rid = req["id"]
+    action = req["action"]
+    try:
+        if action == "list":
+            response: dict[str, Any] = {"background": background("list")}
+        elif action == "cancel":
+            response = {"cancelled": background("cancel", req.get("target"))}
+        else:
+            response = {"cancelled": background("kill_all")}
+        if action in ("cancel", "kill_all"):
+            # A cancel queued onto a loop held by a spinning detached task
+            # would never run. Wake the loop through the signal path when no
+            # cell body is active, so the cancel callback gets a turn.
+            with _interrupt_lock:
+                active = _active["task"]
+                no_active = active is None or active.done()
+            if no_active:
+                _request_interrupt(None)
         frame = {"event": "done", "id": rid, "status": "ok", **response}
         _write_frame((_cap_bash_activity_frame(frame) + "\n").encode())
     except (KeyError, ValueError) as exc:
@@ -1774,6 +2020,8 @@ def _cap_bash_activity_frame(frame: dict[str, Any]) -> str:
             size = len(encoded)
         return encoded
     rows = frame.get("activities")
+    if rows is None:
+        rows = frame.get("background")
     while size > 16_384 and isinstance(rows, list) and len(rows) > 1:
         victim = next(
             (index for index, row in enumerate(rows) if row.get("status") != "running"),
@@ -1795,6 +2043,7 @@ _REQUIRED_FIELDS = {
     # string-required field; the handler validates the list itself.
     "mcp_status": ("id",),
     "bash_activity": ("id", "action"),
+    "task_activity": ("id", "action"),
     "variables": ("id",),
     "variable_preview": ("id", "name"),
     "shutdown": (),
@@ -1849,6 +2098,20 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
         # Like host_reply, this bypasses the cell FIFO. Handles remain owned
         # by the runtime, not by an arbitrary PID supplied by the client.
         _handle_bash_activity(req)
+        return
+    if rtype == "task_activity":
+        if req["action"] not in ("list", "cancel", "kill_all"):
+            _protocol_error("unknown task activity action")
+            return
+        if req["action"] == "cancel" and not isinstance(req.get("target"), str):
+            _protocol_error("task activity cancel requires string target")
+            return
+        if len(req["id"]) > 256 or len(req.get("target") or "") > 256:
+            _protocol_error("task activity ids must stay under 256 characters")
+            return
+        # Like bash_activity, this bypasses the cell FIFO: it must answer while
+        # a detached task is holding the loop.
+        _handle_task_activity(req)
         return
     if rtype in ("variables", "variable_preview"):
         if len(req["id"]) > 256 or len(req.get("name") or "") > 256:
@@ -2011,8 +2274,27 @@ def main() -> None:
 
     _loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_loop)
+    _default_task_factory = _loop.get_task_factory()
+
+    def _task_factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        task = (
+            _default_task_factory(loop, coro, **kwargs)
+            if _default_task_factory is not None
+            else asyncio.Task(coro, loop=loop, **kwargs)
+        )
+        cell = _current_cell.get()
+        if cell is not None:
+            with _task_registry_lock:
+                _user_tasks.add(task)
+                _task_cells[id(task)] = cell
+            task.add_done_callback(_forget_user_task)
+        return task
+
+    _loop.set_task_factory(_task_factory)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     signal.signal(signal.SIGINT, _sigint_handler)
+    if _CPU_BUDGET_S > 0 and hasattr(signal, "SIGVTALRM"):
+        signal.signal(signal.SIGVTALRM, _cpu_budget_handler)
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
     _send({"event": "ready", "protocol": PROTOCOL_VERSION, "python": platform.python_version()})
