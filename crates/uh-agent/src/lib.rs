@@ -33,7 +33,6 @@ pub mod abort;
 pub mod agent;
 pub mod agent_loop;
 pub mod ai_convert;
-pub mod proxy;
 pub mod scripted;
 pub mod stream;
 pub mod types;
