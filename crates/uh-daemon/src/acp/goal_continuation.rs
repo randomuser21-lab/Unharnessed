@@ -345,6 +345,9 @@ mod tests {
                 session_lease: std::sync::Arc::new(Mutex::new(
                     super::super::AcpSessionLease::default(),
                 )),
+                model_catalog: std::sync::Arc::new(tokio::sync::Mutex::new(
+                    super::super::config_options::ModelCatalogCache::new(),
+                )),
             };
             AcpGoalBed {
                 mode,
