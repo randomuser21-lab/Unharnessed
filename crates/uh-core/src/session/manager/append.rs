@@ -37,6 +37,9 @@ impl SessionManager {
             self.by_id.insert(id.clone(), index);
             self.leaf_id = Some(id);
         }
+        // A newer durable row supersedes any retained-but-unpersisted tip
+        // the served context was still reaching for.
+        self.unpersisted_leaf_id = None;
         Ok(())
     }
 
@@ -280,6 +283,7 @@ impl SessionManager {
         }
         self.by_id.insert(id.clone(), index);
         self.leaf_id = Some(id.clone());
+        self.unpersisted_leaf_id = None;
         (id, write_error)
     }
 

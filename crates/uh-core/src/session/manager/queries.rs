@@ -346,6 +346,7 @@ impl SessionManager {
         self.file_entries = entries;
         self.build_index();
         self.leaf_id = leaf;
+        self.unpersisted_leaf_id = None;
         self.window = None;
         Ok(())
     }
