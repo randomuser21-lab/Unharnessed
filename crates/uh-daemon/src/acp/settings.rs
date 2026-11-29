@@ -372,7 +372,9 @@ fn python_private_v4(v4: std::net::Ipv4Addr) -> bool {
     a == 0
         || prefix(&[10])
         || (a == 172 && (16..=31).contains(&b))
-        || prefix(&[192, 0, 0]) && d <= 7
+        // Python 3.11 treats 192.0.0.0/29 plus .8 and .11-.15 as private;
+        // .9 and .10 are not. Mirror that exact set.
+        || prefix(&[192, 0, 0]) && matches!(d, 0..=8 | 11..=15)
         || prefix(&[192, 0, 2])
         || prefix(&[192, 168])
         || (a == 198 && (18..=19).contains(&b))
