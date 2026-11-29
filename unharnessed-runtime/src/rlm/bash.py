@@ -65,6 +65,11 @@ _COMPLETION_NOTICE_COMMAND_CAP = 1000
 # A command still running after this many seconds is stopped like a panel stop,
 # so its notice wakes the model; bash(cmd, timeout=None) lifts the limit.
 _DEFAULT_TIMEOUT = 600.0
+# `tail()` waits at most this long for a command that has already exited but
+# whose reporter has not finalized yet. Long commands keep their old
+# non-blocking behaviour after the wait.
+_TAIL_SETTLE_TIMEOUT = 0.05
+
 _ASYNCIO_WRAPPER_CALLBACKS = {
     ("asyncio.tasks", "gather.<locals>._done_callback"),
     ("asyncio.tasks", "shield.<locals>._inner_done_callback"),
@@ -379,12 +384,17 @@ class _BoundedBuffer:
             return text
 
 
-async def gather(*handles: BashHandle) -> list[BashResult]:
+async def gather(*handles: BashHandle | BashResult) -> list[BashResult]:
     """Await several ``bash()`` handles; results come back in the same order.
 
     The handles are started by ``bash()`` on call, so they already overlap;
     this helper only waits for all of them and keeps the result order stable.
+    Invalid inputs raise ``TypeError`` here instead of surfacing as an
+    opaque ``asyncio`` error from the await.
     """
+    for handle in handles:
+        if not isinstance(handle, (BashHandle, BashResult)):
+            raise TypeError("gather() expects BashHandle instances")
     return list(await asyncio.gather(*handles))
 
 
@@ -396,6 +406,11 @@ class BashHandle:
     cancelling that await kills the process group. Touching .pid/.running/
     .output()/.tail()/.poll()/.kill() first marks the handle as a background
     handle; later awaits only wait and cancelling them leaves it running.
+
+    ``.output`` is both printable (``print(h.output)``) and callable
+    (``h.output()``); ``.ok``/``.failed`` are ``None`` until the command
+    settles, so await the handle (or check ``.poll()``) before branching on
+    them.
     """
 
     def __init__(self, command: str, shell: str | None = None) -> None:
@@ -593,11 +608,29 @@ class BashHandle:
 
     @property
     def output(self) -> str:
+        """Captured output: printable directly or callable like ``output()``.
+
+        The value is a ``str`` subclass, so ``print(h.output)`` and
+        ``h.output()`` both work; ``dir()`` shows the property, not the
+        callable form.
+        """
         # Both `print(h.output)` and `await h; h.output()` work.
         return _HandleOutput(self._output_call())
 
     def tail(self, n: int = 50) -> str:
+        """Last ``n`` lines, with ``n`` a positive integer (no booleans).
+
+        A command can exit before its reporter finalizes; reading the live
+        buffer in that window returned ``''`` for a command that had already
+        printed output. Wait a short bounded interval for finalization, then
+        read the settled result. A command that is still running returns its
+        current tail after the wait rather than holding the cell.
+        """
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            raise ValueError("tail(n) expects an integer >= 1")
         self._released = True
+        if not self._done.is_set():
+            self._done.wait(_TAIL_SETTLE_TIMEOUT)
         self._note_result_consumed()
         return self._tail_text(n)
 
@@ -623,7 +656,13 @@ class BashHandle:
 
     @property
     def ok(self) -> bool | None:
-        """Whether the command succeeded: None while it is still running."""
+        """Whether the command succeeded.
+
+        ``None`` means it has not settled yet: await the handle (or check
+        ``poll()``) before using this in a boolean context, otherwise
+        ``if h.failed:`` silently skips a command that is merely still
+        running.
+        """
         if self._killed:
             return False
         if self._result is not None:
@@ -634,7 +673,7 @@ class BashHandle:
 
     @property
     def failed(self) -> bool | None:
-        """Opposite of .ok, with None meaning 'still running'."""
+        """Opposite of .ok; ``None`` means 'still running', not 'succeeded'."""
         ok = self.ok
         return None if ok is None else not ok
 
