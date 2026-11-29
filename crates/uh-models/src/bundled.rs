@@ -11,7 +11,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::pinning::{pin_catalog_models, PinnedTemplates};
-use crate::prime_inference::is_private_prime_inference_model_id;
 use crate::schema::{parse_model_catalog, InvalidEntries};
 use crate::transports;
 use crate::Model;
@@ -80,21 +79,11 @@ impl BundledAssets {
 pub fn load_bundled_models(asset: &str, templates: &PinnedTemplates) -> Option<Vec<Model>> {
     let payload: serde_json::Value = serde_json::from_str(asset).ok()?;
     let catalog = parse_model_catalog(&payload, InvalidEntries::Reject).ok()?;
-    let mut models = pin_catalog_models(catalog.models.clone(), templates).ok()?;
-    // Prime Inference ships compiled (110 offline entries) — the packaged
-    // aggregate never carries it. Join any asset-provided prime entries
-    // (pinned to the compiled tuple) plus the compiled offline entries.
-    for model in catalog.models {
-        if model.provider != "prime-inference"
-            || model.api != "openai-completions"
-            || model.base_url != crate::prime_inference::PRIME_INFERENCE_BASE_URL
-            || is_private_prime_inference_model_id(&model.id)
-        {
-            continue;
-        }
-        models.push(model);
-    }
-    let offline = transports::prime_inference_offline_entries();
+    let mut models = pin_catalog_models(catalog.models, templates).ok()?;
+    // The compiled offline catalog entries are joined so onboarding works
+    // before the first live fetch (the packaged aggregate need not carry
+    // them).
+    let offline = transports::offline_catalog_entries();
     for model in offline {
         if !models
             .iter()

@@ -36,7 +36,7 @@ fn payload(ids: &[&str]) -> String {
 }
 
 fn has(catalog: &ModelCatalog, id: &str) -> bool {
-    catalog.resolve(None).iter().any(|model| model.id == id)
+    catalog.resolve().iter().any(|model| model.id == id)
 }
 
 #[tokio::test]
@@ -57,7 +57,6 @@ async fn a_refresh_follows_the_published_file_and_failures_keep_the_last_one() {
             Some(dir.path().join("models")),
             Some(dir.path().to_path_buf()),
             &catalog_server.url("/catalog"),
-            &catalog_server.url("/api/v1"),
         )
         .with_additions_url(&additions_server.url("/additions"))
     };

@@ -8,8 +8,8 @@
 //!    or served);
 //! 2. packaged bundled snapshot (`models.bundled.json` beside the
 //!    executable, strict-parsed and pinned);
-//! 3. compiled fallback (the 42 transport tuples + 110 offline Prime
-//!    Inference entries compiled into the binary).
+//! 3. compiled fallback (the transport tuples, including the offline
+//!    catalog entries compiled into the binary).
 //!
 //! A user always has models, offline or not, install or upgrade.
 //!
@@ -18,9 +18,9 @@
 //!
 //! The live `OpenRouter` list (`crate::openrouter`), when one was fetched,
 //! overlays the `OpenRouter` entries of whichever layer served. That overlay
-//! is auth-scoped: every credentialed refresh invalidates the last-good
-//! snapshot, and only the signed-in `refresh_openrouter` path re-arms it, so
-//! a logout can never keep showing the previous account's list.
+//! is auth-scoped: a refresh invalidates the last-good snapshot, and only the
+//! signed-in `refresh_openrouter` path re-arms it, so a logout can never keep
+//! showing the previous account's list.
 //!
 //! Refresh cadence: hourly, at startup, on picker open, and on auth change;
 //! fire-and-forget — errors are caught and last-good retained, never
@@ -34,7 +34,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::additions::{merge_model_additions, ModelAdditions, MODEL_ADDITIONS_URL};
 use crate::bundled::{load_bundled_models, BundledAssets};
@@ -42,10 +42,6 @@ use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::{CatalogFetcher, MODEL_CATALOG_URL};
 use crate::openrouter::{merge_openrouter_models, OpenRouterCatalog, OPENROUTER_BASE_URL};
 use crate::pinning::{parse_provider_model_catalog, PinnedTemplates};
-use crate::prime_inference::{
-    merge_prime_inference_models, PrimeInferenceCatalog, PrimeInferenceCredentials,
-    PRIME_INFERENCE_BASE_URL,
-};
 use crate::transports;
 use crate::Model;
 
@@ -74,98 +70,59 @@ impl RefreshTrigger {
     }
 }
 
-/// Credentials for one Prime Inference scope.
-#[derive(Debug, Clone)]
-pub struct PrimeCredentials {
-    pub api_key: String,
-    pub team_id: Option<String>,
-}
-
-impl PrimeCredentials {
-    fn as_inference(&self) -> PrimeInferenceCredentials {
-        PrimeInferenceCredentials {
-            api_key: self.api_key.clone(),
-            team_id: self.team_id.clone(),
-        }
-    }
-}
-
 /// The catalog subsystem facade: no-cold-start resolution + refresh.
 pub struct ModelCatalog {
     provider_cache: CatalogCache<Vec<Model>>,
-    prime_inference: PrimeInferenceCatalog,
     /// The live `OpenRouter` list; `None` keeps the catalog's entries (the
     /// hermetic [`ModelCatalog::with_urls`] seam never reaches `OpenRouter`).
     openrouter: Option<OpenRouterCatalog>,
     /// Whether the last-good `OpenRouter` snapshot may be overlaid at all.
     /// A fresh process serves its disk snapshot (no cold start), but any
-    /// credentialed refresh re-observes auth and invalidates it; only the
-    /// caller-gated [`ModelCatalog::refresh_openrouter`] re-arms it.
+    /// refresh invalidates it; only the caller-gated
+    /// [`ModelCatalog::refresh_openrouter`] re-arms it.
     openrouter_enabled: AtomicBool,
     /// The model additions; `None` leaves the catalog as fetched (the
     /// hermetic [`ModelCatalog::with_urls`] seam never fetches them).
     additions: Option<ModelAdditions>,
+    models_dir: Option<PathBuf>,
     bundled: BundledAssets,
     templates: PinnedTemplates,
     compiled: Arc<Vec<Model>>,
-    /// The Prime Inference API base: the private-authorization fetch (the
-    /// entitlements lane in uh-core) targets the same endpoint as the
-    /// public catalog fetch and reads it from the shared catalog.
-    pi_base_url: Arc<str>,
-    models_dir: Option<PathBuf>,
     /// Guards [`ModelCatalog::spawn_hourly_refresh`]: one loop per instance.
     hourly_loop: OnceLock<()>,
-    /// The Prime Inference credential scope the last observation in this
-    /// process recorded ([`ModelCatalog::credentials_changed`]'s
-    /// state): `None` until the first observation (the disk snapshot's
-    /// stored scope seeds it, so a login or logout that predates this
-    /// process's first request is still detected), then the live scope
-    /// (`Some(None)` = no credentials).
-    // Both levels carry meaning (the documented three states), so nesting
-    // is the contract, not an accidental Option<Option>.
-    #[allow(clippy::option_option)]
-    pi_scope_seen: Mutex<Option<Option<String>>>,
 }
 
 impl ModelCatalog {
     /// The production catalog: caches beside `models_dir` (None = in-memory
     /// registry use), bundled assets at the package root.
     #[must_use]
-    pub fn new(models_dir: Option<PathBuf>) -> Self {
-        Self::with_urls(
-            models_dir,
-            None,
-            MODEL_CATALOG_URL,
-            PRIME_INFERENCE_BASE_URL,
-        )
-        .with_openrouter_url(OPENROUTER_BASE_URL)
-        .with_additions_url(MODEL_ADDITIONS_URL)
+    pub fn new(models_dir: Option<std::path::PathBuf>) -> Self {
+        Self::with_urls(models_dir, None, MODEL_CATALOG_URL)
+            .with_openrouter_url(OPENROUTER_BASE_URL)
+            .with_additions_url(MODEL_ADDITIONS_URL)
     }
 
     /// [`ModelCatalog::new`] with an explicit bundled-asset directory
     /// (tests, staged installs).
     #[must_use]
-    pub fn with_bundled_dir(models_dir: Option<PathBuf>, bundled_dir: Option<PathBuf>) -> Self {
-        Self::with_urls(
-            models_dir,
-            bundled_dir,
-            MODEL_CATALOG_URL,
-            PRIME_INFERENCE_BASE_URL,
-        )
-        .with_openrouter_url(OPENROUTER_BASE_URL)
-        .with_additions_url(MODEL_ADDITIONS_URL)
+    pub fn with_bundled_dir(
+        models_dir: Option<std::path::PathBuf>,
+        bundled_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::with_urls(models_dir, bundled_dir, MODEL_CATALOG_URL)
+            .with_openrouter_url(OPENROUTER_BASE_URL)
+            .with_additions_url(MODEL_ADDITIONS_URL)
     }
 
-    /// [`ModelCatalog::new`] with both remote URLs overridden (hermetic
-    /// tests run the two fetch layers against a local server). The live
+    /// [`ModelCatalog::new`] with the catalog URL overridden (hermetic
+    /// tests run the fetch layer against a local server). The live
     /// `OpenRouter` layer and the model additions stay off: see
     /// [`ModelCatalog::with_openrouter_url`] and
     /// [`ModelCatalog::with_additions_url`].
     pub fn with_urls(
-        models_dir: Option<PathBuf>,
-        bundled_dir: Option<PathBuf>,
+        models_dir: Option<std::path::PathBuf>,
+        bundled_dir: Option<std::path::PathBuf>,
         model_catalog_url: &str,
-        pi_base_url: &str,
     ) -> Self {
         let templates = PinnedTemplates::from_compiled();
         let compiled = Arc::new(transports::compiled_models().to_vec());
@@ -182,7 +139,6 @@ impl ModelCatalog {
                 Arc::new(CatalogFetcher::new()),
                 parse,
             ),
-            prime_inference: PrimeInferenceCatalog::with_base_url(models_dir.clone(), pi_base_url),
             openrouter: None,
             openrouter_enabled: AtomicBool::new(true),
             additions: None,
@@ -191,9 +147,7 @@ impl ModelCatalog {
                 .map_or_else(BundledAssets::at_package_root, BundledAssets::from_dir),
             templates,
             compiled,
-            pi_base_url: Arc::from(pi_base_url),
             hourly_loop: OnceLock::new(),
-            pi_scope_seen: Mutex::new(None),
         }
     }
 
@@ -224,7 +178,7 @@ impl ModelCatalog {
     /// Whether the last-good live `OpenRouter` list may be overlaid on the
     /// resolved catalog ([`ModelCatalog::resolve`]). `true` on a fresh
     /// process (the validated disk snapshot is served without a cold start),
-    /// cleared on every credentialed refresh, and re-armed by
+    /// cleared on every refresh, and re-armed by
     /// [`ModelCatalog::refresh_openrouter`], which callers run only while
     /// signed in to `OpenRouter`.
     #[must_use]
@@ -240,51 +194,15 @@ impl ModelCatalog {
         self.openrouter_enabled.store(enabled, Ordering::SeqCst);
     }
 
-    /// The Prime Inference API base URL: the same endpoint the public
-    /// catalog fetch uses, for callers that fetch other credential-scoped
-    /// views of it (the private-authorization lane).
-    pub fn prime_inference_base_url(&self) -> &str {
-        &self.pi_base_url
-    }
-
-    /// Whether the live Prime Inference credential scope changed since the
-    /// last observation this process made — the split-process port
-    /// of TS `authStorage.onChange` (the client process writes auth.json;
-    /// the daemon observes the change on its next hourly tick). The hourly
-    /// loop calls this once per tick and forces its refresh when it returns
-    /// `true`. The comparison is always live credentials against the last observed
-    /// LIVE scope; the disk PI snapshot's stored scope only seeds the
-    /// FIRST observation of a process (so a login or logout that happened
-    /// before this process's first request is still detected), and is
-    /// never trusted over live auth afterwards. Consuming observation:
-    /// every call records the current scope as the next comparison base.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the scope-observation mutex is poisoned (another thread
-    /// panicked while holding the lock).
-    pub fn credentials_changed(&self, credentials: Option<&PrimeCredentials>) -> bool {
-        let current = credentials
-            .map(|credentials| self.prime_inference.scope_for(&credentials.as_inference()));
-        let mut seen = self.pi_scope_seen.lock().expect("scope observation lock");
-        let last = seen
-            .clone()
-            .unwrap_or_else(|| self.prime_inference.stored_scope());
-        *seen = Some(current.clone());
-        last != current
-    }
-
-    /// Resolve the current catalog through the no-cold-start chain, merging
-    /// the live Prime Inference snapshot for `credentials` when given.
+    /// Resolve the current catalog through the no-cold-start chain.
     /// Never fails; never blocks on the network.
-    pub fn resolve(&self, credentials: Option<&PrimeCredentials>) -> Vec<Model> {
+    pub fn resolve(&self) -> Vec<Model> {
         let base = match self.provider_cache.get(PUBLIC_SCOPE) {
             Some(remote) => {
                 // Step 1: validated last-good cache + the compiled offline
-                // Prime Inference entries (private/live entries come from
-                // the credentialed snapshot below).
+                // catalog entries.
                 let mut models = remote;
-                for model in transports::prime_inference_offline_entries() {
+                for model in transports::offline_catalog_entries() {
                     models.push(model);
                 }
                 models
@@ -304,26 +222,20 @@ impl ModelCatalog {
             Some(additions) => merge_model_additions(base, &additions),
             None => base,
         };
-        let live = credentials
-            .and_then(|credentials| self.prime_inference.get(&credentials.as_inference()));
-        let models = match live {
-            Some(live) => merge_prime_inference_models(&base, Some(&live)),
-            None => base,
-        };
         if !self.openrouter_overlay_enabled() {
-            return models;
+            return base;
         }
         match self.openrouter.as_ref().and_then(OpenRouterCatalog::get) {
-            Some(openrouter) => merge_openrouter_models(models, &openrouter),
-            None => models,
+            Some(openrouter) => merge_openrouter_models(base, &openrouter),
+            None => base,
         }
     }
 
     /// Awaited refresh of the live `OpenRouter` list (`force` for the forced
     /// triggers). Callers run it only for users signed in to `OpenRouter`:
     /// nobody else's client contacts openrouter.ai. That same gate is what
-    /// re-arms the overlay invalidated by [`Self::refresh_with_credentials`],
-    /// so a signed-out refresh can never serve the old snapshot.
+    /// re-arms the overlay invalidated by [`Self::refresh`], so a signed-out
+    /// refresh can never serve the old snapshot.
     pub async fn refresh_openrouter(&self, force: bool) {
         if let Some(openrouter) = &self.openrouter {
             let refreshed = openrouter.refresh(force).await;
@@ -342,37 +254,15 @@ impl ModelCatalog {
     /// Fire-and-forget refresh for `trigger`; errors are caught and last-good
     /// retained, never surfaced into a session.
     pub fn trigger_refresh(self: &Arc<Self>, trigger: RefreshTrigger) {
-        self.trigger_refresh_with_credentials(trigger, None);
+        self.spawn_refresh(trigger, trigger.forced());
     }
 
-    /// [`ModelCatalog::trigger_refresh`] plus a credentialed Prime Inference
-    /// refresh (auth change, picker open with entitlements).
-    pub fn trigger_refresh_with_credentials(
-        self: &Arc<Self>,
-        trigger: RefreshTrigger,
-        credentials: Option<PrimeCredentials>,
-    ) {
-        self.spawn_refresh(trigger, trigger.forced(), credentials);
-    }
-
-    /// [`Self::trigger_refresh_with_credentials`] with an explicit gate:
-    /// the hourly loop forces its tick when [`Self::credentials_changed`]
-    /// observes a login or logout.
-    fn spawn_refresh(
-        self: &Arc<Self>,
-        trigger: RefreshTrigger,
-        force: bool,
-        credentials: Option<PrimeCredentials>,
-    ) {
+    fn spawn_refresh(self: &Arc<Self>, trigger: RefreshTrigger, force: bool) {
         let catalog = Arc::clone(self);
         // Fire-and-forget: the spawned task must never keep the runtime
         // alive on its own and must never propagate errors.
         tokio::spawn(async move {
             let refreshed = catalog.refresh(force).await;
-            if let Some(credentials) = credentials {
-                let inference = credentials.as_inference();
-                catalog.prime_inference.refresh(&inference, force).await;
-            }
             tracing::debug!(
                 trigger = ?trigger,
                 refreshed = refreshed.map(|models| models.len()),
@@ -386,10 +276,7 @@ impl ModelCatalog {
     /// whole process, so the first caller arms it and later calls are
     /// no-ops. Errors never surface; the task does not keep the runtime
     /// alive.
-    pub fn spawn_hourly_refresh(
-        self: &Arc<Self>,
-        credentials: impl Fn() -> Option<PrimeCredentials> + Send + Sync + 'static,
-    ) {
+    pub fn spawn_hourly_refresh(self: &Arc<Self>) {
         if self.hourly_loop.set(()).is_err() {
             return;
         }
@@ -400,20 +287,21 @@ impl ModelCatalog {
             ));
             loop {
                 interval.tick().await;
-                let credentials = credentials();
-                // Consuming auth-scope observation: a login or logout that
-                // happened since the last tick (including one that predates
-                // this process, seeded from the disk snapshot) skips the
-                // hourly gate, so the new scope's snapshot is fetched now.
-                let changed = catalog.credentials_changed(credentials.as_ref());
-                catalog.spawn_refresh(RefreshTrigger::Hourly, changed, credentials);
+                catalog.spawn_refresh(RefreshTrigger::Hourly, false);
             }
         });
     }
 
-    /// Await a direct (non-spawned) refresh — `refreshModelCatalog` in the
-    /// TS reference; used by tests and callers that need the result.
+    /// Awaited refresh of the public provider catalog and its additions.
+    /// `refreshModelCatalog` in the TS reference.
+    ///
+    /// This is also the auth re-observation point: the last-good `OpenRouter`
+    /// overlay is invalidated here because it may belong to the previous
+    /// auth state. Only [`ModelCatalog::refresh_openrouter`], which callers
+    /// run while signed in to `OpenRouter`, re-arms it. After a logout the
+    /// caller skips that refresh, so `resolve` serves base models only.
     pub async fn refresh(&self, force: bool) -> Option<Vec<Model>> {
+        self.set_openrouter_enabled(false);
         let provider = self.provider_cache.refresh(
             PUBLIC_SCOPE,
             RefreshOptions {
@@ -434,31 +322,6 @@ impl ModelCatalog {
         };
         tokio::join!(provider, additions).0
     }
-
-    /// Awaited refresh of both catalog layers — the public provider catalog
-    /// and, when `credentials` are given, the credentialed Prime Inference
-    /// snapshot. Unlike [`ModelCatalog::trigger_refresh_with_credentials`]
-    /// (fire-and-forget), `resolve` reflects the refreshed state as soon
-    /// as this future returns. Gating: pass `force` for the forced triggers
-    /// (startup, auth change).
-    ///
-    /// This is also the auth re-observation point: the last-good `OpenRouter`
-    /// overlay is invalidated here because it may belong to the previous
-    /// auth state. Only [`ModelCatalog::refresh_openrouter`], which callers
-    /// run while signed in to `OpenRouter`, re-arms it. After a logout the
-    /// caller skips that refresh, so `resolve` serves base models only.
-    pub async fn refresh_with_credentials(
-        &self,
-        force: bool,
-        credentials: Option<&PrimeCredentials>,
-    ) {
-        self.set_openrouter_enabled(false);
-        self.refresh(force).await;
-        if let Some(credentials) = credentials {
-            let inference = credentials.as_inference();
-            self.prime_inference.refresh(&inference, force).await;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -468,19 +331,19 @@ mod tests {
 
     fn models_json(ids: &[&str]) -> String {
         let compiled = transports::compiled_models();
-        let anthropic = compiled
+        let openai = compiled
             .iter()
-            .find(|m| m.provider == "anthropic")
-            .expect("compiled anthropic");
+            .find(|m| m.api == "openai-completions")
+            .expect("compiled openai-completions model");
         let models: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| {
                 json!({
                     "id": id,
                     "name": id,
-                    "api": anthropic.api,
-                    "provider": anthropic.provider,
-                    "baseUrl": anthropic.base_url,
+                    "api": openai.api,
+                    "provider": openai.provider,
+                    "baseUrl": openai.base_url,
                     "reasoning": false,
                     "input": ["text"],
                     "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
@@ -497,7 +360,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let catalog =
             ModelCatalog::with_bundled_dir(Some(dir.path().into()), Some(dir.path().into()));
-        let models = catalog.resolve(None);
+        let models = catalog.resolve();
         assert_eq!(
             models.len(),
             transports::compiled_models().len(),
@@ -514,11 +377,10 @@ mod tests {
         )
         .unwrap();
         let catalog = ModelCatalog::with_bundled_dir(None, Some(dir.path().into()));
-        let models = catalog.resolve(None);
-        assert_eq!(
-            models.len(),
-            111,
-            "1 pinned bundled entry + 110 offline prime-inference entries"
+        let models = catalog.resolve();
+        assert!(
+            models.len() > 1,
+            "1 pinned bundled entry + the compiled offline entries"
         );
         assert!(models.iter().any(|m| m.id == "bundled-a"));
     }
@@ -545,7 +407,7 @@ mod tests {
         .unwrap();
         let catalog =
             ModelCatalog::with_bundled_dir(Some(dir.path().into()), Some(dir.path().into()));
-        let models = catalog.resolve(None);
+        let models = catalog.resolve();
         assert!(models.iter().any(|m| m.id == "cached-a"));
         assert!(!models.iter().any(|m| m.id == "bundled-a"), "cache wins");
     }
@@ -561,7 +423,7 @@ mod tests {
         std::fs::write(dir.path().join(PROVIDER_CATALOG_CACHE_FILE), "{broken").unwrap();
         let catalog =
             ModelCatalog::with_bundled_dir(Some(dir.path().into()), Some(dir.path().into()));
-        let models = catalog.resolve(None);
+        let models = catalog.resolve();
         assert!(models.iter().any(|m| m.id == "bundled-a"));
     }
 
@@ -575,7 +437,7 @@ mod tests {
         .unwrap();
         let catalog =
             ModelCatalog::with_bundled_dir(Some(dir.path().into()), Some(dir.path().into()));
-        let before = catalog.resolve(None);
+        let before = catalog.resolve();
         let active = before
             .iter()
             .find(|m| m.id == "bundled-a")
@@ -599,7 +461,7 @@ mod tests {
             active.base_url,
             transports::compiled_models()
                 .iter()
-                .find(|m| m.provider == "anthropic")
+                .find(|m| m.api == "openai-completions")
                 .unwrap()
                 .base_url
         );
@@ -611,108 +473,6 @@ mod tests {
         assert!(RefreshTrigger::AuthChange.forced());
         assert!(!RefreshTrigger::Hourly.forced());
         assert!(!RefreshTrigger::PickerOpen.forced());
-    }
-
-    /// The compiled Prime Inference entries as a valid snapshot payload
-    /// (the parse gate needs the coverage; no marker).
-    fn pi_snapshot_payload() -> serde_json::Value {
-        let data: Vec<serde_json::Value> = transports::prime_inference_offline_entries()
-            .iter()
-            .map(|model| {
-                json!({
-                    "id": model.id,
-                    "display_name": model.name,
-                    "pricing": {
-                        "input_usd_per_mtok": model.cost.input.as_f64(),
-                        "output_usd_per_mtok": model.cost.output.as_f64(),
-                    },
-                    "specs": {
-                        "context_window": model.context_window,
-                        "max_output_tokens": model.max_tokens,
-                        "supports_reasoning": model.reasoning,
-                        "modalities": {"input": ["text"], "output": ["text"]},
-                    },
-                })
-            })
-            .collect();
-        json!({ "data": data })
-    }
-
-    /// Write the Prime Inference disk snapshot for `credentials`' scope
-    /// (the shape `CatalogCache` persists; a fresh process seeds its first
-    /// auth-scope observation from it).
-    fn write_pi_snapshot(dir: &std::path::Path, credentials: &PrimeCredentials) {
-        let scope = crate::prime_inference::scope_key(
-            &credentials.api_key,
-            credentials.team_id.as_deref().unwrap_or_default(),
-        );
-        let snapshot = json!({
-            "url": "http://catalog.test/api/v1/models",
-            "scope": scope,
-            "fetchedAt": 1,
-            "payload": pi_snapshot_payload(),
-        });
-        std::fs::write(
-            dir.join("prime-inference-models-cache.json"),
-            serde_json::to_string(&snapshot).unwrap(),
-        )
-        .unwrap();
-    }
-
-    fn account(api_key: &str, team_id: &str) -> PrimeCredentials {
-        PrimeCredentials {
-            api_key: api_key.to_string(),
-            team_id: Some(team_id.to_string()),
-        }
-    }
-
-    fn hermetic_catalog(dir: &std::path::Path) -> ModelCatalog {
-        ModelCatalog::with_urls(
-            Some(dir.to_path_buf()),
-            Some(dir.to_path_buf()),
-            "http://catalog.test/catalog",
-            "http://catalog.test/api/v1",
-        )
-    }
-
-    /// A restarted process seeds its first credential-scope observation
-    /// from the stored disk snapshot: the same account stays `PickerOpen`
-    /// (gated, no forced refresh), a changed account — a login or logout
-    /// that happened while the process was down — is detected and forced.
-    #[test]
-    fn first_observation_after_a_restart_compares_against_the_stored_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let account_a = account("sk-a", "team-a");
-        write_pi_snapshot(dir.path(), &account_a);
-
-        // Same account: not a change.
-        let catalog = hermetic_catalog(dir.path());
-        assert!(!catalog.credentials_changed(Some(&account_a)));
-        // The observation is consuming: still the same account.
-        assert!(!catalog.credentials_changed(Some(&account_a)));
-        // A changed account is a change, once.
-        let account_b = account("sk-b", "team-b");
-        assert!(catalog.credentials_changed(Some(&account_b)));
-        assert!(!catalog.credentials_changed(Some(&account_b)));
-        // A logout (credentials gone while a snapshot remains) is a
-        // change, once; staying logged out is not.
-        assert!(catalog.credentials_changed(None));
-        assert!(!catalog.credentials_changed(None));
-    }
-
-    /// Without a stored snapshot (a fresh install, or the first request of
-    /// a process whose caches never warmed), the seed is "no scope":
-    /// credentials present is a change (forced once — the fetch arms the
-    /// scope's snapshot), no credentials is not (the startup refresh
-    /// already covers the fresh process).
-    #[test]
-    fn first_observation_without_a_stored_snapshot_seeds_no_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let catalog = hermetic_catalog(dir.path());
-        assert!(!catalog.credentials_changed(None));
-        let account_a = account("sk-a", "team-a");
-        assert!(catalog.credentials_changed(Some(&account_a)));
-        assert!(!catalog.credentials_changed(Some(&account_a)));
     }
 
     fn now_ms() -> u64 {
@@ -743,8 +503,6 @@ mod tests {
     }
 
     const OPENROUTER_TEST_URL: &str = "http://openrouter.test/api/v1";
-    // Mirrors `openrouter::CACHE_FILE` (private to that module).
-    const OPENROUTER_TEST_CACHE_FILE: &str = "openrouter-models-cache.json";
 
     /// A catalog with a validated last-good provider snapshot inside the
     /// hourly gate (so `refresh(false)` stays hermetic) and a last-good
@@ -753,7 +511,7 @@ mod tests {
         let models_dir = dir.join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let provider = json!({
-            "url": "http://catalog.test/catalog",
+            "url": MODEL_CATALOG_URL,
             "scope": PUBLIC_SCOPE,
             "fetchedAt": now_ms(),
             "payload": serde_json::from_str::<serde_json::Value>(&models_json(&["base-a"])).unwrap(),
@@ -770,31 +528,26 @@ mod tests {
             "payload": openrouter_payload(),
         });
         std::fs::write(
-            models_dir.join(OPENROUTER_TEST_CACHE_FILE),
+            models_dir.join("openrouter-models-cache.json"),
             serde_json::to_string(&openrouter).unwrap(),
         )
         .unwrap();
-        ModelCatalog::with_urls(
-            Some(models_dir),
-            Some(dir.to_path_buf()),
-            "http://catalog.test/catalog",
-            "http://catalog.test/api/v1",
-        )
-        .with_openrouter_url(OPENROUTER_TEST_URL)
+        ModelCatalog::with_urls(Some(models_dir), Some(dir.to_path_buf()), MODEL_CATALOG_URL)
+            .with_openrouter_url(OPENROUTER_TEST_URL)
     }
 
     /// A fresh process serves its validated `OpenRouter` disk snapshot (no
-    /// cold start), but the awaited credentialed refresh — the daemon's and
-    /// the CLI's auth-change path — invalidates it. A logout skips the
-    /// signed-in `refresh_openrouter`, so resolution falls back to base
-    /// models only, even though the old snapshot is still on disk.
+    /// cold start), but the awaited refresh — the daemon's and the CLI's
+    /// auth-change path — invalidates it. A logout skips the signed-in
+    /// `refresh_openrouter`, so resolution falls back to base models only,
+    /// even though the old snapshot is still on disk.
     #[tokio::test]
     async fn logout_drops_the_live_openrouter_overlay() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = catalog_with_live_openrouter(dir.path());
         assert!(
             catalog
-                .resolve(None)
+                .resolve()
                 .iter()
                 .any(|model| model.id == "live-openrouter-model"),
             "the last-good snapshot is served before the auth re-observation"
@@ -802,8 +555,8 @@ mod tests {
 
         // Logout: the caller re-reads auth, sees no OpenRouter credential,
         // and therefore skips `refresh_openrouter` after this refresh.
-        catalog.refresh_with_credentials(false, None).await;
-        let after = catalog.resolve(None);
+        catalog.refresh(false).await;
+        let after = catalog.resolve();
         assert!(
             !after
                 .iter()
@@ -816,7 +569,7 @@ mod tests {
         // auth itself, it only applies the explicit re-arm.
         catalog.set_openrouter_enabled(true);
         assert!(catalog
-            .resolve(None)
+            .resolve()
             .iter()
             .any(|model| model.id == "live-openrouter-model"));
     }

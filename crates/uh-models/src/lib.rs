@@ -9,8 +9,10 @@
 //! - `packages/coding-agent/src/core/provider-model-catalog.ts` (transport
 //!   pinning) -> [`pinning`]
 //! - `packages/coding-agent/src/core/bundled-model-catalog.ts` -> [`bundled`]
-//! - `packages/coding-agent/src/core/prime-inference-model-catalog.ts` +
-//!   `packages/ai/src/prime-inference-model-catalog.ts` -> [`prime_inference`]
+//!
+//! The compiled catalog data is kept intact; models whose `api` has no
+//! registered provider fail resolution with a clear error rather than a
+//! panic.
 //!
 //! [`additions`] has no TS source: it reads this repository's
 //! `catalog/models.additions.v1.json`, the models released since the
@@ -33,13 +35,12 @@ pub mod fetch;
 pub mod offline;
 pub mod openrouter;
 pub mod pinning;
-pub mod prime_inference;
 pub mod schema;
 pub mod transports;
 
 mod chain;
 
-pub use chain::{ModelCatalog, PrimeCredentials, RefreshTrigger};
+pub use chain::{ModelCatalog, RefreshTrigger};
 pub use uh_types::ai::Model;
 
 /// Refresh cadence: every [`CATALOG_REFRESH_INTERVAL_MS`] milliseconds

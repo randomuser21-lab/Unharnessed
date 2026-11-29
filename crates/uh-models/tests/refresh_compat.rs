@@ -1,23 +1,16 @@
 //! Compat regressions (spec §5.2) over the generic `CatalogCache` and a
 //! scripted local HTTP server: fake future versions keep last-good
 //! silently, malformed entries skip per policy, failures keep state
-//! unchanged, hourly gating + coalescing hold, and scopes isolate
-//! accounts (the Prime Inference disk cache is scope-keyed; 401/403
-//! clears only that scope).
+//! unchanged, and hourly gating + coalescing hold.
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 use uh_models::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
 use uh_models::fetch::CatalogFetcher;
 use uh_models::pinning::{parse_provider_model_catalog, PinnedTemplates};
-use uh_models::prime_inference::{
-    build_prime_inference_models, parse_prime_inference_model_catalog, PrimeInferenceCatalog,
-    PrimeInferenceCredentials,
-};
 
 /// A cache over the models catalog parse pipeline (the same closure
 /// `ModelCatalog` installs in production), aimed at the mock server.
@@ -365,152 +358,6 @@ async fn not_modified_keeps_snapshot_and_updates_fetched_at() {
 }
 
 #[tokio::test]
-async fn prime_inference_cache_is_scope_keyed_and_isolated() {
-    let dir = tempfile::tempdir().unwrap();
-    let compiled = uh_models::transports::prime_inference_offline_entries();
-    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(60).collect();
-    let entry = |id: &str| {
-        json!({
-            "id": id,
-            "display_name": id,
-            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
-            "specs": {
-                "context_window": 200_000, "max_output_tokens": 32_768,
-                "supports_reasoning": true,
-                "modalities": {"input": ["text"], "output": ["text"]},
-            },
-        })
-    };
-    let mut data: Vec<Value> = ids.iter().map(|id| entry(id)).collect();
-    data.push(entry("internal/team-a-secret"));
-    let payload = json!({"data": data}).to_string();
-    let server = common::MockServer::start(vec![common::ok_json(payload, None)]).await;
-    let base = {
-        let url = server.url("/api/v1");
-        url.trim_end_matches("/models").to_string()
-    };
-    let catalog = PrimeInferenceCatalog::with_base_url(Some(PathBuf::from(dir.path())), &base);
-
-    let team_a = PrimeInferenceCredentials {
-        api_key: "key-a".into(),
-        team_id: Some("team-a".into()),
-    };
-    let team_b = PrimeInferenceCredentials {
-        api_key: "key-b".into(),
-        team_id: Some("team-b".into()),
-    };
-
-    // Account A fetches live models with its credentials on the wire.
-    let a = catalog
-        .refresh(&team_a, true)
-        .await
-        .expect("team-a live models");
-    assert_eq!(a.len(), 60, "public live entries only");
-    // The public models cache never includes private ids (the private
-    // entitlement flow is the registry's, over its own authorization).
-    assert!(
-        !a.iter().any(|m| m.id == "internal/team-a-secret"),
-        "private ids are filtered from the public models cache"
-    );
-    let request = &server.recorded_requests()[0];
-    assert!(request.contains("authorization: Bearer key-a"), "{request}");
-    assert!(request.contains("x-prime-team-id: team-a"), "{request}");
-
-    // Account B: a different scope — A's fetched data never serves it.
-    assert!(
-        catalog.get(&team_b).is_none(),
-        "account B sees nothing from account A's scope"
-    );
-
-    // A fresh process (same URL) serves A's disk snapshot for A's scope
-    // only: the cache file is scope-keyed by the HMAC of key over team.
-    let fresh = PrimeInferenceCatalog::with_base_url(Some(PathBuf::from(dir.path())), &base);
-    assert!(
-        fresh.get(&team_a).is_some(),
-        "A's scope reloads its own disk snapshot"
-    );
-    assert!(
-        fresh.get(&team_b).is_none(),
-        "B's scope stays empty across processes"
-    );
-    let stored: Value = serde_json::from_slice(
-        &std::fs::read(dir.path().join("prime-inference-models-cache.json")).unwrap(),
-    )
-    .unwrap();
-    let expected_scope = uh_models::prime_inference::scope_key("key-a", "team-a");
-    assert_eq!(stored["scope"], expected_scope, "scope fingerprint on disk");
-}
-
-#[tokio::test]
-async fn unauthorized_prime_inference_clears_only_that_scope() {
-    let dir = tempfile::tempdir().unwrap();
-    let compiled = uh_models::transports::prime_inference_offline_entries();
-    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(60).collect();
-    let data: Vec<Value> = ids
-        .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
-                "specs": {
-                    "context_window": 200_000, "max_output_tokens": 32_768,
-                    "supports_reasoning": true,
-                    "modalities": {"input": ["text"], "output": ["text"]},
-                },
-            })
-        })
-        .collect();
-    let payload = json!({"data": data}).to_string();
-    let server = common::MockServer::start(vec![
-        common::ok_json(payload, None),
-        common::status(401, "Unauthorized"),
-        common::ok_json(json!({"data": []}).to_string(), None),
-    ])
-    .await;
-    let base = {
-        let url = server.url("/api/v1");
-        url.trim_end_matches("/models").to_string()
-    };
-    let catalog = PrimeInferenceCatalog::with_base_url(Some(PathBuf::from(dir.path())), &base);
-
-    let creds = PrimeInferenceCredentials {
-        api_key: "key-a".into(),
-        team_id: Some("team-a".into()),
-    };
-    let other = PrimeInferenceCredentials {
-        api_key: "key-z".into(),
-        team_id: Some("team-z".into()),
-    };
-    assert!(catalog.refresh(&creds, true).await.is_some(), "good fetch");
-    assert!(catalog.get(&creds).is_some());
-
-    // 401 revocation clears only the requesting scope: the disk file is
-    // removed, the in-memory snapshot for that scope drops.
-    assert!(catalog.refresh(&creds, true).await.is_none(), "401");
-    assert!(catalog.get(&creds).is_none(), "scope cleared");
-    assert!(
-        !dir.path()
-            .join("prime-inference-models-cache.json")
-            .exists(),
-        "cache file removed"
-    );
-    // The other scope was never populated — also clear; the invariant is
-    // that clearing is scoped, not global.
-    assert!(catalog.get(&other).is_none());
-}
-
-#[test]
-fn prime_inference_parse_and_coverage_gate_use_public_fns() {
-    // Sanity for the closure the PrimeInferenceCatalog installs: an empty
-    // live catalog parses (allowEmpty) but fails the coverage gate, so a
-    // degraded fetch never replaces a good snapshot.
-    let compiled = uh_models::transports::prime_inference_offline_entries();
-    let payload = json!({"data": []});
-    let entries = parse_prime_inference_model_catalog(&payload, true).expect("empty ok");
-    assert!(build_prime_inference_models(&compiled, &entries, false, None).is_none());
-}
-
-#[tokio::test]
 async fn mid_session_refresh_never_retargets() {
     let dir = tempfile::tempdir().unwrap();
     let server = common::MockServer::start(vec![
@@ -626,82 +473,4 @@ async fn a_dropped_refresh_resolves_the_gate_and_the_next_refresh_starts_fresh()
         server.request_count() >= 2,
         "a fresh fetch ran after the abandoned one"
     );
-}
-
-/// The hourly loop (the supervisor's arm on the process-shared catalog)
-/// refreshes through the credentials closure: the first tick fires the
-/// gated Hourly trigger immediately (tokio interval semantics — a
-/// supervisor boot warms the caches without waiting an hour) and the
-/// closure's credentials ride the credentialed fetch; the tick's own
-/// fetch arms the hourly gate, so an immediate second attempt stays
-/// inside the window (one fetch per layer per hour).
-#[tokio::test]
-async fn the_hourly_loop_refreshes_through_the_credentials_closure() {
-    let dir = tempfile::tempdir().unwrap();
-    let compiled = uh_models::transports::prime_inference_offline_entries();
-    let ids: Vec<String> = compiled.iter().map(|m| m.id.clone()).take(60).collect();
-    let entry = |id: &str| {
-        json!({
-            "id": id,
-            "display_name": id,
-            "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0},
-            "specs": {
-                "context_window": 200_000, "max_output_tokens": 32_768,
-                "supports_reasoning": true,
-                "modalities": {"input": ["text"], "output": ["text"]},
-            },
-        })
-    };
-    let data: Vec<Value> = ids.iter().map(|id| entry(id)).collect();
-    let pi_payload = json!({"data": data}).to_string();
-    let server = common::MockServer::start(vec![
-        common::ok_json(catalog_json(&["hourly-model"]), None),
-        common::ok_json(pi_payload, None),
-    ])
-    .await;
-    let catalog = Arc::new(uh_models::ModelCatalog::with_urls(
-        Some(dir.path().join("models")),
-        Some(dir.path().to_path_buf()),
-        &server.url("/catalog"),
-        &server.url("/api/v1"),
-    ));
-    let credentials = uh_models::PrimeCredentials {
-        api_key: "sk-hourly".into(),
-        team_id: Some("team-hourly".into()),
-    };
-    let hourly = Arc::clone(&catalog);
-    hourly.spawn_hourly_refresh(move || Some(credentials.clone()));
-    // The first tick fires immediately: both fetch layers ran, the
-    // credentialed one carrying the closure's current credentials.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while server.request_count() < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the hourly loop's first tick never fetched"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let heads = server.recorded_requests();
-    assert!(
-        heads.iter().any(|head| head.contains("/catalog")),
-        "the provider catalog layer refreshed"
-    );
-    let pi_fetch = heads
-        .iter()
-        .find(|head| head.contains("/models"))
-        .expect("the credentialed layer refreshed");
-    assert!(
-        pi_fetch.contains("authorization: Bearer sk-hourly"),
-        "{pi_fetch}"
-    );
-    assert!(
-        pi_fetch.contains("x-prime-team-id: team-hourly"),
-        "{pi_fetch}"
-    );
-    // The hourly gate: an immediate second attempt serves the cached
-    // snapshot with no fetch (the awaited call is the gate's own path, so
-    // the count is settled at the assert, not raced).
-    let gated = catalog.refresh(false).await;
-    assert!(gated.is_some_and(|models| { models.iter().any(|model| model.id == "hourly-model") }));
-    assert_eq!(server.request_count(), 2, "one fetch per layer per window");
 }
