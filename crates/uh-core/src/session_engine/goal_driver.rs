@@ -274,13 +274,23 @@ impl GoalDriver {
     /// keeps its last persisted `time_used_seconds`.
     #[must_use]
     pub fn state_with_creation_elapsed(&self) -> GoalState {
-        match self.state.created_at {
-            Some(created_at) => GoalState {
-                time_used_seconds: creation_elapsed_seconds(Some(created_at), now_millis()),
-                ..self.state.clone()
-            },
-            None => self.state.clone(),
+        let mut served = self.state.clone();
+        if let Some(created_at) = served.created_at {
+            served.time_used_seconds = creation_elapsed_seconds(Some(created_at), now_millis());
         }
+        served
+    }
+
+    /// The borrowing form of [`GoalDriver::state_with_creation_elapsed`] for
+    /// the hot serve paths: refresh the served timer in place and hand back
+    /// `&self.state`, cloning neither the objective nor any of the other
+    /// unchanged fields. Callers that must own the value clone at their own
+    /// boundary; the owned form above stays available for immutable callers.
+    pub fn state_with_creation_elapsed_mut(&mut self) -> &GoalState {
+        if let Some(created_at) = self.state.created_at {
+            self.state.time_used_seconds = creation_elapsed_seconds(Some(created_at), now_millis());
+        }
+        &self.state
     }
 
     /// Whether the branch may be seeded with an initial goal: only bootstrap
@@ -416,6 +426,47 @@ impl GoalDriver {
         Ok(())
     }
 
+    /// The in-place form of [`GoalDriver::set_state`] for the per-turn scalar
+    /// bumps: apply `mutate` to the live state, then run the same
+    /// normalization, creation-age and single-serialization durability
+    /// boundary as `set_state`. Nothing is cloned just to override one
+    /// scalar — the objective string and all other unchanged fields stay put
+    /// and are serialized once, straight from `&self.state`.
+    fn set_state_mut(
+        &mut self,
+        session: &mut SessionManager,
+        mutate: impl FnOnce(&mut GoalState),
+    ) -> anyhow::Result<()> {
+        mutate(&mut self.state);
+        let now = now_millis();
+        self.state.updated_at = Some(now);
+        self.state.active = self.state.status == GoalStatus::Active;
+        if self.state.created_at.is_none()
+            && (self.state.goal_id.is_some() || self.state.objective.is_some())
+        {
+            self.state.created_at = self.state.updated_at;
+        }
+        // The creation-based timer: every durable row carries the goal's
+        // age at the write — `time_used_seconds` recomputes from
+        // `created_at` (never accumulates), so a rehydrated session serves
+        // the same contract the live read does.
+        if let Some(created_at) = self.state.created_at {
+            self.state.time_used_seconds = creation_elapsed_seconds(Some(created_at), now);
+        }
+        let value = serde_json::to_value(&self.state)?;
+        session.append_custom_entry(GOAL_STATE_CUSTOM_TYPE, Some(value))?;
+        session.flush_now()?;
+        // Same queued-context drop as `set_state`: a goal leaving the active
+        // state drops its pending mint and its command deferral.
+        if self.state.status != GoalStatus::Active {
+            self.continuation_consumed();
+            self.owed_continuation = false;
+            self.command_wait_until_ms = 0;
+            self.relaunched_beside_a_command = None;
+        }
+        Ok(())
+    }
+
     /// Account one assistant turn's usage. Double-counts are suppressed by
     /// message id. Returns whether the budget was reached.
     ///
@@ -437,18 +488,23 @@ impl GoalDriver {
             return Ok(UsageOutcome::Ignored);
         }
         let token_delta = goal_token_delta_for_usage(usage.input as i64, usage.output as i64);
-        let next_goal = GoalState {
-            tokens_used: self.state.tokens_used + token_delta,
-            ..self.state.clone()
-        };
-        let budget_reached = next_goal
+        let previous_tokens = self.state.tokens_used;
+        let tokens_used = previous_tokens + token_delta;
+        let budget_reached = self
+            .state
             .token_budget
-            .is_some_and(|budget| next_goal.tokens_used >= budget);
+            .is_some_and(|budget| tokens_used >= budget);
         let outcome = if budget_reached {
-            let token_budget = next_goal.token_budget;
+            // Cold, once-per-goal path: keep the by-value write so the token
+            // bump and the terminal status land in ONE durable row.
+            let token_budget = self.state.token_budget;
             let budget_reason = token_budget
                 .map(|budget| format!("Reached {budget} token goal budget"))
                 .unwrap_or_default();
+            let next_goal = GoalState {
+                tokens_used,
+                ..self.state.clone()
+            };
             self.set_state(
                 session,
                 GoalState {
@@ -461,7 +517,16 @@ impl GoalDriver {
             )?;
             UsageOutcome::BudgetReached
         } else {
-            self.set_state(session, next_goal)?;
+            // Hot, every-turn path: bump the one scalar in place and
+            // serialize once — no clone of the objective or other fields.
+            if let Err(error) =
+                self.set_state_mut(session, |state| state.tokens_used = tokens_used)
+            {
+                // The guard stays open and the in-memory counter rolls back:
+                // the retry must account this message exactly once.
+                self.state.tokens_used = previous_tokens;
+                return Err(error);
+            }
             UsageOutcome::Accounted
         };
         // Account the message only after the durable write lands.

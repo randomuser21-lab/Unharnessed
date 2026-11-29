@@ -283,7 +283,7 @@ impl AgentSession {
         let messages = {
             let mut session = self.session.lock().await;
             session.adopt_window(window);
-            session.active_context().messages
+            session.active_context().messages.clone()
         };
         self.agent
             .set_messages(

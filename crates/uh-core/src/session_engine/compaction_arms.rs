@@ -437,7 +437,7 @@ impl AgentSession {
                 .any(|entry| entry.id() == Some(entry_id));
             anyhow::ensure!(on_branch, "{entry_id} is not in the conversation");
             session.branch(entry_id);
-            session.active_context().messages
+            session.active_context().messages.clone()
         };
         self.agent
             .set_messages(rebuilt_loop_messages(rebuilt))

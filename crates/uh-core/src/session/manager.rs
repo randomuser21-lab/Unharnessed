@@ -134,5 +134,9 @@ pub struct SessionManager {
     /// branch and clones every message. The cache is invalidated by the
     /// append/reindex/replace arms, so a read that follows a write
     /// rebuilds; a read that follows a read is served from here.
-    context_cache: std::sync::OnceLock<(u64, Option<String>, super::SessionContext)>,
+    context_cache: std::sync::OnceLock<(
+        u64,
+        Option<String>,
+        std::sync::Arc<super::SessionContext>,
+    )>,
 }

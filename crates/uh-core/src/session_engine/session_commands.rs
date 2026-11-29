@@ -229,7 +229,7 @@ async fn sync_live_context(engine: &SessionEngine) {
     let session = engine.session.session_handle().clone();
     let rebuilt = {
         let session = session.lock().await;
-        session.active_context().messages
+        session.active_context().messages.clone()
     };
     // The raw session messages (not the LLM view): custom rows keep their
     // wire identity in the live context, like TS's state push.
