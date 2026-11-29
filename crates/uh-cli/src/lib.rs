@@ -95,12 +95,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         return run_runtime_bootstrap();
     }
 
-    // The terminal UI's verifier: a recorded conversation replayed on the
-    // screen, or drawn into text (crates/uh-tui).
-    if args.first().map(String::as_str) == Some("--tui-replay") {
-        return Ok(uh_tui::replay::run(&args[1..]));
-    }
-
     // Public command routing: help requests, removed commands, management
     // commands, and the model/session rewrites.
     let public_command = public_command::handle_public_command(args);

@@ -1,7 +1,6 @@
 //! What folds on the screen (a turn's work, cells in a row, a cell, the
 //! reasoning) and which of them the user opened or closed. A fold moves
-//! over the screen's own clock, so it opens the same over a replay that is
-//! paused.
+//! over the screen's own clock.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -49,15 +48,6 @@ pub struct Folds {
 }
 
 impl Folds {
-    /// Folds that start all open, or as the conversation leaves them.
-    #[must_use]
-    pub fn all(open: bool) -> Folds {
-        Folds {
-            all: open,
-            set: HashMap::new(),
-        }
-    }
-
     /// Opening everything is for the conversation: the panel's rows open one by one.
     fn all_for(&self, fold: Fold) -> bool {
         self.all && !matches!(fold, Fold::Command(_) | Fold::Variable(_))

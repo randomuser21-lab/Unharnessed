@@ -1,5 +1,5 @@
-//! The terminal as the conversation's screen, for a replay and for a live
-//! session alike: raw mode, the alternate screen, the mouse and the pastes;
+//! The terminal as the conversation's screen for a live session: raw mode,
+//! the alternate screen, the mouse and the pastes;
 //! what the user writes in the message box (with the files an `@` offers,
 //! the commands a `/` offers, the messages sent before, and an earlier
 //! message brought back to be changed), what they scroll (the conversation, or

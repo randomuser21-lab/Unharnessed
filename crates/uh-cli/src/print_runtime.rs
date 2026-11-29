@@ -65,10 +65,6 @@ impl crate::mode::Runtime for PrintRuntime {
     }
 }
 
-/// Where the terminal UI records the frames it exchanges with its agent,
-/// when set: a trace `--tui-replay` plays.
-const TUI_RECORD_ENV: &str = "UNHARNESSED_TUI_RECORD";
-
 /// The terminal UI (crates/uh-tui): it starts this binary again as its
 /// agent (`--mode acp`, with the launch's own options) and is its ACP
 /// client, as the terminal UI is.
@@ -103,9 +99,6 @@ fn run_interactive(options: &RunOptions) -> i32 {
                 data: image.data.clone(),
             })
             .collect(),
-        record: std::env::var_os(TUI_RECORD_ENV)
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from),
         open: open_page,
     })
 }
