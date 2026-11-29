@@ -166,6 +166,17 @@ impl Page<'_> {
         }
     }
 
+    /// Settings-file problems, above the rows they would make misleading:
+    /// a broken file's defaults are not a fresh install.
+    fn problems(&mut self) {
+        let problems = (self.chat.settings.view.as_ref())
+            .map(|view| view.problems.clone())
+            .unwrap_or_default();
+        for problem in problems {
+            self.say(&problem, Ink::danger());
+        }
+    }
+
     fn wait(&mut self, what: &str) {
         let mut wait = glyphs(&spinner(self.now).to_string(), Ink::accent(), 0);
         wait.extend(glyphs(&format!(" {what}"), Ink::muted(), 0));
@@ -603,6 +614,7 @@ impl Page<'_> {
         if self.chat.settings.view.is_none() {
             return self.wait("Reading the settings");
         }
+        self.problems();
         for group in &general::GROUPS {
             self.label(group.label);
             if !group.help.is_empty() {
@@ -907,6 +919,7 @@ impl Page<'_> {
         if chat.settings.view.is_none() {
             return self.wait("Reading the settings");
         }
+        self.problems();
         if chat.models.is_empty() {
             return self.say("The groups show once the session is open.", Ink::muted());
         }

@@ -147,21 +147,6 @@ impl SettingsManager {
         self.runtime_overrides = deep_merge(&self.runtime_overrides, overrides);
     }
 
-    /// Mutable global settings for the setters in sibling modules (the
-    /// TS setters mutate `globalSettings` then save).
-    pub(crate) fn global_mut(&mut self) -> &mut Settings {
-        &mut self.global
-    }
-
-    /// Persist the global scope (sibling-module setters share this).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file cannot be written.
-    pub(crate) fn save_global_scope(&mut self) -> Result<()> {
-        self.save_global()
-    }
-
     // -- persisted setters --------------------------------------------------
 
     /// `defaultProvider` setter.
@@ -641,7 +626,19 @@ impl SettingsManager {
 
     /// Write the global scope back (project scope is host-written, not
     /// user-set in this port), then re-derive the effective settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the global settings file failed to parse (it
+    /// is never overwritten then) or cannot be written.
     fn save_global(&mut self) -> Result<()> {
+        // A scope whose file failed to parse is never written back: the
+        // in-memory `global` is just a default, and rewriting the document
+        // would destroy the user's file. Mirror `set_global_value` and
+        // `persist_scope_field`.
+        if let Some(message) = &self.global_load_error {
+            anyhow::bail!("the settings file failed to parse: {message}");
+        }
         // The manager's view: every field it owns, with `null` for the unset
         // ones, plus the unknown keys captured at load time. Only the owned
         // fields are overlaid below; the `extra` keys are deliberately not
@@ -914,5 +911,30 @@ mod tests {
         assert_eq!(manager.get_image_model(), None);
         let manager = SettingsManager::in_memory(&Settings::default());
         assert_eq!(manager.get_image_model(), None);
+    }
+
+    /// Every persisted setter goes through `save_global`, including the
+    /// model switch and thinking-level writes from an admitted session. A
+    /// file that failed to parse must survive them byte for byte.
+    #[test]
+    fn a_global_save_never_overwrites_an_unparseable_file() {
+        let corrupt = "{ this is not json";
+        let storage: Arc<dyn SettingsStorage> =
+            Arc::new(super::super::storage::InMemorySettingsStorage::default());
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| Some(corrupt.to_string()))
+            .unwrap();
+        let mut manager = SettingsManager::from_storage(Arc::clone(&storage));
+        let error = manager
+            .set_default_model_and_provider("prime-inference", "z-ai/glm-5.3")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("the settings file failed to parse"),
+            "{error}"
+        );
+        assert_eq!(
+            storage.read(SettingsScope::Global).unwrap().as_deref(),
+            Some(corrupt)
+        );
     }
 }
