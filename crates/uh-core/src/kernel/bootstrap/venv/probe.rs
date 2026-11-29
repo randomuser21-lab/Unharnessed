@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    collect_python_files, Digest, HashMap, KernelPythonSkill, Mutex, Path, PathBuf, Stdio,
-    DEFAULT_RLM_EXTRA_PACKAGES,
+    collect_python_files, runtime_source::pinned_dill_version, Digest, HashMap, KernelPythonSkill,
+    Mutex, Path, PathBuf, Stdio, DEFAULT_RLM_EXTRA_PACKAGES,
 };
 
 /// One interpreter start for the caller-owned `UNHARNESSED_KERNEL_PYTHON`
@@ -157,15 +157,28 @@ pub(crate) fn has_unharnessed_runtime(
     OverrideProbeResult { ready, missing }
 }
 
-/// The memoized path's probe: the runtime-ready assertions and the
-/// `dill` import in ONE interpreter start (they used to be two, and the
-/// start is the cost). A non-zero exit is a failure of whichever check
-/// raised — the same verdict the two separate probes produced, since the
-/// `dill` import only ever ran when the ready check had passed.
+/// The memoized path's probe: the runtime-ready assertions and the pinned
+/// `dill` check in ONE interpreter start (they used to be two, and the start
+/// is the cost). A non-zero exit is a failure of whichever check raised —
+/// the same verdict the two separate probes produced, since the dill check
+/// only ever runs when the ready check has passed.
+///
+/// The version is asserted against the *installed distribution*, not against
+/// `.bootstrap-version`: the bootstrap writes that record from the same pin,
+/// so it cannot detect an out-of-band `uv pip install -U dill`. A wrong
+/// version fails the probe, which misses both memo layers and forces a
+/// rebuild with the pinned dill — the frozen-globals/deadlocked-lock class
+/// the pin exists to prevent never gets a ready verdict.
 fn runtime_and_dill_ready(python: &str) -> bool {
+    let dill_check = match pinned_dill_version() {
+        Some(version) => format!(
+            "import dill, importlib.metadata as _uh_md\nassert _uh_md.version('dill') == {version:?}, 'unharnessed: dill version mismatch'"
+        ),
+        None => "import dill".to_string(),
+    };
     run_quiet(
         python,
-        &["-c", &format!("{RUNTIME_READY_CHECK}\nimport dill")],
+        &["-c", &format!("{RUNTIME_READY_CHECK}\n{dill_check}")],
     )
 }
 
@@ -218,15 +231,16 @@ pub(super) fn lock_probe_memo() -> std::sync::MutexGuard<'static, Option<HashMap
 }
 
 /// Identity of the runtime as installed in the venv — the state the probe
-/// observes beyond its key inputs: the interpreter binary's stat plus a
-/// content hash of the installed `rlm` package tree under the venv's
+/// observes beyond its key inputs: the compiled dill pin, the interpreter
+/// binary's stat, and a content hash of the installed `rlm` and `dill`
+/// trees (all behavior-affecting files, not just `.py`) under the venv's
 /// site-packages. Out-of-band damage (a package uninstall or overwrite, a
-/// replaced or deleted interpreter) changes this identity, so a memoized
-/// probe result can never mask a mutated install: the next
+/// replaced or deleted interpreter, a dill upgrade) changes this identity,
+/// so a memoized probe result can never mask a mutated install: the next
 /// [`kernel_ready`] re-probes and rebuilds like the uncached flow.
 ///
 /// The content walk is the damage detector, but re-reading and hashing
-/// every `.py` file of both trees on every [`kernel_ready`] cost ~2 ms
+/// every file of both trees on every [`kernel_ready`] cost ~2 ms
 /// median / ~7 ms loaded. The result is memoized per stat signature
 /// ([`installed_runtime_stat_key`]: the interpreter's stat plus every
 /// file's `(relative path, mtime, size)`), so the steady state pays only
@@ -263,6 +277,15 @@ pub(super) fn installed_runtime_identity(python: &Path, venv: &Path) -> String {
 /// stat-keyed memo in [`installed_runtime_identity`] wraps.
 fn compute_installed_runtime_identity(python: &Path, venv: &Path) -> String {
     let mut hasher = sha2::Sha256::new();
+    // A new binary that pins a different dill must miss every memo written
+    // under the old pin even if the installed tree is byte-identical.
+    hasher.update(
+        format!(
+            "dill-pin:{}\u{0}",
+            pinned_dill_version().unwrap_or(super::STATE_SNAPSHOT_REQUIREMENT)
+        )
+        .as_bytes(),
+    );
     match std::fs::metadata(python) {
         Ok(meta) => {
             let modified = meta
@@ -274,7 +297,7 @@ fn compute_installed_runtime_identity(python: &Path, venv: &Path) -> String {
     }
     for package in ["rlm", "dill"] {
         match installed_package_dir(venv, package) {
-            Some(dir) => match hash_python_tree(&dir) {
+            Some(dir) => match hash_installed_tree(&dir) {
                 Ok(hash) => hasher.update(format!("{package}:{hash}").as_bytes()),
                 Err(error) => hasher.update(format!("{package}-error:{error}").as_bytes()),
             },
@@ -284,14 +307,21 @@ fn compute_installed_runtime_identity(python: &Path, venv: &Path) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
-/// The stat signature the identity memo keys on: the interpreter's stat
-/// plus, for each runtime package, a hash over every `.py` file's
-/// `(relative path, mtime, size)` in sorted order. It changes whenever a
-/// normal mutation does (an edit moves mtime, an add/remove changes the
-/// file set, a reinstall moves mtimes), so a memo hit implies the content
-/// hash would be unchanged.
+/// The stat signature the identity memo keys on: the compiled dill pin, the
+/// interpreter's stat, plus, for each runtime package, a hash over every
+/// behavior-affecting file's `(relative path, mtime, size)` in sorted order.
+/// It changes whenever a normal mutation does (an edit moves mtime, an
+/// add/remove changes the file set, a reinstall moves mtimes), so a memo hit
+/// implies the content hash would be unchanged.
 fn installed_runtime_stat_key(python: &Path, venv: &Path) -> String {
     let mut hasher = sha2::Sha256::new();
+    hasher.update(
+        format!(
+            "dill-pin:{}\u{0}",
+            pinned_dill_version().unwrap_or(super::STATE_SNAPSHOT_REQUIREMENT)
+        )
+        .as_bytes(),
+    );
     match std::fs::metadata(python) {
         Ok(meta) => {
             let modified = meta
@@ -313,9 +343,10 @@ fn installed_runtime_stat_key(python: &Path, venv: &Path) -> String {
     format!("stat:{:x}", hasher.finalize())
 }
 
-/// Stat-only fingerprint of a python tree: every `.py` file's relative
-/// path, mtime, and size, in sorted order (the same file set and order as
-/// [`hash_python_tree`], minus the content read).
+/// Stat-only fingerprint of an installed tree: every behavior-affecting
+/// file's relative path, mtime, and size, in sorted order (the same file set
+/// and order as [`hash_installed_tree`], minus the content read). Bytecode
+/// caches are excluded so imports don't move the signature.
 fn python_tree_stat_signature(dir: &Path) -> anyhow::Result<String> {
     let mut files = Vec::new();
     collect_python_files(dir, &mut files)?;
@@ -365,9 +396,10 @@ pub(super) fn installed_package_dir(venv: &Path, package: &str) -> Option<PathBu
     None
 }
 
-/// Content hash of a python tree: every `.py` file's relative path and
-/// bytes, in sorted order (same witness shape as `hash_runtime_source`).
-fn hash_python_tree(dir: &Path) -> anyhow::Result<String> {
+/// Content hash of an installed tree: every behavior-affecting file's
+/// relative path and bytes, in sorted order (same witness shape as
+/// `hash_runtime_source`) — packaged data files included, caches excluded.
+fn hash_installed_tree(dir: &Path) -> anyhow::Result<String> {
     let mut files = Vec::new();
     collect_python_files(dir, &mut files)?;
     files.sort();
@@ -382,7 +414,9 @@ fn hash_python_tree(dir: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// The memo key: every input the runtime-ready probe observes.
+/// The memo key: every input the runtime-ready probe observes. The compiled
+/// dill pin rides inside `runtime_identity` (and the installed identity), so
+/// a binary requiring a different dill never reuses an older verdict.
 pub(super) fn runtime_probe_key(
     python: &str,
     runtime_identity: &str,

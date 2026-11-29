@@ -1,13 +1,20 @@
 //! The venv dir-layout concern (moved with its concern): the override-aware
 //! kernel venv dir, the writable-dir fallback, and the interpreter path.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{anyhow, Path, PathBuf};
 
 pub(crate) fn expand_home(path: &str) -> PathBuf {
     if path == "~" {
         return home_dir();
     }
-    if let Some(rest) = path.strip_prefix("~/") {
+    // A Windows user writes `~\venvs\k`, a Unix user `~/venvs/k`. Accept
+    // both separators so neither becomes a literal relative dir named `~`.
+    if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+    {
         return home_dir().join(rest);
     }
     PathBuf::from(path)
@@ -36,21 +43,68 @@ fn xdg_kernel_venv_dir() -> PathBuf {
     data_home.join("unharnessed").join("kernel-venv")
 }
 
+static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Prove a directory accepts both a create and an unlink. `create_dir_all`
+/// succeeding only proves the path exists: a read-only mount or a root-owned
+/// directory still passes, and the later `uv venv` fails there. The unique
+/// name avoids colliding with anything a concurrent bootstrap is creating.
+fn write_unlink_probe(dir: &Path) -> bool {
+    let name = format!(
+        ".unharnessed-write-probe-{}-{}",
+        std::process::id(),
+        WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = dir.join(name);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    else {
+        return false;
+    };
+    drop(file);
+    std::fs::remove_file(&path).is_ok()
+}
+
+/// Whether a venv can actually be created AND used at `venv`: its parent
+/// must exist and accept a create/unlink, an existing venv dir must itself
+/// accept a create/unlink, and an existing regular file at the venv path must
+/// not be allowed through to the later `uv venv`/`remove_dir_all`.
+fn writable_venv_location(venv: &Path) -> bool {
+    let Some(parent) = venv.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    if venv.exists() && !venv.is_dir() {
+        return false;
+    }
+    if !write_unlink_probe(parent) {
+        return false;
+    }
+    if venv.is_dir() && !write_unlink_probe(venv) {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn resolve_writable_kernel_venv_dir() -> anyhow::Result<PathBuf> {
     let primary = kernel_venv_dir();
-    if std::fs::create_dir_all(primary.parent().unwrap_or(Path::new("/"))).is_ok() {
-        return Ok(primary);
+    if writable_venv_location(&primary) {
+        return Ok(primary.clone());
     }
     if std::env::var("UNHARNESSED_KERNEL_VENV").is_ok_and(|v| !v.is_empty()) {
         return Err(anyhow!(
-            "couldn't create kernel venv parent directories for {}",
+            "couldn't create a writable kernel venv directory at {}",
             primary.display()
         ));
     }
     let fallback = xdg_kernel_venv_dir();
-    if std::fs::create_dir_all(fallback.parent().unwrap_or(Path::new("/"))).is_err() {
+    if !writable_venv_location(&fallback) {
         return Err(anyhow!(
-            "couldn't create kernel venv directory at {} or {}; set UNHARNESSED_KERNEL_PYTHON to a python with a current unharnessed-runtime installed",
+            "couldn't create a writable kernel venv directory at {} or {}; set UNHARNESSED_KERNEL_PYTHON to a python with a current unharnessed-runtime and default Python packages installed",
             primary.display(),
             fallback.display()
         ));
