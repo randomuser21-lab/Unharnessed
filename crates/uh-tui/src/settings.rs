@@ -1,8 +1,9 @@
 //! The agent's settings as it tells them over its `_unharnessed/settings/*`,
 //! `mcp/*` and `skills/*` methods
 //! (`crates/uh-daemon/src/acp/{settings,mcp_servers,skills}.rs`): the
-//! global settings file's values and their defaults, the MCP servers, the
-//! skills; what is being changed, and why a change was refused. An agent
+//! effective settings (global file with project overrides) and their
+//! defaults, the MCP servers, the skills; what is being changed, and why a
+//! change was refused. An agent
 //! keeps what it started with of some of them: what a restart would apply
 //! is told from what its first answer said.
 
@@ -31,7 +32,8 @@ pub const FOLDER: &str = "skills/folder";
 pub const SERVERS: &str = "mcpServers";
 pub const INSTRUCTIONS: &str = "modelInstructions";
 
-/// The global settings (`settings/get`): keys are the file's dotted paths.
+/// The effective settings (`settings/get`): keys are the file's dotted
+/// paths, values what the agent uses after the project overrides.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct View {
     /// Each key's value in the file; `null` when unset.
@@ -40,6 +42,9 @@ pub struct View {
     pub defaults: Map<String, Value>,
     /// The keys read when the agent starts.
     pub restart: Vec<String>,
+    /// Settings-file problems the agent reported: a corrupt file must not
+    /// look like a fresh install of defaults.
+    pub problems: Vec<String>,
 }
 
 /// One MCP server (`mcp/list`).
@@ -144,6 +149,11 @@ fn view(result: &Value) -> Option<View> {
             .flatten()
             .filter_map(Value::as_str)
             .map(str::to_string)
+            .collect(),
+        problems: (result.get("errors").and_then(Value::as_array))
+            .into_iter()
+            .flatten()
+            .filter_map(|error| text(error, "message"))
             .collect(),
     })
 }
@@ -539,5 +549,24 @@ mod tests {
         assert_eq!(settings.created.as_deref(), Some("/a/skills/tidy/SKILL.md"));
         assert_eq!(settings.pending(), ["skills", "mcp"]);
         assert!(!settings.sent(4, "session/prompt", &json!({})) && !settings.answered(9, &made));
+    }
+
+    // A corrupt settings file must not read as a fresh install: the load
+    // error travels with the answer so the page can say the file is broken.
+    #[test]
+    fn a_load_error_is_kept_with_the_view() {
+        let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {
+            "values": {}, "defaults": {}, "restart": [],
+            "errors": [{ "scope": "global", "message": "key must be a string at line 1 column 3" }],
+        } });
+        let mut settings = Settings::default();
+        assert!(settings.sent(1, GET, &json!({})));
+        assert!(settings.answered(1, &answer));
+        let view = settings.view.expect("the view is still read");
+        assert_eq!(
+            view.problems,
+            ["key must be a string at line 1 column 3"]
+        );
+        assert!(view.values.is_empty(), "no value is invented for a broken file");
     }
 }
