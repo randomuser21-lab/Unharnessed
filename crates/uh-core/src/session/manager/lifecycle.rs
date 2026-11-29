@@ -304,10 +304,16 @@ impl SessionManager {
         // `active_context` walks `file_entries` with the window's settings
         // overlay, so the served context is unchanged.
         let (entries, _raw_entries) = window.take_retained();
+        // Derive the bootstrap flag from the adopted rows: an all-bootstrap
+        // window (header + settings/custom rows only) must not claim an
+        // assistant message it never carried. `persist_entry` keeps windowed
+        // managers on the durable-append path regardless of this flag, so a
+        // deleted session file cannot be recreated as a headerless stub and
+        // a later `flush_now` cannot fall into the rewrite assertion.
+        self.refresh_has_assistant_entry(&entries);
         self.file_entries = entries;
         self.build_index();
         self.leaf_id = Some(window.leaf_id().to_owned());
-        self.has_assistant_entry = true;
         self.flushed = true;
         self.window = Some(window);
     }

@@ -134,7 +134,15 @@ impl SessionManager {
             self.file_entries[index],
             FileEntry::SessionState { .. } | FileEntry::SessionInfo { .. }
         );
-        if !self.has_assistant_entry && !is_session_state_or_info {
+        // Bootstrap deferral belongs to a whole-file rewrite: it leaves
+        // `flushed = false`, and `flush_now` would then call
+        // `try_rewrite_file`, which cannot run with a window attached (and
+        // an adopted window's file already carries its header). A windowed
+        // manager therefore appends straight to disk whether or not its
+        // retained rows contain an assistant message. This keeps the flag
+        // honest after `adopt_window` without sending a later `flush_now`
+        // into the window-failing rewrite path.
+        if self.window.is_none() && !self.has_assistant_entry && !is_session_state_or_info {
             self.flushed = false;
             return Ok(());
         }
@@ -149,10 +157,14 @@ impl SessionManager {
             if let Some(session_file) = &self.session_file {
                 let mut line = entry.into_bytes();
                 line.push(b'\n');
+                // The manager owns the canonical runtime lease for its
+                // session file for the whole append, so certify the live
+                // snapshot incrementally instead of evicting it. Eviction
+                // here made every resumed window cold-read the whole file.
                 super::window::append_cached(
                     session_file,
                     &line,
-                    super::window::AppendOwnership::Unleased,
+                    super::window::AppendOwnership::SessionLeaseHeld,
                 )?;
             }
             self.notify_persist_listeners();

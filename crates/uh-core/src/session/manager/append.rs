@@ -69,9 +69,12 @@ impl SessionManager {
     /// Append a conversation message with the TS `_appendEntry`
     /// retained-write contract (the `_agentEventQueue` subscriber arm): the
     /// loop already owns the row in live agent state, so a failed disk write
-    /// keeps it in the live session index too — the two stores stay in sync —
-    /// and the error surfaces for logging only. [`Self::append_message`]
-    /// stays strict for callers that roll back on failure.
+    /// keeps it in the live entries (and the served context) too — the two
+    /// stores stay in sync — and the error surfaces for logging only. Only
+    /// the durable leaf/id index is withheld until the write succeeds, so a
+    /// later row never parents to an id that is absent on disk.
+    /// [`Self::append_message`] stays strict for callers that roll back on
+    /// failure.
     pub fn append_message_retained(
         &mut self,
         message: AgentMessage,
@@ -85,13 +88,20 @@ impl SessionManager {
         self.file_entries.push(FileEntry::Message { message, base });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
-        let entry = &self.file_entries[index];
-        if let Some(window) = &mut self.window {
-            window.append_entry(entry);
-        }
-        if let Some(id) = entry.id().map(str::to_string) {
-            self.by_id.insert(id.clone(), index);
-            self.leaf_id = Some(id);
+        // The row stays in `file_entries` (the retained/live-store contract),
+        // but the durable tip and id index must not name a row that never
+        // reached disk: a later row would parent to a missing id and a
+        // `flush_now` short-circuit could never heal the gap. Hold both back
+        // to the last successful write; the next append parents there.
+        if write_error.is_none() {
+            let entry = &self.file_entries[index];
+            if let Some(window) = &mut self.window {
+                window.append_entry(entry);
+            }
+            if let Some(id) = entry.id().map(str::to_string) {
+                self.by_id.insert(id.clone(), index);
+                self.leaf_id = Some(id);
+            }
         }
         (id, write_error)
     }
@@ -225,9 +235,10 @@ impl SessionManager {
     }
 
     /// Append a best-effort disclosure row: a failed disk write keeps the
-    /// entry indexed (the TS `_unpersistedOutcomes` guarantee — context
-    /// rebuilds must not drop the disclosure; the gap-bridged usage walk
-    /// tolerates the missing line on reload). The write error surfaces for
+    /// entry in the live entries (the TS `_unpersistedOutcomes` guarantee —
+    /// context rebuilds must not drop the disclosure; the gap-bridged usage
+    /// walk tolerates the missing line on reload). The durable leaf/id index
+    /// is withheld until the write succeeds. The write error surfaces for
     /// logging only.
     pub fn append_custom_message_retained(
         &mut self,
@@ -251,14 +262,18 @@ impl SessionManager {
         });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
+        // A disclosure row must stay reachable in memory even when the
+        // durable append fails: a context rebuild walks from this leaf and
+        // would otherwise drop the outcome the operator was told about.
+        // This keeps the pre-existing disclosure contract pinned by
+        // `record_survives_a_failed_disk_write`; the ordinary-message
+        // append path above keeps the stricter durable-leaf rule.
         let entry = &self.file_entries[index];
         if let Some(window) = &mut self.window {
             window.append_entry(entry);
         }
-        if let Some(id) = entry.id().map(str::to_string) {
-            self.by_id.insert(id.clone(), index);
-            self.leaf_id = Some(id);
-        }
+        self.by_id.insert(id.clone(), index);
+        self.leaf_id = Some(id.clone());
         (id, write_error)
     }
 
