@@ -13,10 +13,14 @@ use crate::types::{
     AssistantContent, AssistantMessage, Model, StopReason, TextContent, ThinkingContent, ToolCall,
 };
 use crate::utils_inner::json_parse::{parse_streaming_json, StreamingJsonAccumulator};
-use crate::utils_inner::stream_failure::ProviderError;
+use crate::utils_inner::stream_failure::{
+    ProviderError, StreamFailureError, StreamFailureInfo, StreamFailureKind,
+};
 
 /// Scratch state for the Converse Stream event loop.
 pub(crate) struct BedrockStreamState {
+    /// Whether the leading `Start` event has been emitted yet.
+    started: bool,
     /// contentBlockIndex -> slot in `output.content`.
     slots: HashMap<u64, BlockSlot>,
 }
@@ -37,8 +41,27 @@ enum BlockSlot {
 impl BedrockStreamState {
     pub(crate) fn new() -> Self {
         Self {
+            started: false,
             slots: HashMap::new(),
         }
+    }
+
+    /// Emit the leading `Start` exactly once. `messageStart` is optional on
+    /// the wire (some proxies strip it), so the event is driven by the first
+    /// frame rather than by that single event type; content-only streams
+    /// still open with a `Start` before their first partial update.
+    fn ensure_started(
+        &mut self,
+        output: &AssistantMessage,
+        writer: &AssistantMessageEventWriter,
+    ) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        writer.push(AssistantMessageEvent::Start {
+            partial: output.clone(),
+        });
     }
 
     /// Port of the TS catch settle: finalize tool-call blocks whose parsed
@@ -70,6 +93,12 @@ pub(crate) fn handle_event(
     state: &mut BedrockStreamState,
     request_id: Option<&String>,
 ) -> Result<(), ProviderError> {
+    // Every stream opens with one `Start`, ahead of content and terminal
+    // events, regardless of which frame arrives first. This is the top of
+    // run_stream's event emission, kept here so the writer's order is the
+    // same for normal starts, stripped `messageStart` frames and exceptions.
+    state.ensure_started(output, writer);
+
     let payload = String::from_utf8_lossy(&message.payload);
     let parsed: Value = serde_json::from_str(payload.trim()).unwrap_or(Value::Null);
 
@@ -102,14 +131,22 @@ pub(crate) fn handle_event(
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if role != "assistant" {
-            return Err(ProviderError::Message(
-                "Unexpected assistant message start but got user message start instead".to_string(),
-            ));
+        // The Converse Stream schema documents both `user` and `assistant`
+        // for `messageStart.role`; an echoed or mis-provisioned request can
+        // legitimately start as `user`. `Start` was already emitted above,
+        // so this frame only needs validating. Any other role (including a
+        // missing one) is a protocol violation: classify it so the retry /
+        // park pipeline can see it instead of surfacing a fixed text.
+        if !matches!(role, "assistant" | "user") {
+            return Err(ProviderError::StreamFailure(StreamFailureError {
+                message: format!("Unexpected messageStart role {role:?}"),
+                info: StreamFailureInfo {
+                    kind: StreamFailureKind::MalformedResponse,
+                    request_id: request_id.cloned(),
+                    ..StreamFailureInfo::unknown()
+                },
+            }));
         }
-        writer.push(AssistantMessageEvent::Start {
-            partial: output.clone(),
-        });
         return Ok(());
     }
 
@@ -423,7 +460,9 @@ fn handle_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_stream::{create_assistant_message_event_stream, AssistantMessageEventExt};
     use crate::types::{zero_model_cost, ModelInput, Usage};
+    use crate::utils_inner::stream_failure::extract_stream_failure_info;
     use serde_json::json;
 
     /// TS `amazon-bedrock.ts` `handleMetadata` assigns
@@ -486,5 +525,152 @@ mod tests {
             request_id.as_ref(),
         );
         assert_eq!(output.usage.total_tokens, 15);
+    }
+
+    fn test_model() -> Model {
+        Model {
+            id: "anthropic.claude-fable-5".into(),
+            name: "Claude Fable 5".into(),
+            api: crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM.to_string(),
+            provider: "bedrock".into(),
+            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com".into(),
+            reasoning: true,
+            thinking_level_map: None,
+            input: vec![ModelInput::Text],
+            cost: zero_model_cost(),
+            context_window: 200_000,
+            max_tokens: 8192,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    fn test_output(model: &Model) -> AssistantMessage {
+        crate::event_stream::initial_assistant_message(
+            crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM,
+            "bedrock",
+            &model.id,
+        )
+    }
+
+    fn frame(value: serde_json::Value) -> crate::providers::bedrock::eventstream::EventStreamMessage {
+        crate::providers::bedrock::eventstream::EventStreamMessage {
+            message_type: None,
+            event_type: None,
+            exception_type: None,
+            payload: serde_json::to_vec(&value).expect("frame serializes"),
+        }
+    }
+
+    /// Both roles documented by the Converse Stream `messageStart` schema are
+    /// accepted, and the stream still opens with exactly one `start` followed
+    /// by its content events in order and an intact terminal message.
+    #[tokio::test]
+    async fn message_start_documented_roles_emit_one_start_in_order() {
+        for role in ["assistant", "user"] {
+            let model = test_model();
+            let mut output = test_output(&model);
+            let (writer, stream) = create_assistant_message_event_stream();
+            let mut state = BedrockStreamState::new();
+
+            handle_event(
+                &frame(json!({"messageStart": {"role": role}})),
+                &model,
+                &mut output,
+                &writer,
+                &mut state,
+                None,
+            )
+            .unwrap();
+            handle_event(
+                &frame(json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}})),
+                &model,
+                &mut output,
+                &writer,
+                &mut state,
+                None,
+            )
+            .unwrap();
+            handle_event(
+                &frame(json!({"contentBlockStop": {"contentBlockIndex": 0}})),
+                &model,
+                &mut output,
+                &writer,
+                &mut state,
+                None,
+            )
+            .unwrap();
+            handle_event(
+                &frame(json!({"messageStop": {"stopReason": "end_turn"}})),
+                &model,
+                &mut output,
+                &writer,
+                &mut state,
+                None,
+            )
+            .unwrap();
+            writer.end(None);
+
+            let events = stream.collect().await;
+            let types: Vec<&str> = events.iter().map(|event| event.event_type()).collect();
+            assert_eq!(types, vec!["start", "text_start", "text_delta", "text_end"]);
+            let AssistantContent::Text(text) = &output.content[0] else {
+                panic!("expected a text block");
+            };
+            assert_eq!(text.text, "hi");
+            assert_eq!(output.stop_reason, StopReason::Stop);
+        }
+    }
+
+    /// A stream stripped of `messageStart` still opens with `start` ahead of
+    /// its first partial update.
+    #[tokio::test]
+    async fn start_is_emitted_without_message_start() {
+        let model = test_model();
+        let mut output = test_output(&model);
+        let (writer, stream) = create_assistant_message_event_stream();
+        let mut state = BedrockStreamState::new();
+
+        handle_event(
+            &frame(json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}})),
+            &model,
+            &mut output,
+            &writer,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        writer.end(None);
+
+        let events = stream.collect().await;
+        let types: Vec<&str> = events.iter().map(|event| event.event_type()).collect();
+        assert_eq!(types, vec!["start", "text_start", "text_delta"]);
+    }
+
+    /// An out-of-schema role is a classified protocol failure rather than a
+    /// fixed error string the retry classifier cannot match.
+    #[test]
+    fn message_start_unexpected_role_is_classified_malformed_response() {
+        let model = test_model();
+        let mut output = test_output(&model);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut state = BedrockStreamState::new();
+        let request_id = "req-1".to_string();
+
+        let error = handle_event(
+            &frame(json!({"messageStart": {"role": "system"}})),
+            &model,
+            &mut output,
+            &writer,
+            &mut state,
+            Some(&request_id),
+        )
+        .unwrap_err();
+
+        let info = extract_stream_failure_info(&error);
+        assert_eq!(info.kind, StreamFailureKind::MalformedResponse);
+        assert_eq!(info.request_id.as_deref(), Some("req-1"));
+        assert!(error.to_string().contains("system"));
     }
 }
