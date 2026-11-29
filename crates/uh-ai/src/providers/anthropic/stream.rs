@@ -185,6 +185,21 @@ pub fn stream_anthropic(
     reader
 }
 
+/// A valid Anthropic stream carries both the `message_start` and the
+/// `message_stop` frame. Both boundaries are mandatory: an empty body (or a
+/// ping-only stream) ends before `message_start`, which is just as malformed
+/// as a stream that never reaches `message_stop`.
+fn missing_message_boundary(
+    saw_message_start: bool,
+    saw_message_end: bool,
+) -> Option<&'static str> {
+    match (saw_message_start, saw_message_end) {
+        (true, true) => None,
+        (false, _) => Some("Anthropic stream ended before message_start"),
+        (true, false) => Some("Anthropic stream ended before message_stop"),
+    }
+}
+
 // Long by design (a 1:1 port of the upstream provider shape); refactoring is out of scope for the zero-behavior pedantic sweep.
 #[allow(clippy::too_many_lines)]
 async fn run_stream(
@@ -680,9 +695,9 @@ async fn run_stream(
                 handle_event!(event).map_err(|error| error.0)
             })?;
         }
-        if saw_message_start && !saw_message_end {
+        if let Some(message) = missing_message_boundary(saw_message_start, saw_message_end) {
             return Err(ProviderError::StreamFailure(StreamFailureError {
-                message: "Anthropic stream ended before message_stop".to_string(),
+                message: message.to_string(),
                 info: StreamFailureInfo {
                     kind: StreamFailureKind::MalformedResponse,
                     request_id,
@@ -768,4 +783,30 @@ where
     };
     on_event(event).map_err(ProviderError::Message)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_message_boundary;
+
+    #[test]
+    fn missing_message_boundary_flags_incomplete_streams() {
+        // Empty body / ping-only stream: no message_start at all.
+        assert_eq!(
+            missing_message_boundary(false, false),
+            Some("Anthropic stream ended before message_start")
+        );
+        // A terminal frame without a start is still malformed.
+        assert_eq!(
+            missing_message_boundary(false, true),
+            Some("Anthropic stream ended before message_start")
+        );
+        // Start present but the stream closed before message_stop.
+        assert_eq!(
+            missing_message_boundary(true, false),
+            Some("Anthropic stream ended before message_stop")
+        );
+        // The valid-stream case is left untouched.
+        assert_eq!(missing_message_boundary(true, true), None);
+    }
 }
