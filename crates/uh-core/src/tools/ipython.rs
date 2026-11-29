@@ -528,8 +528,13 @@ pub async fn execute_ipython(
     })
 }
 
-const MAX_OUTPUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_OUTPUT_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+// The kernel caps every stream at `DEFAULT_MAX_OUTPUT_CHARS` (64 KiB) before
+// the host sees it, so a larger advertised file cap could never be reached:
+// the output file was already truncated upstream and the "full output"
+// message lied. Align the advertised caps with what the runtime delivers.
+// A session can hold at most 16 such files (`MAX_PARALLEL_CELLS`).
+const MAX_OUTPUT_FILE_BYTES: u64 = crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS as u64;
+const MAX_OUTPUT_SESSION_BYTES: u64 = 16 * MAX_OUTPUT_FILE_BYTES;
 
 fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
@@ -937,16 +942,20 @@ async fn execute_isolated_batch(
     }
 
     if background {
-        let output_root = std::env::temp_dir()
-            .join("unharnessed-ipython")
-            .join(&options.session_id)
-            .join("ipython-output");
-        if let Err(error) = std::fs::create_dir_all(&output_root) {
+        let base = std::env::temp_dir().join("unharnessed-ipython");
+        let session_dir = base.join(&options.session_id);
+        let output_root = session_dir.join("ipython-output");
+        if let Err(error) = crate::platform::perms::create_dir_all_private(&output_root) {
             return Err(anyhow::anyhow!("cannot create output dir: {error}"));
         }
+        // `create_dir_all` leaves pre-existing parents at the umask mode,
+        // which exposed session UUIDs to other users. Tighten every level
+        // (not just the leaf) to owner-only, including dirs created earlier.
         #[cfg(unix)]
-        {
-            let _ = std::fs::set_permissions(&output_root, std::fs::Permissions::from_mode(0o700));
+        for dir in [&base, &session_dir, &output_root] {
+            if let Err(error) = crate::platform::perms::restrict_dir(dir) {
+                return Err(anyhow::anyhow!("cannot restrict output dir: {error}"));
+            }
         }
         let semaphore = Arc::clone(&options.jobs.semaphore);
         let total_sources = cells.len() + duplicates.len();
@@ -1094,7 +1103,7 @@ async fn execute_isolated_batch(
                         if omitted > 0 {
                             let _ = write!(
                                 summary,
-                                "\n[truncated — {omitted} bytes omitted; full output: {}]\nRead it with your ipython tool: print(open('{}', encoding='utf-8').read())",
+                                "\n[truncated — {omitted} bytes omitted; captured output (the kernel caps streams at 64 KiB): {}]\nRead it with your ipython tool: print(open('{}', encoding='utf-8').read())",
                                 output_path_for_task.display(),
                                 output_path_for_task.display(),
                             );
