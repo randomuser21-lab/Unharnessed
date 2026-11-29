@@ -2,7 +2,8 @@
 //! (cwd/<config-dir>/settings.json) files with lock-retry and atomic writes.
 //! Port of `FileSettingsStorage` / `InMemorySettingsStorage`.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,11 @@ pub enum SettingsScope {
 
 /// Read/modify/write under a per-file advisory lock. `update` returns the next
 /// document or `None` to leave the file unchanged (TS `withLock`).
+///
+/// `update` (and [`Self::read`]) must not re-enter this storage's lock for the
+/// *same* document on the same thread: the underlying process mutex is not
+/// reentrant. Re-entry is rejected with an error rather than deadlocking;
+/// different documents and different storage instances are unaffected.
 pub trait SettingsStorage: Send + Sync {
     /// The scope's current content, exactly what [`Self::with_lock`]'s read
     /// arm would deliver, without a write-back channel. Implementations may
@@ -50,7 +56,8 @@ pub trait SettingsStorage: Send + Sync {
     /// # Errors
     ///
     /// Returns an error when the storage fails to lock, read, or write the
-    /// scope's settings file.
+    /// scope's settings file, or when `update` re-enters the same lock on this
+    /// thread (which would otherwise self-deadlock).
     fn with_lock(
         &self,
         scope: SettingsScope,
@@ -128,10 +135,12 @@ impl FileSettingsStorage {
 /// `WouldBlock` and still takes the 10x20ms retry.
 ///
 /// The mutex is a leaf: the locked section performs only the document's own
-/// filesystem operations and the caller's `update` callback, and no settings
-/// callback re-enters `with_lock` (every callback is a pure JSON transform).
-/// Poisoning cannot wedge later reads: the file protocol is the correctness
-/// mechanism, so a poisoned mutex is recovered instead of propagated.
+/// filesystem operations and the caller's `update` callback. `std::sync::Mutex`
+/// is not reentrant, so a callback that re-enters the same lock on one thread
+/// would self-deadlock here; [`enter_lock`] rejects that re-entry *before* any
+/// mutex is taken. Poisoning cannot wedge later reads: the file protocol is the
+/// correctness mechanism, so a poisoned mutex is recovered instead of
+/// propagated.
 fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -143,6 +152,61 @@ fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
     };
     lock.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Identity of one settings lock, used to detect same-thread re-entry before
+/// it reaches a non-reentrant mutex.
+///
+/// File-backed documents are keyed by path — the very key [`process_lock`]
+/// uses — so two `FileSettingsStorage` instances over one file share a single
+/// identity (and are correctly treated as re-entry). In-memory documents are
+/// keyed by the address of their own slot mutex, so distinct
+/// `InMemorySettingsStorage` instances stay independent. Different paths and
+/// different instances therefore never trip each other's guard.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum LockKey {
+    File(PathBuf),
+    Memory(usize),
+}
+
+thread_local! {
+    /// Locks currently held by this thread. Entering a key that is already
+    /// present would wait on a mutex the same thread already holds, so it is
+    /// rejected with an error instead of hanging.
+    static ACTIVE_LOCKS: RefCell<HashSet<LockKey>> = RefCell::new(HashSet::new());
+}
+
+/// Marks `key` as held by the current thread until the returned guard drops.
+///
+/// # Errors
+///
+/// Returns an error when `key` is already held by this thread — i.e. a settings
+/// callback re-entered the same lock. Failing here, before any mutex is taken,
+/// turns a self-deadlock into a loud, diagnosable error (in debug and release
+/// alike) using this crate's `anyhow::Result` error style.
+fn enter_lock(key: LockKey) -> Result<ActiveLock> {
+    ACTIVE_LOCKS.with(|active| {
+        let mut active = active.borrow_mut();
+        if !active.insert(key.clone()) {
+            return Err(anyhow!(
+                "re-entrant settings lock on {key:?}: a with_lock callback must not re-enter the same settings document"
+            ));
+        }
+        Ok(ActiveLock { key })
+    })
+}
+
+/// RAII release of the thread-local re-entry marker from [`enter_lock`].
+struct ActiveLock {
+    key: LockKey,
+}
+
+impl Drop for ActiveLock {
+    fn drop(&mut self) {
+        ACTIVE_LOCKS.with(|active| {
+            active.borrow_mut().remove(&self.key);
+        });
+    }
 }
 
 /// The stat identity a cached read is validated against: device, inode,
@@ -221,6 +285,9 @@ impl SettingsStorage for FileSettingsStorage {
     /// re-reads fresh.
     fn read(&self, scope: SettingsScope) -> Result<Option<String>> {
         let path = self.path(scope);
+        // Declared before `_process_guard` so the marker outlives the process
+        // mutex it guards (reverse declaration order at drop).
+        let _reentry = enter_lock(LockKey::File(path.to_path_buf()))?;
         let _process_guard = process_lock(path);
         let now_identity = fs::metadata(path)
             .ok()
@@ -263,6 +330,10 @@ impl SettingsStorage for FileSettingsStorage {
         update: &mut dyn FnMut(Option<String>) -> Option<String>,
     ) -> Result<()> {
         let path = self.path(scope);
+        // Reject same-thread re-entry on this document before taking the
+        // non-reentrant process mutex (see [`enter_lock`]). Declared before
+        // `_process_guard` so the marker outlives the mutex it guards.
+        let _reentry = enter_lock(LockKey::File(path.to_path_buf()))?;
         let _process_guard = process_lock(path);
         let file_exists = path.exists();
         let mut held: Option<LockGuard> = None;
@@ -378,6 +449,10 @@ impl SettingsStorage for InMemorySettingsStorage {
             SettingsScope::Global => &self.global,
             SettingsScope::Project => &self.project,
         };
+        // Each instance owns its own slot mutex, so the slot's address is its
+        // lock identity: distinct instances stay independent, while re-entry
+        // on this same slot self-deadlocks without the guard.
+        let _reentry = enter_lock(LockKey::Memory(slot as *const Mutex<Option<String>> as usize))?;
         let mut guard = slot.lock().unwrap();
         if let Some(next) = update(guard.clone()) {
             *guard = Some(next);
@@ -578,5 +653,96 @@ mod tests {
         // Assert through the temp cwd: the relative path itself only
         // resolves from inside the chdir window.
         assert!(cwd.path().join(&relative).join("settings.json").exists());
+    }
+
+    /// A callback that re-enters `with_lock` on the very same document must
+    /// get an error, not hang on the non-reentrant process mutex.
+    #[test]
+    fn same_path_reentry_fails_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FileSettingsStorage::new(dir.path().join("cwd"), dir.path().join("agent"));
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| {
+                let nested = storage.with_lock(SettingsScope::Global, &mut |_| None);
+                assert!(nested.is_err(), "same-path re-entry must be rejected");
+                None
+            })
+            .unwrap();
+    }
+
+    /// The path is the key: two storage instances over the same file share one
+    /// process mutex, so re-entering through the other instance is still
+    /// re-entry and must be rejected.
+    #[test]
+    fn same_path_across_instances_is_reentry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        let agent = dir.path().join("agent");
+        let outer = FileSettingsStorage::new(cwd.clone(), agent.clone());
+        let inner = FileSettingsStorage::new(cwd, agent);
+        outer
+            .with_lock(SettingsScope::Global, &mut |_| {
+                assert!(inner
+                    .with_lock(SettingsScope::Global, &mut |_| None)
+                    .is_err());
+                None
+            })
+            .unwrap();
+    }
+
+    /// `read` takes the same process mutex, so a callback re-entering through
+    /// it must fail loudly too rather than self-deadlock.
+    #[test]
+    fn same_path_read_reentry_fails_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FileSettingsStorage::new(dir.path().join("cwd"), dir.path().join("agent"));
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| {
+                assert!(storage.read(SettingsScope::Global).is_err());
+                None
+            })
+            .unwrap();
+    }
+
+    /// Different documents and different in-memory instances are different
+    /// locks: nesting them must keep working unchanged.
+    #[test]
+    fn different_locks_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = FileSettingsStorage::new(dir.path().join("cwd"), dir.path().join("agent"));
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| {
+                storage
+                    .with_lock(SettingsScope::Project, &mut |_| None)
+                    .unwrap();
+                None
+            })
+            .unwrap();
+
+        let a = InMemorySettingsStorage::default();
+        let b = InMemorySettingsStorage::default();
+        a.with_lock(SettingsScope::Global, &mut |_| {
+            b.with_lock(SettingsScope::Global, &mut |_| None).unwrap();
+            None
+        })
+        .unwrap();
+    }
+
+    /// An in-memory storage's own slot is non-reentrant too; distinct slots of
+    /// the same instance stay independent.
+    #[test]
+    fn in_memory_reentry_is_slot_scoped() {
+        let storage = InMemorySettingsStorage::default();
+        storage
+            .with_lock(SettingsScope::Global, &mut |_| {
+                assert!(storage
+                    .with_lock(SettingsScope::Global, &mut |_| None)
+                    .is_err());
+                storage
+                    .with_lock(SettingsScope::Project, &mut |_| None)
+                    .unwrap();
+                None
+            })
+            .unwrap();
     }
 }
