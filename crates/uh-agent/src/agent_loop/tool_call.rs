@@ -103,7 +103,9 @@ async fn prepare_tool_call_inner(
     }
 
     Ok(Preparation::Prepared(PreparedToolCall {
-        tool_call: tool_call.clone(),
+        // Carry the prepared arguments so streamed updates describe the call
+        // the tool actually ran, not the raw model arguments.
+        tool_call: prepared_tool_call,
         tool: Arc::clone(tool),
         args: validated_args,
     }))
@@ -127,23 +129,52 @@ pub(crate) async fn execute_prepared_tool_call(
     let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToolResult>();
     let update_tx_for_callback = update_tx.clone();
 
+    // A tool may clone `on_update` into a detached task that outlives its
+    // execute future. Close the emitter deterministically when the call
+    // settles instead of waiting forever for every sender to drop.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
     let tool_call_id = prepared.tool_call.id.clone();
     let tool_name = prepared.tool.name().to_string();
     let args = prepared.tool_call.arguments.clone();
     let sink = Arc::clone(emit);
     let signal_for_updates = signal.cloned().unwrap_or_default();
-    let emit_updates = tokio::spawn(async move {
-        while let Some(partial_result) = update_rx.recv().await {
-            sink(AgentEvent::ToolExecutionUpdate {
-                tool_call_id: tool_call_id.clone(),
-                tool_name: tool_name.clone(),
-                args: args.clone(),
-                partial_result,
-            })
-            .await?;
+    let mut emit_updates = tokio::spawn(async move {
+        let mut stop_rx = stop_rx;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => {
+                    // Flush updates already buffered before the call settled,
+                    // so a successful call emits exactly the same previews.
+                    while let Ok(partial_result) = update_rx.try_recv() {
+                        sink(AgentEvent::ToolExecutionUpdate {
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            args: args.clone(),
+                            partial_result,
+                        })
+                        .await?;
+                    }
+                    break;
+                }
+                maybe_update = update_rx.recv() => {
+                    let Some(partial_result) = maybe_update else { break };
+                    sink(AgentEvent::ToolExecutionUpdate {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        args: args.clone(),
+                        partial_result,
+                    })
+                    .await?;
+                }
+            }
         }
         Ok(())
     });
+    // Held outside the drain future: dropping a `race_with_abort` future must
+    // stop the emitter, not detach it (which could emit after tool_end).
+    let emitter_abort = emit_updates.abort_handle();
 
     let on_update: AgentToolUpdateCallback = {
         let accepting_updates = Arc::clone(&accepting_updates);
@@ -170,19 +201,22 @@ pub(crate) async fn execute_prepared_tool_call(
 
     accepting_updates.store(false, std::sync::atomic::Ordering::SeqCst);
     drop(update_tx);
+    let _ = stop_tx.send(());
 
     match execute_result {
         Ok(result) => {
-            match race_with_abort(
-                async {
-                    emit_updates.await.map_err(|error| {
-                        anyhow::anyhow!("Tool update emitter task failed: {error}")
-                    })
-                },
-                signal,
-            )
-            .await
-            {
+            // Borrow the handle rather than moving it: an abort during the
+            // drain then drops only the borrow, leaving us able to stop the
+            // emitter before the caller emits `tool_execution_end`.
+            let drain = async {
+                (&mut emit_updates)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Tool update emitter task failed: {error}"))
+            };
+            // Bind first: a `match` scrutinee temporary would keep the
+            // `&mut emit_updates` borrow alive across the arms.
+            let drain_result = race_with_abort(drain, signal).await;
+            match drain_result {
                 Ok(update_result) => {
                     if let Err(error) = update_result {
                         // Success path: a failing update emitter mirrors a
@@ -194,8 +228,12 @@ pub(crate) async fn execute_prepared_tool_call(
                     }
                 }
                 Err(error) => {
-                    let aborted = signal.is_some_and(AbortSignal::is_aborted);
-                    if !(aborted && is_abort_error(&error)) {
+                    if signal.is_some_and(AbortSignal::is_aborted) && is_abort_error(&error) {
+                        // The abort dropped the drain future but not the task;
+                        // abort it and join so no late update can escape.
+                        emitter_abort.abort();
+                        let _ = emit_updates.await;
+                    } else {
                         return ExecutedToolCallOutcome {
                             result: error_tool_result(signal, &error),
                             is_error: true,
@@ -211,16 +249,20 @@ pub(crate) async fn execute_prepared_tool_call(
         Err(error) => {
             // TS drains the pending update emissions on the error path,
             // swallowing every failure (`Promise.all(...).catch(() => undefined)`).
-            let _ = race_with_abort(
-                async {
-                    emit_updates
-                        .await
-                        .map_err(anyhow::Error::from)
-                        .and_then(|drained| drained)
-                },
-                signal,
-            )
-            .await;
+            let drain = async {
+                (&mut emit_updates)
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|drained| drained)
+            };
+            let drain_result = race_with_abort(drain, signal).await;
+            if let Err(drain_error) = drain_result {
+                if signal.is_some_and(AbortSignal::is_aborted) && is_abort_error(&drain_error) {
+                    emitter_abort.abort();
+                    let _ = emit_updates.await;
+                }
+                // Otherwise the drain failed; TS swallows every error here.
+            }
             ExecutedToolCallOutcome {
                 result: error_tool_result(signal, &error),
                 is_error: true,
@@ -230,7 +272,9 @@ pub(crate) async fn execute_prepared_tool_call(
 }
 
 fn error_tool_result(signal: Option<&AbortSignal>, error: &anyhow::Error) -> AgentToolResult {
-    if signal.is_some_and(AbortSignal::is_aborted) {
+    // Only an actual abort error becomes the generic TS abort message; a
+    // genuine tool failure that races with an abort must keep its own text.
+    if signal.is_some_and(AbortSignal::is_aborted) && is_abort_error(error) {
         AgentToolResult::error("Tool execution aborted")
     } else {
         AgentToolResult::error(format!("{error:#}"))
