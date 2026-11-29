@@ -505,6 +505,15 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 }
             }
             "response.output_item.done" => {
+                // Capture the slot's content index *before* retiring the slot.
+                // `current_slot` resolves only through `slots`, so reading the
+                // index after `remove` yields `None` and every arm below would
+                // silently skip the item's final content (text_end, signature,
+                // toolcall_end). Keep the value so the final content is emitted
+                // at the same index the deltas were streamed to.
+                let content_index = self
+                    .current_slot(output_index)
+                    .map(|slot| slot.content_index);
                 if let Some(index) = output_index {
                     self.slots.remove(&index);
                 }
@@ -513,9 +522,6 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .get("type")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                let content_index = self
-                    .current_slot(output_index)
-                    .map(|slot| slot.content_index);
                 match item_type {
                     "reasoning" => {
                         if let Some(content_index) = content_index {
@@ -950,5 +956,90 @@ fn map_responses_stop_reason(status: Option<&str>) -> StopReason {
         None | Some("completed" | "in_progress" | "queued") => StopReason::Stop,
         Some("incomplete") => StopReason::Length,
         Some(_) => StopReason::Error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event_stream::{initial_assistant_message, AssistantMessageEventStream};
+    use crate::types::{zero_model_cost, ModelInput};
+
+    fn responses_wire_model() -> Model {
+        Model {
+            id: "gpt-5.1".into(),
+            name: "gpt-5.1".into(),
+            api: "openai-responses".into(),
+            provider: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            reasoning: true,
+            thinking_level_map: None,
+            input: vec![ModelInput::Text],
+            cost: zero_model_cost(),
+            context_window: 400_000,
+            max_tokens: 128_000,
+            featured: None,
+            headers: None,
+            compat: None,
+        }
+    }
+
+    /// Real OpenAI/Azure wire shape: the terminal `output_item.done` event
+    /// carries `output_index` and the item's final `content`. The slot must
+    /// still be resolvable when that final content is emitted, otherwise the
+    /// `text_end` event is lost and the signature is never reconciled.
+    #[tokio::test]
+    async fn output_item_done_with_output_index_reconciles_final_text() {
+        let model = responses_wire_model();
+        let mut output = initial_assistant_message("openai-responses", "openai", &model.id);
+        let (writer, reader) = AssistantMessageEventStream::new();
+        let mut processor = ResponsesStreamProcessor::new(
+            &model,
+            &mut output,
+            &writer,
+            ResponsesStreamHooks::default(),
+        );
+
+        for event in [
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","content":[]}}),
+            json!({"type":"response.content_part.added","output_index":0,"part":{"type":"output_text","text":""}}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"hello"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","phase":"final_answer","content":[{"type":"output_text","text":"hello"}]}}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed"}}),
+        ] {
+            processor.handle_event(&event).expect("stream event");
+        }
+        processor.finish().expect("stream finish");
+        // `Done` is pushed by the caller, not the processor; closing the writer
+        // lets the reader drain the events the processor emitted, in order.
+        writer.end(None);
+
+        let events = reader.collect().await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AssistantMessageEvent::TextEnd { content_index: 0, content, .. }
+                    if content.as_str() == "hello"
+            )),
+            "final text must be emitted at index 0: {events:?}"
+        );
+        let delta_pos = events
+            .iter()
+            .position(|event| matches!(event, AssistantMessageEvent::TextDelta { .. }));
+        let end_pos = events
+            .iter()
+            .position(|event| matches!(event, AssistantMessageEvent::TextEnd { .. }));
+        assert!(
+            delta_pos.is_some_and(|delta| end_pos.is_some_and(|end| delta < end)),
+            "text_end must follow the deltas: {events:?}"
+        );
+
+        match output.content.first() {
+            Some(AssistantContent::Text(block)) => {
+                assert_eq!(block.text, "hello");
+                assert!(block.text_signature.is_some());
+            }
+            other => panic!("expected a text block, got {other:?}"),
+        }
     }
 }
