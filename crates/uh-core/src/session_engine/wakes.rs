@@ -101,6 +101,18 @@ impl SessionWakes {
         self.state().ipython_running = Some(probe);
     }
 
+    /// Withdraw a notice already delivered to the queue: the model saw the
+    /// handle through a `wait_for` barrier first.
+    pub fn withdraw_ipython_notice(&self, handle: &str) {
+        self.state().ipython_notices.retain(|row| {
+            row.details
+                .as_ref()
+                .and_then(|d| d.get("handle"))
+                .and_then(Value::as_str)
+                != Some(handle)
+        });
+    }
+
     /// Queue finish notices produced by the job registry.
     pub fn push_ipython_notices(&self, notices: Vec<uh_types::session::CustomMessage>) {
         if notices.is_empty() {
@@ -331,10 +343,15 @@ impl SessionEngine {
             }
             None => {}
         }
-        // Detached ipython completions are delivered immediately, before the
-        // batched bash notices: each is a distinct cell result the model asked
-        // for, not a stream of equivalent shell notifications.
-        if !state.ipython_notices.is_empty() {
+        // Delivery mode is fixed by job state: immediate when nothing else
+        // runs, otherwise batched like the bash notices.
+        let ipython_running = state.ipython_running.as_ref().is_some_and(|probe| probe());
+        let jobs_running = command_running || ipython_running;
+        if state
+            .ipython_notices
+            .first()
+            .is_some_and(|oldest| !jobs_running || now >= oldest.timestamp + NOTICE_BATCH_MS)
+        {
             return Some(Wake::IpythonDone(std::mem::take(
                 &mut state.ipython_notices,
             )));
@@ -377,8 +394,15 @@ impl SessionEngine {
             let give_up_at = limit_at.filter(|_| owed_wake_at.is_none());
             let deadline_ms = {
                 let state = self.wakes.state();
+                let ipython_deadline = state.ipython_notices.first().map(|oldest| {
+                    if self.background_work() {
+                        oldest.timestamp + NOTICE_BATCH_MS
+                    } else {
+                        now_ms()
+                    }
+                });
                 [
-                    state.ipython_notices.first().map(|_| now_ms()),
+                    ipython_deadline,
                     state.quota_resume_at_ms,
                     state.goal_wake_at_ms,
                     owed_wake_at,

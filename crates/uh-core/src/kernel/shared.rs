@@ -91,6 +91,8 @@ pub enum KernelChange {
     Bash,
     Cell,
     Restored,
+    /// A detached ipython job was registered, transitioned or killed.
+    IpythonJob,
 }
 
 /// Hears each [`KernelChange`]; called on the kernel's event path, so it

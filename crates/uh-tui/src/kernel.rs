@@ -122,9 +122,18 @@ pub struct Variable {
     of: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Job {
+    pub id: String,
+    pub status: String,
+    pub source_index: usize,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Kernel {
     pub commands: Vec<Command>,
+    pub jobs: Vec<Job>,
     pub variables: Vec<Variable>,
     /// When the panel first had something to show.
     pub opened: Option<f64>,
@@ -138,7 +147,7 @@ impl Kernel {
     /// Nothing to show: the panel is not drawn.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.variables.is_empty()
+        self.commands.is_empty() && self.jobs.is_empty() && self.variables.is_empty()
     }
 
     /// `_unharnessed/kernel/changed`: a list, again, each time it changes.
@@ -146,12 +155,31 @@ impl Kernel {
         if let Some(commands) = params.get("commands").and_then(Value::as_array) {
             self.set_commands(now, commands);
         }
+        if let Some(jobs) = params.get("jobs").and_then(Value::as_array) {
+            self.set_jobs(jobs);
+        }
         if let Some(variables) = params.get("variables").and_then(Value::as_array) {
             self.set_variables(now, variables);
         }
         if self.opened.is_none() && !self.is_empty() {
             self.opened = Some(now);
         }
+    }
+
+    fn set_jobs(&mut self, list: &[Value]) {
+        self.jobs = list
+            .iter()
+            .map(|row| {
+                let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or_default();
+                Job {
+                    id: text("id").to_string(),
+                    status: text("status").to_string(),
+                    source_index: row.get("sourceIndex").and_then(Value::as_u64).unwrap_or(0)
+                        as usize,
+                    duration_ms: row.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+                }
+            })
+            .collect();
     }
 
     fn set_commands(&mut self, now: f64, list: &[Value]) {

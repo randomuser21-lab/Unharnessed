@@ -2346,6 +2346,18 @@ fn panel_rows(kernel: &Kernel, ui: &Ui, inner: usize, now: f64) -> (Vec<Line>, V
             lines.push(Line::blank());
         }
     }
+    if !kernel.jobs.is_empty() {
+        lines.push(title("Background Python jobs"));
+        lines.push(Line::blank());
+        for job in &kernel.jobs {
+            let label = format!(
+                "{}  {}  #{}  {}ms",
+                job.id, job.status, job.source_index, job.duration_ms
+            );
+            lines.push(Line::of(glyphs(&label, Ink::faint(), 0)));
+        }
+        lines.push(Line::blank());
+    }
     if !kernel.variables.is_empty() {
         let count = kernel
             .variables

@@ -208,16 +208,7 @@ pub fn create_async_ipython_completion_message(
     notice: &super::ipython_jobs::JobNotice,
     timestamp: u64,
 ) -> uh_types::session::CustomMessage {
-    use super::ipython_jobs::JobState;
-
-    let status = match notice.outcome.state {
-        JobState::Ok => "ok",
-        JobState::Error => "error",
-        JobState::Aborted => "aborted",
-        JobState::Killed => "killed",
-        JobState::Lost => "lost",
-        _ => "unknown",
-    };
+    let status = notice.outcome.state.as_str();
     let content = format!(
         "[ipython-done {}] status={status}\n\n{}",
         notice.handle, notice.outcome.summary

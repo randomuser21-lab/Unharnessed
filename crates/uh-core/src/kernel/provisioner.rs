@@ -329,6 +329,20 @@ impl IpythonKernelProvisioner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = listener;
     }
 
+    /// Forward a non-kernel change (a detached ipython job) to the panel's
+    /// listener.
+    pub fn notify_change(&self, change: crate::kernel::shared::KernelChange) {
+        if let Some(listener) = self
+            .inner
+            .change_listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            listener(change);
+        }
+    }
+
     /// Result of reviving a prior session's namespace on the last kernel start.
     #[must_use]
     pub fn last_restore(&self) -> Option<RestoreResult> {
