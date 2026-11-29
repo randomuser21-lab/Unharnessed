@@ -14,6 +14,7 @@
 //!
 //! Keys are the file's dotted paths (`compaction.enabled`).
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -239,7 +240,8 @@ fn parse_set(params: &Value) -> Result<(&'static str, Option<Value>), String> {
 }
 
 /// Each entry must be a server the agent can read: an entry it cannot
-/// parse would be dropped without a word.
+/// parse would be dropped without a word. A non-object setting is refused
+/// outright, not read as an empty map of servers.
 fn check_mcp_servers(value: &Value) -> Result<Value, String> {
     let servers = value
         .as_object()
@@ -251,9 +253,7 @@ fn check_mcp_servers(value: &Value) -> Result<Value, String> {
             ));
         }
         match serde_json::from_value::<uh_core::mcp::McpServerConfig>(config.clone()) {
-            Ok(uh_core::mcp::McpServerConfig::Http { url, .. }) if url.trim().is_empty() => {
-                return Err(format!("MCP server {name}: the URL is empty"));
-            }
+            Ok(uh_core::mcp::McpServerConfig::Http { url, .. }) => check_mcp_url(name, &url)?,
             Ok(uh_core::mcp::McpServerConfig::Stdio { command, .. })
                 if command.trim().is_empty() =>
             {
@@ -264,6 +264,104 @@ fn check_mcp_servers(value: &Value) -> Result<Value, String> {
         }
     }
     Ok(value.clone())
+}
+
+/// The URL must be one the kernel's MCP transport will actually open:
+/// https, or plain http only to a loopback/private host. The kernel
+/// lowercases the scheme and host before it applies that rule (`_require_secure_url`
+/// in mcp_base.py), so classify the same way; the URL itself is stored as given.
+fn check_mcp_url(name: &str, url: &str) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err(format!("MCP server {name}: the URL is empty"));
+    }
+    let Some((raw_scheme, rest)) = url.split_once(':') else {
+        return Err(format!(
+            "MCP server {name}: MCP endpoint requires https:// (got no scheme)"
+        ));
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    let well_formed = scheme
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
+    if !well_formed {
+        return Err(format!(
+            "MCP server {name}: MCP endpoint requires https:// (got no scheme)"
+        ));
+    }
+    if scheme == "https" {
+        return Ok(());
+    }
+    if scheme != "http" {
+        return Err(format!(
+            "MCP server {name}: MCP endpoint requires https:// (got {scheme} scheme)"
+        ));
+    }
+    let host = url_host(rest).unwrap_or_default().to_ascii_lowercase();
+    if !allows_plaintext_http(&host) {
+        return Err(format!(
+            "MCP server {name}: MCP endpoint requires https:// (plain http is only allowed for loopback or private hosts)"
+        ));
+    }
+    Ok(())
+}
+
+/// The host of an absolute URL's authority, the way `urlsplit().hostname`
+/// sees it: userinfo, port and path/query/fragment are not part of it.
+fn url_host(rest: &str) -> Option<&str> {
+    let authority = rest
+        .trim_start_matches(['/', '\\'])
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(inside) = host_port.strip_prefix('[') {
+        return inside
+            .split_once(']')
+            .map(|(host, _)| host)
+            .filter(|host| !host.is_empty());
+    }
+    let host = host_port
+        .split_once(':')
+        .map_or(host_port, |(host, _)| host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether a bearer may travel in cleartext to `host`, mirroring the
+/// kernel's `_allows_plaintext_http`: loopback names and literal
+/// loopback/private/link-local/unspecified addresses. Hostnames that are not
+/// literal addresses stay https-only, as does anything global.
+fn allows_plaintext_http(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || matches!(host.as_str(), "127.0.0.1" | "::1")
+    {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            let [first, second, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (first == 100 && (64..=127).contains(&second)) // 100.64/10
+        }
+        Ok(IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4() {
+                return allows_plaintext_http(&v4.to_string());
+            }
+            v6.is_loopback()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+        }
+        Err(_) => false,
+    }
 }
 
 /// Each group needs a model and a text, or it would never reach a prompt.
@@ -380,4 +478,53 @@ fn invalid_params(id: &Value, details: &str) -> Value {
         "Invalid params",
         Some(&json!({ "details": details })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(servers: Value) -> Result<Value, String> {
+        check_mcp_servers(&servers)
+    }
+
+    /// A plain-http endpoint outside the local network is written by the
+    /// settings screen but refused by the kernel when a session opens.
+    #[test]
+    fn a_server_url_is_accepted_only_when_the_kernel_would_open_it() {
+        for url in [
+            "http://mcp.example/mcp",
+            "http://8.8.8.8/mcp",
+            "http://localhost.example.com/mcp",
+            "http://user:pw@mcp.example/mcp",
+        ] {
+            let error = check(json!({ "x": { "type": "http", "url": url } })).unwrap_err();
+            assert!(error.contains("requires https://"), "{url}: {error}");
+        }
+        // The scheme and host are classified the way the runtime classifies
+        // them (lowercased), and a valid URL is stored as given.
+        for url in [
+            "https://mcp.example/mcp",
+            "HTTPS://Example.COM/MCP",
+            "http://localhost:8080/mcp",
+            "HTTP://LOCALHOST:8080/MCP",
+            "http://127.0.0.1:8080/mcp",
+            "http://10.0.0.5/mcp",
+            "http://192.168.1.2/mcp",
+            "http://169.254.1.1/mcp",
+            "http://[::1]:8080/mcp",
+        ] {
+            let servers = json!({ "x": { "type": "http", "url": url } });
+            assert_eq!(check(servers.clone()).unwrap(), servers, "{url}");
+        }
+        // The refusals the settings screen already shows keep their details.
+        assert_eq!(
+            check(json!([])).unwrap_err(),
+            "mcpServers takes an object of servers"
+        );
+        assert_eq!(
+            check(json!({ "x": { "type": "http", "url": " " } })).unwrap_err(),
+            "MCP server x: the URL is empty"
+        );
+    }
 }
