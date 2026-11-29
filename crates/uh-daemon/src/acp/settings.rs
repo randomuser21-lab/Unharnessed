@@ -336,32 +336,51 @@ fn url_host(rest: &str) -> Option<&str> {
 /// literal addresses stay https-only, as does anything global.
 fn allows_plaintext_http(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || matches!(host.as_str(), "127.0.0.1" | "::1")
-    {
+    // The kernel checks the loopback NAMES exactly, not a suffix: accepting
+    // `foo.localhost` here would store a URL the kernel refuses to open.
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
         return true;
     }
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            let [first, second, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || (first == 100 && (64..=127).contains(&second)) // 100.64/10
-        }
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || python_private_v4(v4),
         Ok(IpAddr::V6(v6)) => {
             if let Some(v4) = v6.to_ipv4() {
                 return allows_plaintext_http(&v4.to_string());
             }
-            v6.is_loopback()
-                || v6.is_unicast_link_local()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+            v6.is_loopback() || python_private_v6(v6)
         }
         Err(_) => false,
     }
+}
+
+/// `ipaddress.ip_address(ip).is_private` on the kernel's Python 3.11, which
+/// is wider than `Ipv4Addr::is_private` (RFC1918 only) and narrower than a
+/// blanket "non-global" rule (it excludes CGNAT 100.64/10 and multicast).
+fn python_private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, d] = v4.octets();
+    let prefix = |bytes: &[u8]| v4.octets()[..bytes.len()] == bytes[..];
+    a == 0
+        || prefix(&[10])
+        || (a == 172 && (16..=31).contains(&b))
+        || prefix(&[192, 0, 0]) && d <= 7
+        || prefix(&[192, 0, 2])
+        || prefix(&[192, 168])
+        || (a == 198 && (18..=19).contains(&b))
+        || prefix(&[198, 51, 100])
+        || prefix(&[203, 0, 113])
+        || a >= 240
+        || (a == 169 && b == 254)
+        || (a == 127 && b == 0 && c == 0 && d == 1)
+}
+
+/// Python 3.11's IPv6 `is_private`: loopback, ULA fc00::/7, link-local
+/// fe80::/10, unspecified, and the documentation range 2001:db8::/32.
+fn python_private_v6(v6: std::net::Ipv6Addr) -> bool {
+    let s = v6.segments();
+    v6.is_unspecified()
+        || v6.is_unicast_link_local()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
 }
 
 /// Each group needs a model and a text, or it would never reach a prompt.
