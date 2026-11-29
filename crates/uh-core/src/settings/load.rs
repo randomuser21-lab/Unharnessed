@@ -16,6 +16,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "steeringMode",
     "followUpMode",
     "compaction",
+    "goal",
     "retry",
     "imageModel",
     "mcpServers",
