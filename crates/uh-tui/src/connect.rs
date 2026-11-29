@@ -313,8 +313,9 @@ impl Connect {
     }
 
     /// Where what is typed goes: the open form's key, what a sign-in asks,
-    /// else the filter.
-    pub fn field(&mut self, providers: &Providers) -> Option<&mut Draft> {
+    /// else the filter. Reading it changes nothing: a key that does not edit
+    /// must leave the chosen row and the scroll as they are.
+    pub fn target(&mut self, providers: &Providers) -> Option<&mut Draft> {
         if let Some(sign_in) = &providers.sign_in {
             return (sign_in.error.is_none() && asking(sign_in, self).is_some())
                 .then_some(&mut self.answer);
@@ -322,13 +323,23 @@ impl Connect {
         match &mut self.form {
             Some(form) if form.mode == Mode::Key => Some(&mut form.field),
             Some(_) => None,
-            // The rows are about to change: none of them is chosen, and they show from the first.
-            None => {
-                self.top.set(0);
-                self.chosen = None;
-                Some(&mut self.query)
-            }
+            None => Some(&mut self.query),
         }
+    }
+
+    /// The filter was edited, so the rows are about to change: none of them
+    /// is chosen, and they show from the first.
+    pub fn filtered(&mut self) {
+        self.top.set(0);
+        self.chosen = None;
+    }
+
+    /// Where what is typed goes, for an edit that actually changes it.
+    pub fn field(&mut self, providers: &Providers) -> Option<&mut Draft> {
+        if self.form.is_none() && providers.sign_in.is_none() {
+            self.filtered();
+        }
+        self.target(providers)
     }
 
     /// The arrows: the chosen row moves `by` rows through the list, or the

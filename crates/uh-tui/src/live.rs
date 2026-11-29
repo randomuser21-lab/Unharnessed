@@ -83,6 +83,10 @@ const SECRETS: [(&str, &str); 3] = [
 /// path of a file dropped on it, in pieces of 50 characters 5 ms apart.
 const RUN_GAP: Duration = Duration::from_millis(25);
 const RUN_MOST: Duration = Duration::from_millis(400);
+/// Past this, a clipboard read that still holds the flag is forgotten: the
+/// next paste starts a new one, even if its thread never answered. Longer
+/// than the tool's own wait so a timed-out read reports why first.
+const CLIP_STALE: Duration = Duration::from_secs(8);
 
 /// An image sent with a message.
 #[derive(Clone, Debug)]
@@ -228,6 +232,8 @@ struct Reading {
     /// The session's folder, listed.
     folder: bool,
     clipboard: bool,
+    /// When the clipboard read began, to forget one that never answered.
+    clip_at: Option<Instant>,
 }
 
 impl Session {
@@ -1016,12 +1022,22 @@ impl Session {
     /// `asked`: what was pasted, a file's name: the file joins it when the
     /// clipboard holds it, else the name is written.
     fn clip(&mut self, asked: Option<String>) {
-        if std::mem::replace(&mut self.reading.clipboard, true) {
+        // A reader that never answered must not swallow every later paste:
+        // forget it past the wait, and let this one try again.
+        let stale = (self.reading.clip_at).is_some_and(|at| at.elapsed() > CLIP_STALE);
+        if std::mem::replace(&mut self.reading.clipboard, true) && !stale {
             if let Some(text) = asked {
                 self.desk.paste(&text);
             }
             return;
         }
+        if stale {
+            self.desk.ui.said = Some((
+                self.now(),
+                "The clipboard read took too long; try pasting again.".to_string(),
+            ));
+        }
+        self.reading.clip_at = Some(Instant::now());
         let tell = self.tell.clone();
         std::thread::spawn(move || {
             let _ = tell.send(Came::Clip(clipboard::image(), asked));
@@ -1031,6 +1047,7 @@ impl Session {
     /// The clipboard was read.
     fn clipped(&mut self, read: Result<Clip, String>, asked: Option<String>) {
         self.reading.clipboard = false;
+        self.reading.clip_at = None;
         let shrinks = self.shrinks();
         let image = match (read, asked) {
             (Ok(Clip::File(path)), Some(text))
@@ -1214,13 +1231,25 @@ impl Session {
     }
 
     /// A new conversation, unless this one is: nothing was asked in it yet.
+    /// A switch to a saved conversation may be parked on the kernel its old
+    /// agent still holds: that conversation must not open after this one.
     fn new_chat(&mut self) {
+        let parked = self.next.is_some();
         let new = self.chat.turns.is_empty() && !self.chat.busy() && self.stage != Stage::Over;
-        if new {
+        if parked || !new {
+            // Also clears `next` and starts a fresh agent: in `Waiting` there
+            // is no agent to leave, so only clearing it would leave none.
+            self.turn_to(None);
+            if parked {
+                let now = self.now();
+                self.chat.told(
+                    now,
+                    "The conversation that was waiting was not opened: this is a new chat.",
+                );
+            }
+        } else {
             self.leave();
             (self.desk.ui.history, self.desk.ui.pick) = (None, None);
-        } else {
-            self.turn_to(None);
         }
     }
 
@@ -1534,8 +1563,14 @@ impl Session {
             KeyCode::PageUp => self.desk.scroll(-page),
             KeyCode::PageDown => self.desk.scroll(page),
             _ => {
-                if let Some(field) = connect.field(providers) {
-                    desk::edit(field, key, false);
+                // An unbound key edits nothing: it must not reset the view.
+                let filters = connect.form.is_none() && providers.sign_in.is_none();
+                if connect
+                    .target(providers)
+                    .is_some_and(|field| desk::edit(field, key, false))
+                    && filters
+                {
+                    connect.filtered();
                 }
             }
         }
