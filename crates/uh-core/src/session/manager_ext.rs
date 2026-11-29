@@ -27,19 +27,35 @@ impl SessionManager {
     pub fn has_user_content(&self) -> bool {
         // Direct borrowed scan of the entry slice (`retained_entries()` is
         // `&self.file_entries`): `get_entries()` cloned every row just to
-        // answer a presence question. Non-content rows (header, git/session
-        // state, unknown) never consume a prefix slot, exactly as the old
-        // filter-then-skip did, and the first content row that is not the
-        // next expected prefix row ends the scan as user content.
-        let mut prefix = 0usize;
+        // answer a presence question. Each of the three creation-prefix kinds
+        // is skipped independently, at most once and in any order (`seen[i]`),
+        // the way the old filter-then-skip did: non-content rows (header,
+        // git/session state, unknown) never consume a prefix slot, and a
+        // repeated kind or any other content row is user content.
+        let mut seen = [false; 3];
         for entry in self.retained_entries() {
             if !CONTENT_ENTRY_TYPES.contains(&entry_type(entry)) {
                 continue;
             }
-            match prefix {
-                0 if matches!(entry, FileEntry::ModelChange { .. }) => prefix = 1,
-                1 if matches!(entry, FileEntry::ThinkingLevelChange { .. }) => prefix = 2,
-                2 if matches!(entry, FileEntry::ServiceTierChange { .. }) => prefix = 3,
+            match entry {
+                FileEntry::ModelChange { .. } => {
+                    if seen[0] {
+                        return true;
+                    }
+                    seen[0] = true;
+                }
+                FileEntry::ThinkingLevelChange { .. } => {
+                    if seen[1] {
+                        return true;
+                    }
+                    seen[1] = true;
+                }
+                FileEntry::ServiceTierChange { .. } => {
+                    if seen[2] {
+                        return true;
+                    }
+                    seen[2] = true;
+                }
                 _ => return true,
             }
         }
