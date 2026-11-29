@@ -1,6 +1,7 @@
 //! Request plumbing: enqueue/execute state machine, signal enum, and failure
 //! description helpers.
 
+use super::host_requests::cap_cell_source;
 use super::{
     anyhow, lock, merge_signals, oneshot, AbortSignal, ActiveExecution, Arc, AsyncWriteExt,
     Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus, Instant,
@@ -205,7 +206,7 @@ impl ReplKernelManager {
         };
         let execution = Arc::new(ActiveExecution {
             request_id: request_id.clone(),
-            code: code.to_string(),
+            code: cap_cell_source(code),
             started,
             max_chars,
             namespace_code,
@@ -255,7 +256,7 @@ impl ReplKernelManager {
         }
 
         if !execution.opts.internal {
-            lock(&self.inner.guarded).last_cell_code = Some(code.to_string());
+            lock(&self.inner.guarded).last_cell_code = Some(cap_cell_source(code));
         }
 
         let mut line = match request.to_frame(&request_id) {

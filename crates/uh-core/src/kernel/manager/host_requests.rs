@@ -45,7 +45,11 @@ const MAX_CELL_SOURCE_CHARS: usize = 2 * 1024;
 /// passes verbatim; a longer one keeps the first `MAX_CELL_SOURCE_CHARS`
 /// characters and carries the truncation marker so the consumer knows the
 /// prefix is partial (TS repl-manager.ts:110-111's cap helper).
-fn cap_cell_source(code: &str) -> String {
+///
+/// Applied both when the source is retained (so a large cell is never held in
+/// full) and when it is attached. The cap is idempotent, so capping twice is
+/// byte-identical to capping once.
+pub(super) fn cap_cell_source(code: &str) -> String {
     if code.chars().count() <= MAX_CELL_SOURCE_CHARS {
         code.to_string()
     } else {
