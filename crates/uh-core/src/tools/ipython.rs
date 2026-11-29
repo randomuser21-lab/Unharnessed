@@ -629,10 +629,15 @@ class _UHProxy:
         return False
     def __getattr__(self, name):
         return getattr(_uh_real, name)
-async def _uh_cell(i, src_b64):
+async def _uh_cell(i, src_b64, proxy):
     src = base64.b64decode(src_b64).decode('utf-8')
     buf = io.StringIO()
     mark = _uh_buf.set(buf)
+    # A cell may rebind sys.stdout (e.g. `sys.stdout = open(path, 'w')`).
+    # Save what it saw and put our proxy back on exit, so sibling cells
+    # never lose their output to that file handle.
+    cell_stdout = sys.stdout
+    sys.stdout = proxy
     try:
         code = compile(src, '<cell-%d>' % i, 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
         value = eval(code, globals(), globals())
@@ -643,14 +648,16 @@ async def _uh_cell(i, src_b64):
         buf.write(traceback.format_exc())
         status = 'error'
     finally:
+        sys.stdout = cell_stdout
         _uh_buf.reset(mark)
     print('{token} ' + json.dumps({{'i': i, 'status': status, 'out': buf.getvalue()}}), file=_uh_real)
 async def _uh_main():
     cells = {sources}
     previous = sys.stdout
-    sys.stdout = _UHProxy()
+    proxy = _UHProxy()
+    sys.stdout = proxy
     try:
-        await asyncio.gather(*(_uh_cell(i, src) for i, src in enumerate(cells)))
+        await asyncio.gather(*(_uh_cell(i, src, proxy) for i, src in enumerate(cells)))
     finally:
         sys.stdout = previous
 await _uh_main()
@@ -658,25 +665,32 @@ await _uh_main()
     );
 
     let result = execute_ipython(options, &wrapper, signal, on_update).await?;
-    let stdout = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ToolContentBlock::Text { text } => Some(text.clone()),
-            ToolContentBlock::Image { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let details = result.details.clone().unwrap_or_default();
+    let stdout = details
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let prefix = format!("{token} ");
     let mut outcomes: HashMap<usize, (String, String)> = HashMap::new();
+    // Raw fd writes (os.write, C extensions, inherited subprocess handles)
+    // never carry a cell token. Surface them instead of silently dropping
+    // them, like the single-cell path does with `[background output ...]`.
+    let mut unattributed = String::new();
     for line in stdout.lines() {
         let Some(rest) = line.strip_prefix(&prefix) else {
+            unattributed.push_str(line);
+            unattributed.push('\n');
             continue;
         };
         let Ok(value) = serde_json::from_str::<Value>(rest) else {
+            unattributed.push_str(line);
+            unattributed.push('\n');
             continue;
         };
         let Some(index) = value.get("i").and_then(Value::as_u64) else {
+            unattributed.push_str(line);
+            unattributed.push('\n');
             continue;
         };
         let status = value
@@ -690,6 +704,18 @@ await _uh_main()
             .unwrap_or_default()
             .to_string();
         outcomes.insert(index as usize, (status, body));
+    }
+    if let Some(stderr) = details.get("stderr").and_then(Value::as_str) {
+        unattributed.push_str(stderr);
+        if !stderr.ends_with('\n') {
+            unattributed.push('\n');
+        }
+    }
+    if let Some(background) = details.get("backgroundOutput").and_then(Value::as_str) {
+        unattributed.push_str(background);
+        if !background.ends_with('\n') {
+            unattributed.push('\n');
+        }
     }
 
     let total_sources = unique_cells.len() + duplicates.len();
@@ -749,13 +775,20 @@ await _uh_main()
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let text = if prefix_text.is_empty() {
+    let mut text = if prefix_text.is_empty() {
         body_text
     } else {
         prefix_text.push_str("\n\n");
         prefix_text.push_str(&body_text);
         prefix_text
     };
+    if !unattributed.is_empty() {
+        let _ = write!(
+            text,
+            "{}[background output (unattributed)]\n{unattributed}",
+            if text.is_empty() { "" } else { "\n\n" }
+        );
+    }
     let mut content = vec![ToolContentBlock::text(text)];
     content.extend(
         result
@@ -1313,9 +1346,11 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     }
                 }
 
-                // Independent cells run concurrently inside the one shared
-                // REPL, so variables and bash handles remain visible.
-                if !background && unique.len() > 1 {
+                // Every synchronous batch (including several copies of the
+                // same source) runs inside the ONE shared REPL. Isolated child
+                // kernels are only for detached background work: a lone unique
+                // cell with duplicates still writes to the parent namespace.
+                if !background {
                     let waited = if wait_for.is_empty() {
                         Vec::new()
                     } else {
