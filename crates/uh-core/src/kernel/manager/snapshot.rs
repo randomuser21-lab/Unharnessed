@@ -144,6 +144,67 @@ impl Inner {
         }
     }
 
+    /// Capture the namespace to explicit paths, bypassing the freshness memo.
+    ///
+    /// Unlike [`Self::capture_snapshot`] this is strict: a stopped kernel, a
+    /// failed request or a missing `done` payload is an error rather than
+    /// `None`. Used to seed isolated child kernels for parallel cells, where a
+    /// stale or missing namespace would silently change what the cell sees.
+    pub(crate) async fn force_capture_snapshot(
+        self: &Arc<Self>,
+        path: &std::path::Path,
+        manifest_path: &std::path::Path,
+        execution_timeout_ms: u64,
+    ) -> anyhow::Result<SnapshotResult> {
+        if !self.is_running_state() {
+            anyhow::bail!("cannot capture namespace: kernel is not running");
+        }
+        let cfg = crate::kernel::shared::KernelSnapshotConfig {
+            path: path.to_path_buf(),
+            manifest_path: manifest_path.to_path_buf(),
+            max_bytes: Some(DEFAULT_SNAPSHOT_MAX_BYTES),
+            max_variable_bytes: Some(DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+            debounce_ms: None,
+        };
+        let request = Request::Snapshot {
+            path: cfg.path.to_string_lossy().to_string(),
+            manifest_path: cfg.manifest_path.to_string_lossy().to_string(),
+            max_bytes: cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES),
+            max_variable_bytes: cfg
+                .max_variable_bytes
+                .unwrap_or(DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+            prune_oversized: false,
+        };
+        let result = self
+            .enqueue_request(
+                request,
+                "",
+                ExecuteOptions {
+                    internal: true,
+                    ..ExecuteOptions::default()
+                },
+                Some(execution_timeout_ms),
+            )
+            .await?;
+        if result.result.status != ExecuteStatus::Ok {
+            anyhow::bail!(
+                "state snapshot failed: {}",
+                describe_failure(&result.result)
+            );
+        }
+        let fields = result
+            .done_fields
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("state snapshot failed: no done fields"))?;
+        Ok(SnapshotResult {
+            saved: as_string_array(fields, "saved"),
+            skipped: as_reason_array(fields, "skipped"),
+            pruned: None,
+            bytes: fields.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            path: cfg.path,
+        })
+    }
+
     fn is_running_state(&self) -> bool {
         lock(&self.guarded).state == KernelState::Running
     }

@@ -15,6 +15,7 @@ use crate::kernel::provisioner::{
     IpythonKernelProvisioner as KernelProvisioner, IpythonKernelProvisionerOptions,
 };
 use crate::kernel::shared::HostRequestHandlers;
+use crate::kernel::state_snapshot::SnapshotResult;
 use crate::session::manager::SessionManager;
 use crate::skills::{get_python_skill_runtime_info, Skill};
 use crate::tools::ipython::{
@@ -148,6 +149,22 @@ impl IpythonKernelProvisioner for KernelProvisioner {
         let this = self.clone();
         Box::pin(async move {
             this.kill();
+        })
+    }
+
+    fn force_capture(
+        &self,
+        dir: std::path::PathBuf,
+        timeout_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<SnapshotResult>> + Send>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let manager = this.ensure(None, None).await?;
+            let path = crate::kernel::state_snapshot::snapshot_path_in(&dir);
+            let manifest = crate::kernel::state_snapshot::manifest_path_in(&dir);
+            manager
+                .force_capture_snapshot(&path, &manifest, timeout_ms)
+                .await
         })
     }
 }

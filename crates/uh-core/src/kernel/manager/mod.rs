@@ -847,6 +847,20 @@ impl ReplKernelManager {
         self.capture_snapshot(None, false).await
     }
 
+    /// Strict snapshot to explicit paths for isolated child kernels.
+    ///
+    /// Bypasses the freshness memo and returns an error instead of `None`, so a
+    /// parallel batch never seeds children from a stale or missing namespace.
+    pub async fn force_capture_snapshot(
+        &self,
+        path: &std::path::Path,
+        manifest_path: &std::path::Path,
+        timeout_ms: u64,
+    ) -> anyhow::Result<SnapshotResult> {
+        self.force_capture_snapshot_checked(path, manifest_path, timeout_ms)
+            .await
+    }
+
     /// Persist the namespace, then remove variables above the per-variable cap.
     pub async fn prune_oversized_variables(&self) -> Option<SnapshotResult> {
         self.capture_snapshot(Some(SNAPSHOT_EXECUTION_TIMEOUT_MS), true)

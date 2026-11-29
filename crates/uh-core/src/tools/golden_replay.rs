@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::kernel::state_snapshot::SnapshotResult;
 use crate::tools::code_preview::preview_bash_command;
 use crate::tools::code_preview_python::preview_ipython_code;
 use crate::tools::ipython::{
@@ -153,6 +154,15 @@ impl IpythonKernelProvisioner for MockProvisioner {
     fn kill(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         self.kill_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::ready(()))
+    }
+
+    fn force_capture(
+        &self,
+        _dir: std::path::PathBuf,
+        _timeout_ms: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<SnapshotResult>> + Send>>
+    {
+        Box::pin(std::future::ready(Ok(SnapshotResult::default())))
     }
 }
 

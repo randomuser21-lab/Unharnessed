@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::kernel::state_snapshot::SnapshotResult;
 use crate::tools::tool_definition::{
     AbortSignal, ExecutionMode, OnUpdate, ToolContentBlock, ToolDefinition, ToolExecutionResult,
     ToolUpdate,
@@ -134,6 +135,7 @@ pub trait KernelExecutor: Send + Sync {
 pub type BootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
 type EnsureFuture = Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>;
+type CaptureFuture = Pin<Box<dyn Future<Output = anyhow::Result<SnapshotResult>> + Send>>;
 
 /// Owns the lazy create+start+bootstrap of one session's Python kernel
 /// (TS: `IpythonKernelProvisioner`).
@@ -154,6 +156,10 @@ pub trait IpythonKernelProvisioner: Send + Sync {
 
     /// Kill the kernel immediately, losing all in-memory state.
     fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Strictly capture the current namespace into `dir` so an isolated child
+    /// kernel can be seeded from it. Fails instead of returning stale state.
+    fn force_capture(&self, dir: std::path::PathBuf, timeout_ms: u64) -> CaptureFuture;
 }
 
 // ---------------------------------------------------------------------------
