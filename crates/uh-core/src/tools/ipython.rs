@@ -16,6 +16,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::kernel::cancellation::AbortSignal as KernelAbortSignal;
@@ -354,7 +356,7 @@ pub fn ipython_tool_schema() -> serde_json::Value {
 }
 
 pub fn ipython_tool_description() -> &'static str {
-    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run at once in isolated kernels, so unrelated reads, searches, builds or checks finish together. They see the current REPL variables, so reading state is fine. Only variables they CREATE are private to each cell: do NOT put dependent steps in the same batch; when a later step needs an earlier result, use `wait_for` or a separate call. A single cell runs in the persistent REPL and keeps its state. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches even one cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
+    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run concurrently as asyncio tasks in the SAME persistent REPL, so they share variables and bash handles; unrelated reads, searches, builds or checks finish together. For a value another cell needs, `await` for it or use a separate call. A single cell runs normally in the REPL. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches cells into isolated kernels and returns [bg:n] handles immediately; their output arrives later in [ipython-done] notices. `wait_for: [\"bg:n\"]` waits for such handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
 }
 
 /// Normalize legacy `{"code": "..."}` calls to the array form before validation.
@@ -566,6 +568,188 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
 
 fn status_text(state: JobState) -> &'static str {
     state.as_str()
+}
+
+/// Run independent cells concurrently inside the ONE persistent kernel.
+///
+/// The cells are wrapped into a single request that starts each source as an
+/// asyncio task in the shared `__main__` namespace. A context-local stdout
+/// proxy attributes every chunk to its cell, so the model sees separate
+/// `[n]` blocks without losing shared state. CPU-bound cells still contend on
+/// the GIL; I/O and `bash()` handles genuinely overlap.
+#[allow(clippy::too_many_arguments)]
+async fn execute_shared_concurrent_cells(
+    options: &IpythonToolOptions,
+    unique_cells: Vec<(usize, String)>,
+    duplicates: Vec<(usize, usize)>,
+    waited: Vec<(String, JobOutcome)>,
+    signal: Option<crate::tools::tool_definition::AbortSignal>,
+    on_update: Option<OnUpdate>,
+) -> anyhow::Result<ToolExecutionResult> {
+    let token = format!("UH{}", uuid::Uuid::new_v4().simple());
+    let encoded = unique_cells
+        .iter()
+        .map(|(_, code)| BASE64.encode(code.as_bytes()))
+        .collect::<Vec<_>>();
+    let sources = serde_json::to_string(&encoded)?;
+    let wrapper = format!(
+        r"import asyncio, ast, base64, contextvars, io, json, sys, traceback
+_uh_buf = contextvars.ContextVar('uh_buf_{token}', default=None)
+_uh_real = sys.stdout
+class _UHProxy:
+    def write(self, s):
+        b = _uh_buf.get()
+        if b is not None:
+            b.write(s)
+        return len(s)
+    def flush(self):
+        pass
+    def isatty(self):
+        return False
+    def __getattr__(self, name):
+        return getattr(_uh_real, name)
+async def _uh_cell(i, src_b64):
+    src = base64.b64decode(src_b64).decode('utf-8')
+    buf = io.StringIO()
+    mark = _uh_buf.set(buf)
+    try:
+        code = compile(src, '<cell-%d>' % i, 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        value = eval(code, globals(), globals())
+        if asyncio.iscoroutine(value):
+            await value
+        status = 'ok'
+    except BaseException:
+        buf.write(traceback.format_exc())
+        status = 'error'
+    finally:
+        _uh_buf.reset(mark)
+    print('{token} ' + json.dumps({{'i': i, 'status': status, 'out': buf.getvalue()}}), file=_uh_real)
+async def _uh_main():
+    cells = {sources}
+    previous = sys.stdout
+    sys.stdout = _UHProxy()
+    try:
+        await asyncio.gather(*(_uh_cell(i, src) for i, src in enumerate(cells)))
+    finally:
+        sys.stdout = previous
+await _uh_main()
+"
+    );
+
+    let result = execute_ipython(options, &wrapper, signal, on_update).await?;
+    let stdout = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ToolContentBlock::Text { text } => Some(text.clone()),
+            ToolContentBlock::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prefix = format!("{token} ");
+    let mut outcomes: HashMap<usize, (String, String)> = HashMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(rest) else {
+            continue;
+        };
+        let Some(index) = value.get("i").and_then(Value::as_u64) else {
+            continue;
+        };
+        let status = value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("ok")
+            .to_string();
+        let body = value
+            .get("out")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        outcomes.insert(index as usize, (status, body));
+    }
+
+    let total_sources = unique_cells.len() + duplicates.len();
+    let mut duplicate_of: HashMap<usize, usize> = duplicates.into_iter().collect();
+    let mut prefix_text = waited
+        .iter()
+        .map(|(handle, outcome)| {
+            format!(
+                "[{handle}] status={}\n{}",
+                status_text(outcome.state),
+                outcome.summary
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let mut blocks: Vec<ToolContentBlock> = Vec::new();
+    let mut cells_details = Vec::new();
+    let mut any_error = false;
+    for index in 0..total_sources {
+        let source_index = index + 1;
+        if let Some(first) = duplicate_of.remove(&source_index) {
+            cells_details.push(json!({
+                "sourceIndex": source_index,
+                "status": "skipped",
+                "duplicateOf": first,
+            }));
+            blocks.push(ToolContentBlock::text(format!(
+                "[{source_index}] status=skipped (doublon de [{first}], ignoré — effets de bord non rejoués)"
+            )));
+            continue;
+        }
+        let (status, body) = outcomes
+            .remove(&index)
+            .unwrap_or_else(|| ("error".to_string(), "cell produced no result".to_string()));
+        any_error |= status == "error";
+        let fence = fence_for(&body);
+        let block = if body.is_empty() {
+            format!("[{source_index}] status={status}")
+        } else {
+            format!("[{source_index}] status={status}\n{fence}\n{body}\n{fence}")
+        };
+        blocks.push(ToolContentBlock::text(block));
+        cells_details.push(json!({
+            "sourceIndex": source_index,
+            "executionIndex": index,
+            "status": status,
+        }));
+    }
+    any_error |= result.is_error;
+
+    let body_text = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ToolContentBlock::Text { text } => Some(text.clone()),
+            ToolContentBlock::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let text = if prefix_text.is_empty() {
+        body_text
+    } else {
+        prefix_text.push_str("\n\n");
+        prefix_text.push_str(&body_text);
+        prefix_text
+    };
+    let mut content = vec![ToolContentBlock::text(text)];
+    content.extend(
+        result
+            .content
+            .into_iter()
+            .filter(|block| matches!(block, ToolContentBlock::Image { .. })),
+    );
+    Ok(ToolExecutionResult {
+        content,
+        details: Some(json!({
+            "status": if any_error { "error" } else { "ok" },
+            "cells": cells_details,
+        })),
+        is_error: any_error,
+    })
 }
 
 /// Execute a batch of cells in isolated child kernels.
@@ -1108,6 +1292,34 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     }
                 }
 
+                // Independent cells run concurrently inside the one shared
+                // REPL, so variables and bash handles remain visible.
+                if !background && unique.len() > 1 {
+                    let waited = if wait_for.is_empty() {
+                        Vec::new()
+                    } else {
+                        options
+                            .jobs
+                            .wait_for(
+                                &wait_for,
+                                signal
+                                    .as_ref()
+                                    .map(|token| KernelAbortSignal::from_token(token.clone())),
+                                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+                            )
+                            .await
+                            .map_err(|error| anyhow::anyhow!(error))?
+                            .into_iter()
+                            .zip(wait_for)
+                            .map(|(outcome, handle)| (handle, outcome))
+                            .collect::<Vec<(String, JobOutcome)>>()
+                    };
+                    return execute_shared_concurrent_cells(
+                        &options, unique, duplicates, waited, signal, on_update,
+                    )
+                    .await;
+                }
+
                 execute_isolated_batch(
                     &options, unique, duplicates, background, wait_for, signal, on_update,
                 )
@@ -1120,7 +1332,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         label: "ipython".to_string(),
         description: ipython_tool_description().to_string(),
         prompt_snippet:
-            "ipython - Python REPL; `code[]` runs independent cells in parallel; background and wait_for for detached work".to_string(),
+            "ipython - shared Python REPL; `code[]` runs independent cells concurrently in one namespace; background and wait_for for detached work".to_string(),
         // The kernel is single-threaded; calls must not run in parallel.
         execution_mode: Some(ExecutionMode::Sequential),
         parameters: ipython_tool_schema(),
