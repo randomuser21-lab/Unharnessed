@@ -153,10 +153,12 @@ async fn mcp_gating(
         .clone()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(server, config)| {
-            serde_json::from_value(config)
-                .ok()
-                .map(|parsed| (server, parsed))
+        .filter_map(|(server, config)| match serde_json::from_value(config) {
+            Ok(parsed) => Some((server, parsed)),
+            Err(error) => {
+                tracing::warn!("ignoring invalid MCP server config \"{server}\": {error}");
+                None
+            }
         })
         .collect::<std::collections::HashMap<String, crate::mcp::McpServerConfig>>();
     // The MCP manager snapshots auth with a blocking lock; run it off the

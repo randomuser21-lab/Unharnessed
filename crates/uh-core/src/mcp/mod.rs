@@ -331,9 +331,15 @@ impl McpManager {
                         .unwrap_or_default()
                         .into_iter()
                         .filter_map(|(server, config)| {
-                            serde_json::from_value::<McpServerConfig>(config)
-                                .ok()
-                                .map(|parsed| (server, parsed))
+                            match serde_json::from_value::<McpServerConfig>(config) {
+                                Ok(parsed) => Some((server, parsed)),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "ignoring invalid MCP server config \"{server}\": {error}"
+                                    );
+                                    None
+                                }
+                            }
                         })
                         .collect(),
                 )
