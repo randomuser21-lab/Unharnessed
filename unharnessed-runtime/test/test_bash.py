@@ -412,6 +412,12 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bad.ok)
         self.assertTrue(bad.failed)
 
+    async def test_result_output_is_callable_and_result_awaitable(self):
+        result = await asyncio.wait_for(bash("printf dual"), timeout=5)
+        self.assertIs(await result, result)
+        self.assertEqual(result.output, "dual")
+        self.assertEqual(result.output(), "dual")
+
     def test_buffer_tail_retention_is_exact(self):
         buffer = bash_module._BoundedBuffer()
         buffer.write(b"x" * bash_module._HEAD_CAP)
