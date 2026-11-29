@@ -14,12 +14,26 @@
 //! Historical cache locations (beside the agent files, and the
 //! intermediate `catalog/` directory) stay readable so an upgrade never
 //! costs a cold fetch.
+//!
+//! Parsed snapshots are cached per agent dir (keyed by the primary cache
+//! path) together with the identity of every candidate file at the time of
+//! parsing. An unchanged identity is a fast path that neither reads nor
+//! parses the file; any change — including an atomic rename-in by the fetch
+//! lane — invalidates the entry and forces a fresh read. A corrupt or
+//! foreign file is cached as `None`, so the caller falls straight to the
+//! bundled asset just as it did before the cache existed.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use serde::Deserialize;
 
-use super::catalog_schema::{parse_plugins_catalog, PluginsCatalog};
+use super::catalog_schema::{parse_plugins_catalog, CatalogCounts, McpServiceEntry, PluginsCatalog};
 use uh_models::cache::PUBLIC_SCOPE;
 use uh_models::fetch::MCP_SERVICE_CATALOG_URL;
 
@@ -42,6 +56,48 @@ struct SnapshotEnvelope {
     payload: serde_json::Value,
 }
 
+/// The catalog document shape (the private
+/// `catalog_schema::CatalogFileEnvelope`, mirrored here with the same public
+/// field types and `deny_unknown_fields`). Deserializing it straight from
+/// the already-decoded snapshot `payload` removes the `Value -> Vec<u8> ->
+/// Value` round trip the disk-cache read used to pay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogPayload {
+    version: u8,
+    counts: CatalogCounts,
+    entries: Vec<McpServiceEntry>,
+}
+
+/// Parse an already-decoded catalog payload with the same whole-file
+/// fail-closed validation as `catalog_schema::parse_plugins_catalog`:
+/// supported version, every entry valid, unique ids, sorted by server id.
+/// Only the acceptance decision matters to the snapshot reader (it returns
+/// `Option`, not the parser's human-readable error), so no error text is
+/// produced here.
+fn parse_plugins_catalog_value(value: serde_json::Value) -> Option<PluginsCatalog> {
+    let envelope: CatalogPayload = serde_json::from_value(value).ok()?;
+    if envelope.version != 1 && envelope.version != 2 {
+        return None;
+    }
+    let mut entries = envelope.entries;
+    for entry in &entries {
+        entry.validate().ok()?;
+    }
+    let mut seen = HashSet::new();
+    for entry in &entries {
+        if !seen.insert(entry.server.clone()) {
+            return None;
+        }
+    }
+    entries.sort_by(|a, b| a.server.cmp(&b.server));
+    Some(PluginsCatalog {
+        version: envelope.version,
+        counts: envelope.counts,
+        entries,
+    })
+}
+
 /// The validated catalog inside one snapshot file, when the file is a
 /// well-formed snapshot of THIS catalog: the url and scope must match and
 /// the payload must parse as a plugins catalog. Any age serves
@@ -54,8 +110,52 @@ fn snapshot_catalog(bytes: &[u8]) -> Option<PluginsCatalog> {
     {
         return None;
     }
-    let payload = serde_json::to_vec(&envelope.payload).ok()?;
-    parse_plugins_catalog(&payload).ok()
+    parse_plugins_catalog_value(envelope.payload)
+}
+
+/// File identity used for cache invalidation: device + inode catch an
+/// atomic rename-in of a fresh snapshot, while length + mtime catch an
+/// in-place rewrite. `None` means the candidate file was absent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    mtime: SystemTime,
+    #[cfg(unix)]
+    ctime: SystemTime,
+}
+
+impl FileIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+            #[cfg(unix)]
+            ctime: UNIX_EPOCH + Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32),
+        }
+    }
+}
+
+/// One process-global slot per agent dir's primary cache path. `identities`
+/// are the identities of ALL candidates (in `cache_candidates` order) at
+/// the moment `catalog` was parsed; a `None` catalog means none of them
+/// validated. Keeping every candidate's identity — not just the primary's —
+/// makes a change to a historical file fail closed too.
+struct CachedCatalog {
+    identities: Vec<Option<FileIdentity>>,
+    catalog: Option<PluginsCatalog>,
+}
+
+fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CachedCatalog>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// The cache file candidates in TS order: the primary path inside the
@@ -70,6 +170,20 @@ fn cache_candidates(agent_dir: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Read and parse the first usable candidate. An unusable candidate falls
+/// through to the next one, mirroring TS `CatalogCache.get`.
+fn read_candidates_and_parse(candidates: &[PathBuf]) -> Option<PluginsCatalog> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some(catalog) = snapshot_catalog(&bytes) {
+                return Some(catalog);
+            }
+            // An unusable candidate falls through to the next one.
+        }
+    }
+    None
+}
+
 /// Read the best available remote snapshot (the validated disk cache, then
 /// the bundled asset). Every parse error yields `None` — the caller
 /// resolves no catalog services and never surfaces the error into a
@@ -82,16 +196,35 @@ pub fn remote_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
 /// dir, then the historical locations. The packaged bundle is deliberately
 /// NOT part of this read — the cache alone answers whether the fetch
 /// lane's truth is on disk.
+///
+/// Cheap identity checks guard the expensive read/parse. A hit with an
+/// unchanged identity returns the cached parse; a miss (first read, or an
+/// out-of-band change to any candidate) re-reads and replaces the slot,
+/// caching `None` when nothing validates so the bundled fallback still
+/// applies without a repeated parse.
 fn cache_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
-    for path in cache_candidates(agent_dir) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Some(catalog) = snapshot_catalog(&bytes) {
-                return Some(catalog);
-            }
-            // An unusable candidate falls through to the next one.
+    let candidates = cache_candidates(agent_dir);
+    let primary = candidates[0].clone();
+    let identities: Vec<Option<FileIdentity>> = candidates
+        .iter()
+        .map(|path| std::fs::metadata(path).ok().as_ref().map(FileIdentity::of))
+        .collect();
+
+    let mut cache = catalog_cache().lock().unwrap();
+    if let Some(hit) = cache.get(&primary) {
+        if hit.identities == identities {
+            return hit.catalog.clone();
         }
     }
-    None
+    let catalog = read_candidates_and_parse(&candidates);
+    cache.insert(
+        primary,
+        CachedCatalog {
+            identities,
+            catalog: catalog.clone(),
+        },
+    );
+    catalog
 }
 
 /// The packaged bundled snapshot (`UNHARNESSED_PACKAGE_DIR` override included): the
@@ -257,5 +390,96 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.server == "primary-only"));
+    }
+
+    /// Pure parser parity: the decoded-Value path used by the disk cache
+    /// accepts exactly the payloads the byte path (fetch lane / bundled
+    /// asset) accepts. The failures enumerated here are the real fixture,
+    /// an unsupported version, a duplicate id, a broken entry, an unknown
+    /// envelope key, and a non-object document.
+    #[test]
+    fn value_parser_matches_byte_parser() {
+        let fixture = include_str!("../../tests/fixtures/mcp/plugins-catalog.v2.json");
+        let from_bytes = parse_plugins_catalog(fixture.as_bytes()).expect("fixture parses");
+        let value: serde_json::Value = serde_json::from_str(fixture).expect("fixture is JSON");
+        let from_value = parse_plugins_catalog_value(value.clone()).expect("value parses");
+        assert_eq!(from_value.version, from_bytes.version);
+        assert_eq!(from_value.counts.total, from_bytes.counts.total);
+        assert_eq!(from_value.entries, from_bytes.entries);
+
+        let bad_payloads = [
+            serde_json::json!({ "version": 3, "counts": {}, "entries": [] }),
+            serde_json::json!({ "version": 2, "counts": {}, "entries": [
+                cache_only_entry(), cache_only_entry()
+            ] }),
+            serde_json::json!({ "version": 2, "counts": {}, "entries": [{ "server": "nope" }] }),
+            serde_json::json!({ "version": 2, "counts": {}, "entries": [], "surprise": 1 }),
+            serde_json::json!("not an object"),
+        ];
+        for payload in bad_payloads {
+            let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+            assert_eq!(
+                parse_plugins_catalog(&bytes).is_ok(),
+                parse_plugins_catalog_value(payload).is_some(),
+                "byte path and decoded-Value path must agree"
+            );
+        }
+    }
+
+    /// A rewrite (or atomic rename-in) changes the file identity, so a
+    /// cached parse can never survive an out-of-band write.
+    #[test]
+    fn identity_changes_on_rewrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(PLUGINS_CACHE_FILE);
+        std::fs::write(&file, b"first").expect("write");
+        let first = FileIdentity::of(&std::fs::metadata(&file).expect("metadata"));
+        std::fs::write(&file, b"a considerably longer second snapshot").expect("rewrite");
+        let second = FileIdentity::of(&std::fs::metadata(&file).expect("metadata"));
+        assert_ne!(first, second, "a rewritten file must invalidate the cache");
+    }
+
+    /// End-to-end cache behavior on the real `cache_plugins_snapshot` path:
+    /// a stable file hits the cached parse, an out-of-band rewrite replaces
+    /// it with the new truth, and a corrupt rewrite fails closed instead of
+    /// serving the stale entry.
+    #[test]
+    fn cached_snapshot_tracks_out_of_band_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        let path = agent.join(PLUGINS_CACHE_FILE);
+
+        std::fs::write(
+            &path,
+            snapshot_file(&serde_json::json!([cache_only_entry()])),
+        )
+        .expect("write first snapshot");
+        let first = cache_plugins_snapshot(&agent).expect("first snapshot serves");
+        let cached = cache_plugins_snapshot(&agent).expect("cached snapshot serves");
+        assert_eq!(first.entries, cached.entries);
+
+        // Two entries make the rewrite unmistakably different in length (and
+        // therefore identity), even on coarse-mtime filesystems.
+        let rewritten = snapshot_file(&serde_json::json!([
+            cache_only_entry(),
+            {
+                "server": "rewritten", "service": "rewritten", "label": "Rewritten",
+                "url": "https://rewritten.example/mcp", "aliases": [],
+                "transport": { "type": "http", "url": "https://rewritten.example/mcp" },
+                "auth": { "strategy": "oauth", "clientRegistration": "dynamic" },
+                "setup": { "status": "ready" },
+                "verification": { "status": "unverified" },
+                "legacyBuiltin": false, "provenance": [{ "source": "prime" }]
+            }
+        ]));
+        std::fs::write(&path, rewritten).expect("rewrite snapshot out of band");
+        let fresh = cache_plugins_snapshot(&agent).expect("rewritten snapshot serves");
+        assert!(fresh.entries.iter().any(|entry| entry.server == "rewritten"));
+        assert_eq!(fresh.entries.len(), 2);
+
+        // A corrupt rewrite must not surface the previous value.
+        std::fs::write(&path, b"not json").expect("corrupt snapshot out of band");
+        assert!(cache_plugins_snapshot(&agent).is_none());
     }
 }
