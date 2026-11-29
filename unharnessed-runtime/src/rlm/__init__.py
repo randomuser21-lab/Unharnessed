@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .bash import BashHandle, BashResult, bash
+from .bash import BashHandle, BashResult, bash, gather
 
 
 def _parse_host_reply(request_type: str, reply: dict[str, Any]) -> dict[str, Any]:
@@ -69,6 +69,7 @@ __all__ = [
     "NotEnabled",
     "bash",
     "emit",
+    "gather",
     "host_request",
     "rlm",
 ]

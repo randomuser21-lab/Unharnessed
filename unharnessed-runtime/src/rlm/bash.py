@@ -208,6 +208,14 @@ class BashResult:
     output: str
     duration: float
 
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0
+
+    @property
+    def failed(self) -> bool:
+        return not self.ok
+
 
 @dataclass(frozen=True)
 class _ActivityEntry:
@@ -346,6 +354,15 @@ class _BoundedBuffer:
             self._tail_size = 0
             self._dropped = 0
             return text
+
+
+async def gather(*handles: BashHandle) -> list[BashResult]:
+    """Await several ``bash()`` handles; results come back in the same order.
+
+    The handles are started by ``bash()`` on call, so they already overlap;
+    this helper only waits for all of them and keeps the result order stable.
+    """
+    return list(await asyncio.gather(*handles))
 
 
 class BashHandle:
@@ -571,6 +588,23 @@ class BashHandle:
         self._released = True
         self._note_result_consumed()
         return self._result if self._done.is_set() else None
+
+    @property
+    def ok(self) -> bool | None:
+        """Whether the command succeeded: None while it is still running."""
+        if self._killed:
+            return False
+        if self._result is not None:
+            return self._result.exit_code == 0
+        if self._status_known.is_set() and self._status is not None:
+            return self._status == 0
+        return None
+
+    @property
+    def failed(self) -> bool | None:
+        """Opposite of .ok, with None meaning 'still running'."""
+        ok = self.ok
+        return None if ok is None else not ok
 
     def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
         # A command that already ended keeps its notice: only leftovers die here.
