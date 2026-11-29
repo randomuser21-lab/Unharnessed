@@ -17,11 +17,11 @@ use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk
 use crate::providers::openai_completions::errors::{openai_http_error, openrouter_raw_metadata};
 use crate::providers::openai_completions::get_compat_cache_control;
 use crate::providers::openai_completions::params::{build_headers, build_params};
+use crate::providers::openai_completions::service_tier::apply_service_tier_pricing;
 use crate::providers::openai_completions::{
     encode_reasoning_details, get_compat, resolve_cache_retention, OpenAICompletionsOptions,
     REASONING_FIELDS,
 };
-use crate::providers::openai_responses_hooks::apply_service_tier_pricing;
 use crate::types::{
     done_reason, error_reason, AssistantContent, AssistantMessage, CacheRetention, Context, Model,
     StopReason, TextContent, ThinkingContent, ToolCall, Usage,
@@ -597,7 +597,6 @@ async fn run_stream(
         signal: base_options.signal.clone(),
         timeout_ms: base_options.timeout_ms,
         connection: crate::utils_inner::stream_failure::ConnectionErrorProfile::Sdk,
-        transport: crate::utils_inner::http::Transport::Http1,
     })
     .await?;
 

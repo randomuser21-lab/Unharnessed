@@ -86,26 +86,19 @@ pub fn unregister_api_providers(source_id: &str) {
 /// Register the built-in providers (explicit Rust equivalent of the TS
 /// side-effect import in `stream.ts` / `register-builtins.ts`).
 ///
+/// Only OpenAI-compatible completions is built in. Any other `api` in the
+/// model catalog resolves to no provider and surfaces a clear error through
+/// [`crate::stream::stream`] rather than panicking.
+///
 /// # Panics
 ///
 /// Panics if the registry `RwLock` is poisoned (a thread panicked while
 /// holding it).
 pub fn register_builtin_api_providers() {
     let mut registry = registry().write().unwrap();
-    // Providers are registered here as they are ported; each entry mirrors the
-    // corresponding import in `providers/register-builtins.ts`.
-    let builtins: Vec<Arc<dyn Provider>> = vec![
-        Arc::new(crate::providers::anthropic::AnthropicMessagesProvider),
-        Arc::new(crate::providers::openai_completions::OpenAICompletionsProvider),
-        Arc::new(crate::providers::openai_responses::OpenAIResponsesProvider),
-        Arc::new(crate::providers::azure_openai_responses::AzureOpenAIResponsesProvider),
-        Arc::new(crate::providers::google::GoogleGenerativeAiProvider),
-        Arc::new(crate::providers::google_vertex::GoogleVertexProvider),
-        Arc::new(crate::providers::google_antigravity::GoogleAntigravityProvider),
-        Arc::new(crate::providers::mistral::MistralConversationsProvider),
-        Arc::new(crate::providers::bedrock::BedrockConverseStreamProvider),
-        Arc::new(crate::providers::openai_codex_responses::OpenAICodexResponsesProvider),
-    ];
+    let builtins: Vec<Arc<dyn Provider>> = vec![Arc::new(
+        crate::providers::openai_completions::OpenAICompletionsProvider,
+    )];
     for provider in builtins {
         registry.insert(
             provider.api().to_string(),

@@ -17,11 +17,9 @@
 //! and `result_large_err` are allowed crate-wide rather than boxing payloads.
 #![allow(clippy::large_enum_variant, clippy::result_large_err)]
 
-pub mod client_versions;
 pub mod env_api_keys;
 pub mod models;
 pub mod models_generated;
-pub mod oauth;
 pub mod registry;
 pub mod types;
 
@@ -31,17 +29,6 @@ mod stream;
 
 pub use event_stream::{AssistantMessageEventExt, AssistantMessageEventStream};
 pub use providers::faux;
-
-/// Codex WebSocket session debugging and cleanup surface
-/// (`getOpenAICodexWebSocketDebugStats`,
-/// `resetOpenAICodexWebSocketDebugStats`,
-/// `closeOpenAICodexWebSocketSessions` in the TS reference).
-pub mod codex_debug {
-    pub use crate::providers::openai_codex_responses::session::{
-        close_websocket_sessions, get_debug_stats as get_websocket_debug_stats,
-        reset_debug_stats as reset_websocket_debug_stats, WebSocketDebugStats,
-    };
-}
 pub use providers::simple_options::{compaction_output_reserve, default_request_max_tokens};
 pub use registry::Provider;
 pub use stream::{complete, complete_simple, stream, stream_simple};

@@ -16,12 +16,10 @@ use crate::utils::stream_failure::{
 };
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static H2_ALPN_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-/// The HTTP/1.1 client every provider shares (the transport all TS SDK
-/// clients but bedrock's default `NodeHttp2Handler` speak). Pinned with
-/// `http1_only()` so that enabling the reqwest `http2` feature (bedrock)
-/// cannot change the transport of any other provider.
+/// The HTTP/1.1 client every provider shares. Pinned with `http1_only()`:
+/// OpenAI-compatible providers speak HTTP/1.1 and must not change transport
+/// when the `http2` reqwest feature is enabled for error classification.
 fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -30,29 +28,6 @@ fn client() -> &'static reqwest::Client {
             .build()
             .expect("reqwest client")
     })
-}
-
-/// The TLS-ALPN client for bedrock https endpoints: HTTP/2 preferred
-/// (ALPN-negotiated), like the TS default transport. Cleartext bedrock
-/// endpoints do not go through reqwest at all — the bedrock provider
-/// drives h2c prior-knowledge HTTP/2 directly there (see
-/// `providers/bedrock/h2.rs`).
-fn h2_alpn_client() -> &'static reqwest::Client {
-    H2_ALPN_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .build()
-            .expect("reqwest h2 client")
-    })
-}
-
-/// The wire transport a request is issued with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Transport {
-    /// HTTP/1.1 (the default; all providers but bedrock https).
-    Http1,
-    /// HTTP/2 preferred over TLS ALPN (bedrock https endpoints).
-    H2Alpn,
 }
 
 /// An opened HTTP response: status, headers, and the byte stream.
@@ -142,34 +117,7 @@ impl HttpResponse {
         out
     }
 
-    /// Read the next raw byte chunk from the body (None at end of stream).
-    pub async fn next_bytes(&mut self) -> Result<Option<Vec<u8>>, ProviderError> {
-        if self
-            .signal
-            .as_ref()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
-            return Err(ProviderError::Aborted);
-        }
-        let signal = self.signal.clone();
-        let chunk = match signal {
-            Some(signal) => {
-                let next = self.body.chunk();
-                tokio::select! {
-                    () = signal.cancelled() => return Err(ProviderError::Aborted),
-                    result = next => result,
-                }
-            }
-            None => self.body.chunk().await,
-        };
-        match chunk {
-            Ok(Some(bytes)) => Ok(Some(bytes.to_vec())),
-            Ok(None) => Ok(None),
-            Err(error) => Err(self.body_error(&error)),
-        }
-    }
-
-    /// Classify a body-read failure. The AWS bedrock http2 profile surfaces
+    /// Classify a body-read failure. The AWS http2 profile surfaces
     /// the TS transport's mid-stream failure texts (the event-stream reader
     /// fails, so the AWS SDK appends its deserialization hint); every other
     /// provider keeps the generic body-read error.
@@ -215,25 +163,6 @@ pub struct RequestOptions {
     /// and error codes the TS binary surfaces per SDK); the openai/anthropic
     /// `Sdk` default covers the Stainless-generated SDK family.
     pub connection: ConnectionErrorProfile,
-    /// The wire transport (HTTP/1.1 by default; bedrock https requests use
-    /// ALPN-negotiated HTTP/2).
-    pub transport: Transport,
-}
-
-impl RequestOptions {
-    /// Request options with the openai/anthropic `Sdk` connection profile.
-    pub fn new(method: reqwest::Method, url: String) -> Self {
-        Self {
-            method,
-            url,
-            headers: Vec::new(),
-            body: None,
-            signal: None,
-            timeout_ms: None,
-            connection: ConnectionErrorProfile::Sdk,
-            transport: Transport::Http1,
-        }
-    }
 }
 
 /// Issue a request and return the response with a streaming body. No retries:
@@ -248,11 +177,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         return Err(ProviderError::Aborted);
     }
 
-    let client = match request.transport {
-        Transport::Http1 => client(),
-        Transport::H2Alpn => h2_alpn_client(),
-    };
-    let mut builder = client.request(request.method, &request.url);
+    let mut builder = client().request(request.method, &request.url);
     for (name, value) in &request.headers {
         builder = builder.header(name, value);
     }
@@ -331,31 +256,4 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         utf8_pending: Vec::new(),
         connection: request.connection,
     })
-}
-
-/// JSON POST helper used by non-streaming calls (OAuth token refresh, catalogs).
-#[allow(dead_code)] // token refresh/catalog fetches for upcoming providers
-pub async fn post_json(
-    url: &str,
-    headers: Vec<(String, String)>,
-    body: serde_json::Value,
-    signal: Option<CancellationToken>,
-) -> Result<(u16, serde_json::Value), ProviderError> {
-    let mut response = send(RequestOptions {
-        headers,
-        body: Some(body.to_string()),
-        signal,
-        timeout_ms: Some(30_000),
-        ..RequestOptions::new(reqwest::Method::POST, url.to_string())
-    })
-    .await?;
-    let status = response.status;
-    let text = response.read_all_text().await?;
-    let parsed = if text.trim().is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_str(&text)
-            .map_err(|error| ProviderError::Message(format!("Invalid JSON response: {error}")))?
-    };
-    Ok((status, parsed))
 }
