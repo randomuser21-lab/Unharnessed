@@ -817,8 +817,8 @@ async fn execute_isolated_batch(
     std::fs::create_dir_all(&seed)
         .map_err(|error| anyhow::anyhow!("cannot create seed dir: {error}"))?;
     tokio::time::timeout(
-        Duration::from_secs(5),
-        options.provisioner.force_capture(seed.clone(), 5_000),
+        Duration::from_secs(15),
+        options.provisioner.force_capture(seed.clone(), 15_000),
     )
     .await
     .map_err(|_| anyhow::anyhow!("namespace capture timed out"))?
