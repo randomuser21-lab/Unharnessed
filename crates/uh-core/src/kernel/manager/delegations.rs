@@ -41,6 +41,17 @@ impl ReplKernelManager {
         self.inner.capture_snapshot(timeout, prune).await
     }
 
+    pub(crate) async fn force_capture_snapshot_checked(
+        &self,
+        path: &std::path::Path,
+        manifest_path: &std::path::Path,
+        timeout_ms: u64,
+    ) -> anyhow::Result<SnapshotResult> {
+        self.inner
+            .force_capture_snapshot(path, manifest_path, timeout_ms)
+            .await
+    }
+
     pub(crate) async fn perform_restore(&self, protocol_repair: bool) -> Option<RestoreResult> {
         self.inner.perform_restore(protocol_repair).await
     }
