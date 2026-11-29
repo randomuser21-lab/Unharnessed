@@ -313,7 +313,7 @@ struct SessionEntry {
 /// the loop (the `Result` return keeps the stdio entry points uniform).
 pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     let (tx, mut rx) = producer::frame_channel();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(frame) = rx.recv().await {
             let Ok(mut line) = serde_json::to_string(&frame) else {
@@ -431,6 +431,16 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         mode.release_session_lease().await;
     }
     drop(tx);
+    // A teardown that timed out leaves the turn detached: it still owns a
+    // `FrameSink` clone, so the writer's `recv()` never sees channel close.
+    // Bound the final drain by the same deadline and abort the writer rather
+    // than hanging process exit forever on a stuck producer.
+    if tokio::time::timeout(TEARDOWN_TIMEOUT, &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
     let _ = writer.await;
     Ok(0)
 }
@@ -1027,11 +1037,17 @@ async fn handle_session_close(
             .await;
         return;
     };
+    // Keep a fence handle and the turn's join handle outside the bounded
+    // teardown. When its future times out it is dropped, detaching the turn
+    // (and dropping the entry) before `close_producer()` runs. Without the
+    // handles below a replacement `session/new` would be admitted over an
+    // unfenced producer and a stale lease — two writers on one file.
+    let producer = Arc::clone(entry.session.producer());
+    let mut prompt_task = entry.prompt_task.take();
     // Teardown is bounded like the process-exit teardown: a turn whose
     // settlement never finishes (e.g. a stalled config refresh) must not
-    // park the stdin read loop and hide EOF forever. The prompt itself
-    // stays a detached task and keeps running; only this close's wait has
-    // a deadline.
+    // park the stdin read loop and hide EOF forever. Only this close's
+    // wait has a deadline.
     let settled = tokio::time::timeout(TEARDOWN_TIMEOUT, async {
         entry.session.abort_auto_compaction();
         entry.session.agent().abort();
@@ -1040,7 +1056,7 @@ async fn handle_session_close(
         // The cancelled prompt resolves before the close response: the
         // turn task is awaited first and its frames already sit in the
         // write queue.
-        if let Some(task) = entry.prompt_task.take() {
+        if let Some(task) = prompt_task.as_mut() {
             let _ = task.await;
         }
         // The refresh listener goes away with the session (no later agent
@@ -1063,13 +1079,21 @@ async fn handle_session_close(
     })
     .await
     .is_ok();
-    // The last write is flushed and the session fenced: give up the file
-    // while this connection is still open, so another process can resume
-    // it without waiting for this ACP client to exit. A timed-out teardown
-    // leaves the release to the dead-owner reclaim, like exit teardown.
-    if settled {
-        mode.release_session_lease().await;
+    if !settled {
+        // The turn never settled: stop the detached task so it cannot keep
+        // writing the session file, then fence its producer. Do both before
+        // the lease is given up so a replacement can only start after the
+        // old writer is gone.
+        if let Some(task) = prompt_task {
+            task.abort();
+        }
+        producer.close().await;
     }
+    // The session is fenced on both paths. Give up the file while this
+    // connection is still open, so another process can resume it and a
+    // replacement session here can take the lease back with a fresh,
+    // checked acquisition instead of inheriting a stale hold.
+    mode.release_session_lease().await;
     // Always answer: a stalled turn must not leave the client (or the
     // read loop waiting on this handler) hanging on `session/close`.
     let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;

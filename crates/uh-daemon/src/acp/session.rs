@@ -4,11 +4,11 @@
 //! One ACP connection drives one session. A second `session/new` is refused
 //! rather than silently sharing conversation state, cwd, and queues.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use uh_agent::agent::{Agent, Subscription};
 use uh_agent::stream::AssistantMessageEvent;
 use uh_agent::types::{AgentEvent, AgentMessage, Message};
@@ -34,7 +34,28 @@ pub struct AcpSession {
     producer: Arc<UpdateProducer>,
     subscription: Mutex<Option<Subscription>>,
     agent: Arc<Agent>,
-    cancel_requested: AtomicBool,
+    cancel_requested: Arc<AtomicBool>,
+    /// Bumped by every `session/cancel` alongside `cancel_requested`.
+    /// Admission reads the epoch before it claims a turn and again after: a
+    /// cancel landing in between is consumed by admission instead of being
+    /// lost into a turn that was already admitted (and answered twice).
+    cancel_epoch: AtomicU64,
+    /// Notifies bounded settle waits (config refreshes) that a cancel or
+    /// close landed, so the cancelled response need not wait for slow work.
+    cancel_signal: Arc<watch::Sender<u64>>,
+    /// Serializes the engine subscription's publication with a turn's
+    /// terminal frames. A handler that starts after the terminal frame
+    /// observes the sealed turn and publishes nothing, so no late
+    /// `session/update` can follow the response that resolved it.
+    publish_gate: Arc<Mutex<()>>,
+    /// Sealed at settlement and unsealed at admission: the turn-scoped
+    /// fence that survives a cancel even while the connection itself stays
+    /// open for the next prompt.
+    turn_sealed: Arc<AtomicBool>,
+    /// Monotonic claim for the one live prompt slot. The turn task carries
+    /// the generation it was admitted with; a late settlement cannot clear
+    /// a newer prompt's slot (or poke its wakes).
+    turn_generation: AtomicU64,
     /// The autonomous run state (`/autonomous` flags and commands mutate it).
     pub autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
     /// The autonomous continuation policy (shell gates in the session cwd).
@@ -81,6 +102,9 @@ impl AcpSession {
         let goal_budget_crossed = Arc::new(AtomicBool::new(false));
         let usage = UsageReporter::new(engine.clone(), model, producer.clone());
         let steers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let publish_gate = Arc::new(Mutex::new(()));
+        let cancel_requested = Arc::new(AtomicBool::new(false));
+        let turn_sealed = Arc::new(AtomicBool::new(false));
         let subscription = subscribe_engine_events(
             &engine,
             producer.clone(),
@@ -91,6 +115,9 @@ impl AcpSession {
             goal_budget_crossed.clone(),
             usage.clone(),
             steers.clone(),
+            publish_gate.clone(),
+            cancel_requested.clone(),
+            turn_sealed.clone(),
         )
         .await;
         AcpSession {
@@ -98,7 +125,12 @@ impl AcpSession {
             producer,
             subscription: Mutex::new(Some(subscription)),
             agent: engine.session.agent().clone(),
-            cancel_requested: AtomicBool::new(false),
+            cancel_requested,
+            cancel_epoch: AtomicU64::new(0),
+            cancel_signal: Arc::new(watch::Sender::new(0)),
+            publish_gate,
+            turn_sealed,
+            turn_generation: AtomicU64::new(0),
             autonomous,
             autonomous_driver,
             engine,
@@ -152,13 +184,67 @@ impl AcpSession {
         self.cancel_requested.load(Ordering::SeqCst)
     }
 
+    /// The epoch a cancel-free admission would claim. Compared again after
+    /// the turn id is allocated so a cancel during admission cannot slip
+    /// between the check and the claim.
+    pub(super) fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::SeqCst)
+    }
+
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        // Wake any settle path parked on a slow config refresh. The counter
+        // is monotonic: a receiver subscribed before this notification still
+        // sees a change, and clearing the flag later never rewinds it.
+        self.cancel_signal.send_modify(|seen| *seen += 1);
+    }
+
+    /// A receiver notified by `session/cancel`, for `tokio::select!` around
+    /// waits that must have a cancel escape.
+    pub(super) fn cancel_watcher(&self) -> watch::Receiver<u64> {
+        self.cancel_signal.subscribe()
     }
 
     /// The cancelled turn has settled: the next prompt or wake runs.
     pub fn clear_cancel(&self) {
         self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Publication gate shared with the engine subscription. Settlement
+    /// holds it while emitting its terminal frames; the subscription holds
+    /// it while mapping and publishing each event.
+    pub(super) fn publish_gate(&self) -> &Arc<Mutex<()>> {
+        &self.publish_gate
+    }
+
+    /// Fence turn-scoped updates: the subscription drops events published
+    /// after the terminal frame until the next turn is admitted.
+    pub(super) fn seal_turn(&self) {
+        self.turn_sealed.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn unseal_turn(&self) {
+        self.turn_sealed.store(false, Ordering::SeqCst);
+    }
+
+    /// Claim the one prompt slot for this turn. The generation is carried
+    /// through settlement so a stale task can only clear its own slot.
+    pub(super) fn next_turn_generation(&self) -> u64 {
+        self.turn_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) fn turn_generation(&self) -> u64 {
+        self.turn_generation.load(Ordering::SeqCst)
+    }
+
+    /// Stop real work for a cancel that landed before a run was registered
+    /// (the notification's `abort()` is a no-op then): abort the active run,
+    /// any arm compaction, and every queued follow-up.
+    pub(super) fn abort_turn(&self) {
+        self.abort_auto_compaction();
+        self.agent.abort();
+        self.agent.clear_all_queues();
     }
 
     /// Consume the goal-budget crossing the latest turn's usage armed
@@ -257,6 +343,9 @@ async fn subscribe_engine_events(
     goal_budget_crossed: Arc<AtomicBool>,
     usage: Arc<UsageReporter>,
     steers: Arc<std::sync::Mutex<Vec<i64>>>,
+    publish_gate: Arc<Mutex<()>>,
+    cancel_requested: Arc<AtomicBool>,
+    turn_sealed: Arc<AtomicBool>,
 ) -> Subscription {
     let agent = engine.session.agent().clone();
     let goal_driver = engine.goal_driver.clone();
@@ -273,7 +362,19 @@ async fn subscribe_engine_events(
             let goal_budget_crossed = goal_budget_crossed.clone();
             let usage = usage.clone();
             let steers = steers.clone();
+            let publish_gate = publish_gate.clone();
+            let cancel_requested = cancel_requested.clone();
+            let turn_sealed = turn_sealed.clone();
             Box::pin(async move {
+                // Hold the publication gate for the whole handler. Settlement
+                // takes the same gate before emitting its terminal frame, so
+                // an event queued behind the agent's `event_lock` either
+                // publishes before that frame or is dropped here --- never
+                // after the response that resolved the turn.
+                let _gate = publish_gate.lock().await;
+                if turn_sealed.load(Ordering::SeqCst) || cancel_requested.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 // A user row that starts an agent run resets the overflow
                 // recovery machine (TS `startsAgentRun` at
                 // `message_start`): the stale attempt state from the

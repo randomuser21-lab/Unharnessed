@@ -29,6 +29,11 @@ use super::stop_reason_response;
 use super::types::{AcpSessionUpdate, PromptParams};
 use super::{events, jsonrpc, producer, AcpModeState, AcpStopReason, ConnectionState};
 
+/// Upper bound on the settle path's wait for fire-and-forget config refreshes.
+/// A refresh that never finishes cannot park a detached turn (or its close)
+/// forever; a cancel escapes the wait earlier through `cancel_watcher`.
+const SETTLE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The `_meta.autonomous` accounting for a completion update: shared with
 /// the daemon-attached settlement (meta.rs).
 fn autonomous_meta(status: &AgentAutonomousStatus) -> UnharnessedAutonomousMeta {
@@ -114,12 +119,25 @@ async fn admit_session_prompt(
         return true;
     }
     let session = entry.session.clone();
+    // Claim the turn against the cancel epoch under this lock. A cancel that
+    // lands while `begin_prompt` takes the producer's lock is seen by the
+    // second read, so admission and cancel cannot both answer this prompt.
+    // A cancel after the claim is owned by the turn itself (see the check
+    // before `prompt_with_images`).
+    let epoch = session.cancel_epoch();
+    let generation = session.next_turn_generation();
+    session.unseal_turn();
     let turn_id = session.producer().begin_prompt().await;
-    if session.cancel_requested() {
-        // This prompt was admitted after a cancellation started; it is
-        // dropped by the cancel, so report the protocol stop reason instead
-        // of a request error.
+    if session.cancel_requested() || session.cancel_epoch() != epoch {
+        // A cancel raced the previous turn's settlement and reached an idle
+        // session. Consume it here with the same slot bookkeeping as a
+        // settlement: leaving it set would answer the next real turn
+        // `cancelled` without running it (a second answer for one cancel).
+        session.seal_turn();
         session.producer().finish_prompt(turn_id).await;
+        session.drop_steers();
+        session.clear_cancel();
+        session.poke_wakes();
         let _ = tx.send(jsonrpc::response(
             id,
             &stop_reason_response(AcpStopReason::Cancelled),
@@ -157,6 +175,7 @@ async fn admit_session_prompt(
         },
         params.session_id.clone(),
         turn_id,
+        generation,
         session,
         state.clone(),
         mode.clone(),
@@ -245,13 +264,27 @@ pub(super) async fn start_wake_turn(
     if closing || entry.prompt_task.is_some() || entry.session.cancel_requested() {
         return Err(wake);
     }
+    let epoch = entry.session.cancel_epoch();
+    let generation = entry.session.next_turn_generation();
+    entry.session.unseal_turn();
     let turn_id = entry.session.producer().begin_prompt().await;
+    if entry.session.cancel_requested() || entry.session.cancel_epoch() != epoch {
+        // A cancel landed during admission: drop the wake without running
+        // it and consume the flag so it cannot cancel a later prompt.
+        entry.session.seal_turn();
+        entry.session.producer().finish_prompt(turn_id).await;
+        entry.session.drop_steers();
+        entry.session.clear_cancel();
+        entry.session.poke_wakes();
+        return Err(wake);
+    }
     // The slot is set under the same lock the turn's settlement takes to
     // clear it, so a quick turn can never leave a finished task behind.
     entry.prompt_task = Some(tokio::spawn(run_prompt_turn(
         TurnStart::Wake(wake),
         entry.session.id.clone(),
         turn_id,
+        generation,
         entry.session.clone(),
         state.clone(),
         mode.clone(),
@@ -329,6 +362,7 @@ async fn run_prompt_turn(
     start: TurnStart,
     session_id: String,
     turn_id: u64,
+    generation: u64,
     session: Arc<AcpSession>,
     state: Arc<Mutex<ConnectionState>>,
     mode: AcpModeState,
@@ -394,6 +428,62 @@ async fn run_prompt_turn(
             session.run_pre_turn_compaction(&mode).await;
         }
     }
+    // A cancel that landed while compaction ran has already aborted any
+    // active run, but the model turn has not started yet. Do not admit it:
+    // otherwise the agent would stream and persist a full turn after the
+    // client was told it was cancelled.
+    if session.cancel_requested() {
+        let prompt_id = match &start {
+            TurnStart::Prompt { id, .. } => Some(id.clone()),
+            TurnStart::Wake(_) => None,
+        };
+        cancelled_before_start(
+            &state,
+            &session,
+            prompt_id.as_ref(),
+            &session_id,
+            turn_id,
+            generation,
+            &mode.config_refresh_pending,
+            tx,
+        )
+        .await;
+        return;
+    }
+    // Narrow window guard: a cancel can land after the check above but
+    // before the admission call registers the agent run. The notification's
+    // `abort()` finds no run then, so watch the cancel signal here and abort
+    // as soon as the run appears. Without this the agent completes (and the
+    // engine persists) a full model turn after the client was cancelled.
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_guard = {
+        let session = session.clone();
+        let mut cancelled = session.cancel_watcher();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut done_rx => return,
+                    changed = cancelled.changed() => {
+                        if changed.is_err() || !session.cancel_requested() {
+                            continue;
+                        }
+                        // The run may still be registering; wait for it
+                        // (bounded by the admission call's completion).
+                        loop {
+                            if session.agent().is_streaming().await {
+                                session.abort_turn();
+                                return;
+                            }
+                            tokio::select! {
+                                _ = &mut done_rx => return,
+                                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
     let (id, admission) = match start {
         TurnStart::Prompt { id, prompt } => {
             let admission = mode
@@ -420,6 +510,32 @@ async fn run_prompt_turn(
         }
         TurnStart::Wake(wake) => (None, admit_wake(&mode, wake).await),
     };
+    let _ = done_tx.send(());
+    cancel_guard.abort();
+
+    // A cancel that landed while `prompt_with_images` was admitting can no
+    // longer be stopped by the notification's `abort()` (the run may have
+    // registered after it fired). Catch it here: drop the admitted outcome,
+    // clear any queued follow-up, and settle as cancelled. This is the check
+    // that keeps a cancel from streaming/persisting a whole model turn.
+    if session.cancel_requested() {
+        if matches!(&admission, Ok(PromptOutcome::Prompt)) {
+            session.abort_turn();
+            mode.engine.session.agent().wait_for_idle().await;
+        }
+        cancelled_before_start(
+            &state,
+            &session,
+            id.as_ref(),
+            &session_id,
+            turn_id,
+            generation,
+            &mode.config_refresh_pending,
+            tx,
+        )
+        .await;
+        return;
+    }
 
     // The settled-turn outcome: the failure text (a failed turn errors the
     // request), the autonomous stop, and whether the turn ran at all.
@@ -444,6 +560,7 @@ async fn run_prompt_turn(
                         id.as_ref(),
                         &session_id,
                         turn_id,
+                        generation,
                         &mode.config_refresh_pending,
                         tx,
                     )
@@ -465,7 +582,7 @@ async fn run_prompt_turn(
                     if let Some(id) = &id {
                         let _ = tx.send(internal_error(id, &format!("{error:#}"))).await;
                     }
-                    clear_prompt_slot(&state, &session_id).await;
+                    clear_prompt_slot(&state, &session, &session_id, generation).await;
                     return;
                 }
             }
@@ -480,6 +597,7 @@ async fn run_prompt_turn(
                 id.as_ref(),
                 &session_id,
                 turn_id,
+                generation,
                 &mode.config_refresh_pending,
                 tx,
             )
@@ -500,7 +618,7 @@ async fn run_prompt_turn(
             if let Some(id) = &id {
                 let _ = tx.send(internal_error(id, &format!("{error:#}"))).await;
             }
-            clear_prompt_slot(&state, &session_id).await;
+            clear_prompt_slot(&state, &session, &session_id, generation).await;
             return;
         }
     }
@@ -702,6 +820,7 @@ async fn run_prompt_turn(
         id.as_ref(),
         &session_id,
         turn_id,
+        generation,
         &mode.config_refresh_pending,
         turn_failure,
         autonomous_stop,
@@ -712,12 +831,14 @@ async fn run_prompt_turn(
 
 /// A stop that landed before the turn got going (the admission saw the
 /// aborted agent): the turn is cancelled, not failed.
+#[allow(clippy::too_many_arguments)]
 async fn cancelled_before_start(
     state: &Arc<Mutex<ConnectionState>>,
     session: &Arc<AcpSession>,
     id: Option<&Value>,
     session_id: &str,
     turn_id: u64,
+    generation: u64,
     config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     tx: producer::FrameSink,
 ) {
@@ -727,6 +848,7 @@ async fn cancelled_before_start(
         id,
         session_id,
         turn_id,
+        generation,
         config_refresh_pending,
         None,
         None,
@@ -904,6 +1026,7 @@ async fn settle_turn(
     id: Option<&Value>,
     session_id: &str,
     turn_id: u64,
+    generation: u64,
     config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     turn_failure: Option<String>,
     autonomous_stop: Option<(
@@ -915,14 +1038,31 @@ async fn settle_turn(
     // The agent_end picker refresh is fire-and-forget. Wait for every
     // refresh the run spawned before the turn's boundary/completion: a
     // refresh landing after terminal quiescence would put a
-    // `config_option_update` after the turn's terminal frame. Counting the
-    // tasks (rather than locking the config queue) also covers a task that
-    // has been spawned but has not taken the mutex yet.
-    let mut refreshes = config_refresh_pending.subscribe();
-    let _ = refreshes.wait_for(|pending| *pending == 0).await;
+    // `config_option_update` after the turn's terminal frame. The wait is
+    // bounded and has a cancel escape: a cancel/close arriving here must not
+    // hold the cancelled response behind a slow discovery or spawn_blocking
+    // refresh. Counting the tasks (rather than locking the config queue)
+    // covers a task spawned but not yet holding the mutex.
+    if !session.cancel_requested() {
+        let mut refreshes = config_refresh_pending.subscribe();
+        let mut cancelled = session.cancel_watcher();
+        let _ = tokio::time::timeout(SETTLE_REFRESH_TIMEOUT, async {
+            tokio::select! {
+                _ = refreshes.wait_for(|pending| *pending == 0) => {}
+                _ = cancelled.changed() => {}
+            }
+        })
+        .await;
+    }
     if session.cancel_requested() {
         // A cancellation before the response boundary resolves the request
-        // with the protocol stop reason and no boundary frames.
+        // with the protocol stop reason and no boundary frames. Hold the
+        // publication gate and seal the turn first: any engine event still
+        // queued behind the agent's event lock either already published
+        // (before this frame) or is dropped by the subscription, never
+        // published after the cancelled response as a turn-0 frame.
+        let gate = session.publish_gate().lock().await;
+        session.seal_turn();
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
             let _ = tx.send(jsonrpc::response(
@@ -931,10 +1071,17 @@ async fn settle_turn(
             ))
             .await;
         }
-        clear_prompt_slot(state, session_id).await;
+        drop(gate);
+        clear_prompt_slot(state, session, session_id, generation).await;
         return;
     }
 
+    // Seal the turn before any terminal frame and hold the gate until the
+    // response is queued. An engine event that starts after the seal is
+    // dropped, so the client never sees a `session/update` for a turn it
+    // has already resolved.
+    let gate = session.publish_gate().lock().await;
+    session.seal_turn();
     let outcome = if turn_failure.is_some() {
         UnharnessedOutcome::Error
     } else {
@@ -954,7 +1101,8 @@ async fn settle_turn(
             ))
             .await;
         }
-        clear_prompt_slot(state, session_id).await;
+        drop(gate);
+        clear_prompt_slot(state, session, session_id, generation).await;
         return;
     }
 
@@ -995,7 +1143,8 @@ async fn settle_turn(
             ))
             .await;
         }
-        clear_prompt_slot(state, session_id).await;
+        drop(gate);
+        clear_prompt_slot(state, session, session_id, generation).await;
         return;
     }
 
@@ -1017,21 +1166,40 @@ async fn settle_turn(
         };
         let _ = tx.send(response).await;
     }
-    clear_prompt_slot(state, session_id).await;
+    drop(gate);
+    clear_prompt_slot(state, session, session_id, generation).await;
 }
 
-/// The running turn released the prompt slot; close/EOF no longer awaits
-/// it, and the wake watcher may start the next wake turn.
-async fn clear_prompt_slot(state: &Arc<Mutex<ConnectionState>>, session_id: &str) {
+/// The turn that owns the slot releases it; close/EOF no longer awaits it,
+/// and the wake watcher may start the next wake turn.
+///
+/// A timed-out close leaves the detached turn still running while a
+/// replacement session can be admitted. Ownership is therefore checked
+/// twice: the entry must be this very `AcpSession` (not an id-only match on
+/// a replacement), and its turn generation must still be the one this task
+/// was admitted with (not a newer prompt on the same session). A stale task
+/// then cannot clear a newer prompt's slot, clear its cancel, or poke its
+/// wakes.
+async fn clear_prompt_slot(
+    state: &Arc<Mutex<ConnectionState>>,
+    session: &Arc<AcpSession>,
+    session_id: &str,
+    generation: u64,
+) {
     let mut state = state.lock().await;
-    if let Some(entry) = state.session.as_mut() {
-        if entry.session.id == session_id {
-            entry.prompt_task = None;
-            entry.prompt_is_wake = false;
-            entry.session.drop_steers();
-            // A cancel stops the turn it was sent during, not the next.
-            entry.session.clear_cancel();
-            entry.session.poke_wakes();
-        }
+    let Some(entry) = state.session.as_mut() else {
+        return;
+    };
+    if entry.session.id != session_id
+        || !Arc::ptr_eq(&entry.session, session)
+        || entry.session.turn_generation() != generation
+    {
+        return;
     }
+    entry.prompt_task = None;
+    entry.prompt_is_wake = false;
+    entry.session.drop_steers();
+    // A cancel stops the turn it was sent during, not the next.
+    entry.session.clear_cancel();
+    entry.session.poke_wakes();
 }
