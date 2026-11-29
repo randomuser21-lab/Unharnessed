@@ -29,7 +29,8 @@ use crate::providers::openai_codex_responses::session::{
     record_websocket_failure, record_websocket_sse_fallback, take_continuation_for,
 };
 use crate::providers::openai_codex_responses::websocket::{
-    acquire_websocket, build_cached_websocket_request_body, release_connection, ContinuationState,
+    acquire_websocket, build_cached_websocket_request_body, release_connection,
+    websocket_create_frame, ContinuationState,
 };
 use crate::providers::openai_responses_shared::{
     convert_responses_messages, convert_responses_tools, ConvertResponsesMessagesOptions,
@@ -246,6 +247,7 @@ async fn run_stream(
                 model,
                 &options,
                 &body,
+                &body_json,
                 &websocket_headers,
                 output,
                 writer,
@@ -406,6 +408,7 @@ async fn run_websocket_attempt(
     model: &Model,
     options: &OpenAICodexResponsesOptions,
     body: &Value,
+    body_json: &str,
     websocket_headers: &[(String, String)],
     output: &mut AssistantMessage,
     writer: &AssistantMessageEventWriter,
@@ -442,6 +445,17 @@ async fn run_websocket_attempt(
         full_body,
         connection.connection_id,
     );
+    // `body_json` is the single full-body serialization and serves both
+    // transports. A continuation that rewrites `input`/
+    // `previous_response_id` needs its own serialization; otherwise append
+    // `type` to the existing String. With `preserve_order` both forms put
+    // `type` last, so the frame bytes are identical to re-serializing.
+    let frame_json = if &request_body == full_body {
+        websocket_create_frame(full_body, body_json)
+    } else {
+        let delta_json = request_body.to_string();
+        websocket_create_frame(&request_body, &delta_json)
+    };
     if let Some(session_id) = session_id {
         record_request_stats(
             session_id,
@@ -452,7 +466,7 @@ async fn run_websocket_attempt(
     }
 
     let mut events = connection
-        .send_request(&request_body, options.base.signal.clone())
+        .send_request(frame_json, options.base.signal.clone())
         .await?;
 
     let mut keep_connection = true;

@@ -407,11 +407,41 @@ pub struct AcquiredConnection {
     pub connection_id: u64,
 }
 
+/// Build a `response.create` frame from an already-serialized request body.
+///
+/// The body is serialized exactly once (by the caller, for both the SSE and
+/// WebSocket transports). With `preserve_order` the `type` key lands last in
+/// the `Value` too, so inserting the field here yields byte-identical JSON to
+/// `serde_json::to_string` of the same `Value` with `"type"` appended.
+pub(crate) fn websocket_create_frame(body: &Value, body_json: &str) -> String {
+    const CREATE_FIELD: &str = "\"type\":\"response.create\"";
+    if !body.is_object() || body.get("type").is_some() {
+        // `IndexMut` on an existing key keeps its position, and turns a `Null`
+        // body into an object; reproduce both instead of splicing the bytes.
+        let mut value = body.clone();
+        value["type"] = Value::String("response.create".to_string());
+        return value.to_string();
+    }
+    let object_body = body_json
+        .trim_end()
+        .strip_suffix('}')
+        .expect("serialized Codex request bodies are JSON objects");
+    let mut frame = String::with_capacity(object_body.len() + CREATE_FIELD.len() + 2);
+    frame.push_str(object_body);
+    if !object_body.ends_with('{') {
+        frame.push(',');
+    }
+    frame.push_str(CREATE_FIELD);
+    frame.push('}');
+    frame
+}
+
 impl AcquiredConnection {
-    /// Send the `response.create` request and return the event channel.
+    /// Send a prepared `response.create` frame and return the event channel.
+    /// The frame owns its `String`: no body clone or re-serialization here.
     pub async fn send_request(
         &self,
-        body: &Value,
+        body: String,
         signal: Option<CancellationToken>,
     ) -> Result<mpsc::Receiver<WorkerEvent>, CodexStreamError> {
         if signal
@@ -420,12 +450,10 @@ impl AcquiredConnection {
         {
             return Err(CodexStreamError::Aborted);
         }
-        let mut request = body.clone();
-        request["type"] = Value::String("response.create".to_string());
         let (event_tx, event_rx) = mpsc::channel(64);
         self.worker
             .send(WorkerCommand::Send {
-                body: request.to_string(),
+                body,
                 events: event_tx,
                 signal,
             })
@@ -582,33 +610,47 @@ pub fn get_cached_websocket_input_delta(
     body: &Value,
     continuation: &ContinuationState,
 ) -> Option<Vec<Value>> {
-    let strip = |value: &Value| -> Value {
-        let mut stripped = value.clone();
-        if let Some(map) = stripped.as_object_mut() {
-            map.remove("input");
-            map.remove("previous_response_id");
+    // Compare the two bodies by reference, skipping exactly the fields a
+    // continuation rewrites. The old implementation deep-cloned both full
+    // bodies to strip those keys; map equality here is order-independent for
+    // serde_json's `preserve_order` maps, so the verdict is unchanged.
+    let current = body.as_object()?;
+    let last = continuation.last_request_body.as_object()?;
+    for (key, value) in current {
+        if key == "input" || key == "previous_response_id" {
+            continue;
         }
-        stripped
-    };
-    if strip(body) != strip(&continuation.last_request_body) {
-        return None;
+        if last.get(key) != Some(value) {
+            return None;
+        }
     }
-    let current_input = body.get("input").and_then(Value::as_array).cloned()?;
-    let last_input = continuation
+    for key in last.keys() {
+        if key == "input" || key == "previous_response_id" {
+            continue;
+        }
+        if !current.contains_key(key) {
+            return None;
+        }
+    }
+
+    let current_input = body.get("input").and_then(Value::as_array)?;
+    let mut baseline: Vec<&Value> = continuation
         .last_request_body
         .get("input")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut baseline = last_input;
-    baseline.extend(continuation.last_response_items.iter().cloned());
+        .map_or_else(Vec::new, |items| items.iter().collect());
+    baseline.extend(continuation.last_response_items.iter());
     if current_input.len() < baseline.len() {
         return None;
     }
-    let prefix = &current_input[..baseline.len()];
-    if prefix != baseline.as_slice() {
+    if !current_input[..baseline.len()]
+        .iter()
+        .zip(baseline.iter())
+        .all(|(item, anchor)| item == *anchor)
+    {
         return None;
     }
+    // Only the new items are owned; the compared prefix stays borrowed.
     Some(current_input[baseline.len()..].to_vec())
 }
 
@@ -859,8 +901,10 @@ mod ws_wire_tests {
         let connection = acquire_websocket(&url, &[], None, None)
             .await
             .expect("handshake succeeds");
+        let request = serde_json::json!({ "model": "gpt" });
+        let frame = websocket_create_frame(&request, &request.to_string());
         let mut events = connection
-            .send_request(&serde_json::json!({ "model": "gpt" }), None)
+            .send_request(frame, None)
             .await
             .expect("request sent");
         loop {
