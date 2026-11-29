@@ -20,6 +20,7 @@ use uh_agent::types::{
     AssistantContent, AssistantMessage, Message, Model, StopReason, TextContent, ToolExecutionMode,
     ToolResultContent, ToolResultMessage,
 };
+use uh_agent::BoxFut;
 
 fn test_model() -> Model {
     Model {
@@ -107,6 +108,91 @@ impl AgentTool for EchoTool {
                 .unwrap_or_default()
                 .to_string();
             Ok(AgentToolResult::text(format!("echo:{text}")))
+        })
+    }
+}
+
+/// Tool that opts into batching: several calls in one assistant message are
+/// executed as one concurrent batch.
+struct BatchTool {
+    concurrent: AtomicUsize,
+    max_concurrent: AtomicUsize,
+    batch_calls: AtomicUsize,
+}
+
+impl BatchTool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            concurrent: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl AgentTool for BatchTool {
+    fn name(&self) -> &'static str {
+        "batch_echo"
+    }
+
+    fn description(&self) -> &'static str {
+        "Echoes text, batching concurrent calls."
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+        SCHEMA.get_or_init(|| {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            })
+        })
+    }
+
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        _tool_call_id: String,
+        _params: serde_json::Value,
+        _signal: AbortSignal,
+        _on_update: AgentToolUpdateCallback,
+    ) -> BoxFut<'static, anyhow::Result<AgentToolResult>> {
+        Box::pin(async move { Ok(AgentToolResult::text("single")) })
+    }
+
+    fn execute_batch(
+        self: Arc<Self>,
+        calls: Vec<(String, serde_json::Value)>,
+        _signal: AbortSignal,
+        _on_update: AgentToolUpdateCallback,
+    ) -> BoxFut<'static, anyhow::Result<Vec<(String, AgentToolResult)>>> {
+        Box::pin(async move {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            let mut tasks = Vec::new();
+            for (id, params) in calls {
+                let text = params
+                    .get("text")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let stats = self.clone();
+                tasks.push(tokio::spawn(async move {
+                    let running = stats.concurrent.fetch_add(1, Ordering::SeqCst) + 1;
+                    stats.max_concurrent.fetch_max(running, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    stats.concurrent.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, anyhow::Error>((id, AgentToolResult::text(format!("echo:{text}"))))
+                }));
+            }
+            let mut results = Vec::new();
+            for task in tasks {
+                results.push(task.await.map_err(|error| anyhow::anyhow!("{error}"))??);
+            }
+            Ok(results)
         })
     }
 }
@@ -341,6 +427,29 @@ async fn parallel_tool_calls_execute_concurrently_and_emit_in_order() {
     );
 
     // Tool-result messages are appended in assistant source order.
+    let state = agent.state().await;
+    assert_eq!(tool_result(&state.messages[2]).tool_call_id, "call-a");
+    assert_eq!(tool_result(&state.messages[3]).tool_call_id, "call-b");
+}
+
+#[tokio::test]
+async fn batchable_tool_calls_run_as_one_concurrent_batch() {
+    let tool = BatchTool::new();
+    let (agent, provider, _events) = scripted_agent(vec![tool.clone()]).await;
+    provider.push_tool_call_turn(
+        None,
+        vec![
+            ("call-a", "batch_echo", serde_json::json!({ "text": "a" })),
+            ("call-b", "batch_echo", serde_json::json!({ "text": "b" })),
+        ],
+    );
+    provider.push_text_turn("all done");
+
+    agent.prompt("go").await.unwrap();
+    agent.wait_for_idle().await;
+
+    assert_eq!(tool.batch_calls.load(Ordering::SeqCst), 1);
+    assert!(tool.max_concurrent.load(Ordering::SeqCst) >= 2);
     let state = agent.state().await;
     assert_eq!(tool_result(&state.messages[2]).tool_call_id, "call-a");
     assert_eq!(tool_result(&state.messages[3]).tool_call_id, "call-b");

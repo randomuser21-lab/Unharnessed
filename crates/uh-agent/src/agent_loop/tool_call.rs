@@ -116,6 +116,12 @@ pub(crate) struct ExecutedToolCallOutcome {
     is_error: bool,
 }
 
+/// Wrap an already-executed tool result in the shape the batch finalizer uses.
+pub(crate) fn outcome_from_result(result: AgentToolResult) -> ExecutedToolCallOutcome {
+    let is_error = result.is_error;
+    ExecutedToolCallOutcome { result, is_error }
+}
+
 /// Port of `executePreparedToolCall`: race the tool against abort, stream
 /// `tool_execution_update` events through a background emitter task, and
 /// return an error tool result when the tool fails (or aborts, with the TS

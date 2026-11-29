@@ -495,7 +495,7 @@ pub type AgentToolUpdateCallback = Arc<dyn Fn(AgentToolResult) + Send + Sync>;
 /// [`crate::validation`], which implements the subset of JSON Schema the
 /// product's tool schemas use (type checks, required properties, nested
 /// objects/arrays, enums, and primitive coercion).
-pub trait AgentTool: Send + Sync {
+pub trait AgentTool: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     /// JSON Schema describing the tool parameters.
@@ -521,6 +521,33 @@ pub trait AgentTool: Send + Sync {
     /// Per-tool execution mode override.
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         None
+    }
+
+    /// Whether calls of this tool from one assistant message can be
+    /// coalesced into one concurrent execution by the parallel dispatcher.
+    fn supports_batch(&self) -> bool {
+        false
+    }
+
+    /// Execute several calls of the same tool as one batch. The default keeps
+    /// the old sequential behavior for tools that do not override it.
+    fn execute_batch(
+        self: Arc<Self>,
+        calls: Vec<(String, serde_json::Value)>,
+        signal: AbortSignal,
+        on_update: AgentToolUpdateCallback,
+    ) -> BoxFut<'static, anyhow::Result<Vec<(String, AgentToolResult)>>> {
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(calls.len());
+            for (id, params) in calls {
+                let result = self
+                    .clone()
+                    .execute(id.clone(), params, signal.clone(), on_update.clone())
+                    .await?;
+                results.push((id, result));
+            }
+            Ok(results)
+        })
     }
 }
 

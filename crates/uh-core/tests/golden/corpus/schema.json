@@ -8,7 +8,6 @@
       "label": "ipython",
       "description": "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run concurrently as asyncio tasks in the SAME persistent REPL, so they share variables and bash handles; unrelated reads, searches, builds or checks finish together. NEVER read a variable another cell creates in the same batch: tasks start concurrently, so the write may not have happened yet. For dependent work use ONE cell with `await asyncio.gather(...)` on the bash handles, or a separate follow-up call. A single cell runs normally in the REPL. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches cells into isolated kernels and returns [bg:n] handles immediately; their output arrives later in [ipython-done] notices. `wait_for: [\"bg:n\"]` waits for such handles first, prepends their output, then runs `code`. After `await handle`, `result.output` works with or without parentheses and `result.ok` says if it succeeded. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read()).",
       "promptSnippet": "ipython - shared Python REPL; `code[]` runs independent cells concurrently in one namespace; background and wait_for for detached work",
-      "executionMode": "sequential",
       "parameters": {
         "type": "object",
         "required": [

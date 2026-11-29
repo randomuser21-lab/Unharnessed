@@ -3,9 +3,11 @@
 //! message emission. Section of the port of
 //! `packages/agent/src/agent-loop.ts`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
+use crate::types::AgentToolUpdateCallback;
 use crate::types::{
     AgentContext, AgentEvent, AgentTool, AgentToolResult, AssistantMessage, ToolCall,
     ToolExecutionMode, ToolResultMessage,
@@ -13,7 +15,8 @@ use crate::types::{
 
 use super::tool_call::{
     create_tool_result_message, emit_tool_execution_end, emit_tool_result_message,
-    execute_prepared_tool_call, finalize_executed_tool_call, prepare_tool_call,
+    execute_prepared_tool_call, finalize_executed_tool_call, outcome_from_result,
+    prepare_tool_call,
 };
 use super::{AgentEventSink, AgentLoopConfig};
 
@@ -142,6 +145,7 @@ async fn execute_tool_calls_sequential(
 /// `tool_execution_end` is emitted in completion order (from inside the
 /// concurrent tasks), while tool-result message events are emitted afterwards
 /// in assistant source order, matching the TS reference.
+#[allow(clippy::too_many_lines)]
 async fn execute_tool_calls_parallel(
     current_context: &Arc<AgentContext>,
     assistant_message: &AssistantMessage,
@@ -156,11 +160,15 @@ async fn execute_tool_calls_parallel(
         // argument map (insertion-ordered for wire parity), which dwarfs
         // the join handle and would trip `large_enum_variant`.
         Outcome(Box<FinalizedToolCallOutcome>),
+        /// One coalesced batch returning finalized outcomes with their source
+        /// indexes (several tool calls share one physical execution).
+        Batch(tokio::task::JoinHandle<anyhow::Result<Vec<(usize, FinalizedToolCallOutcome)>>>),
     }
 
-    let mut entries: Vec<TaskOrOutcome> = Vec::new();
+    let mut entries: Vec<Option<TaskOrOutcome>> = (0..tool_calls.len()).map(|_| None).collect();
+    let mut pending: Vec<(usize, PreparedToolCall)> = Vec::new();
 
-    for tool_call in tool_calls {
+    for (index, tool_call) in tool_calls.iter().enumerate() {
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tool_call.id.clone(),
             tool_name: tool_call.name.clone(),
@@ -184,31 +192,89 @@ async fn execute_tool_calls_parallel(
                     is_error,
                 };
                 emit_tool_execution_end(&finalized, emit).await?;
-                entries.push(TaskOrOutcome::Outcome(Box::new(finalized)));
+                entries[index] = Some(TaskOrOutcome::Outcome(Box::new(finalized)));
             }
             Preparation::Prepared(prepared) => {
-                let sink = Arc::clone(emit);
-                let signal = signal.cloned().unwrap_or_default();
-                let prepared = PreparedToolCall {
-                    tool_call: prepared.tool_call.clone(),
-                    tool: Arc::clone(&prepared.tool),
-                    args: prepared.args.clone(),
-                };
-                let handle = tokio::spawn(async move {
-                    let executed =
-                        execute_prepared_tool_call(&prepared, Some(&signal), &sink).await;
-                    let finalized = finalize_executed_tool_call(&prepared, executed);
-                    emit_tool_execution_end(&finalized, &sink).await?;
-                    Ok(finalized)
-                });
-                entries.push(TaskOrOutcome::Task(handle));
+                pending.push((
+                    index,
+                    PreparedToolCall {
+                        tool_call: prepared.tool_call.clone(),
+                        tool: Arc::clone(&prepared.tool),
+                        args: prepared.args.clone(),
+                    },
+                ));
             }
         }
     }
 
+    // Coalesce contiguous calls of a batchable tool into one physical
+    // execution (e.g. several ipython calls share one REPL request).
+    let mut cursor = 0;
+    while cursor < pending.len() {
+        let tool = Arc::clone(&pending[cursor].1.tool);
+        let batchable = tool.supports_batch();
+        let mut end = cursor + 1;
+        if batchable {
+            while end < pending.len() && pending[end].1.tool.name() == tool.name() {
+                end += 1;
+            }
+        }
+        if batchable && end - cursor > 1 {
+            let group = pending[cursor..end].to_vec();
+            let sink = Arc::clone(emit);
+            let signal = signal.cloned().unwrap_or_default();
+            let calls = group
+                .iter()
+                .map(|(_, prepared)| (prepared.tool_call.id.clone(), prepared.args.clone()))
+                .collect::<Vec<_>>();
+            let indexes = group
+                .iter()
+                .map(|(index, prepared)| (prepared.tool_call.id.clone(), *index))
+                .collect::<HashMap<_, _>>();
+            let prepared_map = group
+                .iter()
+                .map(|(_, prepared)| (prepared.tool_call.id.clone(), prepared.clone()))
+                .collect::<HashMap<_, _>>();
+            let handle = tokio::spawn(async move {
+                let no_updates: AgentToolUpdateCallback = Arc::new(|_| {});
+                let results = tool.execute_batch(calls, signal, no_updates).await?;
+                let mut finalizeds = Vec::new();
+                for (id, result) in results {
+                    let prepared = prepared_map
+                        .get(&id)
+                        .ok_or_else(|| anyhow::anyhow!("batch result for unknown call {id}"))?;
+                    let finalized =
+                        finalize_executed_tool_call(prepared, outcome_from_result(result));
+                    emit_tool_execution_end(&finalized, &sink).await?;
+                    let index = indexes
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| anyhow::anyhow!("batch index for unknown call {id}"))?;
+                    finalizeds.push((index, finalized));
+                }
+                Ok(finalizeds)
+            });
+            entries[group[0].0] = Some(TaskOrOutcome::Batch(handle));
+            cursor = end;
+            continue;
+        }
+
+        let (index, prepared) = pending[cursor].clone();
+        let sink = Arc::clone(emit);
+        let signal = signal.cloned().unwrap_or_default();
+        let handle = tokio::spawn(async move {
+            let executed = execute_prepared_tool_call(&prepared, Some(&signal), &sink).await;
+            let finalized = finalize_executed_tool_call(&prepared, executed);
+            emit_tool_execution_end(&finalized, &sink).await?;
+            Ok(finalized)
+        });
+        entries[index] = Some(TaskOrOutcome::Task(handle));
+        cursor += 1;
+    }
+
     // Promise.all semantics: await every entry; results stay in source order.
     let mut ordered_finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
-    for entry in entries {
+    for entry in entries.into_iter().flatten() {
         match entry {
             TaskOrOutcome::Outcome(finalized) => ordered_finalized_calls.push(*finalized),
             TaskOrOutcome::Task(handle) => {
@@ -216,6 +282,14 @@ async fn execute_tool_calls_parallel(
                     anyhow::anyhow!("Parallel tool execution task failed: {error}")
                 })??;
                 ordered_finalized_calls.push(finalized);
+            }
+            TaskOrOutcome::Batch(handle) => {
+                let batch = handle
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Parallel tool batch failed: {error}"))??;
+                for (_, finalized) in batch {
+                    ordered_finalized_calls.push(finalized);
+                }
             }
         }
     }
@@ -241,6 +315,7 @@ pub(crate) enum Preparation {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedToolCall {
     pub(crate) tool_call: ToolCall,
     pub(crate) tool: Arc<dyn AgentTool>,

@@ -39,6 +39,8 @@ Run a one-shot prompt with `unharnessed -p "mon prompt"` (globally installed bin
 
 Every tool execution is appended as one JSON line to `tool-usage.jsonl` in the agent directory (with arguments, duration, `ok`, error and a short output excerpt) so tool regressions can be inspected later.
 
+Several `ipython` tool calls emitted in the same assistant message are coalesced into one concurrent REPL request; their outputs come back in source order as separate tool results.
+
 `ipython` takes an array of cells. One cell runs in the persistent REPL; several cells run in parallel in isolated kernels seeded from a copy of the namespace (variables created in a cell are not shared, filesystem side effects are not sandboxed). `background: true` detaches the cells and returns `[bg:n]` handles immediately; their output arrives later as `[ipython-done]` notices and can be awaited with `wait_for: ["bg:n"]`. Concurrency is bounded by `maxParallelCells` in `settings.json` (default 4, max 16). The old string form of `code` is still accepted for saved sessions.
 
 > [!WARNING]
