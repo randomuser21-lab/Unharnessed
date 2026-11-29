@@ -26,32 +26,39 @@ struct ReverseLines {
     file: std::fs::File,
     position: u64,
     pending: Vec<u8>,
+    /// One reusable line assembler, cleared on every `next`: a long backward
+    /// walk allocates its line buffers once instead of once per row.
+    scratch: Vec<u8>,
     reads: WindowReadStats,
     line_start: u64,
 }
 
 impl ReverseLines {
-    fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut pieces = Vec::new();
+    /// Read the next line (newest first) into `self.scratch`; `false` at EOF.
+    fn next(&mut self) -> io::Result<bool> {
+        self.scratch.clear();
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
         loop {
             if let Some(index) = self.pending.iter().rposition(|byte| *byte == b'\n') {
-                let mut line = self.pending.split_off(index + 1);
-                self.pending.pop();
-                self.line_start = self.position + self.pending.len() as u64 + 1;
-                for piece in pieces.into_iter().rev() {
-                    line.extend(piece);
+                self.scratch.extend_from_slice(&self.pending[index + 1..]);
+                for piece in pieces.iter().rev() {
+                    self.scratch.extend_from_slice(piece);
                 }
-                if !line.is_empty() {
-                    return Ok(Some(line));
+                self.pending.truncate(index);
+                self.line_start = self.position + index as u64 + 1;
+                if !self.scratch.is_empty() {
+                    return Ok(true);
                 }
-                pieces = Vec::new();
+                pieces.clear();
                 continue;
             }
             pieces.push(std::mem::take(&mut self.pending));
             if self.position == 0 {
                 self.line_start = 0;
-                let line: Vec<u8> = pieces.into_iter().rev().flatten().collect();
-                return Ok((!line.is_empty()).then_some(line));
+                for piece in pieces.iter().rev() {
+                    self.scratch.extend_from_slice(piece);
+                }
+                return Ok(!self.scratch.is_empty());
             }
             let count = self.position.min(CHUNK_BYTES as u64) as usize;
             self.position -= count as u64;
@@ -177,7 +184,6 @@ impl OlderPathUsage {
 pub struct WindowedSessionStore {
     path: PathBuf,
     entries: Vec<FileEntry>,
-    raw_entries: Vec<String>,
     metadata_entries: Vec<String>,
     message_count: usize,
     older_path_stats: WindowStats,
@@ -188,15 +194,16 @@ pub struct WindowedSessionStore {
     full: bool,
     snapshot: Snapshot,
     reads: WindowReadStats,
-    /// The retained typed rows and raw lines were handed to the owning
+    /// The retained typed rows were handed to the owning
     /// [`super::manager::SessionManager`] ([`Self::take_retained`]): the
     /// window still folds appends into its snapshot stats and serves its
     /// settings/metadata lookups, but its transcript context is the
-    /// manager's `file_entries` — keeping a second resident copy of the
+    /// manager's `file_entries`. Keeping a second resident copy of the
     /// retained bodies here measured as ~29.5MiB of wire-equivalent
     /// duplication on the 10MiB canonical fixture (worker-rss census,
-    /// 2026-09-26), and every retained row is re-derivable from the
-    /// JSONL file itself.
+    /// 2026-09-26); the raw JSONL lines were an even larger second copy
+    /// that the manager discarded on adoption, so they are no longer
+    /// retained at all — the file itself is the durable raw copy.
     detached: bool,
 }
 
@@ -251,11 +258,11 @@ impl WindowedSessionStore {
             file,
             position: size,
             pending: Vec::new(),
+            scratch: Vec::new(),
             line_start: 0,
             reads,
         };
         let mut retained = Vec::new();
-        let mut raw_entries = Vec::new();
         let mut metadata_entries = Vec::new();
         let mut message_count = 0;
         let mut older_path_stats = WindowStats::default();
@@ -286,8 +293,9 @@ impl WindowedSessionStore {
         // leaf's model.
         let mut boundary_model = None;
         let mut header = None;
-        while let Some(line) = reader.next()? {
-            let Ok(text) = std::str::from_utf8(&line) else {
+        while reader.next()? {
+            let line = &reader.scratch;
+            let Ok(text) = std::str::from_utf8(line) else {
                 return Ok(None);
             };
             let Ok(meta) = serde_json::from_str::<Envelope>(text) else {
@@ -302,7 +310,7 @@ impl WindowedSessionStore {
                 {
                     return Ok(None);
                 }
-                header = serde_json::from_slice::<FileEntry>(&line).ok();
+                header = serde_json::from_slice::<FileEntry>(line).ok();
                 break;
             }
             if !matches!(
@@ -321,7 +329,7 @@ impl WindowedSessionStore {
                     .as_ref()
                     .is_some_and(|message| message.role == "user")
                 {
-                    first_user_line = Some(line.clone());
+                    first_user_line = Some(reader.scratch.clone());
                 }
             } else if window_done
                 && (matches!(
@@ -344,7 +352,7 @@ impl WindowedSessionStore {
                 ))
             {
                 metadata_entries.push(
-                    String::from_utf8(line.clone())
+                    String::from_utf8(reader.scratch.clone())
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 );
             }
@@ -453,7 +461,7 @@ impl WindowedSessionStore {
                             && meta.custom_type.as_deref()
                                 == Some(crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE))))
             {
-                match serde_json::from_slice::<FileEntry>(&line) {
+                match serde_json::from_slice::<FileEntry>(line) {
                     Ok(entry) => Some(entry),
                     Err(_) => return Ok(None),
                 }
@@ -503,10 +511,6 @@ impl WindowedSessionStore {
             if !window_done {
                 retained_start = reader.line_start;
                 retained.push(entry.expect("window entries parsed"));
-                raw_entries.push(
-                    String::from_utf8(line)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-                );
                 window_done = found_boundary;
             }
         }
@@ -523,7 +527,6 @@ impl WindowedSessionStore {
         }
         retained.push(header.expect("header checked"));
         retained.reverse();
-        raw_entries.reverse();
         metadata_entries.reverse();
         let retained_ids: HashSet<&str> = retained.iter().filter_map(FileEntry::id).collect();
         let mut latest = std::collections::HashMap::new();
@@ -624,7 +627,6 @@ impl WindowedSessionStore {
         Ok(Some(Self {
             path: path.to_owned(),
             entries: retained,
-            raw_entries,
             metadata_entries,
             message_count,
             older_path_stats,
@@ -677,13 +679,8 @@ impl WindowedSessionStore {
         reads
             .jsonl_ranges
             .push((snapshot.start, suffix.len() as u64));
-        let raw_entries: Vec<String> = suffix
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
         let mut entries = vec![canonical];
-        for line in &raw_entries {
+        for line in suffix.lines().filter(|line| !line.is_empty()) {
             let Ok(entry) = serde_json::from_str::<FileEntry>(line) else {
                 return Ok(None);
             };
@@ -700,7 +697,6 @@ impl WindowedSessionStore {
         Ok(Some(Self {
             path: path.to_owned(),
             entries,
-            raw_entries,
             metadata_entries: snapshot.metadata.clone(),
             message_count: snapshot.message_count,
             older_path_stats: snapshot.stats.clone(),
@@ -719,31 +715,23 @@ impl WindowedSessionStore {
             detached: false,
         }))
     }
-    /// Move the retained raw JSONL rows out (the daemon's `SessionFile`
-    /// build consumes them once; holding both the raw lines and the parsed
-    /// store doubles the load's resident peak).
-    pub fn take_raw_entries(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.raw_entries)
-    }
-
     /// Move the retained metadata rows out (same single-consumer contract).
     pub fn take_metadata_entries(&mut self) -> Vec<String> {
         std::mem::take(&mut self.metadata_entries)
     }
 
-    /// Move the retained typed rows AND raw JSONL lines out for a one-copy
-    /// adoption ([`super::manager::SessionManager::adopt_window`]): the
-    /// manager owns the parsed trees from here on, and the raw lines drop
-    /// (the JSONL file itself is the durable raw copy). The window keeps
-    /// its snapshot/settings/metadata state, so lookups and append-time
-    /// stats stay exact; a detached window's transcript context comes from
-    /// the owning manager's entries ([`Self::context`] asserts this).
+    /// Move the retained typed rows out for a one-copy adoption
+    /// ([`super::manager::SessionManager::adopt_window`]): the manager owns
+    /// the parsed trees from here on. Raw JSONL lines are no longer retained
+    /// — the file itself is the durable raw copy — so the second tuple slot
+    /// stays empty (kept only for the adoption call site's shape). The
+    /// window keeps its snapshot/settings/metadata state, so lookups and
+    /// append-time stats stay exact; a detached window's transcript context
+    /// comes from the owning manager's entries ([`Self::context`] asserts
+    /// this).
     pub fn take_retained(&mut self) -> (Vec<FileEntry>, Vec<String>) {
         self.detached = true;
-        (
-            std::mem::take(&mut self.entries),
-            std::mem::take(&mut self.raw_entries),
-        )
+        (std::mem::take(&mut self.entries), Vec::new())
     }
 
     /// Whether [`Self::take_retained`] handed the bodies to the manager.
@@ -848,13 +836,6 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn entries(&self) -> &[FileEntry] {
         &self.entries
-    }
-
-    /// Original retained JSONL records, excluding the header. Preserves wire
-    /// fields and map order for consumers with a separate raw entry type.
-    #[must_use]
-    pub fn raw_entries(&self) -> &[String] {
-        &self.raw_entries
     }
 
     /// Older non-message records, in file order, for persisted metadata
@@ -1055,6 +1036,20 @@ pub(super) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
         }
         _ => {}
     }
+}
+
+/// Test-only oracle for the retained wire lines. Production no longer keeps
+/// a second `Vec<String>` copy of every retained row — the JSONL file is the
+/// durable raw copy — so the parity tests derive their expected raw lines
+/// from the parsed entries here instead. The header is skipped, matching the
+/// old `raw_entries()` contract.
+#[cfg(test)]
+pub(super) fn test_raw_lines(entries: &[FileEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .skip(1)
+        .map(|entry| serde_json::to_string(entry).expect("retained entry serializes"))
+        .collect()
 }
 
 #[cfg(test)]

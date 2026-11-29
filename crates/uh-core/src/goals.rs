@@ -169,9 +169,14 @@ pub fn goal_token_delta_for_usage(input: i64, output: i64) -> u64 {
 /// assistant row (the windowed-retained case: the goal row lives before
 /// the window, so every retained row is newer than it — the caller
 /// gates on the adopted state being `active`).
-pub fn stale_active_goal_failure(entries: &[uh_types::session::FileEntry]) -> Option<String> {
+///
+/// Takes borrowed entries so the active branch can be scanned without
+/// cloning its rows; `copied()` keeps each loop binding a plain
+/// `&FileEntry`, so the newest-first walk and its early exits are exactly
+/// the ones a `&[FileEntry]` caller used to get.
+pub fn stale_active_goal_failure(entries: &[&uh_types::session::FileEntry]) -> Option<String> {
     let mut newest_assistant: Option<&uh_types::ai::AssistantMessage> = None;
-    for entry in entries.iter().rev() {
+    for entry in entries.iter().rev().copied() {
         match entry {
             uh_types::session::FileEntry::Custom { payload, .. }
                 if payload.custom_type == GOAL_STATE_CUSTOM_TYPE =>
@@ -672,13 +677,13 @@ mod tests {
         // The interrupted settle: the active mint row, then the corpse.
         // Stale -> the failure's text.
         assert_eq!(
-            stale_active_goal_failure(&[active.clone(), failure.clone()]),
+            stale_active_goal_failure(&[&active, &failure]),
             Some("402 Insufficient balance".to_string())
         );
         // A corpse with no error text still names the failure.
         // The quota-park class keeps the goal: not stale.
         assert_eq!(
-            stale_active_goal_failure(&[active.clone(), rate_limited]),
+            stale_active_goal_failure(&[&active, &rate_limited]),
             None
         );
         // A healthy turn after the mint: not stale.
@@ -711,16 +716,16 @@ mod tests {
                 rest: serde_json::Map::default(),
             },
         };
-        assert_eq!(stale_active_goal_failure(&[active.clone(), healthy]), None);
+        assert_eq!(stale_active_goal_failure(&[&active, &healthy]), None);
         // The settle completed: the error row is the newest goal row —
         // nothing to resurrect, not stale (the terminal row stands).
         assert_eq!(
-            stale_active_goal_failure(&[active.clone(), failure.clone(), finished.clone()]),
+            stale_active_goal_failure(&[&active, &failure, &finished]),
             None
         );
         // The goal restarted after the failure: the active row is NEWER
         // than the old corpse — not stale.
-        assert_eq!(stale_active_goal_failure(&[failure, active.clone()]), None);
+        assert_eq!(stale_active_goal_failure(&[&failure, &active]), None);
         // A diagnostic-less error row is STILL terminal (the aligned
         // predicate: the diagnostic only excludes the quota-park class —
         // a restore must not resurrect a goal the engine itself would
@@ -734,11 +739,11 @@ mod tests {
             assistant.diagnostics = None;
         }
         assert_eq!(
-            stale_active_goal_failure(&[active, bare_failure]),
+            stale_active_goal_failure(&[&active, &bare_failure]),
             Some("402 no diagnostic".to_string())
         );
         // A goal row that is the newest entry overall: no failure after
         // it — not stale.
-        assert_eq!(stale_active_goal_failure(&[finished]), None);
+        assert_eq!(stale_active_goal_failure(&[&finished]), None);
     }
 }

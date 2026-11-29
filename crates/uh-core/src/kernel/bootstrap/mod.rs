@@ -194,29 +194,30 @@ async fn ensure_kernel_python_uncached(
             let python = expand_home(&override_python);
             let python_str = python.to_string_lossy().to_string();
             let mut missing = Vec::new();
-            if !has_unharnessed_runtime(&python_str) {
-                missing.push(
-                    "a current unharnessed-runtime with callable rlm.host_request".to_string(),
-                );
-            }
-            if missing.is_empty() {
-                let missing_extras = missing_rlm_extra_import_labels(&python_str);
+            // One interpreter for the runtime check and every import: the
+            // separate probes each paid a cold interpreter start. The probe
+            // is direct — the managed venv's disk memo is never touched.
+            let probe = has_unharnessed_runtime(&python_str, &options.python_skills);
+            if probe.ready {
+                let missing_extras = missing_rlm_extra_import_labels(&probe);
                 if !missing_extras.is_empty() {
                     missing.push(format!(
                         "default Python packages ({})",
                         missing_extras.join(", ")
                     ));
+                } else if !options.python_skills.is_empty() {
+                    let missing_skills = missing_python_skill_import_labels(&probe);
+                    if !missing_skills.is_empty() {
+                        options.report(&format!(
+                            "Warning: Python skills unavailable in UNHARNESSED_KERNEL_PYTHON and will be disabled: {}",
+                            missing_skills.join(", ")
+                        ));
+                    }
                 }
-            }
-            if missing.is_empty() && !options.python_skills.is_empty() {
-                let missing_skills =
-                    missing_python_skill_import_labels(&python_str, &options.python_skills);
-                if !missing_skills.is_empty() {
-                    options.report(&format!(
-                        "Warning: Python skills unavailable in UNHARNESSED_KERNEL_PYTHON and will be disabled: {}",
-                        missing_skills.join(", ")
-                    ));
-                }
+            } else {
+                missing.push(
+                    "a current unharnessed-runtime with callable rlm.host_request".to_string(),
+                );
             }
             if missing.is_empty() {
                 return Ok(python);

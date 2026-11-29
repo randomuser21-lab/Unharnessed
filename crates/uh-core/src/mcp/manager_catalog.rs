@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::catalog_plugin_views::{
     build_connection_views, build_plugin_views, AcpServerRow, BuildViewsInputs, McpPluginView,
@@ -29,6 +29,22 @@ use super::service_catalog::{
 use super::McpServerConfig;
 use super::{McpManager, ResolvedIntegration};
 use crate::auth::types::AuthCredential;
+
+/// Derived paste labels are pure display copy of one resolved descriptor.
+/// Cached for the life of a catalog resolution; `resolve_service_catalog`
+/// clears it before publishing a new descriptor set (construction/refresh).
+fn paste_label_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The one real probe (and therefore the one `reqwest::Client`) shared by
+/// paste-install requests without an injected probe. Cloning the returned
+/// handle clones its `Arc`; built once on first use.
+fn default_probe() -> &'static McpEndpointProbe {
+    static PROBE: OnceLock<McpEndpointProbe> = OnceLock::new();
+    PROBE.get_or_init(|| McpEndpointProbe::new(Arc::new(super::probe::ReqwestMcpProbe::default())))
+}
 
 /// The remote catalog seam: returns the parsed snapshot when one is
 /// available (the default reads the disk cache, then the bundled asset).
@@ -68,6 +84,9 @@ impl McpManager {
         let catalog_available = remote.is_some();
         let remote_entries = remote.map(|catalog| catalog.entries);
         let records = self.connection_store.lock().unwrap().records();
+        // New descriptors can change a derived label: invalidate the cache
+        // before publishing the new resolution.
+        paste_label_cache().lock().unwrap().clear();
         self.service_catalog =
             resolve_mcp_service_catalog(&sources, remote_entries.as_deref(), &records);
         self.catalog_available = catalog_available;
@@ -192,14 +211,29 @@ impl McpManager {
     /// What a pasteable token service asks for ("GitHub personal access
     /// token"); `None` for any other server.
     pub fn paste_token_label(&self, server: &str) -> Option<String> {
-        let service = self
-            .service_descriptor(server)
-            .filter(|service| is_pasteable_token_service(service))?;
-        let credential = super::catalog_views::mcp_paste_credential(service)?;
-        Some(super::catalog_views::mcp_credential_field_prompt_label(
-            service,
-            &credential.field,
-        ))
+        {
+            let cache = paste_label_cache().lock().unwrap();
+            if let Some(cached) = cache.get(server) {
+                return cached.clone();
+            }
+        }
+        let Some(service) = self.service_descriptor(server) else {
+            // Unknown names are not cached (the cache is keyed by service
+            // id, and callers may probe names that are not in the catalog).
+            return None;
+        };
+        let label = if is_pasteable_token_service(service) {
+            super::catalog_views::mcp_paste_credential(service).map(|credential| {
+                super::catalog_views::mcp_credential_field_prompt_label(service, &credential.field)
+            })
+        } else {
+            None
+        };
+        paste_label_cache()
+            .lock()
+            .unwrap()
+            .insert(server.to_string(), label.clone());
+        label
     }
 
     /// The async handles one connection acts through (credential store,
@@ -213,9 +247,9 @@ impl McpManager {
 
     /// The probe seam (injected in tests; the real handshake in product).
     fn probe(&self) -> McpEndpointProbe {
-        self.probe_override.clone().unwrap_or_else(|| {
-            McpEndpointProbe::new(Arc::new(super::probe::ReqwestMcpProbe::default()))
-        })
+        self.probe_override
+            .clone()
+            .unwrap_or_else(|| default_probe().clone())
     }
 }
 
@@ -251,7 +285,7 @@ impl McpManager {
         let credentials = SnapshotCredentials::empty();
         let records = self.records_by_id();
         let mut integrations: HashMap<String, ResolvedIntegration> = HashMap::new();
-        for service in self.service_catalog.descriptors.clone() {
+        for service in &self.service_catalog.descriptors {
             if service.transport.endpoint().is_none() {
                 continue;
             }
@@ -263,7 +297,7 @@ impl McpManager {
             let credential = credentials.get(&format!("mcp:{}", service.service_id));
             let eligibility = mcp_login_eligibility(
                 &service.service_id,
-                Some(&service),
+                Some(service),
                 None,
                 record,
                 credential,
@@ -274,7 +308,7 @@ impl McpManager {
             // credential: the marker tells the kernel where the bearer
             // comes from, and the config is only served once credentials
             // exist (is_authed).
-            let static_token = is_pasteable_token_service(&service);
+            let static_token = is_pasteable_token_service(service);
             let config_url = if eligibility.repair && record.is_some() {
                 eligibility
                     .endpoint

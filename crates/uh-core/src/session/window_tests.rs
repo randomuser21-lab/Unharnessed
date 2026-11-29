@@ -585,12 +585,13 @@ fn reverse_reader_preserves_long_lines_and_unterminated_tail() {
         file: std::fs::File::open(path).unwrap(),
         position: body.len() as u64,
         pending: Vec::new(),
+        scratch: Vec::new(),
         line_start: 0,
         reads: WindowReadStats::default(),
     };
     let mut lines = Vec::new();
-    while let Some(line) = reader.next().unwrap() {
-        lines.push(String::from_utf8(line).unwrap());
+    while reader.next().unwrap() {
+        lines.push(String::from_utf8(reader.scratch.clone()).unwrap());
     }
     assert_eq!(lines, vec!["last".to_owned(), long, "first".to_owned()]);
 }
@@ -699,7 +700,9 @@ fn adopted_context_matches_unadopted_window_byte_for_byte() {
             "{phase} reference open cache state"
         );
         assert!(!reference.entries().is_empty());
-        assert!(!reference.raw_entries().is_empty());
+        // Raw lines are no longer resident in production; derive the oracle's
+        // expected lines from the parsed retained rows instead.
+        assert!(!super::test_raw_lines(reference.entries()).is_empty());
         let adopted = WindowedSessionStore::open(&path).unwrap().unwrap();
         let mut manager = super::super::manager::SessionManager::in_memory(dir.path());
         manager.adopt_window(adopted);
@@ -738,10 +741,14 @@ fn detached_window_serves_lookups_but_not_its_own_context() {
     let mut window = WindowedSessionStore::open(&path).unwrap().unwrap();
     let (bodies, raw) = window.take_retained();
     assert!(!bodies.is_empty());
-    assert!(!raw.is_empty());
+    // The second slot is intentionally empty now; derive the same oracle from
+    // the parsed rows that were adopted, then confirm nothing stays in the
+    // window after the detach.
+    assert!(raw.is_empty());
+    assert!(!super::test_raw_lines(&bodies).is_empty());
     assert!(window.retained_detached());
     assert!(window.entries().is_empty());
-    assert!(window.raw_entries().is_empty());
+    assert!(super::test_raw_lines(window.entries()).is_empty());
     assert_eq!(window.message_count(), 221);
     assert!(window.has_non_bootstrap_entries());
     assert!(window.has_thinking_level());
