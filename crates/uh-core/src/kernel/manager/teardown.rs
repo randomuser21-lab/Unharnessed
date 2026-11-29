@@ -191,10 +191,11 @@ impl Inner {
                 orphan_journal::reap_kernel_orphan_processes(pid);
             }
         }
-        // The journal is shared by every kernel of this host: release this
-        // manager's registration only after its own reaping above. The last
-        // teardown removes the file, so stale records cannot accumulate.
-        if self.journal_registered.swap(false, Ordering::SeqCst) {
+        // The journal is shared by every kernel of this host: release each
+        // outstanding registration only after this manager's own reaping
+        // above. The last teardown removes the file, so stale records cannot
+        // accumulate across restarts or sibling kernels.
+        for _ in 0..self.journal_users.swap(0, Ordering::SeqCst) {
             orphan_journal::release_journal();
         }
         *lock(&self.start_memo) = None;
