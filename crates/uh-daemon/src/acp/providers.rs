@@ -47,8 +47,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth_panel::{
-    AuthPanelHandle, AuthPanelRequest, FlowCancel, PastePromptTone, PasteStyle, PrimeTeamOption,
-    PrimeTeamPick,
+    AuthPanelHandle, AuthPanelRequest, FlowCancel, PastePromptTone, PasteStyle,
 };
 use crate::provider_auth::{
     AuthFlow, AuthStatusStyle, AuthType, ProviderAuthCommands, ProviderAuthOutcome, ProviderRow,
@@ -107,17 +106,12 @@ enum PendingPrompt {
         reply: oneshot::Sender<Option<String>>,
         allow_empty: bool,
     },
-    Team {
-        reply: oneshot::Sender<PrimeTeamPick>,
-        teams: Vec<PrimeTeamOption>,
-    },
 }
 
 /// What a credential is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Method {
-    Subscription,
     ApiKey,
 }
 
@@ -149,9 +143,6 @@ struct ProviderEntry {
     /// provider's slot holds the other kind of credential; `expired`).
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
-    /// The Anthropic subscription warning, on the row that uses it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    warning: Option<String>,
     /// A local server's address and models, from models.json.
     #[serde(skip_serializing_if = "Option::is_none")]
     local: Option<LocalEntry>,
@@ -363,23 +354,6 @@ impl Providers {
                         "optional": tone == PastePromptTone::Muted,
                     })
                 }
-                AuthPanelRequest::SelectTeam {
-                    teams,
-                    current,
-                    reply,
-                } => {
-                    let options: Vec<Value> = teams
-                        .iter()
-                        .map(|team| json!({ "id": team.team_id, "name": team.name, "role": team.role }))
-                        .collect();
-                    let prompt_id = self.park(PendingPrompt::Team { reply, teams });
-                    json!({
-                        "kind": "team",
-                        "promptId": prompt_id,
-                        "teams": options,
-                        "current": current,
-                    })
-                }
                 // The settled requests belong to the TUI's session wrapper;
                 // here the flow's own result settles the request.
                 AuthPanelRequest::ProviderSettled { .. } | AuthPanelRequest::McpSettled { .. } => {
@@ -454,22 +428,6 @@ impl Providers {
             (PendingPrompt::Text { reply, .. }, "dismiss") => {
                 let _ = reply.send(None);
             }
-            (PendingPrompt::Team { reply, teams }, "team") => {
-                let pick = match answer.get("teamId").and_then(Value::as_str) {
-                    None => PrimeTeamPick::PersonalAccount,
-                    Some(team_id) => {
-                        let Some(team) = teams.iter().find(|team| team.team_id == team_id) else {
-                            prompts.insert(prompt_id, PendingPrompt::Team { reply, teams });
-                            return Err(format!("no team {team_id} in prompt {prompt_id}"));
-                        };
-                        PrimeTeamPick::Team(team.clone())
-                    }
-                };
-                let _ = reply.send(pick);
-            }
-            (PendingPrompt::Team { reply, .. }, "dismiss") => {
-                let _ = reply.send(PrimeTeamPick::Cancelled);
-            }
             (pending, kind) => {
                 prompts.insert(prompt_id, pending);
                 return Err(format!(
@@ -510,14 +468,13 @@ impl Providers {
     async fn entries(&self) -> Vec<ProviderEntry> {
         let models_json = self.agent_dir.join("models.json");
         let servers = tokio::task::spawn_blocking(move || local::local_providers(&models_json));
-        let (rows, stored, warning, servers) = tokio::join!(
+        let (rows, stored, servers) = tokio::join!(
             self.auth.login_options(),
             self.auth.logout_options(),
-            self.auth.anthropic_subscription_warning(),
             servers,
         );
         let servers = servers.unwrap_or_default();
-        let mut entries: Vec<ProviderEntry> = rows
+        let entries: Vec<ProviderEntry> = rows
             .iter()
             .map(|row| {
                 let server = servers.iter().find(|server| server.id == row.id);
@@ -539,10 +496,7 @@ impl Providers {
                 ProviderEntry {
                     id: row.id.clone(),
                     name: server.map_or_else(|| row.name.clone(), |server| server.name.clone()),
-                    method: match row.auth_type {
-                        AuthType::Oauth => Method::Subscription,
-                        AuthType::ApiKey => Method::ApiKey,
-                    },
+                    method: Method::ApiKey,
                     login: match row.flow {
                         AuthFlow::TerminalFlow => Login::Browser,
                         AuthFlow::ApiKeyPrompt => Login::ApiKey,
@@ -550,7 +504,6 @@ impl Providers {
                     connected,
                     removable,
                     note,
-                    warning: None,
                     local: server.map(|server| LocalEntry {
                         base_url: server.base_url.clone(),
                         models: server.models.clone(),
@@ -558,18 +511,6 @@ impl Providers {
                 }
             })
             .collect();
-        // The warning follows the credential that triggers it: a stored
-        // subscription login, else a subscription token used as the API key.
-        if let Some(warning) = warning {
-            let uses = |method: Method| {
-                entries.iter().position(|entry| {
-                    entry.id == "anthropic" && entry.method == method && entry.connected
-                })
-            };
-            if let Some(index) = uses(Method::Subscription).or_else(|| uses(Method::ApiKey)) {
-                entries[index].warning = Some(warning.to_string());
-            }
-        }
         entries
     }
 }

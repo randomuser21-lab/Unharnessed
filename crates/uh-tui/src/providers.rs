@@ -57,20 +57,10 @@ pub struct Prompt {
     pub optional: bool,
 }
 
-/// The teams a sign-in asks to choose from.
-#[derive(Clone, Debug)]
-pub struct Teams {
-    pub prompt: u64,
-    /// Each team's id, its name, and the user's role in it.
-    pub list: Vec<(String, String, Option<String>)>,
-    pub current: Option<String>,
-}
-
 /// What a sign-in waits for the user to answer.
 #[derive(Clone, Debug)]
 enum Waits {
     Prompt(Prompt),
-    Teams(Teams),
 }
 
 /// The browser sign-in under way.
@@ -84,7 +74,6 @@ pub struct SignIn {
     /// The latest word on how it goes.
     pub status: Option<String>,
     pub prompt: Option<Prompt>,
-    pub teams: Option<Teams>,
     /// It failed: the screen stays until the user leaves it.
     pub error: Option<String>,
     /// Its request.
@@ -216,7 +205,6 @@ impl Providers {
                     instructions: None,
                     status: None,
                     prompt: None,
-                    teams: None,
                     error: None,
                     request: id,
                 });
@@ -228,16 +216,14 @@ impl Providers {
                     return;
                 };
                 let prompt = params.get("promptId").and_then(Value::as_u64);
-                let waits = match (sign_in.prompt.take(), sign_in.teams.take()) {
-                    (Some(asked), _) if Some(asked.id) == prompt => Waits::Prompt(asked),
-                    (_, Some(asked)) if Some(asked.prompt) == prompt => Waits::Teams(asked),
-                    (asked, teams) => {
-                        sign_in.prompt = asked;
-                        sign_in.teams = teams;
-                        return;
-                    }
+                let Some(asked) = sign_in
+                    .prompt
+                    .take()
+                    .filter(|asked| Some(asked.id) == prompt)
+                else {
+                    return;
                 };
-                self.asked.insert(id, Asked::Answer(waits));
+                self.asked.insert(id, Asked::Answer(Waits::Prompt(asked)));
             }
             _ => {}
         }
@@ -260,34 +246,12 @@ impl Providers {
             }
             Some("progress" | "waiting") => sign_in.status = text(update, "message"),
             Some("prompt") => {
-                sign_in.teams = None;
                 sign_in.prompt = prompt.map(|id| Prompt {
                     id,
                     message: text(update, "message").unwrap_or_default(),
                     secret: flag(update, "secret"),
                     allow_empty: flag(update, "allowEmpty"),
                     optional: flag(update, "optional"),
-                });
-            }
-            Some("team") => {
-                sign_in.prompt = None;
-                sign_in.teams = prompt.map(|prompt| Teams {
-                    prompt,
-                    list: (update.get("teams").and_then(Value::as_array))
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|team| {
-                            Some((
-                                team.get("id")?.as_str()?.to_string(),
-                                text(team, "name")?,
-                                text(team, "role"),
-                            ))
-                        })
-                        .collect(),
-                    current: update
-                        .get("current")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
                 });
             }
             _ => {}
@@ -326,7 +290,6 @@ impl Providers {
                 if let Some(why) = failed {
                     sign_in.error = Some(why);
                     sign_in.prompt = None;
-                    sign_in.teams = None;
                 } else {
                     let done = result.get("outcome").and_then(Value::as_str) == Some("done");
                     self.signed = (self.sign_in.take())
@@ -337,17 +300,12 @@ impl Providers {
             Asked::Answer(waits) => {
                 // Refused, what was asked shows again, unless the sign-in moved on.
                 let Some(sign_in) = (self.sign_in.as_mut()).filter(|sign_in| {
-                    refused(frame).is_some()
-                        && sign_in.error.is_none()
-                        && sign_in.prompt.is_none()
-                        && sign_in.teams.is_none()
+                    refused(frame).is_some() && sign_in.error.is_none() && sign_in.prompt.is_none()
                 }) else {
                     return;
                 };
-                match waits {
-                    Waits::Prompt(prompt) => sign_in.prompt = Some(prompt),
-                    Waits::Teams(teams) => sign_in.teams = Some(teams),
-                }
+                let Waits::Prompt(prompt) = waits;
+                sign_in.prompt = Some(prompt);
             }
         }
     }

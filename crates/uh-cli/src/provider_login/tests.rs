@@ -128,98 +128,12 @@ async fn login_options_list_providers_only() {
     std::env::remove_var("PRIME_API_KEY");
     let auth = ProviderAuth::new(dir.path(), agent.clone());
     let rows = auth.login_options().await;
-    // The TS OAuth registry rows render; every subscription flow is
-    // ported, so every row selects (the flows answer through the
-    // panel — never an after-selection error wall).
-    for (id, name) in SUBSCRIPTION_PROVIDERS {
-        let row = rows
-            .iter()
-            .find(|row| row.id == id && row.name == name)
-            .unwrap_or_else(|| panic!("the {id} subscription row renders"));
-        assert!(
-            row.available,
-            "the {id} row's flow is ported and selectable"
-        );
-    }
     // The operator's 2026-09-24 directive: /login is providers only —
     // the service rows (MCP OAuth integrations, the web search
     // credential) never appear; the /mcp view owns MCP logins.
     assert!(!rows.iter().any(|row| row.id == "serper"));
     assert!(!rows.iter().any(|row| row.id.starts_with("mcp:")));
-    // Prime Inference sorts first among the api-key rows (TS rule).
-    assert!(
-        rows.iter()
-            .position(|row| row.id == PRIME_INFERENCE_PROVIDER_ID)
-            < rows.iter().position(|row| row.id == "anthropic"),
-        "prime-inference sorts before the other api-key rows"
-    );
-}
-
-/// Port of the TS #2645 warning detection: the ban-risk warning is
-/// reported exactly when the active Anthropic credential is the
-/// subscription (a stored OAuth login or an `sk-ant-oat` key), and
-/// its text names the risk.
-#[tokio::test]
-async fn the_anthropic_subscription_warning_matches_the_active_credential() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(&agent).expect("agent dir");
-    std::env::remove_var("ANTHROPIC_API_KEY");
-    let auth = ProviderAuth::new(dir.path(), agent.clone());
-
-    // No credential: no warning.
-    assert_eq!(auth.anthropic_subscription_warning().await, None);
-
-    // A plain API key: no warning (an API key avoids the risk).
-    let mut storage = uh_core::auth::AuthStorage::create(&agent);
-    storage.set(
-        "anthropic",
-        AuthCredential::ApiKey {
-            key: "sk-ant-api03-plain".to_string(),
-            prime_team: None,
-        },
-    );
-    assert_eq!(auth.anthropic_subscription_warning().await, None);
-
-    // A subscription token key (TS `isAnthropicSubscriptionAuthKey`).
-    storage.set(
-        "anthropic",
-        AuthCredential::ApiKey {
-            key: "sk-ant-oat-subscription".to_string(),
-            prime_team: None,
-        },
-    );
-    let warning = auth
-        .anthropic_subscription_warning()
-        .await
-        .expect("a sk-ant-oat key is the subscription");
-    assert!(warning.contains("identifies as Claude Code"));
-    assert!(warning.contains("restricted or banned"));
-    assert!(warning.contains("An Anthropic API key avoids the risk"));
-
-    // A stored OAuth login is the subscription too.
-    storage.set(
-        "anthropic",
-        AuthCredential::Oauth {
-            access: "a".to_string(),
-            refresh: None,
-            expires: i64::MAX,
-            endpoint: None,
-            token_endpoint: None,
-            client_id: None,
-            resource: None,
-            issuer: None,
-            account_id: None,
-            enterprise_url: None,
-        },
-    );
-    assert!(auth.anthropic_subscription_warning().await.is_some());
-
-    // An env subscription key resolves active with no stored credential.
-    storage.remove("anthropic");
-    std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-oat-env");
-    assert!(auth.anthropic_subscription_warning().await.is_some());
-    std::env::remove_var("ANTHROPIC_API_KEY");
+    assert!(rows.iter().all(|row| row.available));
 }
 
 #[tokio::test]

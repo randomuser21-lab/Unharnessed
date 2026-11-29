@@ -389,9 +389,7 @@ pub async fn publish_config_options(
 /// available models (the TS `refreshAvailableModels` seam).
 pub(crate) fn acp_model_registry(agent_dir: &Path) -> uh_core::models::ModelRegistry {
     let auth = uh_core::auth::AuthStorage::create(agent_dir);
-    let mut registry = uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-    registry.load_private_authorization_from_cache();
-    registry
+    uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"))
 }
 
 /// The in-process transport's discovery result (TS

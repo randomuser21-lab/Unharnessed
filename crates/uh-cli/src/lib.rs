@@ -34,7 +34,6 @@ pub(crate) mod args;
 pub(crate) use uh_daemon::{auth_panel, provider_auth};
 #[allow(dead_code)]
 pub(crate) mod client_auth;
-pub(crate) mod codex_subscription_login;
 pub(crate) mod command_registry;
 pub(crate) mod config;
 pub(crate) mod file_processor;
@@ -48,11 +47,10 @@ pub(crate) mod mcp_command;
 #[allow(dead_code)]
 pub(crate) mod mcp_login;
 pub(crate) mod mode;
-pub(crate) mod prime_inference_login;
 pub(crate) mod prompt_command;
 pub(crate) mod provider_login;
 pub(crate) mod public_command;
-pub(crate) mod subscription_login;
+pub(crate) mod session_export;
 
 /// The runtime boundary: everything a mode-runner crate implements to plug
 /// into the `unharnessed` binary, plus the entry point that drives it.
@@ -95,6 +93,12 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         return run_runtime_bootstrap();
     }
 
+    // The terminal UI's verifier: a recorded conversation replayed on the
+    // screen, or drawn into text (crates/uh-tui).
+    if args.first().map(String::as_str) == Some("--tui-replay") {
+        return Ok(uh_tui::replay::run(&args[1..]));
+    }
+
     // Public command routing: help requests, removed commands, management
     // commands, and the model/session rewrites.
     let public_command = public_command::handle_public_command(args);
@@ -133,6 +137,13 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     if parsed.help {
         println!("{}", command_registry::format_top_level_help());
         return Ok(0);
+    }
+
+    if parsed.export.is_some() {
+        // The TS product only reaches the export subsystem through the
+        // `session export <file> [output]` rewrite; a standalone `--export`
+        // already exited as a removed-flag diagnostic above.
+        return session_export::run(&parsed, &crate::config::get_agent_dir());
     }
 
     if parsed.mode == Some(args::Mode::Acp) && !parsed.file_args.is_empty() {

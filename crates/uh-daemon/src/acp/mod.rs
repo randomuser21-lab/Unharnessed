@@ -503,20 +503,13 @@ async fn watch_models(
                 true
             }
         };
-        let (credentials, openrouter) = tokio::task::spawn_blocking({
+        let openrouter = tokio::task::spawn_blocking({
             let agent_dir = Arc::clone(&mode.agent_dir);
-            move || {
-                (
-                    uh_core::models::prime_credentials_for_dir(&agent_dir),
-                    uh_core::models::openrouter_signed_in(&agent_dir),
-                )
-            }
+            move || uh_core::models::openrouter_signed_in(&agent_dir)
         })
         .await
         .unwrap_or_default();
-        catalog
-            .refresh_with_credentials(forced, credentials.as_ref())
-            .await;
+        catalog.refresh(forced).await;
         if openrouter {
             catalog.refresh_openrouter(forced).await;
         }
