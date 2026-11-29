@@ -186,6 +186,9 @@ impl Inner {
         // pass it explicitly in the child's env (no process-wide mutation
         // after this point can misdirect a later kernel).
         let journal = orphan_journal::acquire_journal();
+        if journal.is_some() {
+            self.journal_users.fetch_add(1, Ordering::SeqCst);
+        }
         let mut env: HashMap<String, String> = std::env::vars().collect();
         for (key, value) in &self.options.env {
             env.insert(key.clone(), value.clone());
@@ -238,7 +241,15 @@ impl Inner {
                 if let Some(tx) = lock(&self.guarded).ready_tx.take() {
                     let _ = tx.send(Err(anyhow!("spawn error: {error}")));
                 }
-                if journal.is_some() {
+                // A failed spawn never had a child to track: give back the
+                // registration taken above (a concurrent teardown may have
+                // already released it).
+                if journal.is_some()
+                    && self
+                        .journal_users
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
                     orphan_journal::release_journal();
                 }
                 self.cleanup_resources(Signal::Term);
@@ -249,8 +260,6 @@ impl Inner {
             }
         };
         let pid = child.id().map_or(-1, |p| p as i32);
-        self.journal_registered
-            .store(journal.is_some(), Ordering::SeqCst);
         orphan_journal::record_orphan_process_state(pid, true);
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<i64>>();
         {
