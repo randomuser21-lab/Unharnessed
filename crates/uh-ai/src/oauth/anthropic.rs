@@ -15,6 +15,7 @@
 //! checks it between the race's poll steps and before its network
 //! steps, so an exited surface never receives a completed login.
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde_json::json;
@@ -197,9 +198,11 @@ pub(super) async fn wait_for_code(
         // prompt is the only path.
         RaceOutcome::Callback(None) => {
             if manual_available {
-                match manual_answer.await {
-                    None => return Err(LOGIN_CANCELLED.to_string()),
-                    Some(input) => parse_paste(&input, verifier)?,
+                match answer_or_cancelled(ui, manual_answer).await {
+                    Ok(Some(input)) => parse_paste(&input, verifier)?,
+                    // A cancelled paste answer and a cancelled wait both
+                    // end the login; a pending paste cannot hold it.
+                    Ok(None) | Err(_) => return Err(LOGIN_CANCELLED.to_string()),
                 }
             } else {
                 None
@@ -213,15 +216,37 @@ pub(super) async fn wait_for_code(
     }
     // The fallback prompt (TS `onPrompt`): neither the callback nor
     // the paste produced a code.
-    let answer = ui
-        .on_prompt(&OAuthPrompt {
+    let answer = answer_or_cancelled(
+        ui,
+        ui.on_prompt(&OAuthPrompt {
             message: PROMPT_MESSAGE.to_string(),
             placeholder: Some(redirect_uri.to_string()),
             allow_empty: false,
-        })
-        .await;
+        }),
+    )
+    .await?;
     let input = answer.ok_or_else(|| LOGIN_CANCELLED.to_string())?;
     parse_paste(&input, verifier)?.ok_or_else(|| "Missing authorization code".to_string())
+}
+
+/// Await one answer while re-checking the cooperative cancel between
+/// poll steps (the surface may exit without ever answering — a pending
+/// paste or prompt must not hold a cancelled flow).
+async fn answer_or_cancelled<T>(
+    ui: &dyn OAuthLoginUi,
+    answer: impl Future<Output = T>,
+) -> Result<T, String> {
+    tokio::pin!(answer);
+    let mut tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
+    loop {
+        if ui.is_cancelled() {
+            return Err(LOGIN_CANCELLED.to_string());
+        }
+        tokio::select! {
+            _ = tick.tick() => {}
+            output = &mut answer => return Ok(output),
+        }
+    }
 }
 
 /// What the race settled on.
