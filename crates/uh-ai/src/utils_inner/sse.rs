@@ -59,11 +59,20 @@ impl DecoderState {
     }
 }
 
+/// Consumed bytes are only compacted once this many of them have accumulated
+/// and they make up at least half the buffer. That bounds the total bytes
+/// memmoved to a constant factor of the input instead of moving the whole
+/// pending tail on every chunk.
+const COMPACT_THRESHOLD: usize = 4096;
+
 /// Incremental SSE decoder over text chunks.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     state: DecoderState,
     buffer: String,
+    /// Start of the unterminated line inside `buffer`; everything before it
+    /// has already been decoded into `state`.
+    start: usize,
 }
 
 impl SseDecoder {
@@ -73,10 +82,12 @@ impl SseDecoder {
 
     /// Feed a chunk of decoded text; returns complete events in order.
     pub fn push_text(&mut self, text: &str) -> Vec<ServerSentEvent> {
+        // Bytes before `self.start` were scanned by an earlier push and hold
+        // no line breaks, so resume scanning exactly where that push stopped.
         let mut index = self.buffer.len();
         self.buffer.push_str(text);
         let mut events = Vec::new();
-        let mut line_start = 0;
+        let mut line_start = self.start;
         let bytes = self.buffer.as_bytes();
         while index < bytes.len() {
             let break_len = match bytes[index] {
@@ -93,17 +104,25 @@ impl SseDecoder {
             index += break_len;
             line_start = index;
         }
-        self.buffer.drain(..line_start);
+        self.start = line_start;
+        // Compact once, only when the prefix is big enough to amortize the
+        // move; the pending tail is then at most as large as what we drop.
+        if self.start >= COMPACT_THRESHOLD && self.start >= self.buffer.len() / 2 {
+            self.buffer.drain(..self.start);
+            self.start = 0;
+        }
         events
     }
 
     /// Signal end of stream; flushes the final line and trailing event.
     pub fn finish(&mut self) -> Vec<ServerSentEvent> {
         let mut events = Vec::new();
+        let buffer = std::mem::take(&mut self.buffer);
+        let start = self.start;
+        self.start = 0;
         // Remaining buffer without a line break is the last line.
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            if let Some(event) = self.state.decode_line(&line) {
+        if start < buffer.len() {
+            if let Some(event) = self.state.decode_line(&buffer[start..]) {
                 events.push(event);
             }
         }
