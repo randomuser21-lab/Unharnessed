@@ -1437,17 +1437,13 @@ impl Session {
         true
     }
 
-    /// Enter on the providers' screen: the button it is on; on a sign-in's
-    /// teams, the chosen one; on the list, the chosen row, or the first of
-    /// those the filter leaves.
+    /// Enter on the providers' screen: the button it is on; on the list,
+    /// the chosen row, or the first of those the filter leaves.
     fn enter(&mut self) {
         let providers = &self.chat.providers;
         let Some(connect) = &self.desk.ui.connect else {
             return;
         };
-        if (providers.sign_in.as_ref()).is_some_and(|sign_in| sign_in.teams.is_some()) {
-            return self.team(connect.team);
-        }
         let acts = connect::acts(providers, connect);
         if let Some(act) = acts.get(connect.focus.min(acts.len().saturating_sub(1))) {
             return self.act(*act);
@@ -1497,26 +1493,6 @@ impl Session {
             connect.close();
         }
         self.ask(providers::LOGIN, &json!({ "providerId": provider }));
-    }
-
-    /// A team of the sign-in's is chosen: the personal account is the first.
-    fn team(&mut self, at: usize) {
-        let Some(teams) =
-            (self.chat.providers.sign_in.as_ref()).and_then(|sign_in| sign_in.teams.as_ref())
-        else {
-            return;
-        };
-        let team = match at.checked_sub(1) {
-            None => Value::Null,
-            Some(at) => match teams.list.get(at) {
-                Some((id, ..)) => json!(id),
-                None => return,
-            },
-        };
-        let answer =
-            json!({ "promptId": teams.prompt, "answer": { "kind": "team", "teamId": team } });
-        self.ask(providers::LOGIN_ANSWER, &answer);
-        self.follow();
     }
 
     /// A button of the providers' screen.
@@ -1597,14 +1573,6 @@ impl Session {
                 self.ask(providers::LOGIN_ANSWER, &answer);
                 self.follow();
             }
-            Act::Keep => {
-                let Some(teams) = sign_in.and_then(|sign_in| sign_in.teams.as_ref()) else {
-                    return;
-                };
-                let answer = json!({ "promptId": teams.prompt, "answer": { "kind": "dismiss" } });
-                self.ask(providers::LOGIN_ANSWER, &answer);
-                self.follow();
-            }
             Act::Stop => {
                 if providers.signing_in() {
                     self.notify(providers::LOGIN_CANCEL, &json!({}));
@@ -1673,7 +1641,6 @@ impl Session {
                 }
             }
             Spot::Do(act) => self.act(act),
-            Spot::Team(at) => self.team(at),
             Spot::Pick(at) => {
                 if self.desk.pick(at) {
                     return self.submit(false);

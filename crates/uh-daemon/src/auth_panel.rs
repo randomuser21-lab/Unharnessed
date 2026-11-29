@@ -17,30 +17,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::provider_auth::ProviderAuthOutcome;
 
-/// One Prime team option (TS `PrimeTeam` as the selector renders it).
-/// `created_at` is carry-through metadata the flow stores with the
-/// selection (the picker never renders it).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrimeTeamOption {
-    pub team_id: String,
-    pub name: String,
-    pub slug: Option<String>,
-    pub role: Option<String>,
-    pub created_at: Option<String>,
-}
-
-/// The team picker's answer (TS `PrimeTeamSelectorComponent`'s
-/// `onSelect`/`onCancel`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrimeTeamPick {
-    /// TS `onSelect(team)`.
-    Team(PrimeTeamOption),
-    /// TS `onSelect(null)`: the personal account.
-    PersonalAccount,
-    /// TS `onCancel`: the stored selection stays untouched.
-    Cancelled,
-}
-
 /// How the paste field renders its value (TS `MenuSearchInput`'s masked
 /// mode: the token paste panel renders bullets, the login dialog
 /// renders the typed key).
@@ -107,15 +83,6 @@ pub enum AuthPanelRequest {
         style: PasteStyle,
         allow_empty: bool,
         reply: oneshot::Sender<Option<String>>,
-    },
-    /// TS `PrimeTeamSelectorComponent` mounts over the panel: Esc
-    /// cancels the selection (the stored selection stays).
-    SelectTeam {
-        teams: Vec<PrimeTeamOption>,
-        /// TS `currentTeamId`: the stored selection's team id; `None`
-        /// marks the personal account current.
-        current: Option<String>,
-        reply: oneshot::Sender<PrimeTeamPick>,
     },
     /// A provider login settled (`/login`'s rows): the outcome row
     /// applies and the panel unmounts. `provider` is the row's provider
@@ -328,31 +295,6 @@ impl AuthPanelHandle {
         tokio::select! {
             answered = answer => answered.unwrap_or(None),
             () = self.cancelled_wait() => None,
-        }
-    }
-
-    /// TS `PrimeTeamSelectorComponent`: the team picker; a cancel
-    /// answers [`PrimeTeamPick::Cancelled`] (the stored selection
-    /// stays).
-    pub async fn select_team(
-        &self,
-        teams: Vec<PrimeTeamOption>,
-        current: Option<&str>,
-    ) -> PrimeTeamPick {
-        // An exited pane can never answer the picker: a cancelled flow
-        // returns the cancelled pick (the stored selection stays).
-        if self.cancelled() {
-            return PrimeTeamPick::Cancelled;
-        }
-        let (reply, answer) = oneshot::channel();
-        self.send(AuthPanelRequest::SelectTeam {
-            teams,
-            current: current.map(str::to_string),
-            reply,
-        });
-        tokio::select! {
-            picked = answer => picked.unwrap_or(PrimeTeamPick::Cancelled),
-            () = self.cancelled_wait() => PrimeTeamPick::Cancelled,
         }
     }
 

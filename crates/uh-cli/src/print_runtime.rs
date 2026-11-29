@@ -298,7 +298,6 @@ async fn build_headless_engine_with(
         let auth = uh_core::auth::AuthStorage::create(&agent_dir);
         let mut registry =
             uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-        registry.load_private_authorization_from_cache();
         let settings = uh_core::settings::SettingsManager::create(&cwd, &agent_dir);
         let model = select_model(
             &mut registry,
@@ -548,7 +547,6 @@ fn headless_image_model_router(
             let auth = uh_core::auth::AuthStorage::create(&decide_agent_dir);
             let mut registry =
                 uh_core::models::ModelRegistry::create(auth, decide_agent_dir.join("models.json"));
-            registry.load_private_authorization_from_cache();
             let available: Vec<uh_types::ai::Model> =
                 registry.get_available().into_iter().cloned().collect();
             // Route acceptance uses the same resolved-auth result the arm
@@ -605,7 +603,6 @@ fn headless_image_model_router(
                 let auth = uh_core::auth::AuthStorage::create(&agent_dir);
                 let mut registry =
                     uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-                registry.load_private_authorization_from_cache();
                 let resolved_auth = registry
                     .get_api_key_and_headers(&resolved.model, resolved.model.headers.as_ref());
                 let target = uh_core::session_engine::provider_adapter::ProviderTarget {

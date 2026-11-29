@@ -12,7 +12,8 @@ use crate::chat::Chat;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
 use crate::motion::spinner;
-use crate::providers::{Key, Prompt, Provider, Providers, SignIn, Teams};
+use crate::prefs::{Item, Tab};
+use crate::providers::{Key, Prompt, Provider, Providers, SignIn};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{ACCENT, DANGER, INK, RAISED};
 use crate::view::{caret, with_caret, Area, Screen, Ui, MARGIN};
@@ -57,8 +58,6 @@ pub enum Act {
     /// On a sign-in that failed: once more, or back to the list.
     Retry,
     Close,
-    /// On a sign-in's teams: the choice stays as it is.
-    Keep,
 }
 
 /// What a click lands on.
@@ -70,8 +69,6 @@ pub enum Spot {
     Row(Key),
     Leave(Key),
     Do(Act),
-    /// A team of a sign-in, by its place: the personal account first.
-    Team(usize),
     /// Under the message box, what leads to this screen.
     Connect,
     /// A file the `@` menu offers, by its place.
@@ -104,6 +101,8 @@ pub enum Spot {
     /// it as it was.
     Detach(usize),
     Keep,
+    /// Beside the wordmark: the settings.
+    Settings,
     /// On top of the message box, the messages that wait: their head,
     /// which folds them or opens them; a message's row, which brings it
     /// back to the box to be changed, as its pencil does; what sends it
@@ -115,6 +114,18 @@ pub enum Spot {
     Rush(u64),
     Hold(u64),
     Unqueue(u64),
+    /// On the settings' screen: a tab; a row, to act on it; the switch at
+    /// the end of a row that also opens; what removes a row. In an open
+    /// form: where the keys go, by its place among the form's stops (a
+    /// button is pressed); an option of the choice at that place; a row
+    /// of its list.
+    Tab(Tab),
+    Pref(Item),
+    Flip(Item),
+    Drop(Item),
+    Stop(usize),
+    Opt(usize, usize),
+    Entry(usize),
 }
 
 /// A row's form.
@@ -145,8 +156,6 @@ pub struct Connect {
     asked: Option<u64>,
     /// The sign-in's other way is open.
     pub other: bool,
-    /// The team the arrows chose.
-    pub team: usize,
     /// When the sign-in's address or code was last copied.
     pub copied: Option<f64>,
     /// The first row in view, and whether the chosen row is to be brought into it.
@@ -224,9 +233,7 @@ pub fn acts(providers: &Providers, connect: &Connect) -> Vec<Act> {
         if sign_in.url.is_some() {
             acts.extend([Act::Open, Act::Copy]);
         }
-        if sign_in.teams.is_some() {
-            acts.push(Act::Keep);
-        } else if asking(sign_in, connect).is_some() {
+        if asking(sign_in, connect).is_some() {
             acts.push(Act::Continue);
         } else if beside(sign_in) {
             acts.push(Act::Other);
@@ -292,7 +299,6 @@ impl Connect {
         }
         if providers.sign_in.is_none() {
             self.other = false;
-            self.team = 0;
             self.copied = None;
         }
     }
@@ -327,14 +333,9 @@ impl Connect {
         self.target(providers)
     }
 
-    /// The arrows: the chosen row moves `by` rows through the list, or the
-    /// chosen team through the sign-in's.
+    /// The arrows: the chosen row moves `by` rows through the list.
     pub fn step(&mut self, by: isize, providers: &Providers) {
-        if let Some(sign_in) = &providers.sign_in {
-            if let Some(teams) = &sign_in.teams {
-                self.team = (self.team.saturating_add_signed(by)).min(teams.list.len());
-                self.reveal.set(true);
-            }
+        if providers.sign_in.is_some() {
             return;
         }
         if self.form.is_some() {
@@ -841,50 +842,6 @@ fn page_rows(
     rows.push(Row::blank());
     rows
 }
-
-/// The teams a sign-in asks to choose from, the personal account first,
-/// the current one marked; then what keeps the choice as it is. Answers
-/// its rows, and the chosen team's among them.
-fn team_rows(
-    teams: &Teams,
-    connect: &Connect,
-    buttons: &Buttons,
-    inner: usize,
-) -> (Vec<Row>, usize) {
-    let mut rows = vec![title("Choose a team"), Row::blank()];
-    let mut chosen = 0;
-    let personal = ("Personal account", None, teams.current.is_none());
-    let named = teams.list.iter().map(|(id, name, role)| {
-        let current = teams.current.as_deref() == Some(id.as_str());
-        (name.as_str(), role.as_deref(), current)
-    });
-    for (at, (name, role, current)) in std::iter::once(personal).chain(named).enumerate() {
-        let lit = connect.team == at || buttons.over == Some(&Spot::Team(at));
-        let ink = if lit { Ink::text() } else { Ink::of(INK, 0.78) };
-        let mut text = glyphs(name, ink, 0);
-        if let Some(role) = role {
-            text.extend(glyphs(&format!("   {role}"), Ink::muted(), 0));
-        }
-        if current {
-            text.extend(glyphs("   ✓", Ink::accent(), 0));
-        }
-        let mut line = Line::at(2, fit(text, inner.saturating_sub(4)));
-        if lit {
-            line = line.on(RAISED, 0, inner);
-        }
-        if connect.team == at {
-            chosen = rows.len();
-        }
-        rows.push(Row::of(line).on(0, inner, Spot::Team(at)));
-    }
-    rows.push(Row::blank());
-    let keep = buttons.button(Act::Keep, "Keep the current choice", Look::Quiet, true);
-    rows.push(side_by_side(vec![keep], 0));
-    rows.push(Row::blank());
-    (rows, chosen)
-}
-
-/// What a sign-in asks to be written: what it says of it, its field, what sends it.
 fn prompt_rows(
     prompt: &Prompt,
     label: &str,
@@ -939,7 +896,7 @@ fn sign_in_rows(
     }
     let asked = asking(sign_in, connect);
     let other = beside(sign_in);
-    let mut seen = None;
+    let seen = None;
     if let (Some(asked), false) = (asked, other) {
         rows.extend(prompt_rows(
             asked,
@@ -950,11 +907,7 @@ fn sign_in_rows(
             inner,
         ));
     }
-    if let Some(teams) = &sign_in.teams {
-        let (teams, chosen) = team_rows(teams, connect, buttons, inner);
-        seen = Some((rows.len() + chosen, rows.len() + chosen + 1));
-        rows.extend(teams);
-    } else if asked.is_none() || other {
+    if asked.is_none() || other {
         let says = (sign_in.status.as_deref()).unwrap_or(if sign_in.url.is_some() {
             "Waiting for you to sign in"
         } else {
@@ -965,19 +918,8 @@ fn sign_in_rows(
         rows.push(Row::of(Line::of(fit(wait, inner))));
         rows.push(Row::blank());
     }
-    // Prime's other way is a key; the others', the address the browser could not deliver.
-    let prime = sign_in.provider == "prime-inference";
+    // The address the browser could not deliver.
     match (asked, other) {
-        (Some(asked), true) if prime => {
-            rows.extend(prompt_rows(
-                asked,
-                "Prime API key",
-                true,
-                connect,
-                buttons,
-                inner,
-            ));
-        }
         (Some(asked), true) => {
             let label = "Copy the address of the page your browser ended on (it may not load) and paste it here.";
             rows.extend(prompt_rows(
@@ -990,11 +932,7 @@ fn sign_in_rows(
             ));
         }
         (None, true) => {
-            let label = if prime {
-                "Use an API key instead"
-            } else {
-                "Signed in, but nothing happens?"
-            };
+            let label = "Signed in, but nothing happens?";
             let link = buttons.button(Act::Other, label, Look::Link, true);
             rows.push(side_by_side(vec![link], 0));
             rows.push(Row::blank());
