@@ -6,7 +6,7 @@
       "tool": "ipython",
       "name": "ipython",
       "label": "ipython",
-      "description": "Run Python code in the persistent REPL.",
+      "description": "Run Python cells. `code` is an array; order is preserved. A single cell without flags runs in the persistent REPL. Multiple cells run in isolated parallel kernels: they see current REPL variables but do not share variables they create; exact duplicates run once and their side effects are not replayed. `background: true` detaches even a single cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with Python's open().",
       "promptSnippet": "ipython - persistent Python REPL for code, state, and bash() orchestration",
       "executionMode": "sequential",
       "parameters": {
@@ -16,8 +16,25 @@
         ],
         "properties": {
           "code": {
-            "type": "string",
-            "description": "Python code to run."
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "Non-empty array of Python cell sources. Exact duplicates run once."
+          },
+          "background": {
+            "type": "boolean",
+            "default": false,
+            "description": "Detach all cells, even one. Immediate [bg:n] ack; results arrive later as [ipython-done] rows."
+          },
+          "wait_for": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^bg:[0-9]+$"
+            },
+            "description": "Handles such as bg:0. Wait first, prepend their outputs, then run code."
           }
         }
       }
