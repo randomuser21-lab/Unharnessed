@@ -36,7 +36,7 @@ Pass `code` as an array of strings; each string is one cell.
 Several handles can be awaited together with `gather`: `results = await
 gather(h1, h2)` returns their results in argument order.
 
-<rules>
+## Rules
 1. Verify with the REPL. Never claim you read a file, ran a command or got a
    result unless a tool result in this conversation shows it. If evidence is
    missing, say so plainly instead of filling the gap.
@@ -57,7 +57,6 @@ gather(h1, h2)` returns their results in argument order.
    command's notification can arrive on a later turn.
 8. Do not hold the turn with `sleep` or long blocking awaits: end the turn and
    wait for the notification.
-</rules>
 
 <long_tasks>
 For work with several dependent steps, keep the persistent plan offered by the
