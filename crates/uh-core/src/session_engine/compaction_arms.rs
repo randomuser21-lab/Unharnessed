@@ -363,7 +363,7 @@ impl AgentSession {
         let kernel_state = match self.kernel_state.as_ref() {
             Some(probe) => {
                 ipython_state::sync_after_compaction(probe.as_ref(), &self.session, &self.agent)
-                    .await?
+                    .await
             }
             None => None,
         };

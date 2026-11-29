@@ -225,33 +225,34 @@ pub async fn capture_notice_content(probe: &dyn CompactionKernelProbe) -> Option
 /// returned for the surfaces to broadcast as a `message_start` /
 /// `message_end` pair. `None` when no notice landed (no running kernel).
 ///
-/// # Errors
-///
-/// Returns the underlying I/O error when the durable notice row cannot be
-/// appended. A session with no running kernel returns `Ok(None)` without
-/// touching the disk.
+/// The append is best-effort, like `record_compaction_outcome`: a compaction
+/// that already committed must not turn into an error because the notice row
+/// could not be written. The row stays in the live entries on a failed write,
+/// so an in-process context rebuild still sees it; the error is only logged.
+/// A session with no running kernel returns `None` without touching the disk.
 pub async fn sync_after_compaction(
     probe: &dyn CompactionKernelProbe,
     session: &Arc<tokio::sync::Mutex<SessionManager>>,
     agent: &Arc<Agent>,
-) -> std::io::Result<Option<CustomMessage>> {
-    let Some(content) = capture_notice_content(probe).await else {
-        return Ok(None);
-    };
+) -> Option<CustomMessage> {
+    let content = capture_notice_content(probe).await?;
     let row = notice_message(content);
     {
         let mut session = session.lock().await;
-        session.append_custom_message(
+        let (_, write_error) = session.append_custom_message_retained(
             &row.custom_type,
             row.content.clone(),
             row.display,
             row.details.clone(),
-        )?;
+        );
+        if let Some(error) = write_error {
+            eprintln!("uh-core: ipython_state row not persisted: {error}");
+        }
     }
     let Some(loop_message) = crate::session_engine::session_message_to_loop(
         &uh_types::session::AgentMessage::Custom(row.clone()),
     ) else {
-        return Ok(Some(row));
+        return Some(row);
     };
     let state = agent.state().await;
     let mut messages = state.messages;
@@ -266,7 +267,7 @@ pub async fn sync_after_compaction(
         messages.push(loop_message);
     }
     agent.set_messages(messages).await;
-    Ok(Some(row))
+    Some(row)
 }
 
 #[cfg(test)]
