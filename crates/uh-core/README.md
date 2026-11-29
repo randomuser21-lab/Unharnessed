@@ -33,7 +33,7 @@ The session engine.
   kernel.
 - `autonomous` — autonomous-mode state, limits, quality gates (with
   `workspace_snapshot` for git worktree capture).
-- `auth`, `models`, `settings`, `goals`, `export_html`, `platform` (process
+- `auth`, `models`, `settings`, `goals`, `platform` (process
   control, locks, permissions, shell selection, atomic rename), `tools`
   (`ipython` and the code previews).
 
@@ -48,8 +48,8 @@ telemetry, updates or package installs (removed, see `UNHARNESSED_PLAN.md`).
 `session_engine::engine::{create_session, SessionEngineConfig, SessionEngine}`
 and the session-engine types the transports drive; `kernel` (provisioner and
 manager), `session::manager::SessionManager`, `settings::SettingsManager`,
-`resources::load_resources`, `prompts`, `mcp::McpManager`, `auth`, `models`,
-`export_html`. Subsystem internals are `pub(crate)`.
+`resources::load_resources`, `prompts`, `mcp::McpManager`, `auth`, `models`.
+Subsystem internals are `pub(crate)`.
 
 ## Depends on
 

@@ -7,7 +7,7 @@ The `unharnessed` binary and composition root.
 - Argument parsing, mode selection and exit codes. Modes: `-p` (print, `text`
   or `json` via `--mode`), `--mode acp`, and the terminal UI when launched
   in a terminal without either. Public commands: `help`,
-  `mcp add|list|get|remove`, `model list`, `session export`, `prompt`. The
+  `mcp add|list|get|remove`, `model list`, `prompt`. The
   old TUI, the daemon modes and their commands (`agents`, `attach`, `status`, `doctor`,
   `shutdown`, `update`, `schedule`, ...) were removed; the old names print
   removal guidance.

@@ -58,16 +58,6 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["model"], "model list [search]", "Inspect available models"),
     CommandSpec::new(&["model", "list"], "model list [search]", "List available models"),
     CommandSpec::new(
-        &["session"],
-        "session export <file> [output]",
-        "Manage saved sessions",
-    ),
-    CommandSpec::new(
-        &["session", "export"],
-        "session export <file> [output]",
-        "Export a saved session to HTML",
-    ),
-    CommandSpec::new(
         &["prompt"],
         "prompt [--model <selector>] [--cwd <dir>] [--json]",
         "Print the assembled system prompt with its layer breakdown",
