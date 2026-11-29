@@ -134,6 +134,7 @@ impl SessionManager {
             labels_by_id: HashMap::new(),
             label_timestamps_by_id: HashMap::new(),
             leaf_id: None,
+            unpersisted_leaf_id: None,
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
         };

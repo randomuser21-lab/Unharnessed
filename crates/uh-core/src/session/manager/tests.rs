@@ -5,6 +5,62 @@
 use super::*;
 
 #[test]
+fn failed_retained_write_stays_in_the_served_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let user = |text: &str| {
+        uh_types::session::AgentMessage::User(uh_types::ai::UserMessage {
+            content: uh_types::ai::UserContent::Text(text.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    };
+    let assistant = uh_types::session::AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+        content: vec![],
+        api: "openai-completions".to_string(),
+        provider: "test".to_string(),
+        model: "m".to_string(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: uh_types::ai::Usage::default(),
+        stop_reason: uh_types::ai::StopReason::Stop,
+        stop_reason_raw: None,
+        error_message: None,
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    });
+    let mut manager = SessionManager::persisted(tmp.path(), &sessions);
+    manager.append_message(assistant).unwrap();
+    manager.flush_now().unwrap();
+    let file = manager.get_session_file().unwrap().to_path_buf();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (_, error) = manager.append_message_retained(user("retained after the failed write"));
+    assert!(error.is_some(), "the durable write failed");
+    // The production read path (`active_context` -> `get_leaf_id`) must still
+    // see the row; rebuilding from the failed row's own id would not pin this.
+    let context = manager.active_context();
+    assert!(
+        context.messages.iter().any(|message| matches!(
+            message,
+            uh_types::session::AgentMessage::User(user) if user.content.text() == "retained after the failed write"
+        )),
+        "the retained row stays in the served context after a failed write"
+    );
+    assert!(
+        manager.get_leaf_id()
+            != manager
+                .file_entries
+                .last()
+                .and_then(super::FileEntry::id)
+        ,
+        "the durable tip is still the last successful write"
+    );
+}
+
+#[test]
 fn generated_entry_ids_are_unique_and_link_to_previous_entry() {
     let mut manager = SessionManager::in_memory(Path::new("/tmp"));
     let mut previous = None;

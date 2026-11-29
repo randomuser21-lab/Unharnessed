@@ -126,6 +126,10 @@ pub struct SessionManager {
     labels_by_id: HashMap<String, String>,
     label_timestamps_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
+    /// A retained row whose durable write failed: it stays in `file_entries`
+    /// and must stay in the served context, but it is not the durable tip
+    /// that the next row parents to. Only `active_context` reads it.
+    unpersisted_leaf_id: Option<String>,
     persist_listeners: Vec<SessionPersistListener>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report
