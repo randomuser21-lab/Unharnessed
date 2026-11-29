@@ -642,14 +642,56 @@ impl SettingsManager {
     /// Write the global scope back (project scope is host-written, not
     /// user-set in this port), then re-derive the effective settings.
     fn save_global(&mut self) -> Result<()> {
-        // Unset fields serialize as `null`; the file only holds what is set
-        // (the TS `JSON.stringify` drops `undefined`).
-        let content =
-            serde_json::to_string_pretty(&without_nulls(serde_json::to_value(&self.global)?))?;
+        // The manager's view: every field it owns, with `null` for the unset
+        // ones, plus the unknown keys captured at load time. Only the owned
+        // fields are overlaid below; the `extra` keys are deliberately not
+        // written so that unknown on-disk keys stay verbatim.
+        let managed = serde_json::to_value(&self.global)?;
+        let managed_map = managed.as_object().cloned().unwrap_or_default();
+        // The names of the fields this manager owns, derived from a default
+        // `Settings` so the list stays in sync with the struct instead of
+        // duplicating it. `extra` is empty there (and skipped by serde), so
+        // only real field names appear.
+        let owned_keys: Vec<String> = serde_json::to_value(Settings::default())
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+
         self.storage
             .with_lock(SettingsScope::Global, &mut |current| {
-                let _ = current;
-                Some(content.clone())
+                // Fold the current on-disk document in instead of rewriting
+                // the file from the startup snapshot: a key another process
+                // added since `from_storage` must survive. A missing, bad, or
+                // non-object document is treated as empty, like
+                // `persist_scope_field`.
+                let mut document: serde_json::Map<String, serde_json::Value> = current
+                    .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+                    .and_then(|value| match value {
+                        serde_json::Value::Object(map) => Some(map),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                migrate(&mut document);
+                for key in &owned_keys {
+                    match managed_map.get(key) {
+                        // The manager's field wins as a whole (the
+                        // `persist_scope_field` pattern): nested unknown keys
+                        // inside an owned object are not carried over.
+                        Some(value) if !value.is_null() => {
+                            document.insert(key.clone(), value.clone());
+                        }
+                        // Unset in the manager: remove the on-disk key so a
+                        // field the user just cleared is not resurrected.
+                        _ => {
+                            document.remove(key);
+                        }
+                    }
+                }
+                // Unset fields serialize as `null`; the file only holds what
+                // is set (the TS `JSON.stringify` drops `undefined`).
+                serde_json::to_string_pretty(&without_nulls(serde_json::Value::Object(document)))
+                    .ok()
             })?;
         self.merged = deep_merge(&self.global, &self.project);
         Ok(())
