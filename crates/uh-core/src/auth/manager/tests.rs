@@ -1,13 +1,12 @@
-//! The `AuthStorage` unit battery (moved with its concern): the candidate
-//! memo + staleness machinery, the runtime/stored/environment/fallback
-//! precedence, the OAuth refresh contract, and the Prime Inference
-//! credential + team writes (the hermetic `ScriptedEnv` seam against the
-//! ambient env).
+//! The `AuthStorage` unit battery: candidate memo + staleness machinery,
+//! runtime/stored/environment/fallback precedence, and the MCP OAuth
+//! refresh contract (the hermetic `ScriptedEnv` seam against the ambient
+//! env).
 
 use super::*;
 
 /// Fixed environment credential source: hermetic against the ambient
-/// process env (e.g. this sandbox exports `PRIME_API_KEY` globally).
+/// process env.
 struct ScriptedEnv(HashMap<String, String>);
 
 impl EnvCredentialSource for ScriptedEnv {
@@ -23,10 +22,6 @@ impl EnvCredentialSource for ScriptedEnv {
     fn api_key(&self, provider: &str) -> Option<String> {
         let first = self.key_names(provider)?.first()?.clone();
         self.0.get(&first).cloned().filter(|v| !v.is_empty())
-    }
-
-    fn prime_team_id(&self) -> Option<String> {
-        self.0.get("PRIME_TEAM_ID").cloned()
     }
 
     fn ambient_identity_material(&self, provider: &str) -> String {
@@ -63,19 +58,16 @@ fn runtime_override_wins() {
 #[test]
 fn stale_marking_skips_source_and_clears() {
     let mut auth = storage_with(&serde_json::json!({
-        "prime-inference": { "type": "api_key", "key": "sk-stale" }
+        "custom": { "type": "api_key", "key": "sk-stale" }
     }));
-    assert!(auth.mark_auth_stale("prime-inference"));
+    assert!(auth.mark_auth_stale("custom"));
     // The stored credential is now skipped.
-    assert_eq!(auth.get_api_key("prime-inference"), None);
-    let status = auth.get_auth_status("prime-inference");
+    assert_eq!(auth.get_api_key("custom"), None);
+    let status = auth.get_auth_status("custom");
     assert_eq!(status.source, Some(AuthSource::Stale));
     // Explicit clear re-enables it.
-    auth.clear_auth_stale("prime-inference");
-    assert_eq!(
-        auth.get_api_key("prime-inference").as_deref(),
-        Some("sk-stale")
-    );
+    auth.clear_auth_stale("custom");
+    assert_eq!(auth.get_api_key("custom").as_deref(), Some("sk-stale"));
 }
 
 #[test]
@@ -175,362 +167,12 @@ fn command_keys_resolve() {
 }
 
 #[test]
-fn env_key_priority_for_prime_inference() {
-    // prime-inference prefers the environment over stored.
-    let mut auth = storage_with_env(
-        &serde_json::json!({
-            "prime-inference": { "type": "api_key", "key": "stored-key" }
-        }),
-        ScriptedEnv(HashMap::from([(
-            "PRIME_API_KEY".to_string(),
-            "env-key".to_string(),
-        )])),
-    );
-    assert_eq!(
-        auth.get_api_key("prime-inference").as_deref(),
-        Some("env-key")
-    );
-}
-
-#[test]
 fn fallback_resolver_last_resort() {
     let mut auth = storage_with(&serde_json::json!({}));
     auth.set_fallback_resolver(Arc::new(|provider| {
         (provider == "custom").then(|| "fb-key".to_string())
     }));
     assert_eq!(auth.get_api_key("custom").as_deref(), Some("fb-key"));
-}
-
-#[test]
-fn provider_headers_team_selection() {
-    let auth = storage_with(&serde_json::json!({
-        "prime-inference": {
-            "type": "api_key",
-            "key": "pi-key",
-            "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-        }
-    }));
-    // Stored team selection surfaces as the team header.
-    let headers = auth
-        .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
-        .unwrap();
-    assert_eq!(
-        headers.get("X-Prime-Team-ID").map(String::as_str),
-        Some("team-1")
-    );
-    // Other providers have no headers.
-    assert!(auth.get_provider_headers("anthropic").is_none());
-    // The stored team survives an ambient environment key (the dogfood
-    // box posture): PRIME_API_KEY supplies the key, the stored login's
-    // team still scopes the header.
-    let mut auth = storage_with_env(
-        &serde_json::json!({
-            "prime-inference": {
-                "type": "api_key",
-                "key": "pi-key",
-                "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-            }
-        }),
-        ScriptedEnv(HashMap::from([(
-            "PRIME_API_KEY".to_string(),
-            "env-key".to_string(),
-        )])),
-    );
-    assert_eq!(
-        auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID).as_deref(),
-        Some("env-key")
-    );
-    let headers = auth
-        .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
-        .unwrap();
-    assert_eq!(
-        headers.get("X-Prime-Team-ID").map(String::as_str),
-        Some("team-1")
-    );
-    // The stored team survives a runtime API-key override too.
-    let mut auth = storage_with(&serde_json::json!({
-        "prime-inference": {
-            "type": "api_key",
-            "key": "pi-key",
-            "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-        }
-    }));
-    auth.set_runtime_api_key(PRIME_INFERENCE_PROVIDER_ID, "runtime-key".to_string());
-    assert_eq!(
-        auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID).as_deref(),
-        Some("runtime-key")
-    );
-    let headers = auth
-        .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
-        .unwrap();
-    assert_eq!(
-        headers.get("X-Prime-Team-ID").map(String::as_str),
-        Some("team-1")
-    );
-    // PRIME_TEAM_ID env wins over the stored selection.
-    let auth = storage_with_env(
-        &serde_json::json!({
-            "prime-inference": {
-                "type": "api_key",
-                "key": "pi-key",
-                "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-            }
-        }),
-        ScriptedEnv(HashMap::from([(
-            "PRIME_TEAM_ID".to_string(),
-            "env-team".to_string(),
-        )])),
-    );
-    let headers = auth
-        .get_provider_headers(PRIME_INFERENCE_PROVIDER_ID)
-        .unwrap();
-    assert_eq!(
-        headers.get("X-Prime-Team-ID").map(String::as_str),
-        Some("env-team")
-    );
-}
-
-fn team(id: &str, name: &str) -> PrimeTeamCredential {
-    PrimeTeamCredential {
-        team_id: id.to_string(),
-        name: name.to_string(),
-        slug: None,
-        role: None,
-        created_at: None,
-    }
-}
-
-#[test]
-fn prime_inference_key_writes_follow_the_ts_assignment_rules() {
-    let mut auth = storage_with(&serde_json::json!({}));
-    // A team write binds the team to the key.
-    auth.set_prime_inference_api_key("sk-1", PrimeTeamAssignment::Team(team("1", "Team 1")));
-    assert_eq!(
-        auth.get_all().credential(PRIME_INFERENCE_PROVIDER_ID),
-        Some(AuthCredential::ApiKey {
-            key: "sk-1".to_string(),
-            prime_team: Some(team("1", "Team 1")),
-        })
-    );
-    // TS `undefined`: the same key preserves the stored team.
-    auth.set_prime_inference_api_key("sk-1", PrimeTeamAssignment::PreserveWhenKeyMatches);
-    assert_eq!(
-        auth.get_all().credential(PRIME_INFERENCE_PROVIDER_ID),
-        Some(AuthCredential::ApiKey {
-            key: "sk-1".to_string(),
-            prime_team: Some(team("1", "Team 1")),
-        })
-    );
-    // TS `undefined`: a different key drops the stored team.
-    auth.set_prime_inference_api_key("sk-2", PrimeTeamAssignment::PreserveWhenKeyMatches);
-    assert_eq!(
-        auth.get_all().credential(PRIME_INFERENCE_PROVIDER_ID),
-        Some(AuthCredential::ApiKey {
-            key: "sk-2".to_string(),
-            prime_team: None,
-        })
-    );
-    // TS `null`: the personal account, explicitly.
-    auth.set_prime_inference_api_key("sk-2", PrimeTeamAssignment::Team(team("2", "Team 2")));
-    auth.set_prime_inference_api_key("sk-2", PrimeTeamAssignment::PersonalAccount);
-    assert_eq!(
-        auth.get_all().credential(PRIME_INFERENCE_PROVIDER_ID),
-        Some(AuthCredential::ApiKey {
-            key: "sk-2".to_string(),
-            prime_team: None,
-        })
-    );
-    // The write clears a stale marking on the stored source (TS
-    // `clearStaleAuthSource`).
-    assert!(auth.mark_auth_stale(PRIME_INFERENCE_PROVIDER_ID));
-    auth.set_prime_inference_api_key("sk-3", PrimeTeamAssignment::PersonalAccount);
-    assert_eq!(
-        auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID).as_deref(),
-        Some("sk-3")
-    );
-    // The stored document carries the TS wire shape: the personal
-    // account persists `primeTeam: null` (TS writes the key
-    // explicitly), never an omitted field.
-    let stored = auth.get_all();
-    let credential = stored
-        .get(PRIME_INFERENCE_PROVIDER_ID)
-        .unwrap()
-        .as_object()
-        .unwrap();
-    assert_eq!(credential.get("primeTeam"), Some(&serde_json::Value::Null));
-}
-
-#[test]
-fn prime_inference_team_selection_rebinds_only_the_stored_key() {
-    let mut auth = storage_with(&serde_json::json!({}));
-    // Without a stored credential the selection is a no-op.
-    auth.set_prime_inference_team_selection(Some(team("1", "Team 1")), None);
-    assert_eq!(auth.get_all().get(PRIME_INFERENCE_PROVIDER_ID), None);
-    // With the key it rebinds the team; the key must match when the
-    // caller pins it.
-    auth.set_prime_inference_api_key("sk-1", PrimeTeamAssignment::PersonalAccount);
-    auth.set_prime_inference_team_selection(Some(team("1", "Team 1")), Some("sk-1"));
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::Team(team("1", "Team 1"))
-    );
-    auth.set_prime_inference_team_selection(Some(team("2", "Team 2")), Some("wrong-key"));
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::Team(team("1", "Team 1"))
-    );
-    auth.set_prime_inference_team_selection(Some(team("2", "Team 2")), None);
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::Team(team("2", "Team 2"))
-    );
-    auth.set_prime_inference_team_selection(None, None);
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::PersonalAccount
-    );
-    // A non-api-key credential is never rebound.
-    let mut auth = storage_with(&serde_json::json!({
-        "prime-inference": {
-            "type": "oauth", "access": "a", "refresh": null, "expires": 1
-        }
-    }));
-    auth.set_prime_inference_team_selection(Some(team("1", "Team 1")), None);
-    assert_eq!(
-        auth.get_all().get(PRIME_INFERENCE_PROVIDER_ID).unwrap()["access"],
-        "a"
-    );
-}
-
-/// A backend that serves reads but fails every write (the locked
-/// write erroring before the reload, storage.rs's failure arm).
-struct WriteFailingBackend(std::sync::Mutex<Option<String>>);
-
-impl AuthStorageBackend for WriteFailingBackend {
-    fn with_lock(
-        &self,
-        update: &mut dyn FnMut(Option<String>) -> anyhow::Result<((), Option<String>)>,
-    ) -> anyhow::Result<()> {
-        let current = self.0.lock().unwrap().clone();
-        let ((), next) = update(current)?;
-        match next {
-            Some(_) => Err(anyhow::anyhow!("the locked write failed")),
-            None => Ok(()),
-        }
-    }
-}
-
-#[test]
-fn a_failed_prime_inference_key_write_keeps_the_stale_marking() {
-    // TS: `setPrimeInferenceApiKey` throws before
-    // `clearStaleAuthSource`, so a failed replacement never re-enables
-    // the server-rejected credential.
-    let mut auth = AuthStorage::from_storage(
-        Arc::new(WriteFailingBackend(std::sync::Mutex::new(Some(
-            r#"{"prime-inference": {"type": "api_key", "key": "sk-rejected"}}"#.to_string(),
-        )))),
-        Arc::new(NoOAuth),
-    );
-    // The scripted empty env keeps the stored credential the active
-    // source (an ambient PRIME_API_KEY would outrank it for
-    // prime-inference and change what `mark_auth_stale` marks).
-    auth.env_credentials = Arc::new(ScriptedEnv(HashMap::new()));
-    assert!(auth.mark_auth_stale(PRIME_INFERENCE_PROVIDER_ID));
-    auth.set_prime_inference_api_key("sk-new", PrimeTeamAssignment::PersonalAccount);
-    assert!(
-        !auth.drain_errors().is_empty(),
-        "the failed write surfaces its error"
-    );
-    // The rejected credential stays stale: the failed replacement
-    // did not re-enable it.
-    assert_eq!(
-        auth.get_auth_status(PRIME_INFERENCE_PROVIDER_ID).source,
-        Some(AuthSource::Stale)
-    );
-    assert_eq!(auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID), None);
-}
-
-#[test]
-fn prime_inference_team_selection_reads_follow_the_ts_tri_state() {
-    // No credential: no selection.
-    let auth = storage_with(&serde_json::json!({}));
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::NotSelected
-    );
-    // A stored team selection reads back.
-    let auth = storage_with(&serde_json::json!({
-        "prime-inference": {
-            "type": "api_key",
-            "key": "pi-key",
-            "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-        }
-    }));
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::Team(team("team-1", "Team 1"))
-    );
-    // A stored personal account reads back.
-    let auth = storage_with(&serde_json::json!({
-        "prime-inference": {
-            "type": "api_key", "key": "pi-key", "primeTeam": null
-        }
-    }));
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::PersonalAccount
-    );
-    // PRIME_TEAM_ID hides the stored selection (the env pin owns the
-    // team).
-    let auth = storage_with_env(
-        &serde_json::json!({
-            "prime-inference": {
-                "type": "api_key", "key": "pi-key", "primeTeam": null
-            }
-        }),
-        ScriptedEnv(HashMap::from([(
-            "PRIME_TEAM_ID".to_string(),
-            "env-team".to_string(),
-        )])),
-    );
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::NotSelected
-    );
-    // An environment key (the active source for prime-inference) does
-    // NOT hide the stored selection: the stored primeTeam survives the
-    // override (fleet P5, the dogfood daemon posture — no PRIME_TEAM_ID
-    // pin needed).
-    let auth = storage_with_env(
-        &serde_json::json!({
-            "prime-inference": {
-                "type": "api_key",
-                "key": "pi-key",
-                "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-            }
-        }),
-        ScriptedEnv(HashMap::from([(
-            "PRIME_API_KEY".to_string(),
-            "env-key".to_string(),
-        )])),
-    );
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::Team(team("team-1", "Team 1"))
-    );
-    // A runtime override (the active source) does not hide it either.
-    let mut auth = storage_with(&serde_json::json!({
-        "prime-inference": {
-            "type": "api_key",
-            "key": "pi-key",
-            "primeTeam": { "teamId": "team-1", "name": "Team 1" }
-        }
-    }));
-    auth.set_runtime_api_key(PRIME_INFERENCE_PROVIDER_ID, "runtime-key".to_string());
-    assert_eq!(
-        auth.get_prime_inference_team_selection(),
-        StoredPrimeTeam::Team(team("team-1", "Team 1"))
-    );
 }
 
 /// A scripted OAuth integration for the refresh-flow tests: counts
