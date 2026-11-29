@@ -29,8 +29,7 @@ fn unreadable_file_hash(path: &Path, error: &std::io::Error) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |elapsed| elapsed.as_nanos());
     let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("unreadable:{nanos}:{sequence}:{}:{error}", path.display())
 }
@@ -397,11 +396,9 @@ mod tests {
             write_skill(dir.path(), name, "[project]\nname = 'dup'\n");
         }
         std::fs::write(dir.path().join("noise.txt"), "not a skill").unwrap();
-        let resolved = resolve_sibling_python_skill_dependency(
-            &to_bootstrap_skill(&consumer),
-            "dup",
-        )
-        .expect("a duplicate sibling should resolve");
+        let resolved =
+            resolve_sibling_python_skill_dependency(&to_bootstrap_skill(&consumer), "dup")
+                .expect("a duplicate sibling should resolve");
         let expected: PathBuf = dir.path().join("a_dup");
         assert_eq!(Path::new(&resolved.package_path), expected.as_path());
     }

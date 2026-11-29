@@ -43,8 +43,8 @@ use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
     has_emitted_model_output, has_provider_stream_failure, is_agent_lifecycle_failure,
     is_context_overflow_failure, is_faux_provider_queue_exhausted,
-    is_permanent_provider_failure_kind, is_unsupported_tool_failure,
-    provider_retry_delay, provider_retry_delay_jittered, provider_stream_failure_kind,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure, provider_retry_delay,
+    provider_retry_delay_jittered, provider_stream_failure_kind,
     provider_stream_failure_retry_after_ms, provider_stream_failure_status, retry_jitter_rand01,
     ProviderRetryDelay, ProviderRetryPolicy,
 };
@@ -244,7 +244,9 @@ where
                 // primary before propagating the original error.
                 if switched {
                     if let Err(restore_error) = restore().await {
-                        tracing::warn!("failover restore after attempt error failed: {restore_error}");
+                        tracing::warn!(
+                            "failover restore after attempt error failed: {restore_error}"
+                        );
                     }
                 }
                 return Err(error);
@@ -837,14 +839,9 @@ mod tests {
         ];
         let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancel_calls_for_closure = Arc::clone(&cancel_calls);
-        let harness = drive_with_cancel(
-            &fast_failover(),
-            &candidates,
-            script,
-            &move || {
-                cancel_calls_for_closure.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
-            },
-        )
+        let harness = drive_with_cancel(&fast_failover(), &candidates, script, &move || {
+            cancel_calls_for_closure.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
+        })
         .await;
         assert_eq!(harness.attempts, 3, "no attempt on the backup was issued");
         assert!(
@@ -865,9 +862,21 @@ mod tests {
     async fn hard_error_after_a_switch_restores_the_primary() {
         let candidates = vec![model("backup-a")];
         let script = Arc::new(Mutex::new(vec![
-            Ok(error_message(Some("server_error"), Some(500), "primary down 1")),
-            Ok(error_message(Some("server_error"), Some(500), "primary down 2")),
-            Ok(error_message(Some("server_error"), Some(500), "primary down 3")),
+            Ok(error_message(
+                Some("server_error"),
+                Some(500),
+                "primary down 1",
+            )),
+            Ok(error_message(
+                Some("server_error"),
+                Some(500),
+                "primary down 2",
+            )),
+            Ok(error_message(
+                Some("server_error"),
+                Some(500),
+                "primary down 3",
+            )),
             Err(anyhow::anyhow!("No response produced.")),
         ]));
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -914,7 +923,10 @@ mod tests {
                 move || {
                     let restores = Arc::clone(&restores);
                     async move {
-                        restores.lock().unwrap().push(Some("primary/glm-5.3".to_string()));
+                        restores
+                            .lock()
+                            .unwrap()
+                            .push(Some("primary/glm-5.3".to_string()));
                         Ok(Some("primary/glm-5.3".to_string()))
                     }
                 }
@@ -979,13 +991,10 @@ mod tests {
         assert_eq!(harness.attempts, 2);
         assert_eq!(harness.waits, vec![40]);
         assert!(
-            harness.events.iter().any(|event| matches!(
-                event,
-                AutoRetryEvent::Start {
-                    delay_ms: 40,
-                    ..
-                }
-            )),
+            harness
+                .events
+                .iter()
+                .any(|event| matches!(event, AutoRetryEvent::Start { delay_ms: 40, .. })),
             "the reported delay must match the waited floor: {:?}",
             harness.events
         );

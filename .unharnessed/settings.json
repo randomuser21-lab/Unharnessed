@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "mx": {
+      "type": "stdio",
+      "command": "/home/lancelot/.local/bin/mx",
+      "args": [
+        "mcp",
+        "--root",
+        "/home/lancelot/ai/Unharnessed",
+        "--socket",
+        "mx-unharnessed-a4cc2044",
+        "--self",
+        "snapshot-dill"
+      ]
+    }
+  }
+}

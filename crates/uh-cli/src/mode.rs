@@ -33,7 +33,6 @@ impl AppMode {
             }
         }
     }
-
 }
 
 /// A seeded persistent goal (`initialGoal` in the runtime config).

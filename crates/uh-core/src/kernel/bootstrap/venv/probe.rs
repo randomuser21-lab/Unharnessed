@@ -534,7 +534,7 @@ fn override_probe_uses_one_interpreter_and_keeps_labels_verbatim() {
         package_path: dir.path().join("pkg"),
         pyproject_path: dir.path().join("pkg/pyproject.toml"),
     };
-    let result = has_unharnessed_runtime(&python.to_string_lossy(), &[skill.clone()]);
+    let result = has_unharnessed_runtime(&python.to_string_lossy(), std::slice::from_ref(&skill));
 
     assert!(result.ready, "the fake emitted no not-ready marker");
     assert_eq!(

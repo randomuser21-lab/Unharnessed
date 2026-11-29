@@ -532,8 +532,7 @@ fn diagnostics_session_safe(
                 && match &diagnostic.error {
                     None => true,
                     Some(serde_json::Value::Object(map)) => {
-                        map.get("message")
-                            .is_some_and(serde_json::Value::is_string)
+                        map.get("message").is_some_and(serde_json::Value::is_string)
                             && map.get("code").is_none_or(|code| {
                                 code.is_string() || code.is_number() || code.is_null()
                             })

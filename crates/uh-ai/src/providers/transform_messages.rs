@@ -128,13 +128,13 @@ pub fn transform_messages_with_normalizer(
             Message::User(_) => Cow::Borrowed(msg),
             Message::ToolResult(tool_result) => {
                 if let Some(normalized) = tool_call_id_map.get(&tool_result.tool_call_id) {
-                    if normalized != &tool_result.tool_call_id {
+                    if normalized == &tool_result.tool_call_id {
+                        Cow::Borrowed(msg)
+                    } else {
                         Cow::Owned(Message::ToolResult(ToolResultMessage {
                             tool_call_id: normalized.clone(),
                             ..tool_result.clone()
                         }))
-                    } else {
-                        Cow::Borrowed(msg)
                     }
                 } else {
                     Cow::Borrowed(msg)

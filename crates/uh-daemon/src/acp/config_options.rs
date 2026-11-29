@@ -227,13 +227,12 @@ fn discovered_fingerprint(models: &[Model]) -> String {
 /// `(provider, id)` to its first slot, exactly like the TS `Map`.
 fn discovered_model_options(models: &[Model]) -> Vec<SessionConfigSelectOption> {
     let mut available: Vec<(String, PickerModel)> = Vec::new();
-    let upsert =
-        |available: &mut Vec<(String, PickerModel)>, value: String, entry: PickerModel| {
-            match available.iter_mut().find(|(key, _)| *key == value) {
-                Some(slot) => slot.1 = entry,
-                None => available.push((value, entry)),
-            }
-        };
+    let upsert = |available: &mut Vec<(String, PickerModel)>, value: String, entry: PickerModel| {
+        match available.iter_mut().find(|(key, _)| *key == value) {
+            Some(slot) => slot.1 = entry,
+            None => available.push((value, entry)),
+        }
+    };
     for candidate in models {
         upsert(
             &mut available,
@@ -287,10 +286,7 @@ pub fn session_config_options(
     // discovered slot keeps its `_meta` when the live view has none (the
     // agent-state view), and its name follows the live model.
     let mut available: Vec<SessionConfigSelectOption> = head.iter().cloned().collect();
-    if let Some(slot) = available
-        .iter_mut()
-        .find(|option| option.value == value)
-    {
+    if let Some(slot) = available.iter_mut().find(|option| option.value == value) {
         if slot.meta.is_none() {
             slot.meta = meta;
         }
@@ -476,11 +472,7 @@ impl ModelCatalogCache {
     /// `models.json` changed (or when `force`, the post-catalog-refresh
     /// path). A discovery failure keeps the last list, exactly like the
     /// previous "a failed discovery keeps the last list" behaviour.
-    pub(crate) fn discover(
-        &mut self,
-        agent_dir: &Path,
-        force: bool,
-    ) -> anyhow::Result<&[Model]> {
+    pub(crate) fn discover(&mut self, agent_dir: &Path, force: bool) -> anyhow::Result<&[Model]> {
         let auth = file_identity(&agent_dir.join("auth.json"));
         let models_json = file_identity(&agent_dir.join("models.json"));
         if !force && self.auth == auth && self.models_json == models_json {
@@ -540,7 +532,14 @@ mod tests {
 
     #[test]
     fn no_model_yields_no_options() {
-        assert!(session_config_options(None, "medium", &levels(&["off"]), &[], &mut ModelOptionsCache::default()).is_empty());
+        assert!(session_config_options(
+            None,
+            "medium",
+            &levels(&["off"]),
+            &[],
+            &mut ModelOptionsCache::default()
+        )
+        .is_empty());
     }
 
     /// #2858's map-driven capability: the effort picker follows the
@@ -553,7 +552,13 @@ mod tests {
         let flagged_false =
             PickerModel::from_model(&model("faux", "map-model", "Map Model", false));
         let mapped = levels(&["minimal", "low", "medium", "high", "xhigh"]);
-        let options = session_config_options(Some(flagged_false.clone()), "high", &mapped, &[], &mut ModelOptionsCache::default());
+        let options = session_config_options(
+            Some(flagged_false.clone()),
+            "high",
+            &mapped,
+            &[],
+            &mut ModelOptionsCache::default(),
+        );
         assert_eq!(
             options.len(),
             2,
@@ -563,11 +568,22 @@ mod tests {
         assert_eq!(options[1].options.len(), 5, "{options:?}");
         // A model with no selectable surface (`off` only) hides the
         // picker even when the list is non-empty.
-        let off_only =
-            session_config_options(Some(flagged_false.clone()), "off", &levels(&["off"]), &[], &mut ModelOptionsCache::default());
+        let off_only = session_config_options(
+            Some(flagged_false.clone()),
+            "off",
+            &levels(&["off"]),
+            &[],
+            &mut ModelOptionsCache::default(),
+        );
         assert_eq!(off_only.len(), 1, "no surface, no picker: {off_only:?}");
         // An empty levels list hides it too.
-        let none = session_config_options(Some(flagged_false), "off", &[], &[], &mut ModelOptionsCache::default());
+        let none = session_config_options(
+            Some(flagged_false),
+            "off",
+            &[],
+            &[],
+            &mut ModelOptionsCache::default(),
+        );
         assert_eq!(none.len(), 1, "no levels, no picker: {none:?}");
     }
 
@@ -628,7 +644,13 @@ mod tests {
         // A discovered model with the same (provider, id): the current
         // model replaces the discovered entry in place (TS `Map.set`).
         let models = vec![model("faux", "shared", "Discovered Name", false)];
-        let options = session_config_options(Some(current), "off", &levels(&["off"]), &models, &mut ModelOptionsCache::default());
+        let options = session_config_options(
+            Some(current),
+            "off",
+            &levels(&["off"]),
+            &models,
+            &mut ModelOptionsCache::default(),
+        );
         assert_eq!(options[0].options.len(), 1);
         assert_eq!(options[0].options[0].name, "Live Name (faux)");
         // Non-reasoning current model: no effort option.
@@ -638,7 +660,13 @@ mod tests {
     #[test]
     fn response_value_carries_config_options() {
         let current = PickerModel::from_model(&model("faux", "faux-1", "Faux Model", false));
-        let options = session_config_options(Some(current), "off", &[], &[], &mut ModelOptionsCache::default());
+        let options = session_config_options(
+            Some(current),
+            "off",
+            &[],
+            &[],
+            &mut ModelOptionsCache::default(),
+        );
         let value = config_options_value(&options);
         assert_eq!(value["configOptions"][0]["id"], "model");
         assert_eq!(

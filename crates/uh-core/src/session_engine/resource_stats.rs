@@ -9,9 +9,7 @@ use std::sync::OnceLock;
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
 fn enabled() -> bool {
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("UH_RESOURCE_STATS").is_some_and(|value| value == "1")
-    })
+    *ENABLED.get_or_init(|| std::env::var_os("UH_RESOURCE_STATS").is_some_and(|value| value == "1"))
 }
 
 #[cfg(target_os = "linux")]

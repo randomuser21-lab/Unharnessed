@@ -50,12 +50,7 @@ fn failed_retained_write_stays_in_the_served_context() {
         "the retained row stays in the served context after a failed write"
     );
     assert!(
-        manager.get_leaf_id()
-            != manager
-                .file_entries
-                .last()
-                .and_then(super::FileEntry::id)
-        ,
+        manager.get_leaf_id() != manager.file_entries.last().and_then(super::FileEntry::id),
         "the durable tip is still the last successful write"
     );
     // A later successful strict append advances the durable tip and must

@@ -272,7 +272,7 @@ fn check_mcp_servers(value: &Value) -> Result<Value, String> {
 /// The URL must be one the kernel's MCP transport will actually open:
 /// https, or plain http only to a loopback/private host. The kernel
 /// lowercases the scheme and host before it applies that rule (`_require_secure_url`
-/// in mcp_base.py), so classify the same way; the URL itself is stored as given.
+/// in `mcp_base.py`), so classify the same way; the URL itself is stored as given.
 fn check_mcp_url(name: &str, url: &str) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err(format!("MCP server {name}: the URL is empty"));
@@ -385,8 +385,8 @@ fn python_private_v4(v4: std::net::Ipv4Addr) -> bool {
         || (a == 127 && b == 0 && c == 0 && d == 1)
 }
 
-/// Python 3.11's IPv6 `is_private`: loopback, ULA fc00::/7, link-local
-/// fe80::/10, unspecified, and the documentation range 2001:db8::/32.
+/// Python 3.11's IPv6 `is_private`: loopback, ULA `fc00::/7`, link-local
+/// `fe80::/10`, unspecified, and the documentation range `2001:db8::/32`.
 fn python_private_v6(v6: std::net::Ipv6Addr) -> bool {
     let s = v6.segments();
     v6.is_unspecified()
@@ -535,8 +535,8 @@ mod tests {
 
     use super::*;
 
-    fn check(servers: Value) -> Result<Value, String> {
-        check_mcp_servers(&servers)
+    fn check(servers: &Value) -> Result<Value, String> {
+        check_mcp_servers(servers)
     }
 
     fn storage_with(global: &str, project: Option<&str>) -> Arc<dyn SettingsStorage> {
@@ -562,7 +562,7 @@ mod tests {
             "http://localhost.example.com/mcp",
             "http://user:pw@mcp.example/mcp",
         ] {
-            let error = check(json!({ "x": { "type": "http", "url": url } })).unwrap_err();
+            let error = check(&json!({ "x": { "type": "http", "url": url } })).unwrap_err();
             assert!(error.contains("requires https://"), "{url}: {error}");
         }
         // The scheme and host are classified the way the runtime classifies
@@ -579,15 +579,15 @@ mod tests {
             "http://[::1]:8080/mcp",
         ] {
             let servers = json!({ "x": { "type": "http", "url": url } });
-            assert_eq!(check(servers.clone()).unwrap(), servers, "{url}");
+            assert_eq!(check(&servers).unwrap(), servers, "{url}");
         }
         // The refusals the settings screen already shows keep their details.
         assert_eq!(
-            check(json!([])).unwrap_err(),
+            check(&json!([])).unwrap_err(),
             "mcpServers takes an object of servers"
         );
         assert_eq!(
-            check(json!({ "x": { "type": "http", "url": " " } })).unwrap_err(),
+            check(&json!({ "x": { "type": "http", "url": " " } })).unwrap_err(),
             "MCP server x: the URL is empty"
         );
     }
@@ -604,7 +604,7 @@ mod tests {
             "https:///foo",
             "https:////mcp.example",
         ] {
-            let error = check(json!({ "x": { "type": "http", "url": url } })).unwrap_err();
+            let error = check(&json!({ "x": { "type": "http", "url": url } })).unwrap_err();
             assert_eq!(error, "MCP server x: the URL has no host", "{url}");
         }
         // A real https authority, including userinfo and a port, still passes.
@@ -613,7 +613,7 @@ mod tests {
             "https://user:pw@mcp.example:443/mcp",
         ] {
             let servers = json!({ "x": { "type": "http", "url": url } });
-            assert_eq!(check(servers.clone()).unwrap(), servers, "{url}");
+            assert_eq!(check(&servers).unwrap(), servers, "{url}");
         }
     }
 
@@ -644,7 +644,9 @@ mod tests {
         assert!(
             errors.iter().any(|error| {
                 error["scope"] == "global"
-                    && error["message"].as_str().is_some_and(|message| !message.is_empty())
+                    && error["message"]
+                        .as_str()
+                        .is_some_and(|message| !message.is_empty())
             }),
             "{answer}"
         );

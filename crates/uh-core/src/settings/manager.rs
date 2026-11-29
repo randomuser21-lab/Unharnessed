@@ -929,7 +929,9 @@ mod tests {
             .set_default_model_and_provider("prime-inference", "z-ai/glm-5.3")
             .unwrap_err();
         assert!(
-            error.to_string().contains("the settings file failed to parse"),
+            error
+                .to_string()
+                .contains("the settings file failed to parse"),
             "{error}"
         );
         assert_eq!(

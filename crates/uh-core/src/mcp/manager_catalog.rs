@@ -217,11 +217,17 @@ impl McpManager {
 
     /// What a pasteable token service asks for ("GitHub personal access
     /// token"); `None` for any other server.
+    /// # Panics
+    ///
+    /// If the paste-label cache mutex is poisoned.
     pub fn paste_token_label(&self, server: &str) -> Option<String> {
         // The resolved catalog is this manager's cache identity: two managers
         // may hold divergent descriptor sets under the same server id, so a
         // label must be scoped to the catalog it was derived from.
-        let key = (std::ptr::from_ref(&self.service_catalog) as usize, server.to_string());
+        let key = (
+            std::ptr::from_ref(&self.service_catalog) as usize,
+            server.to_string(),
+        );
         {
             let cache = paste_label_cache().lock().unwrap();
             if let Some(cached) = cache.get(&key) {
@@ -241,7 +247,10 @@ impl McpManager {
         } else {
             None
         };
-        paste_label_cache().lock().unwrap().insert(key, label.clone());
+        paste_label_cache()
+            .lock()
+            .unwrap()
+            .insert(key, label.clone());
         label
     }
 

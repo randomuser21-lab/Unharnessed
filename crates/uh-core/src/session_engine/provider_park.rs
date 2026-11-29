@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn branch_scan_takes_the_newest_park() {
-        let entries = vec![
+        let entries = [
             custom_entry(
                 PROVIDER_QUOTA_PARK_ENTRY,
                 Some(serde_json::json!({
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn branch_scan_stops_at_a_newer_resume() {
-        let entries = vec![
+        let entries = [
             custom_entry(
                 PROVIDER_QUOTA_PARK_ENTRY,
                 Some(serde_json::json!({
@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn branch_scan_ignores_unrelated_entries_and_bad_data() {
-        let entries = vec![
+        let entries = [
             custom_entry("after-git-state", Some(serde_json::json!({ "keep": true }))),
             custom_entry(
                 PROVIDER_QUOTA_PARK_ENTRY,

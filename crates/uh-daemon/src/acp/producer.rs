@@ -241,7 +241,7 @@ impl UpdateProducer {
         let frame = self.correlate(update, turn_id, phase, outcome);
         match state.admission.mode {
             AdmissionMode::Buffering => {
-                self.hold(&mut state, frame, phase);
+                Self::hold(&mut state, frame, phase);
                 true
             }
             AdmissionMode::Open => self.send(frame).await,
@@ -270,7 +270,7 @@ impl UpdateProducer {
         for update in updates {
             let frame = self.correlate(update, turn_id, phase, outcome);
             match state.admission.mode {
-                AdmissionMode::Buffering => self.hold(&mut state, frame, phase),
+                AdmissionMode::Buffering => Self::hold(&mut state, frame, phase),
                 AdmissionMode::Open => delivered &= self.send(frame).await,
                 AdmissionMode::Closed => unreachable!("checked above; lock is held"),
             }
@@ -297,7 +297,7 @@ impl UpdateProducer {
     /// Retain a frame until admission opens, enforcing
     /// [`HELD_FRAME_LIMIT`]. Ordinary frames are evicted oldest-first;
     /// boundary/terminal frames are never evicted.
-    fn hold(&self, state: &mut ProducerState, frame: Value, phase: UnharnessedEventPhase) {
+    fn hold(state: &mut ProducerState, frame: Value, phase: UnharnessedEventPhase) {
         let critical = !matches!(phase, UnharnessedEventPhase::Event);
         if state.admission.held.len() >= HELD_FRAME_LIMIT {
             let victim = state

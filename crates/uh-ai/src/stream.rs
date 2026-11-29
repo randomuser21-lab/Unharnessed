@@ -490,7 +490,10 @@ mod tests {
             "an unchanged text must be counted once"
         );
         let changed = format!("{text}!");
-        assert_eq!(text_chars_in(&changed, &cache), changed.chars().count() as u64);
+        assert_eq!(
+            text_chars_in(&changed, &cache),
+            changed.chars().count() as u64
+        );
         assert_eq!(
             cache.lock().unwrap()[&text_key(&text)].serializations,
             1,

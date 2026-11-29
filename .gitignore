@@ -9,7 +9,7 @@ clippy-*.log
 fmt-*.log
 tests-*.log
 test-compile-*.log
-
+.mcp.json
 
 # Editor local-history snapshots
 /.history/

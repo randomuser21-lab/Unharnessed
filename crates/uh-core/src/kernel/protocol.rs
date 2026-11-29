@@ -311,9 +311,7 @@ impl<'de> Deserialize<'de> for LenientString {
 
 /// Keep the distinction between a missing `data` field (bulk kinds treat it
 /// as `Null`) and an explicit `"data": null` (a `done` frame keeps that key).
-fn present_value<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
+fn present_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
 

@@ -523,8 +523,7 @@ impl GoalDriver {
         } else {
             // Hot, every-turn path: bump the one scalar in place and
             // serialize once — no clone of the objective or other fields.
-            if let Err(error) =
-                self.set_state_mut(session, |state| state.tokens_used = tokens_used)
+            if let Err(error) = self.set_state_mut(session, |state| state.tokens_used = tokens_used)
             {
                 // The guard stays open and the in-memory counter rolls back:
                 // the retry must account this message exactly once.
@@ -851,9 +850,7 @@ impl GoalDriver {
                 let started_at = facts
                     .and_then(|facts| facts.command_started_ms)
                     .unwrap_or(now);
-                self.command_wait_until_ms = started_at
-                    .saturating_add(COMMAND_WAIT_MS)
-                    .max(now);
+                self.command_wait_until_ms = started_at.saturating_add(COMMAND_WAIT_MS).max(now);
             }
             return Ok(None);
         }

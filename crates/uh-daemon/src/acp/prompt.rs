@@ -80,11 +80,12 @@ async fn admit_session_prompt(
     let mut guard = state.lock().await;
     let closing = guard.session_close_in_flight;
     let Some(entry) = guard.session.as_mut() else {
-        let _ = tx.send(internal_error(
-            id,
-            &format!("Unknown ACP session: {}", params.session_id),
-        ))
-        .await;
+        let _ = tx
+            .send(internal_error(
+                id,
+                &format!("Unknown ACP session: {}", params.session_id),
+            ))
+            .await;
         return true;
     };
     // One connection hosts one session, but the id still has to name it:
@@ -92,30 +93,33 @@ async fn admit_session_prompt(
     // on whichever session happens to be open (and stream under that id).
     // `session/close` and `session/cancel` apply the same admission rule.
     if entry.session.id != params.session_id {
-        let _ = tx.send(internal_error(
-            id,
-            &format!("Unknown ACP session: {}", params.session_id),
-        ))
-        .await;
+        let _ = tx
+            .send(internal_error(
+                id,
+                &format!("Unknown ACP session: {}", params.session_id),
+            ))
+            .await;
         return true;
     }
     if closing {
-        let _ = tx.send(internal_error(
-            id,
-            &format!("ACP session is closing: {}", params.session_id),
-        ))
-        .await;
+        let _ = tx
+            .send(internal_error(
+                id,
+                &format!("ACP session is closing: {}", params.session_id),
+            ))
+            .await;
         return true;
     }
     if entry.prompt_task.is_some() {
         if entry.prompt_is_wake {
             return false;
         }
-        let _ = tx.send(internal_error(
-            id,
-            "A prompt turn is already running for this ACP session",
-        ))
-        .await;
+        let _ = tx
+            .send(internal_error(
+                id,
+                "A prompt turn is already running for this ACP session",
+            ))
+            .await;
         return true;
     }
     let session = entry.session.clone();
@@ -138,11 +142,12 @@ async fn admit_session_prompt(
         session.drop_steers();
         session.clear_cancel();
         session.poke_wakes();
-        let _ = tx.send(jsonrpc::response(
-            id,
-            &stop_reason_response(AcpStopReason::Cancelled),
-        ))
-        .await;
+        let _ = tx
+            .send(jsonrpc::response(
+                id,
+                &stop_reason_response(AcpStopReason::Cancelled),
+            ))
+            .await;
         return true;
     }
 
@@ -156,13 +161,14 @@ async fn admit_session_prompt(
     };
     if let Some(refusal) = image_refusal(mode, &admitted_prompt.images) {
         session.producer().finish_prompt(turn_id).await;
-        let _ = tx.send(jsonrpc::error_response(
-            id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&serde_json::json!({ "details": refusal })),
-        ))
-        .await;
+        let _ = tx
+            .send(jsonrpc::error_response(
+                id,
+                jsonrpc::INVALID_PARAMS,
+                "Invalid params",
+                Some(&serde_json::json!({ "details": refusal })),
+            ))
+            .await;
         return true;
     }
 
@@ -1065,11 +1071,12 @@ async fn settle_turn(
         session.seal_turn();
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
-            let _ = tx.send(jsonrpc::response(
-                id,
-                &stop_reason_response(AcpStopReason::Cancelled),
-            ))
-            .await;
+            let _ = tx
+                .send(jsonrpc::response(
+                    id,
+                    &stop_reason_response(AcpStopReason::Cancelled),
+                ))
+                .await;
         }
         drop(gate);
         clear_prompt_slot(state, session, session_id, generation).await;
@@ -1095,11 +1102,12 @@ async fn settle_turn(
     {
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
-            let _ = tx.send(internal_error(
-                id,
-                "Failed to publish ACP response boundary",
-            ))
-            .await;
+            let _ = tx
+                .send(internal_error(
+                    id,
+                    "Failed to publish ACP response boundary",
+                ))
+                .await;
         }
         drop(gate);
         clear_prompt_slot(state, session, session_id, generation).await;
@@ -1137,11 +1145,12 @@ async fn settle_turn(
     {
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
-            let _ = tx.send(internal_error(
-                id,
-                "Failed to publish ACP completion update",
-            ))
-            .await;
+            let _ = tx
+                .send(internal_error(
+                    id,
+                    "Failed to publish ACP completion update",
+                ))
+                .await;
         }
         drop(gate);
         clear_prompt_slot(state, session, session_id, generation).await;
