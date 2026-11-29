@@ -2,6 +2,8 @@
 //! accessor arm - the active context and history snapshot, the branch
 //! scans, the window-backed reads, and the getters.
 
+use std::sync::Arc;
+
 use super::{FileEntry, Path, SessionHeader, SessionManager, SessionTree};
 
 impl SessionManager {
@@ -12,8 +14,14 @@ impl SessionManager {
     /// authority since `adopt_window` moves the walk's trees in). The
     /// window's own trees are detached at adoption, so asking the window
     /// for a context would walk an empty window.
+    ///
+    /// The memo is shared, not copied: a repeat read (the usage report on
+    /// every settled message) is a refcount bump instead of a deep clone
+    /// of every message on the branch. The value is immutable once
+    /// published, so a caller that holds its `Arc` across a write keeps a
+    /// consistent snapshot — re-call after a mutation for a fresh one.
     #[must_use]
-    pub fn active_context(&self) -> super::SessionContext {
+    pub fn active_context(&self) -> Arc<super::SessionContext> {
         let leaf_id = self.get_leaf_id();
         let revision = self.file_entries.len() as u64;
         // The cache is a `OnceLock` because the read takes `&self`: the
@@ -21,7 +29,7 @@ impl SessionManager {
         // can only be served when no write happened since it was built.
         if let Some((cached_revision, cached_leaf, context)) = self.context_cache.get() {
             if *cached_revision == revision && cached_leaf.as_deref() == leaf_id {
-                return context.clone();
+                return Arc::clone(context);
             }
         }
         let mut context = super::build_session_context(&self.file_entries, leaf_id);
@@ -33,9 +41,13 @@ impl SessionManager {
                 context.model.clone_from(&settings.model);
             }
         }
+        // The settings overlay must be applied *before* the wrap: an `Arc`
+        // is immutable, so the build stays `mut` and the sharing starts
+        // here. `Arc::clone` into the memo, `context` out of it.
+        let context = Arc::new(context);
         let _ = self
             .context_cache
-            .set((revision, leaf_id.map(str::to_string), context.clone()));
+            .set((revision, leaf_id.map(str::to_string), Arc::clone(&context)));
         context
     }
 

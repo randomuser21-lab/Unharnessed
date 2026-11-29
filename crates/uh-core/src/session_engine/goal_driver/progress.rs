@@ -11,7 +11,7 @@ use uh_types::ai::AssistantContentBlock;
 use uh_types::session::{AgentMessage, FileEntry};
 
 use super::{now_millis, GoalDriver};
-use crate::goals::{GoalState, GoalStatus, GOAL_CONTEXT_CUSTOM_TYPE};
+use crate::goals::{GoalStatus, GOAL_CONTEXT_CUSTOM_TYPE};
 use crate::session::manager::SessionManager;
 use crate::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE;
 use crate::session_engine::provider_park::QUOTA_RESUME_MARKER_TEXT;
@@ -107,7 +107,16 @@ impl TurnFacts {
     pub(super) fn read(session: &SessionManager, running_commands: &[u64]) -> Self {
         let mut first_tool_call_ms = None;
         let mut user_spoke = false;
-        for entry in session.get_branch(None).into_iter().rev() {
+        // Walk backwards from the leaf, one `parent_id` hop at a time. The old
+        // `get_branch(None)` built (and reversed) the ENTIRE root-to-leaf path
+        // before this loop could reach its early break; a long branch paid for
+        // every ancestor. Same leaf-to-root order, same break conditions and
+        // status rules — only the walk that stops early is different.
+        let mut current = session.get_leaf_id();
+        while let Some(id) = current {
+            let Some(entry) = session.get_entry_by_id(id) else {
+                break;
+            };
             match entry {
                 FileEntry::Message {
                     message: AgentMessage::Assistant(assistant),
@@ -136,6 +145,7 @@ impl TurnFacts {
                 }
                 _ => {}
             }
+            current = entry.parent_id();
         }
         Self {
             first_tool_call_ms,
@@ -304,30 +314,26 @@ impl GoalDriver {
                 } else {
                     self.state.idle_streak
                 };
-                self.set_state(
-                    session,
-                    GoalState {
-                        no_progress_streak: Some(self.no_progress_streak),
-                        no_progress_turn_ms: Some(turn.timestamp),
-                        idle_streak,
-                        ..self.state.clone()
-                    },
-                )?;
+                let streak = self.no_progress_streak;
+                let turn_ms = turn.timestamp;
+                self.set_state_mut(session, |state| {
+                    state.no_progress_streak = Some(streak);
+                    state.no_progress_turn_ms = Some(turn_ms);
+                    state.idle_streak = idle_streak;
+                })?;
                 if self.no_progress_streak >= CONTINUATION_NO_PROGRESS_CAP {
                     let reason =
                         "Goal continuation cap reached: consecutive turns made no progress"
                             .to_string();
-                    self.set_state(
-                        session,
-                        GoalState {
-                            active: false,
-                            status: GoalStatus::Error,
-                            no_progress_streak: Some(self.no_progress_streak),
-                            last_reason: Some(reason.clone()),
-                            last_error: Some(reason),
-                            ..self.state.clone()
-                        },
-                    )?;
+                    let streak = self.no_progress_streak;
+                    let reason_clone = reason.clone();
+                    self.set_state_mut(session, |state| {
+                        state.active = false;
+                        state.status = GoalStatus::Error;
+                        state.no_progress_streak = Some(streak);
+                        state.last_reason = Some(reason_clone);
+                        state.last_error = Some(reason);
+                    })?;
                     return Ok(false);
                 }
                 return Ok(false);
@@ -340,14 +346,11 @@ impl GoalDriver {
                 self.no_progress_backoff_until_ms = 0;
                 self.parked_refusal_until_ms = 0;
                 self.counted_no_progress_turn_ms = Some(turn.timestamp);
-                self.set_state(
-                    session,
-                    GoalState {
-                        no_progress_streak: Some(0),
-                        no_progress_turn_ms: Some(turn.timestamp),
-                        ..self.state.clone()
-                    },
-                )?;
+                let turn_ms = turn.timestamp;
+                self.set_state_mut(session, |state| {
+                    state.no_progress_streak = Some(0);
+                    state.no_progress_turn_ms = Some(turn_ms);
+                })?;
             }
             if let Some(facts) = facts {
                 return self.judge_activity(session, turn, facts);
@@ -376,29 +379,24 @@ impl GoalDriver {
         };
         self.counted_no_progress_turn_ms = Some(turn.timestamp);
         if idle >= IDLE_TURN_CAP {
-            self.set_state(
-                session,
-                GoalState {
-                    active: false,
-                    status: GoalStatus::Blocked,
-                    no_progress_turn_ms: Some(turn.timestamp),
-                    idle_streak: Some(idle),
-                    last_reason: Some(blocked_reason(turn)),
-                    last_error: None,
-                    ..self.state.clone()
-                },
-            )?;
+            let turn_ms = turn.timestamp;
+            let reason = blocked_reason(turn);
+            self.set_state_mut(session, |state| {
+                state.active = false;
+                state.status = GoalStatus::Blocked;
+                state.no_progress_turn_ms = Some(turn_ms);
+                state.idle_streak = Some(idle);
+                state.last_reason = Some(reason);
+                state.last_error = None;
+            })?;
             return Ok(false);
         }
         if idle != streak {
-            self.set_state(
-                session,
-                GoalState {
-                    no_progress_turn_ms: Some(turn.timestamp),
-                    idle_streak: Some(idle),
-                    ..self.state.clone()
-                },
-            )?;
+            let turn_ms = turn.timestamp;
+            self.set_state_mut(session, |state| {
+                state.no_progress_turn_ms = Some(turn_ms);
+                state.idle_streak = Some(idle);
+            })?;
         }
         Ok(true)
     }

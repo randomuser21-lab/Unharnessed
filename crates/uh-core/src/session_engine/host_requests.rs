@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::goals::{goal_host_response, GoalHostResponse, GoalState, GoalStatus};
+use crate::goals::{goal_host_response, GoalHostResponse, GoalStatus};
 use crate::session::manager::SessionManager;
 
 use super::goal_driver::GoalDriver;
@@ -28,7 +28,7 @@ pub fn handle_goal_host_request(
         // The creation-based timer: the served state reads the goal's age
         // fresh from `created_at` on every read.
         "goal.get" => Ok(goal_host_response(
-            &driver.state_with_creation_elapsed(),
+            driver.state_with_creation_elapsed_mut(),
             false,
         )),
         "goal.create" => {
@@ -44,13 +44,9 @@ pub fn handle_goal_host_request(
                     Some(budget)
                 }
             };
-            let goal = create_goal_from_host(driver, session, objective, token_budget)?;
-            Ok(goal_host_response(&goal, false))
+            create_goal_from_host(driver, session, objective, token_budget)
         }
-        "goal.complete" => {
-            let goal = complete_goal_from_host(driver, session)?;
-            Ok(goal_host_response(&goal, true))
-        }
+        "goal.complete" => complete_goal_from_host(driver, session),
         "goal.block" => {
             let reason = record
                 .get("reason")
@@ -60,8 +56,7 @@ pub fn handle_goal_host_request(
             let Some(reason) = reason else {
                 anyhow::bail!("goal.block reason must be a non-empty string");
             };
-            let goal = block_goal_from_host(driver, session, reason)?;
-            Ok(goal_host_response(&goal, false))
+            block_goal_from_host(driver, session, reason)
         }
         _ => anyhow::bail!("unknown goal request type \"{request_type}\""),
     }
@@ -72,7 +67,7 @@ fn create_goal_from_host(
     session: &mut SessionManager,
     objective: &str,
     token_budget: Option<u64>,
-) -> anyhow::Result<GoalState> {
+) -> anyhow::Result<GoalHostResponse> {
     match driver.state().status {
         GoalStatus::Active => anyhow::bail!(
             "cannot create a new goal because this thread already has an active goal; run `await goal.complete()` when it is achieved, or ask the user to clear it with /goal clear"
@@ -88,7 +83,8 @@ fn create_goal_from_host(
         ),
         // Idle, or a terminal record (complete / error): start fresh.
         GoalStatus::Idle | GoalStatus::Complete | GoalStatus::Error => {
-            driver.start(session, objective, token_budget)
+            let started = driver.start(session, objective, token_budget)?;
+            Ok(goal_host_response(&started, false))
         }
     }
 }
@@ -96,24 +92,30 @@ fn create_goal_from_host(
 fn complete_goal_from_host(
     driver: &mut GoalDriver,
     session: &mut SessionManager,
-) -> anyhow::Result<GoalState> {
+) -> anyhow::Result<GoalHostResponse> {
     if driver.state().objective.is_none() || driver.state().status == GoalStatus::Idle {
         anyhow::bail!("cannot complete goal because this thread has no goal");
     }
     driver.complete(session)?;
-    Ok(driver.state_with_creation_elapsed())
+    Ok(goal_host_response(
+        driver.state_with_creation_elapsed_mut(),
+        true,
+    ))
 }
 
 fn block_goal_from_host(
     driver: &mut GoalDriver,
     session: &mut SessionManager,
     reason: &str,
-) -> anyhow::Result<GoalState> {
+) -> anyhow::Result<GoalHostResponse> {
     if driver.state().status != GoalStatus::Active {
         anyhow::bail!("cannot block goal because this thread has no active goal");
     }
     driver.block(session, reason)?;
-    Ok(driver.state_with_creation_elapsed())
+    Ok(goal_host_response(
+        driver.state_with_creation_elapsed_mut(),
+        false,
+    ))
 }
 
 #[cfg(test)]

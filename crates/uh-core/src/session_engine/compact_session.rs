@@ -461,5 +461,5 @@ pub async fn execute_compaction(
 /// (especially the compaction boundary) until the provider conversion seam.
 #[must_use]
 pub fn rebuilt_context_after_compaction(session: &SessionManager) -> Vec<AgentMessage> {
-    session.active_context().messages
+    session.active_context().messages.clone()
 }

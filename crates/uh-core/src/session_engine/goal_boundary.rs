@@ -124,13 +124,13 @@ impl SessionEngine {
     /// run with this message next. `None` when the goal is not in the
     /// budget-limited state.
     pub async fn goal_budget_limit_steer(&self) -> Option<CustomMessage> {
-        let driver = self.goal_driver.lock().await;
+        let mut driver = self.goal_driver.lock().await;
         match driver.state().status {
             GoalStatus::BudgetLimited => {}
             _ => return None,
         }
         create_goal_context_message(
-            &driver.state_with_creation_elapsed(),
+            driver.state_with_creation_elapsed_mut(),
             GoalContextKind::BudgetLimit,
         )
         .ok()
@@ -259,7 +259,10 @@ impl SessionEngine {
     /// (the operator's timer contract), so the published timer ticks
     /// without any anchor fold.
     pub async fn goal_state(&self) -> crate::goals::GoalState {
-        self.goal_driver.lock().await.state_with_creation_elapsed()
+        let mut driver = self.goal_driver.lock().await;
+        // The publish boundary owns the state; refresh the timer in place and
+        // clone only here, rather than inside the served-state helper.
+        driver.state_with_creation_elapsed_mut().clone()
     }
 
     /// Release the driver's pending-continuation guard: the calling

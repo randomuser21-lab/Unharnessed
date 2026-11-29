@@ -133,11 +133,11 @@ pub(super) async fn mint_goal_continuation(
 pub(super) async fn goal_follow_up(mode: &AcpModeState, session: &AcpSession) -> GoalFollowUp {
     if session.take_goal_budget_crossed() {
         let steer = {
-            let driver = mode.engine.goal_driver.lock().await;
-            let state = driver.state_with_creation_elapsed();
+            let mut driver = mode.engine.goal_driver.lock().await;
+            let state = driver.state_with_creation_elapsed_mut();
             match state.status {
                 GoalStatus::BudgetLimited => {
-                    create_goal_context_message(&state, GoalContextKind::BudgetLimit).ok()
+                    create_goal_context_message(state, GoalContextKind::BudgetLimit).ok()
                 }
                 _ => None,
             }
