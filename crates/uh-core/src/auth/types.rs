@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
-
 /// The web-search credential's auth-store slot (auth.json's `serper` key,
 /// the `AuthCredential::ApiKey` form) earlier builds wrote; the provider
 /// login still names it on its logout row.
@@ -14,41 +12,12 @@ pub const SERPER_CREDENTIAL_NAME: &str = "Serper (web search)";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PrimeTeamCredential {
+pub struct LegacyPrimeTeam {
     pub team_id: String,
     pub name: String,
     pub slug: Option<String>,
     pub role: Option<String>,
     pub created_at: Option<String>,
-}
-
-/// The team half of a Prime Inference key write (TS `setPrimeInferenceApiKey`'s
-/// `primeTeam?: PrimeTeam | null`): an absent argument preserves the stored
-/// team when the key is unchanged, `null` is the personal account.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PrimeTeamAssignment {
-    /// TS `undefined`: keep the stored team, but only on the same key.
-    PreserveWhenKeyMatches,
-    /// TS `null`: the personal account.
-    PersonalAccount,
-    /// TS `PrimeTeam`: this team.
-    Team(PrimeTeamCredential),
-}
-
-/// The stored Prime team selection (TS `getPrimeInferenceTeamSelection`'s
-/// `PrimeTeamCredential | null | undefined`): `undefined` means no stored
-/// selection applies (`PRIME_TEAM_ID` is set, or no api-key credential is
-/// stored). Fleet divergence (P5): a runtime or environment API-key
-/// override does not hide the stored team — it survives, so daemons on
-/// boxes with ambient `PRIME_API_KEY` need no `PRIME_TEAM_ID` pin.
-#[derive(Debug, Clone, PartialEq)]
-pub enum StoredPrimeTeam {
-    /// TS `undefined`.
-    NotSelected,
-    /// TS `null`: the personal account.
-    PersonalAccount,
-    /// TS `PrimeTeamCredential`.
-    Team(PrimeTeamCredential),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,8 +26,9 @@ pub enum AuthCredential {
     #[serde(rename = "api_key")]
     ApiKey {
         key: String,
+        // Legacy auth.json field, kept as dead wire data only.
         #[serde(rename = "primeTeam", default, skip_serializing_if = "Option::is_none")]
-        prime_team: Option<PrimeTeamCredential>,
+        prime_team: Option<LegacyPrimeTeam>,
     },
     /// A pasted MCP static token (the inline paste flow for
     /// `requires-setup` token services): the literal bearer value plus the

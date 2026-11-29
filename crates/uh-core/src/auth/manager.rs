@@ -9,10 +9,7 @@ use std::sync::Arc;
 
 use super::resolve_config_value::{resolve_config_value, resolve_config_value_uncached};
 use super::storage::{parse_storage_data, AuthStorageBackend};
-use super::types::{
-    AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData, PrimeTeamAssignment,
-    PrimeTeamCredential, StoredPrimeTeam, PRIME_INFERENCE_PROVIDER_ID,
-};
+use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData};
 
 // The inline unit battery moved to the child module at the same tree
 // position (auth::manager::tests); its use-super glob keeps resolving
@@ -32,17 +29,6 @@ mod tests;
 // child's bare calls into the facade's candidate/staleness machinery
 // resolve through the use-super glob (the descendant visibility rule).
 mod lookup;
-
-// The Prime Inference credential writes (update_prime_inference_credential,
-// set_prime_inference_api_key, set_prime_inference_team_selection,
-// get_prime_inference_team_selection) moved to the child module at the
-// same tree position (auth::manager::prime_inference) as its own impl
-// AuthStorage block; the pub methods stay on the facade-resident type and
-// update_prime_inference_credential keeps its private level (the child is
-// its only caller - ZERO pub(super) bumps, verified by the caller map);
-// the child wraps the facade's private lock + reload machinery through the
-// use-super glob.
-mod prime_inference;
 
 /// SHA-256 fingerprint of an auth-source material, `source:hex` form.
 fn fingerprint(source: AuthSource, material: &str) -> String {
@@ -196,8 +182,6 @@ pub(crate) trait EnvCredentialSource: Send + Sync {
     fn key_names(&self, provider: &str) -> Option<Vec<String>>;
     /// The provider's API key from the environment, if any.
     fn api_key(&self, provider: &str) -> Option<String>;
-    /// Raw `PRIME_TEAM_ID` value if set; the caller trims and rejects empty.
-    fn prime_team_id(&self) -> Option<String>;
     /// Identity material for ambient multi-variable credential sources
     /// (AWS profiles, container credentials, Google ADC projects).
     fn ambient_identity_material(&self, provider: &str) -> String;
@@ -220,10 +204,6 @@ impl EnvCredentialSource for NoEnvCredentials {
         None
     }
 
-    fn prime_team_id(&self) -> Option<String> {
-        None
-    }
-
     fn ambient_identity_material(&self, provider: &str) -> String {
         provider.to_string()
     }
@@ -236,10 +216,6 @@ impl EnvCredentialSource for ProcessEnvCredentials {
 
     fn api_key(&self, provider: &str) -> Option<String> {
         uh_ai::env_api_keys::get_env_api_key(provider)
-    }
-
-    fn prime_team_id(&self) -> Option<String> {
-        std::env::var("PRIME_TEAM_ID").ok()
     }
 
     fn ambient_identity_material(&self, provider: &str) -> String {
@@ -341,15 +317,13 @@ impl AuthStorage {
     }
 
     /// File-backed storage at `agentDir/auth.json`.
+    ///
+    /// No subscription token refresh exists in this build: stored OAuth
+    /// credentials are only surfaced (as legacy wire data) and are never
+    /// used to sign requests. MCP integrations pass their own
+    /// [`OAuthIntegration`] via [`Self::create_with_oauth`].
     pub fn create(agent_dir: impl AsRef<std::path::Path>) -> Self {
-        // The built-in subscription providers' integration (the codex
-        // refresh): the TS storage delegates to the AI library's oauth
-        // registry on every instance, and `api_key_for` matches `NoOAuth`
-        // (the access token passthrough), so only token refresh gains.
-        Self::create_with_oauth(
-            agent_dir,
-            Arc::new(super::provider_oauth::ProviderOAuth::new()),
-        )
+        Self::create_with_oauth(agent_dir, Arc::new(NoOAuth))
     }
 
     /// File-backed storage with an explicit OAuth integration (the MCP
@@ -636,9 +610,7 @@ impl AuthStorage {
         ))
     }
 
-    /// Candidate priority: runtime first; prime-inference prefers environment
-    /// over stored; everyone else prefers stored over environment; fallback
-    /// last.
+    /// Candidate priority: runtime, stored, environment, fallback.
     fn auth_source_candidates(
         &self,
         provider: &str,
@@ -647,21 +619,12 @@ impl AuthStorage {
         let fallback = include_fallback
             .then(|| self.fallback_candidate(provider))
             .flatten();
-        if provider == PRIME_INFERENCE_PROVIDER_ID {
-            vec![
-                self.runtime_candidate(provider),
-                self.environment_candidate(provider),
-                self.stored_candidate(provider),
-                fallback,
-            ]
-        } else {
-            vec![
-                self.runtime_candidate(provider),
-                self.stored_candidate(provider),
-                self.environment_candidate(provider),
-                fallback,
-            ]
-        }
+        vec![
+            self.runtime_candidate(provider),
+            self.stored_candidate(provider),
+            self.environment_candidate(provider),
+            fallback,
+        ]
         .into_iter()
         .flatten()
         .collect()
@@ -905,42 +868,5 @@ impl AuthStorage {
         }
         // Reload from what we wrote.
         self.reload();
-    }
-
-    /// API-key resolution: runtime > (prime-inference: env) > stored (`api_key`
-    /// resolved, oauth refreshed on expiry) > env > fallback. Stale sources
-    /// are skipped.
-    /// Provider-scoped request headers (prime-inference team header only).
-    pub fn get_provider_headers(
-        &self,
-        provider_id: &str,
-    ) -> Option<std::collections::HashMap<String, String>> {
-        if provider_id != PRIME_INFERENCE_PROVIDER_ID {
-            return None;
-        }
-        let team_id = self
-            .env_credentials
-            .prime_team_id()
-            .and_then(|value| {
-                let trimmed = value.trim().to_string();
-                (!trimmed.is_empty()).then_some(trimmed)
-            })
-            .or_else(|| {
-                // Stored team selection: the stored primeTeam survives runtime
-                // and environment API-key overrides (fleet P5) — an ambient
-                // `PRIME_API_KEY` supplies the key, never the team, so the
-                // stored login's team still scopes the header.
-                match self.data.credential(provider_id) {
-                    Some(AuthCredential::ApiKey { prime_team, .. }) => {
-                        prime_team.as_ref().map(|team| team.team_id.clone())
-                    }
-                    _ => None,
-                }
-            });
-        team_id.map(|team_id| {
-            let mut headers = std::collections::HashMap::new();
-            headers.insert("X-Prime-Team-ID".to_string(), team_id);
-            headers
-        })
     }
 }
