@@ -286,6 +286,7 @@ pub fn get_latest_compaction_entry(entries: &[FileEntry]) -> Option<&CompactionE
 }
 
 /// Reconstructed conversation state at a leaf.
+#[derive(Debug, Clone)]
 pub struct SessionContext {
     pub messages: Vec<AgentMessage>,
     pub thinking_level: String,

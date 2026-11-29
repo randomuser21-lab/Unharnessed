@@ -9,6 +9,7 @@ use super::{
 
 impl SessionManager {
     pub(crate) fn append_entry(&mut self, entry: FileEntry) -> std::io::Result<()> {
+        self.invalidate_context_cache();
         let was_assistant = self.has_assistant_entry;
         let was_flushed = self.flushed;
         if matches!(
@@ -75,6 +76,7 @@ impl SessionManager {
         &mut self,
         message: AgentMessage,
     ) -> (String, Option<std::io::Error>) {
+        self.invalidate_context_cache();
         if matches!(message, AgentMessage::Assistant(_)) {
             self.has_assistant_entry = true;
         }
@@ -234,6 +236,7 @@ impl SessionManager {
         display: bool,
         details: Option<serde_json::Value>,
     ) -> (String, Option<std::io::Error>) {
+        self.invalidate_context_cache();
         let base = self.next_base();
         let id = base.id.clone().unwrap_or_default();
         self.file_entries.push(FileEntry::CustomMessage {
@@ -302,6 +305,9 @@ impl SessionManager {
             },
             base,
         })?;
+        // The fold rewrites the target assistant row's usage, which the
+        // context estimate reads: drop the memoized context.
+        self.invalidate_context_cache();
         // Fold only after the durable append: a failed write must not leave
         // phantom usage for a later rewrite to persist.
         if let FileEntry::Message {
@@ -338,6 +344,7 @@ impl SessionManager {
     /// Asserts that the manager holds no windowed store: hydrate the full
     /// session history first.
     pub(crate) fn set_leaf_id(&mut self, leaf_id: Option<&str>) {
+        self.invalidate_context_cache();
         assert!(
             self.window.is_none(),
             "hydrate full session history before this operation"

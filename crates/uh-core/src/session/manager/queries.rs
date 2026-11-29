@@ -14,7 +14,17 @@ impl SessionManager {
     /// for a context would walk an empty window.
     #[must_use]
     pub fn active_context(&self) -> super::SessionContext {
-        let mut context = super::build_session_context(&self.file_entries, self.get_leaf_id());
+        let leaf_id = self.get_leaf_id();
+        let revision = self.file_entries.len() as u64;
+        // The cache is a `OnceLock` because the read takes `&self`: the
+        // invalidation arms take `&mut self` and clear it, so a stale memo
+        // can only be served when no write happened since it was built.
+        if let Some((cached_revision, cached_leaf, context)) = self.context_cache.get() {
+            if *cached_revision == revision && cached_leaf.as_deref() == leaf_id {
+                return context.clone();
+            }
+        }
+        let mut context = super::build_session_context(&self.file_entries, leaf_id);
         if let Some(window) = &self.window {
             if !window.full_history() {
                 let settings = window.settings();
@@ -23,7 +33,16 @@ impl SessionManager {
                 context.model.clone_from(&settings.model);
             }
         }
+        let _ = self
+            .context_cache
+            .set((revision, leaf_id.map(str::to_string), context.clone()));
         context
+    }
+
+    /// Drop the memoized [`Self::active_context`]; every arm that changes
+    /// the entries or the leaf must call it.
+    pub(super) fn invalidate_context_cache(&mut self) {
+        self.context_cache = std::sync::OnceLock::new();
     }
 
     /// Loaded current-context records; not a whole-history view.

@@ -127,4 +127,12 @@ pub struct SessionManager {
     label_timestamps_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
     persist_listeners: Vec<SessionPersistListener>,
+    /// The last [`build_session_context`](super::build_session_context)
+    /// result and the entry/leaf state it was built from: the usage report
+    /// (and any other `active_context` caller) re-reads the context on
+    /// every settled message, and rebuilding it walks every entry of the
+    /// branch and clones every message. The cache is invalidated by the
+    /// append/reindex/replace arms, so a read that follows a write
+    /// rebuilds; a read that follows a read is served from here.
+    context_cache: std::sync::OnceLock<(u64, Option<String>, super::SessionContext)>,
 }
