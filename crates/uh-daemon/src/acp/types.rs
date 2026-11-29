@@ -270,11 +270,24 @@ impl ToolCallContent {
     }
 }
 
-/// A prompt whose blocks could not be admitted.
+/// A prompt whose blocks could not be admitted. Each message is surfaced
+/// to the client as `invalid params` `data.reason` by `prompt_block_error`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PromptBlockError {
     #[error("image block requires base64 `data` and `mimeType` strings")]
     InvalidImage,
+    #[error("text block requires a string `text` field")]
+    InvalidText,
+    #[error("resource_link block requires a string `uri` field")]
+    InvalidResourceLink,
+    #[error("embedded blob resources are not supported")]
+    UnsupportedBlob,
+    #[error("embedded resource block has no text or uri to show the model")]
+    EmptyResource,
+    #[error("unsupported prompt block type: {0}")]
+    UnsupportedBlock(String),
+    #[error("prompt block must be an object")]
+    InvalidBlock,
 }
 
 /// Split ACP prompt blocks into the text and images the agent accepts.
@@ -282,7 +295,11 @@ pub enum PromptBlockError {
 /// Image, embedded-resource, and resource-link blocks are advertised in
 /// `initialize`, so they must actually reach the model: dropping them
 /// silently would let a client believe a pasted screenshot was accepted.
-/// Embedded text resources become context the model can read.
+/// Embedded text resources become context the model can read; a resource
+/// with no text still contributes its uri, like a resource link. A block
+/// carrying content this agent cannot represent is rejected, never dropped
+/// silently. An unrecognised block with no content fields is harmless
+/// forward-compatible metadata and is ignored.
 pub fn parse_prompt_blocks(
     prompt: &[Value],
 ) -> Result<(String, Vec<ImageBlock>), PromptBlockError> {
@@ -290,15 +307,14 @@ pub fn parse_prompt_blocks(
     let mut images: Vec<ImageBlock> = Vec::new();
     for block in prompt {
         let Some(object) = block.as_object() else {
-            continue;
+            return Err(PromptBlockError::InvalidBlock);
         };
         let kind = object.get("type").and_then(Value::as_str);
         match kind {
-            Some("text") => {
-                if let Some(text) = object.get("text").and_then(Value::as_str) {
-                    texts.push(text.to_string());
-                }
-            }
+            Some("text") => match object.get("text").and_then(Value::as_str) {
+                Some(text) => texts.push(text.to_string()),
+                None => return Err(PromptBlockError::InvalidText),
+            },
             Some("image") => {
                 let data = object.get("data").and_then(Value::as_str);
                 let mime_type = object.get("mimeType").and_then(Value::as_str);
@@ -317,14 +333,33 @@ pub fn parse_prompt_blocks(
                 if let Some(text) = text {
                     let uri = uri.map(|uri| format!("{uri}\n")).unwrap_or_default();
                     texts.push(format!("{uri}{text}"));
-                }
-            }
-            Some("resource_link") => {
-                if let Some(uri) = object.get("uri").and_then(Value::as_str) {
+                } else if resource.and_then(|r| r.get("blob")).is_some() {
+                    // A blob is user content too: keeping only its uri
+                    // would still lose what the client pasted.
+                    return Err(PromptBlockError::UnsupportedBlob);
+                } else if let Some(uri) = uri {
                     texts.push(uri.to_string());
+                } else {
+                    return Err(PromptBlockError::EmptyResource);
                 }
             }
-            _ => {}
+            Some("resource_link") => match object.get("uri").and_then(Value::as_str) {
+                Some(uri) => texts.push(uri.to_string()),
+                None => return Err(PromptBlockError::InvalidResourceLink),
+            },
+            // An unknown kind is fine when it carries no recognisable
+            // content: there is nothing of the user's to lose. If it does,
+            // refuse it instead of answering a prompt the model never saw.
+            _ => {
+                let carries_content = ["text", "data", "uri", "resource", "blob", "content"]
+                    .iter()
+                    .any(|key| object.contains_key(*key));
+                if carries_content {
+                    return Err(PromptBlockError::UnsupportedBlock(
+                        kind.unwrap_or("(missing)").to_string(),
+                    ));
+                }
+            }
         }
     }
     Ok((texts.join("\n"), images))
@@ -505,6 +540,33 @@ mod tests {
         let prompt = json!([{ "type": "image", "data": "AAAA" }]);
         let error = parse_prompt_blocks(prompt.as_array().unwrap()).unwrap_err();
         assert_eq!(error, PromptBlockError::InvalidImage);
+    }
+
+    #[test]
+    fn embedded_resource_without_text_keeps_its_uri() {
+        let prompt = json!([{ "type": "resource", "resource": { "uri": "file:///x" } }]);
+        let (text, images) = parse_prompt_blocks(prompt.as_array().unwrap()).unwrap();
+        assert_eq!(text, "file:///x");
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn content_bearing_blocks_that_cannot_be_shown_are_rejected() {
+        let cases = [
+            json!([{ "type": "unknown", "text": "hello" }]),
+            json!([{ "nonsense": true, "text": "hello" }]),
+            json!([{ "type": "resource", "resource": { "uri": "file:///x", "blob": "AAA" } }]),
+            json!([{ "type": "resource", "resource": {} }]),
+            json!([{ "type": "resource_link" }]),
+            json!([{ "type": "text" }]),
+            json!(["not an object"]),
+        ];
+        for prompt in cases {
+            assert!(
+                parse_prompt_blocks(prompt.as_array().unwrap()).is_err(),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]

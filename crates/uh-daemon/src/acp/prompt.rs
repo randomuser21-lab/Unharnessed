@@ -81,6 +81,17 @@ async fn admit_session_prompt(
         ));
         return true;
     };
+    // One connection hosts one session, but the id still has to name it:
+    // without this check a prompt addressed to a stale/typo'd id would run
+    // on whichever session happens to be open (and stream under that id).
+    // `session/close` and `session/cancel` apply the same admission rule.
+    if entry.session.id != params.session_id {
+        let _ = tx.send(internal_error(
+            id,
+            &format!("Unknown ACP session: {}", params.session_id),
+        ));
+        return true;
+    }
     if closing {
         let _ = tx.send(internal_error(
             id,
