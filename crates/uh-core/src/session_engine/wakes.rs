@@ -34,6 +34,8 @@ pub enum Wake {
     /// Detached `bash()` commands finished: the turn runs on these injected
     /// `[bash-done ...]` rows (`AgentSession::prompt_injected_messages`).
     BashDone(Vec<uh_types::session::CustomMessage>),
+    /// Detached `ipython` cells finished: injected as `[ipython-done]` rows.
+    IpythonDone(Vec<uh_types::session::CustomMessage>),
     /// A timed wake (quota reset, goal backoff): the turn runs on this
     /// marker prompt.
     Marker(&'static str),
@@ -49,6 +51,7 @@ impl Wake {
     pub fn kind(&self) -> &'static str {
         match self {
             Wake::BashDone(_) => "bash",
+            Wake::IpythonDone(_) => "ipython",
             Wake::Marker(text) if *text == QUOTA_RESUME_MARKER_TEXT => "quota",
             Wake::Marker(_) | Wake::GoalContinuation => "goal",
         }
@@ -71,6 +74,11 @@ struct WakeState {
     /// Undelivered completions, oldest first, with the pid and command
     /// `bash.consumed` matches on (pids are reused across handles).
     notices: Vec<(u32, String, uh_types::session::CustomMessage)>,
+    /// Finished detached ipython cells, oldest first.
+    ipython_notices: Vec<uh_types::session::CustomMessage>,
+    /// Set by the engine from the session's job registry so `-p` keeps waiting
+    /// while a detached cell is alive.
+    ipython_running: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// The quota park's resume instant (epoch ms).
     quota_resume_at_ms: Option<u64>,
     /// Parks of the current quota episode; a turn that succeeds ends it.
@@ -85,6 +93,21 @@ impl SessionWakes {
     /// started waiting yet).
     pub fn poke(&self) {
         self.changed.notify_one();
+    }
+
+    /// Install the probe used by `background_work()` to keep an idle session
+    /// alive while detached ipython cells run.
+    pub fn set_ipython_running_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.state().ipython_running = Some(probe);
+    }
+
+    /// Queue finish notices produced by the job registry.
+    pub fn push_ipython_notices(&self, notices: Vec<uh_types::session::CustomMessage>) {
+        if notices.is_empty() {
+            return;
+        }
+        self.state().ipython_notices.extend(notices);
+        self.poke();
     }
 
     /// Wait until [`SessionWakes::poke`] signals a change.
@@ -256,9 +279,17 @@ impl SessionEngine {
 
     /// Whether a `bash()` command of this session still runs in the background.
     fn background_work(&self) -> bool {
-        self.provisioner
-            .manager()
-            .is_some_and(|manager| manager.has_background_work())
+        let ipython = self
+            .wakes
+            .state()
+            .ipython_running
+            .as_ref()
+            .is_some_and(|probe| probe());
+        ipython
+            || self
+                .provisioner
+                .manager()
+                .is_some_and(|manager| manager.has_background_work())
     }
 
     /// The next wake due now, if any: a requeued wake first, then the queued
@@ -300,6 +331,14 @@ impl SessionEngine {
             }
             None => {}
         }
+        // Detached ipython completions are delivered immediately, before the
+        // batched bash notices: each is a distinct cell result the model asked
+        // for, not a stream of equivalent shell notifications.
+        if !state.ipython_notices.is_empty() {
+            return Some(Wake::IpythonDone(std::mem::take(
+                &mut state.ipython_notices,
+            )));
+        }
         if state.notices.first().is_some_and(|(_, _, oldest)| {
             !command_running || now >= oldest.timestamp + NOTICE_BATCH_MS
         }) {
@@ -339,6 +378,7 @@ impl SessionEngine {
             let deadline_ms = {
                 let state = self.wakes.state();
                 [
+                    state.ipython_notices.first().map(|_| now_ms()),
                     state.quota_resume_at_ms,
                     state.goal_wake_at_ms,
                     owed_wake_at,

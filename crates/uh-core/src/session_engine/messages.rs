@@ -29,6 +29,8 @@ pub const PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE: &str = "provider_retry_outcome";
 /// TS `ASYNC_BASH_COMPLETION_CUSTOM_TYPE`: the durable row a detached
 /// kernel bash completion admits as the woken turn's injected prompt.
 pub const ASYNC_BASH_COMPLETION_CUSTOM_TYPE: &str = "async_bash_completion";
+/// Durable row for a finished detached `ipython` cell.
+pub const IPYTHON_DONE_CUSTOM_TYPE: &str = "ipython_done";
 /// TS `ASYNC_BASH_COMPLETION_PREVIEW_LABEL`: the queue-strip label the
 /// notice's queued row carries (the TUI renders it with its own label,
 /// no lane prefix).
@@ -82,7 +84,7 @@ impl CompactionOutcomeKind {
     }
 }
 
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64)
@@ -192,6 +194,43 @@ pub fn create_async_bash_completion_message(
             "pid": pid,
             "command": command,
             "exitCode": exit_code,
+        })),
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// The finished detached `ipython` cell notice. It is a custom row injected
+/// as a user turn to the provider (like `async_bash_completion`), but the TUI
+/// renders it as a system notice rather than a user message.
+#[must_use]
+pub fn create_async_ipython_completion_message(
+    notice: &super::ipython_jobs::JobNotice,
+    timestamp: u64,
+) -> uh_types::session::CustomMessage {
+    use super::ipython_jobs::JobState;
+
+    let status = match notice.outcome.state {
+        JobState::Ok => "ok",
+        JobState::Error => "error",
+        JobState::Aborted => "aborted",
+        JobState::Killed => "killed",
+        JobState::Lost => "lost",
+        _ => "unknown",
+    };
+    let content = format!(
+        "[ipython-done {}] status={status}\n\n{}",
+        notice.handle, notice.outcome.summary
+    );
+    uh_types::session::CustomMessage {
+        custom_type: IPYTHON_DONE_CUSTOM_TYPE.to_string(),
+        content: UserContent::Text(content),
+        display: true,
+        details: Some(serde_json::json!({
+            "handle": notice.handle,
+            "status": status,
+            "durationMs": notice.outcome.duration_ms,
+            "outputPath": notice.outcome.output_path,
         })),
         timestamp,
         rest: serde_json::Map::default(),

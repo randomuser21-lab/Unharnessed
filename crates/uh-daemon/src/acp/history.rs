@@ -352,6 +352,9 @@ impl Replay {
             uh_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE if !self.open => {
                 self.start(Some("bash"));
             }
+            uh_core::session_engine::messages::IPYTHON_DONE_CUSTOM_TYPE if !self.open => {
+                self.start(Some("ipython"));
+            }
             uh_core::goals::GOAL_CONTEXT_CUSTOM_TYPE if !self.open => self.go_on(),
             // The provider cut the answer at the output limit: the turn
             // went on.

@@ -197,6 +197,8 @@ pub struct Settings {
     pub steering_mode: Option<QueueModeSetting>,
     pub follow_up_mode: Option<QueueModeSetting>,
     pub compaction: Option<CompactionSettings>,
+    /// Bound on simultaneously live isolated `ipython` cells (default 4, max 16).
+    pub max_parallel_cells: Option<usize>,
     /// Goal-mode bounds (`goal.maxContinuations`).
     pub goal: Option<GoalSettings>,
     pub retry: Option<RetrySettings>,

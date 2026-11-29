@@ -851,6 +851,11 @@ impl ReplKernelManager {
     ///
     /// Bypasses the freshness memo and returns an error instead of `None`, so a
     /// parallel batch never seeds children from a stale or missing namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the kernel is not running, the capture request
+    /// fails or times out, or the runtime reports no `done` payload.
     pub async fn force_capture_snapshot(
         &self,
         path: &std::path::Path,

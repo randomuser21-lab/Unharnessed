@@ -142,6 +142,9 @@ pub struct SessionEngine {
     /// completions, a quota park, the goal backoff): the in-process
     /// hosts drain them through [`SessionEngine::next_wake`].
     pub(crate) wakes: std::sync::Arc<super::wakes::SessionWakes>,
+    /// Session-owned registry of detached `ipython` jobs: handles, barriers,
+    /// permits and finish notices. The single owner of background-job state.
+    pub(crate) ipython_jobs: std::sync::Arc<super::ipython_jobs::IpythonJobRegistry>,
 }
 
 /// Resolve the MCP gating the prompt needs: the enabled persistent generic
@@ -208,6 +211,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let service_tier_preference = settings.get_default_service_tier();
     // Captured before `settings` moves into the resource loader.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
+    // Isolated ipython cells and detached jobs share one permit budget; the
+    // setting is fixed for the session, like the other resource bounds.
+    let max_parallel_cells =
+        super::ipython_jobs::resolve_max_parallel_cells(settings.settings().max_parallel_cells);
     // Goal-mode hard continuation ceiling (settings `goal.maxContinuations`);
     // applied to the driver below so an unbounded-budget goal cannot mint
     // continuations forever.
@@ -299,6 +306,32 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // queue the wakes the idle host delivers.
     let wakes = Arc::new(super::wakes::SessionWakes::default());
     super::wakes::SessionWakes::register_host_handlers(&wakes, &mut handlers);
+    // A job's terminal transition pokes the idle-session waiter and the
+    // embedding's callback, exactly like a detached bash() completion.
+    let ipython_jobs = Arc::new(super::ipython_jobs::IpythonJobRegistry::new(
+        max_parallel_cells,
+    ));
+    {
+        let jobs = Arc::clone(&ipython_jobs);
+        let wakes_for_jobs = Arc::clone(&wakes);
+        let host = background_work_settled(&wakes, config.on_background_work_settled.clone());
+        ipython_jobs.set_on_settled(Arc::new(move || {
+            let notices = jobs
+                .take_notices()
+                .into_iter()
+                .map(|notice| {
+                    super::messages::create_async_ipython_completion_message(
+                        &notice,
+                        super::messages::now_millis(),
+                    )
+                })
+                .collect();
+            wakes_for_jobs.push_ipython_notices(notices);
+            host();
+        }));
+        let jobs = Arc::clone(&ipython_jobs);
+        wakes.set_ipython_running_probe(Arc::new(move || jobs.any_running()));
+    }
     // The session's artifact dir (TS `getSessionArtifactDir`), where the
     // kernel snapshot lives.
     let session_artifact_dir: Option<PathBuf> =
@@ -372,7 +405,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     if !tools.iter().any(|tool| tool.name() == "ipython") {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
             &cwd.to_string_lossy(),
-            super::runtime_wiring::ipython_tool_options(provisioner.clone()),
+            super::runtime_wiring::ipython_tool_options(
+                provisioner.clone(),
+                Arc::clone(&ipython_jobs),
+            ),
         );
         tools.push(Arc::new(
             crate::session_engine::tool_bridge::ToolDefinitionBridge::new(definition),
@@ -692,6 +728,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         turn_boundary,
         provisioner,
         wakes,
+        ipython_jobs,
     })
 }
 
@@ -736,6 +773,12 @@ impl SessionEngine {
         &self,
     ) -> std::sync::Weak<crate::kernel::provisioner::IpythonKernelProvisioner> {
         std::sync::Arc::downgrade(&self.provisioner)
+    }
+
+    /// The session-owned registry of detached ipython jobs (handles, barriers,
+    /// notices). Used by the wakes layer and the kernel panel ACP surface.
+    pub fn kernel_jobs(&self) -> std::sync::Arc<super::ipython_jobs::IpythonJobRegistry> {
+        std::sync::Arc::clone(&self.ipython_jobs)
     }
 
     /// Expand a `/skill:<name>` submission into its `<skill>` block for
@@ -809,6 +852,9 @@ impl SessionEngine {
     /// session disposal), so the kernel process never outlives the
     /// session that owns it.
     pub async fn dispose_kernel(&self) {
+        // Detached cells are children of this session, not of the main
+        // provisioner: kill them first, silently, before the kernel teardown.
+        self.ipython_jobs.kill_all();
         self.provisioner.dispose(None).await;
     }
 
@@ -819,6 +865,7 @@ impl SessionEngine {
     /// — the settled-child release arm; the session stays live,
     /// listable, and collectable).
     pub async fn stop_kernel_snapshot(&self) {
+        self.ipython_jobs.kill_all();
         self.provisioner
             .stop_kernel(Some(crate::kernel::shared::KernelShutdownOptions {
                 snapshot: true,

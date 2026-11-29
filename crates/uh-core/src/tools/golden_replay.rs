@@ -164,6 +164,18 @@ impl IpythonKernelProvisioner for MockProvisioner {
     {
         Box::pin(std::future::ready(Ok(SnapshotResult::default())))
     }
+
+    fn spawn_child(
+        &self,
+        _session_id: String,
+        _snapshot_dir: std::path::PathBuf,
+    ) -> Arc<dyn IpythonKernelProvisioner> {
+        Arc::new(MockProvisioner {
+            kernel: self.kernel.clone(),
+            ensure_calls: AtomicUsize::new(0),
+            kill_calls: AtomicUsize::new(0),
+        })
+    }
 }
 
 struct KillChoiceUi;
@@ -257,6 +269,11 @@ async fn golden_ipython_group_matches_ts() {
             } else {
                 None
             },
+            jobs: Arc::new(
+                crate::session_engine::ipython_jobs::IpythonJobRegistry::new(
+                    crate::session_engine::ipython_jobs::DEFAULT_MAX_PARALLEL_CELLS,
+                ),
+            ),
         };
         let result =
             ipython::execute_ipython(&options, case["code"].as_str().expect("code"), None, None)
@@ -329,6 +346,11 @@ fn golden_schema_group_matches_ts() {
                         kill_calls: AtomicUsize::new(0),
                     }),
                     ui: None,
+                    jobs: Arc::new(
+                        crate::session_engine::ipython_jobs::IpythonJobRegistry::new(
+                            crate::session_engine::ipython_jobs::DEFAULT_MAX_PARALLEL_CELLS,
+                        ),
+                    ),
                 },
             ),
             other => panic!("unknown tool {other}"),
