@@ -13,10 +13,13 @@ use uh_types::ai::Model;
 use crate::headless_autonomous::{autonomous_runtime_config, HeadlessAutonomous};
 use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
+use uh_core::session_engine::headless::{HeadlessTerminalResult, COMPACTION_OUTCOME_CUSTOM_TYPE};
 use uh_core::session_engine::provider_adapter::{
     map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
 };
 use uh_core::session_engine::session_events::agent_event_json;
+use uh_types::session::AgentMessage;
+use uh_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
 
 /// The runtime: implements the print (text) mode against the merged session
 /// engine. Modes not wired here still report their typed missing subsystem.
@@ -186,12 +189,19 @@ async fn print_mode_main(options: &RunOptions) -> Result<i32, String> {
     // The CLI `--goal` seed (TS constructor seeding): a fresh root branch
     // starts the goal and queues its continuation context as the first
     // turn's leading row; a resumed or already-seeded branch keeps its
-    // persisted goal.
+    // persisted goal. Say so when the seed was refused — otherwise the
+    // flag is silently swallowed on a resumed/forked session.
     if let Some(goal) = &options.config.initial_goal {
-        engine
+        let seeded = engine
             .seed_initial_goal(&goal.objective, goal.token_budget.map(u64::from))
             .await
             .map_err(|error| format!("{error:#}"))?;
+        if !seeded {
+            eprintln!(
+                "Warning: --goal was ignored because this session branch already has messages \
+                 or a goal. Start a fresh session to seed a goal, or use /goal on this one."
+            );
+        }
     }
     let outcome = run_prompts_and_emit(
         &engine,
@@ -1063,6 +1073,49 @@ async fn settle_turn(
     Ok(())
 }
 
+/// The rows the headless selector treats as a substantive terminal result:
+/// an assistant message, or a slash-command result custom row. Kept in sync
+/// with `headless::select_headless_terminal_result`'s primary arm.
+fn is_headless_primary_message(message: &AgentMessage) -> bool {
+    match message {
+        AgentMessage::Assistant(_) => true,
+        AgentMessage::Custom(custom) => {
+            custom.custom_type == SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE
+        }
+        _ => false,
+    }
+}
+
+/// Select the print path's terminal result, hiding trailing internal custom
+/// rows from the shared selector.
+///
+/// The shared selector walks back from the last live message, collecting
+/// `compaction_outcome` rows and stopping at the first other row. A resumed
+/// session can end with a display-only disclosure (e.g. the
+/// `provider_retry_outcome` row of a failed retry episode) AFTER its real
+/// assistant result: the shared walk stops at the disclosure, finds no
+/// primary, and a failed session would print nothing and exit 0. Present it
+/// with the prefix through the last substantive row plus the trailing
+/// compaction outcomes, so the real terminal assistant result stays the
+/// primary while the outcome/exit-code semantics remain in uh-core.
+fn select_print_terminal_result(messages: &[AgentMessage]) -> HeadlessTerminalResult {
+    let Some(primary_index) = messages.iter().rposition(is_headless_primary_message) else {
+        // No substantive row: let the shared selector handle the
+        // outcomes-only case exactly as before.
+        return uh_core::session_engine::headless::select_headless_terminal_result(messages);
+    };
+    let mut visible: Vec<AgentMessage> = messages[..=primary_index].to_vec();
+    visible.extend(
+        messages[primary_index + 1..]
+            .iter()
+            .filter(|message| {
+                matches!(message, AgentMessage::Custom(custom) if custom.custom_type == COMPACTION_OUTCOME_CUSTOM_TYPE)
+            })
+            .cloned(),
+    );
+    uh_core::session_engine::headless::select_headless_terminal_result(&visible)
+}
+
 /// Admit prompts, stream json events when requested, and decide the exit code
 /// from the headless terminal result plus the autonomous gate contract.
 /// Shared by the real and faux paths. The turn-boundary compaction checks
@@ -1307,7 +1360,7 @@ async fn run_prompts_and_emit(
         .iter()
         .filter_map(uh_core::session_engine::provider_adapter::agent_message_to_session)
         .collect();
-    let result = uh_core::session_engine::headless::select_headless_terminal_result(&messages);
+    let result = select_print_terminal_result(&messages);
     // The TS print-mode exit contract (modes/print-mode.ts): json mode
     // never derives the exit code from the terminal selection — the event
     // stream carries everything, and only the autonomous gates (or a thrown
@@ -1322,6 +1375,15 @@ async fn run_prompts_and_emit(
         if let Some(primary) = result.primary {
             if let Some(stderr) = primary.stderr_text(&mut exit_code) {
                 eprintln!("{stderr}");
+            } else if exit_code != 0 {
+                // A failed slash-command result sets the exit code but
+                // carries its explanation in `stdout_text`; stdout is
+                // success-only, so without this the run exits 1 with no
+                // output on either stream (e.g. a malformed `/goal
+                // --budget`). Surface the content on stderr instead.
+                if let Some(text) = primary.stdout_text() {
+                    eprintln!("{text}");
+                }
             }
             if exit_code == 0 {
                 if let Some(text) = primary.stdout_text() {
