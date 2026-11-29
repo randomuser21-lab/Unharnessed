@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::tools::tool_definition::{
     AbortSignal, ExecutionMode, OnUpdate, ToolContentBlock, ToolDefinition, ToolExecutionResult,
@@ -307,15 +307,60 @@ pub fn ipython_tool_schema() -> serde_json::Value {
         "required": ["code"],
         "properties": {
             "code": {
-                "type": "string",
-                "description": "Python code to run."
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string" },
+                "description": "Non-empty array of Python cell sources. Exact duplicates run once."
+            },
+            "background": {
+                "type": "boolean",
+                "default": false,
+                "description": "Detach all cells, even one. Immediate [bg:n] ack; results arrive later as [ipython-done] rows."
+            },
+            "wait_for": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "^bg:[0-9]+$" },
+                "description": "Handles such as bg:0. Wait first, prepend their outputs, then run code."
             }
         }
     })
 }
 
 pub fn ipython_tool_description() -> &'static str {
-    "Run Python code in the persistent REPL."
+    "Run Python cells. `code` is an array; order is preserved. A single cell without flags runs in the persistent REPL. Multiple cells run in isolated parallel kernels: they see current REPL variables but do not share variables they create; exact duplicates run once and their side effects are not replayed. `background: true` detaches even a single cell and returns a [bg:n] handle immediately; its output arrives later in an [ipython-done] notice. `wait_for: [\"bg:n\"]` waits for handles first, prepends their output, then runs `code`. Filesystem and network side effects are not sandboxed; read a truncated full output with Python's open()."
+}
+
+/// Normalize legacy `{"code": "..."}` calls to the array form before validation.
+///
+/// The compatibility path is intentionally not advertised in the schema: the
+/// model only sees `code: string[]`, while saved sessions, fixtures and scripts
+/// that emitted a string keep working after `--continue`.
+pub fn normalize_ipython_arguments(mut args: Value) -> Value {
+    if let Some(map) = args.as_object_mut() {
+        if let Some(code) = map.get("code").and_then(Value::as_str) {
+            let legacy = code.to_string();
+            map.insert(
+                "code".to_string(),
+                Value::Array(vec![Value::String(legacy)]),
+            );
+        }
+    }
+    args
+}
+
+fn validate_wait_for_handle(value: &Value) -> anyhow::Result<String> {
+    let handle = value
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("wait_for entries must be strings"))?;
+    let digits = handle.strip_prefix("bg:").ok_or_else(|| {
+        anyhow::anyhow!("invalid wait_for handle {handle:?}; expected bg:<number>")
+    })?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow::anyhow!(
+            "invalid wait_for handle {handle:?}; expected bg:<number>"
+        ));
+    }
+    Ok(handle.to_string())
 }
 
 /// Execute one ipython tool call against a provisioner.
@@ -442,12 +487,57 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         Arc::new(move |_tool_call_id, params, signal, on_update| {
             let options = options.clone();
             Box::pin(async move {
-                let code = params
+                let codes = params
                     .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("ipython tool requires a code string"))?
-                    .to_string();
-                execute_ipython(&options, &code, signal, on_update).await
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("ipython tool requires an array of code strings")
+                    })?;
+                if codes.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "ipython tool requires at least one code string"
+                    ));
+                }
+                let codes = codes
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| anyhow::anyhow!("code entries must be strings"))
+                    })
+                    .collect::<anyhow::Result<Vec<String>>>()?;
+
+                let background = params
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let wait_for = params
+                    .get("wait_for")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        let mut handles = Vec::new();
+                        for value in values {
+                            let handle = validate_wait_for_handle(value)?;
+                            if handles.contains(&handle) {
+                                return Err(anyhow::anyhow!(
+                                    "duplicate wait_for handle {handle:?}"
+                                ));
+                            }
+                            handles.push(handle);
+                        }
+                        Ok(handles)
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+
+                if codes.len() > 1 || background || !wait_for.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "parallel, background and wait_for ipython cells are not enabled in this build step"
+                    ));
+                }
+
+                execute_ipython(&options, &codes[0], signal, on_update).await
             })
         })
     };
@@ -460,7 +550,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         // The kernel is single-threaded; calls must not run in parallel.
         execution_mode: Some(ExecutionMode::Sequential),
         parameters: ipython_tool_schema(),
-        prepare_arguments: None,
+        prepare_arguments: Some(normalize_ipython_arguments),
         execute,
     }
 }
