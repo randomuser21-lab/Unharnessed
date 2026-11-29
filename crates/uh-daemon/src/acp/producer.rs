@@ -9,11 +9,37 @@
 //! published before the `session/new` response is queued are held in a
 //! buffer and released after it, so no session-scoped update can precede
 //! the admission response.
+//!
+//! # Backpressure policy
+//!
+//! The write queue is **bounded** ([`FRAME_QUEUE_CAPACITY`]). Every send
+//! awaits capacity while the producer's state lock is held, so a client
+//! that stops reading backpressures publishers instead of growing an
+//! unbounded queue in memory. Frames are **never dropped**: dropping an
+//! ordinary `Event` can orphan a correlated stream (a delta without its
+//! `messageStart`), and response-boundary / terminal-quiescence frames
+//! must never be lost. Stamping and delivery stay in one critical section,
+//! so the strictly increasing sequence is also the *delivered* order and
+//! the startup handshake (held updates behind the admission response) is
+//! preserved. The short admission buffer has its own bound
+//! ([`HELD_FRAME_LIMIT`]); if it is ever exceeded, the oldest ordinary
+//! held frame is discarded rather than letting admission grow without
+//! limit — boundary/terminal frames are never discarded.
+//!
+//! # Connection-scoped counters
+//!
+//! [`ConnectionCounters`] is owned by the connection, not by a session.
+//! `session/close` fences the producer and a replacement `session/new`
+//! builds a new producer, so reusing the counters keeps both
+//! `eventSequence` and `promptTurnId` strictly increasing for the whole
+//! connection (see [`UpdateProducer::with_counters`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use super::events::{acp_updates_for_event, AcpEngineEvent, MappingState};
 use super::jsonrpc;
 use super::meta::{
     unharnessed_meta, UnharnessedEventPhase, UnharnessedOutcome, UnharnessedSessionMeta,
@@ -22,22 +48,77 @@ use super::meta::{
 use super::types::AcpSessionUpdate;
 use serde_json::{json, Value};
 
-/// How updates leave the producer: an ordered write queue shared with the
-/// response writer, so responses and notifications interleave in
-/// publication order.
-pub type FrameSink = tokio::sync::mpsc::UnboundedSender<Value>;
+/// Maximum number of frames waiting in the shared write queue. A full
+/// queue applies backpressure to publishers (see the module docs); it
+/// never drops a frame.
+pub const FRAME_QUEUE_CAPACITY: usize = 256;
+
+/// Maximum number of updates held before the `session/new` response is
+/// queued. Admission normally holds only a handful; this bound keeps a
+/// pathological pre-admission burst from growing without limit.
+pub const HELD_FRAME_LIMIT: usize = 64;
+
+/// How updates leave the producer: a **bounded**, ordered write queue
+/// shared with the response writer, so responses and notifications
+/// interleave in publication order. A full queue blocks the sender.
+///
+/// Call sites send with `let _ = tx.send(frame).await;` — a closed
+/// receiver is reported by `Err`, a successful enqueue by `Ok`.
+pub type FrameSink = tokio::sync::mpsc::Sender<Value>;
+
+/// The reading half of the shared write queue.
+pub type FrameStream = tokio::sync::mpsc::Receiver<Value>;
+
+/// Build the connection's bounded write queue. The writer task and every
+/// response handler share `FrameSink` clones; only the writer owns the
+/// returned `FrameStream`.
+pub fn frame_channel() -> (FrameSink, FrameStream) {
+    tokio::sync::mpsc::channel(FRAME_QUEUE_CAPACITY)
+}
+
+/// The connection's publication counters, shared by every session on the
+/// connection. Plain atomics are enough: the producer's state mutex
+/// serializes the increments that matter for delivery order, and the
+/// atomics only keep the values alive across producer replacement.
+#[derive(Debug, Default)]
+pub struct ConnectionCounters {
+    event_sequence: AtomicU64,
+    next_prompt_turn_id: AtomicU64,
+}
+
+impl ConnectionCounters {
+    /// Counters for one connection, both starting at zero (the first
+    /// published update is sequence 1, the first prompt is turn 1).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_event_sequence(&self) -> u64 {
+        self.event_sequence.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn next_prompt_turn_id(&self) -> u64 {
+        self.next_prompt_turn_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
 
 /// Per-session update producer.
 pub struct UpdateProducer {
     session_id: String,
     sink: FrameSink,
+    /// Shared with the replacement producer on the same connection.
+    counters: Arc<ConnectionCounters>,
+    /// Streaming correlation state for adapter events published through
+    /// [`Self::publish_engine_event`]. One state per session: a fresh
+    /// `MappingState` per event would re-allocate assistant message ids
+    /// and lose open thinking blocks. The event subscription must use
+    /// [`Self::map_event`] so it shares this same state.
+    mapping: Mutex<MappingState>,
     state: Mutex<ProducerState>,
 }
 
 #[derive(Debug, Default)]
 struct ProducerState {
-    event_sequence: u64,
-    next_prompt_turn_id: u64,
     active_prompt_turn_id: u64,
     admission: AdmissionState,
 }
@@ -45,8 +126,10 @@ struct ProducerState {
 #[derive(Debug, Default)]
 struct AdmissionState {
     mode: AdmissionMode,
-    /// Updates held while `session/new` has not yet replied.
-    held: Vec<Value>,
+    /// Updates held while `session/new` has not yet replied. The flag
+    /// marks a boundary/terminal frame that must survive the
+    /// [`HELD_FRAME_LIMIT`] eviction policy.
+    held: Vec<(Value, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,22 +141,42 @@ enum AdmissionMode {
 }
 
 impl UpdateProducer {
+    /// A producer with fresh connection counters. Tests and callers that
+    /// own a whole connection can use this; admission on a real
+    /// connection must use [`Self::with_counters`] so a replacement
+    /// session continues the previous session's sequence and turn ids.
+    #[cfg(test)]
     pub fn new(session_id: impl Into<String>, sink: FrameSink) -> Arc<Self> {
+        Self::with_counters(session_id, sink, Arc::new(ConnectionCounters::new()))
+    }
+
+    /// Build a producer that shares the connection's counters with every
+    /// previous and later session on that connection.
+    pub fn with_counters(
+        session_id: impl Into<String>,
+        sink: FrameSink,
+        counters: Arc<ConnectionCounters>,
+    ) -> Arc<Self> {
         Arc::new(UpdateProducer {
             session_id: session_id.into(),
             sink,
+            counters,
+            mapping: Mutex::new(MappingState::default()),
             state: Mutex::new(ProducerState::default()),
         })
     }
 
     /// Allocate the causal turn for an accepted prompt. Called before the
     /// first await of the prompt handler so late events cannot relabel an
-    /// update onto the next turn.
+    /// update onto the next turn. The counter lives on the connection, so
+    /// a replacement session does not restart at turn 1.
     pub async fn begin_prompt(&self) -> u64 {
+        // Take the counter *under* the state lock: the last allocation to
+        // take the lock must also be the one that becomes the active turn.
         let mut state = self.state.lock().await;
-        state.next_prompt_turn_id += 1;
-        state.active_prompt_turn_id = state.next_prompt_turn_id;
-        state.active_prompt_turn_id
+        let turn_id = self.counters.next_prompt_turn_id();
+        state.active_prompt_turn_id = turn_id;
+        turn_id
     }
 
     /// The turn every non-child update currently belongs to.
@@ -91,19 +194,24 @@ impl UpdateProducer {
     }
 
     /// Open admission: the `session/new` response has been queued on the
-    /// sink, so held updates may now flow behind it.
-    pub async fn commit_session_new_response(&self) {
+    /// sink, so held updates may now flow behind it. Returns `false` if
+    /// the sink closed while flushing; the gate is still opened so a
+    /// later close/fence stays consistent.
+    pub async fn commit_session_new_response(&self) -> bool {
         let mut state = self.state.lock().await;
         if state.admission.mode != AdmissionMode::Buffering {
-            return;
+            return true;
         }
         state.admission.mode = AdmissionMode::Open;
         // Flush while still holding the lock that opened admission: the
-        // channel is unbounded, so these sends are synchronous and no later
-        // publish can slip a higher-sequence frame ahead of a held one.
-        for frame in std::mem::take(&mut state.admission.held) {
-            self.send(frame);
+        // bounded channel preserves FIFO order, so no later publish can
+        // slip a higher-sequence frame ahead of a held one. A full queue
+        // backpressures here rather than dropping the handshake frames.
+        let mut delivered = true;
+        for (frame, _) in std::mem::take(&mut state.admission.held) {
+            delivered &= self.send(frame).await;
         }
+        delivered
     }
 
     /// Fence the producer: no further updates are admitted, matching a
@@ -117,6 +225,7 @@ impl UpdateProducer {
     /// Publish one update with its correlation fields. Returns `false`
     /// when the producer is fenced or the sink is gone; a false boundary
     /// publication fails the prompt (TS reports the same failure).
+    /// Buffering returns `true`: the frame is retained, not lost.
     pub async fn publish(
         &self,
         update: &AcpSessionUpdate,
@@ -129,36 +238,94 @@ impl UpdateProducer {
         // first, breaking the strictly increasing sequence of delivered
         // notifications (the sink is shared with the response writer).
         let mut state = self.state.lock().await;
-        let frame = self.correlate(&mut state, update, turn_id, phase, outcome);
+        let frame = self.correlate(update, turn_id, phase, outcome);
         match state.admission.mode {
             AdmissionMode::Buffering => {
-                state.admission.held.push(frame);
+                self.hold(&mut state, frame, phase);
                 true
             }
-            AdmissionMode::Open => {
-                self.send(frame);
-                true
-            }
+            AdmissionMode::Open => self.send(frame).await,
             AdmissionMode::Closed => false,
         }
     }
 
+    /// Publish a whole batch under a single lock hold. Used when a caller
+    /// must make a compare-and-set and its publication one critical
+    /// section (e.g. `_meta.goal` dedupe) and when an adapter event fans
+    /// out to several updates: no other publisher can interleave frames
+    /// between them. Returns `false` only if the producer is fenced or
+    /// the sink is gone; `true` with all frames held pre-admission.
+    pub async fn publish_many(
+        &self,
+        updates: &[AcpSessionUpdate],
+        turn_id: u64,
+        phase: UnharnessedEventPhase,
+        outcome: Option<UnharnessedOutcome>,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        if state.admission.mode == AdmissionMode::Closed {
+            return false;
+        }
+        let mut delivered = true;
+        for update in updates {
+            let frame = self.correlate(update, turn_id, phase, outcome);
+            match state.admission.mode {
+                AdmissionMode::Buffering => self.hold(&mut state, frame, phase),
+                AdmissionMode::Open => delivered &= self.send(frame).await,
+                AdmissionMode::Closed => unreachable!("checked above; lock is held"),
+            }
+        }
+        delivered
+    }
+
+    /// Map one adapter event through the session's persistent streaming
+    /// state. The engine subscription and [`Self::publish_engine_event`]
+    /// must both call this — never `MappingState::default()` per event.
+    pub async fn map_event(&self, event: &AcpEngineEvent) -> Vec<AcpSessionUpdate> {
+        let mut mapping = self.mapping.lock().await;
+        acp_updates_for_event(event, &mut mapping)
+    }
+
+    /// Map and publish one adapter event at a turn, reusing the shared
+    /// mapping state and stamping the whole fan-out in one lock hold.
+    pub async fn publish_engine_event(&self, event: &AcpEngineEvent, turn_id: u64) -> bool {
+        let updates = self.map_event(event).await;
+        self.publish_many(&updates, turn_id, UnharnessedEventPhase::Event, None)
+            .await
+    }
+
+    /// Retain a frame until admission opens, enforcing
+    /// [`HELD_FRAME_LIMIT`]. Ordinary frames are evicted oldest-first;
+    /// boundary/terminal frames are never evicted.
+    fn hold(&self, state: &mut ProducerState, frame: Value, phase: UnharnessedEventPhase) {
+        let critical = !matches!(phase, UnharnessedEventPhase::Event);
+        if state.admission.held.len() >= HELD_FRAME_LIMIT {
+            let victim = state
+                .admission
+                .held
+                .iter()
+                .position(|(_, must_deliver)| !*must_deliver)
+                .unwrap_or(0);
+            state.admission.held.remove(victim);
+        }
+        state.admission.held.push((frame, critical));
+    }
+
     /// Stamp the update with its `eventSequence` and namespace payload.
     /// Called with `state` locked so the stamp cannot be reordered against
-    /// the send that follows in [`Self::publish`].
+    /// the send that follows in [`Self::publish`] / [`Self::publish_many`].
     fn correlate(
         &self,
-        state: &mut ProducerState,
         update: &AcpSessionUpdate,
         turn_id: u64,
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> Value {
         let mut value = update.to_bare_value();
-        state.event_sequence += 1;
+        let event_sequence = self.counters.next_event_sequence();
         let correlation = UnharnessedSessionMeta {
             prompt_turn_id: Some(turn_id),
-            event_sequence: Some(state.event_sequence),
+            event_sequence: Some(event_sequence),
             phase: Some(phase),
             outcome,
             ..Default::default()
@@ -189,7 +356,7 @@ impl UpdateProducer {
         )
     }
 
-    fn send(&self, frame: Value) {
-        let _ = self.sink.send(frame);
+    async fn send(&self, frame: Value) -> bool {
+        self.sink.send(frame).await.is_ok()
     }
 }

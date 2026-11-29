@@ -160,6 +160,11 @@ struct AcpModeState {
     /// changes (or a catalog refresh forces it). Guarded by the config
     /// queue like the rest of the picker state.
     model_catalog: Arc<tokio::sync::Mutex<config_options::ModelCatalogCache>>,
+    /// Publication counters shared by every session on this connection.
+    /// `session/close` fences a producer and a replacement `session/new`
+    /// builds a new one, so reusing these keeps both `eventSequence` and
+    /// `promptTurnId` strictly increasing across the whole connection.
+    counters: Arc<producer::ConnectionCounters>,
 }
 
 impl AcpModeState {
@@ -307,7 +312,7 @@ struct SessionEntry {
 /// Never errors: parse failures answer on stdout and stdin close settles
 /// the loop (the `Result` return keeps the stdio entry points uniform).
 pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (tx, mut rx) = producer::frame_channel();
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(frame) = rx.recv().await {
@@ -351,6 +356,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         model_catalog: Arc::new(tokio::sync::Mutex::new(
             config_options::ModelCatalogCache::new(),
         )),
+        counters: Arc::new(producer::ConnectionCounters::new()),
     };
     // The idle wakes (UNHARNESSED_PLAN.md Q7): the agent starts a turn on
     // its own when a detached `bash()` finishes, a goal backoff passes or
@@ -383,7 +389,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         let request = match jsonrpc::parse_line(&line) {
             Ok(incoming) => incoming,
             Err(error_response) => {
-                let _ = tx.send(error_response);
+                let _ = tx.send(error_response).await;
                 continue;
             }
         };
@@ -593,7 +599,7 @@ async fn handle_request(
         return;
     }
     match method.as_str() {
-        "initialize" => handle_initialize(&id, &params, &mode.product_version, &tx),
+        "initialize" => handle_initialize(&id, &params, &mode.product_version, &tx).await,
         "session/new" => {
             handle_session_new(id, params, state, mode, tx).await;
         }
@@ -613,23 +619,30 @@ async fn handle_request(
         rewind::REWIND => rewind::handle_rewind(id, params, state, mode, tx).await,
         steer::STEER => steer::handle_steer(id, params, state, mode, tx).await,
         other => {
-            let _ = tx.send(jsonrpc::error_response(
-                &id,
-                jsonrpc::METHOD_NOT_FOUND,
-                &format!("\"Method not found\": {other}"),
-                Some(&json!({ "method": other })),
-            ));
+            let _ = tx
+                .send(jsonrpc::error_response(
+                    &id,
+                    jsonrpc::METHOD_NOT_FOUND,
+                    &format!("\"Method not found\": {other}"),
+                    Some(&json!({ "method": other })),
+                ))
+                .await;
         }
     }
 }
 
-fn handle_initialize(id: &Value, params: &Value, product_version: &str, tx: &producer::FrameSink) {
+async fn handle_initialize(
+    id: &Value,
+    params: &Value,
+    product_version: &str,
+    tx: &producer::FrameSink,
+) {
     if let Err(error_response) = validate_initialize(id, params) {
-        let _ = tx.send(error_response);
+        let _ = tx.send(error_response).await;
         return;
     }
     let result = serde_json::to_value(initialize_result(product_version)).expect("serializes");
-    let _ = tx.send(jsonrpc::response(id, &result));
+    let _ = tx.send(jsonrpc::response(id, &result)).await;
 }
 
 /// The `initialize` schema check the TS SDK performs: the protocol version
@@ -703,10 +716,12 @@ async fn handle_session_new(
     {
         let mut state = state.lock().await;
         if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
-            let _ = tx.send(internal_error(
-                &id,
-                "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
-            ));
+            let _ = tx
+                .send(internal_error(
+                    &id,
+                    "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
+                ))
+                .await;
             return;
         }
         state.session_new_in_flight = true;
@@ -734,7 +749,7 @@ async fn handle_session_new(
             state.session_new_in_flight = false;
             state.session = Some(entry);
             drop(state);
-            let _ = tx.send(jsonrpc::response(&id, &result));
+            let _ = tx.send(jsonrpc::response(&id, &result)).await;
             producer.commit_session_new_response().await;
             // The slash commands the prompt takes, once per session.
             let commands = AcpSessionUpdate::AvailableCommandsUpdate {
@@ -762,10 +777,12 @@ async fn handle_session_load(
     {
         let mut state = state.lock().await;
         if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
-            let _ = tx.send(internal_error(
-                &id,
-                "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
-            ));
+            let _ = tx
+                .send(internal_error(
+                    &id,
+                    "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
+                ))
+                .await;
             return;
         }
         state.session_new_in_flight = true;
@@ -781,10 +798,12 @@ async fn handle_session_load(
         )
     };
     if requested != held {
-        let _ = tx.send(internal_error(
-            &id,
-            &format!("This process holds session {held}: start unharnessed with --resume <its file> to load {requested}."),
-        ));
+        let _ = tx
+            .send(internal_error(
+                &id,
+                &format!("This process holds session {held}: start unharnessed with --resume <its file> to load {requested}."),
+            ))
+            .await;
         state.lock().await.session_new_in_flight = false;
         return;
     }
@@ -820,7 +839,7 @@ async fn handle_session_load(
     }
     // A kernel that revived the saved variables before the session opened.
     kernel::report_restore(&mode.engine, &loaded.id, &tx).await;
-    let _ = tx.send(jsonrpc::response(&id, &result));
+    let _ = tx.send(jsonrpc::response(&id, &result)).await;
     let commands = AcpSessionUpdate::AvailableCommandsUpdate {
         available_commands: commands::available_commands(&mode.engine),
     };
@@ -852,7 +871,9 @@ async fn handle_session_list(
         tokio::task::spawn_blocking(move || history::list(&session_dir, cwd.as_deref(), &current))
             .await
             .unwrap_or_default();
-    let _ = tx.send(jsonrpc::response(id, &json!({ "sessions": sessions })));
+    let _ = tx
+        .send(jsonrpc::response(id, &json!({ "sessions": sessions })))
+        .await;
 }
 
 /// Admit one session, under `session_id` (a loaded one) or a new id. On
@@ -878,14 +899,14 @@ async fn session_new(
                 *id_slot = id.clone();
             }
         }
-        let _ = tx.send(response);
+        let _ = tx.send(response).await;
         return Err(());
     }
     // Before subscribing anything to the engine, take back the file lease
     // `session/close` released: this connection keeps the same backing
     // session and must not admit a second writer over a live foreign hold.
     if let Err(error) = mode.reacquire_session_lease().await {
-        let _ = tx.send(internal_error(id, &error));
+        let _ = tx.send(internal_error(id, &error)).await;
         return Err(());
     }
     // The agent's cwd is fixed at startup; a client-supplied cwd is reported
@@ -905,7 +926,8 @@ async fn session_new(
     let config = admit_session_config(mode).await;
 
     let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let producer = UpdateProducer::new(session_id.clone(), tx.clone());
+    let producer =
+        UpdateProducer::with_counters(session_id.clone(), tx.clone(), Arc::clone(&mode.counters));
     // Autonomous state is session-scoped, like the TS session it backs.
     let autonomous = Arc::new(tokio::sync::Mutex::new(create_autonomous_runtime_state(
         mode.autonomous_config.as_ref(),
@@ -985,20 +1007,24 @@ async fn handle_session_close(
                     Some(entry)
                 }
                 _ => {
-                    let _ = tx.send(internal_error(
-                        &id,
-                        &format!("Unknown ACP session: {session_id}"),
-                    ));
+                    let _ = tx
+                        .send(internal_error(
+                            &id,
+                            &format!("Unknown ACP session: {session_id}"),
+                        ))
+                        .await;
                     return;
                 }
             }
         }
     };
     let Some(mut entry) = taken else {
-        let _ = tx.send(internal_error(
-            &id,
-            &format!("ACP session is already closing: {session_id}"),
-        ));
+        let _ = tx
+            .send(internal_error(
+                &id,
+                &format!("ACP session is already closing: {session_id}"),
+            ))
+            .await;
         return;
     };
     // Teardown is bounded like the process-exit teardown: a turn whose
@@ -1046,7 +1072,7 @@ async fn handle_session_close(
     }
     // Always answer: a stalled turn must not leave the client (or the
     // read loop waiting on this handler) hanging on `session/close`.
-    let _ = tx.send(jsonrpc::response(&id, &json!({})));
+    let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;
     let mut state = state.lock().await;
     state.session_close_in_flight = false;
 }

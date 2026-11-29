@@ -56,7 +56,9 @@ pub(super) async fn handle_request(
         LIST => None,
         SET_TOKEN | LOGOUT => {
             let Some(server) = string_param(params, "id") else {
-                let _ = tx.send(invalid_params(id, "id must be a non-empty string"));
+                let _ = tx
+                    .send(invalid_params(id, "id must be a non-empty string"))
+                    .await;
                 return true;
             };
             if method == LOGOUT {
@@ -64,7 +66,9 @@ pub(super) async fn handle_request(
             } else if let Some(token) = string_param(params, "token") {
                 Some(Change::SetToken { server, token })
             } else {
-                let _ = tx.send(invalid_params(id, "token must be a non-empty string"));
+                let _ = tx
+                    .send(invalid_params(id, "token must be a non-empty string"))
+                    .await;
                 return true;
             }
         }
@@ -74,7 +78,7 @@ pub(super) async fn handle_request(
         Ok(servers) => jsonrpc::response(id, &json!({ "servers": servers })),
         Err(details) => invalid_params(id, &details),
     };
-    let _ = tx.send(answer);
+    let _ = tx.send(answer).await;
     true
 }
 

@@ -14,7 +14,7 @@ use uh_agent::stream::AssistantMessageEvent;
 use uh_agent::types::{AgentEvent, AgentMessage, Message};
 
 use super::compaction_arms::CompactionArms;
-use super::events::{acp_updates_for_event, AcpEngineEvent, MappingState};
+use super::events::AcpEngineEvent;
 use super::jsonrpc;
 use super::meta::{
     UnharnessedAutonomousMeta, UnharnessedEventPhase, UnharnessedOutcome,
@@ -72,7 +72,6 @@ impl AcpSession {
         autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
         autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
     ) -> AcpSession {
-        let mapping = Arc::new(Mutex::new(MappingState::default()));
         let last_published_goal =
             Arc::new(Mutex::new(engine.goal_driver.lock().await.state().clone()));
         // The compaction arm state is shared with the event subscription:
@@ -85,7 +84,6 @@ impl AcpSession {
         let subscription = subscribe_engine_events(
             &engine,
             producer.clone(),
-            mapping,
             autonomous.clone(),
             autonomous_driver.clone(),
             last_published_goal.clone(),
@@ -199,17 +197,14 @@ impl AcpSession {
     /// differs from the last one published on this connection.
     pub async fn publish_goal_update(&self) {
         let goal = self.engine.goal_driver.lock().await.state().clone();
-        let changed = {
-            let mut last = self.last_published_goal.lock().await;
-            if *last == goal {
-                return;
-            }
-            *last = goal.clone();
-            true
-        };
-        if !changed {
+        let mut last = self.last_published_goal.lock().await;
+        if *last == goal {
             return;
         }
+        *last = goal.clone();
+        // Hold the guard across the publication: the compare-and-set and
+        // the publish are one critical section, so a stale `_meta.goal`
+        // can never be emitted after a newer one.
         self.publish_goal(&goal).await;
     }
 
@@ -238,13 +233,7 @@ impl AcpSession {
     /// Publish one adapter event at the active turn (namespaced metas).
     pub async fn publish_engine_event(&self, event: &AcpEngineEvent) {
         let turn_id = self.producer.active_prompt_turn().await;
-        let mut mapping = MappingState::default();
-        let updates = acp_updates_for_event(event, &mut mapping);
-        for update in updates {
-            self.producer
-                .publish(&update, turn_id, UnharnessedEventPhase::Event, None)
-                .await;
-        }
+        self.producer.publish_engine_event(event, turn_id).await;
         // A compaction rebuilt the context and paid for its summary.
         if matches!(event, AcpEngineEvent::CompactionEnd { .. }) {
             self.usage.changed().await;
@@ -261,7 +250,6 @@ impl AcpSession {
 async fn subscribe_engine_events(
     engine: &Arc<uh_core::session_engine::engine::SessionEngine>,
     producer: Arc<UpdateProducer>,
-    mapping: Arc<Mutex<MappingState>>,
     autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
     autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
     last_published_goal: Arc<Mutex<uh_core::goals::GoalState>>,
@@ -276,7 +264,6 @@ async fn subscribe_engine_events(
     agent
         .subscribe(move |event, _signal| {
             let producer = producer.clone();
-            let mapping = mapping.clone();
             let autonomous = autonomous.clone();
             let autonomous_driver = autonomous_driver.clone();
             let goal_driver = goal_driver.clone();
@@ -339,15 +326,9 @@ async fn subscribe_engine_events(
                 }
                 let engine_events: Vec<AcpEngineEvent> = project_event(&event);
                 for engine_event in engine_events {
-                    let updates = {
-                        let mut mapping = mapping.lock().await;
-                        acp_updates_for_event(&engine_event, &mut mapping)
-                    };
-                    for update in updates {
-                        producer
-                            .publish(&update, turn_id, UnharnessedEventPhase::Event, None)
-                            .await;
-                    }
+                    producer
+                        .publish_engine_event(&engine_event, turn_id)
+                        .await;
                 }
                 // Each settled message grows the context; a reply also
                 // measures it and adds what it cost.
@@ -410,17 +391,13 @@ async fn subscribe_engine_events(
                 // A goal state change (usage recorded, budget reached, or a
                 // kernel-side complete) publishes a `_meta.goal` update.
                 let goal_now = goal_driver.lock().await.state().clone();
-                let changed = {
-                    let mut last = last_published_goal.lock().await;
-                    if *last == goal_now {
-                        false
-                    } else {
-                        *last = goal_now.clone();
-                        true
-                    }
-                };
-                if changed {
-                    let mut mapping = MappingState::default();
+                // Keep the compare-and-set and the publication in one
+                // critical section: holding `last` until the frames are
+                // stamped and queued stops a stale `_meta.goal` from
+                // following a newer one.
+                let mut last = last_published_goal.lock().await;
+                if *last != goal_now {
+                    *last = goal_now.clone();
                     let event = AcpEngineEvent::GoalUpdate {
                         status: goal_now.status.slug().to_string(),
                         objective: goal_now.objective.clone(),
@@ -430,11 +407,10 @@ async fn subscribe_engine_events(
                         updated_at: goal_now.updated_at,
                         last_reason: goal_now.last_reason.clone(),
                     };
-                    for update in acp_updates_for_event(&event, &mut mapping) {
-                        producer
-                            .publish(&update, turn_id, UnharnessedEventPhase::Event, None)
-                            .await;
-                    }
+                    let updates = producer.map_event(&event).await;
+                    producer
+                        .publish_many(&updates, turn_id, UnharnessedEventPhase::Event, None)
+                        .await;
                 }
                 Ok(())
             })

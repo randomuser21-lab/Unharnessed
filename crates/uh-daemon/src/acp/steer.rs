@@ -39,10 +39,12 @@ pub(super) async fn handle_steer(
         .as_ref()
         .filter(|entry| entry.session.id == params.session_id)
     else {
-        let _ = tx.send(internal_error(
-            &id,
-            &format!("Unknown ACP session: {}", params.session_id),
-        ));
+        let _ = tx
+            .send(internal_error(
+                &id,
+                &format!("Unknown ACP session: {}", params.session_id),
+            ))
+            .await;
         return;
     };
     if state.session_close_in_flight
@@ -50,16 +52,18 @@ pub(super) async fn handle_steer(
         || entry.session.cancel_requested()
         || turn != Some(entry.session.producer().active_prompt_turn().await)
     {
-        let _ = tx.send(internal_error(
-            &id,
-            "The turn is over: send it as a prompt.",
-        ));
+        let _ = tx
+            .send(internal_error(
+                &id,
+                "The turn is over: send it as a prompt.",
+            ))
+            .await;
         return;
     }
     let prompt = match AdmittedPrompt::parse(&params.prompt) {
         Ok(prompt) => prompt,
         Err(error) => {
-            let _ = tx.send(prompt_block_error(&id, &error));
+            let _ = tx.send(prompt_block_error(&id, &error)).await;
             return;
         }
     };
@@ -72,7 +76,7 @@ pub(super) async fn handle_steer(
         )
     };
     if let Some(refusal) = image_refusal(&mode, &prompt.images) {
-        let _ = tx.send(refused(refusal));
+        let _ = tx.send(refused(refusal)).await;
         return;
     }
     let images = prompt
@@ -97,10 +101,10 @@ pub(super) async fn handle_steer(
                 entry.session.steered(user.timestamp);
             }
             entry.session.agent().steer(message);
-            let _ = tx.send(jsonrpc::response(&id, &json!({})));
+            let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;
         }
         Err(error) => {
-            let _ = tx.send(refused(format!("{error:#}")));
+            let _ = tx.send(refused(format!("{error:#}"))).await;
         }
     }
 }

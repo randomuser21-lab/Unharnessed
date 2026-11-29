@@ -78,7 +78,8 @@ async fn admit_session_prompt(
         let _ = tx.send(internal_error(
             id,
             &format!("Unknown ACP session: {}", params.session_id),
-        ));
+        ))
+        .await;
         return true;
     };
     // One connection hosts one session, but the id still has to name it:
@@ -89,14 +90,16 @@ async fn admit_session_prompt(
         let _ = tx.send(internal_error(
             id,
             &format!("Unknown ACP session: {}", params.session_id),
-        ));
+        ))
+        .await;
         return true;
     }
     if closing {
         let _ = tx.send(internal_error(
             id,
             &format!("ACP session is closing: {}", params.session_id),
-        ));
+        ))
+        .await;
         return true;
     }
     if entry.prompt_task.is_some() {
@@ -106,7 +109,8 @@ async fn admit_session_prompt(
         let _ = tx.send(internal_error(
             id,
             "A prompt turn is already running for this ACP session",
-        ));
+        ))
+        .await;
         return true;
     }
     let session = entry.session.clone();
@@ -119,7 +123,8 @@ async fn admit_session_prompt(
         let _ = tx.send(jsonrpc::response(
             id,
             &stop_reason_response(AcpStopReason::Cancelled),
-        ));
+        ))
+        .await;
         return true;
     }
 
@@ -127,7 +132,7 @@ async fn admit_session_prompt(
         Ok(prompt) => prompt,
         Err(error) => {
             session.producer().finish_prompt(turn_id).await;
-            let _ = tx.send(session::prompt_block_error(id, &error));
+            let _ = tx.send(session::prompt_block_error(id, &error)).await;
             return true;
         }
     };
@@ -138,7 +143,8 @@ async fn admit_session_prompt(
             jsonrpc::INVALID_PARAMS,
             "Invalid params",
             Some(&serde_json::json!({ "details": refusal })),
-        ));
+        ))
+        .await;
         return true;
     }
 
@@ -457,7 +463,7 @@ async fn run_prompt_turn(
                     .await;
                     session.producer().finish_prompt(turn_id).await;
                     if let Some(id) = &id {
-                        let _ = tx.send(internal_error(id, &format!("{error:#}")));
+                        let _ = tx.send(internal_error(id, &format!("{error:#}"))).await;
                     }
                     clear_prompt_slot(&state, &session_id).await;
                     return;
@@ -492,7 +498,7 @@ async fn run_prompt_turn(
             .await;
             session.producer().finish_prompt(turn_id).await;
             if let Some(id) = &id {
-                let _ = tx.send(internal_error(id, &format!("{error:#}")));
+                let _ = tx.send(internal_error(id, &format!("{error:#}"))).await;
             }
             clear_prompt_slot(&state, &session_id).await;
             return;
@@ -922,7 +928,8 @@ async fn settle_turn(
             let _ = tx.send(jsonrpc::response(
                 id,
                 &stop_reason_response(AcpStopReason::Cancelled),
-            ));
+            ))
+            .await;
         }
         clear_prompt_slot(state, session_id).await;
         return;
@@ -944,7 +951,8 @@ async fn settle_turn(
             let _ = tx.send(internal_error(
                 id,
                 "Failed to publish ACP response boundary",
-            ));
+            ))
+            .await;
         }
         clear_prompt_slot(state, session_id).await;
         return;
@@ -984,7 +992,8 @@ async fn settle_turn(
             let _ = tx.send(internal_error(
                 id,
                 "Failed to publish ACP completion update",
-            ));
+            ))
+            .await;
         }
         clear_prompt_slot(state, session_id).await;
         return;
@@ -1006,7 +1015,7 @@ async fn settle_turn(
             Some(failure) => internal_error(id, &format!("unharnessed turn failed: {failure}")),
             None => jsonrpc::response(id, &stop_reason_response(stop_reason)),
         };
-        let _ = tx.send(response);
+        let _ = tx.send(response).await;
     }
     clear_prompt_slot(state, session_id).await;
 }

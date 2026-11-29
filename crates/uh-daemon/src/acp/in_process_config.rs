@@ -103,12 +103,14 @@ pub(super) async fn handle_set_config_option(
             .map(|entry| (Arc::clone(&entry.session), Arc::clone(&entry.config)))
     };
     let Some((session, config)) = resolved else {
-        let _ = tx.send(jsonrpc::error_response(
-            &id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&json!({ "reason": format!("Unknown ACP session: {}", params.session_id) })),
-        ));
+        let _ = tx
+            .send(jsonrpc::error_response(
+                &id,
+                jsonrpc::INVALID_PARAMS,
+                "Invalid params",
+                Some(&json!({ "reason": format!("Unknown ACP session: {}", params.session_id) })),
+            ))
+            .await;
         return;
     };
     // One config operation at a time (TS `enqueueConfig`): the queue also
@@ -135,11 +137,13 @@ pub(super) async fn handle_set_config_option(
     let options = match outcome {
         Ok(options) => options,
         Err(error) => {
-            let _ = tx.send(error.response(&id));
+            let _ = tx.send(error.response(&id)).await;
             return;
         }
     };
-    let _ = tx.send(jsonrpc::response(&id, &config_options_value(&options)));
+    let _ = tx
+        .send(jsonrpc::response(&id, &config_options_value(&options)))
+        .await;
     // A model brings its own window; a reasoning level moves the threshold.
     session.usage.changed().await;
 }
