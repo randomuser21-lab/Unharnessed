@@ -802,9 +802,14 @@ impl WindowedSessionStore {
         self.snapshot.tier_present
     }
     /// Fold a newly persisted linear entry without hydrating historical bodies.
-    pub fn append_entry(&mut self, entry: FileEntry) {
+    ///
+    /// Borrows the caller's row: a detached window (the production state after
+    /// [`Self::take_retained`]) only reads it for stats/leaf bookkeeping, so a
+    /// full 32KiB message body would otherwise be cloned into a value that is
+    /// immediately dropped. An attached window still keeps its own copy.
+    pub fn append_entry(&mut self, entry: &FileEntry) {
         if !self.detached {
-            if let FileEntry::ChildUsageAttributed { payload, .. } = &entry {
+            if let FileEntry::ChildUsageAttributed { payload, .. } = entry {
                 // The full reader folds attributions at parse time; a live
                 // append must fold into the retained assistant copy too, or
                 // `context()` serves stale usage until reopen. A detached
@@ -825,7 +830,7 @@ impl WindowedSessionStore {
                 }
             }
         }
-        update_snapshot(&mut self.snapshot, &entry);
+        update_snapshot(&mut self.snapshot, entry);
         self.settings
             .thinking_level
             .clone_from(&self.snapshot.thinking);
@@ -835,7 +840,7 @@ impl WindowedSessionStore {
             id.clone_into(&mut self.leaf_id);
         }
         if !self.detached {
-            self.entries.push(entry);
+            self.entries.push(entry.clone());
         }
     }
 

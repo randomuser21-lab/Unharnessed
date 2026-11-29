@@ -28,9 +28,9 @@ impl SessionManager {
             self.flushed = was_flushed;
             return Err(error);
         }
-        let entry = self.file_entries[index].clone();
+        let entry = &self.file_entries[index];
         if let Some(window) = &mut self.window {
-            window.append_entry(entry.clone());
+            window.append_entry(entry);
         }
         if let Some(id) = entry.id().map(str::to_string) {
             self.by_id.insert(id.clone(), index);
@@ -83,9 +83,9 @@ impl SessionManager {
         self.file_entries.push(FileEntry::Message { message, base });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
-        let entry = self.file_entries[index].clone();
+        let entry = &self.file_entries[index];
         if let Some(window) = &mut self.window {
-            window.append_entry(entry.clone());
+            window.append_entry(entry);
         }
         if let Some(id) = entry.id().map(str::to_string) {
             self.by_id.insert(id.clone(), index);
@@ -248,9 +248,9 @@ impl SessionManager {
         });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
-        let entry = self.file_entries[index].clone();
+        let entry = &self.file_entries[index];
         if let Some(window) = &mut self.window {
-            window.append_entry(entry.clone());
+            window.append_entry(entry);
         }
         if let Some(id) = entry.id().map(str::to_string) {
             self.by_id.insert(id.clone(), index);
