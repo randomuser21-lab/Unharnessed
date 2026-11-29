@@ -66,6 +66,48 @@ fn convert_content_blocks(
         .collect()
 }
 
+fn code_from_params(params: &serde_json::Value) -> String {
+    match params.get("code") {
+        Some(serde_json::Value::String(code)) => code.clone(),
+        Some(serde_json::Value::Array(codes)) => codes
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
+}
+
+fn split_result_blocks(text: &str) -> Vec<(usize, String)> {
+    let mut positions = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(stripped) = trimmed.strip_prefix('[') {
+            if let Some(end) = stripped.find("] status=") {
+                let number = &stripped[..end];
+                if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
+                    if let Ok(number) = number.parse::<usize>() {
+                        positions.push((number, offset, offset + line.len()));
+                    }
+                }
+            }
+        }
+        offset += line.len();
+    }
+    let ends = positions
+        .iter()
+        .skip(1)
+        .map(|(_, start, _)| *start)
+        .chain(std::iter::once(text.len()))
+        .collect::<Vec<_>>();
+    positions
+        .into_iter()
+        .zip(ends)
+        .map(|((number, start, _), end)| (number, text[start..end].trim_end().to_string()))
+        .collect()
+}
+
 impl AgentTool for ToolDefinitionBridge {
     fn name(&self) -> &str {
         &self.definition.name
@@ -214,6 +256,91 @@ impl AgentTool for ToolDefinitionBridge {
                     Err(error)
                 }
             }
+        })
+    }
+
+    /// Several `ipython` calls from one assistant message share one REPL
+    /// request and run concurrently inside it.
+    fn supports_batch(&self) -> bool {
+        self.definition.name == "ipython"
+    }
+
+    fn execute_batch(
+        self: Arc<Self>,
+        calls: Vec<(String, serde_json::Value)>,
+        signal: uh_agent::abort::AbortSignal,
+        _on_update: uh_agent::types::AgentToolUpdateCallback,
+    ) -> uh_agent::BoxFut<'static, anyhow::Result<Vec<(String, AgentToolResult)>>> {
+        let definition = self.definition.clone();
+        let log = self.log.clone();
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            let started = Instant::now();
+            let codes = calls
+                .iter()
+                .map(|(_, params)| code_from_params(params))
+                .collect::<Vec<_>>();
+            let params = serde_json::json!({ "code": codes });
+            let abort = crate::tools::tool_definition::AbortSignal::new();
+            let settled = crate::tools::tool_definition::AbortSignal::new();
+            let _settled_guard = settled.clone().drop_guard();
+            let relay_abort = abort.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = signal.aborted() => relay_abort.cancel(),
+                    () = settled.cancelled() => {}
+                }
+            });
+            let f = definition.execute.clone();
+            let combined = f("batch", params, Some(abort), None).await?;
+            let text = combined
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    crate::tools::tool_definition::ToolContentBlock::Text { text } => {
+                        Some(text.clone())
+                    }
+                    crate::tools::tool_definition::ToolContentBlock::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let blocks = split_result_blocks(&text);
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let mut out = Vec::with_capacity(calls.len());
+            for (index, (id, params)) in calls.into_iter().enumerate() {
+                let body = blocks
+                    .iter()
+                    .find(|(number, _)| *number == index + 1)
+                    .map_or_else(
+                        || "parallel cell produced no output".to_string(),
+                        |(_, body)| body.clone(),
+                    );
+                let is_error = body.contains("status=error") || combined.is_error;
+                if let Some(log) = &log {
+                    let error =
+                        is_error.then(|| body.lines().next().unwrap_or("tool error").to_string());
+                    log.record(super::tool_usage_log::ToolUsageLog::entry(
+                        &definition.name,
+                        &session_id,
+                        &id,
+                        &params,
+                        duration_ms,
+                        !is_error,
+                        error.as_deref(),
+                        &body,
+                    ));
+                }
+                out.push((
+                    id,
+                    AgentToolResult {
+                        content: vec![ToolResultContent::text(body)],
+                        details: combined.details.clone().unwrap_or(serde_json::Value::Null),
+                        terminate: None,
+                        is_error,
+                    },
+                ));
+            }
+            Ok(out)
         })
     }
 

@@ -26,8 +26,7 @@ use crate::session_engine::ipython_jobs::{
     IpythonJobRegistry, JobOutcome, JobState, DEFAULT_WAIT_FOR_TIMEOUT_MS,
 };
 use crate::tools::tool_definition::{
-    AbortSignal, ExecutionMode, OnUpdate, ToolContentBlock, ToolDefinition, ToolExecutionResult,
-    ToolUpdate,
+    AbortSignal, OnUpdate, ToolContentBlock, ToolDefinition, ToolExecutionResult, ToolUpdate,
 };
 
 /// Mime types the model context accepts as images.
@@ -1333,8 +1332,9 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
         description: ipython_tool_description().to_string(),
         prompt_snippet:
             "ipython - shared Python REPL; `code[]` runs independent cells concurrently in one namespace; background and wait_for for detached work".to_string(),
-        // The kernel is single-threaded; calls must not run in parallel.
-        execution_mode: Some(ExecutionMode::Sequential),
+        // Several calls from one message are coalesced into one concurrent
+        // REPL request by ToolDefinitionBridge::execute_batch.
+        execution_mode: None,
         parameters: ipython_tool_schema(),
         prepare_arguments: Some(normalize_ipython_arguments),
         execute,
