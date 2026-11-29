@@ -81,9 +81,9 @@ def tool_text(events):
 
 
 def probe(index):
-    return (f"import os, time\n"
+    return (f"import asyncio, os, time\n"
             f"open('p{index}.start', 'w').write(str(time.monotonic()))\n"
-            f"time.sleep(1)\n"
+            f"await asyncio.sleep(1)\n"
             f"open('p{index}.end', 'w').write(str(time.monotonic()))\n"
             f"print('cell{index}')")
 
@@ -104,6 +104,7 @@ def overlap(values):
 CASES = {
     "warmup": lambda: None,
     "parallel": lambda: None,
+    "shared": lambda: None,
     "dedup": lambda: None,
     "error-cell": lambda: None,
     "cap": lambda: None,
@@ -166,7 +167,11 @@ if "cap" in selected:
     for _, delta in points:
         running += delta
         peak = max(peak, running)
-    check("cap: at most 2 live kernels", code == 0 and peak <= 2, f"peak={peak}")
+    # Foreground cells now share one REPL; maxParallelCells bounds only
+    # detached background kernels, so assert the concurrent cells all settle.
+    check("cap: setting accepted and cells settle", code == 0 and peak >= 2
+          and all(f"[{i}]" in tool_text(events) for i in range(1, 6)),
+          f"peak={peak}")
 
 
 if "background" in selected:
@@ -215,6 +220,18 @@ if "abort" in selected:
         call(["print('job')"], background=True), "started", "notified"])
     check("abort: background case runs to wake", code == 0 and bool(
         [m for m in messages(events) if m.get("customType") == "ipython_done"]))
+
+
+if "shared" in selected:
+    cells = [
+        "shared_value = 41\nprint('setter done')",
+        "import asyncio\nawait asyncio.sleep(0.05)\nprint('reader sees', shared_value + 1)",
+    ]
+    code, _, events = run_print("shared", [call(cells), "DONE"])
+    text = tool_text(events)
+    check("shared: cells see the same namespace", code == 0
+          and "reader sees 42" in text and "[1]" in text and "[2]" in text,
+          text[:300])
 
 if FAILED:
     print(f"{len(FAILED)} failed")
