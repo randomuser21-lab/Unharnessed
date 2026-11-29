@@ -164,9 +164,14 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         .skills
         .iter()
         .filter(|skill| !skill.disable_model_invocation)
+        // A model that cannot see images has no use for `attach-image`: keep
+        // the skill (and the shared venv's Pillow) for a vision model that
+        // may start later, but do not announce it in this one's prompt.
+        .filter(|skill| options.vision_capable != Some(false) || skill.name != "attach-image")
         .collect();
     if has_file_access && !visible_skills.is_empty() {
-        let inventory = format_skills_for_prompt(&options.skills).trim().to_string();
+        let announced: Vec<Skill> = visible_skills.into_iter().cloned().collect();
+        let inventory = format_skills_for_prompt(&announced).trim().to_string();
         segments.push(PromptSegment::dynamic_segment(
             "skills-inventory",
             "skill discovery",
@@ -450,6 +455,39 @@ mod tests {
                 skill("agent-message", Some("agent_message")),
             ],
             ..Default::default()
+        }
+    }
+
+    /// Failure cases pinned: (1) a non-vision model must not be offered
+    /// `attach-image`; (2) a vision model must be; (3) an unknown capability
+    /// (the `prompt` command's dump) must not hide it; (4) the other skills
+    /// stay visible in all three cases, including `disable_model_invocation`.
+    #[test]
+    fn attach_image_is_announced_only_to_vision_models() {
+        let prompt_for = |vision_capable| {
+            let mut options = base_options();
+            options.vision_capable = vision_capable;
+            options
+                .skills
+                .push(skill("attach-image", Some("attach_image")));
+            options.skills.push(Skill {
+                disable_model_invocation: true,
+                ..skill("hidden", None)
+            });
+            build_system_prompt(&options)
+        };
+        let blind = prompt_for(Some(false));
+        let sighted = prompt_for(Some(true));
+        let unknown = prompt_for(None);
+        assert!(
+            !blind.contains("attach-image"),
+            "non-vision prompt: {blind}"
+        );
+        assert!(sighted.contains("<name>attach-image</name>"));
+        assert!(unknown.contains("<name>attach-image</name>"));
+        for prompt in [&blind, &sighted, &unknown] {
+            assert!(prompt.contains("<name>web-search</name>"));
+            assert!(!prompt.contains("<name>hidden</name>"));
         }
     }
 
