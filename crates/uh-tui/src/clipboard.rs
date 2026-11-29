@@ -4,10 +4,17 @@
 //! file copied in Finder comes first, as its path: the clipboard holds its
 //! icon as an image beside it.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::message::from_hex;
+
+/// How long a clipboard tool may hold the selection before it is stopped.
+const CLIP_WAIT: Duration = Duration::from_secs(2);
+/// How often to see whether it answered.
+const CLIP_STEP: Duration = Duration::from_millis(20);
 
 /// What the clipboard holds of an image.
 #[derive(Debug)]
@@ -36,19 +43,60 @@ const ASK: [&str; 11] = [
     "end try",
 ];
 
+/// Why a clipboard tool gave no image.
+#[derive(Clone, Copy)]
+enum Failed {
+    /// It ran and failed, or wrote nothing.
+    Empty,
+    /// It held the clipboard without answering and was stopped.
+    Slow,
+}
+
 /// What a tool wrote, when it ran and did not fail; `None` when it is not
-/// there to run.
-fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, ()>> {
-    let output = Command::new(program)
+/// there to run. A tool that does not answer is stopped: a clipboard with
+/// no owner can hold `xclip` or `wl-paste` forever, which would leave the
+/// paste flag set for the rest of the session.
+fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, Failed>> {
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    Some(if output.status.success() {
-        Ok(output.stdout)
+    // An image can be larger than a pipe: drain it while waiting, as
+    // `output()` would, so a tool that writes a lot is not called slow.
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + CLIP_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(CLIP_STEP),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Some(Err(Failed::Slow));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let _ = child.wait();
+    let bytes = reader.join().unwrap_or_default();
+    Some(if status.success() {
+        Ok(bytes)
     } else {
-        Err(())
+        Err(Failed::Empty)
     })
 }
 
@@ -59,12 +107,17 @@ fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, ()>> {
 /// A sentence to show: the clipboard holds no image, or nothing here can read it.
 pub fn image() -> Result<Clip, String> {
     let none = || "The clipboard holds no image.".to_string();
+    let slow = || "The clipboard did not answer in time; nothing was pasted.".to_string();
     if cfg!(target_os = "macos") {
         let args: Vec<&str> = ASK.iter().flat_map(|line| ["-e", line]).collect();
         let Some(written) = said("osascript", &args) else {
             return Err("The clipboard could not be read: osascript is not there.".to_string());
         };
-        let written = String::from_utf8_lossy(&written.map_err(|()| none())?).into_owned();
+        let written = written.map_err(|failed| match failed {
+            Failed::Slow => slow(),
+            Failed::Empty => none(),
+        })?;
+        let written = String::from_utf8_lossy(&written).into_owned();
         // A path ends with its line, spaces kept.
         if let Some(path) = written.strip_prefix("file ") {
             let path = path.strip_suffix('\n').unwrap_or(path);
@@ -83,6 +136,7 @@ pub fn image() -> Result<Clip, String> {
     for (program, args) in tools {
         match said(program, args) {
             Some(Ok(bytes)) if !bytes.is_empty() => return Ok(Clip::Image(bytes)),
+            Some(Err(Failed::Slow)) => return Err(slow()),
             Some(_) => ran = true,
             None => {}
         }
