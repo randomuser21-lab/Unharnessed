@@ -263,6 +263,23 @@ struct ProvisionerInner {
 }
 
 impl IpythonKernelProvisioner {
+    /// Build an isolated child provisioner sharing the venv/skills but with a
+    /// fresh session id, its own snapshot directory and no host callbacks.
+    /// Children must not emit restore notices or background-work events for
+    /// the parent session — the job registry owns their lifecycle instead.
+    #[must_use]
+    pub fn for_isolated_cell(&self, session_id: String, snapshot_dir: PathBuf) -> Self {
+        let mut options = self.inner.options.clone();
+        options.session_id = Some(session_id);
+        options.snapshot_dir = Some(snapshot_dir);
+        options.host_handlers = HostRequestHandlers::new();
+        options.on_restore = None;
+        options.on_background_work_settled = None;
+        options.on_unavailable_skills = None;
+        options.ready_gate = None;
+        Self::new(self.inner.cwd.clone(), options)
+    }
+
     pub fn new(cwd: impl Into<PathBuf>, options: IpythonKernelProvisionerOptions) -> Self {
         Self {
             inner: Arc::new(ProvisionerInner {

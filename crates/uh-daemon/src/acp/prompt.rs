@@ -305,7 +305,7 @@ pub(super) async fn start_wake_turn(
 /// (a turn may have delivered it meanwhile: nothing runs then).
 async fn admit_wake(mode: &AcpModeState, wake: Wake) -> anyhow::Result<PromptOutcome> {
     match wake {
-        Wake::BashDone(messages) => {
+        Wake::BashDone(messages) | Wake::IpythonDone(messages) => {
             mode.engine
                 .session
                 .prompt_injected_messages(&messages)

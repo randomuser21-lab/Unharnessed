@@ -20,6 +20,7 @@ pub mod goal_driver;
 pub mod headless;
 pub mod host_requests;
 pub mod image_model_routing;
+pub mod ipython_jobs;
 pub mod ipython_state;
 pub mod ledger_host_requests;
 pub mod messages;

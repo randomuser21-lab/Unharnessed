@@ -16,6 +16,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "steeringMode",
     "followUpMode",
     "compaction",
+    "maxParallelCells",
     "goal",
     "retry",
     "imageModel",

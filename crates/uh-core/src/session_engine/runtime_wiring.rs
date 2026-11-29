@@ -167,6 +167,14 @@ impl IpythonKernelProvisioner for KernelProvisioner {
                 .await
         })
     }
+
+    fn spawn_child(
+        &self,
+        session_id: String,
+        snapshot_dir: std::path::PathBuf,
+    ) -> Arc<dyn IpythonKernelProvisioner> {
+        Arc::new(self.for_isolated_cell(session_id, snapshot_dir))
+    }
 }
 
 /// Adapts the kernel manager to the ipython tool's executor contract,
@@ -246,9 +254,13 @@ fn convert_execute_result(
 
 /// Build the ipython tool options for a wired kernel provisioner.
 #[must_use]
-pub fn ipython_tool_options(provisioner: Arc<KernelProvisioner>) -> IpythonToolOptions {
+pub fn ipython_tool_options(
+    provisioner: Arc<KernelProvisioner>,
+    jobs: Arc<crate::session_engine::ipython_jobs::IpythonJobRegistry>,
+) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
         ui: None,
+        jobs,
     }
 }

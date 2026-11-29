@@ -931,6 +931,7 @@ impl Chat {
         }
         let wake = match start.get("wake").and_then(Value::as_str) {
             Some("bash") => Some("a background command ended"),
+            Some("ipython") => Some("a background Python job finished"),
             Some("quota") => Some("the usage limit reset"),
             Some("goal") => Some("the goal's pause ended"),
             _ => None,
