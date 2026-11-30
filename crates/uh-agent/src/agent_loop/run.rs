@@ -55,6 +55,24 @@ pub(crate) async fn run_loop(
         };
     }
 
+    // Emit `AgentEnd` by moving the run's messages into the event instead of
+    // deep-cloning the whole transcript. After the listeners run, the buffer
+    // is reclaimed for the caller's return value; the clone only happens if a
+    // listener kept the event alive (rare), so the common path copies nothing.
+    macro_rules! finish_run {
+        () => {{
+            let messages = Arc::new(std::mem::take(new_messages));
+            emit(AgentEvent::AgentEnd {
+                messages: Arc::clone(&messages),
+            })
+            .await?;
+            *new_messages = match Arc::try_unwrap(messages) {
+                Ok(messages) => messages,
+                Err(held) => (*held).clone(),
+            };
+        }};
+    }
+
     loop {
         crate::abort::throw_if_aborted_signal(signal)?;
         let mut has_more_tool_calls = true;
@@ -94,10 +112,7 @@ pub(crate) async fn run_loop(
                     tool_results: Vec::new(),
                 })
                 .await?;
-                emit(AgentEvent::AgentEnd {
-                    messages: Arc::new(new_messages.clone()),
-                })
-                .await?;
+                finish_run!();
                 return Ok(());
             }
 
@@ -145,10 +160,7 @@ pub(crate) async fn run_loop(
             })
             .await?;
             if signal.is_some_and(AbortSignal::is_aborted) {
-                emit(AgentEvent::AgentEnd {
-                    messages: Arc::new(new_messages.clone()),
-                })
-                .await?;
+                finish_run!();
                 return Ok(());
             }
             last_turn = Some(ShouldStopAfterTurnContext {
@@ -172,19 +184,13 @@ pub(crate) async fn run_loop(
             .await?;
             match should_stop_result {
                 PostTurnResult::Aborted | PostTurnResult::Completed(true) => {
-                    emit(AgentEvent::AgentEnd {
-                        messages: Arc::new(new_messages.clone()),
-                    })
-                    .await?;
+                    finish_run!();
                     return Ok(());
                 }
                 PostTurnResult::Completed(false) => {}
             }
             if should_stop_before_turn!() {
-                emit(AgentEvent::AgentEnd {
-                    messages: Arc::new(new_messages.clone()),
-                })
-                .await?;
+                finish_run!();
                 return Ok(());
             }
 
@@ -195,10 +201,7 @@ pub(crate) async fn run_loop(
             .await?;
             match steering_messages_result {
                 PostTurnResult::Aborted => {
-                    emit(AgentEvent::AgentEnd {
-                        messages: Arc::new(new_messages.clone()),
-                    })
-                    .await?;
+                    finish_run!();
                     return Ok(());
                 }
                 PostTurnResult::Completed(messages) => {
@@ -206,10 +209,7 @@ pub(crate) async fn run_loop(
                     // Steering drained by this poll owns the turn boundary;
                     // stop only when it was empty.
                     if pending_messages.is_empty() && should_stop_before_turn!() {
-                        emit(AgentEvent::AgentEnd {
-                            messages: Arc::new(new_messages.clone()),
-                        })
-                        .await?;
+                        finish_run!();
                         return Ok(());
                     }
                 }
@@ -226,10 +226,7 @@ pub(crate) async fn run_loop(
         .await?;
         let follow_up_messages = match follow_up_messages_result {
             PostTurnResult::Aborted => {
-                emit(AgentEvent::AgentEnd {
-                    messages: Arc::new(new_messages.clone()),
-                })
-                .await?;
+                finish_run!();
                 return Ok(());
             }
             PostTurnResult::Completed(messages) => messages,
@@ -255,10 +252,7 @@ pub(crate) async fn run_loop(
         };
         let continuation_messages = match continuation_messages_result {
             PostTurnResult::Aborted => {
-                emit(AgentEvent::AgentEnd {
-                    messages: Arc::new(new_messages.clone()),
-                })
-                .await?;
+                finish_run!();
                 return Ok(());
             }
             PostTurnResult::Completed(messages) => messages,
@@ -271,10 +265,7 @@ pub(crate) async fn run_loop(
         break;
     }
 
-    emit(AgentEvent::AgentEnd {
-        messages: Arc::new(new_messages.clone()),
-    })
-    .await?;
+    finish_run!();
     Ok(())
 }
 

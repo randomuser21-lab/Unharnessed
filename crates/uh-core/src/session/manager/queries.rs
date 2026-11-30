@@ -85,8 +85,15 @@ impl SessionManager {
             .as_ref()
             .filter(|window| !window.full_history())
             .map_or(0.0, |window| window.older_path_stats().cost);
-        let loaded: f64 = self
-            .active_branch_entries()
+        older + self.branch_usage_totals().0
+    }
+
+    /// The loaded branch's own spend: every reply (with the child usage
+    /// attributed to it) and every compaction and branch summary loaded.
+    /// Split out of [`Self::branch_cost`] so a caller that already walked the
+    /// branch (the usage report) folds these rows without a second walk.
+    fn branch_cost_loaded<'a>(entries: impl IntoIterator<Item = &'a FileEntry>) -> f64 {
+        entries
             .into_iter()
             .map(|entry| match entry {
                 FileEntry::Message {
@@ -98,8 +105,7 @@ impl SessionManager {
                 }
                 _ => 0.0,
             })
-            .sum();
-        older + loaded
+            .sum()
     }
 
     /// How the active branch's loaded replies reused the provider's
@@ -115,9 +121,19 @@ impl SessionManager {
     /// cost), so a model switch does not reprice the past.
     #[must_use]
     pub fn branch_cache(&self) -> (u64, u64, f64) {
+        self.branch_usage_totals().1
+    }
+
+    /// The cache-reuse fold over an already-walked active branch. Split out of
+    /// [`Self::branch_cache`] so the usage report folds the rows of its single
+    /// walk instead of walking the branch a second time.
+    #[must_use]
+    fn branch_cache_loaded<'a>(
+        entries: impl IntoIterator<Item = &'a FileEntry>,
+    ) -> (u64, u64, f64) {
         let (mut reusable, mut reused, mut saved) = (0, 0, 0.0);
         let mut previous: Option<u64> = None;
-        for entry in self.active_branch_entries() {
+        for entry in entries {
             let (usage, reply) = match entry {
                 FileEntry::Message {
                     message: uh_types::session::AgentMessage::Assistant(assistant),
@@ -153,6 +169,17 @@ impl SessionManager {
             previous = Some(sent);
         }
         (reusable, reused, saved)
+    }
+
+    /// The active branch's cost and cache-reuse fold over ONE walk of the
+    /// branch. The usage report asks for both on every settled message, so a
+    /// single walk (one branch Vec + id `HashSet`) feeds both folds.
+    #[must_use]
+    pub(crate) fn branch_usage_totals(&self) -> (f64, (u64, u64, f64)) {
+        let branch = self.active_branch_entries();
+        let cost = Self::branch_cost_loaded(branch.iter().copied());
+        let cache = Self::branch_cache_loaded(branch.iter().copied());
+        (cost, cache)
     }
 
     pub fn has_thinking_level(&self) -> bool {

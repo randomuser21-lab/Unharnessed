@@ -123,13 +123,20 @@ impl KernelExecError {
     }
 }
 
-/// Options for one kernel execute call.
-pub type StreamFn<'a> = Option<&'a (dyn Fn(&str, &'static str) + Send + Sync)>;
+/// Streams cell output chunks while the cell runs. Owned (`Arc`) so the
+/// callback can cross into the kernel's `'static` execute future; the
+/// second argument is the stream name (`"stdout"` / `"stderr"`).
+pub type StreamFn = Option<Arc<dyn Fn(&str, &'static str) + Send + Sync>>;
 
+/// Options for one kernel execute call.
 pub struct KernelExecuteOptions<'a> {
     pub signal: Option<AbortSignal>,
     /// Streams cell output while the cell runs.
-    pub on_stream: StreamFn<'a>,
+    pub on_stream: StreamFn,
+    /// Ties the options to the kernel call's borrow scope for API
+    /// compatibility; the stream callback itself is owned so it survives
+    /// into the kernel's `'static` execute future.
+    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 type ExecuteCellFuture =
@@ -262,7 +269,7 @@ async fn execute_with_busy_kernel_choice(
     report_startup_progress: &BootstrapProgressHandler,
     code: &str,
     signal: Option<AbortSignal>,
-    on_stream: StreamFn<'_>,
+    on_stream: StreamFn,
     on_working_message: &(dyn Fn(Option<&str>) + Send + Sync),
     ui: Option<&Arc<dyn IpythonToolUi>>,
 ) -> Result<(ExecuteResult, bool), KernelExecError> {
@@ -277,7 +284,8 @@ async fn execute_with_busy_kernel_choice(
                 code,
                 KernelExecuteOptions {
                     signal: signal.clone(),
-                    on_stream,
+                    on_stream: on_stream.clone(),
+                    _marker: std::marker::PhantomData,
                 },
             )
             .await;
@@ -449,22 +457,27 @@ pub async fn execute_ipython(
         })
     };
 
-    // Stream cell output chunks as in-flight updates (TS onStream).
-    let stream_update = |chunk: &str, _stream: &'static str| {
-        if let Some(on_update) = &on_update {
-            on_update(ToolUpdate {
-                content: vec![ToolContentBlock::text(chunk.to_string())],
-                details: Some(json!({ "status": "ok" })),
-            });
-        }
-    };
+    // Stream cell output chunks as in-flight updates (TS onStream). Owned
+    // so the callback reaches the kernel's `'static` execute future and
+    // live output is forwarded/persisted during execution, not only at the
+    // end.
+    let stream_update: StreamFn = Some(Arc::new(
+        move |chunk: &str, _stream: &'static str| {
+            if let Some(on_update) = &on_update {
+                on_update(ToolUpdate {
+                    content: vec![ToolContentBlock::text(chunk.to_string())],
+                    details: Some(json!({ "status": "ok" })),
+                });
+            }
+        },
+    ));
 
     let result = execute_with_busy_kernel_choice(
         options.provisioner.as_ref(),
         &report_startup_progress,
         code,
         signal,
-        Some(&stream_update),
+        stream_update,
         &|message| {
             set_tool_working_message(message);
         },
@@ -567,6 +580,20 @@ fn append_bounded(path: &std::path::Path, bytes: &[u8]) -> bool {
     }
 }
 
+/// Append a cell's final flush (trailing result and traceback) to its output
+/// file, ignoring the per-file output cap. The streamed stdout may already
+/// have filled the file, but a failing cell's traceback must still reach the
+/// file instead of being silently dropped. The flush is bounded upstream (the
+/// kernel caps streams and the result), so it cannot grow the file unbounded.
+fn append_final(path: &std::path::Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = private_file(path) {
+        let _ = file.write_all(bytes);
+    }
+}
+
 /// Remove background-output directories an exited session left behind.
 ///
 /// A directory is only removed when it contains nothing but an empty
@@ -639,6 +666,35 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
 
 fn status_text(state: JobState) -> &'static str {
     state.as_str()
+}
+
+/// Bound on the combined `wait_for` prefix prepended to a batch's result:
+/// many waited handles, each summarised up to 8 KiB, would otherwise flood
+/// the model context.
+const MAX_WAIT_FOR_PREFIX_CHARS: usize = 16 * 1024;
+
+/// Render the `wait_for` outcomes as a bounded prefix block.
+fn wait_for_prefix(waited: &[(String, JobOutcome)]) -> String {
+    let joined = waited
+        .iter()
+        .map(|(handle, outcome)| {
+            format!(
+                "[{handle}] status={}\n{}",
+                status_text(outcome.state),
+                outcome.summary
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (head, omitted) = truncate_utf8(&joined, MAX_WAIT_FOR_PREFIX_CHARS);
+    let mut text = head.to_string();
+    if omitted > 0 {
+        let _ = write!(
+            text,
+            "\n[truncated — {omitted} bytes omitted from wait_for output]"
+        );
+    }
+    text
 }
 
 /// Run independent cells concurrently inside the ONE persistent kernel.
@@ -773,17 +829,7 @@ await _uh_main()
 
     let total_sources = unique_cells.len() + duplicates.len();
     let mut duplicate_of: HashMap<usize, usize> = duplicates.into_iter().collect();
-    let mut prefix_text = waited
-        .iter()
-        .map(|(handle, outcome)| {
-            format!(
-                "[{handle}] status={}\n{}",
-                status_text(outcome.state),
-                outcome.summary
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut prefix_text = wait_for_prefix(&waited);
 
     let mut blocks: Vec<ToolContentBlock> = Vec::new();
     let mut cells_details = Vec::new();
@@ -1093,9 +1139,11 @@ async fn execute_isolated_batch(
                                 }
                             }
                         }
-                        if !final_text.is_empty() {
-                            let _ = append_bounded(&output_path_for_task, final_text.as_bytes());
-                        }
+                        // The streamed stdout may already have filled the
+                        // per-file cap; the final flush (trailing result and
+                        // traceback) must still land so a failing cell's
+                        // traceback is not dropped.
+                        append_final(&output_path_for_task, final_text.as_bytes());
                         let full = std::fs::read_to_string(&output_path_for_task)
                             .unwrap_or_else(|_| text.clone());
                         let (head, omitted) = truncate_utf8(&full, 8 * 1024);
@@ -1142,17 +1190,7 @@ async fn execute_isolated_batch(
             });
             options.jobs.set_task(&handle, task);
         }
-        let mut text = waited
-            .iter()
-            .map(|(handle, outcome)| {
-                format!(
-                    "[{handle}] status={}\n{}",
-                    status_text(outcome.state),
-                    outcome.summary
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut text = wait_for_prefix(&waited);
         for (source_index, first) in duplicates {
             ack_lines.insert(
                 source_index,
@@ -1223,17 +1261,7 @@ async fn execute_isolated_batch(
         ordered[execution_index] = Some((source_index, result));
     }
 
-    let mut text = waited
-        .iter()
-        .map(|(handle, outcome)| {
-            format!(
-                "[{handle}] status={}\n{}",
-                status_text(outcome.state),
-                outcome.summary
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut text = wait_for_prefix(&waited);
     let total_sources = ordered.len() + duplicates.len();
     let mut by_source: HashMap<usize, (Vec<ToolContentBlock>, Value, bool)> = HashMap::new();
 
@@ -1426,17 +1454,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     if waited.is_empty() {
                         return Ok(result);
                     }
-                    let prefix = waited
-                        .iter()
-                        .map(|(handle, outcome)| {
-                            format!(
-                                "[{handle}] status={}\n{}",
-                                status_text(outcome.state),
-                                outcome.summary
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
+                    let prefix = wait_for_prefix(&waited);
                     let mut content = vec![ToolContentBlock::text(prefix)];
                     content.extend(result.content);
                     return Ok(ToolExecutionResult {

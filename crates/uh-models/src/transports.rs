@@ -35,13 +35,25 @@ fn is_private_catalog_id(model_id: &str) -> bool {
         || normalized.contains(':')
 }
 
-/// The compiled offline catalog entries (the onboarding fallback before the
-/// first live catalog fetch).
+/// The compiled offline catalog entries as a cached, shared slice (the
+/// onboarding fallback before the first live catalog fetch). The filtered
+/// set is computed once so the catalog chain borrows it on each resolve
+/// instead of re-cloning every `Model`.
+#[must_use]
+pub fn offline_catalog_entries_slice() -> &'static [Model] {
+    static OFFLINE: LazyLock<Vec<Model>> = LazyLock::new(|| {
+        compiled_models()
+            .iter()
+            .filter(|model| model.provider == "prime-inference" && !is_private_catalog_id(&model.id))
+            .cloned()
+            .collect()
+    });
+    &OFFLINE
+}
+
+/// Owned form of [`offline_catalog_entries_slice`] for callers that consume
+/// the entries by value (the bundled-asset join).
 #[must_use]
 pub fn offline_catalog_entries() -> Vec<Model> {
-    compiled_models()
-        .iter()
-        .filter(|model| model.provider == "prime-inference" && !is_private_catalog_id(&model.id))
-        .cloned()
-        .collect()
+    offline_catalog_entries_slice().to_vec()
 }

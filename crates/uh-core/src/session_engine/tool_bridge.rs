@@ -182,6 +182,57 @@ fn background_ack_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Build one call's `details` from the merged batch payload.
+///
+/// The merged payload (and its `cells` array) is shared by every call in the
+/// group, so cloning it whole once per call is wasteful. This rebuilds the
+/// object in its original key order, cloning only the cells that belong to
+/// `local` — byte-for-byte what an in-place `status`/`cells` edit of a full
+/// clone produced.
+fn per_call_details(
+    combined: Option<&serde_json::Value>,
+    status: Option<&str>,
+    local: usize,
+) -> serde_json::Value {
+    let Some(base) = combined else {
+        return serde_json::Value::Null;
+    };
+    // Without a per-cell status the payload passes through unchanged.
+    let (Some(status), serde_json::Value::Object(map)) = (status, base) else {
+        return base.clone();
+    };
+    let mut rebuilt = serde_json::Map::new();
+    for (key, value) in map {
+        if key.as_str() == "cells" {
+            let mine: Vec<serde_json::Value> = value
+                .as_array()
+                .map(|cells| {
+                    cells
+                        .iter()
+                        .filter(|cell| {
+                            cell.get("sourceIndex").and_then(serde_json::Value::as_u64)
+                                == Some(local as u64)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            // No matching cell: keep the full array, as the in-place edit did.
+            let cells = if mine.is_empty() {
+                value.clone()
+            } else {
+                serde_json::Value::Array(mine)
+            };
+            rebuilt.insert(key.clone(), cells);
+        } else {
+            rebuilt.insert(key.clone(), value.clone());
+        }
+    }
+    let mut details = serde_json::Value::Object(rebuilt);
+    details["status"] = serde_json::json!(status);
+    details
+}
+
 impl AgentTool for ToolDefinitionBridge {
     fn name(&self) -> &str {
         &self.definition.name
@@ -213,8 +264,11 @@ impl AgentTool for ToolDefinitionBridge {
         signal: AbortSignal,
         on_update: AgentToolUpdateCallback,
     ) -> uh_agent::BoxFut<'static, anyhow::Result<AgentToolResult>> {
-        let definition = self.definition.clone();
-        let tool_name = definition.name.clone();
+        // Clone only what this call uses: the executor is a shared `Arc` and
+        // the name is the single field the usage log needs. The rest of the
+        // `ToolDefinition` (schema, prompt snippet, ...) stays on `self`.
+        let execute_fn = self.definition.execute.clone();
+        let tool_name = self.definition.name.clone();
         let log = self.log.clone();
         let session_id = self.session_id.clone();
         Box::pin(async move {
@@ -258,26 +312,24 @@ impl AgentTool for ToolDefinitionBridge {
                         is_error: false,
                     });
                 }));
-            let f = definition.execute.clone();
-            let logged_params = params.clone();
+            // Only pay for the log's parameter copy when a log is attached.
+            let logged_params = log.as_ref().map(|_| params.clone());
             let started = Instant::now();
             let executed: anyhow::Result<ToolExecutionResult> =
-                f(&tool_call_id, params, Some(abort), tool_on_update).await;
+                execute_fn(&tool_call_id, params, Some(abort), tool_on_update).await;
             let duration_ms = started.elapsed().as_millis() as u64;
             match executed {
                 Ok(result) => {
-                    if let Some(log) = &log {
+                    if let (Some(log), Some(logged_params)) = (&log, logged_params.as_ref()) {
+                        // Borrow the text blocks for the excerpt instead of
+                        // cloning each one: `as_text` yields `&str` and the
+                        // `join` copies once into the final `String`.
                         let excerpt = result
                             .content
                             .iter()
-                            .filter_map(|block| match block {
-                                crate::tools::tool_definition::ToolContentBlock::Text { text } => {
-                                    Some(text.clone())
-                                }
-                                crate::tools::tool_definition::ToolContentBlock::Image {
-                                    ..
-                                } => None,
-                            })
+                            .filter_map(
+                                crate::tools::tool_definition::ToolContentBlock::as_text,
+                            )
                             .collect::<Vec<_>>()
                             .join("\n");
                         let error_message = if result.is_error {
@@ -297,7 +349,7 @@ impl AgentTool for ToolDefinitionBridge {
                             &tool_name,
                             &session_id,
                             &tool_call_id,
-                            &logged_params,
+                            logged_params,
                             duration_ms,
                             !result.is_error,
                             error_message.as_deref(),
@@ -314,13 +366,13 @@ impl AgentTool for ToolDefinitionBridge {
                     })
                 }
                 Err(error) => {
-                    if let Some(log) = &log {
+                    if let (Some(log), Some(logged_params)) = (&log, logged_params.as_ref()) {
                         let message = format!("{error:#}");
                         log.record(super::tool_usage_log::ToolUsageLog::entry(
                             &tool_name,
                             &session_id,
                             &tool_call_id,
-                            &logged_params,
+                            logged_params,
                             duration_ms,
                             false,
                             Some(&message),
@@ -345,7 +397,10 @@ impl AgentTool for ToolDefinitionBridge {
         signal: uh_agent::abort::AbortSignal,
         _on_update: uh_agent::types::AgentToolUpdateCallback,
     ) -> uh_agent::BoxFut<'static, anyhow::Result<Vec<(String, AgentToolResult)>>> {
-        let definition = self.definition.clone();
+        // Clone only what the batch uses: the shared executor `Arc` and the
+        // name the usage log records. The full `ToolDefinition` stays put.
+        let execute_fn = self.definition.execute.clone();
+        let tool_name = self.definition.name.clone();
         let log = self.log.clone();
         let session_id = self.session_id.clone();
         Box::pin(async move {
@@ -365,7 +420,6 @@ impl AgentTool for ToolDefinitionBridge {
             }
             let mut results: Vec<Option<(String, AgentToolResult)>> =
                 (0..total).map(|_| None).collect();
-            let f = definition.execute.clone();
             for ((background, wait_for), group) in groups {
                 let codes = group
                     .iter()
@@ -387,7 +441,7 @@ impl AgentTool for ToolDefinitionBridge {
                         () = settled.cancelled() => {}
                     }
                 });
-                let combined = match f("batch", params, Some(abort), None).await {
+                let combined = match execute_fn("batch", params, Some(abort), None).await {
                     Ok(combined) => combined,
                     Err(error) => {
                         // A merged request still stands for every call in it:
@@ -399,7 +453,7 @@ impl AgentTool for ToolDefinitionBridge {
                                 // request; never present the batch wall time
                                 // as if it belonged to each call.
                                 log.record(super::tool_usage_log::ToolUsageLog::entry(
-                                    &definition.name,
+                                    &tool_name,
                                     &session_id,
                                     &id,
                                     &params,
@@ -416,12 +470,7 @@ impl AgentTool for ToolDefinitionBridge {
                 let text = combined
                     .content
                     .iter()
-                    .filter_map(|block| match block {
-                        crate::tools::tool_definition::ToolContentBlock::Text { text } => {
-                            Some(text.clone())
-                        }
-                        crate::tools::tool_definition::ToolContentBlock::Image { .. } => None,
-                    })
+                    .filter_map(crate::tools::tool_definition::ToolContentBlock::as_text)
                     .collect::<Vec<_>>()
                     .join("\n");
                 let blocks = split_result_blocks(&text);
@@ -463,26 +512,8 @@ impl AgentTool for ToolDefinitionBridge {
                         Some(_) => false,
                         None => combined.is_error || body.contains("status=error"),
                     };
-                    let mut details = combined.details.clone().unwrap_or(serde_json::Value::Null);
-                    if let Some(status) = &status {
-                        details["status"] = serde_json::json!(status);
-                        if let Some(cells) = details
-                            .get("cells")
-                            .and_then(serde_json::Value::as_array)
-                            .cloned()
-                        {
-                            let mine = cells
-                                .into_iter()
-                                .filter(|cell| {
-                                    cell.get("sourceIndex").and_then(serde_json::Value::as_u64)
-                                        == Some(local as u64)
-                                })
-                                .collect::<Vec<_>>();
-                            if !mine.is_empty() {
-                                details["cells"] = serde_json::json!(mine);
-                            }
-                        }
-                    }
+                    let details =
+                        per_call_details(combined.details.as_ref(), status.as_deref(), local);
                     if let Some(log) = &log {
                         let error = is_error
                             .then(|| body.lines().next().unwrap_or("tool error").to_string());
@@ -492,7 +523,7 @@ impl AgentTool for ToolDefinitionBridge {
                         let duration_ms =
                             cell_duration_ms(combined.details.as_ref(), local).unwrap_or(0);
                         log.record(super::tool_usage_log::ToolUsageLog::entry(
-                            &definition.name,
+                            &tool_name,
                             &session_id,
                             &id,
                             &params,

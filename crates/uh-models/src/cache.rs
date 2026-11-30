@@ -30,12 +30,17 @@ pub const PUBLIC_SCOPE: &str = "public";
 pub type CatalogParse<T> = Arc<dyn Fn(&serde_json::Value, &str) -> Result<T, String> + Send + Sync>;
 
 /// One validated last-good snapshot (`Snapshot<T>` in the TS reference).
+///
+/// The raw JSON payload is deliberately NOT kept in memory: it is only
+/// needed to (re)write the disk snapshot, which the 200 path does from the
+/// freshly fetched body before the models are moved in here. Dropping it
+/// keeps the resident set to the parsed models instead of the (much larger)
+/// verbatim catalog document.
 #[derive(Clone)]
 struct Snapshot<T> {
     scope: String,
     fetched_at: u64,
     etag: Option<String>,
-    payload: serde_json::Value,
     models: T,
 }
 
@@ -334,8 +339,10 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     return None;
                 }
                 // A 304 has no body: reuse the snapshot behind the lock.
-                // This is the only path that needs the full clone; the
-                // 200 path builds a new snapshot from the response instead.
+                // The in-memory snapshot no longer carries the raw payload,
+                // so the disk file's `fetchedAt` is refreshed from the
+                // stored payload (re-read from disk) to keep the on-disk
+                // freshness marker advancing exactly as before.
                 let previous = {
                     let state = self.state.lock().unwrap();
                     state.snapshot.clone()
@@ -343,7 +350,13 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 let mut snapshot = previous?;
                 snapshot.fetched_at = now_ms();
                 let models = snapshot.models.clone();
-                self.store_snapshot(scope, &snapshot);
+                let stored_payload = self
+                    .cache_path
+                    .as_ref()
+                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|bytes| serde_json::from_slice::<SnapshotFile>(&bytes).ok())
+                    .map(|stored| stored.payload);
+                self.store_snapshot(scope, &snapshot, stored_payload.as_ref());
                 Some(models)
             }
             Ok(FetchOutcome::Fresh { body, etag }) => {
@@ -361,11 +374,12 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     scope: scope.to_string(),
                     fetched_at: now_ms(),
                     etag,
-                    payload,
                     models,
                 };
                 let served = snapshot.models.clone();
-                self.store_snapshot(scope, &snapshot);
+                // Persist the disk snapshot from the freshly fetched body;
+                // the in-memory snapshot keeps only the parsed models.
+                self.store_snapshot(scope, &snapshot, Some(&payload));
                 Some(served)
             }
             Err(error) => {
@@ -393,8 +407,17 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             .map(|snapshot| snapshot.models.clone())
     }
 
-    /// Publish a validated snapshot in memory and on disk (mode 0600).
-    fn store_snapshot(&self, scope: &str, snapshot: &Snapshot<T>) {
+    /// Publish a validated snapshot in memory and, when `payload` is given,
+    /// on disk (mode 0600). The in-memory snapshot never carries the raw
+    /// payload: `payload` is the document to persist (the 200 path passes the
+    /// freshly fetched body; the 304 path re-reads it from disk so the
+    /// on-disk `fetchedAt` keeps advancing).
+    fn store_snapshot(
+        &self,
+        scope: &str,
+        snapshot: &Snapshot<T>,
+        payload: Option<&serde_json::Value>,
+    ) {
         {
             let mut state = self.state.lock().unwrap();
             if state.scope.as_deref() != Some(scope) {
@@ -404,25 +427,25 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 scope: snapshot.scope.clone(),
                 fetched_at: snapshot.fetched_at,
                 etag: snapshot.etag.clone(),
-                payload: snapshot.payload.clone(),
                 models: snapshot.models.clone(),
             });
         }
-        if let Some(path) = &self.cache_path {
-            let stored = SnapshotFile {
-                url: self.url.to_string(),
-                scope: snapshot.scope.clone(),
-                fetched_at: snapshot.fetched_at,
-                etag: snapshot.etag.clone(),
-                payload: snapshot.payload.clone(),
-            };
-            let Ok(bytes) = serde_json::to_vec(&stored) else {
-                return;
-            };
-            if let Err(error) = write_atomic(path, &bytes) {
-                // Keep the validated in-memory snapshot if persistence fails.
-                tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
-            }
+        let (Some(path), Some(payload)) = (&self.cache_path, payload) else {
+            return;
+        };
+        let stored = SnapshotFile {
+            url: self.url.to_string(),
+            scope: snapshot.scope.clone(),
+            fetched_at: snapshot.fetched_at,
+            etag: snapshot.etag.clone(),
+            payload: payload.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&stored) else {
+            return;
+        };
+        if let Err(error) = write_atomic(path, &bytes) {
+            // Keep the validated in-memory snapshot if persistence fails.
+            tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
         }
     }
 
@@ -440,7 +463,6 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             scope: stored.scope,
             fetched_at: stored.fetched_at,
             etag: stored.etag,
-            payload: stored.payload,
             models,
         })
     }

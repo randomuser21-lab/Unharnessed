@@ -38,6 +38,24 @@ pub fn resolve_max_parallel_cells(configured: Option<usize>) -> usize {
         .clamp(1, MAX_PARALLEL_CELLS)
 }
 
+/// High-water mark (bytes) for a session's background-output directory.
+///
+/// The capture layer (`tools::ipython`) caps the whole session at
+/// `16 * DEFAULT_MAX_OUTPUT_CHARS` (1 MiB) and *silently drops* any append
+/// that would cross it. Once the directory grows past half that budget we
+/// delete the oldest settled `.out` files, so finished cells never starve the
+/// headroom a still-running cell needs to keep capturing.
+const OUTPUT_SESSION_HIGH_WATER: u64 = 8 * crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS as u64;
+
+/// Total size in bytes of the regular files directly inside `dir`.
+fn dir_size(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries.flatten().fold(0u64, |total, entry| {
+            total + std::fs::metadata(entry.path()).map_or(0, |m| m.len())
+        })
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
     Queued,
@@ -283,7 +301,11 @@ impl IpythonJobRegistry {
             },
         );
         drop(state);
-        self.persist();
+        // `Queued` is not a terminal state, so it is not journaled (same
+        // reasoning as `mark_running`): persisting every registration was
+        // pure write amplification. Reap settled output that now overflows
+        // the session budget before the new cell starts writing.
+        self.reap_finished_outputs();
         self.notify_change();
     }
 
@@ -302,8 +324,11 @@ impl IpythonJobRegistry {
                 job.started_at = Some(Instant::now());
             }
         }
+        // `Running` is not journaled: a crash reloads any non-terminal job as
+        // `Lost` regardless, so persisting every queued→running transition
+        // bought no crash safety and amplified writes. Terminal states are
+        // still persisted by `finish`/`kill`, and `Consumed` by `wait_for`.
         drop(state);
-        self.persist();
     }
 
     pub fn finish(&self, handle: &str, outcome: JobOutcome) {
@@ -328,6 +353,11 @@ impl IpythonJobRegistry {
                 .expect("registry callback lock")
                 .clone()
         };
+        // The just-finished job's notice is still queued, so `reap_finished_outputs`
+        // skips it; only settled jobs whose result was already delivered are
+        // reaped. This runs before the terminal `persist` so the journal never
+        // points at a file we just deleted.
+        self.reap_finished_outputs();
         self.persist();
         self.changed.notify_waiters();
         self.notify_change();
@@ -356,6 +386,63 @@ impl IpythonJobRegistry {
         // Dropping the JoinHandle detaches it: the calling task is reaping
         // itself, so awaiting it here would deadlock.
         drop(task);
+    }
+
+    /// Delete settled jobs' `.out` files once the session output directory
+    /// grows past [`OUTPUT_SESSION_HIGH_WATER`], oldest first.
+    ///
+    /// The capture layer caps the whole session at 1 MiB and silently drops
+    /// any append that would cross it, so finished files left behind would
+    /// eventually starve a still-running cell of headroom. A job whose notice
+    /// is still queued is skipped: its summary has not been delivered yet, so
+    /// its file must survive until the wake layer takes the notice.
+    fn reap_finished_outputs(&self) {
+        let output_dir = self.lock_state().jobs.values().find_map(|job| {
+            job.output_path
+                .as_ref()?
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        });
+        let Some(output_dir) = output_dir else {
+            return;
+        };
+        let mut session_used = dir_size(&output_dir);
+        if session_used <= OUTPUT_SESSION_HIGH_WATER {
+            return;
+        }
+        let settled: Vec<(Option<Instant>, String, PathBuf)> = {
+            let state = self.lock_state();
+            let mut settled: Vec<(Option<Instant>, String, PathBuf)> = state
+                .jobs
+                .iter()
+                .filter(|(handle, job)| {
+                    !matches!(job.state, JobState::Queued | JobState::Running)
+                        && !state
+                            .notices
+                            .iter()
+                            .any(|notice| notice.handle.as_str() == handle.as_str())
+                })
+                .filter_map(|(handle, job)| {
+                    job.output_path
+                        .clone()
+                        .map(|path| (job.started_at, handle.clone(), path))
+                })
+                .collect();
+            settled.sort_by(|(s1, h1, _), (s2, h2, _)| s1.cmp(s2).then_with(|| h1.cmp(h2)));
+            settled
+        };
+        for (_started, handle, path) in settled {
+            if session_used <= OUTPUT_SESSION_HIGH_WATER {
+                break;
+            }
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                session_used = session_used.saturating_sub(size);
+                if let Some(job) = self.lock_state().jobs.get_mut(&handle) {
+                    job.output_path = None;
+                }
+            }
+        }
     }
 
     pub fn mark_lost(&self, handle: &str, reason: String) {

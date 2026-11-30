@@ -9,7 +9,7 @@ use uh_types::ai::Model;
 use crate::auth::manager::AuthStorage;
 
 use super::catalog_chain;
-use super::custom::{apply_model_override, load_custom_models, merge_compat, CustomModelsResult};
+use super::custom::{apply_model_override, load_custom_models_from_config, merge_compat, CustomModelsResult};
 
 /// Request-auth bits a provider can configure in models.json.
 #[derive(Debug, Clone, Default)]
@@ -276,21 +276,29 @@ impl ModelRegistry {
                 ..Default::default()
             };
         };
-        let mut result = load_custom_models(
-            &content,
-            &|provider| !uh_ai::models_generated::get_models(provider).is_empty(),
-            &|provider| {
-                uh_ai::models_generated::get_models(provider)
-                    .first()
-                    .map(|model| (model.api.clone(), model.base_url.clone()))
+        // Parse models.json once: the same parsed document feeds both the
+        // custom-model build and the provider/model request config below
+        // (it used to be parsed twice per load).
+        let config = super::custom::parse_models_config(&content);
+        let mut result = match &config {
+            Ok(config) => load_custom_models_from_config(
+                config,
+                &|provider| !uh_ai::models_generated::get_models(provider).is_empty(),
+                &|provider| {
+                    uh_ai::models_generated::get_models(provider)
+                        .first()
+                        .map(|model| (model.api.clone(), model.base_url.clone()))
+                },
+            ),
+            Err(error) => CustomModelsResult {
+                error: Some(error.clone()),
+                ..Default::default()
             },
-        );
-        // Provider/model request config from the parsed document.
+        };
+        // Provider/model request config from the same parsed document.
         if result.error.is_none() {
-            if let Ok(config) =
-                super::custom::parse_models_config(&super::custom::strip_json_comments(&content))
-            {
-                for (provider, provider_config) in config.providers {
+            if let Ok(config) = &config {
+                for (provider, provider_config) in &config.providers {
                     if provider_config.api_key.is_some()
                         || provider_config.headers.is_some()
                         || provider_config.auth_header.is_some()
@@ -298,25 +306,25 @@ impl ModelRegistry {
                         self.provider_request_configs.insert(
                             provider.clone(),
                             ProviderRequestConfig {
-                                api_key: provider_config.api_key,
-                                headers: provider_config.headers,
+                                api_key: provider_config.api_key.clone(),
+                                headers: provider_config.headers.clone(),
                                 auth_header: provider_config.auth_header,
                             },
                         );
                     }
-                    if let Some(model_overrides) = provider_config.model_overrides {
+                    if let Some(model_overrides) = &provider_config.model_overrides {
                         for (model_id, model_override) in model_overrides {
                             self.store_model_headers(
-                                &provider,
-                                &model_id,
+                                provider,
+                                model_id,
                                 model_override.headers.clone(),
                             );
                         }
                     }
-                    if let Some(model_defs) = provider_config.models {
+                    if let Some(model_defs) = &provider_config.models {
                         for model_def in model_defs {
                             self.store_model_headers(
-                                &provider,
+                                provider,
                                 &model_def.id,
                                 model_def.headers.clone(),
                             );
@@ -357,7 +365,8 @@ impl ModelRegistry {
         let models = self
             .catalog
             .resolve()
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|mut model| {
                 if let Some(provider_override) = custom.provider_overrides.get(&model.provider) {
                     if provider_override.base_url.is_some() {
