@@ -340,10 +340,56 @@ fn text_block(text: String) -> UserContentBlock {
     })
 }
 
+/// How many of the most recent tool-result pairs keep their full content;
+/// older tool results collapse to a [`cleared_tool_result_marker`].
+const KEPT_TOOL_RESULT_PAIRS: usize = 3;
+
+/// The placeholder a cleared tool result carries in model context: the tool
+/// name and the file path it acted on (empty when the call named none).
+fn cleared_tool_result_marker(tool_name: &str, path: &str) -> String {
+    format!("[tool result cleared: {tool_name} {path}]")
+}
+
+/// The file path a tool call acted on, read from its `path` argument.
+fn tool_call_path(call: &uh_types::ai::ToolCall) -> String {
+    call.arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
 /// The LLM message view of session messages: session-only roles become user
-/// text turns; bookkeeping custom types drop out entirely.
+/// text turns; bookkeeping custom types drop out entirely. Tool results older
+/// than the last [`KEPT_TOOL_RESULT_PAIRS`] pairs collapse to a
+/// [`cleared_tool_result_marker`], keeping the recent tool output intact.
 #[must_use]
 pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
+    // How many tool results to keep whole: the newest
+    // `KEPT_TOOL_RESULT_PAIRS`; the rest clear. The common case (a handful
+    // of results) allocates nothing: the call-id -> path map is built only
+    // when a result is actually cleared.
+    let total_tool_results = messages
+        .iter()
+        .filter(|message| matches!(message, AgentMessage::ToolResult(_)))
+        .count();
+    let cleared_tool_results = total_tool_results.saturating_sub(KEPT_TOOL_RESULT_PAIRS);
+    let call_paths = if cleared_tool_results == 0 {
+        std::collections::HashMap::new()
+    } else {
+        let mut paths = std::collections::HashMap::new();
+        for message in messages {
+            if let AgentMessage::Assistant(assistant) = message {
+                for block in &assistant.content {
+                    if let uh_types::ai::AssistantContentBlock::ToolCall(call) = block {
+                        paths.insert(call.id.clone(), tool_call_path(call));
+                    }
+                }
+            }
+        }
+        paths
+    };
+    let mut tool_result_seen = 0usize;
     let mut out = Vec::new();
     for message in messages {
         let converted = match message {
@@ -389,9 +435,24 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 timestamp: summary.timestamp,
                 rest: serde_json::Map::default(),
             }),
-            AgentMessage::User(_) | AgentMessage::Assistant(_) | AgentMessage::ToolResult(_) => {
-                message.clone()
+            AgentMessage::ToolResult(result) => {
+                let index = tool_result_seen;
+                tool_result_seen += 1;
+                if index < cleared_tool_results {
+                    let path = call_paths
+                        .get(&result.tool_call_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let marker = cleared_tool_result_marker(&result.tool_name, &path);
+                    AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+                        content: vec![text_block(marker)],
+                        ..result.clone()
+                    })
+                } else {
+                    message.clone()
+                }
             }
+            AgentMessage::User(_) | AgentMessage::Assistant(_) => message.clone(),
         };
         out.push(converted);
     }

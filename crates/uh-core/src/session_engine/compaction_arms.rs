@@ -40,7 +40,14 @@ impl AgentSession {
         let mut due = false;
         self.agent
             .mutate_messages(|messages| {
+                // The 0.95 backstop (combined input+output ceiling included).
                 due = threshold_due(messages.as_slice(), model, thinking_level, &settings);
+                // Early trigger: past COMPACT_TRIGGER_RATIO of the window AND
+                // grown by at least COMPACT_GROWTH_FLOOR_TOKENS since the last
+                // compaction. The 0.95 backstop above stays as the net.
+                if !due {
+                    due = early_growth_due(messages.as_slice(), model);
+                }
             })
             .await;
         due
@@ -629,6 +636,36 @@ pub(super) fn rebuilt_loop_messages_typed(rebuilt: Vec<SessionAgentMessage>) -> 
         .into_iter()
         .filter_map(session_message_to_loop_typed)
         .collect()
+}
+
+/// The early growth trigger over loop messages: whether the live context is
+/// past [`compaction::COMPACT_TRIGGER_RATIO`] of the model's window AND has
+/// grown by at least [`compaction::COMPACT_GROWTH_FLOOR_TOKENS`] tokens since
+/// the last compaction (its `tokensBefore`; the whole context when the session
+/// has never compacted). The 0.95 backstop stays in [`threshold_due`].
+fn early_growth_due(messages: &[AgentMessage], model: &uh_types::ai::Model) -> bool {
+    if model.context_window == 0 {
+        return false;
+    }
+    // The live loop context in session shape, the same conversion the
+    // threshold arm uses.
+    let messages: Vec<SessionAgentMessage> = messages
+        .iter()
+        .filter_map(threshold_session_message)
+        .collect();
+    let Some(context_tokens) = compaction::measured_context_tokens(&messages) else {
+        return false;
+    };
+    let ratio = context_tokens as f64 / model.context_window as f64;
+    if ratio <= compaction::COMPACT_TRIGGER_RATIO {
+        return false;
+    }
+    let tokens_before = messages.iter().rev().find_map(|message| match message {
+        SessionAgentMessage::CompactionSummary(summary) => Some(summary.tokens_before),
+        _ => None,
+    });
+    let growth = context_tokens.saturating_sub(tokens_before.unwrap_or(0));
+    growth >= compaction::COMPACT_GROWTH_FLOOR_TOKENS
 }
 
 /// The threshold decision over loop messages: the context against the
