@@ -119,21 +119,6 @@ fn command_details(command: &SessionSlashCommand) -> serde_json::Value {
     })
 }
 
-/// The failure result row for a command that failed before or during
-/// execution: hosts append it so the transcript still records the attempt
-/// (TS `_executeQueuedSessionCommand` catch arm).
-#[must_use]
-pub fn session_command_failure_row(command: &SessionSlashCommand, error: &str) -> CustomMessage {
-    slash_command_result(
-        command,
-        format!("Command failed: {error}"),
-        false,
-        "error",
-        Some(error),
-        true,
-    )
-}
-
 /// The durable result row (`session_slash_command_result`).
 fn slash_command_result(
     command: &SessionSlashCommand,

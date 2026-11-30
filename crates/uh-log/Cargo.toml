@@ -8,7 +8,6 @@ description = "Process-wide JSONL diagnostic log for the harness."
 [dependencies]
 serde_json.workspace = true
 tracing.workspace = true
-uh-types.workspace = true
 
 [lints]
 workspace = true

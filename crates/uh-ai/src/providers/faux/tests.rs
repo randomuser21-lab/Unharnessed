@@ -8,7 +8,7 @@ use super::*;
 use crate::event_stream::AssistantMessageEventExt;
 use crate::registry::get_api_provider;
 use crate::stream::{complete, stream};
-use crate::types::{ErrorStopReason, Tool, UserMessage, UserOrToolContent};
+use crate::types::{ErrorStopReason, ImageContent, Tool, UserMessage, UserOrToolContent};
 
 fn user_text(text: &str) -> Message {
     Message::User(UserMessage {

@@ -6,11 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use uh_types::session::{
-    AgentMessage, ChildUsageOrigin, EntryBase, FileEntry, GitContext, SessionHeader, SessionState,
-    SessionStateStatus,
+    AgentMessage, ChildUsageOrigin, EntryBase, FileEntry, GitContext, SessionHeader,
 };
 
-use super::tree::SessionTree;
 use super::{migrate_to_current_version, parse_session_entries, CURRENT_SESSION_VERSION};
 
 // The inline unit battery moved to the child module at the same tree
@@ -124,7 +122,6 @@ pub struct SessionManager {
     window: Option<super::window::WindowedSessionStore>,
     by_id: HashMap<String, usize>,
     labels_by_id: HashMap<String, String>,
-    label_timestamps_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
     /// A retained row whose durable write failed: it stays in `file_entries`
     /// and must stay in the served context, but it is not the durable tip

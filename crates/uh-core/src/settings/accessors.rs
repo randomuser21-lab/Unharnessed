@@ -57,32 +57,6 @@ impl SettingsManager {
     pub fn get_enable_skill_commands(&self) -> bool {
         self.settings().enable_skill_commands.unwrap_or(true)
     }
-
-    /// `enableSkillCommands` setter: write the key into the global document.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file failed to parse or
-    /// cannot be written.
-    pub fn set_enable_skill_commands(&mut self, enabled: bool) -> Result<()> {
-        self.set_global_value(&["enableSkillCommands"], Some(&json!(enabled)))
-    }
-
-    /// `enableBuiltinSkills` (TS default true).
-    #[must_use]
-    pub fn get_enable_builtin_skills(&self) -> bool {
-        self.settings().enable_builtin_skills.unwrap_or(true)
-    }
-
-    /// `enableBuiltinSkills` setter: write the key into the global document.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file failed to parse or
-    /// cannot be written.
-    pub fn set_enable_builtin_skills(&mut self, enabled: bool) -> Result<()> {
-        self.set_global_value(&["enableBuiltinSkills"], Some(&json!(enabled)))
-    }
 }
 
 #[cfg(test)]

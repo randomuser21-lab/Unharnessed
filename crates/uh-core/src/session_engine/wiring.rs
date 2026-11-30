@@ -1,6 +1,6 @@
 use super::{
-    auxiliary_model, compaction, compaction_exec, image_model_routing, ipython_state,
-    provider_adapter, AgentSession, PromptBatchRow,
+    auxiliary_model, compaction, image_model_routing, ipython_state, provider_adapter,
+    AgentSession, PromptBatchRow,
 };
 
 impl AgentSession {
@@ -81,17 +81,6 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
     }
 
-    /// Toggle automatic compaction for this session (TS
-    /// `setAutoCompactionEnabled`): the live settings the auto-compaction
-    /// arms and `/compact` read.
-    pub fn set_auto_compaction_enabled(&self, enabled: bool) {
-        let mut settings = self
-            .compaction
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        settings.enabled = enabled;
-    }
-
     /// Install the auxiliary-model routing context (TS #2411's
     /// `_resolveAuxiliaryModel` settings/registry access); the engine
     /// wiring calls this so compaction summaries resolve through the
@@ -123,24 +112,6 @@ impl AgentSession {
         probe: Option<std::sync::Arc<dyn ipython_state::CompactionKernelProbe>>,
     ) {
         self.kernel_state = probe;
-    }
-
-    /// Install the live compaction summary-delta sink (the daemon's
-    /// `compaction_summary_delta` broadcast seam): every summarizer text
-    /// delta the session's compactions stream reaches the sink while the
-    /// summary generates, in arrival order. The daemon wires this onto
-    /// the assembled session (the worker's event pump); every other
-    /// embedding leaves it unset — the one-shot summarizer completion,
-    /// byte-identical to the pre-seam behavior.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the sink slot's mutex is poisoned.
-    pub fn set_compaction_summary_sink(&self, sink: compaction_exec::SummaryDeltaSink) {
-        *self
-            .compaction_summary_sink
-            .lock()
-            .expect("compaction summary sink lock") = Some(sink);
     }
 
     /// Whether automatic compaction is enabled for this session (the TS

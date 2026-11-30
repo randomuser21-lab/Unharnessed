@@ -263,12 +263,6 @@ impl ModelCatalog {
         }
     }
 
-    /// Fire-and-forget refresh for `trigger`; errors are caught and last-good
-    /// retained, never surfaced into a session.
-    pub fn trigger_refresh(self: &Arc<Self>, trigger: RefreshTrigger) {
-        self.spawn_refresh(trigger, trigger.forced());
-    }
-
     fn spawn_refresh(self: &Arc<Self>, trigger: RefreshTrigger, force: bool) {
         let catalog = Arc::clone(self);
         // Fire-and-forget: the spawned task must never keep the runtime

@@ -6,7 +6,6 @@
 // Rendering preview helpers (TS code-preview.ts).
 pub(crate) mod code_preview;
 pub(crate) mod code_preview_python;
-pub(crate) mod golden_replay;
 pub(crate) mod ipython;
 pub(crate) mod ipython_cell_code;
 pub(crate) mod path_utils;

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{FileEntry, Path, SessionHeader, SessionManager, SessionTree};
+use super::{FileEntry, Path, SessionHeader, SessionManager};
 
 impl SessionManager {
     /// The active compacted context without hydrating old message bodies.
@@ -297,40 +297,6 @@ impl SessionManager {
             .find_map(|entry| crate::ledger::persisted_ledger_state(entry))
     }
 
-    /// The branch's newest un-resumed quota park, reachable without
-    /// hydration (TS `_restoreQuotaPark`'s scan, newest first): the
-    /// loaded active branch entries first, then — for a windowed store —
-    /// the window's pre-boundary metadata records.
-    #[must_use]
-    pub fn latest_quota_park(
-        &self,
-    ) -> Option<crate::session_engine::provider_park::PersistedQuotaPark> {
-        use crate::session_engine::provider_park::{scan_quota_park_entries, BranchParkScan};
-        // Both scans borrow the branch: no deep clone of its rows just to
-        // read ids/status. The windowed fallback below reads the older
-        // metadata records line by line.
-        let branch = self.active_branch_entries();
-        match scan_quota_park_entries(&branch) {
-            BranchParkScan::Park(park) => return Some(park),
-            // A newer resume entry ends the episode; older records cannot
-            // restore a park behind it.
-            BranchParkScan::Resumed => return None,
-            BranchParkScan::None => {}
-        }
-        let window = self.window.as_ref()?;
-        for line in window.metadata_entries().iter().rev() {
-            let Ok(entry) = serde_json::from_str::<FileEntry>(line) else {
-                continue;
-            };
-            match scan_quota_park_entries(&[&entry]) {
-                BranchParkScan::Park(park) => return Some(park),
-                BranchParkScan::Resumed => return None,
-                BranchParkScan::None => {}
-            }
-        }
-        None
-    }
-
     /// Newest `git_state` reachable without hydration: the loaded active
     /// branch first, then the window's pre-boundary metadata (newest first).
     pub(crate) fn latest_git_context(&self) -> Option<uh_types::session::GitContext> {
@@ -548,20 +514,7 @@ impl SessionManager {
             })
             .flatten()
     }
-    /// The session tree (branch children + label state) over current entries.
-    ///
-    /// # Panics
-    ///
-    /// Asserts that the manager holds no windowed store: hydrate the full
-    /// session history first.
-    #[must_use]
-    pub fn get_tree(&self) -> SessionTree {
-        assert!(
-            self.window.is_none(),
-            "hydrate full session history before this operation"
-        );
-        SessionTree::build(&self.file_entries)
-    }
+
     /// Look up an entry by id (file position index).
     ///
     /// # Panics
@@ -590,20 +543,5 @@ impl SessionManager {
             "hydrate full session history before this operation"
         );
         self.labels_by_id.get(target_id).cloned()
-    }
-
-    /// The timestamp of the label entry that set the target's active label.
-    ///
-    /// # Panics
-    ///
-    /// Asserts that the manager holds no windowed store: hydrate the full
-    /// session history first.
-    #[must_use]
-    pub fn get_label_timestamp(&self, target_id: &str) -> Option<String> {
-        assert!(
-            self.window.is_none(),
-            "hydrate full session history before this operation"
-        );
-        self.label_timestamps_by_id.get(target_id).cloned()
     }
 }

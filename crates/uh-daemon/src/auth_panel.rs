@@ -128,12 +128,6 @@ impl FlowCancel {
         self.flag.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The bare flag's storage (the #2790 panel consumers load it
-    /// directly; every `mark` is visible through it).
-    pub(crate) fn flag_arc(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::clone(&self.flag)
-    }
-
     /// The pane exits: mark the flow cancelled and wake every prompt
     /// that is waiting for an answer the exited pane can no longer give.
     pub(crate) fn mark(&self) {
@@ -193,13 +187,6 @@ impl AuthPanelHandle {
         self.cancel.clone()
     }
 
-    /// The bare cancel flag (the #2790 codex login's shape): the
-    /// same storage the [`FlowCancel`] arms — loads observe every mark.
-    #[must_use]
-    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        self.cancel.flag_arc()
-    }
-
     /// Submit one request directly (the helpers below and the session's
     /// settled notes all funnel here).
     pub fn send(&self, request: AuthPanelRequest) {
@@ -255,18 +242,6 @@ impl AuthPanelHandle {
         style: PasteStyle,
     ) -> Option<String> {
         self.paste_prompt_with(prompt, tone, style, false).await
-    }
-
-    /// The `allow_empty` variant (TS `OAuthPrompt.allowEmpty`): a blank
-    /// submit resolves as an empty answer instead of the notice (the
-    /// Copilot domain prompt's "blank for github.com").
-    pub async fn paste_prompt_allow_empty(
-        &self,
-        prompt: &str,
-        tone: PastePromptTone,
-        style: PasteStyle,
-    ) -> Option<String> {
-        self.paste_prompt_with(prompt, tone, style, true).await
     }
 
     /// One paste prompt over the request channel (the two surfaces

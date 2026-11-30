@@ -277,26 +277,6 @@ impl AgentSession {
         self.session.lock().await.get_session_id().to_string()
     }
 
-    /// Restore a verified retained context without loading older transcript bodies.
-    pub async fn restore_windowed_context(
-        &self,
-        window: crate::session::window::WindowedSessionStore,
-    ) {
-        let messages = {
-            let mut session = self.session.lock().await;
-            session.adopt_window(window);
-            session.active_context().messages.clone()
-        };
-        self.agent
-            .set_messages(
-                messages
-                    .iter()
-                    .filter_map(session_message_to_loop)
-                    .collect(),
-            )
-            .await;
-    }
-
     /// Persisted entries (for UI resume and inspection).
     pub async fn entries(&self) -> Vec<FileEntry> {
         self.session

@@ -143,7 +143,6 @@ struct JobRecord {
 struct RegistryState {
     jobs: HashMap<String, JobRecord>,
     notices: Vec<JobNotice>,
-    ipython_running: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 pub struct IpythonJobRegistry {
@@ -268,10 +267,6 @@ impl IpythonJobRegistry {
         {
             callback();
         }
-    }
-
-    pub fn set_running_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
-        self.lock_state().ipython_running = Some(probe);
     }
 
     pub fn next_handle(&self) -> String {
@@ -494,11 +489,6 @@ impl IpythonJobRegistry {
 
     pub fn take_notices(&self) -> Vec<JobNotice> {
         std::mem::take(&mut self.state.lock().expect("registry state lock").notices)
-    }
-
-    pub fn withdraw_notice(&self, handle: &str) {
-        let mut state = self.state.lock().expect("registry state lock");
-        state.notices.retain(|notice| notice.handle != handle);
     }
 
     /// Kill one job: cancel the token, kill its child kernel and abort its task.

@@ -9,8 +9,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use uh_types::ai::Tool;
-
 /// How the runtime may schedule calls of this tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,27 +112,6 @@ pub struct ToolDefinition {
     pub prepare_arguments: Option<PrepareArgumentsFn>,
     /// Executes the tool. The error message is the model-facing error text.
     pub execute: ExecuteFn,
-}
-
-impl ToolDefinition {
-    /// Built-in tool name used for replay in recorded sessions.
-    #[must_use]
-    pub fn replay_built_in_tool_name(&self) -> Option<&str> {
-        match self.name.as_str() {
-            "bash" | "edit" | "ipython" => Some(self.name.as_str()),
-            _ => None,
-        }
-    }
-
-    /// The wire `Tool` sent to providers (name, description, parameters).
-    #[must_use]
-    pub fn to_tool(&self) -> Tool {
-        Tool {
-            name: self.name.clone(),
-            description: self.description.clone(),
-            parameters: self.parameters.clone(),
-        }
-    }
 }
 
 /// An `AgentTool`: the execution-facing projection of a definition.

@@ -134,7 +134,6 @@ impl SessionManager {
             window: None,
             by_id: HashMap::new(),
             labels_by_id: HashMap::new(),
-            label_timestamps_by_id: HashMap::new(),
             leaf_id: None,
             unpersisted_leaf_id: None,
             persist_listeners: Vec::new(),
@@ -159,15 +158,6 @@ impl SessionManager {
     #[must_use]
     pub fn in_memory(cwd: &Path) -> Self {
         Self::new_with(cwd.to_path_buf(), cwd.to_path_buf(), None, false)
-    }
-
-    /// Create an in-memory (non-persisted) manager pinned to a session's
-    /// own directory: the daemon worker owns the durable file and mirrors
-    /// the entries, but the session's identity (its directory, the local
-    /// harness state's home) stays the session's own.
-    #[must_use]
-    pub fn in_memory_in_session_dir(cwd: &Path, session_dir: &Path) -> Self {
-        Self::new_with(cwd.to_path_buf(), session_dir.to_path_buf(), None, false)
     }
 
     /// Open an existing session file (repair + migrate), or a fresh one.
@@ -447,7 +437,6 @@ impl SessionManager {
         self.has_assistant_entry = false;
         self.by_id.clear();
         self.labels_by_id.clear();
-        self.label_timestamps_by_id.clear();
         self.leaf_id = None;
         self.unpersisted_leaf_id = None;
         self.flushed = false;

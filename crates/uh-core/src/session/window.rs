@@ -643,10 +643,6 @@ impl WindowedSessionStore {
             detached: false,
         }))
     }
-    /// Move the retained metadata rows out (same single-consumer contract).
-    pub fn take_metadata_entries(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.metadata_entries)
-    }
 
     /// Move the retained typed rows out for a one-copy adoption
     /// ([`super::manager::SessionManager::adopt_window`]): the manager owns

@@ -163,26 +163,6 @@ impl SettingsManager {
 
     // -- persisted setters --------------------------------------------------
 
-    /// `defaultProvider` setter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file cannot be written.
-    pub fn set_default_provider(&mut self, provider: String) -> Result<()> {
-        self.global.default_provider = Some(provider);
-        self.save_global()
-    }
-
-    /// `defaultModel` setter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file cannot be written.
-    pub fn set_default_model(&mut self, model: String) -> Result<()> {
-        self.global.default_model = Some(model);
-        self.save_global()
-    }
-
     /// `defaultModel` + `defaultProvider` setter (the model switch's
     /// combined write).
     ///
@@ -225,20 +205,6 @@ impl SettingsManager {
         self.save_global()
     }
 
-    /// TS `setRetryEnabled`: the auto-retry toggle the provider retry
-    /// policy reads (`retry.enabled`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file cannot be written.
-    pub fn set_retry_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.global
-            .retry
-            .get_or_insert_with(Default::default)
-            .enabled = Some(enabled);
-        self.save_global()
-    }
-
     /// TS `setCompactionEnabled`: the auto-compaction toggle
     /// (`compaction.enabled` in the global settings file). The connection
     /// state's `autoCompactionEnabled` is this value in TS, so a daemon
@@ -264,90 +230,6 @@ impl SettingsManager {
             .as_ref()
             .and_then(|compaction| compaction.enabled)
             .unwrap_or(true)
-    }
-
-    /// Replace one resource-path array (`skills`/`prompts`) in the
-    /// global settings file (TS `setSkillPaths` & friends).
-    pub fn set_global_resource_array(&mut self, field: &str, values: Vec<String>) {
-        let array: Vec<serde_json::Value> =
-            values.into_iter().map(serde_json::Value::String).collect();
-        match field {
-            "skills" => self.global.skills = Some(strings(&array)),
-            "prompts" => self.global.prompts = Some(strings(&array)),
-            _ => return,
-        }
-        self.persist_scope_field(
-            SettingsScope::Global,
-            field,
-            &serde_json::Value::Array(array),
-        );
-        self.merged = deep_merge(&self.global, &self.project);
-    }
-
-    /// Replace one resource-path array in the project settings file (TS
-    /// `setProjectSkillPaths` & friends).
-    pub fn set_project_resource_array(&mut self, field: &str, values: Vec<String>) {
-        let array: Vec<serde_json::Value> =
-            values.into_iter().map(serde_json::Value::String).collect();
-        match field {
-            "skills" => self.project.skills = Some(strings(&array)),
-            "prompts" => self.project.prompts = Some(strings(&array)),
-            _ => return,
-        }
-        self.persist_scope_field(
-            SettingsScope::Project,
-            field,
-            &serde_json::Value::Array(array),
-        );
-        self.merged = deep_merge(&self.global, &self.project);
-    }
-
-    /// Write one field into a scope's file, merging with the current on-disk
-    /// document so concurrently-added fields survive. Settings failures are
-    /// recorded as warnings, never thrown (the TS save contract).
-    fn persist_scope_field(
-        &mut self,
-        scope: SettingsScope,
-        field: &str,
-        value: &serde_json::Value,
-    ) {
-        let load_error = match scope {
-            SettingsScope::Global => self.global_load_error.clone(),
-            SettingsScope::Project => self.project_load_error.clone(),
-        };
-        if let Some(message) = load_error {
-            let label = match scope {
-                SettingsScope::Global => "Global",
-                SettingsScope::Project => "Project",
-            };
-            self.errors.push(SettingsError {
-                scope,
-                message: format!(
-                    "{label} settings not saved: settings file failed to parse: {message}"
-                ),
-            });
-            return;
-        }
-        let result = self.storage.with_lock(scope, &mut |current| {
-            let mut map: serde_json::Map<String, serde_json::Value> = current
-                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .and_then(|value| match value {
-                    serde_json::Value::Object(mut map) => {
-                        super::merge::migrate(&mut map);
-                        Some(map)
-                    }
-                    _ => None,
-                })
-                .unwrap_or_default();
-            map.insert(field.to_string(), value.clone());
-            serde_json::to_string_pretty(&serde_json::Value::Object(map)).ok()
-        });
-        if let Err(error) = result {
-            self.errors.push(SettingsError {
-                scope,
-                message: error.to_string(),
-            });
-        }
     }
 
     /// Set one value at `path` (`["compaction", "enabled"]`) in the global
@@ -769,13 +651,6 @@ fn remove_path(
             }
         }
     }
-}
-
-fn strings(array: &[serde_json::Value]) -> Vec<String> {
-    array
-        .iter()
-        .filter_map(|value| value.as_str().map(str::to_string))
-        .collect()
 }
 
 /// One loaded scope: the leniently-parsed settings, the migrated raw

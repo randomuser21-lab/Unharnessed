@@ -172,6 +172,7 @@ impl PendingMessageQueue {
         }
     }
 
+    #[cfg(test)]
     fn has_items(&self) -> bool {
         !self.batches.is_empty()
     }
@@ -192,6 +193,7 @@ impl PendingMessageQueue {
         self.batches.clear();
     }
 
+    #[cfg(test)]
     fn remove_where(&mut self, predicate: &dyn Fn(&AgentMessage) -> bool) -> Vec<AgentMessage> {
         let mut removed: Vec<AgentMessage> = Vec::new();
         let mut retained: Vec<Vec<AgentMessage>> = Vec::new();
@@ -1096,40 +1098,6 @@ impl Agent {
         self.clear_follow_up_queue();
     }
 
-    /// Remove queued messages matching a predicate (TS `removeQueuedMessages`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `steering_queue` or `follow_up_queue` mutex is poisoned
-    /// (another thread panicked while holding one of them).
-    pub fn remove_queued_messages(
-        &self,
-        predicate: impl Fn(&AgentMessage) -> bool,
-    ) -> Vec<AgentMessage> {
-        let mut removed = Vec::new();
-        {
-            let mut queue = self.inner.steering_queue.lock().unwrap();
-            removed.extend(queue.remove_where(&predicate));
-        }
-        {
-            let mut queue = self.inner.follow_up_queue.lock().unwrap();
-            removed.extend(queue.remove_where(&predicate));
-        }
-        removed
-    }
-
-    /// Whether any steering or follow-up messages are queued.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `steering_queue` or `follow_up_queue` mutex is poisoned
-    /// (another thread panicked while holding one of them).
-    #[must_use]
-    pub fn has_queued_messages(&self) -> bool {
-        self.inner.steering_queue.lock().unwrap().has_items()
-            || self.inner.follow_up_queue.lock().unwrap().has_items()
-    }
-
     /// The loop's provider stream function (the side-thread clone passes the
     /// same function to its own loop, TS `parent.streamFn`).
     #[must_use]
@@ -1330,18 +1298,6 @@ impl Agent {
         }
 
         self.inner.run_continuation().await
-    }
-
-    /// The loop's event sink for external embedding: forwards events through
-    /// this agent's listener processing (not part of the TS public API; the
-    /// TS class keeps this private).
-    #[must_use]
-    pub fn event_sink(self: &Arc<Self>) -> AgentEventSink {
-        let inner = Arc::clone(&self.inner);
-        Arc::new(move |event| {
-            let inner = Arc::clone(&inner);
-            Box::pin(async move { inner.process_events(event).await })
-        })
     }
 }
 
