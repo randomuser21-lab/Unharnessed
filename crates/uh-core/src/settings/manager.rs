@@ -434,7 +434,11 @@ impl SettingsManager {
                     crate::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY
                         .max_retry_delay_ms,
                 ),
-            max_delay_ms: crate::session_engine::provider_retry::UNBOUNDED_BACKOFF_MS,
+            max_delay_ms: crate::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY
+                .max_delay_ms,
+            max_total_retry_ms:
+                crate::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY
+                    .max_total_retry_ms,
         }
     }
 

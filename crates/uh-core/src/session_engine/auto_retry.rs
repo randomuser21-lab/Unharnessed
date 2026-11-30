@@ -100,6 +100,7 @@ where
     WF: Future<Output = bool>,
 {
     let mut retries_performed = 0u32;
+    let mut total_waited_ms = 0u64;
     loop {
         let message = attempt().await?;
         if message.stop_reason != StopReason::Error {
@@ -232,6 +233,19 @@ where
                 return Ok(message);
             }
         };
+        if policy.max_total_retry_ms > 0
+            && total_waited_ms.saturating_add(delay_ms) > policy.max_total_retry_ms
+        {
+            emit(AutoRetryEvent::End {
+                success: false,
+                attempt: retries_performed - 1,
+                final_error: Some(final_error_of(&message)),
+                restored_model: None,
+            })
+            .await?;
+            return Ok(message);
+        }
+        total_waited_ms = total_waited_ms.saturating_add(delay_ms);
         // The retry decision in the shared log: attempt, budget and the
         // delay the wait seam is about to observe.
         tracing::debug!(
@@ -239,6 +253,8 @@ where
             attempt = retries_performed,
             max_attempts = policy.max_retries,
             delay_ms,
+            status = provider_stream_failure_status(&message),
+            retry_after_ms = provider_stream_failure_retry_after_ms(&message),
             outcome = "retry",
         );
         emit(AutoRetryEvent::Start {
@@ -346,6 +362,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         }
     }
 
