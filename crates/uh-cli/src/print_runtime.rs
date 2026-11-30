@@ -1791,8 +1791,8 @@ mod tests {
             uh_types::ai::Model {
                 id: id.to_string(),
                 name: id.to_string(),
-                api: "anthropic-messages".to_string(),
-                provider: "anthropic".to_string(),
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
                 base_url: "https://x".to_string(),
                 reasoning: true,
                 thinking_level_map: None,

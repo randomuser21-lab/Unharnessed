@@ -725,12 +725,12 @@ mod tests {
     fn in_memory_loads_merges_and_saves() {
         let mut manager = SettingsManager::in_memory(&Settings::default());
         manager
-            .set_default_model_and_provider("prime-inference", "z-ai/glm-5.3")
+            .set_default_model_and_provider("openai", "gpt-4")
             .unwrap();
-        assert_eq!(manager.get_default_provider(), Some("prime-inference"));
-        assert_eq!(manager.get_default_model(), Some("z-ai/glm-5.3"));
+        assert_eq!(manager.get_default_provider(), Some("openai"));
+        assert_eq!(manager.get_default_model(), Some("gpt-4"));
         manager.reload().unwrap();
-        assert_eq!(manager.get_default_model(), Some("z-ai/glm-5.3"));
+        assert_eq!(manager.get_default_model(), Some("gpt-4"));
     }
 
     /// The steering default is "all" (every queued steer co-delivers as
@@ -826,7 +826,7 @@ mod tests {
             .unwrap();
         let mut manager = SettingsManager::from_storage(Arc::clone(&storage));
         let error = manager
-            .set_default_model_and_provider("prime-inference", "z-ai/glm-5.3")
+            .set_default_model_and_provider("openai", "gpt-4")
             .unwrap_err();
         assert!(
             error

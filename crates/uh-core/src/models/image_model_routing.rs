@@ -37,7 +37,7 @@ fn takes_image_input(model: &Model) -> bool {
 /// setting, and the alternatives so the user can act immediately.
 fn format_image_model_required_message(session_model_id: &str) -> String {
     format!(
-        "This turn attaches images, but the selected model ({session_model_id}) does not accept image input.\n\nPick one:\n- Switch the session model to an image-capable one with /model, or\n- Set imageModel in settings.json to an image-capable model (\"provider/model-id\" or a bare id), e.g. \"anthropic/claude-sonnet-4-5\"\n\nThen resend the message. Without it the request would silently drop the images."
+        "This turn attaches images, but the selected model ({session_model_id}) does not accept image input.\n\nPick one:\n- Switch the session model to an image-capable one with /model, or\n- Set imageModel in settings.json to an image-capable model (\"provider/model-id\" or a bare id), e.g. \"openai/gpt-5.4\"\n\nThen resend the message. Without it the request would silently drop the images."
     )
 }
 
@@ -121,8 +121,8 @@ mod tests {
         Model {
             id: id.to_string(),
             name: id.to_string(),
-            api: "anthropic-messages".to_string(),
-            provider: "anthropic".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
             base_url: "https://x".to_string(),
             reasoning: true,
             thinking_level_map: None,
@@ -167,12 +167,12 @@ mod tests {
     // blocked images stay on the session model; refusals name the setting.
     #[test]
     fn routes_image_turns_to_image_model() {
-        let session = model("claude-opus-4-7-text-only", false);
-        let image_model = model("claude-haiku-4-5", true);
+        let session = model("gpt-5.4-text-only", false);
+        let image_model = model("gpt-5.4-mini", true);
         let available = vec![session.clone(), image_model];
-        let inputs = inputs(&session, Some("claude-haiku-4-5"), &available, false);
+        let inputs = inputs(&session, Some("gpt-5.4-mini"), &available, false);
         let resolved = resolve_image_model_override(&inputs).unwrap().unwrap();
-        assert_eq!(resolved.model.id, "claude-haiku-4-5");
+        assert_eq!(resolved.model.id, "gpt-5.4-mini");
         // Thinking level and tier clamp to what the routed model supports.
         assert_eq!(resolved.thinking_level, ModelThinkingLevel::High);
         assert_eq!(resolved.service_tier, Some(ServiceTier::Default));
@@ -180,23 +180,23 @@ mod tests {
 
     #[test]
     fn vision_session_model_serves_image_turns() {
-        let session = model("claude-opus-4-7", true);
+        let session = model("gpt-5.4", true);
         let available = vec![session.clone()];
-        let inputs = inputs(&session, Some("claude-opus-4-7"), &available, false);
+        let inputs = inputs(&session, Some("gpt-5.4"), &available, false);
         assert_eq!(resolve_image_model_override(&inputs).unwrap(), None);
     }
 
     #[test]
     fn blocked_images_stay_on_the_session_model() {
-        let session = model("claude-opus-4-7-text-only", false);
+        let session = model("gpt-5.4-text-only", false);
         let available = vec![session.clone()];
-        let inputs = inputs(&session, Some("claude-haiku-4-5"), &available, true);
+        let inputs = inputs(&session, Some("gpt-5.4-mini"), &available, true);
         assert_eq!(resolve_image_model_override(&inputs).unwrap(), None);
     }
 
     #[test]
     fn refuses_without_image_model() {
-        let session = model("claude-opus-4-7-text-only", false);
+        let session = model("gpt-5.4-text-only", false);
         let available = vec![session.clone()];
         let inputs = inputs(&session, None, &available, false);
         let error = resolve_image_model_override(&inputs).unwrap_err();
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn refuses_unusable_reference() {
-        let session = model("claude-opus-4-7-text-only", false);
+        let session = model("gpt-5.4-text-only", false);
         let available = vec![session.clone()];
         let inputs = inputs(&session, Some("openai/gpt-5.4"), &available, false);
         let error = resolve_image_model_override(&inputs).unwrap_err();
@@ -215,36 +215,32 @@ mod tests {
 
     #[test]
     fn refuses_text_only_image_model() {
-        let session = model("claude-opus-4-7-text-only", false);
-        let backup = model("deepseek-v4-pro", false);
+        let session = model("gpt-5.4-text-only", false);
+        let backup = model("gpt-5.4-mini", false);
         let available = vec![session.clone(), backup];
-        let inputs = inputs(
-            &session,
-            Some("deepseek/deepseek-v4-pro"),
-            &available,
-            false,
-        );
+        let inputs = inputs(&session, Some("openai/gpt-5.4-mini"), &available, false);
         let error = resolve_image_model_override(&inputs).unwrap_err();
         assert!(error.contains("could not be resolved"), "{error}");
     }
 
     #[test]
     fn refuses_unauthenticated_image_model() {
-        let session = model("claude-opus-4-7-text-only", false);
-        let image_model = model("claude-haiku-4-5", true);
+        let session = model("gpt-5.4-text-only", false);
+        let image_model = model("gpt-5.4-mini", true);
         let available = vec![session.clone(), image_model];
-        let mut inputs = inputs(&session, Some("claude-haiku-4-5"), &available, false);
-        inputs.has_configured_auth = &|model| model.id != "claude-haiku-4-5";
+        let mut inputs = inputs(&session, Some("gpt-5.4-mini"), &available, false);
+        inputs.has_configured_auth = &|model| model.id != "gpt-5.4-mini";
         let error = resolve_image_model_override(&inputs).unwrap_err();
         assert!(error.contains("could not be resolved"), "{error}");
     }
 
     #[test]
     fn priority_tier_kept_on_fast_mode_models() {
-        let session = model("claude-opus-4-7-text-only", false);
-        let mut image_model = model("gpt-5.4", true);
-        image_model.provider = "openai".to_string();
-        image_model.api = "openai-responses".to_string();
+        let session = model("gpt-5.4-text-only", false);
+        let image_model = Model {
+            api: "openai-responses".to_string(),
+            ..model("gpt-5.4", true)
+        };
         let available = vec![session.clone(), image_model];
         let inputs = inputs(&session, Some("openai/gpt-5.4"), &available, false);
         let resolved = resolve_image_model_override(&inputs).unwrap().unwrap();

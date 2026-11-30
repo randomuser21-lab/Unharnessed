@@ -54,8 +54,3 @@ pub use utils::stream_failure::{
     classify_stream_failure, format_stream_failure_message, stream_failure_from_stop_reason,
     ProviderError, StreamFailureError, StreamFailureInfo, StreamFailureKind,
 };
-mod cache_pricing;
-pub use cache_pricing::{
-    get_anthropic_cache_costs, get_anthropic_cache_write_cost,
-    has_standard_anthropic_cache_pricing, AnthropicCacheCreationUsage,
-};

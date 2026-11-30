@@ -75,8 +75,8 @@ mod tests {
         assert!(
             find_session_model_with_readiness_wait(
                 &mut registry,
-                "prime-inference",
-                "z-ai/glm-5.3",
+                "deepseek",
+                "deepseek-v4-flash",
                 0
             )
             .await

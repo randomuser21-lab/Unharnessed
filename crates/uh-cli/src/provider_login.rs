@@ -18,42 +18,23 @@ use uh_core::models::ModelRegistry;
 /// TS `BUILT_IN_PROVIDER_DISPLAY_NAMES` (provider id -> display name):
 /// a known display name marks an API-key login provider.
 const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
-    ("anthropic", "Anthropic"),
-    ("amazon-bedrock", "Amazon Bedrock"),
-    ("azure-openai-responses", "Azure OpenAI Responses"),
     ("cerebras", "Cerebras"),
     ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
-    ("cloudflare-workers-ai", "Cloudflare Workers AI"),
     ("deepseek", "DeepSeek"),
     ("fireworks", "Fireworks"),
-    ("google", "Google Gemini"),
-    ("google-vertex", "Google Vertex AI"),
     ("groq", "Groq"),
     ("huggingface", "Hugging Face"),
-    ("kimi-coding", "Kimi For Coding"),
-    ("mistral", "Mistral"),
     ("minimax", "MiniMax"),
-    ("minimax-cn", "MiniMax (China)"),
-    ("moonshotai", "Moonshot AI"),
-    ("moonshotai-cn", "Moonshot AI (China)"),
+    ("moonshot", "Moonshot AI"),
     ("opencode", "OpenCode Zen"),
-    ("opencode-go", "OpenCode Go"),
     ("openai", "OpenAI"),
-    ("openrouter", "OpenRouter"),
-    ("prime-inference", "Prime Inference"),
+    ("openai-compatible", "OpenAI-Compatible"),
+    ("ovh-proxy", "OVH Proxy"),
+    ("serper", "Serper"),
+    ("together", "Together"),
     ("vercel-ai-gateway", "Vercel AI Gateway"),
     ("xai", "xAI (Grok)"),
     ("zai", "ZAI"),
-    ("xiaomi", "Xiaomi MiMo"),
-    ("xiaomi-token-plan-cn", "Xiaomi MiMo Token Plan (China)"),
-    (
-        "xiaomi-token-plan-ams",
-        "Xiaomi MiMo Token Plan (Amsterdam)",
-    ),
-    (
-        "xiaomi-token-plan-sgp",
-        "Xiaomi MiMo Token Plan (Singapore)",
-    ),
 ];
 
 /// The display name of a provider id (the TS map, else the id itself).
@@ -151,7 +132,6 @@ fn api_key_source_label(source: AuthSource, label: Option<&str>) -> String {
         AuthSource::Environment => {
             format!("env: {}", label.unwrap_or("API key"))
         }
-        AuthSource::PrimeCli => label.unwrap_or("Prime CLI").to_string(),
         AuthSource::Runtime => "runtime API key".to_string(),
         AuthSource::Fallback => "custom API key".to_string(),
         AuthSource::ModelsJsonKey => "key in models.json".to_string(),
@@ -417,13 +397,7 @@ fn login_blocking(
         ));
     };
     let mut auth = uh_core::auth::AuthStorage::create(agent_dir);
-    auth.set(
-        &provider_row.id,
-        AuthCredential::ApiKey {
-            key: api_key,
-            prime_team: None,
-        },
-    );
+    auth.set(&provider_row.id, AuthCredential::ApiKey { key: api_key });
     if let Some(error) = auth.drain_errors().pop() {
         tracing::error!(
             target: "harness.cli",

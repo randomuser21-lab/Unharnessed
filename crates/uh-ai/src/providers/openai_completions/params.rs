@@ -365,16 +365,15 @@ mod tests {
     use crate::models_generated;
     use crate::types::{Message, StreamOptions, UserMessage, UserMessageContent};
 
-    /// Port of the TS #2497 pin: the provider layer owns no Prime
-    /// Inference team lookup — a prime-inference request with
-    /// `PRIME_TEAM_ID` set and no caller header carries no
-    /// `X-Prime-Team-ID` (the auth storage is the single owner of the
-    /// team header).
+    /// Port of the TS #2497 pin: the provider layer owns no team
+    /// lookup — a request with a team id set and no caller header
+    /// carries no team header (the auth storage is the single owner of
+    /// the team header).
     #[test]
     fn prime_inference_adds_no_team_header_the_caller_did_not_pass() {
         std::env::set_var("PRIME_TEAM_ID", "cli-profile-team");
-        let model = models_generated::get_model("prime-inference", "z-ai/glm-5.3")
-            .expect("the catalog carries a prime-inference model");
+        let model = models_generated::get_model("openai", "gpt-4")
+            .expect("the catalog carries an openai model");
         let compat = crate::providers::openai_completions::get_compat(model);
         let headers = build_headers(model, "k", None, None, &compat, None);
         std::env::remove_var("PRIME_TEAM_ID");
@@ -474,35 +473,20 @@ mod tests {
     }
 
     /// TS #2144: the completions path forwards `service_tier` for `OpenAI`
-    /// and `OpenRouter` only — other OpenAI-compatible gateways may reject
-    /// unknown fields, and Prime Inference tolerates but ignores the field.
+    /// only — other OpenAI-compatible gateways may reject unknown fields.
     #[test]
-    fn forwards_service_tier_for_openai_and_openrouter_only() {
+    fn forwards_service_tier_for_openai() {
         use crate::types::ServiceTier;
-        for (provider, model_id) in [
-            ("openai", "gpt-4"),
-            ("openrouter", "~anthropic/claude-fable-latest"),
-        ] {
-            let params = tiered_params(provider, model_id, Some(ServiceTier::Priority));
-            assert_eq!(
-                params.get("service_tier"),
-                Some(&json!("priority")),
-                "{provider}/{model_id}: the requested tier must reach the request"
-            );
-            let unset = tiered_params(provider, model_id, None);
-            assert!(
-                !unset.contains_key("service_tier"),
-                "{provider}/{model_id}: no tier requested means no field"
-            );
-        }
-        let gateway = tiered_params(
-            "prime-inference",
-            "anthropic/claude-fable-5",
-            Some(ServiceTier::Priority),
+        let params = tiered_params("openai", "gpt-4", Some(ServiceTier::Priority));
+        assert_eq!(
+            params.get("service_tier"),
+            Some(&json!("priority")),
+            "the requested tier must reach the request"
         );
+        let unset = tiered_params("openai", "gpt-4", None);
         assert!(
-            !gateway.contains_key("service_tier"),
-            "gateways never receive the field"
+            !unset.contains_key("service_tier"),
+            "no tier requested means no field"
         );
     }
 
@@ -531,9 +515,17 @@ mod tests {
     fn sends_only_the_declared_reasoning_parameters_for_live_rebuilt_routes() {
         // Effort-declared route (the glm-5.3 shape): reasoning_effort with
         // the declared levels, no reasoning object, no enable_thinking.
-        let mut effort_model = models_generated::get_model("prime-inference", "z-ai/glm-5.3")
+        let mut effort_model = models_generated::get_model("openai", "gpt-4")
             .expect("compiled template")
             .clone();
+        effort_model.thinking_level_map = Some(
+            [(
+                crate::types::ModelThinkingLevel::High,
+                Some("high".to_string()),
+            )]
+            .into_iter()
+            .collect(),
+        );
         effort_model.compat = Some(crate::types::ModelCompat::from_kind(
             crate::types::CompatKind::OpenAiCompletions(Box::new(
                 crate::types::OpenAiCompletionsCompat {
@@ -542,7 +534,7 @@ mod tests {
                 },
             )),
         ));
-        for level in [ModelThinkingLevel::High, ModelThinkingLevel::Medium] {
+        for level in [ModelThinkingLevel::High] {
             let params = reasoning_params_for(&effort_model, level);
             for key in ["enable_thinking", "chat_template_kwargs", "reasoning"] {
                 assert!(
@@ -589,19 +581,17 @@ mod tests {
     }
 
     /// The compiled fallback catalog is conservative (TS #2519: the live
-    /// catalog owns the reasoning declarations): offline, a Prime
-    /// Inference route declares neither the effort selector nor a thinking
-    /// format, so a reasoning request sends no reasoning parameter at all
-    /// — and `enable_thinking` still never reaches the route.
+    /// catalog owns the reasoning declarations): offline, a route declares
+    /// neither the effort selector nor a thinking format, so a reasoning
+    /// request sends no reasoning parameter at all — and
+    /// `enable_thinking` still never reaches the route.
     #[test]
-    fn compiled_fallback_prime_inference_routes_send_no_reasoning_parameters() {
+    fn compiled_fallback_routes_send_no_reasoning_parameters() {
         for (model_id, level) in [
-            ("z-ai/glm-5.3", ModelThinkingLevel::High),
-            ("z-ai/glm-5.3", ModelThinkingLevel::Medium),
-            ("z-ai/glm-4.7", ModelThinkingLevel::High),
-            ("z-ai/glm-4.7", ModelThinkingLevel::Off),
+            ("gpt-4", ModelThinkingLevel::High),
+            ("gpt-4", ModelThinkingLevel::Medium),
         ] {
-            let params = compiled_params("prime-inference", model_id, level);
+            let params = compiled_params("openai", model_id, level);
             for key in [
                 "enable_thinking",
                 "chat_template_kwargs",
@@ -622,29 +612,5 @@ mod tests {
     fn keeps_the_zai_thinking_toggle_on_direct_zai_routes() {
         let params = compiled_params("zai", "glm-4.7", ModelThinkingLevel::High);
         assert_eq!(params.get("enable_thinking"), Some(&json!(true)));
-    }
-
-    /// A `reasoning: false` model whose map addresses levels (the live
-    /// catalog's `gpt-5.3-chat-latest` / `openai/gpt-5.2-chat` shape) is
-    /// thinking-capable: the requested level clamps through the map and
-    /// the request carries the mapped reasoning parameter. The flag alone
-    /// must not veto a route that declares addressable levels.
-    #[test]
-    fn a_map_addressable_model_sends_reasoning_without_the_flag() {
-        let model = serde_json::from_value::<Model>(json!({
-            "id": "openai/gpt-5.2-chat", "name": "GPT-5.2 Chat",
-            "api": "openai-completions", "provider": "openrouter",
-            "baseUrl": "https://openrouter.ai/api/v1", "reasoning": false,
-            "thinkingLevelMap": { "off": null, "xhigh": "xhigh" }, "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 128_000, "maxTokens": 4_096
-        }))
-        .unwrap();
-        // An unlisted level sends its wire name (the implicit default).
-        let params = reasoning_params_for(&model, ModelThinkingLevel::High);
-        assert_eq!(params.get("reasoning"), Some(&json!({ "effort": "high" })));
-        // The clamped ladder stops at the map's addressable top.
-        let params = reasoning_params_for(&model, ModelThinkingLevel::Max);
-        assert_eq!(params.get("reasoning"), Some(&json!({ "effort": "xhigh" })));
     }
 }

@@ -24,7 +24,7 @@ fn stream_delta_benchmark() {
         let (writer, mut reader) = create_assistant_message_event_stream();
         let started = Instant::now();
         for _ in 0..count {
-            handle_chunk(&chunk, &model, None, &mut state, &writer);
+            handle_chunk(&chunk, &model, &mut state, &writer);
             let waker = futures::task::noop_waker_ref();
             let mut cx = std::task::Context::from_waker(waker);
             while let std::task::Poll::Ready(Some(_)) = reader.poll_next_event(&mut cx) {}
@@ -61,7 +61,7 @@ fn stream_event_snapshots() {
         json!({"choices":[{"delta":{"content":" world","tool_calls":[{"index":0,"function":{"arguments":"1}"}}],"reasoning_details":[{"index":0,"type":"reasoning.encrypted","id":"call-1","data":"secret"}]}}]}),
         json!({"choices":[{"finish_reason":"stop","delta":{}}]}),
     ] {
-        handle_chunk(&chunk, &model, None, &mut state, &writer);
+        handle_chunk(&chunk, &model, &mut state, &writer);
     }
     finish_blocks(&mut state, &writer);
     let mut snapshots = Vec::new();
@@ -105,7 +105,6 @@ fn reasoning_details_merge_by_index() {
         handle_chunk(
             &json!({"choices":[{"delta":{"reasoning_details": details}}]}),
             &model,
-            None,
             &mut state,
             &writer,
         );

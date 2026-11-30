@@ -1,4 +1,4 @@
-//! Auth credential types (auth-storage.ts + prime-inference-auth.ts).
+//! Auth credential types (auth-storage.ts).
 
 use serde::{Deserialize, Serialize};
 
@@ -11,25 +11,10 @@ pub const SERPER_CREDENTIAL_ID: &str = "serper";
 pub const SERPER_CREDENTIAL_NAME: &str = "Serper (web search)";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyPrimeTeam {
-    pub team_id: String,
-    pub name: String,
-    pub slug: Option<String>,
-    pub role: Option<String>,
-    pub created_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthCredential {
     #[serde(rename = "api_key")]
-    ApiKey {
-        key: String,
-        // Legacy auth.json field, kept as dead wire data only.
-        #[serde(rename = "primeTeam", default, skip_serializing_if = "Option::is_none")]
-        prime_team: Option<LegacyPrimeTeam>,
-    },
+    ApiKey { key: String },
     /// A pasted MCP static token (the inline paste flow for
     /// `requires-setup` token services): the literal bearer value plus the
     /// endpoint it is bound to. No expiry — usable until removed or replaced.
@@ -45,17 +30,14 @@ pub enum AuthCredential {
         access: String,
         refresh: Option<String>,
         expires: i64,
-        /// The `ChatGPT` account the Codex Subscription token carries
-        /// (TS stores the codex login's `accountId` next to the
-        /// credentials; the request path re-extracts it from the token,
-        /// like TS). For a Google Antigravity login, the Cloud Code
-        /// Assist project its requests name.
+        /// The account identifier an OAuth login carries (TS stores the
+        /// login's `accountId` next to the credentials; the request path
+        /// re-extracts it from the token, like TS).
         #[serde(rename = "accountId", default, skip_serializing_if = "Option::is_none")]
         account_id: Option<String>,
-        /// The GitHub Enterprise domain the Copilot login ran against (TS
-        /// stores the copilot login's `enterpriseUrl` next to the
-        /// credentials; the refresh and the model base URL resolve through
-        /// it).
+        /// The enterprise domain an OAuth login ran against (TS stores the
+        /// login's `enterpriseUrl` next to the credentials; the refresh and
+        /// the model base URL resolve through it).
         #[serde(
             rename = "enterpriseUrl",
             default,
@@ -139,7 +121,6 @@ pub enum AuthSource {
     Stored,
     Runtime,
     Environment,
-    PrimeCli,
     Fallback,
     ModelsJsonKey,
     ModelsJsonCommand,
@@ -179,8 +160,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(oauth, AuthCredential::Oauth { .. }));
-        // The codex subscription login stores its `accountId` (the TS
-        // auth.json shape) and the field round-trips.
+        // An OAuth login's `accountId` (the TS auth.json shape) round-trips.
         let codex: AuthCredential = serde_json::from_value(serde_json::json!({
             "type": "oauth", "access": "a", "refresh": "r", "expires": 123,
             "accountId": "acct-1"

@@ -100,7 +100,7 @@ pub type ProviderAuthFuture =
 /// above this crate).
 pub trait ProviderAuthCommands: Send + Sync {
     /// TS `getLoginProviderOptions`: the provider rows sorted TS-style
-    /// (configured first, prime-inference first among them, oauth before
+    /// (configured first, oauth before
     /// api key, then by name).
     fn login_options(&self) -> ProviderRowsFuture;
     /// TS `getLogoutProviderOptions`: one row per stored credential,

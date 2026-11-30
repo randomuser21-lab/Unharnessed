@@ -31,13 +31,6 @@ const OPENAI_COMPLETIONS_KEYS: &[&str] = &[
     "supportsLongCacheRetention",
 ];
 
-const OPENAI_RESPONSES_KEYS: &[&str] = &["sendSessionIdHeader", "supportsLongCacheRetention"];
-
-const ANTHROPIC_MESSAGES_KEYS: &[&str] = &[
-    "supportsEagerToolInputStreaming",
-    "supportsLongCacheRetention",
-];
-
 const THINKING_FORMATS: &[&str] = &[
     "openai",
     "openrouter",
@@ -53,38 +46,20 @@ const THINKING_FORMATS: &[&str] = &[
 /// reject every compat object: catalog data can only select among transports
 /// the client knows, and unknown compat surfaces are exactly that.
 ///
-/// # Panics
-///
-/// Never panics: the key-table `expect` is unreachable because the preceding
-/// `keys.is_none()` guard returns `false` before reaching it.
 #[must_use]
 pub fn is_model_compat(api: &str, compat: Option<&serde_json::Map<String, Value>>) -> bool {
     let Some(compat) = compat else {
         return true;
     };
-    let keys = match api {
-        "openai-completions" => Some(OPENAI_COMPLETIONS_KEYS),
-        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
-            Some(OPENAI_RESPONSES_KEYS)
-        }
-        "anthropic-messages" => Some(ANTHROPIC_MESSAGES_KEYS),
-        _ => None,
-    };
-    if keys.is_none() {
+    if api != "openai-completions" {
         return false;
     }
-    let keys = keys.expect("checked");
+    let keys = OPENAI_COMPLETIONS_KEYS;
     compat.keys().all(|key| keys.contains(&key.as_str()))
-        && compat
-            .iter()
-            .all(|(key, value)| field_valid(api, key, value))
+        && compat.iter().all(|(key, value)| field_valid(key, value))
 }
 
-fn field_valid(api: &str, key: &str, value: &Value) -> bool {
-    if api != "openai-completions" {
-        // Responses/anthropic compat: every declared key is a boolean.
-        return value.is_boolean();
-    }
+fn field_valid(key: &str, value: &Value) -> bool {
     match key {
         "maxTokensField" => matches!(value.as_str(), Some("max_completion_tokens" | "max_tokens")),
         "thinkingFormat" => THINKING_FORMATS.contains(&value.as_str().unwrap_or_default()),
@@ -215,38 +190,6 @@ mod tests {
         assert!(is_model_compat(
             "openai-completions",
             Some(&compat(json!({"maxTokensField": "max_completion_tokens"})))
-        ));
-    }
-
-    #[test]
-    fn responses_compat_shape() {
-        assert!(is_model_compat(
-            "openai-responses",
-            Some(&compat(json!({"sendSessionIdHeader": true})))
-        ));
-        assert!(is_model_compat(
-            "azure-openai-responses",
-            Some(&compat(json!({"supportsLongCacheRetention": false})))
-        ));
-        assert!(!is_model_compat(
-            "openai-responses",
-            Some(&compat(json!({"supportsStore": true})))
-        ));
-        assert!(!is_model_compat(
-            "openai-responses",
-            Some(&compat(json!({"sendSessionIdHeader": "no"})))
-        ));
-    }
-
-    #[test]
-    fn anthropic_compat_shape() {
-        assert!(is_model_compat(
-            "anthropic-messages",
-            Some(&compat(json!({"supportsEagerToolInputStreaming": true})))
-        ));
-        assert!(!is_model_compat(
-            "anthropic-messages",
-            Some(&compat(json!({"sendSessionIdHeader": true})))
         ));
     }
 

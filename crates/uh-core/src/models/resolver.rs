@@ -3,28 +3,15 @@
 use uh_agent::types::ThinkingLevel;
 use uh_types::ai::Model;
 
-use super::prime_inference::is_private_prime_inference_model;
-
-pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
-
 /// Default model ids per provider (TS `defaultModelPerProvider`).
 pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
     Some(match provider {
-        "amazon-bedrock" => "us.anthropic.claude-opus-4-6-v1",
-        "anthropic" => "claude-opus-4-7",
-        "openai" | "azure-openai-responses" | "github-copilot" => "gpt-5.4",
-        "openai-codex" => "gpt-5.5",
-        "prime-inference" => PRIME_INFERENCE_DEFAULT_MODEL_ID,
-        "deepseek" => "deepseek-v4-pro",
-        "google" | "google-vertex" => "gemini-3.1-pro-preview",
-        "google-antigravity" => "gemini-3.8-flash-low",
-        "openrouter" => "moonshotai/kimi-k2.6",
+        "openai" => "gpt-5.4",
         "vercel-ai-gateway" => "zai/glm-5.1",
         "xai" => "grok-4.20-0309-reasoning",
         "groq" => "openai/gpt-oss-120b",
         "cerebras" => "gpt-oss-120b",
         "zai" => "glm-5.3",
-        "mistral" => "devstral-medium-latest",
         "minimax" | "minimax-cn" => "MiniMax-M2.7",
         "moonshotai" | "moonshotai-cn" | "opencode" | "opencode-go" => "kimi-k2.6",
         "huggingface" => "moonshotai/Kimi-K2.6",
@@ -168,51 +155,20 @@ pub fn build_fallback_model(
     if provider_models.is_empty() {
         return None;
     }
-    // Private ids must inherit a private-route template.
-    let template = if is_private_prime_inference_model(&Model {
-        id: model_id.to_string(),
-        provider: provider.to_string(),
-        ..wire_skeleton()
-    }) {
-        provider_models.iter().copied().find(|model| {
-            is_private_prime_inference_model(&Model {
-                id: model.id.clone(),
-                provider: model.provider.clone(),
-                ..wire_skeleton()
-            })
-        })?
-    } else {
-        // Derive the template from the resolved catalog, not from the
-        // compiled id alone: a provider missing from the table (or whose
-        // compiled id was renamed upstream) still has catalog carriers.
-        catalog_default_model(provider, available_models)?
-    };
+    // Derive the template from the resolved catalog, not from the
+    // compiled id alone: a provider missing from the table (or whose
+    // compiled id was renamed upstream) still has catalog carriers.
+    let template = catalog_default_model(provider, available_models)?;
     let mut model = template.clone();
     model.id = model_id.to_string();
     model.name = model_id.to_string();
     Some(model)
 }
 
-fn wire_skeleton() -> Model {
-    serde_json::from_value(serde_json::json!({
-        "id": "", "name": "", "api": "openai-completions", "provider": "",
-        "baseUrl": "", "reasoning": false, "input": [], "cost": {
-            "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0
-        },
-        "contextWindow": 0, "maxTokens": 0
-    }))
-    .expect("skeleton model serializes")
-}
-
-/// Preferred default: prime-inference glm-5.3 first, then the catalog-
-/// derived default of the first provider in catalog order.
+/// Preferred default: the catalog-derived default of the first provider in
+/// catalog order.
 #[must_use]
 pub fn find_preferred_default_model(available_models: &[Model]) -> Option<&Model> {
-    if let Some(model) = available_models.iter().find(|model| {
-        model.provider == "prime-inference" && model.id == PRIME_INFERENCE_DEFAULT_MODEL_ID
-    }) {
-        return Some(model);
-    }
     // Walk providers in catalog order, deriving each provider's default
     // from the catalog (featured entry, compiled id when present, else the
     // first entry) so the result is always a model the catalog carries.
@@ -639,7 +595,7 @@ pub struct InitialModelOptions<'a> {
 ///    first scoped model (skipped for a continued session)
 /// 3. The saved settings default, rebuilt from the provider template when the
 ///    saved id is missing from the catalog
-/// 4. The featured default (prime-inference glm-5.3, then per-provider ids)
+/// 4. The featured default (the first provider's catalog-derived default)
 /// 5. The first available model.
 #[must_use]
 pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
@@ -685,24 +641,14 @@ fn find_initial_model_inner(options: &InitialModelOptions<'_>) -> Option<Model> 
             return Some(found.clone());
         }
         // A saved id missing from this build's snapshot survives on the
-        // provider template — except private Prime Inference ids, whose
-        // template route is authorized per team.
-        if !is_private_prime_inference_reference(provider, id) {
-            if let Some(rebuilt) = build_fallback_model(provider, id, options.available_models) {
-                return Some(rebuilt);
-            }
+        // provider template.
+        if let Some(rebuilt) = build_fallback_model(provider, id, options.available_models) {
+            return Some(rebuilt);
         }
     }
     find_preferred_default_model(options.available_models)
         .cloned()
         .or_else(|| options.available_models.first().cloned())
-}
-
-/// The private-model predicate without a full `Model` value (TS
-/// `isPrivatePrimeInferenceModel({ provider, id })`).
-fn is_private_prime_inference_reference(provider: &str, model_id: &str) -> bool {
-    provider == "prime-inference"
-        && super::prime_inference::is_private_prime_inference_model_id(model_id)
 }
 
 #[cfg(test)]
@@ -724,7 +670,7 @@ mod tests {
         vec![
             model("anthropic", "claude-sonnet-4-5", "Sonnet"),
             model("anthropic", "claude-sonnet-4-5-20250929", "Sonnet dated"),
-            model("prime-inference", "z-ai/glm-5.3", "GLM"),
+            model("zai", "glm-5.3", "GLM"),
             model("openrouter", "openai/gpt-4o", "GPT-4o"),
         ]
     }
@@ -732,38 +678,38 @@ mod tests {
     #[test]
     fn failover_candidates_order_by_catalog_after_current() {
         let mut catalog = catalog();
-        catalog.push(model("zai", "z-ai/glm-5.3", "GLM via zai"));
-        catalog.push(model("openrouter", "z-ai/glm-5.3", "GLM via openrouter"));
-        // The prime-inference entry (provider at catalog position 2)
-        // fails over to the providers after it in catalog order
-        // (openrouter's provider first appears at position 3, zai at 4).
-        let current = model("prime-inference", "z-ai/glm-5.3", "GLM");
+        catalog.push(model("deepseek", "glm-5.3", "GLM via deepseek"));
+        catalog.push(model("openrouter", "glm-5.3", "GLM via openrouter"));
+        // The zai entry (provider at catalog position 2) fails over to the
+        // providers after it in catalog order (openrouter's provider first
+        // appears at position 3, deepseek at 4).
+        let current = model("zai", "glm-5.3", "GLM");
         let candidates = failover_candidates(&current, &catalog);
         assert_eq!(
             candidates
                 .iter()
                 .map(|model| model.provider.as_str())
                 .collect::<Vec<_>>(),
-            vec!["openrouter", "zai"]
+            vec!["openrouter", "deepseek"]
         );
         // A later provider wraps to the front of the catalog.
-        let current = model("openrouter", "z-ai/glm-5.3", "GLM");
+        let current = model("openrouter", "glm-5.3", "GLM");
         let candidates = failover_candidates(&current, &catalog);
         assert_eq!(
             candidates
                 .iter()
                 .map(|model| model.provider.as_str())
                 .collect::<Vec<_>>(),
-            vec!["zai", "prime-inference"]
+            vec!["deepseek", "zai"]
         );
         // No other provider serves the model: no candidates, no failover.
         let current = model("anthropic", "claude-sonnet-4-5", "Sonnet");
         assert!(failover_candidates(&current, &catalog).is_empty());
         // The current provider itself is never a candidate, even when the
         // catalog carries a second entry for it.
-        let current = model("zai", "z-ai/glm-5.3", "GLM");
+        let current = model("deepseek", "glm-5.3", "GLM");
         let candidates = failover_candidates(&current, &catalog);
-        assert!(candidates.iter().all(|model| model.provider != "zai"));
+        assert!(candidates.iter().all(|model| model.provider != "deepseek"));
     }
 
     #[test]
@@ -784,7 +730,7 @@ mod tests {
     #[test]
     fn scoped_patterns_and_thinking_levels() {
         let catalog = catalog();
-        let patterns = vec!["claude-sonnet".to_string(), "z-ai/glm-5.3:high".to_string()];
+        let patterns = vec!["claude-sonnet".to_string(), "glm-5.3:high".to_string()];
         let scoped = resolve_model_scope_from_models(&patterns, &catalog);
         assert_eq!(scoped.len(), 2);
         assert_eq!(scoped[0].model.id, "claude-sonnet-4-5");
@@ -844,8 +790,8 @@ mod tests {
         catalog[1].featured = Some(true);
         catalog[1].cost.input = uh_types::JsNumber::from(7.0);
 
-        // The compiled id (claude-opus-4-7) is absent: the featured
-        // catalog entry is the provider default instead.
+        // The compiled id is absent: the featured catalog entry is the
+        // provider default instead.
         let preferred = find_preferred_default_model(&catalog).expect("preferred default");
         assert_eq!(preferred.id, "claude-future");
 
@@ -918,9 +864,8 @@ mod tests {
     }
 
     #[test]
-    fn initial_model_falls_back_to_featured_then_first_available() {
+    fn initial_model_falls_back_to_the_first_provider_default() {
         let catalog = catalog();
-        // The featured default (prime-inference glm-5.3) wins when present.
         let options = InitialModelOptions {
             cli_provider: None,
             cli_model: None,
@@ -931,20 +876,8 @@ mod tests {
             all_models: &catalog,
             available_models: &catalog,
         };
-        let model = find_initial_model(&options).expect("featured default resolves");
-        assert_eq!(model.provider, "prime-inference");
-        assert_eq!(model.id, "z-ai/glm-5.3");
-        // Without it, the first available model takes over.
-        let available: Vec<Model> = catalog
-            .iter()
-            .filter(|model| model.provider == "anthropic")
-            .cloned()
-            .collect();
-        let fallback = InitialModelOptions {
-            available_models: &available,
-            ..options
-        };
-        let model = find_initial_model(&fallback).expect("first available resolves");
+        // The first provider's catalog-derived default wins.
+        let model = find_initial_model(&options).expect("provider default resolves");
         assert_eq!(model.provider, "anthropic");
         assert_eq!(model.id, "claude-sonnet-4-5");
         // An empty available catalog resolves to nothing.
@@ -967,22 +900,22 @@ mod tests {
             cli_model: None,
             scoped_models: &scoped,
             is_continuing: false,
-            default_provider: Some("prime-inference"),
-            default_model_id: Some("z-ai/glm-5.3"),
+            default_provider: Some("zai"),
+            default_model_id: Some("glm-5.3"),
             all_models: &catalog,
             available_models: &catalog,
         };
         let model = find_initial_model(&options).expect("scoped model resolves");
-        assert_eq!(model.provider, "prime-inference");
+        assert_eq!(model.provider, "zai");
         // The saved default is in scope and wins over scoped order.
-        assert_eq!(model.id, "z-ai/glm-5.3");
+        assert_eq!(model.id, "glm-5.3");
         // A continued session skips the scope entirely.
         let continued = InitialModelOptions {
             is_continuing: true,
             ..options
         };
         let model = find_initial_model(&continued).expect("saved default resolves");
-        assert_eq!(model.provider, "prime-inference");
-        assert_eq!(model.id, "z-ai/glm-5.3");
+        assert_eq!(model.provider, "zai");
+        assert_eq!(model.id, "glm-5.3");
     }
 }
