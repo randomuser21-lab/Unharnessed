@@ -3,12 +3,15 @@
 //! columns aligned. Every glyph remembers the byte of the
 //! text it renders, so the streaming wave can time it.
 
+use std::collections::VecDeque;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::cell::python;
 use crate::line::Line;
 use crate::text::{glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{code, code_head, INK};
+use crate::view::LEAVES;
 
 /// A text still streaming, with the emphasis its last line left open closed
 /// (`**bold` reads bold at once instead of showing its asterisks), and
@@ -174,9 +177,120 @@ struct Page {
     table: Option<Table>,
 }
 
+/// How many pages are kept, and how many bytes of text they may hold between
+/// them: enough for the answer of a turn as it streams, and no more, so a long
+/// conversation cannot grow this without end.
+const KEPT_PAGES: usize = 32;
+const KEPT_BYTES: usize = 1 << 20;
+
+/// A page kept as it was rendered, with the text it came from.
+struct KeptPage {
+    text: String,
+    width: usize,
+    base: Ink,
+    lines: Vec<Line>,
+}
+
+/// The pages rendered lately. A turn's answer is laid out again at every frame
+/// while it streams, and between two frames it is the same text at the same
+/// width: those pages are kept, and the ones the newest pushes out are the
+/// oldest.
+#[derive(Default)]
+pub struct Pages {
+    kept: VecDeque<KeptPage>,
+    bytes: usize,
+    /// What the last page kept was drawn with, beside its own ink: the rows
+    /// under the message being changed are dimmed, and a page kept for them is
+    /// kept with that on.
+    leaves: usize,
+}
+
+impl Pages {
+    /// The pages kept are to be drawn with their last `leaves` rows dimmed, as
+    /// the turn they belong to draws them.
+    pub fn leave(&mut self, leaves: usize) {
+        if self.leaves == leaves {
+            return;
+        }
+        self.leaves = leaves;
+        for page in &mut self.kept {
+            let from = leaves.min(page.lines.len());
+            for line in &mut page.lines[from..] {
+                line.alpha *= LEAVES;
+            }
+        }
+    }
+
+    /// How many pages are kept, and how many bytes of text they hold.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> (usize, usize) {
+        (self.kept.len(), self.bytes)
+    }
+
+    /// Whether every page kept is shorter than `len` bytes of text.
+    #[cfg(test)]
+    pub(super) fn all_shorter_than(&self, len: usize) -> bool {
+        self.kept.iter().all(|page| page.text.len() < len)
+    }
+}
+
 /// `text` as rows of at most `width` cells, in `base` ink.
 #[must_use]
 pub fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
+    render_kept(text, width, base, None)
+}
+
+/// `render`, with the pages of `pages` looked in first and the new one kept
+/// there. A page is the same text at the same width in the same ink, so what
+/// comes back is what `render` would have given, to the glyph.
+#[must_use]
+pub fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Vec<Line> {
+    render_kept(text, width, base, Some(pages))
+}
+
+fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Vec<Line> {
+    let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
+    let taken = pages.as_deref_mut().and_then(|pages| {
+        let at = pages
+            .kept
+            .iter()
+            .position(|page| page.text == text && page.width == width && page.base == base)?;
+        pages.kept.remove(at)
+    });
+    // The page is let go of, so the one that comes back is held alone: the wave
+    // and the rest draw on it.
+    if let Some(page) = taken {
+        return page.lines;
+    }
+    let mut lines = laid_out(text, width, base);
+    let from = leaves.min(lines.len());
+    for line in &mut lines[from..] {
+        line.alpha *= LEAVES;
+    }
+    let Some(pages) = pages else {
+        return lines;
+    };
+    if text.len() > KEPT_BYTES {
+        return lines;
+    }
+    while pages.kept.len() >= KEPT_PAGES || pages.bytes + text.len() > KEPT_BYTES {
+        let Some(dropped) = pages.kept.pop_front() else {
+            break;
+        };
+        pages.bytes -= dropped.text.len();
+    }
+    pages.bytes += text.len();
+    pages.leaves = 0;
+    pages.kept.push_back(KeptPage {
+        text: text.to_string(),
+        width,
+        base,
+        lines: lines.clone(),
+    });
+    lines
+}
+
+fn laid_out(text: &str, width: usize, base: Ink) -> Vec<Line> {
     let mut page = Page {
         width,
         base,
@@ -518,6 +632,83 @@ mod tests {
         ] {
             assert_eq!(healed(streamed), shown, "{streamed:?}");
         }
+    }
+
+    // Listed before the code, how a kept page can be the wrong one: the same
+    // text twice at one width, the same text at another width, the same text in
+    // another ink, a page kept for rows that are dimmed and looked up for rows
+    // that are not, and more pages and bytes than are kept.
+    #[test]
+    fn a_kept_page_is_the_rendered_one() {
+        let mut pages = super::Pages::default();
+        for text in [
+            TABLE,
+            "# A heading\n\nwith **bold** and `code`\n",
+            "- one\n- two\n",
+        ] {
+            for wide in [60, 30, 12] {
+                for base in [Ink::text(), Ink::muted()] {
+                    let fresh = render(text, wide, base);
+                    let kept = super::kept(&mut pages, text, wide, base);
+                    assert_eq!(
+                        format!("{fresh:?}"),
+                        format!("{kept:?}"),
+                        "{text:?} at {wide}"
+                    );
+                    let again = super::kept(&mut pages, text, wide, base);
+                    assert_eq!(format!("{fresh:?}"), format!("{again:?}"), "again");
+                }
+            }
+        }
+        // The pages are bounded, and the newest are the ones kept.
+        for at in 0..200 {
+            let text = format!("answer number {at}, with a few words in it");
+            let fresh = render(&text, 40, Ink::text());
+            let kept = super::kept(&mut pages, &text, 40, Ink::text());
+            assert_eq!(format!("{fresh:?}"), format!("{kept:?}"), "{at}");
+        }
+        let (held, bytes) = pages.held();
+        assert!(
+            held <= 32 && bytes <= 1 << 20,
+            "{held} pages, {bytes} bytes"
+        );
+        // A text longer than the whole budget is rendered, and not kept.
+        let long = "word ".repeat(300_000);
+        let fresh = render(&long, 40, Ink::text());
+        let kept = super::kept(&mut pages, &long, 40, Ink::text());
+        assert_eq!(format!("{fresh:?}"), format!("{kept:?}"));
+        assert!(pages.all_shorter_than(long.len()));
+        // What the leaves do: the last rows of a page kept are dimmed, and a
+        // page looked up for rows that are not dimmed is not.
+        let plain = render(TABLE, 60, Ink::text());
+        let kept = super::kept(&mut pages, TABLE, 60, Ink::text());
+        assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
+        // A page of three rows: the last is dimmed, the two before it are not.
+        let three = "one\ntwo\nthree\n";
+        let plain = render(three, 40, Ink::text());
+        let kept = super::kept(&mut pages, three, 40, Ink::text());
+        assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
+        pages.leave(1);
+        let dimmed = super::kept(&mut pages, three, 40, Ink::text());
+        assert_eq!(dimmed.len(), plain.len());
+        for (at, line) in plain.iter().enumerate() {
+            // The rows after the first `leaves` are dimmed, whatever their own ink.
+            let want = if at < 1 {
+                line.alpha
+            } else {
+                line.alpha * super::LEAVES
+            };
+            assert!(
+                (dimmed[at].alpha - want).abs() < 1e-6,
+                "row {at}: {:?} against {:?}",
+                dimmed[at].alpha,
+                want
+            );
+        }
+        pages.leave(0);
+        let back = super::kept(&mut pages, three, 40, Ink::text());
+        let unkept = render(three, 40, Ink::text());
+        assert_eq!(format!("{unkept:?}"), format!("{back:?}"));
     }
 
     // Listed before the code, how a table can fail: a row runs past the

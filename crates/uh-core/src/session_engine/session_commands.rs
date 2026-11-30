@@ -233,10 +233,7 @@ async fn sync_live_context(engine: &SessionEngine) {
     };
     // The raw session messages (not the LLM view): custom rows keep their
     // wire identity in the live context, like TS's state push.
-    let loop_messages: Vec<uh_agent::types::AgentMessage> = rebuilt
-        .iter()
-        .filter_map(super::session_message_to_loop)
-        .collect();
+    let loop_messages = super::compaction_arms::rebuilt_loop_messages_typed(rebuilt);
     engine.session.agent().set_messages(loop_messages).await;
 }
 

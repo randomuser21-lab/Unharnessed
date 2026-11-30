@@ -5,9 +5,7 @@ pub use registry::{
     ModelRegistry, ProviderRequestConfig, ResolvedRequestAuth, SetModelSelectionError,
 };
 
-pub use catalog_chain::{
-    catalog_for, install_catalog, openrouter_signed_in, spawn_hourly_refresh, startup_refresh,
-};
+pub use catalog_chain::{catalog_for, openrouter_signed_in};
 /// The refresh triggers (`uh-models`' own enum — the daemon's picker-open
 /// and auth-change wiring selects it; uh-daemon's runtime surface goes
 /// through uh-core, so the trigger rides this re-export).

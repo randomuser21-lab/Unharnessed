@@ -477,10 +477,10 @@ async fn latest_assistant(agent: &uh_agent::agent::Agent) -> Option<AssistantMes
         .state()
         .await
         .messages
-        .into_iter()
+        .iter()
         .rev()
         .find_map(|message| match message {
-            AgentMessage::Standard(Message::Assistant(assistant)) => Some(assistant),
+            AgentMessage::Standard(Message::Assistant(assistant)) => Some(assistant.clone()),
             _ => None,
         })
 }

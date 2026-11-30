@@ -1458,6 +1458,22 @@ def _status_script(command: str, completion_a: str, completion_b: str) -> str:
     )
 
 
+# sysconfig.get_path("scripts") costs ~170us (it re-parses the installed
+# sysconfig data), and every bash() spawn paid it. Resolve it once, lazily,
+# and keep the cheap isdir() guard per call so a removed venv stops being
+# prepended to PATH.
+_scripts_dir_cache: str | None = None
+_scripts_dir_resolved = False
+
+
+def _scripts_dir() -> str | None:
+    global _scripts_dir_cache, _scripts_dir_resolved
+    if not _scripts_dir_resolved:
+        _scripts_dir_cache = sysconfig.get_path("scripts")
+        _scripts_dir_resolved = True
+    return _scripts_dir_cache
+
+
 def _child_env() -> dict[str, str]:
     """Environment for kernel-spawned shell commands.
 
@@ -1491,7 +1507,7 @@ def _child_env() -> dict[str, str]:
     # are not on the ambient PATH) and venv CLI tools are unreachable. Only the
     # scripts dir is prepended; an explicit per-command PATH assignment still
     # wins because it replaces the exported value for that command.
-    scripts = sysconfig.get_path("scripts")
+    scripts = _scripts_dir()
     if scripts and os.path.isdir(scripts):
         current = env.get("PATH", "")
         parts = current.split(os.pathsep) if current else []

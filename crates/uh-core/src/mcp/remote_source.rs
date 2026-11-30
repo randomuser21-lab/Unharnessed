@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -152,7 +152,7 @@ impl FileIdentity {
 /// makes a change to a historical file fail closed too.
 struct CachedCatalog {
     identities: Vec<Option<FileIdentity>>,
-    catalog: Option<PluginsCatalog>,
+    catalog: Option<Arc<PluginsCatalog>>,
 }
 
 fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CachedCatalog>> {
@@ -191,7 +191,12 @@ fn read_candidates_and_parse(candidates: &[PathBuf]) -> Option<PluginsCatalog> {
 /// resolves no catalog services and never surfaces the error into a
 /// session.
 pub fn remote_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
-    cache_plugins_snapshot(agent_dir).or_else(bundled_plugins_snapshot)
+    // The cross-crate seam (`RemoteCatalogSourceFn`) hands the catalog back
+    // by value; clone the resolved `Arc` once here, at the boundary, so the
+    // cache and bundled paths only ever clone an `Arc` internally.
+    cache_plugins_snapshot(agent_dir)
+        .or_else(bundled_plugins_snapshot)
+        .map(|catalog| (*catalog).clone())
 }
 
 /// The validated last-good disk cache: the primary path inside the agent
@@ -204,7 +209,7 @@ pub fn remote_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
 /// out-of-band change to any candidate) re-reads and replaces the slot,
 /// caching `None` when nothing validates so the bundled fallback still
 /// applies without a repeated parse.
-fn cache_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
+fn cache_plugins_snapshot(agent_dir: &Path) -> Option<Arc<PluginsCatalog>> {
     let candidates = cache_candidates(agent_dir);
     let primary = candidates[0].clone();
     let identities: Vec<Option<FileIdentity>> = candidates
@@ -218,7 +223,7 @@ fn cache_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
             return hit.catalog.clone();
         }
     }
-    let catalog = read_candidates_and_parse(&candidates);
+    let catalog = read_candidates_and_parse(&candidates).map(Arc::new);
     cache.insert(
         primary,
         CachedCatalog {
@@ -232,10 +237,18 @@ fn cache_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
 /// The packaged bundled snapshot (`UNHARNESSED_PACKAGE_DIR` override included): the
 /// build-time asset the packer ships beside the executable, read through
 /// the fetch lane's asset reader (same package-dir resolution).
-pub fn bundled_plugins_snapshot() -> Option<PluginsCatalog> {
-    let assets = uh_models::bundled::BundledAssets::at_package_root();
-    let raw = assets.read_mcp_services()?;
-    parse_plugins_catalog(raw.as_bytes()).ok()
+pub fn bundled_plugins_snapshot() -> Option<Arc<PluginsCatalog>> {
+    // Parse the packaged asset once per process and hand out cheap `Arc`
+    // clones: a cold call with no disk cache clones an `Arc` (~0.02 ms)
+    // instead of re-reading and re-parsing the whole catalog (~1.3-2.3 ms).
+    static BUNDLED: OnceLock<Option<Arc<PluginsCatalog>>> = OnceLock::new();
+    BUNDLED
+        .get_or_init(|| {
+            let assets = uh_models::bundled::BundledAssets::at_package_root();
+            let raw = assets.read_mcp_services()?;
+            parse_plugins_catalog(raw.as_bytes()).ok().map(Arc::new)
+        })
+        .clone()
 }
 
 #[cfg(test)]

@@ -41,10 +41,6 @@ impl ToolUsageLog {
         }
     }
 
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
     /// Append one JSON object. Errors are swallowed on purpose.
     pub fn record(&self, entry: Value) {
         let Ok(line) = serde_json::to_string(&entry) else {

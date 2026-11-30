@@ -6,8 +6,7 @@
 //! session's `ModelRegistry` privately owns a catalog layer per session;
 //! the Rust daemon runs one worker process per session, so the disk
 //! caches are the cross-process state and one chain instance per process
-//! serves every registry that process creates. The supervisor keeps the
-//! disk caches warm (the forced startup refresh plus the hourly loop).
+//! serves every registry that process creates.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,40 +46,9 @@ pub fn catalog_for(models_json_path: Option<&Path>) -> Arc<ModelCatalog> {
     )
 }
 
-/// Install `catalog` as the process-shared catalog for `models_json_path`
-/// (hermetic tests: a catalog whose fetch URLs point at a local server).
-///
-/// # Panics
-///
-/// Panics if the shared catalog registry mutex is poisoned.
-pub fn install_catalog(models_json_path: &Path, catalog: Arc<ModelCatalog>) {
-    shared()
-        .lock()
-        .unwrap()
-        .insert(Some(models_dir(models_json_path)), catalog);
-}
-
 /// Whether the auth stored under `agent_dir` (or the environment) signs in
 /// to `OpenRouter`: only then does the catalog fetch `OpenRouter`'s live list.
 #[must_use]
 pub fn openrouter_signed_in(agent_dir: &Path) -> bool {
     crate::auth::AuthStorage::create(agent_dir).has_auth(uh_models::openrouter::OPENROUTER_PROVIDER)
-}
-
-/// The daemon's warm-up: the shared catalog for `agent_dir` with a forced
-/// [`RefreshTrigger::Startup`] refresh fired (fire-and-forget: the disk
-/// caches fill in the background and every registry resolves the
-/// last-good chain immediately). TS parity: the supervisor process keeps
-/// the disk caches warm for the workers it spawns.
-#[must_use]
-pub fn startup_refresh(agent_dir: &Path) -> Arc<ModelCatalog> {
-    let catalog = catalog_for(Some(&agent_dir.join("models.json")));
-    catalog.trigger_refresh(uh_models::RefreshTrigger::Startup);
-    catalog
-}
-
-/// The daemon's hourly refresh loop (one per process — the shared
-/// catalog's own guard coalesces repeated calls).
-pub fn spawn_hourly_refresh(agent_dir: &Path) {
-    catalog_for(Some(&agent_dir.join("models.json"))).spawn_hourly_refresh();
 }

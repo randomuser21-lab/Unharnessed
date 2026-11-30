@@ -2,7 +2,7 @@
 //! warm reads touch only the canonical header and the retained transcript suffix.
 //! JSONL remains authoritative; historical consumers explicitly hydrate.
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::window_cache::{self, Generation, Snapshot};
@@ -71,62 +71,6 @@ impl ReverseLines {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Envelope {
-    #[serde(rename = "type")]
-    kind: String,
-    id: Option<String>,
-    parent_id: Option<String>,
-    message: Option<MessageMetadata>,
-    custom_type: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct MessageMetadata {
-    role: String,
-    provider: Option<String>,
-    model: Option<String>,
-    usage: Option<serde_json::Value>,
-    content: Option<MessageContentMetadata>,
-}
-
-enum MessageContentMetadata {
-    Blocks(Vec<ContentMetadata>),
-    Text,
-}
-
-impl<'de> Deserialize<'de> for MessageContentMetadata {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ContentVisitor;
-        impl<'de> serde::de::Visitor<'de> for ContentVisitor {
-            type Value = MessageContentMetadata;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("message text or content blocks")
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(MessageContentMetadata::Text)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut blocks = Vec::new();
-                while let Some(block) = seq.next_element()? {
-                    blocks.push(block);
-                }
-                Ok(MessageContentMetadata::Blocks(blocks))
-            }
-        }
-        deserializer.deserialize_any(ContentVisitor)
-    }
-}
-
-#[derive(Deserialize)]
-struct ContentMetadata {
-    #[serde(rename = "type")]
-    kind: String,
-}
 
 /// Whole-branch accounting older than the retained suffix.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -179,6 +123,21 @@ impl OlderPathUsage {
     }
 }
 
+impl OlderPathUsage {
+    /// Build from a typed [`uh_types::ai::Usage`] (the single-parse walk's
+    /// assistant rows): the same fields the raw-`Value` path reads, without
+    /// re-serializing the row to JSON.
+    fn from_usage_struct(usage: &uh_types::ai::Usage) -> Self {
+        Self {
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            cost: usage.cost.total.0,
+        }
+    }
+}
+
 /// An active compacted window plus verified settings from its older ancestry.
 /// The underlying JSONL is never rewritten by this reader.
 pub struct WindowedSessionStore {
@@ -186,11 +145,9 @@ pub struct WindowedSessionStore {
     entries: Vec<FileEntry>,
     metadata_entries: Vec<String>,
     message_count: usize,
-    older_path_stats: WindowStats,
     first_user_message: Option<serde_json::Value>,
     leaf_id: String,
     settings: SessionContext,
-    boundary_model: Option<(String, String)>,
     full: bool,
     snapshot: Snapshot,
     reads: WindowReadStats,
@@ -296,13 +253,23 @@ impl WindowedSessionStore {
         let mut header = None;
         while reader.next()? {
             let line = &reader.scratch;
-            let Ok(text) = std::str::from_utf8(line) else {
+            // Parse each row into a `FileEntry` exactly once and derive
+            // kind/id/parent/role from it: the previous build parsed a cheap
+            // `Envelope` for the tree walk and then re-parsed the same bytes
+            // as a `FileEntry` for every retained/settings row.
+            let Ok(entry) = serde_json::from_slice::<FileEntry>(line) else {
                 return Ok(None);
             };
-            let Ok(meta) = serde_json::from_str::<Envelope>(text) else {
-                return Ok(None);
-            };
-            if meta.kind == "session" {
+            // A row without a string `type` is not a session entry; the old
+            // `Envelope` parse rejected it here, so keep falling back to the
+            // ordinary full reader instead of treating it as `Unknown`.
+            if let FileEntry::Unknown { rest } = &entry {
+                if rest.get("type").and_then(serde_json::Value::as_str).is_none() {
+                    return Ok(None);
+                }
+            }
+            let kind = entry_kind(&entry);
+            if kind == "session" {
                 if reader.position != 0
                     || reader
                         .pending
@@ -311,37 +278,33 @@ impl WindowedSessionStore {
                 {
                     return Ok(None);
                 }
-                header = serde_json::from_slice::<FileEntry>(line).ok();
+                header = Some(entry);
                 break;
             }
             if !matches!(
-                meta.kind.as_str(),
+                kind,
                 "model_change" | "thinking_level_change" | "service_tier_change"
             ) {
                 non_bootstrap = true;
             }
-            if meta.kind == "compaction" {
+            if kind == "compaction" {
                 compaction_count += 1;
             }
-            if meta.kind == "message" {
+            if kind == "message" {
                 message_count += 1;
-                if meta
-                    .message
-                    .as_ref()
-                    .is_some_and(|message| message.role == "user")
-                {
+                if entry_message_is_user(&entry) {
                     first_user_line = Some(reader.scratch.clone());
                 }
             } else if window_done
                 && (matches!(
-                    meta.kind.as_str(),
+                    kind,
                     "session_info"
                         | "session_state"
                         | "agent_status"
                         | "git_state"
                         | "child_usage_attributed"
                 ) || matches!(
-                    (meta.kind.as_str(), meta.custom_type.as_deref()),
+                    (kind, entry_custom_type(&entry)),
                     (
                         "custom",
                         Some(
@@ -358,7 +321,7 @@ impl WindowedSessionStore {
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 );
             }
-            if meta.kind == "child_usage_attributed" {
+            if kind == "child_usage_attributed" {
                 // Capture the aggregate wherever the row sits (retained or
                 // discarded region): an attribution targeting an older-path
                 // assistant is dropped from the retained metadata (its target
@@ -366,25 +329,31 @@ impl WindowedSessionStore {
                 // from losing the attributed spend. The walk runs
                 // newest-first, so the FIRST aggregate seen per target is the
                 // last in file order — the cumulative aggregate the TS fold
-                // ends with.
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-                    if let Some(target) = value.get("targetId").and_then(serde_json::Value::as_str)
-                    {
-                        // A malformed aggregate (null, a scalar) must not
-                        // replace a valid row usage with zeros — the session
-                        // store fold skips non-objects the same way.
-                        if let Some(aggregate) = value
+                // ends with. A malformed aggregate (null, a scalar) must not
+                // replace a valid row usage with zeros, so only an object
+                // aggregate is captured (the typed variant always carries
+                // one; a degraded `Unknown` row keeps the raw check).
+                let (target, aggregate) = match &entry {
+                    FileEntry::ChildUsageAttributed { payload, .. } => (
+                        Some(payload.target_id.as_str()),
+                        Some(OlderPathUsage::from_usage_struct(&payload.aggregate_usage)),
+                    ),
+                    FileEntry::Unknown { rest } => {
+                        let target =
+                            rest.get("targetId").and_then(serde_json::Value::as_str);
+                        let aggregate = rest
                             .get("aggregateUsage")
                             .filter(|aggregate| aggregate.is_object())
-                        {
-                            older_aggregates
-                                .entry(target.to_owned())
-                                .or_insert_with(|| OlderPathUsage::from_usage(aggregate));
-                        }
+                            .map(OlderPathUsage::from_usage);
+                        (target, aggregate)
                     }
+                    _ => (None, None),
+                };
+                if let (Some(target), Some(aggregate)) = (target, aggregate) {
+                    older_aggregates.entry(target.to_owned()).or_insert(aggregate);
                 }
             }
-            let Some(id) = meta.id.as_deref() else {
+            let Some(id) = entry.id() else {
                 return Ok(None);
             };
             if !seen.insert(id.to_owned()) {
@@ -396,106 +365,41 @@ impl WindowedSessionStore {
             }
             let on_path = expected.as_deref() == Some(id);
             if on_path {
-                if window_done && meta.kind == "message" {
-                    if let Some(message) = &meta.message {
-                        older_path_stats.total_messages += 1;
-                        match message.role.as_str() {
-                            "user" => older_path_stats.user_messages += 1,
-                            "toolResult" => older_path_stats.tool_results += 1,
-                            "assistant" => {
-                                older_path_stats.assistant_messages += 1;
-                                if let Some(MessageContentMetadata::Blocks(blocks)) =
-                                    &message.content
-                                {
-                                    older_path_stats.tool_calls += blocks
-                                        .iter()
-                                        .filter(|block| block.kind == "toolCall")
-                                        .count()
-                                        as u64;
-                                }
-                                // Recorded per row, not summed inline: an
-                                // attribution targeting this older assistant
-                                // replaces its usage with the cumulative
-                                // aggregate (TS
-                                // `applyChildUsageAttributions` — assignment,
-                                // not merge: a row that never carried usage
-                                // still gets the aggregate inserted), and the
-                                // totals sum the folded rows after the walk.
-                                older_usage.push((
-                                    id.to_owned(),
-                                    message
-                                        .usage
-                                        .as_ref()
-                                        .map(OlderPathUsage::from_usage)
-                                        .unwrap_or_default(),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
+                if window_done && kind == "message" {
+                    fold_older_message(&entry, id, &mut older_path_stats, &mut older_usage);
                 }
-                expected.clone_from(&meta.parent_id);
-                if let Some(message) = meta
-                    .message
-                    .as_ref()
-                    .filter(|message| message.role == "assistant" && model.is_none())
-                {
-                    let (Some(provider), Some(name)) = (&message.provider, &message.model) else {
-                        return Ok(None);
-                    };
-                    model = Some((provider.clone(), name.clone()));
+                expected = entry.parent_id().map(str::to_owned);
+                if model.is_none() {
+                    if let Some(candidate) = entry_assistant_model(&entry) {
+                        model = Some(candidate);
+                    }
                 }
             }
-            // Parse only retained bodies and sparse setting records from the
-            // older ancestry. Serde ignores old content without allocating it.
-            let entry = if !window_done
-                || (on_path
-                    && (matches!(
-                        meta.kind.as_str(),
-                        "model_change" | "thinking_level_change" | "service_tier_change"
-                    ) || (goal.is_none()
-                        && meta.custom_type.as_deref()
-                            == Some(crate::goals::GOAL_STATE_CUSTOM_TYPE))
-                        || (todo.is_none()
-                            && meta.custom_type.as_deref()
-                                == Some(crate::todos::TODO_STATE_CUSTOM_TYPE))
-                        || (ledger.is_none()
-                            && meta.custom_type.as_deref()
-                                == Some(crate::ledger::LEDGER_STATE_CUSTOM_TYPE))
-                        || (!anthropic_warning_shown
-                            && meta.custom_type.as_deref()
-                                == Some(crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE))))
-            {
-                match serde_json::from_slice::<FileEntry>(line) {
-                    Ok(entry) => Some(entry),
-                    Err(_) => return Ok(None),
-                }
-            } else {
-                None
-            };
+            // The retained typed row is already parsed; the sparse setting /
+            // goal / todo / ledger / warning records on the active path fold
+            // from it directly (each extractor is variant-checked and guarded
+            // by its own `is_none`, so a non-matching row is a no-op).
             if on_path {
                 if goal.is_none() {
-                    goal = entry.as_ref().and_then(valid_goal);
+                    goal = valid_goal(&entry);
                 }
                 if todo.is_none() {
-                    todo = entry.as_ref().and_then(crate::todos::persisted_todo_state);
+                    todo = crate::todos::persisted_todo_state(&entry);
                 }
                 if ledger.is_none() {
-                    ledger = entry
-                        .as_ref()
-                        .and_then(crate::ledger::persisted_ledger_state);
+                    ledger = crate::ledger::persisted_ledger_state(&entry);
                 }
                 if !anthropic_warning_shown {
-                    anthropic_warning_shown = entry.as_ref().is_some_and(valid_warning_shown);
+                    anthropic_warning_shown = valid_warning_shown(&entry);
                 }
-                match entry.as_ref() {
-                    Some(FileEntry::ThinkingLevelChange { payload, .. }) if thinking.is_none() => {
+                match &entry {
+                    FileEntry::ThinkingLevelChange { payload, .. } if thinking.is_none() => {
                         thinking = Some(payload.thinking_level.clone());
                     }
-                    Some(FileEntry::ServiceTierChange { payload, .. }) if tier.is_none() => {
+                    FileEntry::ServiceTierChange { payload, .. } if tier.is_none() => {
                         tier = Some(payload.service_tier);
                     }
-                    Some(FileEntry::ModelChange { payload, .. }) => {
+                    FileEntry::ModelChange { payload, .. } => {
                         if model.is_none() {
                             model = Some((payload.provider.clone(), payload.model_id.clone()));
                         }
@@ -509,7 +413,7 @@ impl WindowedSessionStore {
                                 Some((payload.provider.clone(), payload.model_id.clone()));
                         }
                     }
-                    Some(FileEntry::Compaction { payload, .. }) if first_kept.is_none() => {
+                    FileEntry::Compaction { payload, .. } if first_kept.is_none() => {
                         first_kept = Some(payload.first_kept_entry_id.clone());
                     }
                     _ => {}
@@ -520,7 +424,7 @@ impl WindowedSessionStore {
             }
             if !window_done {
                 retained_start = reader.line_start;
-                retained.push(entry.expect("window entries parsed"));
+                retained.push(entry);
                 window_done = found_boundary;
             }
         }
@@ -616,7 +520,7 @@ impl WindowedSessionStore {
             tier: tier.flatten(),
             tier_present,
             model: model.clone(),
-            boundary_model: boundary_model.clone(),
+            boundary_model,
             metadata: metadata_entries.clone(),
             message_count,
             compaction_count,
@@ -640,7 +544,6 @@ impl WindowedSessionStore {
             entries: retained,
             metadata_entries,
             message_count,
-            older_path_stats,
             first_user_message,
             leaf_id,
             settings: SessionContext {
@@ -649,7 +552,6 @@ impl WindowedSessionStore {
                 service_tier: tier.flatten(),
                 model,
             },
-            boundary_model,
             full: false,
             snapshot,
             reads: reader.reads,
@@ -664,13 +566,14 @@ impl WindowedSessionStore {
         mut reads: WindowReadStats,
     ) -> io::Result<Option<Self>> {
         file.seek(SeekFrom::Start(0))?;
+        // Read the canonical header line through a buffered reader (one
+        // `read_until` over an 8KiB buffer) instead of a byte-at-a-time
+        // `read` loop. The clone shares the open file description, so the
+        // original `file` is seeked to the retained suffix afterwards.
         let mut header = Vec::new();
-        let mut byte = [0];
-        while file.read(&mut byte)? != 0 {
-            header.push(byte[0]);
-            if byte[0] == b'\n' {
-                break;
-            }
+        {
+            let mut header_reader = std::io::BufReader::new(file.try_clone()?);
+            header_reader.read_until(b'\n', &mut header)?;
         }
         reads.jsonl_bytes += header.len() as u64;
         reads.jsonl_ranges.push((0, header.len() as u64));
@@ -710,7 +613,6 @@ impl WindowedSessionStore {
             entries,
             metadata_entries: snapshot.metadata.clone(),
             message_count: snapshot.message_count,
-            older_path_stats: snapshot.stats.clone(),
             first_user_message: snapshot.first_user.clone(),
             leaf_id: snapshot.leaf.clone(),
             settings: SessionContext {
@@ -719,7 +621,6 @@ impl WindowedSessionStore {
                 service_tier: snapshot.tier,
                 model: snapshot.model.clone(),
             },
-            boundary_model: snapshot.boundary_model.clone(),
             full: false,
             snapshot,
             reads,
@@ -863,7 +764,7 @@ impl WindowedSessionStore {
 
     #[must_use]
     pub fn older_path_stats(&self) -> &WindowStats {
-        &self.older_path_stats
+        &self.snapshot.stats
     }
 
     #[must_use]
@@ -899,7 +800,7 @@ impl WindowedSessionStore {
     /// full-history load or a prefix without `model_change` rows.
     #[must_use]
     pub fn boundary_model(&self) -> Option<&(String, String)> {
-        self.boundary_model.as_ref()
+        self.snapshot.boundary_model.as_ref()
     }
 
     /// Model context with settings resolved across the entire active ancestry.
@@ -961,6 +862,151 @@ impl WindowedSessionStore {
 /// marker (the once-per-lifecycle gate's persisted row,
 /// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] with
 /// `data.shown == true`).
+/// The wire `type` tag of `entry` (the `kind` the walk matches on). Known
+/// variants return their canonical `snake_case` tag; an `Unknown` row returns
+/// its preserved `type` (empty when the row carried none).
+fn entry_kind(entry: &FileEntry) -> &str {
+    match entry {
+        FileEntry::Header { .. } => "session",
+        FileEntry::Message { .. } => "message",
+        FileEntry::ThinkingLevelChange { .. } => "thinking_level_change",
+        FileEntry::ServiceTierChange { .. } => "service_tier_change",
+        FileEntry::ModelChange { .. } => "model_change",
+        FileEntry::Compaction { .. } => "compaction",
+        FileEntry::Custom { .. } => "custom",
+        FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
+        FileEntry::Label { .. } => "label",
+        FileEntry::SessionInfo { .. } => "session_info",
+        FileEntry::SessionState { .. } => "session_state",
+        FileEntry::GitState { .. } => "git_state",
+        FileEntry::CustomMessage { .. } => "custom_message",
+        FileEntry::Unknown { rest } => {
+            rest.get("type").and_then(serde_json::Value::as_str).unwrap_or("")
+        }
+    }
+}
+
+/// Whether `entry` is a `message` row whose role is `user`.
+fn entry_message_is_user(entry: &FileEntry) -> bool {
+    match entry {
+        FileEntry::Message { message, .. } => {
+            matches!(message, uh_types::session::AgentMessage::User(_))
+        }
+        FileEntry::Unknown { rest } => {
+            rest.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                && rest
+                    .get("message")
+                    .and_then(|message| message.get("role"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("user")
+        }
+        _ => false,
+    }
+}
+
+/// The `(provider, model)` of an assistant `message` row, if this is one
+/// carrying both. A typed assistant always has them; a row that degraded to
+/// `Unknown` (an older assistant without the now-required `api`) is read
+/// leniently from its preserved JSON, matching the previous `Envelope`.
+fn entry_assistant_model(entry: &FileEntry) -> Option<(String, String)> {
+    match entry {
+        FileEntry::Message {
+            message: uh_types::session::AgentMessage::Assistant(assistant),
+            ..
+        } => Some((assistant.provider.clone(), assistant.model.clone())),
+        FileEntry::Unknown { rest } => {
+            if rest.get("type").and_then(serde_json::Value::as_str) != Some("message") {
+                return None;
+            }
+            let message = rest.get("message")?;
+            if message.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+                return None;
+            }
+            let provider = message.get("provider")?.as_str()?;
+            let model = message.get("model")?.as_str()?;
+            Some((provider.to_owned(), model.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Fold one older-path `message` row into the whole-branch stats (and record
+/// an assistant's raw usage for the later attribution fold). Typed rows take
+/// the direct path; a row that degraded to `Unknown` is read leniently from
+/// its preserved JSON, matching the previous `Envelope` (no re-parse).
+fn fold_older_message(
+    entry: &FileEntry,
+    id: &str,
+    stats: &mut WindowStats,
+    older_usage: &mut Vec<(String, OlderPathUsage)>,
+) {
+    match entry {
+        FileEntry::Message { message, .. } => {
+            stats.total_messages += 1;
+            match message {
+                uh_types::session::AgentMessage::User(_) => stats.user_messages += 1,
+                uh_types::session::AgentMessage::ToolResult(_) => stats.tool_results += 1,
+                uh_types::session::AgentMessage::Assistant(assistant) => {
+                    stats.assistant_messages += 1;
+                    stats.tool_calls += assistant
+                        .content
+                        .iter()
+                        .filter(|block| {
+                            matches!(block, uh_types::ai::AssistantContentBlock::ToolCall(_))
+                        })
+                        .count() as u64;
+                    older_usage.push((
+                        id.to_owned(),
+                        OlderPathUsage::from_usage_struct(&assistant.usage),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        FileEntry::Unknown { rest } => {
+            if rest.get("type").and_then(serde_json::Value::as_str) != Some("message") {
+                return;
+            }
+            let Some(message) = rest.get("message") else {
+                return;
+            };
+            stats.total_messages += 1;
+            match message.get("role").and_then(serde_json::Value::as_str) {
+                Some("user") => stats.user_messages += 1,
+                Some("toolResult") => stats.tool_results += 1,
+                Some("assistant") => {
+                    stats.assistant_messages += 1;
+                    if let Some(blocks) = message.get("content").and_then(serde_json::Value::as_array)
+                    {
+                        stats.tool_calls += blocks
+                            .iter()
+                            .filter(|block| {
+                                block.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("toolCall")
+                            })
+                            .count() as u64;
+                    }
+                    let usage = message
+                        .get("usage")
+                        .map(OlderPathUsage::from_usage)
+                        .unwrap_or_default();
+                    older_usage.push((id.to_owned(), usage));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `customType` of a `custom` row, if this is one.
+fn entry_custom_type(entry: &FileEntry) -> Option<&str> {
+    match entry {
+        FileEntry::Custom { payload, .. } => Some(payload.custom_type.as_str()),
+        _ => None,
+    }
+}
+
 fn valid_warning_shown(entry: &FileEntry) -> bool {
     let FileEntry::Custom { payload, .. } = entry else {
         return false;

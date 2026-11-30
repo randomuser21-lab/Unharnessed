@@ -237,12 +237,12 @@ impl TurnBoundary {
             .state()
             .await
             .messages
-            .into_iter()
+            .iter()
             .rev()
             .find_map(|message| match message {
                 uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::Assistant(
                     assistant,
-                )) => Some(assistant),
+                )) => Some(assistant.clone()),
                 _ => None,
             })
             .filter(|assistant| assistant.stop_reason == uh_agent::types::StopReason::Error);
