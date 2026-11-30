@@ -856,21 +856,6 @@ impl Drop for SessionEngine {
 }
 
 impl SessionEngine {
-    /// Live model-facts bookkeeping for the turn-boundary surface: after
-    /// a model switch the registered `model.info` handler follows the
-    /// model the session now runs (the TS runtime reads it live, not at
-    /// assembly time).
-    pub fn update_model_facts(&self, model: &uh_types::ai::Model) {
-        super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
-            &self.turn_boundary,
-            super::turn_boundary::ModelInfo {
-                id: model.id.clone(),
-                provider: model.provider.clone(),
-                input: model.input.clone(),
-            },
-        );
-    }
-
     /// The session's kernel provisioner as a weak reference (TS
     /// `AgentSession._ipythonKernelProvisioner`): embeddings mirror it for
     /// lock-free kernel liveness probes (TS `hasBackgroundWork`) without
@@ -886,18 +871,6 @@ impl SessionEngine {
     /// notices). Used by the wakes layer and the kernel panel ACP surface.
     pub fn kernel_jobs(&self) -> std::sync::Arc<super::ipython_jobs::IpythonJobRegistry> {
         std::sync::Arc::clone(&self.ipython_jobs)
-    }
-
-    /// Expand a `/skill:<name>` submission into its `<skill>` block for
-    /// the accepted-turn row (TS `_expandSkillCommand`; the row the daemon
-    /// emits before admission must match the text the model turn
-    /// receives). Non-skill inputs pass through unchanged; the admitted
-    /// turn's own expansion is idempotent over the block.
-    pub fn expand_skill_submission(&self, text: &str) -> String {
-        if !self.skill_commands {
-            return text.to_string();
-        }
-        crate::skills::expand_skill_command(text, &self.skills).0
     }
 
     /// Withdraw the queued goal-context turns (TS `_clearQueuedGoalContexts`

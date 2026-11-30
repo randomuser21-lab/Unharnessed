@@ -38,10 +38,6 @@ pub enum KnownApi {
 /// TS `Api = KnownApi | (string & {})`. The wire value is an arbitrary string.
 pub type Api = String;
 
-/// The Prime Inference provider id (the bundled/live catalog's provider
-/// key; a wire identifier shared by every crate that names it).
-pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
-
 /// Providers with well-known identifiers in the TS model registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

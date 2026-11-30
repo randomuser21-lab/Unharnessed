@@ -4,7 +4,7 @@
 
 use super::{
     format_iso_now, generate_id, AgentMessage, ChildUsageOrigin, EntryBase, FileEntry,
-    SessionManager, SessionState, SessionStateStatus,
+    SessionManager,
 };
 
 impl SessionManager {
@@ -385,37 +385,12 @@ impl SessionManager {
     }
 
     /// Apply a label entry to the label index (last label wins).
-    pub(crate) fn apply_label_entry(
-        &mut self,
-        target_id: &str,
-        label: Option<&str>,
-        timestamp: &str,
-    ) {
+    pub(crate) fn apply_label_entry(&mut self, target_id: &str, label: Option<&str>) {
         if let Some(label) = label {
             self.labels_by_id
                 .insert(target_id.to_string(), label.to_string());
-            self.label_timestamps_by_id
-                .insert(target_id.to_string(), timestamp.to_string());
         } else {
             self.labels_by_id.remove(target_id);
-            self.label_timestamps_by_id.remove(target_id);
         }
-    }
-
-    /// Append a session-state row; returns the new entry id.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying I/O error when the durable append fails.
-    pub fn append_session_state(&mut self, status: SessionStateStatus) -> std::io::Result<String> {
-        let base = self.next_base();
-        let id = base.id.clone().unwrap_or_default();
-        self.append_entry(FileEntry::SessionState {
-            payload: uh_types::session::SessionStateEntry {
-                state: SessionState { status },
-            },
-            base,
-        })?;
-        Ok(id)
     }
 }

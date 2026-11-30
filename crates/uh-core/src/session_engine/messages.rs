@@ -2,9 +2,7 @@
 //! presentation constants in core/messages.ts.
 
 use std::fmt::Write as _;
-use uh_types::ai::{
-    AssistantMessage, TextContent, ToolResultMessage, UserContent, UserContentBlock, UserMessage,
-};
+use uh_types::ai::{TextContent, UserContent, UserContentBlock, UserMessage};
 use uh_types::session::AgentMessage;
 
 pub const COMPACTION_SUMMARY_PREFIX: &str = "[compaction-summary]\n\nThe conversation history before this point was compacted into the following summary.\nThe retained messages below are authoritative; this summary may lag behind them.\n\n<summary>\n";
@@ -399,10 +397,6 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     }
     out
 }
-
-/// Convenience alias types used by the summarizer call.
-pub type LlmAssistantMessage = AssistantMessage;
-pub type LlmToolResultMessage = ToolResultMessage;
 
 /// The loop-boundary LLM conversion wired into the agent's `convert_to_llm`
 /// seam (TS `convertToLlm` at the agent prompt/request boundary): standard

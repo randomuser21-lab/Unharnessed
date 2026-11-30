@@ -14,7 +14,7 @@ use crate::event_stream::{
 use crate::registry::{register_api_provider, unregister_api_providers, Provider};
 use crate::types::{
     done_reason, error_reason, zero_model_cost, AssistantContent, AssistantMessage,
-    AssistantMessageEvent, Context, ErrorStopReason, ImageContent, Message, MessageExt, Model,
+    AssistantMessageEvent, Context, ErrorStopReason, Message, MessageExt, Model,
     ModelCost, ModelInput, SimpleStreamOptions, StopReason, StreamOptions, TextContent,
     ThinkingContent, ToolCall, ToolResultMessage, Usage, UsageCost, UserMessageContent,
 };
@@ -976,16 +976,6 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
         models,
         source_id,
         state,
-    }
-}
-
-/// Helper: build an image content block (kept next to the other faux helpers).
-#[must_use]
-pub fn faux_image(data: &str, mime_type: &str) -> ImageContent {
-    ImageContent {
-        data: data.to_string(),
-        mime_type: mime_type.to_string(),
-        rest: Map::default(),
     }
 }
 

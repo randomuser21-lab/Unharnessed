@@ -26,7 +26,6 @@ impl SessionManager {
         self.invalidate_context_cache();
         self.by_id.clear();
         self.labels_by_id.clear();
-        self.label_timestamps_by_id.clear();
         self.leaf_id = None;
         // A whole-file replacement invalidates any retained-but-unpersisted
         // tip: its id may name a row absent from the new entries, which
@@ -44,11 +43,8 @@ impl SessionManager {
                 if let Some(label) = &payload.label {
                     self.labels_by_id
                         .insert(payload.target_id.clone(), label.clone());
-                    self.label_timestamps_by_id
-                        .insert(payload.target_id.clone(), entry.timestamp().to_string());
                 } else {
                     self.labels_by_id.remove(&payload.target_id);
-                    self.label_timestamps_by_id.remove(&payload.target_id);
                 }
             }
         }

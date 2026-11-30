@@ -24,10 +24,6 @@ pub use uh_types::ai::{
     UserMessage, SESSION_TAIL_PREFIX,
 };
 
-/// JSON tool parameter schema. In the TS reference this is a `TypeBox` schema;
-/// here it is stored as the raw JSON value.
-pub type JsonSchema = serde_json::Value;
-
 // ---------------------------------------------------------------------------
 // User/tool-result block payload view
 // ---------------------------------------------------------------------------
@@ -225,16 +221,4 @@ pub fn zero_model_cost() -> ModelCost {
         cache_read: 0.0.into(),
         cache_write: 0.0.into(),
     }
-}
-
-/// Zeroed usage (the TS `Usage` type is initialized with all-zero fields).
-#[must_use]
-pub fn zeroed_usage() -> Usage {
-    Usage::default()
-}
-
-/// Total billed tokens including cache traffic (`totalTokens`).
-#[must_use]
-pub fn usage_total_tokens(usage: &Usage) -> u64 {
-    usage.input + usage.output + usage.cache_read + usage.cache_write
 }

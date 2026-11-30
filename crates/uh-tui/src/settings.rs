@@ -30,7 +30,6 @@ pub const CREATE: &str = "skills/create";
 pub const FOLDER: &str = "skills/folder";
 /// The settings the screen writes whole.
 pub const SERVERS: &str = "mcpServers";
-pub const INSTRUCTIONS: &str = "modelInstructions";
 
 /// The effective settings (`settings/get`): keys are the file's dotted
 /// paths, values what the agent uses after the project overrides.

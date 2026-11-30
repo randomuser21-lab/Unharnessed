@@ -3,26 +3,12 @@
 
 use std::collections::HashSet;
 
-use uh_types::session::{
-    AgentMessage, CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry,
-    SessionStateStatus,
-};
+use uh_types::session::{CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry};
 
 use super::manager::SessionManager;
 use super::CONTENT_ENTRY_TYPES;
 
 impl SessionManager {
-    /// The active session state (latest normalized `session_state` entry).
-    #[must_use]
-    pub fn get_session_state(&self) -> Option<SessionStateStatus> {
-        for entry in self.get_entries().iter().rev() {
-            if let FileEntry::SessionState { payload, .. } = entry {
-                return Some(normalize_state(payload.state.status));
-            }
-        }
-        None
-    }
-
     /// True when the session holds user-meaningful content beyond the default
     /// creation prefix (`model_change`, `thinking_level_change`, `service_tier_change`).
     #[must_use]
@@ -165,7 +151,6 @@ impl SessionManager {
         );
         let base = self.next_base();
         let id = base.id.clone().unwrap_or_default();
-        let timestamp = base.timestamp.clone().unwrap_or_default();
         self.append_entry(FileEntry::Label {
             payload: LabelEntry {
                 target_id: target_id.to_string(),
@@ -173,43 +158,8 @@ impl SessionManager {
             },
             base,
         })?;
-        self.apply_label_entry(target_id, label, &timestamp);
+        self.apply_label_entry(target_id, label);
         Ok(id)
-    }
-
-    /// `getFlatTree`: every entry in file order with its active label and
-    /// label timestamp (the `get_session_tree` wire shape's source).
-    #[must_use]
-    pub fn get_flat_tree(&self) -> Vec<(FileEntry, Option<String>, Option<String>)> {
-        self.get_entries()
-            .into_iter()
-            .map(|entry| {
-                let id = entry.id().map(str::to_string);
-                let label = id.as_deref().and_then(|id| self.get_label(id));
-                let timestamp = id.as_deref().and_then(|id| self.get_label_timestamp(id));
-                (entry, label, timestamp)
-            })
-            .collect()
-    }
-
-    /// `getUserMessagesForForking`: user messages with their text, in file
-    /// order (TS `AgentSession.getUserMessagesForForking`).
-    #[must_use]
-    pub fn get_user_messages_for_forking(&self) -> Vec<(String, String)> {
-        self.get_entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                FileEntry::Message {
-                    message: AgentMessage::User(user),
-                    ..
-                } => {
-                    let text = user.content.text();
-                    let id = entry.id().map(str::to_string)?;
-                    (!text.is_empty()).then_some((id, text))
-                }
-                _ => None,
-            })
-            .collect()
     }
 
     /// The ancestor path (file order) ending at `from_id` (default: leaf).
@@ -270,14 +220,6 @@ impl SessionManager {
     /// Reset the leaf to the root (next append starts a new root branch).
     pub fn reset_leaf(&mut self) {
         self.set_leaf_id(None);
-    }
-}
-
-fn normalize_state(status: SessionStateStatus) -> SessionStateStatus {
-    match status {
-        SessionStateStatus::Active | SessionStateStatus::Archived | SessionStateStatus::Crash => {
-            status
-        }
     }
 }
 
