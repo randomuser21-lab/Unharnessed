@@ -13,6 +13,17 @@ pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 /// always fires (guards estimate drift on large windows).
 pub const COMPACT_THRESHOLD_RATIO: f64 = 0.95;
 
+/// The fraction of the context window past which an early compaction may
+/// fire, once the context has grown enough since the last compaction (see
+/// [`COMPACT_GROWTH_FLOOR_TOKENS`]). Fires before the 0.95 backstop so a
+/// long tool-heavy turn compacts while there is still headroom.
+pub const COMPACT_TRIGGER_RATIO: f64 = 0.45;
+
+/// The minimum context growth (tokens) since the last compaction before the
+/// [`COMPACT_TRIGGER_RATIO`] early trigger fires: small bumps under the
+/// 0.95 backstop never compact.
+pub const COMPACT_GROWTH_FLOOR_TOKENS: u64 = 50_000;
+
 /// The smallest headroom kept under the combined input+output ceiling (the
 /// chars/4 estimate error); `reserve_tokens` raises it when larger.
 pub const COMBINED_LIMIT_HEADROOM_FLOOR: u64 = 4_096;
