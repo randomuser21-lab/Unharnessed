@@ -26,6 +26,11 @@ pub struct ProviderRetryPolicy {
     /// grows without bound, so the default is unbounded; the provider
     /// failover schedule caps its doubling (30s).
     pub max_delay_ms: u64,
+    /// Ceiling on the total time spent waiting across all retries in one
+    /// episode; 0 disables the budget. The retry loop stops once the
+    /// cumulative wait would exceed it (P0: cap the wall-clock a single
+    /// failure can burn before it settles).
+    pub max_total_retry_ms: u64,
 }
 
 /// No backoff ceiling (the TS quick-retry schedule).
@@ -39,7 +44,8 @@ pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPoli
     max_retries: 3,
     base_delay_ms: 2000,
     max_retry_delay_ms: 60000,
-    max_delay_ms: UNBOUNDED_BACKOFF_MS,
+    max_delay_ms: 20000,
+    max_total_retry_ms: 60000,
 };
 
 /// Resolution of one retry-delay decision.
@@ -331,6 +337,7 @@ where
         0
     };
     let mut retries_performed = 0u32;
+    let mut total_waited_ms = 0u64;
     loop {
         let message = attempt().await?;
         if message.stop_reason != StopReason::Error {
@@ -360,6 +367,12 @@ where
         let ProviderRetryDelay::Wait { delay_ms } = delay else {
             return Ok(message);
         };
+        if policy.max_total_retry_ms > 0
+            && total_waited_ms.saturating_add(delay_ms) > policy.max_total_retry_ms
+        {
+            return Ok(message);
+        }
+        total_waited_ms = total_waited_ms.saturating_add(delay_ms);
         if !wait(std::time::Duration::from_millis(delay_ms)).await {
             return Ok(with_stop_reason_aborted(message));
         }
@@ -463,6 +476,7 @@ mod tests {
             base_delay_ms: 2000,
             max_retry_delay_ms: 60000,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         assert_eq!(
             provider_retry_delay(1, None, &policy),
@@ -491,6 +505,7 @@ mod tests {
             base_delay_ms: 2000,
             max_retry_delay_ms: 60000,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         assert_eq!(
             provider_retry_delay(1, Some(60001), &policy),
@@ -502,6 +517,7 @@ mod tests {
         let uncapped = ProviderRetryPolicy {
             max_retry_delay_ms: 0,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
             ..policy
         };
         assert_eq!(
@@ -617,6 +633,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_for_attempt = std::sync::Arc::clone(&attempts);
@@ -671,6 +688,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let mut attempts = 0;
         let message = complete_with_provider_retry(
@@ -697,6 +715,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let mut attempts = 0;
         let message = complete_with_provider_retry(
@@ -722,6 +741,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_for_attempt = std::sync::Arc::clone(&attempts);
@@ -760,6 +780,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let controller = uh_agent::abort::AbortController::new();
         controller.abort();
@@ -782,6 +803,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let mut attempts = 0;
         let message = complete_with_provider_retry(
@@ -807,6 +829,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let mut lifecycle = error_message(None, None, None);
         lifecycle.diagnostics = Some(vec![AssistantMessageDiagnostic {
@@ -857,6 +880,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let error = complete_with_provider_retry(
             &policy,
@@ -966,6 +990,7 @@ mod tests {
             base_delay_ms: 5,
             max_retry_delay_ms: 50,
             max_delay_ms: UNBOUNDED_BACKOFF_MS,
+            max_total_retry_ms: 60000,
         };
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_for_attempt = std::sync::Arc::clone(&attempts);
