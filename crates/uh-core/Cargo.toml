@@ -38,7 +38,6 @@ strsim = "0.11"
 tempfile = "3"
 
 [dev-dependencies]
-proptest = { workspace = true }
 # The traces rate-gate test runs on paused tokio time (the 12s platform
 # interval auto-advances).
 tokio = { workspace = true, features = ["test-util"] }
