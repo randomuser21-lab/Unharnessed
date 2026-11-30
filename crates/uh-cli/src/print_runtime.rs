@@ -25,43 +25,65 @@ use uh_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
 /// engine. Modes not wired here still report their typed missing subsystem.
 pub struct PrintRuntime;
 
+/// The mode dispatch, without the run bookends. It never fails: a runtime
+/// failure prints itself and exits non-zero, and the typed `MissingSubsystem`
+/// channel stays reserved for unwired subsystems.
+fn run_inner(options: &RunOptions) -> i32 {
+    // `model list` takes the full runtime path in every mode and exits
+    // (TS main: listModels runs after session assembly, before any mode
+    // transport, and exits 0).
+    if options.list_models.is_some() {
+        return match crate::list_models::run(options) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("Error: {message}");
+                1
+            }
+        };
+    }
+    match options.app_mode {
+        // Runtime failures print themselves and exit non-zero; the typed
+        // MissingSubsystem channel stays reserved for unwired subsystems.
+        AppMode::Print | AppMode::Json => match run_print_mode(options) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("Error: {message}");
+                1
+            }
+        },
+        // A terminal launch without `-p`/`--mode`: the terminal UI,
+        // over an agent process of its own.
+        AppMode::Interactive => run_interactive(options),
+        // ACP mode: a thin JSON-RPC stdio transport over the same
+        // in-process session engine the print mode uses.
+        AppMode::Acp => match run_acp_mode(options) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                1
+            }
+        },
+    }
+}
+
 impl crate::mode::Runtime for PrintRuntime {
     fn run(&self, options: &RunOptions) -> Result<i32, MissingSubsystem> {
-        // `model list` takes the full runtime path in every mode and exits
-        // (TS main: listModels runs after session assembly, before any mode
-        // transport, and exits 0).
-        if options.list_models.is_some() {
-            return match crate::list_models::run(options) {
-                Ok(code) => Ok(code),
-                Err(message) => {
-                    eprintln!("Error: {message}");
-                    Ok(1)
-                }
-            };
-        }
-        match options.app_mode {
-            // Runtime failures print themselves and exit non-zero; the typed
-            // MissingSubsystem channel stays reserved for unwired subsystems.
-            AppMode::Print | AppMode::Json => match run_print_mode(options) {
-                Ok(code) => Ok(code),
-                Err(message) => {
-                    eprintln!("Error: {message}");
-                    Ok(1)
-                }
-            },
-            // A terminal launch without `-p`/`--mode`: the terminal UI,
-            // over an agent process of its own.
-            AppMode::Interactive => Ok(run_interactive(options)),
-            // ACP mode: a thin JSON-RPC stdio transport over the same
-            // in-process session engine the print mode uses.
-            AppMode::Acp => match run_acp_mode(options) {
-                Ok(code) => Ok(code),
-                Err(error) => {
-                    eprintln!("Error: {error:#}");
-                    Ok(1)
-                }
-            },
-        }
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "harness.cli",
+            event = "run_start",
+            mode = ?options.app_mode,
+        );
+        let outcome = run_inner(options);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "harness.cli",
+            event = "run_end",
+            mode = ?options.app_mode,
+            duration_ms,
+            exit_code = outcome,
+        );
+        Ok(outcome)
     }
 }
 
@@ -765,8 +787,8 @@ fn headless_image_model_router(
                 // possible if the route was accepted against a catalog the
                 // memo no longer holds) resolves to no credentials, the
                 // same as a failed resolution.
-                let resolved_auth = image_route_resolved_auth(&agent_dir, &resolved.model)
-                    .unwrap_or_default();
+                let resolved_auth =
+                    image_route_resolved_auth(&agent_dir, &resolved.model).unwrap_or_default();
                 let target = uh_core::session_engine::provider_adapter::ProviderTarget {
                     api_key: resolved_auth.api_key,
                     headers: resolved_auth.headers,
@@ -1001,7 +1023,8 @@ async fn build_session_manager_with_lease(
                 let lease = session_open_guard(&path)?;
                 // A failed open's early return drops the lease (released),
                 // never leaving an orphaned hold behind.
-                let manager = open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
+                let manager =
+                    open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
                 Ok((manager, Some(lease)))
             }
             ResolvedSession::Global {
@@ -1021,7 +1044,8 @@ async fn build_session_manager_with_lease(
         return match most_recent {
             Some(path) => {
                 let lease = session_open_guard(&path)?;
-                let manager = open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
+                let manager =
+                    open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
                 Ok((manager, Some(lease)))
             }
             None => Ok(fresh_session_with_lease(&cwd, &session_dir)),
@@ -1142,9 +1166,10 @@ async fn open_session_file(
         },
         std::path::Path::to_path_buf,
     );
-    let manager = uh_core::session::manager::SessionManager::open_windowed(&session_cwd, session_dir, path)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
+    let manager =
+        uh_core::session::manager::SessionManager::open_windowed(&session_cwd, session_dir, path)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
     // main.ts getMissingSessionCwdIssue: a session stored against a deleted
     // directory must not silently continue somewhere else.
     if !manager.get_cwd().exists() {

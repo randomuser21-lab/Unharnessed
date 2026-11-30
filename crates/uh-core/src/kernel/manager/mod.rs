@@ -664,7 +664,17 @@ impl ReplKernelManager {
             // error ran no user code, so there is nothing to announce.
             self.inner.notify_change(KernelChange::Cell);
         }
-        let result = result?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::error!(
+                    event = "kernel_error",
+                    session_id = self.owner_session_id().unwrap_or_default(),
+                    error = crate::platform::brief(&error.to_string(), 200)
+                );
+                return Err(error);
+            }
+        };
         if result.result.status == ExecuteStatus::Ok {
             self.schedule_snapshot();
         }

@@ -234,6 +234,19 @@ pub fn runtime_config_from_args(
     };
     let skills = resolve_cli_path(&parsed.skills);
     let prompt_templates = resolve_cli_path(&parsed.prompt_templates);
+    // The resolved launch shape, ids and paths only (no prompt, no key).
+    tracing::info!(
+        target: "harness.cli",
+        event = "cli_mode",
+        mode = parsed.mode.map_or("auto", Mode::as_str),
+        cwd = %cwd.display(),
+        agent_dir = %agent_dir.display(),
+        session_dir = session_dir.as_ref().map_or_else(|| "-".to_string(), |dir| dir.display().to_string()),
+        provider = parsed.provider.as_deref().unwrap_or("-"),
+        model = parsed.model.as_deref().unwrap_or("-"),
+        no_tools = parsed.no_tools,
+        no_skills = parsed.no_skills,
+    );
     RuntimeConfig {
         cwd,
         agent_dir,

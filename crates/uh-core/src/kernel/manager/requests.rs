@@ -89,6 +89,7 @@ impl ReplKernelManager {
         execution_timeout_ms: Option<u64>,
     ) -> anyhow::Result<InternalExecuteResult> {
         let started = Instant::now();
+        let kind = request.type_name();
         if let Some(signal) = &opts.signal {
             if signal.is_aborted() {
                 return Ok(InternalExecuteResult::aborted(started));
@@ -166,6 +167,12 @@ impl ReplKernelManager {
         if let Some(signal) = &timeout_signal {
             signal.abort();
         }
+        tracing::debug!(
+            event = "kernel_request",
+            kind,
+            duration_ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok()
+        );
         result
     }
 

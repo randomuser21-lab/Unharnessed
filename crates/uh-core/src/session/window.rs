@@ -71,7 +71,6 @@ impl ReverseLines {
     }
 }
 
-
 /// Whole-branch accounting older than the retained suffix.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct WindowStats {
@@ -195,6 +194,12 @@ impl WindowedSessionStore {
         let mut reads = WindowReadStats::default();
         if let Some(snapshot) = window_cache::load(path, &file, &mut reads) {
             if let Some(store) = Self::from_snapshot(path, &mut file, snapshot, reads.clone())? {
+                tracing::debug!(
+                    event = "session_window",
+                    path = %path.display(),
+                    entries = store.entries.len(),
+                    cache_hit = true,
+                );
                 return Ok(Some(store));
             }
         }
@@ -264,7 +269,11 @@ impl WindowedSessionStore {
             // `Envelope` parse rejected it here, so keep falling back to the
             // ordinary full reader instead of treating it as `Unknown`.
             if let FileEntry::Unknown { rest } = &entry {
-                if rest.get("type").and_then(serde_json::Value::as_str).is_none() {
+                if rest
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+                {
                     return Ok(None);
                 }
             }
@@ -339,8 +348,7 @@ impl WindowedSessionStore {
                         Some(OlderPathUsage::from_usage_struct(&payload.aggregate_usage)),
                     ),
                     FileEntry::Unknown { rest } => {
-                        let target =
-                            rest.get("targetId").and_then(serde_json::Value::as_str);
+                        let target = rest.get("targetId").and_then(serde_json::Value::as_str);
                         let aggregate = rest
                             .get("aggregateUsage")
                             .filter(|aggregate| aggregate.is_object())
@@ -350,7 +358,9 @@ impl WindowedSessionStore {
                     _ => (None, None),
                 };
                 if let (Some(target), Some(aggregate)) = (target, aggregate) {
-                    older_aggregates.entry(target.to_owned()).or_insert(aggregate);
+                    older_aggregates
+                        .entry(target.to_owned())
+                        .or_insert(aggregate);
                 }
             }
             let Some(id) = entry.id() else {
@@ -539,6 +549,12 @@ impl WindowedSessionStore {
         let _ = window_cache::save(path, &snapshot);
         apply_attributions(&mut retained, &metadata_entries);
         super::apply_child_usage_attributions(&mut retained);
+        tracing::debug!(
+            event = "session_window",
+            path = %path.display(),
+            entries = retained.len(),
+            cache_hit = false,
+        );
         Ok(Some(Self {
             path: path.to_owned(),
             entries: retained,
@@ -880,9 +896,10 @@ fn entry_kind(entry: &FileEntry) -> &str {
         FileEntry::SessionState { .. } => "session_state",
         FileEntry::GitState { .. } => "git_state",
         FileEntry::CustomMessage { .. } => "custom_message",
-        FileEntry::Unknown { rest } => {
-            rest.get("type").and_then(serde_json::Value::as_str).unwrap_or("")
-        }
+        FileEntry::Unknown { rest } => rest
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
     }
 }
 
@@ -976,7 +993,8 @@ fn fold_older_message(
                 Some("toolResult") => stats.tool_results += 1,
                 Some("assistant") => {
                     stats.assistant_messages += 1;
-                    if let Some(blocks) = message.get("content").and_then(serde_json::Value::as_array)
+                    if let Some(blocks) =
+                        message.get("content").and_then(serde_json::Value::as_array)
                     {
                         stats.tool_calls += blocks
                             .iter()

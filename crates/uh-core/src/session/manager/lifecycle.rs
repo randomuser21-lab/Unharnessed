@@ -241,12 +241,19 @@ impl SessionManager {
             parent_session: Some(source_path.display().to_string()),
         });
         let branch = forked_branch_entries(entries);
+        let branch_len = branch.len();
         // The copied rows' assistant entries keep the append path durable
         // from the first new entry (TS writes the whole fork synchronously):
         // one predicate for the durable-append rule.
         forked.refresh_has_assistant_entry(&branch);
         forked.adopt_entries(branch);
         forked.flush_now().map_err(|error| error.to_string())?;
+        tracing::info!(
+            event = "session_forked",
+            source = %source_path.display(),
+            session_id = %forked.session_id,
+            entries = branch_len,
+        );
         Ok(forked)
     }
 
@@ -291,6 +298,12 @@ impl SessionManager {
             // constructor rides the same detach semantics the daemon's
             // engine uses).
             manager.adopt_window(window);
+            tracing::info!(
+                event = "session_resumed",
+                session_id = %manager.session_id,
+                entries = manager.file_entries.len(),
+                windowed = true,
+            );
             Ok(manager)
         })
         .await?
@@ -366,6 +379,11 @@ impl SessionManager {
                 self.rewrite_file();
             }
             self.build_index();
+            tracing::info!(
+                event = "session_loaded",
+                session_id = %self.session_id,
+                entries = self.file_entries.len(),
+            );
             self.flushed = true;
         } else {
             let explicit_path = self.session_file.clone();
@@ -436,6 +454,12 @@ impl SessionManager {
         if self.persist {
             self.session_file.clone_from(&session_file);
         }
+        tracing::info!(
+            event = "session_created",
+            session_id = %self.session_id,
+            cwd = %self.cwd.display(),
+            persist = self.persist,
+        );
         session_file
     }
     /// Materialize an in-memory session into a persisted file.

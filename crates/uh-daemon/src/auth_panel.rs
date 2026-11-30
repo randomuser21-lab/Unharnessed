@@ -282,8 +282,17 @@ impl AuthPanelHandle {
         // returns without sending (the blocking body's next
         // `cancelled` check reports the cancellation).
         if self.cancelled() {
+            tracing::debug!(event = "auth_error", reason = "the flow was cancelled");
             return None;
         }
+        // The prompt text is instructions, never a credential: only its
+        // length reaches the log.
+        tracing::info!(
+            event = "auth_login",
+            stage = "paste_prompt",
+            prompt_len = prompt.len(),
+            allow_empty
+        );
         let (reply, answer) = oneshot::channel();
         self.send(AuthPanelRequest::PastePrompt {
             prompt: prompt.to_string(),

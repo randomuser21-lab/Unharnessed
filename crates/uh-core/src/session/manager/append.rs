@@ -40,6 +40,12 @@ impl SessionManager {
         // A newer durable row supersedes any retained-but-unpersisted tip
         // the served context was still reaching for.
         self.unpersisted_leaf_id = None;
+        tracing::debug!(
+            event = "session_appended",
+            session_id = %self.session_id,
+            kind = crate::session::manager_ext::entry_type(entry),
+            entries = self.file_entries.len(),
+        );
         Ok(())
     }
 

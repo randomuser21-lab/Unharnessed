@@ -73,6 +73,12 @@ pub(crate) fn load_skill_from_file(
     let raw_content = match std::fs::read_to_string(file_path) {
         Ok(content) => content,
         Err(error) => {
+            tracing::warn!(
+                event = "skill_error",
+                path = %file_path.display(),
+                source,
+                error = %error
+            );
             diagnostics.push(ResourceDiagnostic::Warning {
                 message: error.to_string(),
                 path: Some(file_path.display().to_string()),
@@ -115,6 +121,12 @@ pub(crate) fn load_skill_from_file(
     }
 
     if description.trim().is_empty() {
+        tracing::warn!(
+            event = "skill_error",
+            path = %file_path.display(),
+            source,
+            "skill has no description"
+        );
         return (None, diagnostics);
     }
 

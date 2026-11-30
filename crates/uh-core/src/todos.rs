@@ -284,6 +284,11 @@ impl TodoDriver {
         session.append_custom_entry(TODO_STATE_CUSTOM_TYPE, Some(value))?;
         session.flush_now()?;
         self.state = next;
+        tracing::debug!(
+            event = "todos_updated",
+            session_id = %session.get_session_id(),
+            count = self.state.items.len(),
+        );
         Ok(())
     }
 }

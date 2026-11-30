@@ -109,6 +109,13 @@ pub(crate) async fn execute_prompt_session_command(
     autonomous: &Arc<tokio::sync::Mutex<AutonomousRuntimeState>>,
     command: &SessionSlashCommand,
 ) -> SessionCommandExecution {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        target: "harness.cli",
+        event = "run_start",
+        mode = "session_command",
+        command = command.name,
+    );
     // TS `_executeSelectedSessionCommand`: the action's `preparing` and
     // `running` phase frames bookend the durable echo row, and `/compact`'s
     // `compaction_start` goes out before the summarizer runs.
@@ -185,6 +192,15 @@ pub(crate) async fn execute_prompt_session_command(
     } else {
         goal.emit_queue_idle().await;
     }
+    tracing::info!(
+        target: "harness.cli",
+        event = "run_end",
+        mode = "session_command",
+        command = command.name,
+        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        exit_code = i32::from(execution.error.is_some()),
+        error = execution.error.as_deref().unwrap_or("-"),
+    );
     execution
 }
 

@@ -183,8 +183,38 @@ fn parse_rpc_response(
 
 /// The full handshake: initialize, the initialized notification, tools/list.
 /// Each step's session id feeds the next request; a rejected initialize
-/// (non-2xx or a JSON-RPC error) maps to the fixed categories.
+/// (non-2xx or a JSON-RPC error) maps to the fixed categories. The wrapper
+/// logs the outcome only — never the endpoint, which may carry credentials.
 async fn probe_endpoint(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    timeout: Duration,
+) -> ProbeOutcome {
+    let started = std::time::Instant::now();
+    let outcome = probe_endpoint_inner(client, url, token, timeout).await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match &outcome {
+        Ok(count) => tracing::debug!(
+            event = "mcp_call",
+            tool = "probe",
+            transport = "http",
+            duration_ms,
+            ok = true,
+            count = *count
+        ),
+        Err(error) => tracing::warn!(
+            event = "mcp_error",
+            tool = "probe",
+            transport = "http",
+            duration_ms,
+            error
+        ),
+    }
+    outcome
+}
+
+async fn probe_endpoint_inner(
     client: &reqwest::Client,
     url: &str,
     token: &str,

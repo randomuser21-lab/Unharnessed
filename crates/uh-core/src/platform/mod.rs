@@ -23,3 +23,17 @@ pub use process::{
 // retry, TS `renameOntoSync`).
 pub use rename::rename_onto;
 pub use shell::{get_shell_config, resolve_kernel_bash_shell, KernelShells, ShellConfig};
+
+/// Short, log-safe rendering of an error or path: bounded to `max` bytes so a
+/// diagnostic line never carries a whole response body.
+#[must_use]
+pub(crate) fn brief(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}

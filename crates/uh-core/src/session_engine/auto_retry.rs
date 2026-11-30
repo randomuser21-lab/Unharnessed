@@ -232,6 +232,15 @@ where
                 return Ok(message);
             }
         };
+        // The retry decision in the shared log: attempt, budget and the
+        // delay the wait seam is about to observe.
+        tracing::debug!(
+            event = "request_retry",
+            attempt = retries_performed,
+            max_attempts = policy.max_retries,
+            delay_ms,
+            outcome = "retry",
+        );
         emit(AutoRetryEvent::Start {
             attempt: retries_performed,
             max_attempts: policy.max_retries,

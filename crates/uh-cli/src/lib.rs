@@ -51,6 +51,7 @@ pub(crate) mod prompt_command;
 pub(crate) mod provider_login;
 pub(crate) mod public_command;
 pub(crate) mod session_export;
+use std::path::PathBuf;
 
 /// The runtime boundary: everything a mode-runner crate implements to plug
 /// into the `unharnessed` binary, plus the entry point that drives it.
@@ -63,21 +64,43 @@ pub mod print_runtime;
 pub(crate) mod print_session_command;
 pub use print_runtime::PrintRuntime;
 
+/// Install the process-wide harness diagnostic log
+/// (`<agentDir>/logs/harness.jsonl`, `UNHARNESSED_LOG` to filter,
+/// `off` to disable). Returns the log file path, or `None` when logging is
+/// off. The binary calls this once before anything else; the integration
+/// tests deliberately do not, so a test run never writes to the real agent
+/// dir.
+#[must_use]
+pub fn init_logging() -> Option<PathBuf> {
+    uh_log::init_with_agent_dir(&crate::config::get_agent_dir())
+}
+
 /// Entry point shared by the binary and the integration tests. Returns the
 /// process exit code.
 pub fn main_with_runtime(args: &[String], runtime: &dyn mode::Runtime) -> i32 {
-    match main_impl(args, runtime) {
+    let code = match main_impl(args, runtime) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error}");
             1
         }
-    }
+    };
+    tracing::info!(target: "harness.cli", event = "cli_exit", code);
+    code
 }
 
 fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String> {
     use std::io::IsTerminal;
 
+    // The launch's own lifecycle, before any mode runs: the argv count only
+    // (the arguments can carry prompts and keys), the log file the sink
+    // resolved, and the process id the entries carry.
+    tracing::info!(
+        target: "harness.cli",
+        event = "cli_start",
+        argc = args.len(),
+        log = uh_log::log_path().map_or_else(|| "-".to_string(), |path| path.display().to_string()),
+    );
     let offline_mode = args.iter().any(|arg| arg == "--offline")
         || crate::config::is_truthy_env_flag(
             std::env::var(crate::config::ENV_OFFLINE).ok().as_deref(),

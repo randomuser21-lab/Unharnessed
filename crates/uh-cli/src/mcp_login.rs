@@ -58,6 +58,41 @@ impl TerminalMcpAuth {
         ui: &dyn McpLoginUi,
         http: &dyn OAuthHttp,
     ) -> Result<String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "harness.cli",
+            event = "mcp_login",
+            service = server,
+        );
+        // Unknown and non-OAuth servers fail with the TS wording
+        // (`runMcpLogin`'s provider lookup).
+        let outcome = self.login_with_inner(server, ui, http).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(_) => tracing::info!(
+                target: "harness.cli",
+                event = "mcp_login",
+                service = server,
+                duration_ms,
+                outcome = "connected",
+            ),
+            Err(error) => tracing::error!(
+                target: "harness.cli",
+                event = "auth_error",
+                service = server,
+                duration_ms,
+                error = %error,
+            ),
+        }
+        outcome
+    }
+
+    async fn login_with_inner(
+        &self,
+        server: &str,
+        ui: &dyn McpLoginUi,
+        http: &dyn OAuthHttp,
+    ) -> Result<String> {
         // Unknown and non-OAuth servers fail with the TS wording
         // (`runMcpLogin`'s provider lookup).
         let context = self.manager().login_context(server)?;

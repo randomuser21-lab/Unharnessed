@@ -124,7 +124,7 @@ impl RequestTiming {
         prompt_build: Option<PromptBuildTiming>,
         log: RequestTimingLog,
     ) -> Self {
-        Self {
+        let timing = Self {
             request_seq,
             info: RequestInfo {
                 model: model.id.clone(),
@@ -138,7 +138,19 @@ impl RequestTiming {
             context_entries: prompt_build.map(|timing| timing.context_entries),
             stream_fn_entered_at: Instant::now(),
             inner: Mutex::default(),
-        }
+        };
+        // The shared JSONL log's request start: the per-request identity
+        // every later phase entry correlates on (the JSONL entries stay
+        // the single source of phase detail).
+        tracing::info!(
+            event = "request_start",
+            request_seq = request_seq,
+            phase = "stream-fn",
+            model = %timing.info.model,
+            provider = %timing.info.provider,
+            session_id = timing.info.session_id.as_deref().unwrap_or(""),
+        );
+        timing
     }
 
     /// request-sent: payload handed to the provider client.
@@ -334,6 +346,10 @@ impl RequestTiming {
             if let Some(request_bytes) = inner.request_bytes {
                 fields.insert("requestBytes".to_string(), json!(request_bytes));
             }
+            let sent_to_first_byte_ms = phases
+                .get("requestSentToFirstByteMs")
+                .and_then(Value::as_f64)
+                .map(round_ms);
             fields.insert("phases".to_string(), Value::Object(phases));
             let total_ms = self
                 .total_from_dispatch(done_at)
@@ -348,6 +364,27 @@ impl RequestTiming {
             if let Some(usage) = inner.usage {
                 fields.insert("usage".to_string(), usage.fields());
             }
+            // The shared log's request end: one line per request, the
+            // phase detail staying in the JSONL entry above.
+            let ttfb_ms = inner
+                .first_byte_at
+                .map(|at| round_ms(elapsed_ms(self.stream_fn_entered_at, at)));
+            let usage = inner.usage;
+            tracing::info!(
+                event = "request_end",
+                request_seq = self.request_seq,
+                phase = "stream-done",
+                model = %self.info.model,
+                provider = %self.info.provider,
+                session_id = self.info.session_id.as_deref().unwrap_or(""),
+                ttfb_ms = ttfb_ms.unwrap_or(0.0),
+                request_sent_to_first_byte_ms = sent_to_first_byte_ms.unwrap_or(0.0),
+                input = usage.map_or(0, |usage| usage.input),
+                output = usage.map_or(0, |usage| usage.output),
+                cache_read = usage.map_or(0, |usage| usage.cache_read),
+                cache_write = usage.map_or(0, |usage| usage.cache_write),
+                outcome = outcome.as_str(),
+            );
             fields
         };
         self.log.info("request timing summary", fields);

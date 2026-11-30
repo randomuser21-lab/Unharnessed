@@ -26,6 +26,14 @@ pub fn build_initial_message(
         parts.push(first.clone());
         messages.remove(0);
     }
+    // The combined prompt's length only, never its text.
+    let len = parts.iter().map(String::len).sum::<usize>() + parts.len().saturating_sub(1) * 2;
+    tracing::debug!(
+        target: "harness.cli",
+        event = "cli_initial_message",
+        parts = parts.len(),
+        len,
+    );
     InitialMessageResult {
         initial_message: (!parts.is_empty()).then(|| parts.join("\n\n")),
     }

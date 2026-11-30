@@ -120,6 +120,9 @@ impl SessionEngine {
         let last_error: RefCell<Option<String>> = RefCell::new(None);
         let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let emit = RefCell::new(emit);
+        // The park log's identity, captured before the move closure.
+        let park_provider = primary_target.model.provider.clone();
+        let park_model = primary_target.model.id.clone();
         let mut park = {
             let wakes = Arc::clone(&self.wakes);
             let parked = Arc::clone(&parked);
@@ -139,6 +142,13 @@ impl SessionEngine {
                             crate::autonomous::now_millis().saturating_add(resume_after_ms);
                         wakes.park_quota(resume_at_ms);
                         parked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // The park is a state change: one info line with
+                        // the provider that reported the reset.
+                        super::provider_park::record_provider_park(
+                            &park_provider,
+                            &park_model,
+                            resume_after_ms,
+                        );
                         Some(ProviderParkOutcome {
                             status_message: quota_parked_final_error(
                                 abort,
@@ -186,7 +196,21 @@ impl SessionEngine {
             |event| {
                 (emit.borrow_mut())(&event);
                 let outcome = match &event {
-                    AutoRetryEvent::Start { error_message, .. } => {
+                    AutoRetryEvent::Start {
+                        attempt,
+                        delay_ms,
+                        error_message,
+                        ..
+                    } => {
+                        // One line per retry attempt: the reason is the
+                        // provider's short error, truncated.
+                        let reason: String = error_message.chars().take(200).collect();
+                        tracing::warn!(
+                            event = "request_retry",
+                            attempt = *attempt,
+                            delay_ms = *delay_ms,
+                            reason = %reason,
+                        );
                         *last_error.borrow_mut() = Some(error_message.clone());
                         None
                     }

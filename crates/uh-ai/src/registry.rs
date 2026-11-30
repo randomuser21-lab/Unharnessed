@@ -65,11 +65,17 @@ pub fn register_api_provider(provider: Arc<dyn Provider>, source_id: Option<&str
 /// holding it).
 #[must_use]
 pub fn get_api_provider(api: &str) -> Option<Arc<dyn Provider>> {
-    registry()
+    let resolved = registry()
         .read()
         .unwrap()
         .get(api)
-        .map(|entry| entry.provider.clone())
+        .map(|entry| entry.provider.clone());
+    tracing::debug!(
+        event = "provider_resolved",
+        api,
+        resolved = resolved.is_some()
+    );
+    resolved
 }
 
 /// Unregister providers installed with the given source id (extension teardown).

@@ -228,7 +228,10 @@ pub(crate) fn normalize_python_skills(
         let label = format!("{} ({})", skill.import_name, skill.package_path);
         if let Some(start) = resolving.iter().position(|active| *active == label) {
             let cycle = resolving[start..].join(" -> ");
-            tracing::warn!("cyclic python-skill sibling dependency: {cycle} -> {label}; skipping");
+            tracing::warn!(
+                event = "skill_error",
+                "cyclic python-skill sibling dependency: {cycle} -> {label}; skipping"
+            );
             return;
         }
         resolving.push(label);
@@ -269,6 +272,7 @@ fn resolve_sibling_python_skill_dependency(
             Ok(entry) => entry,
             Err(error) => {
                 tracing::warn!(
+                    event = "skill_error",
                     "skipping unreadable sibling entry in {}: {error}",
                     siblings_dir.display()
                 );
@@ -279,6 +283,7 @@ fn resolve_sibling_python_skill_dependency(
             Ok(file_type) => file_type,
             Err(error) => {
                 tracing::warn!(
+                    event = "skill_error",
                     "skipping sibling entry with unreadable type in {}: {error}",
                     siblings_dir.display()
                 );

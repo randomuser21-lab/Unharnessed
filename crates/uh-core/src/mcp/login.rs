@@ -32,6 +32,27 @@ impl McpLoginContext {
     /// storage failed to load beforehand, or when saving the credential
     /// fails.
     pub async fn run(self, ui: &dyn McpLoginUi, http: &dyn OAuthHttp) -> Result<AuthCredential> {
+        tracing::info!(event = "auth_login", provider = %self.server, outcome = "start");
+        let started = std::time::Instant::now();
+        let result = self.run_inner(ui, http).await;
+        match &result {
+            Ok(_) => tracing::info!(
+                event = "auth_login",
+                provider = %self.server,
+                outcome = "ok",
+                duration_ms = started.elapsed().as_millis() as u64
+            ),
+            Err(error) => tracing::error!(
+                event = "auth_error",
+                provider = %self.server,
+                outcome = "failed",
+                error = crate::platform::brief(&error.to_string(), 200)
+            ),
+        }
+        result
+    }
+
+    async fn run_inner(&self, ui: &dyn McpLoginUi, http: &dyn OAuthHttp) -> Result<AuthCredential> {
         let provider_id = format!("mcp:{}", self.server);
         let credential = mcp_login(http, &self.config, ui).await?;
         let mut auth = self.auth_storage.lock().await;

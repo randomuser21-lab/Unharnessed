@@ -392,6 +392,11 @@ impl SessionLease {
         {
             return;
         }
+        tracing::info!(
+            event = "lease_released",
+            path = %self.session_path.display(),
+            owner = %self.token
+        );
         // Fold any rows appended since the last turn boundary into one fsync
         // before giving up ownership: a clean close must not leave the
         // session file's tail only in the page cache.
@@ -521,6 +526,11 @@ pub fn acquire_runtime_session_lease(
             fs::write(&owner_path, serde_json::to_string_pretty(&owner)? + "\n")?;
             match fs::rename(&candidate, &directory) {
                 Ok(()) => {
+                    tracing::info!(
+                        event = "lease_acquired",
+                        path = %canonical.display(),
+                        owner = std::process::id()
+                    );
                     return Ok(SessionLease {
                         session_path: canonical.clone(),
                         opened_path: session_path.to_path_buf(),
@@ -537,6 +547,11 @@ pub fn acquire_runtime_session_lease(
                     if is_rename_target_contention(&directory, &error, cfg!(windows)) {
                         match read_owner(&directory)? {
                             Some(existing) if owner_alive(&existing) => {
+                                tracing::warn!(
+                                    event = "lease_conflict",
+                                    path = %canonical.display(),
+                                    owner = existing.pid
+                                );
                                 return Err(SessionAlreadyActiveError::for_owner(
                                     &canonical.to_string_lossy(),
                                     Some(&existing),

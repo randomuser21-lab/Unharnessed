@@ -1,0 +1,14 @@
+[package]
+name = "uh-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process-wide JSONL diagnostic log for the harness."
+
+[dependencies]
+serde_json.workspace = true
+tracing.workspace = true
+uh-types.workspace = true
+
+[lints]
+workspace = true

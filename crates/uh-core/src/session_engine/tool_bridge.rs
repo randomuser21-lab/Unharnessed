@@ -315,6 +315,13 @@ impl AgentTool for ToolDefinitionBridge {
             // Only pay for the log's parameter copy when a log is attached.
             let logged_params = log.as_ref().map(|_| params.clone());
             let started = Instant::now();
+            // The tool call in the shared log: start and end bracket the
+            // execution, the usage log below keeps the full record.
+            tracing::info!(
+                event = "tool_start",
+                tool = %tool_name,
+                session_id = %session_id,
+            );
             let executed: anyhow::Result<ToolExecutionResult> =
                 execute_fn(&tool_call_id, params, Some(abort), tool_on_update).await;
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -327,9 +334,7 @@ impl AgentTool for ToolDefinitionBridge {
                         let excerpt = result
                             .content
                             .iter()
-                            .filter_map(
-                                crate::tools::tool_definition::ToolContentBlock::as_text,
-                            )
+                            .filter_map(crate::tools::tool_definition::ToolContentBlock::as_text)
                             .collect::<Vec<_>>()
                             .join("\n");
                         let error_message = if result.is_error {
@@ -358,6 +363,13 @@ impl AgentTool for ToolDefinitionBridge {
                     }
                     let details = result.details.clone().unwrap_or(serde_json::Value::Null);
                     let is_error = result.is_error;
+                    tracing::info!(
+                        event = "tool_end",
+                        tool = %tool_name,
+                        session_id = %session_id,
+                        duration_ms,
+                        ok = !is_error,
+                    );
                     Ok(AgentToolResult {
                         content: convert_content(result),
                         details,
@@ -379,6 +391,13 @@ impl AgentTool for ToolDefinitionBridge {
                             "",
                         ));
                     }
+                    tracing::info!(
+                        event = "tool_end",
+                        tool = %tool_name,
+                        session_id = %session_id,
+                        duration_ms,
+                        ok = false,
+                    );
                     Err(error)
                 }
             }

@@ -120,6 +120,11 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
                 }
             }
             name_winner.insert(skill.name.clone(), skill.file_path.clone());
+            tracing::info!(
+                event = "skill_loaded",
+                name = %skill.name,
+                source = %skill.source_info.source
+            );
             skills.push(skill);
         }
     };

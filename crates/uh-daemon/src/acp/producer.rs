@@ -290,6 +290,14 @@ impl UpdateProducer {
     /// mapping state and stamping the whole fan-out in one lock hold.
     pub async fn publish_engine_event(&self, event: &AcpEngineEvent, turn_id: u64) -> bool {
         let updates = self.map_event(event).await;
+        // One debug line per event, never per streamed delta.
+        if !matches!(event, AcpEngineEvent::AssistantDelta { .. }) {
+            tracing::debug!(
+                event = "acp_event",
+                kind = event.kind(),
+                count = updates.len()
+            );
+        }
         self.publish_many(&updates, turn_id, UnharnessedEventPhase::Event, None)
             .await
     }

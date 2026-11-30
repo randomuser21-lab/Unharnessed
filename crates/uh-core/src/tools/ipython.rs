@@ -464,16 +464,14 @@ pub async fn execute_ipython(
     // so the callback reaches the kernel's `'static` execute future and
     // live output is forwarded/persisted during execution, not only at the
     // end.
-    let stream_update: StreamFn = Some(Arc::new(
-        move |chunk: &str, _stream: &'static str| {
-            if let Some(on_update) = &on_update {
-                on_update(ToolUpdate {
-                    content: vec![ToolContentBlock::text(chunk.to_string())],
-                    details: Some(json!({ "status": "ok" })),
-                });
-            }
-        },
-    ));
+    let stream_update: StreamFn = Some(Arc::new(move |chunk: &str, _stream: &'static str| {
+        if let Some(on_update) = &on_update {
+            on_update(ToolUpdate {
+                content: vec![ToolContentBlock::text(chunk.to_string())],
+                details: Some(json!({ "status": "ok" })),
+            });
+        }
+    }));
 
     let result = execute_with_busy_kernel_choice(
         options.provisioner.as_ref(),
@@ -1037,14 +1035,15 @@ async fn execute_isolated_batch(
     // Seed the session-wide output byte counter once from any files a previous
     // batch left in this session's output dir; per-chunk appends then bump this
     // running total instead of re-scanning the whole directory every chunk.
-    let session_used = Arc::new(AtomicU64::new(
-        std::fs::read_dir(&output_root).map_or(0, |entries| {
+    let session_used = Arc::new(AtomicU64::new(std::fs::read_dir(&output_root).map_or(
+        0,
+        |entries| {
             entries
                 .filter_map(Result::ok)
                 .map(|entry| std::fs::metadata(entry.path()).map_or(0, |m| m.len()))
                 .sum()
-        }),
-    ));
+        },
+    )));
     let semaphore = Arc::clone(&options.jobs.semaphore);
     let total_sources = cells.len() + duplicates.len();
     let mut ack_lines: HashMap<usize, String> = HashMap::new();
@@ -1052,8 +1051,7 @@ async fn execute_isolated_batch(
         let jobs = Arc::clone(&options.jobs);
         let handle = options.jobs.next_handle();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let output_path =
-            output_root.join(format!("bg-{}.out", handle.trim_start_matches("bg:")));
+        let output_path = output_root.join(format!("bg-{}.out", handle.trim_start_matches("bg:")));
         let provisioner = options.provisioner.spawn_child(
             format!("{}-bg-{}", options.session_id, execution_index),
             dir,
@@ -1106,7 +1104,9 @@ async fn execute_isolated_batch(
             if text.is_empty() {
                 return;
             }
-            let mut guard = stream_file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = stream_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(file) = guard.as_mut() {
                 let _ = append_bounded(file, text.as_bytes(), &file_len, &session_used);
             }
@@ -1279,6 +1279,7 @@ async fn execute_isolated_batch(
 /// The `ipython` tool definition: exact name, schema, and description.
 #[must_use]
 pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -> ToolDefinition {
+    tracing::debug!(event = "tool_registered", name = "ipython");
     let options = Arc::new(options);
     let execute: crate::tools::tool_definition::ExecuteFn = {
         let options = options;

@@ -16,6 +16,32 @@ pub fn run(options: &RunOptions) -> Result<i32, String> {
 }
 
 async fn list(options: &RunOptions) -> Result<i32, String> {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        target: "harness.cli",
+        event = "list_models",
+        search = options.list_models.clone().flatten().unwrap_or_default(),
+    );
+    let outcome = list_inner(options).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match &outcome {
+        Ok(code) => tracing::info!(
+            target: "harness.cli",
+            event = "list_models",
+            duration_ms,
+            exit_code = *code,
+        ),
+        Err(error) => tracing::error!(
+            target: "harness.cli",
+            event = "list_models",
+            duration_ms,
+            error = %error,
+        ),
+    }
+    outcome
+}
+
+async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     let config = &options.config;
     let auth = uh_core::auth::AuthStorage::create(&config.agent_dir);
     let mut registry =
@@ -44,6 +70,11 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
         None => models,
     };
     filtered.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
+    tracing::debug!(
+        target: "harness.cli",
+        event = "list_models",
+        count = filtered.len(),
+    );
     print_table(&filtered);
     Ok(0)
 }

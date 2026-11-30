@@ -388,6 +388,11 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         let request = match jsonrpc::parse_line(&line) {
             Ok(incoming) => incoming,
             Err(error_response) => {
+                tracing::error!(
+                    event = "acp_error",
+                    method = "parse",
+                    error = "the frame is not a JSON-RPC message"
+                );
                 let _ = tx.send(error_response).await;
                 continue;
             }
@@ -554,9 +559,19 @@ fn spawn_handler(
     tokio::spawn(async move {
         match request {
             Incoming::Request { id, method, params } => {
-                if !providers.handle_request(&id, &method, &params, &tx).await {
-                    handle_request(id, method, params, state, mode, tx).await;
-                }
+                let began = std::time::Instant::now();
+                tracing::info!(event = "acp_request", method = %method, id = %id);
+                let handled = if providers.handle_request(&id, &method, &params, &tx).await {
+                    true
+                } else {
+                    handle_request(id, &method, params, state, mode, tx).await
+                };
+                tracing::info!(
+                    event = "acp_response",
+                    method = %method,
+                    duration_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ok = handled
+                );
             }
             Incoming::Notification { method, params } => {
                 if method == providers::LOGIN_CANCEL {
@@ -575,18 +590,18 @@ fn spawn_handler(
 #[allow(clippy::too_many_arguments)]
 async fn handle_request(
     id: Value,
-    method: String,
+    method: &str,
     params: Value,
     state: Arc<Mutex<ConnectionState>>,
     mode: AcpModeState,
     tx: producer::FrameSink,
-) {
+) -> bool {
     let (cwd, agent_dir) = (&mode.actual_cwd, &mode.agent_dir);
-    if settings::handle_request(&id, &method, &params, cwd, agent_dir, &tx).await
-        || mcp_servers::handle_request(&id, &method, &params, cwd, agent_dir, &tx).await
+    if settings::handle_request(&id, method, &params, cwd, agent_dir, &tx).await
+        || mcp_servers::handle_request(&id, method, &params, cwd, agent_dir, &tx).await
         || skills::handle_request(
             &id,
-            &method,
+            method,
             &params,
             cwd,
             agent_dir,
@@ -594,32 +609,54 @@ async fn handle_request(
             &tx,
         )
         .await
-        || history::handle_request(&id, &method, &params, &mode.engine, agent_dir, &tx).await
-        || kernel::handle_request(&id, &method, &params, &state, &mode, &tx).await
+        || history::handle_request(&id, method, &params, &mode.engine, agent_dir, &tx).await
+        || kernel::handle_request(&id, method, &params, &state, &mode, &tx).await
     {
-        return;
+        return true;
     }
-    match method.as_str() {
-        "initialize" => handle_initialize(&id, &params, &mode.product_version, &tx).await,
+    match method {
+        "initialize" => {
+            handle_initialize(&id, &params, &mode.product_version, &tx).await;
+            true
+        }
         "session/new" => {
             handle_session_new(id, params, state, mode, tx).await;
+            true
         }
         "session/load" => {
             handle_session_load(id, params, state, mode, tx).await;
+            true
         }
-        "session/list" => handle_session_list(&id, &params, &mode, &tx).await,
+        "session/list" => {
+            handle_session_list(&id, &params, &mode, &tx).await;
+            true
+        }
         "session/prompt" => {
             prompt::handle_session_prompt(id, params, state, mode, tx).await;
+            true
         }
         "session/set_config_option" => {
             in_process_config::handle_set_config_option(id, params, state, mode, tx).await;
+            true
         }
         "session/close" => {
             handle_session_close(id, params, state, mode, tx).await;
+            true
         }
-        rewind::REWIND => rewind::handle_rewind(id, params, state, mode, tx).await,
-        steer::STEER => steer::handle_steer(id, params, state, mode, tx).await,
+        rewind::REWIND => {
+            rewind::handle_rewind(id, params, state, mode, tx).await;
+            true
+        }
+        steer::STEER => {
+            steer::handle_steer(id, params, state, mode, tx).await;
+            true
+        }
         other => {
+            tracing::error!(
+                event = "acp_error",
+                method = %other,
+                error = "method not found"
+            );
             let _ = tx
                 .send(jsonrpc::error_response(
                     &id,
@@ -628,6 +665,7 @@ async fn handle_request(
                     Some(&json!({ "method": other })),
                 ))
                 .await;
+            false
         }
     }
 }
@@ -639,6 +677,11 @@ async fn handle_initialize(
     tx: &producer::FrameSink,
 ) {
     if let Err(error_response) = validate_initialize(id, params) {
+        tracing::error!(
+            event = "acp_error",
+            method = "initialize",
+            error = "the protocol version is not a number"
+        );
         let _ = tx.send(error_response).await;
         return;
     }
@@ -1098,12 +1141,21 @@ fn stop_reason_response(stop_reason: AcpStopReason) -> Value {
 }
 
 fn internal_error(id: &Value, details: &str) -> Value {
+    tracing::error!(event = "acp_error", id = %id, error = %truncate(details));
     jsonrpc::error_response(
         id,
         jsonrpc::INTERNAL_ERROR,
         "Internal error",
         Some(&json!({ "details": details })),
     )
+}
+
+/// An error message short enough for one log line: the diagnostic log
+/// carries identifiers and counts, never a payload.
+fn truncate(text: &str) -> &str {
+    text.char_indices()
+        .nth(200)
+        .map_or(text, |(at, _)| &text[..at])
 }
 
 /// The internal-error response with a null id, for handlers that apply the

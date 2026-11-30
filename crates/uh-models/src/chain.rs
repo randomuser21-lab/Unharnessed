@@ -256,6 +256,7 @@ impl ModelCatalog {
             // because the caller has already confirmed the user is signed in.
             self.set_openrouter_enabled(true);
             tracing::debug!(
+                event = "model_catalog_refresh",
                 refreshed = refreshed.map(|models| models.len()),
                 "openrouter list refresh settled"
             );
@@ -275,6 +276,7 @@ impl ModelCatalog {
         tokio::spawn(async move {
             let refreshed = catalog.refresh(force).await;
             tracing::debug!(
+                event = "model_catalog_refresh",
                 trigger = ?trigger,
                 refreshed = refreshed.map(|models| models.len()),
                 "catalog refresh settled"
@@ -326,6 +328,7 @@ impl ModelCatalog {
             if let Some(additions) = &self.additions {
                 let refreshed = additions.refresh(force).await;
                 tracing::debug!(
+                    event = "model_catalog_refresh",
                     refreshed = refreshed.map(|models| models.len()),
                     "model additions refresh settled"
                 );

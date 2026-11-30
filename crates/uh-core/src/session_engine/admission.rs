@@ -120,6 +120,13 @@ impl AgentSession {
         }
 
         let busy = self.agent.is_streaming().await;
+        // The admission decision in the shared log: a busy session that
+        // steers or queues is the normal path, not a failure.
+        tracing::debug!(
+            event = "admission",
+            outcome = if busy { "busy" } else { "admitted" },
+            count = images.len(),
+        );
         if busy && options.streaming_behavior.is_none() {
             anyhow::bail!(
                 "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."

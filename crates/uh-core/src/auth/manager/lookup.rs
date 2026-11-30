@@ -154,6 +154,18 @@ impl AuthStorage {
     ///    its fresher credential: this attempt writes nothing and serves
     ///    the peer's.
     fn refresh_oauth(&mut self, provider_id: &str) -> Option<AuthCredential> {
+        let started = std::time::Instant::now();
+        let refreshed = self.refresh_oauth_inner(provider_id);
+        tracing::debug!(
+            event = "auth_refresh",
+            provider = provider_id,
+            outcome = if refreshed.is_some() { "ok" } else { "miss" },
+            duration_ms = started.elapsed().as_millis() as u64
+        );
+        refreshed
+    }
+
+    fn refresh_oauth_inner(&mut self, provider_id: &str) -> Option<AuthCredential> {
         // LOAD: no document lock.
         let Ok(content) = self.storage.read() else {
             // The locked run failed the way the old single-lock shape
@@ -200,7 +212,11 @@ impl AuthStorage {
             Err(error) => {
                 // Unfenced, it could spend the token a peer is spending;
                 // a peer may have refreshed meanwhile.
-                tracing::warn!("not refreshing {provider_id}: {error:#}");
+                tracing::warn!(
+                    event = "auth_error",
+                    provider = provider_id,
+                    "not refreshing: {error:#}"
+                );
                 self.record_refresh_failure(provider_id, &credential);
                 self.reload();
                 return self.data.credential(provider_id).filter(|credential| {

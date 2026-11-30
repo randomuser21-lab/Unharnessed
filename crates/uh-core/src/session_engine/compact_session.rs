@@ -193,6 +193,11 @@ pub async fn execute_compaction(
     options: CompactOptions<'_>,
 ) -> anyhow::Result<CompactOutcome> {
     let started_at = std::time::Instant::now();
+    // Compaction is a lifecycle step: one line at entry, one at commit.
+    tracing::info!(
+        event = "compaction_start",
+        session_id = %session.get_session_id(),
+    );
     let all_entries = session.retained_entries();
     // Resolve the cut over the active branch (the root-to-leaf path), never
     // the whole session file: after a rewind the abandoned rows remain in
@@ -524,6 +529,15 @@ pub async fn execute_compaction(
             "firstKeptEntryId": result.first_kept_entry_id,
             "persisted": session.is_persisted(),
         }),
+    );
+    // The committed compaction: token counts on both sides of the cut.
+    let tokens_after = context_tokens(session.retained_entries(), session.get_leaf_id());
+    tracing::info!(
+        event = "compaction_end",
+        session_id = %session.get_session_id(),
+        tokens_before = result.tokens_before,
+        tokens_after,
+        outcome = "ok",
     );
     Ok(CompactOutcome::Ran(Box::new(CompactRun {
         result,

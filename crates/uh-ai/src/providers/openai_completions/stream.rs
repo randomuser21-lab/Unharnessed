@@ -617,6 +617,18 @@ async fn run_stream(
     // non-OK status (2xx only) and whose `APIError` message the provider
     // surfaces verbatim as the assistant message's error message.
     if !(200..300).contains(&response.status) {
+        // A retryable class is the only retry signal this layer sees; the
+        // ladder itself is host-owned. The body is never logged.
+        if response.status == 429 || response.status >= 500 {
+            tracing::warn!(
+                event = "request_retry",
+                provider = %model.provider,
+                model = %model.id,
+                attempt = 1,
+                status = response.status,
+                reason = "retryable_status",
+            );
+        }
         let body = response.read_all_text().await.unwrap_or_default();
         return Err(openai_http_error(
             response.status,

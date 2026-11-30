@@ -852,6 +852,11 @@ impl AuthStorage {
         if self.load_error.is_some() {
             return;
         }
+        let outcome = if credential.is_some() {
+            "stored"
+        } else {
+            "removed"
+        };
         let mut next_credential = credential;
         let result = self.storage.with_lock(&mut |current| {
             let mut data = parse_storage_data(current.as_deref())?;
@@ -863,9 +868,16 @@ impl AuthStorage {
             Ok(((), Some(content)))
         });
         if let Err(error) = result {
+            tracing::error!(
+                event = "auth_error",
+                provider = provider,
+                outcome = "write_failed",
+                error = crate::platform::brief(&error.to_string(), 200)
+            );
             self.errors.push(error.to_string());
             return;
         }
+        tracing::info!(event = "auth_login", provider = provider, outcome);
         // Reload from what we wrote.
         self.reload();
     }

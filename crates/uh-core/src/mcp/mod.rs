@@ -335,7 +335,9 @@ impl McpManager {
                                 Ok(parsed) => Some((server, parsed)),
                                 Err(error) => {
                                     tracing::warn!(
-                                        "ignoring invalid MCP server config \"{server}\": {error}"
+                                        event = "mcp_error",
+                                        server = %server,
+                                        "ignoring invalid MCP server config: {error}"
                                     );
                                     None
                                 }

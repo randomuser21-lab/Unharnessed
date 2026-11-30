@@ -44,6 +44,14 @@ impl SettingsManager {
         let (project, _, project_load_error) =
             load_scope(storage.as_ref(), SettingsScope::Project, &mut errors);
         let merged = deep_merge(&global, &project);
+        tracing::info!(
+            event = "settings_loaded",
+            source = storage.source(),
+            global = path_label(storage.path(SettingsScope::Global)),
+            project = path_label(storage.path(SettingsScope::Project)),
+            keys = merged_key_count(&merged),
+            errors = errors.len(),
+        );
         Self {
             storage,
             global,
@@ -138,6 +146,12 @@ impl SettingsManager {
         self.project_load_error = project_load_error;
         self.errors = errors;
         self.merged = deep_merge(&self.global, &self.project);
+        tracing::info!(
+            event = "settings_reload",
+            source = self.storage.source(),
+            keys = merged_key_count(&self.merged),
+            errors = self.errors.len(),
+        );
         Ok(())
     }
 
@@ -815,6 +829,17 @@ fn load_scope(
         other => other,
     };
     (from_value_lenient(&migrated), Some(migrated), None)
+}
+
+/// The load log's path rendering: an absent path logs empty, never `None`.
+fn path_label(path: Option<&std::path::Path>) -> String {
+    path.map_or_else(String::new, |path| path.display().to_string())
+}
+
+/// Number of top-level keys in a settings document (the load log's size cue).
+fn merged_key_count(settings: &Settings) -> usize {
+    serde_json::to_value(settings)
+        .map_or(0, |value| value.as_object().map_or(0, serde_json::Map::len))
 }
 
 #[cfg(test)]

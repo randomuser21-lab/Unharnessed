@@ -130,6 +130,40 @@ impl CatalogFetcher {
         etag: Option<&str>,
         extra_headers: &[(String, String)],
     ) -> Result<FetchOutcome, FetchError> {
+        let started = std::time::Instant::now();
+        let result = self.fetch_with_inner(url, etag, extra_headers).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(FetchOutcome::Fresh { body, .. }) => tracing::info!(
+                event = "model_catalog_fetch",
+                source = url,
+                status = 200,
+                bytes = body.len(),
+                duration_ms,
+            ),
+            Ok(FetchOutcome::NotModified) => tracing::info!(
+                event = "model_catalog_fetch",
+                source = url,
+                status = 304,
+                duration_ms,
+            ),
+            Err(error) => tracing::warn!(
+                event = "model_catalog_error",
+                source = url,
+                status = error.status(),
+                message = log_message(&error.to_string()),
+                duration_ms,
+            ),
+        }
+        result
+    }
+
+    async fn fetch_with_inner(
+        &self,
+        url: &str,
+        etag: Option<&str>,
+        extra_headers: &[(String, String)],
+    ) -> Result<FetchOutcome, FetchError> {
         let mut request = self
             .client
             .get(url)
@@ -199,6 +233,19 @@ impl CatalogFetcher {
                 .map(str::to_string),
         })
     }
+}
+
+/// Short, char-boundary-safe error text for the JSONL log (never a body).
+pub(crate) fn log_message(message: &str) -> &str {
+    const MAX_LOG_MESSAGE: usize = 200;
+    if message.len() <= MAX_LOG_MESSAGE {
+        return message;
+    }
+    let mut end = MAX_LOG_MESSAGE;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
 }
 
 #[cfg(test)]

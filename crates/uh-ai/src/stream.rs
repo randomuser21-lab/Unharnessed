@@ -193,7 +193,9 @@ fn json_chars(
     let chars = serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64);
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= JSON_CHAR_CACHE_LIMIT {
-            if let Some(oldest) = cache.keys().next().copied() { cache.remove(&oldest); }
+            if let Some(oldest) = cache.keys().next().copied() {
+                cache.remove(&oldest);
+            }
         }
         let memo = cache.entry(key).or_insert(JsonCharMemo {
             chars,
@@ -253,7 +255,9 @@ fn text_chars_in(text: &str, cache: &Mutex<HashMap<u64, TextCharMemo>>) -> u64 {
     let chars = text.chars().count() as u64;
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= TEXT_CHAR_CACHE_LIMIT {
-            if let Some(oldest) = cache.keys().next().copied() { cache.remove(&oldest); }
+            if let Some(oldest) = cache.keys().next().copied() {
+                cache.remove(&oldest);
+            }
         }
         match cache.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -391,6 +395,20 @@ pub fn stream(
     options: Option<StreamOptions>,
 ) -> Result<AssistantMessageEventStream, ProviderError> {
     let provider = resolve_provider(&model.api)?;
+    tracing::debug!(
+        event = "provider_resolved",
+        provider = %model.provider,
+        model = %model.id,
+        api = %model.api
+    );
+    // One `request_start` per provider call; the matching `request_end` is
+    // emitted by the event stream when the terminal event lands.
+    tracing::info!(
+        event = "request_start",
+        provider = %model.provider,
+        model = %model.id,
+        stream = true
+    );
     let mut options = options;
     clamp_output_budget(model, context, options.as_mut());
     Ok(provider.stream(model, context, options.as_ref()))
@@ -421,6 +439,18 @@ pub fn stream_simple(
     options: Option<SimpleStreamOptions>,
 ) -> Result<AssistantMessageEventStream, ProviderError> {
     let provider = resolve_provider(&model.api)?;
+    tracing::debug!(
+        event = "provider_resolved",
+        provider = %model.provider,
+        model = %model.id,
+        api = %model.api
+    );
+    tracing::info!(
+        event = "request_start",
+        provider = %model.provider,
+        model = %model.id,
+        stream = true
+    );
     let mut options = options;
     // A `None` caller still gets the default output budget downstream
     // (`build_base_options` fills the model's max output), so

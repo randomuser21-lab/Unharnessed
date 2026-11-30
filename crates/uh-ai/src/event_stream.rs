@@ -142,23 +142,49 @@ impl SharedState {
 
 struct Shared {
     state: Mutex<SharedState>,
+    started_at: std::time::Instant,
 }
 
 impl Shared {
     fn push(&self, event: AssistantMessageEvent) {
-        let mut state = self.state.lock().unwrap();
-        if state.done {
-            return;
-        }
-        if event.is_terminal() {
-            state.done = true;
-            if let Some(message) = event.terminal_message() {
-                state.resolve(message);
+        // Captured before the lock: the log must never run under it. The
+        // terminal event's message is the request's final state.
+        let end = event.terminal_message().map(|message| {
+            (
+                message.provider,
+                message.model,
+                message.stop_reason,
+                message.usage,
+            )
+        });
+        let started_at = self.started_at;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.done {
+                return;
+            }
+            if event.is_terminal() {
+                state.done = true;
+                if let Some(message) = event.terminal_message() {
+                    state.resolve(message);
+                }
+            }
+            state.queue.push_back(event);
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
             }
         }
-        state.queue.push_back(event);
-        if let Some(waker) = state.waker.take() {
-            waker.wake();
+        if let Some((provider, model, stop_reason, usage)) = end {
+            tracing::info!(
+                event = "request_end",
+                provider = %provider,
+                model = %model,
+                stop_reason = ?stop_reason,
+                duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                input_tokens = usage.input,
+                output_tokens = usage.output,
+                total_tokens = usage.total_tokens
+            );
         }
     }
 
@@ -212,6 +238,7 @@ impl AssistantMessageEventStream {
     pub fn new() -> (AssistantMessageEventWriter, Self) {
         let shared = Arc::new(Shared {
             state: Mutex::new(SharedState::default()),
+            started_at: std::time::Instant::now(),
         });
         (
             AssistantMessageEventWriter {
