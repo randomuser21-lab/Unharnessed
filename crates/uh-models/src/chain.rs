@@ -196,16 +196,21 @@ impl ModelCatalog {
 
     /// Resolve the current catalog through the no-cold-start chain.
     /// Never fails; never blocks on the network.
-    pub fn resolve(&self) -> Vec<Model> {
-        let base = match self.provider_cache.get(PUBLIC_SCOPE) {
+    ///
+    /// The result is shared (`Arc`): the common path (no additions, no
+    /// live `OpenRouter` overlay) hands back the cached base list without
+    /// re-cloning it — the compiled fallback returns the shared compiled
+    /// `Arc` itself. A merge only materialises a fresh `Vec` when an
+    /// overlay actually applies, reusing the base allocation when it is
+    /// uniquely held.
+    pub fn resolve(&self) -> Arc<Vec<Model>> {
+        let base: Arc<Vec<Model>> = match self.provider_cache.get(PUBLIC_SCOPE) {
             Some(remote) => {
                 // Step 1: validated last-good cache + the compiled offline
-                // catalog entries.
+                // catalog entries (borrowed from the cached slice).
                 let mut models = remote;
-                for model in transports::offline_catalog_entries() {
-                    models.push(model);
-                }
-                models
+                models.extend(transports::offline_catalog_entries_slice().iter().cloned());
+                Arc::new(models)
             }
             // Step 2: packaged bundled snapshot (damaged assets are None).
             None => match self
@@ -213,20 +218,26 @@ impl ModelCatalog {
                 .read_models()
                 .and_then(|asset| load_bundled_models(&asset, &self.templates))
             {
-                Some(bundled) => bundled,
-                // Step 3: compiled fallback.
-                None => self.compiled.as_ref().clone(),
+                Some(bundled) => Arc::new(bundled),
+                // Step 3: compiled fallback — share the compiled list, no clone.
+                None => Arc::clone(&self.compiled),
             },
         };
         let base = match self.additions.as_ref().and_then(ModelAdditions::get) {
-            Some(additions) => merge_model_additions(base, &additions),
+            Some(additions) => Arc::new(merge_model_additions(
+                Arc::try_unwrap(base).unwrap_or_else(|arc| (*arc).clone()),
+                &additions,
+            )),
             None => base,
         };
         if !self.openrouter_overlay_enabled() {
             return base;
         }
         match self.openrouter.as_ref().and_then(OpenRouterCatalog::get) {
-            Some(openrouter) => merge_openrouter_models(base, &openrouter),
+            Some(openrouter) => Arc::new(merge_openrouter_models(
+                Arc::try_unwrap(base).unwrap_or_else(|arc| (*arc).clone()),
+                &openrouter,
+            )),
             None => base,
         }
     }

@@ -382,7 +382,19 @@ pub fn load_custom_models(
             }
         }
     };
-    if let Err(error) = validate_config(&config, built_in_providers) {
+    load_custom_models_from_config(&config, built_in_providers, built_in_defaults)
+}
+
+/// Build custom models + override maps from an already-parsed
+/// [`ModelsConfig`]. Splitting the parse from the build lets a caller that
+/// also needs the raw config (provider request auth, per-model headers)
+/// parse models.json once instead of twice.
+pub fn load_custom_models_from_config(
+    config: &ModelsConfig,
+    built_in_providers: &dyn Fn(&str) -> bool,
+    built_in_defaults: &dyn Fn(&str) -> Option<(String, String)>,
+) -> CustomModelsResult {
+    if let Err(error) = validate_config(config, built_in_providers) {
         return CustomModelsResult {
             error: Some(error),
             ..Default::default()

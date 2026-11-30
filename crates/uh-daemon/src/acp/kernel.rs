@@ -44,9 +44,25 @@ const RESTORED: &str = "_unharnessed/kernel/restored";
 /// one is looked at again this often, for this long.
 const PORT_PROBE_EVERY: Duration = Duration::from_secs(2);
 const PORT_PROBE_FOR: Duration = Duration::from_secs(60);
-/// While a command runs, the list is read again this often all the same.
+/// While a command runs, the list is read again this often all the same, so a
+/// running command's row is never older than this.
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const LSOF_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The last `bash_activity("list")` answer: the panel is rescanned only when a
+/// kernel change invalidates it, never on every timer tick. The `lsof` answer
+/// travels with it, so the same set of process groups is never probed twice --
+/// that spawn is the 39-64 ms cost.
+struct Listed {
+    /// When the answer was read.
+    at: Instant,
+    /// The process groups the ports were probed for, and what `lsof` answered.
+    probed: (Vec<i64>, HashMap<i64, Vec<u16>>),
+    /// The rows as last sent, `None` until the first send.
+    sent: Option<Value>,
+    /// Whether a kernel change arrived since the answer was read.
+    stale: bool,
+}
 
 /// Send the panel the kernel's lists each time they change.
 pub(super) async fn watch(
@@ -58,11 +74,14 @@ pub(super) async fn watch(
     mode.engine.watch_kernel(Arc::new(move |change| {
         let _ = changes_tx.send(change);
     }));
-    let mut sent_commands: Option<Value> = None;
     let mut sent_variables: Option<Value> = None;
     let mut sent_jobs: Option<Value> = None;
     // When each running command was first seen, for the port probes.
     let mut seen: HashMap<String, Instant> = HashMap::new();
+    // The activity list costs a kernel round trip and, for a young command, a
+    // 39-64 ms `lsof`: keep the last answer and read again only when a kernel
+    // change invalidates it, or a running command is due for a refresh.
+    let mut listed: Option<Listed> = None;
     let mut next: Option<Duration> = None;
     loop {
         let change = match next {
@@ -81,8 +100,10 @@ pub(super) async fn watch(
         // runs they are already queued. One yield lets an event path still
         // running hand over the rest of its burst; no fixed timer is needed.
         tokio::task::yield_now().await;
+        let mut activity = false;
         while let Ok(change) = changes.try_recv() {
             cell |= change == KernelChange::Cell;
+            activity |= change == KernelChange::Bash;
         }
         let session_id = {
             let state = state.lock().await;
@@ -122,8 +143,52 @@ pub(super) async fn watch(
             let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
             sent_jobs = Some(jobs);
         }
-        let commands = commands(&mode.engine).await;
         let now = Instant::now();
+        // Only a real change invalidates the list: a tick that found none, with
+        // no running command due for a refresh, reuses the cached rows and the
+        // ports they carry.
+        let rescan = match &listed {
+            None => true,
+            Some(cache) => cache.stale || activity || now.duration_since(cache.at) >= HEARTBEAT,
+        };
+        let commands: Vec<Value> = if rescan {
+            let answer = mode.engine.bash_activity("list", None, 50).await.ok();
+            // The rows carry no pid, so the groups to probe are read from the
+            // kernel's own answer, before it is turned into rows.
+            let groups: Vec<i64> = answer
+                .as_ref()
+                .map(|listed| {
+                    listed["activities"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|row| row["background"] == true && row["status"] == "running")
+                        .filter_map(|row| row["pid"].as_i64())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            // `lsof` answers for the groups it was asked about: the same groups
+            // keep their answer, so an unchanged list spawns nothing.
+            let ports = match &listed {
+                Some(cache) if cache.probed.0 == groups => cache.probed.1.clone(),
+                _ => listening_ports(&groups).await,
+            };
+            let rows = activity_rows(answer.as_ref(), &ports);
+            listed = Some(Listed {
+                at: Instant::now(),
+                probed: (groups, ports),
+                sent: None,
+                stale: false,
+            });
+            rows
+        } else {
+            listed
+                .as_ref()
+                .and_then(|cache| cache.sent.as_ref())
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
         seen.retain(|id, _| commands.iter().any(|row| row["id"] == json!(id)));
         let mut probing = false;
         let mut running = false;
@@ -145,10 +210,16 @@ pub(super) async fn watch(
             None
         };
         let commands = Value::Array(commands);
-        if sent_commands.as_ref() != Some(&commands) {
-            let params = json!({ "sessionId": session_id, "commands": commands });
-            let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
-            sent_commands = Some(commands);
+        if let Some(cache) = listed.as_mut() {
+            if cache.sent.as_ref() != Some(&commands) {
+                let params = json!({ "sessionId": session_id, "commands": commands });
+                let _ = tx.send(jsonrpc::notification(CHANGED, &params)).await;
+                cache.sent = Some(commands);
+            }
+            // A cell's change comes after its handles', so its rows are already
+            // current: only a handle change leaves the flag set for a tick that
+            // did not rescan.
+            cache.stale = activity && !rescan;
         }
     }
 }
@@ -182,26 +253,18 @@ pub(super) async fn report_restore(
     let _ = tx.send(jsonrpc::notification(RESTORED, &params)).await;
 }
 
-/// The background commands, as the panel lists them; none while the kernel
-/// is not running.
-async fn commands(engine: &SessionEngine) -> Vec<Value> {
-    let Ok(listed) = engine.bash_activity("list", None, 50).await else {
+/// The panel's command rows from a `bash_activity("list")` answer: the
+/// background handles, in the order the kernel listed them, each with the
+/// ports `lsof` reported for its process group.
+fn activity_rows(listed: Option<&Value>, ports: &HashMap<i64, Vec<u16>>) -> Vec<Value> {
+    let Some(listed) = listed else {
         return Vec::new();
     };
-    let background: Vec<&Value> = listed["activities"]
+    listed["activities"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|row| row["background"] == true)
-        .collect();
-    let groups: Vec<i64> = background
-        .iter()
-        .filter(|row| row["status"] == "running")
-        .filter_map(|row| row["pid"].as_i64())
-        .collect();
-    let ports = listening_ports(&groups).await;
-    background
-        .into_iter()
         .map(|row| {
             let mut out = json!({
                 "id": row["id"],

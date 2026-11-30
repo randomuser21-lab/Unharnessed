@@ -2,7 +2,6 @@
 //! the open/fork/new/materialize/adopt arm, and the fork's branch-copy
 //! helpers (TS SessionManager.forkFrom).
 
-#[cfg(test)]
 use super::repair::repair_jsonl_damage;
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
@@ -256,13 +255,17 @@ impl SessionManager {
     /// `active_context` until `ensure_full_history` completes before accessing
     /// historical entries, navigation, or exporting.
     ///
-    /// Production windowed managers come from [`Self::adopt_window`]; this
-    /// constructor serves the window tests.
+    /// The production resume open (the CLI's `open_session_file`): a file the
+    /// window reader admits (current schema, terminated tail, unambiguous
+    /// ancestry) opens in O(retained suffix) instead of a whole-file parse;
+    /// anything else falls back to the ordinary full open. The manager is
+    /// persisted and joined to the window through the same one-copy
+    /// [`Self::adopt_window`] the daemon engine uses.
     ///
     /// # Errors
     ///
-    /// Returns an error when the windowed session store cannot be opened.
-    #[cfg(test)]
+    /// Returns an error when the blocking open task fails to join. A window
+    /// the reader declines is not an error: the full open answers instead.
     pub async fn open_windowed(
         cwd: &Path,
         session_dir: &Path,
@@ -276,14 +279,12 @@ impl SessionManager {
             let Some(window) = super::window::WindowedSessionStore::open(&path)? else {
                 return Ok(Self::open(&cwd, &session_dir, &path));
             };
-            let mut manager = Self::in_memory(&cwd);
+            let mut manager = Self::persisted(&cwd, &session_dir);
             manager.session_id = match window.entries().first() {
                 Some(FileEntry::Header { header }) => header.id.clone(),
                 _ => unreachable!("window validates header"),
             };
-            manager.session_dir = session_dir;
             manager.session_file = Some(path);
-            manager.persist = true;
             // The production adoption path: one-copy move (the test
             // constructor rides the same detach semantics the daemon's
             // engine uses).

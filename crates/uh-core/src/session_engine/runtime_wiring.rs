@@ -197,12 +197,27 @@ impl KernelExecutor for KernelManagerExecutor {
         let manager = self.manager.clone();
         let code = code.to_string();
         let signal = options.signal;
+        // Wire the streaming callback through to the kernel so live cell
+        // output reaches the model / background `.out` during execution
+        // instead of only when the cell finishes.
+        let on_stream = options.on_stream.map(|callback| {
+            Arc::new(
+                move |chunk: &str, stream: crate::kernel::shared::StreamName| {
+                    let name: &'static str = match stream {
+                        crate::kernel::shared::StreamName::Stdout => "stdout",
+                        crate::kernel::shared::StreamName::Stderr => "stderr",
+                    };
+                    callback(chunk, name);
+                },
+            ) as crate::kernel::shared::StreamCallback
+        });
         Box::pin(async move {
             let result = manager
                 .execute(
                     &code,
                     crate::kernel::shared::ExecuteOptions {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        on_stream,
                         ..Default::default()
                     },
                 )

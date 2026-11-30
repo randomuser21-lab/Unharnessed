@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobMatcher};
 
 /// True when the entry is a pattern rather than a plain path: `!`/`+`/`-`
 /// override prefixes or glob metacharacters.
@@ -69,16 +69,36 @@ fn path_to_posix(path: &Path) -> String {
     to_posix(&path.to_string_lossy())
 }
 
-/// minimatch-style single-pattern match over a posix path string.
-pub(crate) fn minimatch(value: &str, pattern: &str) -> bool {
-    let Ok(glob) = GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .backslash_escape(true)
-        .build()
-    else {
-        return false;
-    };
-    glob.compile_matcher().is_match(value)
+/// A glob compiled once for reuse across every candidate path.
+struct CompiledGlob {
+    matcher: Option<GlobMatcher>,
+}
+
+impl CompiledGlob {
+    /// Compile a posix-normalized pattern; a pattern that fails to compile
+    /// matches nothing.
+    fn new(pattern: &str) -> Self {
+        let normalized = to_posix(pattern);
+        let matcher = GlobBuilder::new(&normalized)
+            .literal_separator(true)
+            .backslash_escape(true)
+            .build()
+            .ok()
+            .map(|glob| glob.compile_matcher());
+        Self { matcher }
+    }
+
+    fn is_match(&self, value: &str) -> bool {
+        self.matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.is_match(value))
+    }
+}
+
+/// The patterns of a list, each compiled once (posix-normalized, invalid
+/// patterns kept as never-matching entries so order is preserved).
+fn compile_patterns(patterns: &[String]) -> Vec<CompiledGlob> {
+    patterns.iter().map(|pattern| CompiledGlob::new(pattern)).collect()
 }
 
 /// The relative-path, basename, and full-path match candidates for a file,
@@ -124,29 +144,29 @@ fn match_candidates(file_path: &Path, base_dir: &Path) -> MatchCandidates {
     }
 }
 
-/// True when the file matches any glob pattern, tested against its path
-/// relative to the base dir, its basename, and its full path (plus the
-/// parent-directory forms for `SKILL.md` files).
-pub(crate) fn matches_any_pattern(file_path: &Path, patterns: &[String], base_dir: &Path) -> bool {
-    let candidates = match_candidates(file_path, base_dir);
-    patterns.iter().any(|pattern| {
-        let normalized = to_posix(pattern);
-        minimatch(&candidates.rel, &normalized)
-            || minimatch(&candidates.name, &normalized)
-            || minimatch(&candidates.full, &normalized)
-            || candidates
-                .parent_rel
-                .as_deref()
-                .is_some_and(|parent_rel| minimatch(parent_rel, &normalized))
-            || candidates
-                .parent_name
-                .as_deref()
-                .is_some_and(|parent_name| minimatch(parent_name, &normalized))
-            || candidates
-                .parent_full
-                .as_deref()
-                .is_some_and(|parent_full| minimatch(parent_full, &normalized))
-    })
+impl MatchCandidates {
+    /// Every string the pattern list is tested against, in matching order.
+    fn values(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.rel.as_str()),
+            Some(self.name.as_str()),
+            Some(self.full.as_str()),
+            self.parent_rel.as_deref(),
+            self.parent_name.as_deref(),
+            self.parent_full.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// True when the file matches any of the already-compiled glob patterns,
+/// tested against its path relative to the base dir, its basename, and its
+/// full path (plus the parent-directory forms for `SKILL.md` files).
+fn matches_any_compiled(candidates: &MatchCandidates, patterns: &[CompiledGlob]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| candidates.values().any(|value| pattern.is_match(value)))
 }
 
 /// Strip a leading `./` and normalize separators (exact-pattern form).
@@ -178,6 +198,45 @@ pub(crate) fn matches_any_exact_pattern(
     })
 }
 
+/// The `!`/`+`/`-` override lists, each glob compiled once.
+struct CompiledOverrides {
+    excludes: Vec<CompiledGlob>,
+    force_includes: Vec<String>,
+    force_excludes: Vec<String>,
+}
+
+impl CompiledOverrides {
+    fn new(patterns: &[String]) -> Self {
+        let overrides = override_patterns(patterns);
+        let excludes: Vec<String> = overrides
+            .iter()
+            .filter_map(|pattern| pattern.strip_prefix('!'))
+            .map(str::to_string)
+            .collect();
+        let force_includes: Vec<String> = overrides
+            .iter()
+            .filter_map(|pattern| pattern.strip_prefix('+'))
+            .map(str::to_string)
+            .collect();
+        let force_excludes: Vec<String> = overrides
+            .iter()
+            .filter_map(|pattern| pattern.strip_prefix('-'))
+            .map(str::to_string)
+            .collect();
+        Self {
+            excludes: compile_patterns(&excludes),
+            force_includes,
+            force_excludes,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.excludes.is_empty()
+            && self.force_includes.is_empty()
+            && self.force_excludes.is_empty()
+    }
+}
+
 /// Override-only enablement: `!` excludes, `+` force-includes (exact),
 /// `-` force-excludes (exact, applied last).
 pub(crate) fn is_enabled_by_overrides(
@@ -185,32 +244,24 @@ pub(crate) fn is_enabled_by_overrides(
     patterns: &[String],
     base_dir: &Path,
 ) -> bool {
-    let overrides = override_patterns(patterns);
-    let excludes: Vec<String> = overrides
-        .iter()
-        .filter_map(|pattern| pattern.strip_prefix('!'))
-        .map(str::to_string)
-        .collect();
-    let force_includes: Vec<String> = overrides
-        .iter()
-        .filter_map(|pattern| pattern.strip_prefix('+'))
-        .map(str::to_string)
-        .collect();
-    let force_excludes: Vec<String> = overrides
-        .iter()
-        .filter_map(|pattern| pattern.strip_prefix('-'))
-        .map(str::to_string)
-        .collect();
-
+    let overrides = CompiledOverrides::new(patterns);
+    if overrides.is_empty() {
+        return true;
+    }
+    let candidates = match_candidates(file_path, base_dir);
     let mut enabled = true;
-    if !excludes.is_empty() && matches_any_pattern(file_path, &excludes, base_dir) {
+    if !overrides.excludes.is_empty()
+        && matches_any_compiled(&candidates, &overrides.excludes)
+    {
         enabled = false;
     }
-    if !force_includes.is_empty() && matches_any_exact_pattern(file_path, &force_includes, base_dir)
+    if !overrides.force_includes.is_empty()
+        && matches_any_exact_pattern(file_path, &overrides.force_includes, base_dir)
     {
         enabled = true;
     }
-    if !force_excludes.is_empty() && matches_any_exact_pattern(file_path, &force_excludes, base_dir)
+    if !overrides.force_excludes.is_empty()
+        && matches_any_exact_pattern(file_path, &overrides.force_excludes, base_dir)
     {
         enabled = false;
     }
@@ -241,18 +292,25 @@ pub(crate) fn apply_patterns(
             includes.push(pattern.clone());
         }
     }
+    // Every glob is compiled once for the whole path list, not per candidate.
+    let includes = compile_patterns(&includes);
+    let excludes = compile_patterns(&excludes);
 
     let mut result: Vec<PathBuf> = if includes.is_empty() {
         all_paths.to_vec()
     } else {
         all_paths
             .iter()
-            .filter(|path| matches_any_pattern(path, &includes, base_dir))
+            .filter(|path| {
+                matches_any_compiled(&match_candidates(path, base_dir), &includes)
+            })
             .cloned()
             .collect()
     };
     if !excludes.is_empty() {
-        result.retain(|path| !matches_any_pattern(path, &excludes, base_dir));
+        result.retain(|path| {
+            !matches_any_compiled(&match_candidates(path, base_dir), &excludes)
+        });
     }
     if !force_includes.is_empty() {
         for path in all_paths {
