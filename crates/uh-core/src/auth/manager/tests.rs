@@ -43,16 +43,13 @@ fn runtime_override_wins() {
     // Non-prime provider: runtime beats stored; ambient env of the test
     // process cannot interfere (stored outranks env for these).
     let mut auth = storage_with(&serde_json::json!({
-        "anthropic": { "type": "api_key", "key": "stored-key" }
+        "openai": { "type": "api_key", "key": "stored-key" }
     }));
-    assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("stored-key"));
-    auth.set_runtime_api_key("anthropic", "runtime-key".to_string());
-    assert_eq!(
-        auth.get_api_key("anthropic").as_deref(),
-        Some("runtime-key")
-    );
-    auth.remove_runtime_api_key("anthropic");
-    assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("stored-key"));
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("stored-key"));
+    auth.set_runtime_api_key("openai", "runtime-key".to_string());
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("runtime-key"));
+    auth.remove_runtime_api_key("openai");
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("stored-key"));
 }
 
 #[test]
@@ -80,14 +77,14 @@ fn candidate_memos_supersede_exactly_when_material_changes() {
     let mut auth = storage_with_env(
         &serde_json::json!({}),
         ScriptedEnv(HashMap::from([(
-            "ANTHROPIC_API_KEY".to_string(),
+            "OPENAI_API_KEY".to_string(),
             "sk-one".to_string(),
         )])),
     );
-    assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("sk-one"));
-    assert!(auth.mark_auth_stale("anthropic"));
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("sk-one"));
+    assert!(auth.mark_auth_stale("openai"));
     assert_eq!(
-        auth.get_api_key("anthropic"),
+        auth.get_api_key("openai"),
         None,
         "the marked value is gated"
     );
@@ -95,38 +92,37 @@ fn candidate_memos_supersede_exactly_when_material_changes() {
     // value fingerprint differs from the stale token's, so the new
     // value resolves.
     auth.env_credentials = Arc::new(ScriptedEnv(HashMap::from([(
-        "ANTHROPIC_API_KEY".to_string(),
+        "OPENAI_API_KEY".to_string(),
         "sk-two".to_string(),
     )])));
     assert_eq!(
-        auth.get_api_key("anthropic").as_deref(),
+        auth.get_api_key("openai").as_deref(),
         Some("sk-two"),
         "the memo must not serve the superseded candidate"
     );
     // The marked material's candidate re-serves when its value returns.
     auth.env_credentials = Arc::new(ScriptedEnv(HashMap::from([(
-        "ANTHROPIC_API_KEY".to_string(),
+        "OPENAI_API_KEY".to_string(),
         "sk-one".to_string(),
     )])));
-    assert_eq!(auth.get_api_key("anthropic"), None);
-    auth.clear_auth_stale("anthropic");
-    assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("sk-one"));
+    assert_eq!(auth.get_api_key("openai"), None);
+    auth.clear_auth_stale("openai");
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("sk-one"));
     // The stored arm: replacing the credential changes the hashed
     // material, so a stale marking of the old key never gates the new
     // one.
     let mut auth = storage_with(&serde_json::json!({
-        "anthropic": { "type": "api_key", "key": "sk-old" }
+        "openai": { "type": "api_key", "key": "sk-old" }
     }));
-    assert!(auth.mark_auth_stale("anthropic"));
+    assert!(auth.mark_auth_stale("openai"));
     auth.set(
-        "anthropic",
+        "openai",
         AuthCredential::ApiKey {
             key: "sk-new".into(),
-            prime_team: None,
         },
     );
     assert!(
-        auth.has_auth("anthropic"),
+        auth.has_auth("openai"),
         "the replaced credential is not the stale-marked material"
     );
 }
@@ -135,35 +131,25 @@ fn candidate_memos_supersede_exactly_when_material_changes() {
 fn set_and_remove_credentials() {
     let mut auth = storage_with(&serde_json::json!({}));
     auth.set(
-        "anthropic",
+        "openai",
         AuthCredential::ApiKey {
             key: "sk-ant".into(),
-            prime_team: None,
         },
     );
-    assert!(auth.has("anthropic"));
-    assert!(auth.has_auth("anthropic"));
-    assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("sk-ant"));
-    // The generic `set` keeps the TS omit shape: a non-prime key
-    // carries no `primeTeam` property.
-    assert!(!auth
-        .get_all()
-        .get("anthropic")
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .contains_key("primeTeam"));
-    auth.logout("anthropic");
-    assert!(!auth.has("anthropic"));
-    assert_eq!(auth.get_api_key("anthropic"), None);
+    assert!(auth.has("openai"));
+    assert!(auth.has_auth("openai"));
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("sk-ant"));
+    auth.logout("openai");
+    assert!(!auth.has("openai"));
+    assert_eq!(auth.get_api_key("openai"), None);
 }
 
 #[test]
 fn command_keys_resolve() {
     let mut auth = storage_with(&serde_json::json!({
-        "anthropic": { "type": "api_key", "key": "!echo cmd-key" }
+        "openai": { "type": "api_key", "key": "!echo cmd-key" }
     }));
-    assert_eq!(auth.get_api_key("anthropic").as_deref(), Some("cmd-key"));
+    assert_eq!(auth.get_api_key("openai").as_deref(), Some("cmd-key"));
 }
 
 #[test]

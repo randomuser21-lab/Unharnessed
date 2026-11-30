@@ -974,7 +974,9 @@ impl Agent {
     /// so a concurrent writer's rows cannot be dropped between the two
     /// locks (the snapshot-then-replace race the stateless setters carry).
     pub async fn mutate_messages(&self, mutate: impl FnOnce(&mut Vec<AgentMessage>)) {
-        mutate(Arc::make_mut(&mut self.inner.shared.lock().await.state.messages));
+        mutate(Arc::make_mut(
+            &mut self.inner.shared.lock().await.state.messages,
+        ));
     }
 
     /// The steering queue's mode.
@@ -1360,8 +1362,8 @@ mod tests {
             Model {
                 id: id.to_string(),
                 name: id.to_string(),
-                api: "anthropic-messages".to_string(),
-                provider: "anthropic".to_string(),
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
                 base_url: String::new(),
                 reasoning: true,
                 cost: crate::types::UsageCost::default(),
@@ -1468,8 +1470,8 @@ mod tests {
             Model {
                 id: id.to_string(),
                 name: id.to_string(),
-                api: "anthropic-messages".to_string(),
-                provider: "anthropic".to_string(),
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
                 base_url: String::new(),
                 reasoning: true,
                 cost: crate::types::UsageCost::default(),
@@ -1528,8 +1530,8 @@ mod tests {
             Model {
                 id: id.to_string(),
                 name: id.to_string(),
-                api: "anthropic-messages".to_string(),
-                provider: "anthropic".to_string(),
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
                 base_url: String::new(),
                 reasoning: true,
                 cost: crate::types::UsageCost::default(),

@@ -509,12 +509,12 @@ mod tests {
         storage
             .with_lock(SettingsScope::Global, &mut |current| {
                 assert_eq!(current, None);
-                Some(r#"{ "defaultProvider": "prime-inference" }"#.to_string())
+                Some(r#"{ "defaultProvider": "openai" }"#.to_string())
             })
             .unwrap();
         let path = dir.path().join("agent").join("settings.json");
         let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("prime-inference"));
+        assert!(content.contains("openai"));
         // Owner-only mode is a Unix guarantee; Windows inherits ACLs.
         #[cfg(unix)]
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
@@ -563,7 +563,7 @@ mod tests {
     fn settings_write_takes_the_ts_default_no_sync() {
         let dir = tempfile::tempdir().unwrap();
         let storage = FileSettingsStorage::new(dir.path().join("cwd"), dir.path().join("agent"));
-        let document = "{ \"defaultProvider\": \"prime-inference\" }";
+        let document = "{ \"defaultProvider\": \"openai\" }";
         let before = opt_in_fsync_calls();
         storage
             .with_lock(SettingsScope::Global, &mut |_| Some(document.to_string()))

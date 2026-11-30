@@ -20,77 +20,8 @@ use crate::{JsNumber, JsonMap};
 // APIs and providers
 // ---------------------------------------------------------------------------
 
-/// APIs with first-class support in the TS provider registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum KnownApi {
-    OpenaiCompletions,
-    MistralConversations,
-    OpenaiResponses,
-    AzureOpenaiResponses,
-    OpenaiCodexResponses,
-    AnthropicMessages,
-    BedrockConverseStream,
-    GoogleGenerativeAi,
-    GoogleVertex,
-}
-
 /// TS `Api = KnownApi | (string & {})`. The wire value is an arbitrary string.
 pub type Api = String;
-
-/// Providers with well-known identifiers in the TS model registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum KnownProvider {
-    #[serde(rename = "amazon-bedrock")]
-    AmazonBedrock,
-    Anthropic,
-    Google,
-    #[serde(rename = "google-vertex")]
-    GoogleVertex,
-    Openai,
-    #[serde(rename = "azure-openai-responses")]
-    AzureOpenaiResponses,
-    #[serde(rename = "openai-codex")]
-    OpenaiCodex,
-    #[serde(rename = "prime-inference")]
-    PrimeInference,
-    Deepseek,
-    #[serde(rename = "github-copilot")]
-    GithubCopilot,
-    Xai,
-    Groq,
-    Cerebras,
-    Openrouter,
-    #[serde(rename = "vercel-ai-gateway")]
-    VercelAiGateway,
-    Zai,
-    Mistral,
-    Minimax,
-    #[serde(rename = "minimax-cn")]
-    MinimaxCn,
-    Moonshotai,
-    #[serde(rename = "moonshotai-cn")]
-    MoonshotaiCn,
-    Huggingface,
-    Fireworks,
-    Opencode,
-    #[serde(rename = "opencode-go")]
-    OpencodeGo,
-    #[serde(rename = "kimi-coding")]
-    KimiCoding,
-    #[serde(rename = "cloudflare-workers-ai")]
-    CloudflareWorkersAi,
-    #[serde(rename = "cloudflare-ai-gateway")]
-    CloudflareAiGateway,
-    Xiaomi,
-    #[serde(rename = "xiaomi-token-plan-cn")]
-    XiaomiTokenPlanCn,
-    #[serde(rename = "xiaomi-token-plan-ams")]
-    XiaomiTokenPlanAms,
-    #[serde(rename = "xiaomi-token-plan-sgp")]
-    XiaomiTokenPlanSgp,
-}
 
 /// TS `Provider = KnownProvider | string`.
 pub type Provider = String;
@@ -818,8 +749,7 @@ pub fn supports_service_tier_fields(
         };
     }
     let openai_responses = provider == "openai" && api == "openai-responses";
-    let codex_responses = provider == "openai-codex" && api == "openai-codex-responses";
-    if !openai_responses && !codex_responses {
+    if !openai_responses {
         return false;
     }
     // "auto" defers the tier choice to OpenAI and is valid for every model

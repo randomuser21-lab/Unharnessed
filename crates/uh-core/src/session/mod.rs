@@ -10,8 +10,7 @@ use std::collections::HashMap;
 
 use uh_types::session::EntryBase;
 use uh_types::session::{
-    AgentMessage, CompactionSummaryMessage, CustomMessage, CustomMessageEntry,
-    FileEntry,
+    AgentMessage, CompactionSummaryMessage, CustomMessage, CustomMessageEntry, FileEntry,
 };
 use uh_types::JsonMap;
 
@@ -433,8 +432,8 @@ mod context_tests {
             "message": {
                 "role": "assistant",
                 "content": [],
-                "api": "anthropic-messages",
-                "provider": "anthropic",
+                "api": "openai-completions",
+                "provider": "openai",
                 "model": model,
                 "usage": {
                     "input": usage_in,

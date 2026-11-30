@@ -1,0 +1,1 @@
+{"kind":"result","ok":true,"status":"done","summary":"REPL unique = bon choix (CodeAct +20%, IO-bound fit asyncio); isolation=sandbox externe, GIL bloque CPU; snapshot namespace avant compaction 0.95","files":[],"blocked":"","at":1796072719}

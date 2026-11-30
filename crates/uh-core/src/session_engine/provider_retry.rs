@@ -90,7 +90,7 @@ pub fn is_context_overflow_failure(message: &AssistantMessage, context_window: u
 }
 
 /// The model router's tool-use rejection marker (observed on
-/// prime-inference as a 404 whose body the SDK surfaces verbatim:
+/// a provider as a 404 whose body the SDK surfaces verbatim:
 /// `404 No endpoints found that support tool use. Try disabling ...`).
 /// Matched case-insensitively against the user-facing failure text,
 /// but only together with the classified 404 status: the text alone is

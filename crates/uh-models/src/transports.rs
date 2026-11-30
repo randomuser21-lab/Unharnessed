@@ -26,28 +26,13 @@ pub fn compiled_models() -> &'static [Model] {
     &COMPILED
 }
 
-/// Private routing ids are not shipped as compiled onboarding entries.
-#[must_use]
-fn is_private_catalog_id(model_id: &str) -> bool {
-    let normalized = model_id.to_ascii_lowercase();
-    normalized.starts_with("internal/")
-        || normalized.starts_with("dev/")
-        || normalized.contains(':')
-}
-
 /// The compiled offline catalog entries as a cached, shared slice (the
-/// onboarding fallback before the first live catalog fetch). The filtered
-/// set is computed once so the catalog chain borrows it on each resolve
-/// instead of re-cloning every `Model`.
+/// onboarding fallback before the first live catalog fetch). The set is
+/// computed once so the catalog chain borrows it on each resolve instead
+/// of re-cloning every `Model`.
 #[must_use]
 pub fn offline_catalog_entries_slice() -> &'static [Model] {
-    static OFFLINE: LazyLock<Vec<Model>> = LazyLock::new(|| {
-        compiled_models()
-            .iter()
-            .filter(|model| model.provider == "prime-inference" && !is_private_catalog_id(&model.id))
-            .cloned()
-            .collect()
-    });
+    static OFFLINE: LazyLock<Vec<Model>> = LazyLock::new(|| compiled_models().to_vec());
     &OFFLINE
 }
 

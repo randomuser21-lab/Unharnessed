@@ -141,7 +141,7 @@ pub enum ConnectionErrorProfile {
     /// ("Connection error." / "Request timed out.") and a plain `Error`
     /// name with no error code.
     Sdk,
-    /// Raw `fetch` providers (openai-codex-responses, google): the
+    /// Raw `fetch` providers (non-OpenAI-compatible transports): the
     /// runtime's own error text (bun's refused-connect message), `TypeError`
     /// name, `ConnectionRefused` code.
     RawFetch,

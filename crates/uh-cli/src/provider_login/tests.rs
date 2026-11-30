@@ -7,7 +7,6 @@ use super::*;
 fn the_status_indicator_maps_the_ts_labels() {
     let stored_api_key = AuthCredential::ApiKey {
         key: "k".to_string(),
-        prime_team: None,
     };
     // A matching stored credential is configured.
     assert_eq!(
@@ -97,15 +96,14 @@ fn the_status_indicator_maps_the_ts_labels() {
 #[test]
 fn the_display_names_match_the_ts_map() {
     assert_eq!(display_name("openai"), "OpenAI");
-    assert_eq!(display_name("google"), "Google Gemini");
-    assert_eq!(display_name("prime-inference"), "Prime Inference");
+    assert_eq!(display_name("deepseek"), "DeepSeek");
     assert_eq!(display_name("a-custom-provider"), "a-custom-provider");
 }
 
 #[test]
 fn the_api_key_login_rule_matches_ts() {
     let mut built_in = std::collections::HashSet::new();
-    built_in.insert("anthropic".to_string());
+    built_in.insert("openai".to_string());
     // The display-name map marks api-key logins.
     assert!(is_api_key_login_provider("openai", &built_in));
     // A provider the built-in set does not know is a custom api-key

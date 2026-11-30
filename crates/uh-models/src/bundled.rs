@@ -126,21 +126,11 @@ mod tests {
     }
 
     #[test]
-    fn loads_pins_and_joins_prime_offline_entries() {
-        let asset = asset(vec![entry("m1", "anthropic"), entry("m2", "openai")]);
+    fn loads_pins_and_joins_offline_entries() {
+        let asset = asset(vec![entry("m1", "openai"), entry("m2", "deepseek")]);
         let models =
             load_bundled_models(&asset, &PinnedTemplates::from_compiled()).expect("loaded");
-        assert!(
-            models.len() > 110,
-            "pinned entries + 110 offline prime entries"
-        );
-        assert_eq!(
-            models
-                .iter()
-                .filter(|m| m.provider == "prime-inference")
-                .count(),
-            110
-        );
+        assert!(models.len() > 29, "pinned entries + offline entries");
     }
 
     #[test]

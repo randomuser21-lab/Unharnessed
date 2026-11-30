@@ -141,9 +141,9 @@ fn persist_appends_after_first_assistant() {
     manager
         .append_message(AgentMessage::Assistant(uh_types::ai::AssistantMessage {
             content: vec![],
-            api: "anthropic-messages".to_string(),
-            provider: "anthropic".to_string(),
-            model: "claude-x".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-4".to_string(),
             response_model: None,
             response_id: None,
             diagnostics: None,
@@ -160,7 +160,7 @@ fn persist_appends_after_first_assistant() {
     // The assistant append rewrote the whole file, including the earlier entry.
     let content = std::fs::read_to_string(&file).unwrap();
     assert!(content.contains("thinking_level_change"));
-    assert!(content.contains("claude-x"));
+    assert!(content.contains("gpt-4"));
     assert_eq!(
         manager.get_leaf_id(),
         Some(manager.get_entries().last().and_then(|e| e.id()).unwrap())

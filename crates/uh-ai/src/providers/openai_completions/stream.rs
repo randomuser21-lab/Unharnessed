@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
-use crate::cache_pricing::{get_anthropic_cache_write_cost, has_standard_anthropic_cache_pricing};
 use crate::env_api_keys::get_env_api_key;
 use crate::event_stream::{
     create_assistant_message_event_stream, AssistantMessageEvent, AssistantMessageEventStream,
@@ -199,7 +198,6 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
 fn handle_chunk(
     chunk: &Value,
     model: &Model,
-    cache_write_cost: Option<f64>,
     state: &mut StreamingState,
     writer: &AssistantMessageEventWriter,
 ) {
@@ -224,7 +222,7 @@ fn handle_chunk(
     }
     if let Some(usage) = chunk.get("usage") {
         if usage.is_object() {
-            state.output.usage = parse_chunk_usage(usage, model, cache_write_cost);
+            state.output.usage = parse_chunk_usage(usage, model);
         }
     }
 
@@ -240,7 +238,7 @@ fn handle_chunk(
     if !chunk.get("usage").is_some_and(serde_json::Value::is_object) {
         if let Some(usage) = choice.get("usage") {
             if usage.is_object() {
-                state.output.usage = parse_chunk_usage(usage, model, cache_write_cost);
+                state.output.usage = parse_chunk_usage(usage, model);
             }
         }
     }
@@ -545,20 +543,6 @@ async fn run_stream(
     let compat = get_compat(model);
     let cache_retention = resolve_cache_retention(base_options.cache_retention);
     let cache_control = get_compat_cache_control(&compat, cache_retention);
-    let cache_write_cost = if cache_control.is_some() && has_standard_anthropic_cache_pricing(model)
-    {
-        Some(get_anthropic_cache_write_cost(
-            model.cost.input.as_f64(),
-            if cache_control.as_ref().and_then(|control| control.ttl) == Some("1h") {
-                "1h"
-            } else {
-                "5m"
-            },
-            None,
-        ))
-    } else {
-        None
-    };
     let cache_session_id = if cache_retention == CacheRetention::None {
         None
     } else {
@@ -660,13 +644,13 @@ async fn run_stream(
         let events = decoder.push_text(&chunk);
         for event in &events {
             if let Some(chunk) = parse_sse_event_data(event) {
-                handle_chunk(&chunk, model, cache_write_cost, &mut state, writer);
+                handle_chunk(&chunk, model, &mut state, writer);
             }
         }
     }
     for event in decoder.finish() {
         if let Some(chunk) = parse_sse_event_data(&event) {
-            handle_chunk(&chunk, model, cache_write_cost, &mut state, writer);
+            handle_chunk(&chunk, model, &mut state, writer);
         }
     }
     // The multiplier table is OpenAI's own; gateways price tiers per endpoint

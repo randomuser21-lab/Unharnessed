@@ -3,7 +3,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::models::{calculate_cost, CostOverrides};
+use crate::models::calculate_cost;
 use crate::providers::openai_completions::{decode_reasoning_details, ResolvedCompat};
 use crate::providers::transform_messages::transform_messages_with_normalizer;
 use crate::types::{
@@ -402,11 +402,7 @@ pub fn convert_tools(tools: &[Tool], compat: &ResolvedCompat) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn parse_chunk_usage(
-    raw_usage: &Value,
-    model: &Model,
-    cache_write_cost: Option<f64>,
-) -> Usage {
+pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
     let get_u64 = |value: &Value| value.as_u64().unwrap_or(0);
     let prompt_tokens = raw_usage.get("prompt_tokens").map_or(0, get_u64);
     let reported_cached_tokens = raw_usage
@@ -445,15 +441,7 @@ pub(crate) fn parse_chunk_usage(
         total_tokens: input + output_tokens + cache_read_tokens + cache_write_tokens,
         cost: UsageCost::default(),
     };
-    calculate_cost(
-        model,
-        &mut usage,
-        cache_write_cost
-            .map(|cache_write| CostOverrides {
-                cache_write: Some(cache_write),
-            })
-            .as_ref(),
-    );
+    calculate_cost(model, &mut usage, None);
     // OpenRouter reports billing truth in usage, already priced by the endpoint
     // and service tier that served the request
     // (https://openrouter.ai/docs/api-reference/overview). Trust it over the
@@ -590,7 +578,7 @@ mod tests {
         let model = model("openrouter", 0.5, 0.5);
         // A cost of 0 can mean not-billed-via-credits (:free endpoints)
         // rather than free, so the catalog estimate stays.
-        let usage = parse_chunk_usage(&raw_usage(0.0, ByokBilling::NotByok), &model, None);
+        let usage = parse_chunk_usage(&raw_usage(0.0, ByokBilling::NotByok), &model);
         assert!((usage.cost.total.as_f64() - 0.05).abs() < 1e-9);
     }
 
@@ -599,7 +587,7 @@ mod tests {
         let model = model("openrouter", 0.5, 0.5);
         // BYOK credits are only OpenRouter's fee; without the upstream bill
         // the real spend is unknown, so the catalog estimate stays.
-        let usage = parse_chunk_usage(&raw_usage(0.003, ByokBilling::FeeOnly), &model, None);
+        let usage = parse_chunk_usage(&raw_usage(0.003, ByokBilling::FeeOnly), &model);
         assert!((usage.cost.total.as_f64() - 0.05).abs() < 1e-9);
     }
 
@@ -610,7 +598,6 @@ mod tests {
         let usage = parse_chunk_usage(
             &raw_usage(0.003, ByokBilling::WithUpstreamBill(0.2)),
             &model,
-            None,
         );
         assert!((usage.cost.input.as_f64() - 0.1015).abs() < 1e-9);
         assert!((usage.cost.output.as_f64() - 0.1015).abs() < 1e-9);
@@ -621,7 +608,7 @@ mod tests {
     fn openrouter_reported_cost_apportioned_by_tokens_without_rates() {
         let model = model("openrouter", 0.0, 0.0);
         let raw = json!({"prompt_tokens": 40_000, "completion_tokens": 10_000, "total_tokens": 50_000, "cost": 0.15});
-        let usage = parse_chunk_usage(&raw, &model, None);
+        let usage = parse_chunk_usage(&raw, &model);
         assert!((usage.cost.input.as_f64() - 0.12).abs() < 1e-9);
         assert!((usage.cost.output.as_f64() - 0.03).abs() < 1e-9);
         assert!((usage.cost.cache_read.as_f64() - 0.0).abs() < 1e-9);
@@ -631,7 +618,7 @@ mod tests {
     #[test]
     fn non_openrouter_provider_ignores_reported_cost() {
         let model = model("zai", 0.5, 0.5);
-        let usage = parse_chunk_usage(&raw_usage(0.07, ByokBilling::NotByok), &model, None);
+        let usage = parse_chunk_usage(&raw_usage(0.07, ByokBilling::NotByok), &model);
         assert!((usage.cost.total.as_f64() - 0.05).abs() < 1e-9);
     }
 }

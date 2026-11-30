@@ -400,9 +400,7 @@ mod tests {
                 assert_eq!(current.as_deref(), Some("{}"));
                 Ok((
                     (),
-                    Some(
-                        r#"{ "prime-inference": { "type": "api_key", "key": "sk" } }"#.to_string(),
-                    ),
+                    Some(r#"{ "openai": { "type": "api_key", "key": "sk" } }"#.to_string()),
                 ))
             })
             .unwrap();
@@ -411,7 +409,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
         let data = parse_storage_data(Some(&fs::read_to_string(&path).unwrap())).unwrap();
-        assert!(data.credential("prime-inference").is_some());
+        assert!(data.credential("openai").is_some());
     }
 
     /// Per-call-site served-path oracle (auth-storage.ts:206/:250 pass only
@@ -421,7 +419,7 @@ mod tests {
     fn auth_write_takes_the_ts_default_no_sync() {
         let dir = tempfile::tempdir().unwrap();
         let backend = FileAuthStorageBackend::new(dir.path().join("auth.json"));
-        let document = r#"{ "prime-inference": { "type": "api_key", "key": "sk" } }"#;
+        let document = r#"{ "openai": { "type": "api_key", "key": "sk" } }"#;
         let before = crate::settings::storage::opt_in_fsync_calls();
         backend
             .with_lock(&mut |_| Ok(((), Some(document.to_string()))))

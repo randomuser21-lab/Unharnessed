@@ -14,7 +14,6 @@ pub(crate) mod catalog_chain;
 pub(crate) mod custom;
 pub mod image_model_routing;
 pub mod local;
-pub(crate) mod prime_inference;
 pub(crate) mod registry;
 pub(crate) mod resolver;
 pub(crate) mod session_restore;

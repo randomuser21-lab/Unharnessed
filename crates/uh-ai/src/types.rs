@@ -14,7 +14,7 @@ pub use uh_types::ai::{
     AnthropicMessagesCompat, Api, AssistantContentBlock as AssistantContent, AssistantMessage,
     AssistantMessageDiagnostic, AssistantMessageEvent, CacheControlFormat, CacheRetention,
     CompatKind, Context, DataCollection, DiagnosticCode, DiagnosticErrorInfo, DoneStopReason,
-    ErrorStopReason, ImageContent, KnownApi, KnownProvider, MaxTokensField, Message, Model,
+    ErrorStopReason, ImageContent, MaxTokensField, Message, Model,
     ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString, OpenAiCompletionsCompat,
     OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
     OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,

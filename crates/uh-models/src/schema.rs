@@ -329,17 +329,20 @@ mod tests {
     }
 
     #[test]
-    fn compat_shapes_validate_per_api() {
+    fn compat_validates_against_the_openai_completions_shape() {
         let good = catalog(vec![entry(&json!({
-            "api": "anthropic-messages",
-            "compat": {"supportsEagerToolInputStreaming": true}
+            "compat": {"supportsStore": true, "thinkingFormat": "zai"}
         }))]);
         assert!(parse_model_catalog(&good, InvalidEntries::Reject).is_ok());
         let bad = catalog(vec![entry(&json!({
-            "api": "anthropic-messages",
-            "compat": {"supportsStore": true}
+            "compat": {"supportsStore": "yes"}
         }))]);
         assert!(parse_model_catalog(&bad, InvalidEntries::Reject).is_err());
+        let unknown_api = catalog(vec![entry(&json!({
+            "api": "gemini",
+            "compat": {"supportsStore": true}
+        }))]);
+        assert!(parse_model_catalog(&unknown_api, InvalidEntries::Reject).is_err());
     }
 
     #[test]
