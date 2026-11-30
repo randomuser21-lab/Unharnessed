@@ -23,8 +23,9 @@
 //! (`settings.rs`). The running agent keeps the servers and sign-ins it
 //! started with: a change applies when it restarts.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use uh_core::auth::AuthStorage;
@@ -107,6 +108,9 @@ async fn serve(
                 uh_core::mcp::remove_mcp_connection(&handles, &server).await?;
                 return Err(format!("{label} refused this token."));
             }
+            // The token landed in `auth.json` / `mcp-connections.json`: drop
+            // any memoized list so the answer below reflects it.
+            invalidate_list_cache(&agent_dir);
         }
         Some(Change::Logout(server)) => {
             let handles = off_loop({
@@ -115,9 +119,12 @@ async fn serve(
             })
             .await?;
             uh_core::mcp::remove_mcp_connection(&handles, &server).await?;
+            // The logout cleared `auth.json` / `mcp-connections.json`: drop
+            // any memoized list so the answer below reflects it.
+            invalidate_list_cache(&agent_dir);
         }
     }
-    off_loop(move || list(&cwd, &agent_dir)).await
+    memoized_list(cwd, agent_dir).await
 }
 
 /// The manager reads the files and locks its stores: off the async loop.
@@ -173,6 +180,71 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
             server
         })
         .collect()
+}
+
+/// The memo key: the `cwd` and `agent_dir` that shape the rows, plus the
+/// mtimes of the three files the rows are built from. A change to any of
+/// them (a token, a logout, a settings edit) moves the key and rebuilds.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListKey {
+    cwd: PathBuf,
+    agent_dir: PathBuf,
+    settings: Option<u64>,
+    connections: Option<u64>,
+    auth: Option<u64>,
+}
+
+/// The process-global memo of built `list` rows, keyed by [`ListKey`].
+type ListCache = HashMap<ListKey, Vec<Value>>;
+
+fn list_cache() -> &'static Mutex<ListCache> {
+    static CACHE: OnceLock<Mutex<ListCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The mtime of `path` as epoch nanos, or `None` when it is missing or
+/// unreadable (a missing file is a stable key component, not a rebuild
+/// trigger on its own).
+fn file_mtime(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|since| u64::try_from(since.as_nanos()).ok())
+}
+
+fn list_cache_key(cwd: &Path, agent_dir: &Path) -> ListKey {
+    ListKey {
+        cwd: cwd.to_path_buf(),
+        agent_dir: agent_dir.to_path_buf(),
+        settings: file_mtime(&agent_dir.join("settings.json")),
+        connections: file_mtime(&agent_dir.join("mcp-connections.json")),
+        auth: file_mtime(&agent_dir.join("auth.json")),
+    }
+}
+
+/// Drop any memoized rows for `agent_dir`: a token or logout changed the
+/// files under the key, so the next list must rebuild even when a coarse
+/// filesystem mtime did not tick.
+fn invalidate_list_cache(agent_dir: &Path) {
+    list_cache()
+        .lock()
+        .unwrap()
+        .retain(|key, _| key.agent_dir != agent_dir);
+}
+
+/// The `list` rows, memoized per [`ListKey`]: a warm list (the three files
+/// unchanged) returns the cached rows without rebuilding the whole
+/// [`McpManager`]. The cached rows are exactly what [`list`] produced, so
+/// the answer stays byte-identical to a fresh build.
+async fn memoized_list(cwd: Arc<PathBuf>, agent_dir: Arc<PathBuf>) -> Result<Vec<Value>, String> {
+    let key = list_cache_key(&cwd, &agent_dir);
+    if let Some(rows) = list_cache().lock().unwrap().get(&key) {
+        return Ok(rows.clone());
+    }
+    let rows = off_loop(move || list(&cwd, &agent_dir)).await?;
+    list_cache().lock().unwrap().insert(key, rows.clone());
+    Ok(rows)
 }
 
 fn string_param(params: &Value, name: &str) -> Option<String> {

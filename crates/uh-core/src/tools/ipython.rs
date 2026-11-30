@@ -11,6 +11,8 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Write as _;
 #[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
@@ -550,7 +552,7 @@ pub async fn execute_ipython(
 const MAX_OUTPUT_FILE_BYTES: u64 = crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS as u64;
 const MAX_OUTPUT_SESSION_BYTES: u64 = 16 * MAX_OUTPUT_FILE_BYTES;
 
-fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+fn private_file_at(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -560,8 +562,24 @@ fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Open `path` for appending with owner-only (0o600) permissions.
+///
+/// The mode is set at creation time via `mode(0o600)` (subject to the
+/// umask, which only clears bits) instead of a separate `chmod` syscall, so
+/// the hot streaming path does not pay for an extra `open`+`chmod` pair on
+/// every chunk. The path-based [`private_file_at`] (with its explicit
+/// `chmod`) is kept for the final flush, which must also tighten a file an
+/// earlier run left world-readable.
+fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
 fn append_bounded(
-    path: &std::path::Path,
+    file: &mut std::fs::File,
     bytes: &[u8],
     file_len: &AtomicU64,
     session_used: &AtomicU64,
@@ -579,7 +597,7 @@ fn append_bounded(
         session_used.fetch_sub(len, Ordering::Relaxed);
         return false;
     }
-    let written = private_file(path).is_ok_and(|mut file| file.write_all(bytes).is_ok());
+    let written = file.write_all(bytes).is_ok();
     if written {
         return true;
     }
@@ -595,12 +613,17 @@ fn append_bounded(
 /// have filled the file, but a failing cell's traceback must still reach the
 /// file instead of being silently dropped. The flush is bounded upstream (the
 /// kernel caps streams and the result), so it cannot grow the file unbounded.
-fn append_final(path: &std::path::Path, bytes: &[u8]) {
+fn append_final(path: &std::path::Path, bytes: &[u8], session_used: &AtomicU64) {
     if bytes.is_empty() {
         return;
     }
-    if let Ok(mut file) = private_file(path) {
-        let _ = file.write_all(bytes);
+    if let Ok(mut file) = private_file_at(path) {
+        if file.write_all(bytes).is_ok() {
+            // The trailing flush bypasses `append_bounded`'s reservation, so
+            // bump the shared session total by what actually landed on disk;
+            // otherwise the 1 MiB session cap drifts and is never reached.
+            session_used.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -1050,11 +1073,18 @@ async fn execute_isolated_batch(
         };
         ack_lines.insert(source_index, line);
 
-        let stream_path = output_path.clone();
         // A fresh output file starts at zero bytes; the session counter is
         // shared across every cell's stream so the session cap still holds.
         let file_len = AtomicU64::new(0);
         let session_used = Arc::clone(&session_used);
+        // The stream closure below captures `session_used`; keep an
+        // independent clone for the spawned task's `append_final` flush.
+        let session_used_task = Arc::clone(&session_used);
+        // Open the output file once, owner-only, and reuse the handle for
+        // every streamed chunk instead of paying an `open`+`chmod` pair per
+        // chunk (~14 us each). `append_final` re-opens by path afterwards to
+        // tighten perms and flush the trailing bytes.
+        let stream_file = Arc::new(std::sync::Mutex::new(private_file(&output_path).ok()));
         let stream = Arc::new(move |update: ToolUpdate| {
             // Startup/progress notes are not cell output: only `ok`
             // updates carry stdout/stderr chunks worth persisting.
@@ -1073,8 +1103,12 @@ async fn execute_isolated_batch(
                     text.push_str(chunk);
                 }
             }
-            if !text.is_empty() {
-                let _ = append_bounded(&stream_path, text.as_bytes(), &file_len, &session_used);
+            if text.is_empty() {
+                return;
+            }
+            let mut guard = stream_file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(file) = guard.as_mut() {
+                let _ = append_bounded(file, text.as_bytes(), &file_len, &session_used);
             }
         }) as OnUpdate;
 
@@ -1166,7 +1200,11 @@ async fn execute_isolated_batch(
                     // per-file cap; the final flush (trailing result and
                     // traceback) must still land so a failing cell's
                     // traceback is not dropped.
-                    append_final(&output_path_for_task, final_text.as_bytes());
+                    append_final(
+                        &output_path_for_task,
+                        final_text.as_bytes(),
+                        &session_used_task,
+                    );
                     let full = std::fs::read_to_string(&output_path_for_task)
                         .unwrap_or_else(|_| text.clone());
                     let (head, omitted) = truncate_utf8(&full, 8 * 1024);

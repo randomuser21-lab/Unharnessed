@@ -77,14 +77,17 @@ fn run_interactive(options: &RunOptions) -> i32 {
         }
     };
     let session = &options.session;
+    // The argv copies are built here, not at startup: only this mode
+    // starts an agent, so `-p`/`--json`/ACP never clone the command line.
+    let (agent_args, fresh, saved) = options.agent.launch.expand();
     uh_tui::live::run(uh_tui::live::Start {
         launch: uh_tui::agent::Launch {
             program,
-            args: options.agent.args.clone(),
+            args: agent_args,
             dir: options.agent.dir.clone(),
         },
-        fresh: options.agent.fresh.clone(),
-        saved: options.agent.saved.clone(),
+        fresh,
+        saved,
         cwd: options.config.cwd.display().to_string(),
         resumes: session.continue_recent || session.resume.is_some() || session.fork.is_some(),
         // `--resume` alone: the folder's saved conversations, to choose from.
@@ -249,7 +252,7 @@ async fn build_headless_engine_parts(options: &RunOptions) -> Result<HeadlessEng
 async fn build_headless_engine_parts_with_lease(
     options: &RunOptions,
 ) -> Result<(HeadlessEngine, Option<uh_daemon::lease::SessionLease>), String> {
-    let (session_manager, lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, lease) = select_session_manager_with_lease(options).await?;
     if let Ok(script) = std::env::var("UNHARNESSED_FAUX_SCRIPT") {
         let engine = build_faux_engine_with(options, &script, session_manager).await?;
         return Ok((engine, lease));
@@ -262,7 +265,7 @@ async fn build_headless_engine_parts_with_lease(
 /// (`--no-session` keeps the engine in-memory; anything else resolves
 /// through the flag order), returning the opened session's runtime
 /// lease.
-fn select_session_manager_with_lease(
+async fn select_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
     (
@@ -274,7 +277,7 @@ fn select_session_manager_with_lease(
     if options.session.no_session {
         return Ok((None, None));
     }
-    let (manager, lease) = build_session_manager_with_lease(options)?;
+    let (manager, lease) = build_session_manager_with_lease(options).await?;
     Ok((Some(manager), lease))
 }
 
@@ -789,7 +792,7 @@ fn resolve_thinking_level(
 /// session's runtime lease returns alongside (a long-lived ACP connection
 /// holds it for the admitted session; the one-shot modes hold it for the
 /// process lifetime).
-fn build_session_manager_with_lease(
+async fn build_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
     (
@@ -839,7 +842,7 @@ fn build_session_manager_with_lease(
                 let lease = session_open_guard(&path)?;
                 // A failed open's early return drops the lease (released),
                 // never leaving an orphaned hold behind.
-                let manager = open_session_file(&path, &session_dir, &cwd, explicit_cwd_override)?;
+                let manager = open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
                 Ok((manager, Some(lease)))
             }
             ResolvedSession::Global {
@@ -859,7 +862,7 @@ fn build_session_manager_with_lease(
         return match most_recent {
             Some(path) => {
                 let lease = session_open_guard(&path)?;
-                let manager = open_session_file(&path, &session_dir, &cwd, explicit_cwd_override)?;
+                let manager = open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
                 Ok((manager, Some(lease)))
             }
             None => Ok(fresh_session_with_lease(&cwd, &session_dir)),
@@ -964,7 +967,7 @@ fn session_open_guard(
     }
 }
 
-fn open_session_file(
+async fn open_session_file(
     path: &std::path::Path,
     session_dir: &std::path::Path,
     fallback_cwd: &std::path::Path,
@@ -980,7 +983,9 @@ fn open_session_file(
         },
         std::path::Path::to_path_buf,
     );
-    let manager = uh_core::session::manager::SessionManager::open(&session_cwd, session_dir, path);
+    let manager = uh_core::session::manager::SessionManager::open_windowed(&session_cwd, session_dir, path)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
     // main.ts getMissingSessionCwdIssue: a session stored against a deleted
     // directory must not silently continue somewhere else.
     if !manager.get_cwd().exists() {

@@ -194,10 +194,14 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     };
 
     let agent_dir = crate::config::get_agent_dir();
-    // Startup sweep: reclaim leases of owners killed while the host was
-    // away. The per-acquisition sweep covers later crashes; this one keeps
-    // a long-lived daemon's shared agent dir from accumulating dead leases.
-    let _ = uh_daemon::lease::reclaim_orphaned_leases(&agent_dir);
+    // No whole-table lease sweep here: it walked (and, for every provably
+    // dead owner, guard-locked and renamed) the shared lease table before
+    // the first byte of output, on every mode's startup path - the `-p` and
+    // ACP paths pay for dead sessions they will never touch. Correctness
+    // does not depend on it: `acquire_runtime_session_lease` sweeps the
+    // table on every acquisition, so the session this launch actually
+    // opens is reclaimed before its lease is taken, and each abandoned
+    // directory is reclaimed by the next acquisition that runs.
     let session_dir = parsed
         .session_dir
         .as_deref()
@@ -246,12 +250,11 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         stdin_content.as_deref(),
     )
     .initial_message;
-    let agent = mode::AgentLaunch {
-        args: args::agent_args(&args, &parsed, args::AgentOn::Launch),
-        fresh: args::agent_args(&args, &parsed, args::AgentOn::New),
-        saved: args::agent_args(&args, &parsed, args::AgentOn::Saved),
-        dir: launched_in,
-    };
+    // Only the terminal UI starts an agent, so the launch keeps its argv
+    // unexpanded: the `-p`/`--json`/ACP paths never clone the command line
+    // three times before their first output.
+    let agent_launch = AgentLaunchArgs::capture(&args, &parsed);
+    let agent = mode::AgentLaunch::new(agent_launch, launched_in);
     let options = mode::RunOptions {
         app_mode,
         config: mode::runtime_config_from_args(&parsed, cwd, agent_dir, session_dir.clone()),
@@ -277,6 +280,45 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     match runtime.run(&options) {
         Ok(exit_code) => Ok(exit_code),
         Err(missing) => Err(missing.error_message()),
+    }
+}
+
+/// The launch's argv, kept unexpanded until the terminal UI asks for it.
+///
+/// `args::agent_args` clones the whole command line once per conversation
+/// kind, so building the three copies up front made every `-p`/`--json`/ACP
+/// run pay for an agent it never starts. The expansion is a pure function
+/// of the captured argv, so deferring it to `run_interactive` - the one
+/// mode that starts an agent - produces exactly what the eager version did.
+#[derive(Debug, Clone, Default)]
+pub struct AgentLaunchArgs {
+    args: Vec<String>,
+    parsed: Box<args::Args>,
+}
+
+impl AgentLaunchArgs {
+    /// Capture what the expansion reads: `args` is the post-routing argv
+    /// (after the public-command rewrites), exactly what the eager version
+    /// expanded. An empty capture (the `Default` a `RunOptions` literal
+    /// gets) expands to the bare `--mode acp` the agent always needs.
+    #[must_use]
+    pub fn capture(args: &[String], parsed: &args::Args) -> Self {
+        Self {
+            args: args.to_vec(),
+            parsed: Box::new(parsed.clone()),
+        }
+    }
+
+    /// The argv the terminal UI starts its agent with (`--mode acp`): the
+    /// launch's own options, then the same for another conversation than
+    /// the launch's - a new one, and a saved one (`--resume=<file>`).
+    #[must_use]
+    pub fn expand(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        (
+            args::agent_args(&self.args, &self.parsed, args::AgentOn::Launch),
+            args::agent_args(&self.args, &self.parsed, args::AgentOn::New),
+            args::agent_args(&self.args, &self.parsed, args::AgentOn::Saved),
+        )
     }
 }
 

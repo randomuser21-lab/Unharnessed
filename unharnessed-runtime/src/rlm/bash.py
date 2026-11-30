@@ -1633,7 +1633,12 @@ def _record_journal(pid: int, active: bool) -> bool:
             if written <= 0:
                 return False  # no progress: the appended line would be truncated
             view = view[written:]
-        os.fsync(fd)  # a record not flushed to disk can vanish with a kernel crash
+        if active:
+            # Enrollment must survive a kernel crash, so it is flushed to disk
+            # (and fails closed on error). Retirement (active=False) is best-effort
+            # identity-free cleanup whose result callers ignore, so it skips the
+            # ~ms fsync cost while keeping the synchronous write and bool return.
+            os.fsync(fd)
     except OSError:
         return False
     finally:
