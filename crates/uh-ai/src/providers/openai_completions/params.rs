@@ -87,10 +87,6 @@ pub(crate) fn build_params(
         apply_anthropic_cache_control(&mut params, cache_control);
     }
 
-    if let Some(tool_choice) = &options.tool_choice {
-        params.insert("tool_choice".into(), tool_choice.to_json());
-    }
-
     if supports_thinking(model) {
         match compat.thinking_format {
             crate::types::ThinkingFormat::Zai | crate::types::ThinkingFormat::Qwen => {

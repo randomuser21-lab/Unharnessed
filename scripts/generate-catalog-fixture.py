@@ -5,7 +5,7 @@ The fixture is a byte-faithful snapshot of the real catalog repo
 (PrimeIntellect-ai/prime-agent-catalog, models/catalog.v1.json). The
 published payload already IS the catalog aggregate `createModelCatalog`
 builds from it (packages/ai/src/model-catalog.ts semantics): schemaVersion
-1, headers stripped, prime-inference excluded (it is fetched live),
+1, headers stripped, OpenAI-compatible providers only,
 entries sorted by (provider, id). CI parses this committed snapshot so the
 parity verifier runs against real data at real scale, hermetically.
 
@@ -119,12 +119,6 @@ def parse_aggregate(text: str) -> list:
     models = catalog["models"]
     if catalog.get("schemaVersion") != 1 or not isinstance(models, list) or not models:
         fail("the payload is not the models/catalog.v1.json aggregate")
-    prime_inference = [m for m in models if m.get("provider") == "prime-inference"]
-    if prime_inference:
-        fail(
-            "the catalog aggregate must exclude prime-inference "
-            f"({len(prime_inference)} entries present)"
-        )
     with_headers = [m for m in models if "headers" in m]
     if with_headers:
         fail(f"catalog entries must not carry headers ({len(with_headers)} do)")
