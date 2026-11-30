@@ -8,7 +8,6 @@ description = "Shared domain and wire types for Unharnessed."
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 anyhow = { workspace = true }
 libc = "0.2"
 strsim = "0.11"

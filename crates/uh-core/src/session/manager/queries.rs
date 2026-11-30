@@ -183,23 +183,41 @@ impl SessionManager {
     }
 
     pub fn has_thinking_level(&self) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(super::window::WindowedSessionStore::has_thinking_level)
-            || self
-                .active_branch_entries()
-                .iter()
-                .any(|entry| matches!(entry, FileEntry::ThinkingLevelChange { .. }))
+        // A non-full-history window's snapshot already folded every on-path
+        // `ThinkingLevelChange` (a superset of the retained rows the branch
+        // walk would scan) and `update_snapshot` keeps it in sync with each
+        // appended change, so its answer is authoritative: skip the branch
+        // walk's Vec + id `HashSet` allocation. A full-history session has no
+        // such snapshot and still walks the branch.
+        if let Some(window) = &self.window {
+            if !window.full_history() {
+                return window.has_thinking_level();
+            }
+            if window.has_thinking_level() {
+                return true;
+            }
+        }
+        self.active_branch_entries()
+            .iter()
+            .any(|entry| matches!(entry, FileEntry::ThinkingLevelChange { .. }))
     }
 
     pub fn has_service_tier(&self) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(super::window::WindowedSessionStore::has_service_tier)
-            || self
-                .active_branch_entries()
-                .iter()
-                .any(|entry| matches!(entry, FileEntry::ServiceTierChange { .. }))
+        // Same snapshot short-circuit as `has_thinking_level`: a
+        // non-full-history window's `tier_present` already covers every
+        // on-path `ServiceTierChange` and stays synced on append, so it
+        // answers without the branch walk's allocation.
+        if let Some(window) = &self.window {
+            if !window.full_history() {
+                return window.has_service_tier();
+            }
+            if window.has_service_tier() {
+                return true;
+            }
+        }
+        self.active_branch_entries()
+            .iter()
+            .any(|entry| matches!(entry, FileEntry::ServiceTierChange { .. }))
     }
 
     fn active_branch_entries(&self) -> Vec<&FileEntry> {

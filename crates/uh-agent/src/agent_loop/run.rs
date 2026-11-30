@@ -8,7 +8,7 @@ use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{
     AgentContext, AgentEvent, AgentMessage, AssistantMessage, ShouldStopAfterTurnContext, StopReason,
-    ToolCall, ToolResultMessage,
+    ToolResultMessage,
 };
 
 use super::abort::{
@@ -116,17 +116,15 @@ pub(crate) async fn run_loop(
                 return Ok(());
             }
 
-            let tool_calls = message
-                .tool_calls()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<ToolCall>>();
+            // Only emptiness is needed here; `execute_tool_calls` derives its
+            // own owned snapshot, so avoid a full deep clone of the batch.
+            let has_tool_calls = !message.tool_calls().is_empty();
 
             // The provider cut the response at the output limit before the
             // model ended its turn: it goes on from there. A response cut
             // before it said anything is a context overflow, the host's.
             let cut = message.stop_reason == StopReason::Length
-                && tool_calls.is_empty()
+                && !has_tool_calls
                 && message.usage.output > 0;
             cut_in_a_row = if cut { cut_in_a_row + 1 } else { 0 };
             let go_on = config
@@ -137,7 +135,7 @@ pub(crate) async fn run_loop(
 
             let mut tool_results: Vec<ToolResultMessage> = Vec::new();
             has_more_tool_calls = false;
-            if !tool_calls.is_empty() {
+            if has_tool_calls {
                 // One owned snapshot for every hook in this batch: the hook
                 // contexts now share it instead of each cloning the messages.
                 let shared_context = Arc::new(current_context.clone());

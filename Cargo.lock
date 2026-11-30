@@ -2104,8 +2104,6 @@ name = "uh-agent"
 version = "0.9.10"
 dependencies = [
  "anyhow",
- "futures",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror",
@@ -2117,9 +2115,6 @@ dependencies = [
 name = "uh-ai"
 version = "0.9.10"
 dependencies = [
- "anyhow",
- "base64",
- "bytes",
  "futures",
  "h2",
  "http",
@@ -2128,12 +2123,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
  "uh-types",
- "url",
 ]
 
 [[package]]
@@ -2146,7 +2139,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "uh-agent",
@@ -2156,7 +2148,6 @@ dependencies = [
  "uh-tui",
  "uh-types",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -2249,7 +2240,6 @@ dependencies = [
  "serde_json",
  "strsim",
  "tempfile",
- "thiserror",
 ]
 
 [[package]]

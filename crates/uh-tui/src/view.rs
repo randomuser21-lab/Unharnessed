@@ -442,8 +442,18 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept
     let draft = usize::from(column.saturating_sub(4));
     let most = usize::from(if roomy { ((h - 14) / 3).clamp(1, 8) } else { 1 });
     let mut laid = ui.draft.lay(draft, most, Ink::text());
+    // The message's mentions, found once for every row laid out from it.
+    let found = match ui.files.as_deref() {
+        Some(files) if ui.draft.text().contains('@') => {
+            mentions(ui.draft.text(), |path| files.knows(path))
+                .into_iter()
+                .map(|mention| (mention.start, mention.end))
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
     for row in &mut laid.rows {
-        marked(row, ui.draft.text(), ui.files.as_deref());
+        marked(row, &found);
     }
     let goal_rows = tops(chat, ui, roomy);
     let box_rows = cells(laid.rows.len().max(1)) + if roomy { 4 } else { 3 } + goal_rows;
@@ -609,21 +619,16 @@ fn conversation(
     (most, first, length, hits, turns)
 }
 
-/// `glyphs`, drawn from `text`, with each mention of a file or a folder
-/// the session's has lying on the accent, as a pill.
-fn marked(glyphs: &mut [Glyph], text: &str, files: Option<&Paths>) {
-    let Some(files) = files else {
-        return;
-    };
-    if !text.contains('@') {
-        return;
-    }
-    let found = mentions(text, |path| files.knows(path));
+/// `glyphs`, drawn from a text, with each mention of a file or a folder the
+/// session's has lying on the accent, as a pill. `found` is the start..end
+/// spans `mentions` gave for that text, found once for every row drawn from
+/// it rather than once a row.
+fn marked(glyphs: &mut [Glyph], found: &[(usize, usize)]) {
     for glyph in glyphs {
         let at = glyph.src as usize;
         if found
             .iter()
-            .any(|mention| (mention.start..mention.end).contains(&at))
+            .any(|(start, end)| (*start..*end).contains(&at))
         {
             glyph.ink = glyph.ink.on(ACCENT, 0.16);
         }
@@ -1308,39 +1313,59 @@ fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, 
         }
     }
     let stop = stop(chat, ui, now);
-    // The stop mark stands before the numbers: they stay where they are when it comes and goes.
-    let right = |parts: Vec<Vec<Glyph>>| {
+    // The right part joins its parts with a two-cell blank between the ones
+    // that are not empty. Only the chosen candidate row is built.
+    let right = |parts: &[&[Glyph]]| -> Vec<Glyph> {
         let mut out = Vec::new();
-        for part in parts.into_iter().filter(|part| !part.is_empty()) {
+        for part in parts.iter().copied().filter(|part| !part.is_empty()) {
             if !out.is_empty() {
                 out.extend(space(2));
             }
-            out.extend(part);
+            out.extend_from_slice(part);
         }
         out
     };
-    let choices = [
-        (
-            both.clone(),
-            right(vec![stop.clone(), joined([numbers.clone(), word])]),
-        ),
-        (both.clone(), right(vec![stop.clone(), numbers])),
-        (both, stop.clone()),
-        (model.clone(), stop.clone()),
-    ];
-    let fits = |left: &[Glyph], right: &[Glyph]| {
-        let right = if right.is_empty() {
+    let fits = |left: usize, right: usize| {
+        let right = if right == 0 { 0 } else { right + 2 };
+        left + right <= room
+    };
+    // The width two parts joined take, without building them.
+    let pair = |aw: usize, ae: bool, bw: usize, be: bool| -> usize {
+        if ae && be {
             0
+        } else if ae {
+            bw
+        } else if be {
+            aw
         } else {
-            width(right) + 2
-        };
-        width(left) + right <= room
+            aw + 2 + bw
+        }
     };
     let named = width(&model);
-    let (left, right) = choices
+    let (stop_w, num_w, word_w) = (width(&stop), width(&numbers), width(&word));
+    let (stop_e, num_e, word_e) = (stop.is_empty(), numbers.is_empty(), word.is_empty());
+    // The candidate rows, in order: the left part, and the parts the right one
+    // joins. The stop mark stands before the numbers, so they stay where they
+    // are when it comes and goes.
+    let candidates = [
+        (width(&both), pair(stop_w, stop_e, num_w + word_w, num_e && word_e), 0u8),
+        (width(&both), pair(stop_w, stop_e, num_w, num_e), 1),
+        (width(&both), stop_w, 2),
+        (width(&model), stop_w, 3),
+    ];
+    let (left, right) = match candidates
         .into_iter()
-        .find(|(left, right)| fits(left, right))
-        .unwrap_or_else(|| (fit(model, room.saturating_sub(width(&stop) + 2)), stop));
+        .find(|(left, right, _)| fits(*left, *right))
+    {
+        Some((_, _, 0)) => {
+            let nw = joined([numbers, word]);
+            (both, right(&[&stop[..], &nw[..]]))
+        }
+        Some((_, _, 1)) => (both, right(&[&stop[..], &numbers[..]])),
+        Some((_, _, 2)) => (both, right(&[&stop[..]])),
+        Some((_, _, _)) => (model, right(&[&stop[..]])),
+        None => (fit(model, room.saturating_sub(stop_w + 2)), stop),
+    };
     // What the left part kept of the model and of the effort.
     let kept = width(&left);
     let mut links = Vec::new();
@@ -1816,7 +1841,16 @@ fn bubble(
     let most = (width * 88 / 100).max(12).min(width);
     let inner = most.saturating_sub(4);
     let mut text = glyphs(prompt, Ink::text(), 0);
-    marked(&mut text, prompt, files);
+    let found = match files {
+        Some(files) if prompt.contains('@') => {
+            mentions(prompt, |path| files.knows(path))
+                .into_iter()
+                .map(|mention| (mention.start, mention.end))
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
+    marked(&mut text, &found);
     let mut rows = if prompt.is_empty() {
         Vec::new()
     } else {
