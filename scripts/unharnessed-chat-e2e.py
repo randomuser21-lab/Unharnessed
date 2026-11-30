@@ -729,9 +729,57 @@ def scenario_usage():
     check("usage: the agent without compaction exits cleanly", off.close() == 0)
 
 
+def scenario_thinking_end_json():
+    # The wave-3 fix, on the JSON wire the panel reads in --mode json: a
+    # reasoning block's end must carry its full text. The discriminator is
+    # the slim `assistantMessageEvent.content` of the `thinking_end`
+    # message_update, not `message.content` -- the loop empties the event's
+    # own partial when the fix is reverted, so only the event's content goes
+    # empty while the message snapshot stays full. A faux turn reasons then
+    # answers; the run is headless (--no-session), so nothing is saved.
+    name = "thinking-end-json"
+    base = OUT / name
+    shutil.rmtree(base, ignore_errors=True)
+    agent_dir = base / "agent"
+    home = base / "home"
+    work = base / "work"
+    for folder in (agent_dir, home, work):
+        folder.mkdir(parents=True, exist_ok=True)
+    thinking = "Reading the question.\n\nTwo ones make two."
+    script = {"responses": [{"content": [{"type": "thinking", "thinking": thinking},
+                                         {"type": "text", "text": "It is 2."}]}]}
+    extra = {"UNHARNESSED_CODING_AGENT_DIR": str(agent_dir), "HOME": str(home),
+             "UNHARNESSED_FAUX_SCRIPT": json.dumps(script)}
+    out = open(OUT / f"{name}.out", "w")
+    command = " ".join(f"{key}='{value}'" for key, value in extra.items())
+    out.write(f"$ cd {work} && {command} unharnessed --mode json --no-session -p 'what is 1 + 1?'\n")
+    result = subprocess.run([BIN, "--mode", "json", "--no-session", "-p", "what is 1 + 1?"],
+                            cwd=str(work), text=True, env=dict(ENV, **extra), capture_output=True)
+    out.write(result.stdout)
+    out.write(result.stderr)
+    out.close()
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    check("thinking-end json: the headless run prints a stream and exits cleanly",
+          result.returncode == 0 and any(event.get("type") == "agent_end" for event in events),
+          (result.returncode, result.stderr[-200:]))
+    ends = [event["assistantMessageEvent"] for event in events if event.get("type") == "message_update"
+            and event.get("assistantMessageEvent", {}).get("type") == "thinking_end"]
+    check("thinking-end json: the thinking_end carries the full, non-empty thinking text",
+          len(ends) == 1 and ends[0].get("content") == thinking, ends)
+    messages = [event["message"] for event in events if event.get("type") == "message_update"
+                and event.get("assistantMessageEvent", {}).get("type") == "thinking_end"]
+    # The message snapshot stays full either way, so it is not the discriminator;
+    # the answer text still streams after the reasoning closes.
+    answer = "".join(block.get("text", "") for event in events if event.get("type") == "message_update"
+                     for block in event.get("message", {}).get("content", [])
+                     if block.get("type") == "text")
+    check("thinking-end json: the text answer follows the reasoning",
+          bool(messages) and answer.endswith("It is 2."), answer)
+
+
 for scenario in (scenario_turn, scenario_thinking, scenario_openrouter_thinking, scenario_cancel, scenario_wake, scenario_commands,
                  scenario_session_commands, scenario_images, scenario_history, scenario_usage,
-                 scenario_output_limit):
+                 scenario_output_limit, scenario_thinking_end_json):
     name = scenario.__name__[len("scenario_"):]
     if os.environ.get("UNHARNESSED_E2E_ONLY", name) != name:
         continue

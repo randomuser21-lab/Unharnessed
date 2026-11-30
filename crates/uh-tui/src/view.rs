@@ -29,6 +29,7 @@ use crate::history::{self, History};
 use crate::kernel::{Command, Kernel, Phase, Variable, LEAVE};
 use crate::line::{cells, Line};
 use crate::markdown;
+use crate::markdown::Pages;
 use crate::mention::{mentions, name_of, Paths, Word};
 use crate::message::{Attached, Message};
 use crate::motion::{
@@ -80,7 +81,7 @@ const EDIT: &str = "✎";
 pub const SAID: f64 = 6.0;
 /// How much of its ink the conversation keeps from the message being
 /// changed on: sending it takes that away.
-const LEAVES: f32 = 0.35;
+pub const LEAVES: f32 = 0.35;
 /// The most files the `@` menu shows at once.
 pub const MENU_ROWS: usize = 8;
 /// The widest the `@` menu runs, and the narrowest.
@@ -572,8 +573,8 @@ fn conversation(
         let seen = part.from < first + rows && part.from + part.rows > first;
         let lines: &[Line] = match (&part.lines, part.turn) {
             (Some(lines), _) => lines,
-            (None, Some(index)) if seen => kept.lines(index, || {
-                turn_lines(&chat.turns[index], index, ui, usize::from(text), now)
+            (None, Some(index)) if seen => kept.lines(index, |pages| {
+                turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages)
             }),
             (None, Some(index)) => {
                 kept.rest(index);
@@ -1490,6 +1491,9 @@ pub struct Kept {
     /// the folder's files (a mention is marked by it), whether a message
     /// can be changed, and the one that is being.
     with: (u64, bool, Option<usize>),
+    /// The markdown pages rendered lately: a streaming answer is the same
+    /// text at the same width from one frame to the next.
+    pages: Pages,
 }
 
 struct KeptTurn {
@@ -1501,11 +1505,29 @@ struct KeptTurn {
 
 impl Kept {
     /// The rows kept of turn `index`, laid out again by `lay` if they were let go of.
-    fn lines(&mut self, index: usize, lay: impl FnOnce() -> Vec<Line>) -> &[Line] {
-        match self.turns.get_mut(&index) {
-            Some(turn) => turn.lines.get_or_insert_with(lay),
-            None => &[],
+    /// `lay` is given the pages kept beside them, and no two calls share it.
+    fn lines(&mut self, index: usize, lay: impl FnOnce(&mut Pages) -> Vec<Line>) -> &[Line] {
+        if self
+            .turns
+            .get(&index)
+            .is_none_or(|turn| turn.lines.is_none())
+        {
+            // A turn let go of and laid out again is a new one: what it was drawn
+            // from is not what it was before, so it is laid out again at once.
+            let lines = lay(&mut self.pages);
+            self.turns.insert(
+                index,
+                KeptTurn {
+                    from: (0, 0, (0, 0, 0)),
+                    rows: lines.len(),
+                    lines: Some(lines),
+                },
+            );
         }
+        self.turns
+            .get(&index)
+            .and_then(|turn| turn.lines.as_deref())
+            .unwrap_or(&[])
     }
 
     /// Turn `index` is out of view: its rows are let go of, their count kept.
@@ -1567,7 +1589,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
     for (index, turn) in chat.turns.iter().enumerate() {
         if !still(turn, index, ui, now) {
             kept.turns.remove(&index);
-            let lines = turn_lines(turn, index, ui, width, now);
+            let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
             place(lines.len(), Some(index), Some(lines));
             continue;
         }
@@ -1580,7 +1602,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         let rows = match kept.turns.get(&index) {
             Some(turn) if turn.from == from => turn.rows,
             _ => {
-                let lines = turn_lines(turn, index, ui, width, now);
+                let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
                 let rows = lines.len();
                 let lines = Some(lines);
                 kept.turns.insert(index, KeptTurn { from, rows, lines });
@@ -1654,7 +1676,14 @@ fn opening(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec<Li
 }
 
 /// A turn, the conversation's `index`th.
-fn turn_lines(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec<Line> {
+fn turn_lines(
+    turn: &Turn,
+    index: usize,
+    ui: &Ui,
+    width: usize,
+    now: f64,
+    pages: &mut Pages,
+) -> Vec<Line> {
     let mut out = Vec::new();
     // Where the conversation stops being what sending the changed message keeps.
     let editing = ui.editing.as_ref().and_then(Editing::turn);
@@ -1671,7 +1700,7 @@ fn turn_lines(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec
     let mut rest = Vec::new();
     for piece in pieces(&turn.items) {
         let (first, block) = match piece {
-            Piece::Item(at) => (at, item_lines(turn, index, at, ui, width, now)),
+            Piece::Item(at) => (at, item_lines(turn, index, at, ui, width, now, pages)),
             Piece::Run(start, end) => (start, run_lines(turn, index, start..end, ui, width, now)),
         };
         if block.is_empty() {
@@ -1750,7 +1779,11 @@ fn turn_lines(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec
         Some(editing) if index == editing => kept.min(out.len()),
         _ => out.len(),
     };
-    for line in &mut out[leaves..] {
+    // The pages kept for this turn are dimmed on their last rows as this is,
+    // so a page is looked up as it was drawn and not laid twice.
+    pages.leave(leaves);
+    let from = leaves.min(out.len());
+    for line in &mut out[from..] {
         line.alpha *= LEAVES;
     }
     out
@@ -1836,7 +1869,15 @@ struct Card {
     changed: bool,
 }
 
-fn item_lines(turn: &Turn, index: usize, at: usize, ui: &Ui, width: usize, now: f64) -> Vec<Line> {
+fn item_lines(
+    turn: &Turn,
+    index: usize,
+    at: usize,
+    ui: &Ui,
+    width: usize,
+    now: f64,
+    pages: &mut Pages,
+) -> Vec<Line> {
     let item = &turn.items[at];
     let running = turn.running();
     match &item.kind {
@@ -1868,7 +1909,7 @@ fn item_lines(turn: &Turn, index: usize, at: usize, ui: &Ui, width: usize, now: 
             } else {
                 stream.text.as_str().into()
             };
-            let mut lines = markdown::render(&text, width, Ink::text());
+            let mut lines = markdown::kept(pages, &text, width, Ink::text());
             waved(&mut lines, stream, now, WAVE_FADE);
             lines
         }

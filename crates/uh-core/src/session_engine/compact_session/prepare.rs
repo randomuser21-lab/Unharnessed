@@ -2,9 +2,7 @@
 //! the prior-compaction boundary and previous-summary anchors, the cut
 //! resolution, and the session-cut test seam.
 use super::recent_state_anchor::extract_recent_state_anchor;
-use super::{
-    context_tokens, find_cut_point, CutPointResult, FileEntry, SessionManager,
-};
+use super::{context_tokens, find_cut_point, CutPointResult, FileEntry, SessionManager};
 
 /// Whether an entry becomes summarizer input: `message_from_entry` yields a
 /// message for exactly the message and custom-message rows, so the

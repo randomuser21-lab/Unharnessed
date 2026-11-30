@@ -325,8 +325,12 @@ fn extract_file_operations(
     if let Some(index) = prev_compaction_index {
         if let Some(FileEntry::Compaction { payload, .. }) = entries.get(index) {
             if payload.from_hook != Some(true) {
-                if let Some(details) = payload.details.clone() {
-                    if let Ok(details) = serde_json::from_value::<CompactionDetails>(details) {
+                // Borrowed, not cloned: the details block is only read to
+                // seed the file-operation lists.
+                if let Some(details) = payload.details.as_ref() {
+                    if let Ok(details) =
+                        <CompactionDetails as serde::Deserialize>::deserialize(details)
+                    {
                         ops.read.extend(details.read_files);
                         ops.edited.extend(details.modified_files);
                     }

@@ -34,6 +34,12 @@ use uh_core::mcp::{McpManager, ViewSource, PROBE_ERROR_UNAUTHORIZED};
 use super::jsonrpc;
 use super::producer::FrameSink;
 
+/// The catalog snapshot file the fetch lane writes inside the agent dir.
+/// Mirrors `uh_core::mcp::remote_source::PLUGINS_CACHE_FILE` (that module
+/// is private, so the `pub` const is not re-exported out of `uh_core`);
+/// its mtime keys the memo so a catalog refresh is not served stale rows.
+const CATALOG_SNAPSHOT_FILE: &str = "mcp-service-catalog.v2.json";
+
 pub(super) const LIST: &str = "_unharnessed/mcp/list";
 pub(super) const SET_TOKEN: &str = "_unharnessed/mcp/set_token";
 pub(super) const LOGOUT: &str = "_unharnessed/mcp/logout";
@@ -183,8 +189,9 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
 }
 
 /// The memo key: the `cwd` and `agent_dir` that shape the rows, plus the
-/// mtimes of the three files the rows are built from. A change to any of
-/// them (a token, a logout, a settings edit) moves the key and rebuilds.
+/// mtimes of the files the rows are built from. A change to any of them (a
+/// token, a logout, a settings edit, a local `mcp-services.json` edit, or a
+/// catalog snapshot refresh) moves the key and rebuilds.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ListKey {
     cwd: PathBuf,
@@ -192,6 +199,8 @@ struct ListKey {
     settings: Option<u64>,
     connections: Option<u64>,
     auth: Option<u64>,
+    services: Option<u64>,
+    catalog: Option<u64>,
 }
 
 /// The process-global memo of built `list` rows, keyed by [`ListKey`].
@@ -220,6 +229,8 @@ fn list_cache_key(cwd: &Path, agent_dir: &Path) -> ListKey {
         settings: file_mtime(&agent_dir.join("settings.json")),
         connections: file_mtime(&agent_dir.join("mcp-connections.json")),
         auth: file_mtime(&agent_dir.join("auth.json")),
+        services: file_mtime(&agent_dir.join("mcp-services.json")),
+        catalog: file_mtime(&agent_dir.join(CATALOG_SNAPSHOT_FILE)),
     }
 }
 
@@ -243,7 +254,12 @@ async fn memoized_list(cwd: Arc<PathBuf>, agent_dir: Arc<PathBuf>) -> Result<Vec
         return Ok(rows.clone());
     }
     let rows = off_loop(move || list(&cwd, &agent_dir)).await?;
-    list_cache().lock().unwrap().insert(key, rows.clone());
+    // Bound the memo: keep only the key just built. A warm list returns
+    // above without reaching here, so a single entry still serves the
+    // common case, while repeated settings saves cannot grow the map.
+    let mut cache = list_cache().lock().unwrap();
+    cache.clear();
+    cache.insert(key, rows.clone());
     Ok(rows)
 }
 

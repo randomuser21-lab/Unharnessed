@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use super::catalog_plugin_views::{
     build_connection_views, build_plugin_views, AcpServerRow, BuildViewsInputs, McpPluginView,
@@ -29,21 +29,6 @@ use super::service_catalog::{
 use super::McpServerConfig;
 use super::{McpManager, ResolvedIntegration};
 use crate::auth::types::AuthCredential;
-
-/// Derived paste labels are pure display copy of one resolved descriptor.
-/// The key carries the identity of the resolved catalog (the address of this
-/// manager's `service_catalog`) alongside the server id, so two live managers
-/// with divergent catalogs can never serve each other a label under the same
-/// server name. Cached for the life of a catalog resolution;
-/// `resolve_service_catalog` clears it before publishing a new descriptor set
-/// (construction/refresh), which both invalidates changed labels, retires the
-/// identity of any dropped manager, and keeps the cache bounded.
-type PasteLabelKey = (usize, String);
-
-fn paste_label_cache() -> &'static Mutex<HashMap<PasteLabelKey, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PasteLabelKey, Option<String>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// The one real probe (and therefore the one `reqwest::Client`) shared by
 /// paste-install requests without an injected probe. Cloning the returned
@@ -91,9 +76,6 @@ impl McpManager {
         let catalog_available = remote.is_some();
         let remote_entries = remote.map(|catalog| catalog.entries);
         let records = self.connection_store.lock().unwrap().records();
-        // New descriptors can change a derived label: invalidate the cache
-        // before publishing the new resolution.
-        paste_label_cache().lock().unwrap().clear();
         self.service_catalog =
             resolve_mcp_service_catalog(&sources, remote_entries.as_deref(), &records);
         self.catalog_available = catalog_available;
@@ -216,42 +198,19 @@ impl McpManager {
     }
 
     /// What a pasteable token service asks for ("GitHub personal access
-    /// token"); `None` for any other server.
-    /// # Panics
-    ///
-    /// If the paste-label cache mutex is poisoned.
+    /// token"); `None` for any other server. A pure derivation over the
+    /// resolved descriptor: there is no cache, because the only production
+    /// caller reads the label from a freshly built manager whose catalog was
+    /// just resolved, so a process-global cache would never hit and only
+    /// added a global lock plus a per-label `String` allocation.
     pub fn paste_token_label(&self, server: &str) -> Option<String> {
-        // The resolved catalog is this manager's cache identity: two managers
-        // may hold divergent descriptor sets under the same server id, so a
-        // label must be scoped to the catalog it was derived from.
-        let key = (
-            std::ptr::from_ref(&self.service_catalog) as usize,
-            server.to_string(),
-        );
-        {
-            let cache = paste_label_cache().lock().unwrap();
-            if let Some(cached) = cache.get(&key) {
-                return cached.clone();
-            }
-        }
-        let Some(service) = self.service_descriptor(server) else {
-            // Unknown names are not cached (the cache is keyed by service
-            // id and catalog identity, and callers may probe names that are
-            // not in the catalog).
+        let service = self.service_descriptor(server)?;
+        if !is_pasteable_token_service(service) {
             return None;
-        };
-        let label = if is_pasteable_token_service(service) {
-            super::catalog_views::mcp_paste_credential(service).map(|credential| {
-                super::catalog_views::mcp_credential_field_prompt_label(service, &credential.field)
-            })
-        } else {
-            None
-        };
-        paste_label_cache()
-            .lock()
-            .unwrap()
-            .insert(key, label.clone());
-        label
+        }
+        super::catalog_views::mcp_paste_credential(service).map(|credential| {
+            super::catalog_views::mcp_credential_field_prompt_label(service, &credential.field)
+        })
     }
 
     /// The async handles one connection acts through (credential store,

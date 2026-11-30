@@ -23,9 +23,7 @@ use crate::session::manager::SessionManager;
 // bindings above keep the child's `super::compaction_exec::` and
 // `super::compaction_utils::` path literals resolving unchanged.
 mod summarization;
-use summarization::{
-    history_summary_completion_budget, turn_prefix_summary_completion_budget,
-};
+use summarization::{history_summary_completion_budget, turn_prefix_summary_completion_budget};
 // Re-exported for the test seam (`compact_session::tests` reaches it via
 // `use super::*`); production builds the request bodies once and estimates
 // from them with `required_summary_request_tokens`.
@@ -258,14 +256,6 @@ pub async fn execute_compaction(
     let prev_compaction_index = entries[..cut.first_kept_entry_index]
         .iter()
         .rposition(|entry| matches!(entry, FileEntry::Compaction { .. }));
-    // Split turns retain their suffix, but their prefix file operations
-    // still belong in the summary details (TS prepareCompaction extracts
-    // from messagesToSummarize plus turnPrefixMessages).
-    let mut file_op_messages = history.clone();
-    file_op_messages.extend(turn_prefix_messages.iter().cloned());
-    let details: CompactionDetails =
-        details_for(&file_op_messages, &entries, prev_compaction_index);
-
     // A run aborted before the summarizer request never starts one (TS
     // `throwIfAborted` at the top of the provider call).
     uh_agent::abort::throw_if_aborted_signal(options.abort)?;
@@ -434,6 +424,16 @@ pub async fn execute_compaction(
         let details = details_for(&history, &entries, prev_compaction_index);
         (None, first_kept_entry, details)
     } else {
+        // Split turns retain their suffix, but their prefix file operations
+        // still belong in the summary details (TS prepareCompaction extracts
+        // from messagesToSummarize plus turnPrefixMessages). This arm owns
+        // both slices, so the scan takes them by value instead of cloning
+        // the history to append the prefix to it; the refused-prefix arm
+        // above summarizes the history alone.
+        let file_op_messages: Vec<AgentMessage> =
+            history.into_iter().chain(turn_prefix_messages).collect();
+        let details: CompactionDetails =
+            details_for(&file_op_messages, &entries, prev_compaction_index);
         (turn_prefix_slice?, first_kept_entry, details)
     };
     super::compaction_trace::trace(
@@ -507,7 +507,9 @@ pub async fn execute_compaction(
     }
     let result = CompactionResult {
         summary,
-        first_kept_entry_id: first_kept_entry.clone(),
+        // Moved, not cloned: the entry builder and the append below are the
+        // only other owners, and each takes its own copy from here.
+        first_kept_entry_id: first_kept_entry,
         tokens_before,
         usage: summed_usage(&slices),
     };
@@ -519,7 +521,7 @@ pub async fn execute_compaction(
     super::compaction_trace::trace(
         "compact.entry_appended",
         &serde_json::json!({
-            "firstKeptEntryId": first_kept_entry,
+            "firstKeptEntryId": result.first_kept_entry_id,
             "persisted": session.is_persisted(),
         }),
     );

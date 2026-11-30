@@ -77,7 +77,7 @@ pub struct AgentStateSnapshot {
     pub model: Model,
     pub thinking_level: ThinkingLevel,
     pub tools: Vec<Arc<dyn AgentTool>>,
-    pub messages: Vec<AgentMessage>,
+    pub messages: Arc<Vec<AgentMessage>>,
     pub is_streaming: bool,
     pub streaming_message: Option<AgentMessage>,
     pub pending_tool_calls: HashSet<String>,
@@ -124,7 +124,7 @@ struct MutableAgentState {
     model: Model,
     thinking_level: ThinkingLevel,
     tools: Vec<Arc<dyn AgentTool>>,
-    messages: Vec<AgentMessage>,
+    messages: Arc<Vec<AgentMessage>>,
     is_streaming: bool,
     streaming_message: Option<Arc<AgentMessage>>,
     pending_tool_calls: HashSet<String>,
@@ -138,7 +138,7 @@ impl Default for MutableAgentState {
             model: Model::unknown(),
             thinking_level: ThinkingLevel::Off,
             tools: Vec::new(),
-            messages: Vec::new(),
+            messages: Arc::new(Vec::new()),
             is_streaming: false,
             streaming_message: None,
             pending_tool_calls: HashSet::new(),
@@ -379,7 +379,7 @@ impl AgentInner {
                 }
                 AgentEvent::MessageEnd { message } => {
                     shared.state.streaming_message = None;
-                    shared.state.messages.push(message.clone());
+                    Arc::make_mut(&mut shared.state.messages).push(message.clone());
                 }
                 AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
                     shared.state.pending_tool_calls.insert(tool_call_id.clone());
@@ -510,7 +510,7 @@ impl AgentInner {
     fn snapshot_locked(shared: &Shared) -> crate::types::AgentContext {
         crate::types::AgentContext {
             system_prompt: shared.state.system_prompt.clone(),
-            messages: shared.state.messages.clone(),
+            messages: shared.state.messages.as_ref().clone(),
             tools: shared.state.tools.clone(),
         }
     }
@@ -781,7 +781,7 @@ impl Agent {
             model: initial.model.unwrap_or_else(Model::unknown),
             thinking_level: initial.thinking_level.unwrap_or(ThinkingLevel::Off),
             tools: initial.tools.unwrap_or_default(),
-            messages: initial.messages.unwrap_or_default(),
+            messages: Arc::new(initial.messages.unwrap_or_default()),
             ..MutableAgentState::default()
         };
         let inner = Arc::new(AgentInner {
@@ -955,7 +955,7 @@ impl Agent {
     /// Replace the transcript (the array is owned; the TS setter copies the
     /// top-level array).
     pub async fn set_messages(&self, messages: Vec<AgentMessage>) {
-        self.inner.shared.lock().await.state.messages = messages;
+        self.inner.shared.lock().await.state.messages = Arc::new(messages);
     }
 
     /// Append rows to the transcript under ONE state lock: the atomic form
@@ -964,13 +964,7 @@ impl Agent {
     /// dropped between the two locks (TS's synchronous
     /// `agent.state.messages.push`).
     pub async fn append_messages(&self, messages: Vec<AgentMessage>) {
-        self.inner
-            .shared
-            .lock()
-            .await
-            .state
-            .messages
-            .extend(messages);
+        Arc::make_mut(&mut self.inner.shared.lock().await.state.messages).extend(messages);
     }
 
     /// Mutate the transcript under ONE state lock: the atomic form of the
@@ -978,7 +972,7 @@ impl Agent {
     /// so a concurrent writer's rows cannot be dropped between the two
     /// locks (the snapshot-then-replace race the stateless setters carry).
     pub async fn mutate_messages(&self, mutate: impl FnOnce(&mut Vec<AgentMessage>)) {
-        mutate(&mut self.inner.shared.lock().await.state.messages);
+        mutate(Arc::make_mut(&mut self.inner.shared.lock().await.state.messages));
     }
 
     /// The steering queue's mode.
@@ -1194,7 +1188,7 @@ impl Agent {
     pub async fn reset(&self) {
         {
             let mut shared = self.inner.shared.lock().await;
-            shared.state.messages.clear();
+            Arc::make_mut(&mut shared.state.messages).clear();
             shared.state.is_streaming = false;
             shared.state.streaming_message = None;
             shared.state.pending_tool_calls.clear();

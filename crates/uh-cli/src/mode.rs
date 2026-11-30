@@ -107,8 +107,6 @@ pub struct RunOptions {
     /// `initialImages`; only the non-interactive prompt path sends them -
     /// the interactive initial-message image arm is not yet wired).
     pub initial_images: Vec<uh_agent::types::ImageContent>,
-    pub verbose: bool,
-    pub offline: bool,
     /// The launch again, for the agent process the terminal UI starts.
     pub agent: AgentLaunch,
 }
