@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
-use crate::stream::{LlmContext, StreamFn, StreamRequestOptions, ToolDefinition};
+use crate::stream::{
+    AssistantMessageEvent, LlmContext, StreamFn, StreamRequestOptions, ToolDefinition,
+};
 use crate::types::{AgentContext, AgentEvent, AgentMessage, AssistantMessage};
 
 use super::abort::{create_aborted_assistant_message, race_with_abort};
@@ -187,15 +189,26 @@ async fn stream_assistant_response_inner(
             mut event if event.is_delta() => {
                 // The stream hands us the event by value with the accumulated
                 // partial inside. Move that partial into the snapshot the
-                // listeners share instead of cloning it per delta; the event
-                // keeps only the slim delta. The one consumer that reads a
-                // delta's `partial` (`thinking_end` on the wire) re-sources it
-                // from that snapshot, so no consumer sees a change.
-                let partial = std::mem::replace(
-                    event_partial_mut(&mut event).unwrap(),
-                    empty_partial(),
-                );
-                let message = Arc::new(AgentMessage::from(partial));
+                // listeners share instead of cloning it per delta; every other
+                // delta keeps only the slim delta. The one exception is
+                // `thinking_end`: its wire shape
+                // (`session_events.rs::thinking_block_text`) reads the thinking
+                // text out of the event's own `partial`, so that event keeps
+                // the partial it arrived with -- emptying it there emits empty
+                // thinking content on the JSON wire.
+                let thinking_end = matches!(event, AssistantMessageEvent::ThinkingEnd { .. });
+                let partial = event_partial_mut(&mut event).map(|partial| {
+                    if thinking_end {
+                        // One clone on the single thinking-end event per block;
+                        // every other delta still moves its partial out.
+                        partial.clone()
+                    } else {
+                        std::mem::replace(partial, empty_partial())
+                    }
+                });
+                let message = Arc::new(AgentMessage::from(
+                    partial.expect("a delta event carries a partial"),
+                ));
                 *partial_snapshot = Some(Arc::clone(&message));
                 let event = Arc::new(event);
                 emit(AgentEvent::MessageUpdate {

@@ -39,6 +39,10 @@ fn plugins_parse(payload: &serde_json::Value, _scope: &str) -> Result<PluginsCat
 /// One plugins-catalog cache.
 struct PluginsCatalogCache {
     cache: CatalogCache<PluginsCatalog>,
+    /// When this process last drove a refresh (epoch millis). The observable
+    /// hourly gate a warm list probes through [`Self::refresh_due`] so it
+    /// does not await the catalog chain; `None` until the first refresh.
+    last_attempt: Mutex<Option<u64>>,
 }
 
 impl PluginsCatalogCache {
@@ -51,8 +55,36 @@ impl PluginsCatalogCache {
                 Arc::new(CatalogFetcher::new()),
                 Arc::new(plugins_parse) as CatalogParse<PluginsCatalog>,
             ),
+            last_attempt: Mutex::new(None),
         }
     }
+
+    /// The observable hourly probe: whether a refresh is due (no attempt
+    /// yet, or the last one is `CATALOG_REFRESH_INTERVAL_MS` old or more).
+    /// A warm list reads this and skips the refresh await entirely.
+    fn refresh_due(&self) -> bool {
+        let now = now_ms();
+        self.last_attempt
+            .lock()
+            .unwrap()
+            .is_none_or(|at| now.saturating_sub(at) >= uh_models::CATALOG_REFRESH_INTERVAL_MS)
+    }
+
+    /// Record that this process just drove a refresh, arming the next
+    /// hourly gate.
+    fn mark_attempted(&self) {
+        *self.last_attempt.lock().unwrap() = Some(now_ms());
+    }
+}
+
+/// Epoch millis, saturating to `0` on an unreadable clock (the cache's
+/// own `now_ms` shape): the gate degrades to "due" rather than wedging.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .unwrap_or_default()
 }
 
 /// The process-shared plugins-catalog caches, keyed by the cache path.
@@ -84,6 +116,12 @@ fn plugins_catalog_cache_for(agent_dir: &Path) -> Arc<PluginsCatalogCache> {
 /// the network).
 pub async fn refresh_plugins_catalog_for(agent_dir: &Path) {
     let cache = plugins_catalog_cache_for(agent_dir);
+    // The observable hourly probe: a warm list (last refresh under an hour
+    // old) returns here without awaiting the catalog chain, so the list
+    // call never blocks on the network once the cache is warm.
+    if !cache.refresh_due() {
+        return;
+    }
     let fresh = cache
         .cache
         .refresh(
@@ -95,6 +133,7 @@ pub async fn refresh_plugins_catalog_for(agent_dir: &Path) {
             },
         )
         .await;
+    cache.mark_attempted();
     tracing::debug!(
         entries = fresh.as_ref().map(|catalog| catalog.entries.len()),
         "plugins service catalog refresh settled"

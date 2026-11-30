@@ -107,6 +107,7 @@ CASES = {
     "shared": lambda: None,
     "dedup": lambda: None,
     "error-cell": lambda: None,
+    "batch-details": lambda: None,
     "cap": lambda: None,
     "background": lambda: None,
     "barrier": lambda: None,
@@ -151,6 +152,22 @@ if "error-cell" in selected:
     text = tool_text(events)
     check("error-cell: first error, second ok", code == 0 and "status=error" in text and "[2] status=ok" in text,
           text[:400])
+
+if "batch-details" in selected:
+    code, _, events = run_print("batch-details", [
+        call(["print(1)", "raise ValueError('boom')", "print(3)"]), "DONE"])
+    results = messages(events, "toolResult")
+    details = results[0].get("details") or {} if results else {}
+    cells = details.get("cells") or []
+    check("batch-details: one toolResult", code == 0 and len(results) == 1,
+          f"results={len(results)}")
+    check("batch-details: per-cell sourceIndex", [c.get("sourceIndex") for c in cells] == [1, 2, 3],
+          repr(cells)[:300])
+    check("batch-details: per-cell statuses", [c.get("status") for c in cells] == ["ok", "error", "ok"],
+          repr(cells)[:300])
+    check("batch-details: top-level error flag", results and results[0].get("isError") is True
+          and details.get("status") == "error",
+          repr({k: v for k, v in (results[0] if results else {}).items() if k != "content"})[:300])
 
 if "cap" in selected:
     (HOME / "agent" / "settings.json").write_text(json.dumps({"maxParallelCells": 2}))

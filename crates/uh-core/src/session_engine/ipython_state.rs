@@ -254,19 +254,24 @@ pub async fn sync_after_compaction(
     ) else {
         return Some(row);
     };
-    let state = agent.state().await;
-    let mut messages = state.messages;
-    let insert_before_error = matches!(
-        messages.last(),
-        Some(AgentMessage::Standard(uh_agent::types::Message::Assistant(assistant)))
-            if assistant.stop_reason == uh_agent::types::StopReason::Error
-    );
-    if insert_before_error {
-        messages.insert(messages.len() - 1, loop_message);
-    } else {
-        messages.push(loop_message);
-    }
-    agent.set_messages(messages).await;
+    // Append under ONE state lock (the atomic `mutate_messages`): the
+    // snapshot-then-replace pair cloned the whole transcript twice and let a
+    // concurrent writer's rows be dropped between the two locks.
+    agent
+        .mutate_messages(|messages| {
+            let insert_before_error = matches!(
+                messages.last(),
+                Some(AgentMessage::Standard(uh_agent::types::Message::Assistant(assistant)))
+                    if assistant.stop_reason == uh_agent::types::StopReason::Error
+            );
+            if insert_before_error {
+                let index = messages.len() - 1;
+                messages.insert(index, loop_message);
+            } else {
+                messages.push(loop_message);
+            }
+        })
+        .await;
     Some(row)
 }
 

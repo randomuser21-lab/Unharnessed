@@ -170,24 +170,29 @@ impl AgentSession {
     /// drops (a compaction rebuild may leave any other trailing assistant
     /// in place).
     pub async fn drop_trailing_assistant(&self, filter: TrailingAssistantFilter) {
-        let state = self.agent.state().await;
-        let mut messages = state.messages;
-        let matches_filter = |message: &uh_agent::types::AgentMessage| {
-            let Some(uh_agent::types::Message::Assistant(assistant)) = standard_message(message)
-            else {
-                return false;
-            };
-            match filter {
-                TrailingAssistantFilter::Any => true,
-                TrailingAssistantFilter::ErrorOnly => {
-                    assistant.stop_reason == uh_agent::types::StopReason::Error
+        // The whole drop runs under ONE state lock (the atomic mutate): the
+        // `state()` + `set_messages` pair cloned the whole transcript twice
+        // and let a concurrent append's rows be dropped between the locks.
+        self.agent
+            .mutate_messages(|messages| {
+                let matches_filter = |message: &uh_agent::types::AgentMessage| {
+                    let Some(uh_agent::types::Message::Assistant(assistant)) =
+                        standard_message(message)
+                    else {
+                        return false;
+                    };
+                    match filter {
+                        TrailingAssistantFilter::Any => true,
+                        TrailingAssistantFilter::ErrorOnly => {
+                            assistant.stop_reason == uh_agent::types::StopReason::Error
+                        }
+                    }
+                };
+                if messages.last().is_some_and(&matches_filter) {
+                    messages.pop();
                 }
-            }
-        };
-        if messages.last().is_some_and(&matches_filter) {
-            messages.pop();
-            self.agent.set_messages(messages).await;
-        }
+            })
+            .await;
     }
 
     /// Drop the failed continuation pair from the live loop context (the
@@ -433,10 +438,9 @@ impl AgentSession {
         if let Some(loop_message) =
             session_message_to_loop(&SessionAgentMessage::Custom(row.clone()))
         {
-            let state = self.agent.state().await;
-            let mut messages = state.messages;
-            messages.push(loop_message);
-            self.agent.set_messages(messages).await;
+            // The atomic append: one state lock, no whole-transcript clone
+            // and no window where a concurrent writer's rows are dropped.
+            self.agent.append_messages(vec![loop_message]).await;
         }
         Ok(row)
     }

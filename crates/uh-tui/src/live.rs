@@ -173,7 +173,11 @@ struct Session {
     /// The last request's id.
     asked: i64,
     clock: Instant,
-    /// When something last happened.
+    /// A key or a paste came: one frame at once, so what is typed shows.
+    /// Cleared once that frame is drawn.
+    fresh: bool,
+    /// When something that changes the screen last happened: what came in
+    /// keeps the pace of what moves for `SETTLE` after it.
     stirred: f64,
     /// The wall-clock second the screen was last drawn for. While nothing is
     /// lively this is the only thing that can change on the screen, so no
@@ -1662,7 +1666,16 @@ impl Session {
 
     /// Something came; answers whether the session goes on.
     fn take(&mut self, came: Came) -> bool {
-        self.stirred = self.now();
+        // Every arrival draws at once: a key must show as it is typed.
+        self.fresh = true;
+        // Only a Screen key or a paste into the message box is input alone;
+        // the rest changes what the screen holds, so it keeps the pace of
+        // what moves after it. A mouse does too: `moving` covers a click
+        // that is still animating.
+        let content = !matches!(
+            came,
+            Came::Screen(Event::Key(_) | Event::Paste(_))
+        );
         match came {
             Came::Screen(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 return self.key(key)
@@ -1683,6 +1696,9 @@ impl Session {
             Came::Files(files) => self.listed(files),
             Came::Clip(read, asked) => self.clipped(read, asked),
             Came::Gone => return false,
+        }
+        if content {
+            self.stirred = self.now();
         }
         true
     }
@@ -1770,7 +1786,8 @@ impl Session {
             let breathing = (self.chat.kernel.commands.iter())
                 .any(|command| command.phase == Phase::Running)
                 || self.chat.goal.as_ref().is_some_and(Goal::going);
-            let lively = self.chat.busy()
+            let lively = self.fresh
+                || self.chat.busy()
                 || self.desk.moving()
                 || self.chat.providers.signing_in()
                 || reading
@@ -1781,6 +1798,9 @@ impl Session {
             if lively || breathing || turned {
                 self.desk.draw(terminal, &self.chat, now)?;
             }
+            // The frame a key or a paste asked for is drawn; only what
+            // changes the screen keeps the pace after it.
+            self.fresh = false;
             let drawn = Instant::now();
             let wait = if lively {
                 Duration::from_millis(FRAME)
@@ -1903,6 +1923,7 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::Sender<Came>, ui: Ui) -> 
         start,
         asked: 0,
         clock: Instant::now(),
+        fresh: false,
         stirred: 0.0,
         drawn_clock: None,
         said: Vec::new(),

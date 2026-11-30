@@ -137,20 +137,6 @@ impl ToolDefinition {
     }
 }
 
-/// Wrap a `ToolDefinition` into the plain executable form used by the agent
-/// runtime (TS: `wrapToolDefinition`).
-#[allow(dead_code)]
-pub fn wrap_tool_definition(definition: &ToolDefinition) -> WrappedTool {
-    WrappedTool {
-        name: definition.name.clone(),
-        label: definition.label.clone(),
-        description: definition.description.clone(),
-        parameters: definition.parameters.clone(),
-        prepare_arguments: definition.prepare_arguments,
-        execute: definition.execute.clone(),
-    }
-}
-
 /// An `AgentTool`: the execution-facing projection of a definition.
 #[derive(Clone)]
 pub struct WrappedTool {
@@ -177,21 +163,5 @@ impl WrappedTool {
     ) -> anyhow::Result<ToolExecutionResult> {
         let f = self.execute.clone();
         f(tool_call_id, params, signal, on_update).await
-    }
-}
-
-/// Synthesize a minimal [`ToolDefinition`] from a plain executable tool
-/// (TS: `createToolDefinitionFromAgentTool`).
-#[allow(dead_code)]
-pub fn tool_definition_from_wrapped(tool: &WrappedTool) -> ToolDefinition {
-    ToolDefinition {
-        name: tool.name.clone(),
-        label: tool.label.clone(),
-        description: tool.description.clone(),
-        prompt_snippet: String::new(),
-        parameters: tool.parameters.clone(),
-        execution_mode: None,
-        prepare_arguments: tool.prepare_arguments,
-        execute: tool.execute.clone(),
     }
 }
