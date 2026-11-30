@@ -72,17 +72,8 @@ MAX_SOURCE_BYTES = 64 * 1024 * 1024
 # `exclude` matches ids the provider's API does not serve as plain chat
 # models.
 PROVIDERS = {
-    "anthropic": {
-        "api": "anthropic-messages",
-        "baseUrl": "https://api.anthropic.com",
-    },
-    "google": {
-        "api": "google-generative-ai",
-        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-        "exclude": re.compile(r"(^|[-_.])(live|deep-research|computer-use)($|[-_.])", re.I),
-    },
     "openai": {
-        "api": "openai-responses",
+        "api": "openai-completions",
         "baseUrl": "https://api.openai.com/v1",
     },
 }

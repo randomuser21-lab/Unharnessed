@@ -35,35 +35,11 @@ pub const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 const REASONING_DETAILS_SIGNATURE_TYPE: &str = "openai-completions.reasoning_details.v1";
 pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
 
-/// Tool selection passed to the API.
-#[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
-pub enum ToolChoice {
-    Auto,
-    None,
-    Required,
-    Function { name: String },
-}
-
-impl ToolChoice {
-    fn to_json(&self) -> Value {
-        match self {
-            ToolChoice::Auto => json!("auto"),
-            ToolChoice::None => json!("none"),
-            ToolChoice::Required => json!("required"),
-            ToolChoice::Function { name } => json!({
-                "type": "function",
-                "function": { "name": name }
-            }),
-        }
-    }
-}
 
 /// Provider-native options (`OpenAICompletionsOptions` in the TS reference).
 #[derive(Clone, Default)]
 pub struct OpenAICompletionsOptions {
     pub base: StreamOptions,
-    pub tool_choice: Option<ToolChoice>,
     pub reasoning_effort: Option<ModelThinkingLevel>,
     /// Explicit reasoning toggle. `None` preserves the provider/model default.
     pub reasoning_enabled: Option<bool>,
@@ -73,7 +49,6 @@ impl OpenAICompletionsOptions {
     pub fn from_base(base: StreamOptions) -> Self {
         Self {
             base,
-            tool_choice: None,
             reasoning_effort: None,
             reasoning_enabled: None,
         }
@@ -365,7 +340,6 @@ pub fn stream_simple_openai_completions(
 
     let stream_options = OpenAICompletionsOptions {
         base,
-        tool_choice: None,
         reasoning_effort,
         reasoning_enabled: if reasoning_specified {
             Some(clamped_reasoning != Some(ModelThinkingLevel::Off))

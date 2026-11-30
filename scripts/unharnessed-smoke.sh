@@ -13,7 +13,7 @@
 # names the expected functions, nor the model's prose.
 set -u
 OUT=${1:?usage: unharnessed-smoke.sh <out-dir> [model]}
-MODEL=${2:-anthropic/claude-haiku-4-5}
+MODEL=${2:-openai/gpt-5.4}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${UNHARNESSED_BIN:-$ROOT/target/release/unharnessed}
 mkdir -p "$OUT/sessions" "$OUT/work"
