@@ -93,7 +93,7 @@ fn message_timestamp(message: &crate::types::Message) -> u64 {
 // request pays only a hash walk. `chars().count()` is kept exactly — it is
 // the TS `String.length` parity the clamp depends on.
 
-const JSON_CHAR_CACHE_LIMIT: usize = 256;
+const JSON_CHAR_CACHE_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct JsonCharMemo {
@@ -193,7 +193,7 @@ fn json_chars(
     let chars = serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64);
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= JSON_CHAR_CACHE_LIMIT {
-            cache.clear();
+            if let Some(oldest) = cache.keys().next().copied() { cache.remove(&oldest); }
         }
         let memo = cache.entry(key).or_insert(JsonCharMemo {
             chars,
@@ -214,7 +214,7 @@ fn json_chars(
 // collision) recomputes instead of returning a stale size. The entry count is
 // capped like the JSON memo's.
 
-const TEXT_CHAR_CACHE_LIMIT: usize = 256;
+const TEXT_CHAR_CACHE_LIMIT: usize = 4096;
 
 #[derive(Clone)]
 struct TextCharMemo {
@@ -253,7 +253,7 @@ fn text_chars_in(text: &str, cache: &Mutex<HashMap<u64, TextCharMemo>>) -> u64 {
     let chars = text.chars().count() as u64;
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= TEXT_CHAR_CACHE_LIMIT {
-            cache.clear();
+            if let Some(oldest) = cache.keys().next().copied() { cache.remove(&oldest); }
         }
         match cache.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {

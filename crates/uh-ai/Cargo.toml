@@ -9,9 +9,7 @@ description = "Provider APIs, model registry, and streaming for Unharnessed."
 uh-types = { path = "../uh-types" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-anyhow = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
@@ -28,11 +26,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 # directly (the TS default transport — the AWS SDK's NodeHttp2Handler — is
 # http2 there); the same version the graph resolves for reqwest/hyper.
 h2 = { version = "0.4", features = ["stream"] }
-bytes = "1"
 regex = "1"
 rand = "0.8"
-base64 = "0.22"
-url = "2"
 http = "1"
 
 [dev-dependencies]
