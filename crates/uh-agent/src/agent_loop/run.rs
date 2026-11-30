@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{
-    AgentContext, AgentEvent, AgentMessage, ShouldStopAfterTurnContext, StopReason, ToolCall,
-    ToolResultMessage,
+    AgentContext, AgentEvent, AgentMessage, AssistantMessage, ShouldStopAfterTurnContext, StopReason,
+    ToolCall, ToolResultMessage,
 };
 
 use super::abort::{
@@ -39,7 +39,7 @@ pub(crate) async fn run_loop(
     stream_fn: Option<&StreamFn>,
 ) -> anyhow::Result<()> {
     let mut first_turn = true;
-    let mut last_turn: Option<ShouldStopAfterTurnContext> = None;
+    let mut last_turn: Option<(AssistantMessage, Vec<ToolResultMessage>)> = None;
     let mut cut_in_a_row = 0;
     let mut pending_messages =
         poll_messages_unless_aborted(config.get_steering_messages.as_ref(), signal).await?;
@@ -163,17 +163,24 @@ pub(crate) async fn run_loop(
                 finish_run!();
                 return Ok(());
             }
-            last_turn = Some(ShouldStopAfterTurnContext {
-                message: message.clone(),
-                tool_results: tool_results.clone(),
-                context: clone_context(current_context),
-            });
+            // Keep only the raw pieces for the post-turn hooks; the full
+            // transcript clone is built lazily inside the hook arms below, so
+            // a run with no such hook (production) never clones the context.
+            last_turn = Some((message, tool_results));
 
             let should_stop_result = settle_post_turn(
                 race_with_abort(
                     async {
                         match config.should_stop_after_turn.as_ref() {
-                            Some(hook) => hook(last_turn.clone().unwrap()).await,
+                            Some(hook) => {
+                                let (message, tool_results) = last_turn.as_ref().unwrap();
+                                hook(ShouldStopAfterTurnContext {
+                                    message: message.clone(),
+                                    tool_results: tool_results.clone(),
+                                    context: clone_context(current_context),
+                                })
+                                .await
+                            }
                             None => Ok(false),
                         }
                     },
@@ -239,11 +246,18 @@ pub(crate) async fn run_loop(
         if should_stop_before_turn!() {
             break;
         }
-        let continuation_messages_result = match last_turn.clone() {
-            Some(context) => {
+        let continuation_messages_result = match last_turn.take() {
+            Some((message, tool_results)) => {
                 let continuation_op: crate::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>> =
                     match config.get_continuation_messages.as_ref() {
-                        Some(hook) => hook(context, signal.cloned().unwrap_or_default()),
+                        Some(hook) => hook(
+                            ShouldStopAfterTurnContext {
+                                message,
+                                tool_results,
+                                context: clone_context(current_context),
+                            },
+                            signal.cloned().unwrap_or_default(),
+                        ),
                         None => Box::pin(async { Ok(Vec::new()) }),
                     };
                 settle_post_turn(race_with_abort(continuation_op, signal), signal).await?

@@ -1909,7 +1909,9 @@ fn item_lines(
             } else {
                 stream.text.as_str().into()
             };
-            let mut lines = markdown::kept(pages, &text, width, Ink::text());
+            // A streaming text is laid out again at the next frame, so it is
+            // not kept: the copy of the page would never be looked up.
+            let mut lines = markdown::kept(pages, &text, width, Ink::text(), !streaming);
             waved(&mut lines, stream, now, WAVE_FADE);
             lines
         }

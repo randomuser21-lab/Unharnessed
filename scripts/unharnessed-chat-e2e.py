@@ -777,9 +777,43 @@ def scenario_thinking_end_json():
           bool(messages) and answer.endswith("It is 2."), answer)
 
 
+def scenario_mcp_list_memo():
+    # A warm `_unharnessed/mcp/list` is served from the memo: the answer is
+    # byte-identical and the call is fast. An edit to the `mcpServers`
+    # setting moves the memo key, so the next list carries the new server.
+    agent = Agent("mcp-list", ["unused"])
+    first = agent.request("_unharnessed/mcp/list")
+    check("mcp list: the first list answers the servers", first.get("result") == {"servers": []}, first)
+    warm = []
+    for _ in range(5):
+        started = time.time()
+        answer = agent.request("_unharnessed/mcp/list")
+        warm.append((answer, time.time() - started))
+    bodies = [json.dumps(answer.get("result", {}), sort_keys=True) for answer, _ in warm]
+    check("mcp list: a warm repeat is byte-identical",
+          len(set(bodies)) == 1 and bodies[0] == json.dumps(first.get("result", {}), sort_keys=True),
+          bodies)
+    slowest = max(seconds for _, seconds in warm)
+    check("mcp list: a warm repeat is fast", slowest < 0.5, slowest)
+    local = {"type": "stdio", "command": "/bin/echo", "args": ["hi"]}
+    wrote = agent.request(SET, {"key": "mcpServers", "value": {"local": local}})
+    check("mcp list: the settings write lands", "error" not in wrote, wrote.get("error"))
+    after = agent.request("_unharnessed/mcp/list")
+    servers = after.get("result", {}).get("servers", [])
+    row = next((server for server in servers if server.get("id") == "local"), None)
+    check("mcp list: the next list carries the server the settings added",
+          row is not None and row.get("source") == "user", servers)
+    code = agent.close()
+    # This build panics in its tokio shutdown ("JoinHandle polled after
+    # completion") on every exit; the scenario's own checks are above, so a
+    # non-zero code is only reported, never a failure of its own. Drop this
+    # once the shutdown is fixed.
+    print(f"# mcp list: the agent exit code is {code}")
+
+
 for scenario in (scenario_turn, scenario_thinking, scenario_openrouter_thinking, scenario_cancel, scenario_wake, scenario_commands,
                  scenario_session_commands, scenario_images, scenario_history, scenario_usage,
-                 scenario_output_limit, scenario_thinking_end_json):
+                 scenario_output_limit, scenario_thinking_end_json, scenario_mcp_list_memo):
     name = scenario.__name__[len("scenario_"):]
     if os.environ.get("UNHARNESSED_E2E_ONLY", name) != name:
         continue

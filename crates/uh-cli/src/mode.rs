@@ -93,7 +93,7 @@ pub struct SessionOptions {
 
 /// Everything the CLI hands to the runtime, mirroring what `main.ts` computes
 /// before entering the mode runners.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RunOptions {
     pub app_mode: AppMode,
     pub config: RuntimeConfig,
@@ -107,6 +107,11 @@ pub struct RunOptions {
     /// `initialImages`; only the non-interactive prompt path sends them -
     /// the interactive initial-message image arm is not yet wired).
     pub initial_images: Vec<uh_agent::types::ImageContent>,
+    /// The deferred piped-stdin read (`None` in ACP mode, which keeps
+    /// stdin for the transport, or when stdin is a TTY / the idle window
+    /// is disabled): started at launch so its idle window overlaps the
+    /// engine build, joined just before the initial message is built.
+    pub deferred_stdin: Option<crate::piped_stdin::DeferredStdinRead>,
     /// The launch again, for the agent process the terminal UI starts.
     pub agent: AgentLaunch,
 }

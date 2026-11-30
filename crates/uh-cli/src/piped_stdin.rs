@@ -34,12 +34,24 @@ pub fn resolve_stdin_idle_timeout_ms(raw: Option<&str>) -> u64 {
     }
 }
 
-/// Read all content from a piped stdin without ever hanging the boot
-/// (TS `readPipedStdin`): TTY stdin reads nothing, an empty read is
-/// `None`, and a non-TTY stdin that stays silent past the idle window
-/// gives up with the TS stderr notice (the reader thread parks on the
-/// stream; nothing else reads stdin in the modes that reach here).
-pub fn read_piped_stdin(idle_timeout_ms: u64) -> Option<String> {
+/// A deferred read of piped stdin: the background reader starts now, the
+/// idle window runs while the caller does other startup work, and
+/// [`DeferredStdinRead::finish`] collects the result (TS `readPipedStdin`
+/// split so the wait overlaps the engine build instead of blocking first
+/// output). The reader thread parks on the stream after the window lapses;
+/// nothing else reads stdin in the modes that reach here.
+#[derive(Debug)]
+pub struct DeferredStdinRead {
+    receiver: std::sync::Mutex<Option<Receiver<Vec<u8>>>>,
+    idle_timeout_ms: u64,
+}
+
+/// Start reading a piped stdin in the background without ever hanging the
+/// boot. A TTY stdin or `idle_timeout_ms == 0` reads nothing and yields
+/// `None`; otherwise the reader thread starts immediately and the idle
+/// window is awaited by [`DeferredStdinRead::finish`].
+#[must_use]
+pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
     if idle_timeout_ms == 0 || std::io::stdin().is_terminal() {
         return None;
     }
@@ -58,17 +70,48 @@ pub fn read_piped_stdin(idle_timeout_ms: u64) -> Option<String> {
             }
         }
     });
-    let (data, idle_expired) = collect_from(&receiver, idle_timeout_ms);
-    if idle_expired {
-        eprintln!(
-            "stdin did not close within {idle_timeout_ms}ms; continuing without waiting for more piped input"
-        );
+    Some(DeferredStdinRead {
+        receiver: std::sync::Mutex::new(Some(receiver)),
+        idle_timeout_ms,
+    })
+}
+
+impl DeferredStdinRead {
+    /// Collect the piped content, giving up with the TS stderr notice when
+    /// a non-TTY stdin stays silent past the idle window (an empty read is
+    /// `None`). Node decodes the stream as UTF-8 while reading (lossy on
+    /// invalid sequences) and returns `data.trim() || undefined`.
+    #[must_use]
+    pub fn finish(&self) -> Option<String> {
+        let idle_timeout_ms = self.idle_timeout_ms;
+        let receiver = self
+            .receiver
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .expect("deferred stdin read finished once");
+        let (data, idle_expired) = collect_from(&receiver, idle_timeout_ms);
+        if idle_expired {
+            eprintln!(
+                "stdin did not close within {idle_timeout_ms}ms; continuing without waiting for more piped input"
+            );
+        }
+        let data = String::from_utf8_lossy(&data);
+        let trimmed = data.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
-    // Node decodes the stream as UTF-8 while reading (lossy on invalid
-    // sequences) and returns `data.trim() || undefined`.
-    let data = String::from_utf8_lossy(&data);
-    let trimmed = data.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Read all content from a piped stdin without ever hanging the boot
+/// (TS `readPipedStdin`): start the background reader, then collect it.
+/// The one-shot form of [`spawn_piped_stdin`] + [`DeferredStdinRead::finish`].
+#[cfg(test)]
+#[allow(dead_code)] // the unit seam keeps the one-shot form exercised
+#[must_use]
+pub fn read_piped_stdin(idle_timeout_ms: u64) -> Option<String> {
+    spawn_piped_stdin(idle_timeout_ms)
+        .as_ref()
+        .and_then(DeferredStdinRead::finish)
 }
 
 /// Drain chunks until EOF or the idle window lapses: the collected bytes
@@ -122,6 +165,25 @@ mod tests {
         let (data, idle_expired) = collect_from(&receiver, 30);
         assert_eq!(data, b"first");
         assert!(idle_expired);
+    }
+
+    #[test]
+    fn deferred_read_matches_the_one_shot_form() {
+        // The seam: spawn + finish must equal the one-shot read. With a
+        // zero idle window both read nothing (no thread is spawned), so
+        // the two forms agree without racing a real pipe.
+        assert_eq!(read_piped_stdin(0), None);
+        assert_eq!(spawn_piped_stdin(0).map(|read| read.finish()), None);
+        // A closed, empty channel surfaces as `None` through the deferred
+        // form, exactly as an empty pipe does.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(sender);
+        let deferred = DeferredStdinRead {
+            receiver: std::sync::Mutex::new(Some(receiver)),
+            idle_timeout_ms: 5000,
+        }
+        .finish();
+        assert_eq!(deferred, None);
     }
 
     #[test]

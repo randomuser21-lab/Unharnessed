@@ -201,6 +201,11 @@ struct ListKey {
     auth: Option<u64>,
     services: Option<u64>,
     catalog: Option<u64>,
+    /// The mtimes of the declared `mcpCatalogSources` files, in the
+    /// declared order (a missing file is a stable `None` component): the
+    /// resolved catalog rows are built from them, so an edit to any one
+    /// must move the key. Over-invalidation is fine; a stale row is not.
+    catalog_sources: Vec<Option<u64>>,
 }
 
 /// The process-global memo of built `list` rows, keyed by [`ListKey`].
@@ -231,7 +236,39 @@ fn list_cache_key(cwd: &Path, agent_dir: &Path) -> ListKey {
         auth: file_mtime(&agent_dir.join("auth.json")),
         services: file_mtime(&agent_dir.join("mcp-services.json")),
         catalog: file_mtime(&agent_dir.join(CATALOG_SNAPSHOT_FILE)),
+        catalog_sources: declared_catalog_source_mtimes(cwd, agent_dir),
     }
+}
+
+/// The mtimes of the declared `mcpCatalogSources` files, in declared order.
+/// Mirrors the resolution in `uh_core::mcp` (`SettingsManager::create(cwd,
+/// agent_dir).settings().mcp_catalog_sources`, each path tilde-expanded):
+/// the memo must move when any file the rows are built from changes, not
+/// only when the five well-known files do.
+fn declared_catalog_source_mtimes(cwd: &Path, agent_dir: &Path) -> Vec<Option<u64>> {
+    let declared = uh_core::settings::SettingsManager::create(cwd, agent_dir)
+        .settings()
+        .mcp_catalog_sources
+        .clone()
+        .unwrap_or_default();
+    declared
+        .iter()
+        .map(|path| file_mtime(&expand_declared_path(path)))
+        .collect()
+}
+
+/// The `~`-relative expansion the catalog resolution applies to a declared
+/// source path (`uh_core::mcp::manager_catalog::expand_tilde`, private).
+fn expand_declared_path(path: &str) -> PathBuf {
+    if path == "~" {
+        return std::env::var("HOME").map_or_else(|_| PathBuf::from("~"), PathBuf::from);
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
 }
 
 /// Drop any memoized rows for `agent_dir`: a token or logout changed the

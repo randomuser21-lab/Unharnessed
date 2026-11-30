@@ -517,23 +517,104 @@ fn auth_file_stamp(path: &std::path::Path) -> AuthFileStamp {
 }
 
 /// The per-process memo of the image route's catalog view: the available
-/// models and the (provider, id) pairs whose request auth resolves. Keyed
-/// on the auth.json + models.json stat identity so `decide()` does not
-/// rebuild the registry and call `get_api_key_and_headers()` for hundreds
-/// of models on every image batch. The resolution is recomputed only when
-/// the stamp changes; the cached values are cloned out under the lock so a
+/// models, the (provider, id) pairs whose request auth resolves, and each
+/// such pair's resolved request auth. Keyed on the agent dir plus the
+/// auth.json + models.json stat identity, so `decide()` does not rebuild the
+/// registry and call `get_api_key_and_headers()` for hundreds of models on
+/// every image batch, and the arm (`swap_target`) reuses the same resolved
+/// auth instead of rebuilding `AuthStorage` + `ModelRegistry` (a full
+/// catalog clone) per image arm. The resolution is recomputed only when the
+/// key changes; the cached values are cloned out under the lock so a
 /// concurrent batch never holds it across the (blocking) rebuild.
 struct ImageRouteCatalog {
+    /// The agent dir this view was resolved for: two dirs whose auth.json
+    /// and models.json are both absent share the same (empty) stat identity,
+    /// so the dir itself is part of the key.
+    agent_dir: std::path::PathBuf,
     stamp: (AuthFileStamp, AuthFileStamp),
     available: Vec<uh_types::ai::Model>,
     resolvable_auth: std::collections::HashSet<(String, String)>,
+    resolved_auth:
+        std::collections::HashMap<(String, String), uh_core::models::ResolvedRequestAuth>,
 }
 
 static IMAGE_ROUTE_CATALOG: std::sync::OnceLock<std::sync::Mutex<Option<ImageRouteCatalog>>> =
     std::sync::OnceLock::new();
 
+/// The memo's freshness key for `agent_dir`: the dir plus the auth.json and
+/// models.json stat identity.
+fn image_route_catalog_key(
+    agent_dir: &std::path::Path,
+) -> (std::path::PathBuf, (AuthFileStamp, AuthFileStamp)) {
+    (
+        agent_dir.to_path_buf(),
+        (
+            auth_file_stamp(&agent_dir.join("auth.json")),
+            auth_file_stamp(&agent_dir.join("models.json")),
+        ),
+    )
+}
+
+/// Runs `f` against the image-route catalog memo for `agent_dir`, rebuilding
+/// it (under the lock) when the agent dir or the auth.json/models.json stat
+/// identity changed. `f` clones out what it needs, so no lock is held across
+/// the caller's work.
+fn with_image_route_catalog<R>(
+    agent_dir: &std::path::Path,
+    f: impl FnOnce(&ImageRouteCatalog) -> R,
+) -> R {
+    let key = image_route_catalog_key(agent_dir);
+    let cache = IMAGE_ROUTE_CATALOG.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache.lock().expect("image route catalog lock");
+    let fresh = match guard.as_ref() {
+        Some(cached) => cached.agent_dir == key.0 && cached.stamp == key.1,
+        None => false,
+    };
+    if !fresh {
+        *guard = Some(build_image_route_catalog(agent_dir));
+    }
+    f(guard.as_ref().expect("image route catalog just built"))
+}
+
+/// The full catalog resolution over `agent_dir` (the memo's slow path): the
+/// available models, the (provider, id) pairs whose request auth resolves,
+/// and each pair's resolved request auth.
+fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
+    let models_json = agent_dir.join("models.json");
+    let auth = uh_core::auth::AuthStorage::create(agent_dir);
+    let mut registry = uh_core::models::ModelRegistry::create(auth, models_json.clone());
+    let available: Vec<uh_types::ai::Model> =
+        registry.get_available().into_iter().cloned().collect();
+    let mut resolved_auth: std::collections::HashMap<
+        (String, String),
+        uh_core::models::ResolvedRequestAuth,
+    > = std::collections::HashMap::with_capacity(available.len());
+    let mut resolvable_auth = std::collections::HashSet::with_capacity(available.len());
+    for model in &available {
+        let resolved = registry.get_api_key_and_headers(model, model.headers.as_ref());
+        if resolved.ok {
+            resolvable_auth.insert((model.provider.clone(), model.id.clone()));
+        }
+        resolved_auth.insert((model.provider.clone(), model.id.clone()), resolved);
+    }
+    // An OAuth refresh during resolution can rewrite auth.json: re-stat and
+    // cache against the post-resolution identity so the next batch hits the
+    // memo instead of rebuilding over the just-refreshed file.
+    let post_stamp = (
+        auth_file_stamp(&agent_dir.join("auth.json")),
+        auth_file_stamp(&models_json),
+    );
+    ImageRouteCatalog {
+        agent_dir: agent_dir.to_path_buf(),
+        stamp: post_stamp,
+        available,
+        resolvable_auth,
+        resolved_auth,
+    }
+}
+
 /// The image route's available models and resolvable-auth set, memoized per
-/// process against the auth.json/models.json stat identity (see
+/// process against the agent dir + auth.json/models.json stat identity (see
 /// [`ImageRouteCatalog`]). The returned vectors are owned clones, so the
 /// caller holds no lock while it decides.
 fn image_route_catalog(
@@ -542,44 +623,26 @@ fn image_route_catalog(
     Vec<uh_types::ai::Model>,
     std::collections::HashSet<(String, String)>,
 ) {
-    let models_json = agent_dir.join("models.json");
-    let stamp = (
-        auth_file_stamp(&agent_dir.join("auth.json")),
-        auth_file_stamp(&models_json),
-    );
-    let cache = IMAGE_ROUTE_CATALOG.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = cache.lock().expect("image route catalog lock");
-    if let Some(cached) = guard.as_ref() {
-        if cached.stamp == stamp {
-            return (cached.available.clone(), cached.resolvable_auth.clone());
-        }
-    }
-    let auth = uh_core::auth::AuthStorage::create(agent_dir);
-    let mut registry = uh_core::models::ModelRegistry::create(auth, models_json);
-    let available: Vec<uh_types::ai::Model> =
-        registry.get_available().into_iter().cloned().collect();
-    let resolvable_auth: std::collections::HashSet<(String, String)> = available
-        .iter()
-        .filter(|model| {
-            registry
-                .get_api_key_and_headers(model, model.headers.as_ref())
-                .ok
-        })
-        .map(|model| (model.provider.clone(), model.id.clone()))
-        .collect();
-    // An OAuth refresh during resolution can rewrite auth.json: re-stat and
-    // cache against the post-resolution identity so the next batch hits the
-    // memo instead of rebuilding over the just-refreshed file.
-    let post_stamp = (
-        auth_file_stamp(&agent_dir.join("auth.json")),
-        auth_file_stamp(&agent_dir.join("models.json")),
-    );
-    *guard = Some(ImageRouteCatalog {
-        stamp: post_stamp,
-        available: available.clone(),
-        resolvable_auth: resolvable_auth.clone(),
-    });
-    (available, resolvable_auth)
+    with_image_route_catalog(agent_dir, |catalog| {
+        (catalog.available.clone(), catalog.resolvable_auth.clone())
+    })
+}
+
+/// The resolved request auth for one `(provider, id)` from the same memo
+/// [`image_route_catalog`] uses, so the arm reuses the resolution `decide()`
+/// already performed instead of rebuilding `AuthStorage` + `ModelRegistry`
+/// (a full catalog clone) per image arm. `None` only when the pair is absent
+/// from the catalog (a route `decide()` accepted is always present).
+fn image_route_resolved_auth(
+    agent_dir: &std::path::Path,
+    model: &uh_types::ai::Model,
+) -> Option<uh_core::models::ResolvedRequestAuth> {
+    with_image_route_catalog(agent_dir, |catalog| {
+        catalog
+            .resolved_auth
+            .get(&(model.provider.clone(), model.id.clone()))
+            .cloned()
+    })
 }
 
 /// The headless image-model router (TS `resolveImageModelOverride` over the
@@ -694,13 +757,16 @@ fn headless_image_model_router(
                 if armed_from.is_none() {
                     armed_from.clone_from(&provider_target.read().expect("provider target lock"));
                 }
-                // The routed model's request auth resolves like the
-                // session model's did at startup (registry + headers).
-                let auth = uh_core::auth::AuthStorage::create(&agent_dir);
-                let mut registry =
-                    uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
-                let resolved_auth = registry
-                    .get_api_key_and_headers(&resolved.model, resolved.model.headers.as_ref());
+                // The routed model's request auth comes from the same memo
+                // `decide()` filled (agent dir + auth.json/models.json stat
+                // identity): the arm reuses that resolution instead of
+                // rebuilding `AuthStorage` + `ModelRegistry` (a full
+                // catalog clone) per image arm. A pair the memo lacks (only
+                // possible if the route was accepted against a catalog the
+                // memo no longer holds) resolves to no credentials, the
+                // same as a failed resolution.
+                let resolved_auth = image_route_resolved_auth(&agent_dir, &resolved.model)
+                    .unwrap_or_default();
                 let target = uh_core::session_engine::provider_adapter::ProviderTarget {
                     api_key: resolved_auth.api_key,
                     headers: resolved_auth.headers,
