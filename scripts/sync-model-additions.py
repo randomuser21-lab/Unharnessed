@@ -11,13 +11,8 @@ same `catalog.v1` shape; the client appends them to its catalog
 .github/workflows/model-additions.yml runs it on a schedule and commits
 the file when it changes.
 
-Two sources say which models exist:
-  - models.dev, for the API providers of PROVIDERS (Anthropic, Google,
-    OpenAI);
-  - the model list of OpenAI's Codex CLI (openai/codex,
-    codex-rs/models-manager/models.json), for the ChatGPT subscription
-    (provider openai-codex): the subscription does not offer the API's
-    models, nor the same context windows.
+The source that says which models exist is models.dev, for the API
+providers of PROVIDERS (Anthropic, Google, OpenAI).
 
 An API model is admitted when all of these hold:
   - models.dev describes it as a chat model a session can use (tool calls,
@@ -25,9 +20,6 @@ An API model is admitted when all of these hold:
   - the catalog does not list it;
   - it was released after every model the catalog lists for that provider
     (older absent models were left out by the catalog's maintainers).
-A subscription model is admitted when the Codex list shows it to
-subscribers (`visibility: list`) and the catalog does not list it: that
-list only holds current models, so there is no date to compare.
 A model already in the additions file stays, whatever its date, until the
 catalog lists it or its source stops describing it as usable.
 
@@ -37,8 +29,7 @@ The entry mapping is the catalog exporter's
 prints where this mapping and the catalog disagree on a model both know.
 
 usage: scripts/sync-model-additions.py [--catalog FILE-OR-URL]
-           [--models-dev FILE-OR-URL] [--codex-models FILE-OR-URL]
-           [--out FILE]
+           [--models-dev FILE-OR-URL] [--out FILE]
 
 Any failure to read or understand a source exits 1 and leaves the output
 file untouched.
@@ -61,9 +52,6 @@ CATALOG_URL = (
     "/main/models/catalog.v1.json"
 )
 MODELS_DEV_URL = "https://models.dev/api.json"
-CODEX_MODELS_URL = (
-    "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json"
-)
 FETCH_TIMEOUT_SECONDS = 30
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 
@@ -77,14 +65,6 @@ PROVIDERS = {
         "baseUrl": "https://api.openai.com/v1",
     },
 }
-
-# The ChatGPT subscription: its provider, its transport, the models.dev
-# provider whose model of the same id gives the name and the prices, and
-# the output limit the exporter gives every subscription model.
-CODEX = "openai-codex"
-CODEX_TRANSPORT = {"api": "openai-codex-responses", "baseUrl": "https://chatgpt.com/backend-api"}
-CODEX_API_TWIN = "openai"
-CODEX_MAX_TOKENS = 128_000
 
 LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 RELEASE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -280,72 +260,12 @@ def supported_levels(levels: dict | None) -> dict:
     return {level: levels[level] if level in levels else default[level] for level in default}
 
 
-def codex_entry(slug: str, model: dict, twin: dict | None) -> dict:
-    """One model of the Codex list as a `catalog.v1` entry. The list gives
-    what the subscription serves (context window, effort levels, inputs);
-    `twin`, the models.dev OpenAI model of the same id, gives the name, the
-    prices and whether reasoning can be turned off. The result may be
-    invalid: see `invalid_reason`."""
-    twin_entry = catalog_entry(CODEX_API_TWIN, slug, twin) if twin else None
-    display_name = model.get("display_name")
-    described = model.get("supported_reasoning_levels")
-    efforts = {
-        level.get("effort")
-        for level in (described if isinstance(described, list) else [])
-        if isinstance(level, dict)
-    }
-    levels = {level: level if level in efforts else None for level in LEVELS}
-    twin_levels = (twin_entry or {}).get("thinkingLevelMap") or {}
-    if "off" in twin_levels and twin_levels["off"] is None:
-        levels["off"] = None
-    # The exporter's subscription rule for the families before gpt-5.6.
-    if any(family in slug for family in ("gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5")):
-        levels["minimal"] = "low"
-    inputs = model.get("input_modalities")
-    cost = twin_entry["cost"] if twin_entry else None
-    priced = cost and all(
-        isinstance(price, (int, float)) and not isinstance(price, bool) for price in cost.values()
-    )
-    limit = twin.get("limit") if twin and isinstance(twin.get("limit"), dict) else {}
-    max_tokens = limit.get("output")
-    usable_limit = isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens >= 1
-    return {
-        "id": slug,
-        "name": twin_entry["name"] if twin_entry else display_name if isinstance(display_name, str) else slug,
-        "api": CODEX_TRANSPORT["api"],
-        "provider": CODEX,
-        "baseUrl": CODEX_TRANSPORT["baseUrl"],
-        "reasoning": bool(efforts),
-        "thinkingLevelMap": levels,
-        "input": (["text", "image"] if "image" in inputs else ["text"])
-        if isinstance(inputs, list) and inputs
-        else [],
-        # A subscription bills no tokens: without a twin the prices are 0.
-        "cost": cost if priced else {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        "contextWindow": model.get("context_window"),
-        "maxTokens": max_tokens if usable_limit else CODEX_MAX_TOKENS,
-    }
-
-
 def provider_models(models_dev, provider: str) -> dict:
     described = models_dev.get(provider) if isinstance(models_dev, dict) else None
     models = described.get("models") if isinstance(described, dict) else None
     if not isinstance(models, dict) or not models:
         raise SourceError(f"models.dev lists no models for {provider}")
     return {model_id: model for model_id, model in models.items() if isinstance(model, dict)}
-
-
-def codex_models(codex) -> dict:
-    """`{slug: model}` of the Codex list."""
-    models = codex.get("models") if isinstance(codex, dict) else None
-    by_slug = {
-        model["slug"]: model
-        for model in (models if isinstance(models, list) else [])
-        if isinstance(model, dict) and isinstance(model.get("slug"), str) and model["slug"]
-    }
-    if not by_slug:
-        raise SourceError("the Codex list holds no models")
-    return by_slug
 
 
 def catalog_ids(catalog) -> dict[str, dict[str, dict]]:
@@ -356,7 +276,7 @@ def catalog_ids(catalog) -> dict[str, dict[str, dict]]:
     models = catalog.get("models")
     if not isinstance(models, list) or not models:
         raise SourceError("the catalog lists no models")
-    listed: dict[str, dict[str, dict]] = {provider: {} for provider in (*PROVIDERS, CODEX)}
+    listed: dict[str, dict[str, dict]] = {provider: {} for provider in PROVIDERS}
     for entry in models:
         if isinstance(entry, dict) and entry.get("provider") in listed and isinstance(entry.get("id"), str):
             listed[entry["provider"]][entry["id"]] = entry
@@ -410,11 +330,10 @@ def reconcile(provider: str, listed: dict, candidates: dict, previous: set, repo
     return additions
 
 
-def sync(catalog, models_dev, codex, previous: set[tuple[str, str]]) -> tuple[list[dict], list[str]]:
+def sync(catalog, models_dev, previous: set[tuple[str, str]]) -> tuple[list[dict], list[str]]:
     """The additions and the report lines."""
     listed = catalog_ids(catalog)
     described = {provider: provider_models(models_dev, provider) for provider in PROVIDERS}
-    subscription = codex_models(codex)
     additions: list[dict] = []
     report: list[str] = []
 
@@ -450,20 +369,6 @@ def sync(catalog, models_dev, codex, previous: set[tuple[str, str]]) -> tuple[li
                 differs(provider, model_id, [f for f in MAPPED_FIELDS if entry.get(f) != known.get(f)])
         additions += reconcile(provider, listed[provider], candidates, previous, report)
 
-    candidates = {}
-    for slug, model in subscription.items():
-        entry = codex_entry(slug, model, described[CODEX_API_TWIN].get(slug))
-        unusable = (
-            "not shown to subscribers" if model.get("visibility") != "list" else invalid_reason(entry)
-        )
-        candidates[slug] = (entry, unusable, "shown to subscribers")
-        if slug in listed[CODEX]:
-            known = listed[CODEX][slug]
-            fields = [f for f in ("api", "baseUrl", "reasoning", "input", "contextWindow") if entry[f] != known.get(f)]
-            if supported_levels(entry["thinkingLevelMap"]) != supported_levels(known.get("thinkingLevelMap")):
-                fields.append("thinkingLevelMap")
-            differs(CODEX, slug, fields)
-    additions += reconcile(CODEX, listed[CODEX], candidates, previous, report)
     additions.sort(key=lambda entry: (entry["provider"], entry["id"]))
     return additions, report
 
@@ -472,14 +377,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--catalog", default=CATALOG_URL, help="catalog.v1.json file or URL")
     parser.add_argument("--models-dev", default=MODELS_DEV_URL, help="models.dev api.json file or URL")
-    parser.add_argument("--codex-models", default=CODEX_MODELS_URL, help="Codex models.json file or URL")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="the additions file to update")
     args = parser.parse_args()
     try:
         additions, report = sync(
             read_json(args.catalog, "the catalog"),
             read_json(args.models_dev, "models.dev"),
-            read_json(args.codex_models, "the Codex list"),
             previous_additions(args.out),
         )
     except SourceError as error:
