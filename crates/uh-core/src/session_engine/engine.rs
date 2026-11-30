@@ -580,6 +580,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             &config.agent_dir,
         )),
     );
+    // The lifecycle listener below logs the same identity.
+    let log_session_id = session_id.clone();
     let agent = Agent::new(AgentOptions {
         initial_state: AgentInitialState {
             system_prompt: Some(system_prompt.clone()),
@@ -692,6 +694,63 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // install theirs; the daemon worker's turn dispatch owns routing).
     session.set_image_model_router(config.image_model_router.clone());
     session.set_system_prompt_for(Some(prompt_for));
+    // The turn lifecycle in the shared JSONL log: one line at each run
+    // boundary, with the identity the rest of the trace correlates on.
+    // The listener only reads the event, so it never changes the run.
+    {
+        let session_id = log_session_id;
+        let model = format!("{}/{}", model_info.provider, model_info.id);
+        let tools = config.tools.len();
+        agent
+            .subscribe(move |event, _signal| {
+                let session_id = session_id.clone();
+                let model = model.clone();
+                Box::pin(async move {
+                    match event {
+                        uh_agent::types::AgentEvent::AgentStart => {
+                            tracing::info!(
+                                event = "turn_start",
+                                session_id = %session_id,
+                                request_seq = 0u64,
+                                model = %model,
+                                count = tools,
+                            );
+                        }
+                        uh_agent::types::AgentEvent::AgentEnd { messages } => {
+                            // The run's last assistant row carries the
+                            // turn's usage and stop reason; a run that
+                            // produced none logs the empty shape.
+                            let last = messages.iter().rev().find_map(|message| match message {
+                                uh_agent::types::AgentMessage::Standard(
+                                    uh_agent::types::Message::Assistant(assistant),
+                                ) => Some(assistant),
+                                _ => None,
+                            });
+                            let (stop_reason, usage) = match last {
+                                Some(assistant) => (
+                                    format!("{:?}", assistant.stop_reason),
+                                    assistant.usage.clone(),
+                                ),
+                                None => (String::from("none"), uh_agent::types::Usage::zero()),
+                            };
+                            tracing::info!(
+                                event = "turn_end",
+                                session_id = %session_id,
+                                model = %model,
+                                stop_reason = %stop_reason,
+                                input = usage.input,
+                                output = usage.output,
+                                cache_read = usage.cache_read,
+                                outcome = if stop_reason == "Error" { "error" } else { "ok" },
+                            );
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+    }
     // The armed image route never outlives the run that armed it (TS
     // `_clearModelOverrideWhenIdle`: the override drops once the turn is
     // idle, so a picker switch between turns is live immediately — the

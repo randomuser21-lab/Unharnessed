@@ -356,7 +356,15 @@ pub fn format_top_level_help() -> String {
 
 /// Per-command help output, mirroring `formatCommandHelp`.
 pub fn format_command_help(path: &[&str]) -> Option<String> {
-    let spec = get_command_spec(path)?;
+    let Some(spec) = get_command_spec(path) else {
+        tracing::debug!(
+            target: "harness.cli",
+            event = "cli_command",
+            command = path.join(" "),
+            handled = false,
+        );
+        return None;
+    };
     let children = get_child_command_specs(path);
     let mut sections = vec![
         format!("Usage:\n  {APP_NAME} {}", spec.usage),

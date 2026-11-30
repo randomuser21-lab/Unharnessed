@@ -282,6 +282,28 @@ fn drop_server_credentials(name: &str) -> Result<()> {
 /// Run an `mcp <add|list|get|remove>` command; the returned message is printed
 /// by the caller, and errors are printed as `Error: <message>` with exit 1.
 pub fn run_mcp_management_command(args: &[String]) -> Result<String> {
+    let action = args.first().map_or("-", String::as_str);
+    let name = args.get(1).map_or("-", String::as_str);
+    tracing::info!(
+        target: "harness.cli",
+        event = "mcp_login",
+        action,
+        service = name,
+    );
+    let outcome = run_mcp_management_command_inner(args);
+    if let Err(error) = &outcome {
+        tracing::error!(
+            target: "harness.cli",
+            event = "mcp_error",
+            action,
+            service = name,
+            error = %error,
+        );
+    }
+    outcome
+}
+
+fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
     let action = args.first().map(String::as_str).unwrap_or_default();
     match action {
         "list" => {

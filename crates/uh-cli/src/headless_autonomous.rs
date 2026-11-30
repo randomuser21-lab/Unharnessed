@@ -62,6 +62,14 @@ impl HeadlessAutonomous {
     /// Build the run from the CLI flags; the gates run in the session cwd.
     pub fn from_cli(config: &AutonomousConfig, cwd: impl Into<PathBuf>) -> Self {
         let runtime_config = autonomous_runtime_config(config);
+        tracing::info!(
+            target: "harness.cli",
+            event = "autonomous_start",
+            max_turns = runtime_config.max_turns,
+            max_tokens = runtime_config.max_tokens,
+            max_continuations = runtime_config.max_continuations,
+            timeout_ms = runtime_config.timeout_ms,
+        );
         let state = create_autonomous_runtime_state(Some(&runtime_config), None);
         Self::from_state(state, cwd)
     }
@@ -192,6 +200,18 @@ impl HeadlessAutonomous {
     /// evidence: the run ended on its verdict, even when the same turn met a
     /// limit.
     pub async fn exit_stderr(&self, goal_blocked: bool) -> Option<String> {
+        let result = self.exit_stderr_inner(goal_blocked).await;
+        tracing::info!(
+            target: "harness.cli",
+            event = "autonomous_end",
+            goal_blocked,
+            exit_code = i32::from(result.is_some()),
+            error = result.as_deref().unwrap_or("-"),
+        );
+        result
+    }
+
+    async fn exit_stderr_inner(&self, goal_blocked: bool) -> Option<String> {
         let state = self.state.lock().await;
         let status = autonomous_status(&state);
         let now = now_millis();

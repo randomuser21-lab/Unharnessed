@@ -287,6 +287,14 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> LoadedResources {
     });
     resources.system_prompt = system_source.and_then(|source| resolve_prompt_input(&source));
 
+    tracing::debug!(
+        event = "resources_resolved",
+        cwd = %options.cwd.display(),
+        agent_dir = %options.agent_dir.display(),
+        skills = resources.skills.len(),
+        prompts = resources.prompts.len(),
+        context_files = resources.agents_files.len()
+    );
     resources
 }
 

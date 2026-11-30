@@ -195,7 +195,7 @@ pub fn create_autonomous_runtime_state(
             last_gate_failure_snapshot: None,
         };
     };
-    AutonomousRuntimeState {
+    let state = AutonomousRuntimeState {
         enabled,
         continuations_used: 0,
         turns_used: 0,
@@ -244,7 +244,16 @@ pub fn create_autonomous_runtime_state(
         gate_attempts: HashMap::new(),
         last_gate_failure: None,
         last_gate_failure_snapshot: None,
-    }
+    };
+    tracing::info!(
+        event = "autonomous_start",
+        enabled = state.enabled,
+        gates = state.gates.commands.len(),
+        max_turns = state.limits.max_turns,
+        max_tokens = state.limits.max_tokens,
+        max_continuations = state.limits.max_continuations,
+    );
+    state
 }
 
 /// Enable/disable the run; enabling resets all counters and failure state.
@@ -261,6 +270,11 @@ pub fn set_autonomous_enabled(state: &mut AutonomousRuntimeState, enabled: bool)
     } else {
         state.started_at = None;
     }
+    tracing::info!(
+        event = "autonomous_end",
+        enabled = state.enabled,
+        outcome = if state.enabled { "enabled" } else { "disabled" },
+    );
 }
 
 /// Apply only the fields present in `config`; the rest keep their values.

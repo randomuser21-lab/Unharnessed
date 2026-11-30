@@ -157,7 +157,9 @@ impl McpConnectionStore {
     pub fn remove(&mut self, connection_id: &str) -> Result<(), anyhow::Error> {
         self.with_disk_state(|records| {
             records.remove(connection_id);
-        })
+        })?;
+        tracing::info!(event = "mcp_disconnect", server = connection_id);
+        Ok(())
     }
 
     /// Apply one verification outcome under the shared guard: a stale probe
@@ -187,6 +189,15 @@ impl McpConnectionStore {
                 _ => {}
             }
         })?;
+        if committed {
+            tracing::info!(
+                event = "mcp_connect",
+                server = %record.connection_id,
+                service = %record.service_id,
+                status = record.status.as_str(),
+                count = record.tool_count.unwrap_or(0)
+            );
+        }
         Ok(committed)
     }
 

@@ -658,6 +658,10 @@ async fn run_startup(
         slot: Arc::clone(&slot),
     };
     let started = std::time::Instant::now();
+    tracing::info!(
+        event = "kernel_start",
+        session_id = inner.options.session_id.as_deref().unwrap_or_default()
+    );
     let budget = std::time::Duration::from_millis(resolve_startup_budget_ms());
     let mut remaining_retries = resolve_startup_retries();
     let mut attempt: u32 = 0;
@@ -693,6 +697,21 @@ async fn run_startup(
         }
     };
     let duration_ms = started.elapsed().as_millis() as u64;
+    match &outcome {
+        Ok(_) => tracing::info!(
+            event = "kernel_ready",
+            session_id = inner.options.session_id.as_deref().unwrap_or_default(),
+            attempt,
+            duration_ms
+        ),
+        Err(error) => tracing::error!(
+            event = "kernel_error",
+            session_id = inner.options.session_id.as_deref().unwrap_or_default(),
+            attempt,
+            duration_ms,
+            error = crate::platform::brief(&error.to_string(), 200)
+        ),
+    }
     let (raced_dispose, dispose_snapshot) = {
         let mut state = inner
             .state
@@ -892,6 +911,11 @@ async fn start_kernel(
 {stderr_tail}"
             ))
         };
+        tracing::error!(
+            event = "kernel_error",
+            session_id = options.session_id.as_deref().unwrap_or_default(),
+            error = crate::platform::brief(&error.to_string(), 200)
+        );
         return Err(error);
     }
 

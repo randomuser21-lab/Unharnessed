@@ -156,6 +156,17 @@ pub fn provider_park_decision(
     }
 }
 
+/// The park in the shared log: the provider that reported the reset and
+/// how long the turn is parked for. Pure logging, never a decision.
+pub fn record_provider_park(provider: &str, model: &str, duration_ms: u64) {
+    tracing::info!(
+        event = "provider_park",
+        provider = %provider,
+        model = %model,
+        duration_ms,
+    );
+}
+
 /// Whether a failed assistant message is quota-classified (the TS wait
 /// class `usage`: 429 / usage-limit rejections). This port's classifier
 /// surface is the `provider_stream_failure` diagnostic's `rate_limit` kind.

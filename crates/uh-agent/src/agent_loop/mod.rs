@@ -191,3 +191,16 @@ mod tool_call;
 mod tools;
 
 pub use entry::{run_agent_loop, run_agent_loop_continue};
+
+/// Short, char-boundary-safe error text for the JSONL log (never a body).
+pub(crate) fn log_message(message: &str) -> &str {
+    const MAX_LOG_MESSAGE: usize = 200;
+    if message.len() <= MAX_LOG_MESSAGE {
+        return message;
+    }
+    let mut end = MAX_LOG_MESSAGE;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
+}

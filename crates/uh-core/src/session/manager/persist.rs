@@ -56,7 +56,7 @@ impl SessionManager {
 
     pub(super) fn rewrite_file(&mut self) {
         if let Err(error) = self.try_rewrite_file() {
-            tracing::error!(%error, "session rewrite failed");
+            tracing::error!(event = "session_persist_error", %error, "session rewrite failed");
         }
     }
 
@@ -83,6 +83,12 @@ impl SessionManager {
             std::fs::create_dir_all(parent)?;
         }
         atomic_write(session_file, &content)?;
+        tracing::info!(
+            event = "session_persisted",
+            session_id = %self.session_id,
+            bytes = content.len(),
+            entries = self.file_entries.len(),
+        );
         self.notify_persist_listeners();
         Ok(())
     }

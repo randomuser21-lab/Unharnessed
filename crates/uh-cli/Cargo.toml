@@ -12,7 +12,9 @@ uh-ai = { path = "../uh-ai" }
 uh-agent = { path = "../uh-agent" }
 uh-daemon = { path = "../uh-daemon" }
 uh-tui = { path = "../uh-tui" }
+uh-log = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

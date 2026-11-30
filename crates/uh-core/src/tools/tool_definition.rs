@@ -162,6 +162,16 @@ impl WrappedTool {
         on_update: Option<OnUpdate>,
     ) -> anyhow::Result<ToolExecutionResult> {
         let f = self.execute.clone();
-        f(tool_call_id, params, signal, on_update).await
+        let started = std::time::Instant::now();
+        let result = f(tool_call_id, params, signal, on_update).await;
+        if let Err(error) = &result {
+            tracing::error!(
+                event = "tool_error",
+                tool = %self.name,
+                duration_ms = started.elapsed().as_millis() as u64,
+                error = crate::platform::brief(&error.to_string(), 200)
+            );
+        }
+        result
     }
 }

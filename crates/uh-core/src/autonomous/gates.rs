@@ -183,6 +183,12 @@ async fn run_autonomous_quality_gates(
                 "not rerun: workspace unchanged since previous failed gate".to_string();
             failure.output = "The autonomous gate was not rerun because the workspace has not changed since this failure. Edit source files, tests, or a blocker artifact before attempting to finish again.".to_string();
             state.last_gate_failure = Some(failure);
+            tracing::debug!(
+                event = "autonomous_gate",
+                gate = %truncate_gate_command(command),
+                attempt,
+                outcome = "not_rerun",
+            );
             return gate_attempt_result(attempt, max_retries);
         }
         let result = gates.run_gate(command, gate_timeout_ms).await;
@@ -197,6 +203,12 @@ async fn run_autonomous_quality_gates(
                 output: String::new(),
             });
             state.last_gate_failure_snapshot = None;
+            tracing::debug!(
+                event = "autonomous_gate",
+                gate = %truncate_gate_command(command),
+                attempt,
+                outcome = "spawn_error",
+            );
             return gate_attempt_result(attempt, max_retries);
         };
         if result.status == Some(0) && result.error.is_none() && !result.timed_out {
@@ -209,6 +221,12 @@ async fn run_autonomous_quality_gates(
                 state.last_gate_failure = None;
                 state.last_gate_failure_snapshot = None;
             }
+            tracing::debug!(
+                event = "autonomous_gate",
+                gate = %truncate_gate_command(command),
+                attempt = 0,
+                outcome = "pass",
+            );
             continue;
         }
         let attempt = state.gate_attempts.get(command).copied().unwrap_or(0) + 1;
@@ -227,12 +245,26 @@ async fn run_autonomous_quality_gates(
             output: truncate_gate_output(&output, result.output_truncated),
         });
         state.last_gate_failure_snapshot = gates.capture_snapshot().await;
+        tracing::debug!(
+            event = "autonomous_gate",
+            gate = %truncate_gate_command(command),
+            attempt,
+            outcome = "fail",
+        );
         return gate_attempt_result(attempt, max_retries);
     }
     state.last_gate_failure = None;
     state.last_gate_failure_snapshot = None;
     AutonomousGateResult::Passed
 }
+
+/// Gate commands are shell lines: log a truncated copy, never the whole script.
+fn truncate_gate_command(command: &str) -> String {
+    command.chars().take(GATE_LOG_COMMAND_CHARS).collect()
+}
+
+/// Log truncation bound for one gate command.
+const GATE_LOG_COMMAND_CHARS: usize = 200;
 
 /// Failed attempts within the retry window continue; past it, exhausted.
 fn gate_attempt_result(attempt: u64, max_retries: u64) -> AutonomousGateResult {

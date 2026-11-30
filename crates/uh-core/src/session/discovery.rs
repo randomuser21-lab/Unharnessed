@@ -138,6 +138,7 @@ pub fn scan_session_headers(session_dir: &Path) -> Vec<SessionHeaderInfo> {
             });
         }
     }
+    tracing::debug!(event = "session_listed", count = headers.len(), dir = %session_dir.display());
     headers
 }
 
@@ -256,6 +257,12 @@ pub fn resolve_session_path(
         });
     }
 
+    tracing::debug!(
+        event = "session_window",
+        count = headers.len(),
+        local = local.len(),
+        selector = %selector,
+    );
     Err(SessionSelectorError::NotFound {
         selector: selector.to_string(),
         suggestion: find_closest_session_id(selector, &local, &headers),

@@ -522,6 +522,29 @@ pub fn parse_args(args: &[String]) -> Args {
             .diagnostics
             .push(Diagnostic::error("--goal-token-budget requires --goal"));
     }
+    // The parse outcome, ids and flags only: the prompt text and the key
+    // values stay out of the log.
+    tracing::debug!(
+        target: "harness.cli",
+        event = "cli_args",
+        mode = result.mode.map_or("auto", Mode::as_str),
+        help = result.help,
+        version = result.version,
+        print = result.print,
+        continue_ = result.continue_,
+        resume = result.has_resume(),
+        no_session = result.no_session,
+        no_tools = result.no_tools,
+        no_skills = result.no_skills,
+        verbose = result.verbose,
+        offline = result.offline,
+        list_models = result.list_models.is_some(),
+        goal = result.goal.is_some(),
+        autonomous = result.autonomous,
+        messages = result.messages.len(),
+        file_args = result.file_args.len(),
+        diagnostics = result.diagnostics.len(),
+    );
 
     result
 }

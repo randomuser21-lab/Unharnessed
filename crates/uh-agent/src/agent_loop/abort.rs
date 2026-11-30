@@ -40,6 +40,12 @@ pub(crate) async fn settle_post_turn<T>(
         Ok(value) => Ok(PostTurnResult::Completed(value)),
         Err(error) => {
             if signal.is_some_and(AbortSignal::is_aborted) && is_abort_error(&error) {
+                // Degraded but handled: the turn ends here, the run settles.
+                tracing::warn!(
+                    event = "turn_aborted",
+                    reason = "post_turn_aborted",
+                    message = crate::agent_loop::log_message(&error.to_string()),
+                );
                 Ok(PostTurnResult::Aborted)
             } else {
                 Err(error)

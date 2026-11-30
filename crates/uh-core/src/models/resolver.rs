@@ -403,6 +403,27 @@ pub fn resolve_cli_model(
     cli_model: &str,
     all_models: &[Model],
 ) -> ResolveCliModelResult {
+    let result = resolve_cli_model_inner(cli_provider, cli_model, all_models);
+    match (&result.model, &result.error) {
+        (Some(model), _) => tracing::debug!(
+            event = "model_resolved",
+            provider = %model.provider,
+            model = %model.id,
+            source = "cli"
+        ),
+        (None, Some(error)) => {
+            tracing::warn!(event = "model_error", source = "cli", error = %error);
+        }
+        (None, None) => {}
+    }
+    result
+}
+
+fn resolve_cli_model_inner(
+    cli_provider: Option<&str>,
+    cli_model: &str,
+    all_models: &[Model],
+) -> ResolveCliModelResult {
     let mut result = ResolveCliModelResult::default();
     if all_models.is_empty() {
         result.error = Some(
@@ -622,6 +643,19 @@ pub struct InitialModelOptions<'a> {
 /// 5. The first available model.
 #[must_use]
 pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
+    let resolved = find_initial_model_inner(options);
+    if let Some(model) = &resolved {
+        tracing::debug!(
+            event = "model_resolved",
+            provider = %model.provider,
+            model = %model.id,
+            source = "initial"
+        );
+    }
+    resolved
+}
+
+fn find_initial_model_inner(options: &InitialModelOptions<'_>) -> Option<Model> {
     if let (Some(provider), Some(pattern)) = (options.cli_provider, options.cli_model) {
         let resolved = resolve_cli_model(Some(provider), pattern, options.all_models);
         // A flagged model that cannot resolve fails the whole lookup; the

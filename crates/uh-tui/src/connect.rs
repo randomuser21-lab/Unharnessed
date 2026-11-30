@@ -260,6 +260,12 @@ pub fn acts(providers: &Providers, connect: &Connect) -> Vec<Act> {
 impl Connect {
     /// A row's form opens.
     pub fn open(&mut self, row: Key, mode: Mode, providers: &Providers) {
+        // A login the screen starts: the provider id, never what is typed.
+        tracing::info!(
+            event = "auth_login",
+            provider = %row.id,
+            subscription = row.subscription
+        );
         self.chosen = Some(row.clone());
         self.form = Some(Form {
             row,

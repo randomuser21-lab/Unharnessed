@@ -193,6 +193,28 @@ impl LockDir {
     /// another process, and any underlying I/O error (missing parent,
     /// permissions, stale-reclaim failures) as-is.
     pub fn acquire(file: &Path, stale_after: Duration) -> io::Result<Self> {
+        let started = std::time::Instant::now();
+        let result = Self::acquire_inner(file, stale_after);
+        let wait_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(_) => tracing::debug!(event = "lock_acquire", path = %file.display(), wait_ms),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => tracing::debug!(
+                event = "lock_acquire",
+                path = %file.display(),
+                wait_ms,
+                outcome = "contended"
+            ),
+            Err(error) => tracing::warn!(
+                event = "lock_acquire",
+                path = %file.display(),
+                wait_ms,
+                error = %error
+            ),
+        }
+        result
+    }
+
+    fn acquire_inner(file: &Path, stale_after: Duration) -> io::Result<Self> {
         let path = Self::path_for(file);
         let stale_after = stale_after.max(MIN_STALE);
         match Self::create(&path) {
@@ -327,8 +349,14 @@ impl LockDir {
     pub fn release(&self) {
         if let Err(error) = fs::remove_dir(&self.path) {
             if error.kind() != io::ErrorKind::NotFound {
-                tracing::warn!("failed to release lock {}: {error}", self.path.display());
+                tracing::warn!(
+                    event = "lock_release",
+                    path = %self.path.display(),
+                    "failed to release lock: {error}"
+                );
             }
+        } else {
+            tracing::debug!(event = "lock_release", path = %self.path.display());
         }
     }
 }

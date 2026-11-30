@@ -2055,6 +2055,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "uh-types",
 ]
 
@@ -2088,10 +2089,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "uh-agent",
  "uh-ai",
  "uh-core",
  "uh-daemon",
+ "uh-log",
  "uh-tui",
  "uh-types",
  "url",
@@ -2141,11 +2144,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "uh-agent",
  "uh-ai",
  "uh-core",
  "uh-types",
  "uuid",
+]
+
+[[package]]
+name = "uh-log"
+version = "0.9.10"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "uh-types",
 ]
 
 [[package]]
@@ -2171,6 +2184,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "serde_json",
+ "tracing",
  "unicode-segmentation",
  "unicode-width",
  "url",

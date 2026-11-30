@@ -684,9 +684,15 @@ async fn run_prompt_turn(
         // the settled boundary's queue policy, mints the goal continuation
         // before it compacts — the held turn runs after the boundary like
         // the TS post-compaction continue).
+        tracing::info!(event = "compaction_start", acp_session_id = %session.id);
         let (check, threshold_continuation) = session
             .check_compaction(&mode, &final_message, ThresholdGoalQueue::Queue)
             .await;
+        tracing::info!(
+            event = "compaction_end",
+            acp_session_id = %session.id,
+            outcome = ?check
+        );
         if session.cancel_requested() {
             if threshold_continuation.is_some() {
                 // A cancellation between the mint and the run withdraws

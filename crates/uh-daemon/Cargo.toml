@@ -11,6 +11,7 @@ uh-core = { path = "../uh-core" }
 uh-agent = { path = "../uh-agent" }
 uh-ai = { path = "../uh-ai" }
 anyhow = { workspace = true }
+tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

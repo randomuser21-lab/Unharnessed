@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{
-    AgentContext, AgentEvent, AgentMessage, AssistantMessage, ShouldStopAfterTurnContext, StopReason,
-    ToolResultMessage,
+    AgentContext, AgentEvent, AgentMessage, AssistantMessage, ShouldStopAfterTurnContext,
+    StopReason, ToolResultMessage,
 };
 
 use super::abort::{
@@ -41,6 +41,9 @@ pub(crate) async fn run_loop(
     let mut first_turn = true;
     let mut last_turn: Option<(AssistantMessage, Vec<ToolResultMessage>)> = None;
     let mut cut_in_a_row = 0;
+    // Correlates the loop's turns with the provider's `request_start`/
+    // `request_end` pairs; the entry point's own turn is seq 0.
+    let mut request_seq: u64 = 0;
     let mut pending_messages =
         poll_messages_unless_aborted(config.get_steering_messages.as_ref(), signal).await?;
 
@@ -79,11 +82,18 @@ pub(crate) async fn run_loop(
 
         while has_more_tool_calls || !pending_messages.is_empty() {
             crate::abort::throw_if_aborted_signal(signal)?;
+            let turn_started = std::time::Instant::now();
             if first_turn {
                 first_turn = false;
             } else {
                 emit(AgentEvent::TurnStart).await?;
             }
+            tracing::info!(
+                event = "agent_turn_start",
+                request_seq,
+                provider = %config.model.provider,
+                model = %config.model.id,
+            );
 
             if !pending_messages.is_empty() {
                 for message in pending_messages.drain(..) {
@@ -112,6 +122,13 @@ pub(crate) async fn run_loop(
                     tool_results: Vec::new(),
                 })
                 .await?;
+                tracing::info!(
+                    event = "agent_turn_end",
+                    request_seq,
+                    stop_reason = ?message.stop_reason,
+                    duration_ms = u64::try_from(turn_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                );
                 finish_run!();
                 return Ok(());
             }
@@ -157,6 +174,14 @@ pub(crate) async fn run_loop(
                 tool_results: tool_results.clone(),
             })
             .await?;
+            tracing::info!(
+                event = "agent_turn_end",
+                request_seq,
+                stop_reason = ?message.stop_reason,
+                duration_ms = u64::try_from(turn_started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+            );
+            request_seq += 1;
             if signal.is_some_and(AbortSignal::is_aborted) {
                 finish_run!();
                 return Ok(());

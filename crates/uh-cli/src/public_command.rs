@@ -67,6 +67,19 @@ fn handled_with_exit(exit_code: i32) -> PublicCommandResult {
 /// `handlePublicCommand`. All errors are printed directly; the result reports
 /// whether the invocation was fully handled and with which exit code.
 pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
+    let command = args.first().map_or("-", String::as_str);
+    let result = handle_public_command_inner(args);
+    tracing::info!(
+        target: "harness.cli",
+        event = "cli_command",
+        command,
+        handled = result.handled,
+        exit_code = result.exit_code.unwrap_or(0),
+    );
+    result
+}
+
+fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     let public: HashSet<&str> = public_command_names().into_iter().collect();
     let removed: HashSet<&str> = REMOVED_COMMAND_NAMES.iter().copied().collect();
     let args = rotate_global_flags_before_command(args, &public, &removed);

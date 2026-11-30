@@ -52,6 +52,11 @@ impl SessionTree {
                 tree.children.entry(parent).or_default().push(index);
             }
         }
+        tracing::debug!(
+            event = "session_window",
+            entries = entries.len(),
+            labels = tree.labels.len(),
+        );
         tree
     }
 

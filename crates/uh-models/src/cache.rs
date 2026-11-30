@@ -108,6 +108,11 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// Milliseconds since `started`, saturating rather than truncating.
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     /// A cache for `url`, persisted beside `cache_path` when given.
     pub fn new(
@@ -152,10 +157,20 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     pub fn get(&self, scope: &str) -> Option<T> {
         let mut state = self.state.lock().unwrap();
         self.prepare_scope(&mut state, scope);
-        state
+        let snapshot = state
             .snapshot
             .as_ref()
-            .map(|snapshot| snapshot.models.clone())
+            .map(|snapshot| snapshot.models.clone());
+        drop(state);
+        // Served from memory or the disk snapshot; never under the lock.
+        tracing::debug!(
+            event = "model_catalog_cache",
+            source = &*self.url,
+            scope,
+            hit = snapshot.is_some(),
+            path = ?self.cache_path,
+        );
+        snapshot
     }
 
     /// Move `state` to `scope`, loading and re-validating its disk snapshot
@@ -330,6 +345,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         etag: Option<String>,
         generation: u64,
     ) -> Option<T> {
+        let started = std::time::Instant::now();
         let fetch = self
             .fetcher
             .fetch_with(&self.url, etag.as_deref(), &opts.headers);
@@ -357,14 +373,32 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                     .and_then(|bytes| serde_json::from_slice::<SnapshotFile>(&bytes).ok())
                     .map(|stored| stored.payload);
                 self.store_snapshot(scope, &snapshot, stored_payload.as_ref());
+                tracing::info!(
+                    event = "model_catalog_fetch",
+                    source = &*self.url,
+                    status = 304,
+                    duration_ms = elapsed_ms(started),
+                );
                 Some(models)
             }
             Ok(FetchOutcome::Fresh { body, etag }) => {
                 let payload: serde_json::Value = match serde_json::from_slice(&body) {
                     Ok(payload) => payload,
-                    Err(_) => return self.keep_last_good(scope, generation, opts),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "model_catalog_error",
+                            source = &*self.url,
+                            message = crate::fetch::log_message(&error.to_string()),
+                        );
+                        return self.keep_last_good(scope, generation, opts);
+                    }
                 };
                 let Ok(models) = (self.parse)(&payload, scope) else {
+                    tracing::warn!(
+                        event = "model_catalog_error",
+                        source = &*self.url,
+                        message = "catalog payload rejected",
+                    );
                     return self.keep_last_good(scope, generation, opts);
                 };
                 if !self.is_current(scope, generation, opts) {
@@ -380,9 +414,21 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 // Persist the disk snapshot from the freshly fetched body;
                 // the in-memory snapshot keeps only the parsed models.
                 self.store_snapshot(scope, &snapshot, Some(&payload));
+                tracing::info!(
+                    event = "model_catalog_fetch",
+                    source = &*self.url,
+                    status = 200,
+                    duration_ms = elapsed_ms(started),
+                );
                 Some(served)
             }
             Err(error) => {
+                tracing::warn!(
+                    event = "model_catalog_error",
+                    source = &*self.url,
+                    status = error.status(),
+                    message = crate::fetch::log_message(&error.to_string()),
+                );
                 if self.is_current(scope, generation, opts)
                     && scope != PUBLIC_SCOPE
                     && matches!(error.status(), Some(401 | 403))

@@ -94,6 +94,13 @@ impl SessionEngine {
         let state = driver.start(&mut session, objective, token_budget)?;
         drop(session);
         drop(driver);
+        // The goal's start is a lifecycle step; the objective text stays
+        // out of the log, only its length.
+        tracing::info!(
+            event = "goal_start",
+            outcome = "started",
+            count = objective.len(),
+        );
         let context = create_goal_context_message(&state, GoalContextKind::Continuation)?;
         self.session.queue_next_turn_row(context);
         Ok(true)
@@ -247,11 +254,18 @@ impl SessionEngine {
         let persistence = self.session.shared_persistence();
         let mut driver = self.goal_driver.lock().await;
         let mut session = persistence.lock().await;
-        driver.finish_for_terminal_message(
+        let outcome = driver.finish_for_terminal_message(
             &mut session,
             uh_types::ai::StopReason::Error,
             error_message,
-        )
+        );
+        // The goal's terminal end: the reason it stopped.
+        tracing::info!(
+            event = "goal_end",
+            outcome = "error",
+            error = error_message.unwrap_or(""),
+        );
+        outcome
     }
 
     /// The current goal state (the drivers' publish-dedupe read):

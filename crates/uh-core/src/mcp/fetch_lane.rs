@@ -135,6 +135,7 @@ pub async fn refresh_plugins_catalog_for(agent_dir: &Path) {
         .await;
     cache.mark_attempted();
     tracing::debug!(
+        event = "model_catalog_cache",
         entries = fresh.as_ref().map(|catalog| catalog.entries.len()),
         "plugins service catalog refresh settled"
     );

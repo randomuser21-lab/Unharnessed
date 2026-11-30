@@ -185,6 +185,7 @@ async fn ensure_kernel_python_uncached(
     options: &EnsureKernelPythonOptions,
     python_skills: &[BootstrapPythonSkill],
 ) -> anyhow::Result<PathBuf> {
+    tracing::info!(event = "kernel_bootstrap", skills = python_skills.len());
     if let Ok(override_python) = std::env::var("UNHARNESSED_KERNEL_PYTHON") {
         if !override_python.is_empty() {
             let python = expand_home(&override_python);
@@ -223,6 +224,11 @@ async fn ensure_kernel_python_uncached(
                 missing.push(reason);
             }
             if missing.is_empty() {
+                tracing::info!(
+                    event = "venv_ready",
+                    python = crate::platform::brief(&python_str, 200),
+                    source = "override"
+                );
                 return Ok(python);
             }
             return Err(anyhow!(
@@ -238,6 +244,11 @@ async fn ensure_kernel_python_uncached(
     let python_str = python.to_string_lossy().to_string();
     let runtime_identity = resolve_runtime_identity();
     if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+        tracing::info!(
+            event = "venv_ready",
+            python = crate::platform::brief(&python_str, 200),
+            source = "cached"
+        );
         return Ok(python);
     }
 
@@ -246,8 +257,13 @@ async fn ensure_kernel_python_uncached(
     let release_lock = acquire_bootstrap_lock(&venv)
         .await
         .with_context(|| format!("locking {} for its setup", venv.display()))?;
-    let result = async {
+    let result: anyhow::Result<PathBuf> = async {
         if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+            tracing::info!(
+                event = "venv_ready",
+                python = crate::platform::brief(&python_str, 200),
+                source = "cached"
+            );
             return Ok(python);
         }
         if kernel_base_ready(&python_str, &venv, &runtime_identity) {
@@ -276,6 +292,17 @@ async fn ensure_kernel_python_uncached(
     .await;
     drop(release_lock);
     options.report("✓ ready");
+    match &result {
+        Ok(_) => tracing::info!(
+            event = "venv_ready",
+            python = crate::platform::brief(&python_str, 200),
+            source = "built"
+        ),
+        Err(error) => tracing::error!(
+            event = "kernel_error",
+            error = crate::platform::brief(&error.to_string(), 200)
+        ),
+    }
     result.map_err(|error| format_bootstrap_failure(&error))
 }
 

@@ -48,6 +48,12 @@ pub(crate) fn wire_continuation_hook(
     goal: &Arc<PrintGoalSurface>,
     autonomous: &Arc<HeadlessAutonomous>,
 ) {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        target: "harness.cli",
+        event = "run_start",
+        mode = "continuation_hook",
+    );
     let weak_engine = Arc::downgrade(engine);
     let weak_goal = Arc::downgrade(goal);
     let weak_autonomous = Arc::downgrade(autonomous);
@@ -95,6 +101,13 @@ pub(crate) fn wire_continuation_hook(
             }
         }) as uh_agent::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>>
     })));
+    tracing::info!(
+        target: "harness.cli",
+        event = "run_end",
+        mode = "continuation_hook",
+        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        exit_code = 0,
+    );
 }
 
 /// The continuation user row for the agent loop (TS

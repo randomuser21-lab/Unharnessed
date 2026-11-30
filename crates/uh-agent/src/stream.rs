@@ -310,6 +310,13 @@ impl AssistantMessageEventStreamHandle {
                 *result = Some(message.clone());
                 self.shared.notify.notify_waiters();
             }
+            // Exactly one `stream_done` per request: the terminal event.
+            tracing::debug!(
+                event = "stream_done",
+                reason = ?message.stop_reason,
+                input_tokens = message.usage.input,
+                output_tokens = message.usage.output,
+            );
         }
         let _ = self.tx.send(event);
     }

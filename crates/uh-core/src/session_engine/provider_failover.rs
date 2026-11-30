@@ -235,6 +235,9 @@ where
     let mut retries_on_provider = 0u32;
     let mut candidate_index = 0usize;
     let mut switched = false;
+    // The provider the next switch comes from: "primary" until the first
+    // backup generation, then the backup that just failed.
+    let mut from_provider = String::from("primary");
     loop {
         let message = match attempt().await {
             Ok(message) => message,
@@ -375,6 +378,16 @@ where
                 return Err(error);
             }
             switched = true;
+            // The switch in the shared log: which provider the turn left
+            // and which one serves the next generation.
+            tracing::info!(
+                event = "provider_failover",
+                from_provider = %from_provider,
+                to_provider = %next.provider,
+                model = %next.id,
+                reason = "retry budget exhausted",
+            );
+            from_provider = backup_model.clone();
             if aborted() {
                 // The switch blocks on auth resolution: a cancel that raced
                 // it must still stop before the backup generation starts.

@@ -103,6 +103,25 @@ pub enum AcpEngineEvent {
     },
 }
 
+impl AcpEngineEvent {
+    /// The event's kind name for the diagnostic log (`acp_event`): the
+    /// streaming deltas share one kind and are never logged per delta.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MessageStart { .. } => "message_start",
+            Self::AssistantDelta { .. } => "assistant_delta",
+            Self::Thinking { .. } => "thinking",
+            Self::MessageEnd { .. } => "message_end",
+            Self::OutputLimit => "output_limit",
+            Self::ToolExecutionStart { .. } => "tool_start",
+            Self::ToolExecutionEnd { .. } => "tool_end",
+            Self::CompactionEnd { .. } => "compaction_end",
+            Self::GoalUpdate { .. } => "goal_update",
+        }
+    }
+}
+
 /// Map one loop event to zero or more ACP updates.
 ///
 /// - Assistant reasoning deltas become `agent_thought_chunk` and visible

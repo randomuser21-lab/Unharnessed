@@ -92,6 +92,21 @@ pub fn process_file_arguments(
             }
         }
     }
+    // The expansion's shape only: how many files landed and the total
+    // payload size, never the text itself.
+    let total_bytes = processed.text.len()
+        + processed
+            .images
+            .iter()
+            .map(|image| image.data.len())
+            .sum::<usize>();
+    tracing::debug!(
+        target: "harness.cli",
+        event = "cli_files",
+        count = file_args.len(),
+        images = processed.images.len(),
+        total_bytes,
+    );
     Ok(processed)
 }
 

@@ -195,6 +195,7 @@ pub(crate) async fn execute_prepared_tool_call(
         })
     };
 
+    let tool_started = std::time::Instant::now();
     let execute_result = race_with_abort(
         (Arc::clone(&prepared.tool)).execute(
             prepared.tool_call.id.clone(),
@@ -205,6 +206,13 @@ pub(crate) async fn execute_prepared_tool_call(
         signal,
     )
     .await;
+    // One line per call: the tool, its duration, and whether it succeeded.
+    tracing::debug!(
+        event = "tool_call",
+        tool = %prepared.tool.name(),
+        duration_ms = u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ok = matches!(&execute_result, Ok(result) if !result.is_error),
+    );
 
     accepting_updates.store(false, std::sync::atomic::Ordering::SeqCst);
     drop(update_tx);

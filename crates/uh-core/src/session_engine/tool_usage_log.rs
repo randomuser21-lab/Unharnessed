@@ -68,7 +68,9 @@ impl ToolUsageLog {
         let written = handle.write_all(buf.as_bytes());
         let _ = file.unlock();
         if let Err(error) = written {
-            tracing::warn!(?error, "could not append tool usage log entry");
+            // The file keeps its own record; the shared log only notes the
+            // degraded write.
+            tracing::debug!(event = "tool_usage_write", outcome = "error", error = %error);
         }
     }
 

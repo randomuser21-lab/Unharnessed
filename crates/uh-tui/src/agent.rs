@@ -59,7 +59,17 @@ impl Agent {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut child = command.spawn()?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::error!(
+                    event = "tui_error",
+                    error = %error,
+                    program = %launch.program.display()
+                );
+                return Err(error);
+            }
+        };
         let (Some(mut input), Some(output), Some(errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -94,6 +104,11 @@ impl Agent {
             }
             tell(Told::Closed);
         });
+        tracing::info!(
+            event = "tui_start",
+            version = env!("CARGO_PKG_VERSION"),
+            cwd = %launch.dir.display()
+        );
         Ok(Agent {
             child,
             lines: Some(lines),

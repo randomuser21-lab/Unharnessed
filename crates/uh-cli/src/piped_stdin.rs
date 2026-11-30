@@ -53,6 +53,12 @@ pub struct DeferredStdinRead {
 #[must_use]
 pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
     if idle_timeout_ms == 0 || std::io::stdin().is_terminal() {
+        tracing::debug!(
+            target: "harness.cli",
+            event = "cli_stdin",
+            read = false,
+            reason = if idle_timeout_ms == 0 { "disabled" } else { "tty" },
+        );
         return None;
     }
     let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -98,6 +104,13 @@ impl DeferredStdinRead {
         }
         let data = String::from_utf8_lossy(&data);
         let trimmed = data.trim();
+        tracing::debug!(
+            target: "harness.cli",
+            event = "cli_stdin",
+            read = true,
+            len = trimmed.len(),
+            idle_expired,
+        );
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }

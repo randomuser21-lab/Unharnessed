@@ -112,7 +112,11 @@ pub fn parse_model_catalog(
             Ok(model) => model,
             Err(error) => match policy {
                 InvalidEntries::SkipInvalid => {
-                    tracing::debug!(error, "skipping invalid model catalog entry");
+                    tracing::debug!(
+                        event = "model_catalog_entry_rejected",
+                        error,
+                        "skipping invalid model catalog entry"
+                    );
                     continue;
                 }
                 InvalidEntries::Reject => return Err(error),

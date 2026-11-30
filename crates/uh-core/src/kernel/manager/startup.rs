@@ -136,11 +136,18 @@ impl Inner {
     }
 
     /// Perform the startup: resolve the interpreter, spawn `python -m rlm.repl`,
-    /// complete the protocol handshake, and mark the kernel running.
+    /// complete the protocol handshake, and mark the kernel running. The
+    /// lifecycle itself is logged by the provisioner that calls this (one
+    /// `kernel_start`/`kernel_ready`/`kernel_error` per attempt, with the
+    /// session and the duration); logging it here too would double every entry.
     pub(crate) async fn do_start(
         self: &Arc<Self>,
         options: &KernelStartOptions,
     ) -> anyhow::Result<()> {
+        self.do_start_inner(options).await
+    }
+
+    async fn do_start_inner(self: &Arc<Self>, options: &KernelStartOptions) -> anyhow::Result<()> {
         {
             let mut g = lock(&self.guarded);
             if g.state != KernelState::Idle {

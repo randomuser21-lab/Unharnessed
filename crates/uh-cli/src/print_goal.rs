@@ -657,6 +657,43 @@ impl PrintGoalSurface {
         api_key: Option<String>,
         message: &CustomMessage,
     ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "harness.cli",
+            event = "run_start",
+            mode = "session_command_continuation",
+        );
+        let outcome = self
+            .run_session_command_continuation_inner(engine, boundary, model, api_key, message)
+            .await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(()) => tracing::info!(
+                target: "harness.cli",
+                event = "run_end",
+                mode = "session_command_continuation",
+                duration_ms,
+                exit_code = 0,
+            ),
+            Err(error) => tracing::error!(
+                target: "harness.cli",
+                event = "run_error",
+                mode = "session_command_continuation",
+                duration_ms,
+                error = %error,
+            ),
+        }
+        outcome
+    }
+
+    async fn run_session_command_continuation_inner(
+        &self,
+        engine: &SessionEngine,
+        boundary: &mut crate::print_boundary::TurnBoundary,
+        model: &uh_types::ai::Model,
+        api_key: Option<String>,
+        message: &CustomMessage,
+    ) -> Result<(), String> {
         let label = compact_rlm_text(&custom_message_text(message), 160);
         self.arm_running_frame_at_turn_start();
         self.emit_action_preparing(&label).await;
@@ -698,6 +735,43 @@ impl PrintGoalSurface {
     /// [`Self::run_session_command_continuation`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_queued_turn(
+        &self,
+        engine: &SessionEngine,
+        boundary: &mut crate::print_boundary::TurnBoundary,
+        model: &uh_types::ai::Model,
+        api_key: Option<String>,
+        message: &CustomMessage,
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "harness.cli",
+            event = "run_start",
+            mode = "queued_turn",
+        );
+        let outcome = self
+            .run_queued_turn_inner(engine, boundary, model, api_key, message)
+            .await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(()) => tracing::info!(
+                target: "harness.cli",
+                event = "run_end",
+                mode = "queued_turn",
+                duration_ms,
+                exit_code = 0,
+            ),
+            Err(error) => tracing::error!(
+                target: "harness.cli",
+                event = "run_error",
+                mode = "queued_turn",
+                duration_ms,
+                error = %error,
+            ),
+        }
+        outcome
+    }
+
+    async fn run_queued_turn_inner(
         &self,
         engine: &SessionEngine,
         boundary: &mut crate::print_boundary::TurnBoundary,

@@ -343,6 +343,15 @@ impl SessionEngine {
     /// once per command. A blocked goal waits for the user: nothing wakes the
     /// session, and the completions stay queued until the goal resumes.
     pub async fn take_due_wake(&self) -> Option<Wake> {
+        let wake = self.take_due_wake_inner().await;
+        if let Some(wake) = &wake {
+            // A wake is a state change: the kind says what ran.
+            tracing::info!(event = "wake", kind = wake.kind(), outcome = "due");
+        }
+        wake
+    }
+
+    async fn take_due_wake_inner(&self) -> Option<Wake> {
         if self.goal_driver.lock().await.state().status == uh_types::goal::GoalStatus::Blocked {
             return None;
         }

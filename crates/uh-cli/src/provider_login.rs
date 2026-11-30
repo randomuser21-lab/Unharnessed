@@ -391,6 +391,11 @@ fn login_blocking(
     agent_dir: &Path,
     api_key: Option<String>,
 ) -> ProviderAuthOutcome {
+    tracing::info!(
+        target: "harness.cli",
+        event = "provider_login",
+        provider = provider_row.id,
+    );
     if provider_row.auth_type == AuthType::Oauth {
         // The panel-driven flows (the MCP logins, the Prime Inference
         // login) run on the panel. An OAuth row reaching this
@@ -400,6 +405,12 @@ fn login_blocking(
         return ProviderAuthOutcome::Cancelled;
     }
     let Some(api_key) = api_key.filter(|key| !key.is_empty()) else {
+        tracing::error!(
+            target: "harness.cli",
+            event = "auth_error",
+            provider = provider_row.id,
+            error = "API key cannot be empty",
+        );
         return ProviderAuthOutcome::Error(format!(
             "Failed to save API key for {}: API key cannot be empty.",
             provider_row.name
@@ -414,8 +425,20 @@ fn login_blocking(
         },
     );
     if let Some(error) = auth.drain_errors().pop() {
+        tracing::error!(
+            target: "harness.cli",
+            event = "auth_error",
+            provider = provider_row.id,
+            error = %error,
+        );
         return ProviderAuthOutcome::Error(format!("could not save the API key: {error}"));
     }
+    tracing::info!(
+        target: "harness.cli",
+        event = "provider_login",
+        provider = provider_row.id,
+        outcome = "saved",
+    );
     ProviderAuthOutcome::Status(format!(
         "Saved API key for {}. Credentials saved to {}",
         provider_row.name,

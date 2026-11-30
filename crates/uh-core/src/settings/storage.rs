@@ -63,6 +63,16 @@ pub trait SettingsStorage: Send + Sync {
         scope: SettingsScope,
         update: &mut dyn FnMut(Option<String>) -> Option<String>,
     ) -> Result<()>;
+
+    /// The backend's source label for the load log (`file`, `memory`).
+    fn source(&self) -> &'static str {
+        "storage"
+    }
+
+    /// The scope's document path, when the backend has one.
+    fn path(&self, _scope: SettingsScope) -> Option<&Path> {
+        None
+    }
 }
 
 /// File-backed storage with proper-lockfile directory locks (`{file}.lock`
@@ -116,7 +126,6 @@ impl FileSettingsStorage {
         ))
     }
 }
-
 /// Same-process serialization for one settings document (the `#2915`
 /// pattern, proven on the auth lock in `crates/uh-core/src/auth/storage.rs`).
 ///
@@ -275,6 +284,13 @@ fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
 }
 
 impl SettingsStorage for FileSettingsStorage {
+    fn source(&self) -> &'static str {
+        "file"
+    }
+
+    fn path(&self, scope: SettingsScope) -> Option<&Path> {
+        Some(Self::path(self, scope))
+    }
     /// The consolidated read arm: on a cache hit, one `stat` and the cached
     /// content (no lock protocol at all — the TS session's own per-turn
     /// reads take no lock either); on a miss, the full locked protocol
@@ -440,6 +456,10 @@ pub struct InMemorySettingsStorage {
 }
 
 impl SettingsStorage for InMemorySettingsStorage {
+    fn source(&self) -> &'static str {
+        "memory"
+    }
+
     fn with_lock(
         &self,
         scope: SettingsScope,

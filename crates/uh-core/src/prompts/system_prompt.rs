@@ -223,6 +223,12 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         .map(|segment| segment.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
+    tracing::debug!(
+        event = "prompt_built",
+        layers = segments.len(),
+        chars = assembled.len(),
+        cached_prefix_len
+    );
     SystemPromptBreakdown {
         segments,
         assembled,

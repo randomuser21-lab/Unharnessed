@@ -79,7 +79,17 @@ pub fn resolve_auxiliary_model(
     session_api_key: Option<&str>,
     required_context_tokens: Option<u64>,
 ) -> ResolvedAuxiliaryModel {
+    let started = std::time::Instant::now();
+    // The resolution is a request-routing decision: one info line with
+    // the purpose and the outcome, never the selector's secrets.
     let fallback = || {
+        tracing::info!(
+            event = "auxiliary_request",
+            model = %format!("{}/{}", session_model.provider, session_model.id),
+            purpose = %purpose,
+            duration_ms = started.elapsed().as_millis() as u64,
+            outcome = "fallback",
+        );
         session_fallback_with_headers(context, session_model, session_api_key.map(str::to_string))
     };
     let settings = crate::settings::SettingsManager::create(&context.cwd, &context.agent_dir);
@@ -132,6 +142,13 @@ pub fn resolve_auxiliary_model(
             return fallback();
         }
     }
+    tracing::info!(
+        event = "auxiliary_request",
+        model = %format!("{}/{}", model.provider, model.id),
+        purpose = %purpose,
+        duration_ms = started.elapsed().as_millis() as u64,
+        outcome = "resolved",
+    );
     ResolvedAuxiliaryModel {
         model,
         api_key: resolved.api_key,

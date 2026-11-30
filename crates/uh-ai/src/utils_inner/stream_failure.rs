@@ -868,6 +868,20 @@ pub(crate) fn diagnostic_error_info(error: &ProviderError) -> DiagnosticErrorInf
     }
 }
 
+/// Short, char-boundary-safe error message for the JSONL log: never the
+/// provider payload, always a prefix of the already-sanitized message.
+fn log_message(message: &str) -> &str {
+    const MAX_LOG_MESSAGE: usize = 200;
+    if message.len() <= MAX_LOG_MESSAGE {
+        return message;
+    }
+    let mut end = MAX_LOG_MESSAGE;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
+}
+
 /// Record a terminal stream failure on the message (structured diagnostic that
 /// persists to session JSONL) and emit one structured log line. Call from the
 /// provider's terminal catch after `stop_reason/error_message` are set; no-op for
@@ -892,25 +906,38 @@ pub fn record_stream_failure(
     );
     let raw_message = error.to_string();
     let error_message = output.error_message.clone().unwrap_or_default();
-    tracing::warn!(
+    let cause = if raw_message == error_message {
+        None
+    } else {
+        Some(truncate_raw_payload(&raw_message))
+    };
+    // One structured failure per terminal error: class first, message short.
+    tracing::error!(
         target: "ai.provider",
-        "provider stream failure {}",
-        serde_json::json!({
-            "provider": model.0,
-            "model": model.1,
-            "api": model.2,
-            "kind": info.kind,
-            "providerErrorType": info.provider_error_type,
-            "status": info.status,
-            "requestId": info.request_id,
-            "message": output.error_message,
-            "cause": if raw_message == error_message {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::String(truncate_raw_payload(&raw_message))
-            },
-        }),
+        event = "stream_error",
+        provider = model.0,
+        model = model.1,
+        api = model.2,
+        kind = ?info.kind,
+        status = info.status,
+        provider_error_type = info.provider_error_type,
+        request_id = info.request_id,
+        message = log_message(&error_message),
+        cause,
     );
+    // A server-requested wait is the only retry this layer knows about; the
+    // retry ladder itself is host-owned.
+    if let Some(retry_after_ms) = info.retry_after_ms {
+        tracing::warn!(
+            target: "ai.provider",
+            event = "request_retry",
+            provider = model.0,
+            model = model.1,
+            attempt = 1,
+            retry_after_ms,
+            reason = ?info.kind,
+        );
+    }
 }
 
 // The inline unit battery lives in the child module (stream_failure::tests);

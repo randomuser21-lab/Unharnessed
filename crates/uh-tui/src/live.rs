@@ -340,6 +340,10 @@ impl Session {
                 self.rewound(now);
                 if self.stage == Stage::Opening && self.chat.session.is_some() {
                     self.stage = Stage::Open;
+                    tracing::info!(
+                        event = "tui_attach",
+                        acp_session_id = self.chat.session.as_deref().unwrap_or("")
+                    );
                     if std::mem::take(&mut self.owed) {
                         self.relist();
                     }
@@ -1672,10 +1676,7 @@ impl Session {
         // the rest changes what the screen holds, so it keeps the pace of
         // what moves after it. A mouse does too: `moving` covers a click
         // that is still animating.
-        let content = !matches!(
-            came,
-            Came::Screen(Event::Key(_) | Event::Paste(_))
-        );
+        let content = !matches!(came, Came::Screen(Event::Key(_) | Event::Paste(_)));
         match came {
             Came::Screen(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 return self.key(key)

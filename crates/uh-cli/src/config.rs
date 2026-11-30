@@ -76,21 +76,29 @@ pub fn expand_tilde_path(path: &str) -> PathBuf {
 
 /// The agent state directory, honoring `UNHARNESSED_CODING_AGENT_DIR`.
 pub fn get_agent_dir() -> PathBuf {
-    match std::env::var(ENV_AGENT_DIR) {
+    let dir = match std::env::var(ENV_AGENT_DIR) {
         Ok(dir) if !dir.is_empty() => expand_tilde_path(&dir),
         _ => uh_types::platform::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(CONFIG_DIR_NAME),
-    }
+    };
+    tracing::debug!(target: "harness.cli", event = "cli_agent_dir", path = %dir.display());
+    dir
 }
 
 /// The session directory override from the environment, if any.
 pub fn get_session_dir_env_override() -> Option<PathBuf> {
-    std::env::var(ENV_SESSION_DIR)
+    let override_dir = std::env::var(ENV_SESSION_DIR)
         .ok()
         .or_else(|| std::env::var(ENV_LEGACY_SESSION_DIR).ok())
         .filter(|value| !value.is_empty())
-        .map(|value| expand_tilde_path(&value))
+        .map(|value| expand_tilde_path(&value));
+    tracing::debug!(
+        target: "harness.cli",
+        event = "cli_session_dir",
+        path = override_dir.as_ref().map_or_else(|| "-".to_string(), |dir| dir.display().to_string()),
+    );
+    override_dir
 }
 
 /// Truthy environment flag check, matching `isTruthyEnvFlag` in main.ts:

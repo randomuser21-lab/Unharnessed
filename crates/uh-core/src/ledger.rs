@@ -277,6 +277,11 @@ impl LedgerDriver {
         session.append_custom_entry(LEDGER_STATE_CUSTOM_TYPE, Some(value))?;
         session.flush_now()?;
         self.state = next;
+        tracing::info!(
+            event = "ledger_append",
+            session_id = %session.get_session_id(),
+            count = self.state.entries.len(),
+        );
         Ok(())
     }
 }
@@ -335,7 +340,13 @@ pub fn ledger_block(state: Option<&LedgerState>) -> Option<String> {
         }
         lines.push(String::new());
     }
-    Some(lines.join("\n").trim_end().to_string())
+    let block = lines.join("\n").trim_end().to_string();
+    tracing::debug!(
+        event = "ledger_summarized",
+        count = state.entries.len(),
+        chars = block.chars().count(),
+    );
+    Some(block)
 }
 
 /// Guidance passed to the summarizer so its own text agrees with the ledger.

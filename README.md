@@ -39,6 +39,8 @@ Run a one-shot prompt with `unharnessed -p "mon prompt"` (globally installed bin
 
 Every tool execution is appended as one JSON line to `tool-usage.jsonl` in the agent directory (with arguments, duration, `ok`, error and a short output excerpt) so tool regressions can be inspected later.
 
+The harness's own lifecycle goes to `logs/harness.jsonl` in the agent directory: one JSON object per line (`ts`, `level`, `target`, `msg`, `pid`, `file`, `line`, plus the event's own fields such as `event`, `session_id`, `request_seq`, `tool`, `duration_ms`), rotated to `harness.jsonl.old` at 20 MiB. `UNHARNESSED_LOG` filters it (`off`, `error`, `warn`, `info` by default, `debug`, `trace`, or a directive list like `info,uh_core::mcp=debug`); `UNHARNESSED_LOG_DIR` writes it somewhere else. The log is file-only — the terminal UI owns the terminal — and never fatal: a read-only agent directory just leaves the harness unlogged.
+
 Several `ipython` tool calls emitted in the same assistant message are coalesced into one concurrent REPL request; their outputs come back in source order as separate tool results.
 
 `ipython` takes an array of cells. One cell runs in the persistent REPL; several cells run in parallel in isolated kernels seeded from a copy of the namespace (variables created in a cell are not shared, filesystem side effects are not sandboxed). `background: true` detaches the cells and returns `[bg:n]` handles immediately; their output arrives later as `[ipython-done]` notices and can be awaited with `wait_for: ["bg:n"]`. Concurrency is bounded by `maxParallelCells` in `settings.json` (default 4, max 16). The old string form of `code` is still accepted for saved sessions.
@@ -435,6 +437,7 @@ unharnessed prompt                                # the assembled system prompt
 | Path | What it is |
 |---|---|
 | [`crates/uh-types`](crates/uh-types) | the only shared vocabulary: messages, session entries, goal state |
+| [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
 | [`crates/uh-ai`](crates/uh-ai) | provider clients (Anthropic, OpenAI Completions/Responses, Google, Bedrock, Mistral, Azure, ...), usage, overflow detection, a faux provider for tests |
 | [`crates/uh-models`](crates/uh-models) | the live model catalog: fetch, disk cache, bundled snapshot, transport pinning |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |

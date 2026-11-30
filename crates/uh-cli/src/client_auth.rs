@@ -43,18 +43,48 @@ pub async fn run_mcp_auth_command(
     let parts: Vec<&str> = args.split_whitespace().collect();
     let sub = parts.first().copied();
     let server = parts.get(1).copied();
+    tracing::info!(
+        target: "harness.cli",
+        event = "mcp_login",
+        action = sub.unwrap_or("-"),
+        service = server.unwrap_or("-"),
+    );
     match (sub, server, parts.len() == 2) {
         (Some("login"), Some(server), true) => match auth.login(server, panel).await {
             Ok(status) => status,
-            Err(error) => format!("{error:#}"),
+            Err(error) => {
+                tracing::error!(
+                    target: "harness.cli",
+                    event = "auth_error",
+                    service = server,
+                    error = %error,
+                );
+                format!("{error:#}")
+            }
         },
         (Some("paste"), Some(server), true) => match auth.paste_token(server, panel).await {
             Ok(status) => status,
-            Err(error) => format!("{error:#}"),
+            Err(error) => {
+                tracing::error!(
+                    target: "harness.cli",
+                    event = "auth_error",
+                    service = server,
+                    error = %error,
+                );
+                format!("{error:#}")
+            }
         },
         (Some("logout"), Some(server), true) => match auth.logout(server).await {
             Ok(status) => status,
-            Err(error) => format!("{error:#}"),
+            Err(error) => {
+                tracing::error!(
+                    target: "harness.cli",
+                    event = "auth_error",
+                    service = server,
+                    error = %error,
+                );
+                format!("{error:#}")
+            }
         },
         (Some("login"), _, false) | (Some("login"), None, true) => {
             "Usage: /mcp login <name> (e.g. /mcp login linear)".to_string()

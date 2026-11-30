@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/uh-types",
+    "crates/uh-log",
     "crates/uh-ai",
     "crates/uh-models",
     "crates/uh-agent",
@@ -29,6 +30,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = { version = "0.1", features = ["attributes"] }
 uh-types = { path = "crates/uh-types" }
+uh-log = { path = "crates/uh-log" }
 uh-ai = { path = "crates/uh-ai" }
 uh-agent = { path = "crates/uh-agent" }
 thiserror = "2"

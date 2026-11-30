@@ -128,8 +128,16 @@ pub fn validate_goal_objective(value: &str) -> anyhow::Result<String> {
             "Goal objective must be at most {MAX_THREAD_GOAL_OBJECTIVE_CHARS} characters."
         );
     }
+    tracing::debug!(
+        event = "goal_start",
+        objective = %objective.chars().take(GOAL_LOG_OBJECTIVE_CHARS).collect::<String>(),
+    );
     Ok(objective.to_string())
 }
+
+/// Log truncation bounds: objectives and error strings never reach the log whole.
+const GOAL_LOG_OBJECTIVE_CHARS: usize = 120;
+const GOAL_LOG_ERROR_CHARS: usize = 200;
 
 /// Validate a goal token budget.
 ///
@@ -193,7 +201,15 @@ pub fn stale_active_goal_failure(entries: &[&uh_types::session::FileEntry]) -> O
                 if state.status != GoalStatus::Active {
                     return None;
                 }
-                return newest_assistant.and_then(wire_terminal_provider_failure);
+                let failure = newest_assistant.and_then(wire_terminal_provider_failure);
+                if let Some(error) = &failure {
+                    tracing::warn!(
+                        event = "goal_end",
+                        outcome = "stale_active",
+                        error = %error.chars().take(GOAL_LOG_ERROR_CHARS).collect::<String>(),
+                    );
+                }
+                return failure;
             }
             uh_types::session::FileEntry::Message {
                 message: uh_types::session::AgentMessage::Assistant(assistant),
@@ -274,6 +290,14 @@ pub fn is_persisted_goal_state(value: &serde_json::Value) -> bool {
 
 #[must_use]
 pub fn goal_host_response(goal: &GoalState, include_completion_report: bool) -> GoalHostResponse {
+    if goal.status != GoalStatus::Active {
+        tracing::debug!(
+            event = "goal_end",
+            outcome = goal.status.slug(),
+            token_budget = goal.token_budget.unwrap_or(0),
+            tokens_used = goal.tokens_used,
+        );
+    }
     if goal.status == GoalStatus::Idle || goal.objective.is_none() {
         return GoalHostResponse {
             goal: None,

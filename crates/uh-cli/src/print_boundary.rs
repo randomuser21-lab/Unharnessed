@@ -158,6 +158,39 @@ impl TurnBoundary {
         model: &Model,
         api_key: Option<String>,
     ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "harness.cli",
+            event = "run_start",
+            mode = "pre_turn_boundary",
+        );
+        let outcome = self.run_pre_turn_inner(engine, model, api_key).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(()) => tracing::info!(
+                target: "harness.cli",
+                event = "run_end",
+                mode = "pre_turn_boundary",
+                duration_ms,
+                exit_code = 0,
+            ),
+            Err(error) => tracing::error!(
+                target: "harness.cli",
+                event = "run_error",
+                mode = "pre_turn_boundary",
+                duration_ms,
+                error = %error,
+            ),
+        }
+        outcome
+    }
+
+    async fn run_pre_turn_inner(
+        &mut self,
+        engine: &SessionEngine,
+        model: &Model,
+        api_key: Option<String>,
+    ) -> Result<(), String> {
         // Case 1 (overflow): when it fires, TS returns from the check and
         // the threshold arm never runs in the same pass.
         let outcome = self
@@ -175,6 +208,39 @@ impl TurnBoundary {
     /// then — when the arm did not fire — the threshold arm (the order TS
     /// keeps inside `_checkCompaction`).
     pub(crate) async fn run_at_settled_turn(
+        &mut self,
+        engine: &SessionEngine,
+        model: &Model,
+        api_key: Option<String>,
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "harness.cli",
+            event = "run_start",
+            mode = "settled_turn_boundary",
+        );
+        let outcome = self.run_at_settled_turn_inner(engine, model, api_key).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &outcome {
+            Ok(()) => tracing::info!(
+                target: "harness.cli",
+                event = "run_end",
+                mode = "settled_turn_boundary",
+                duration_ms,
+                exit_code = 0,
+            ),
+            Err(error) => tracing::error!(
+                target: "harness.cli",
+                event = "run_error",
+                mode = "settled_turn_boundary",
+                duration_ms,
+                error = %error,
+            ),
+        }
+        outcome
+    }
+
+    async fn run_at_settled_turn_inner(
         &mut self,
         engine: &SessionEngine,
         model: &Model,

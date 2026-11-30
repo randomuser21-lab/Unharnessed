@@ -7,6 +7,7 @@ description = "The terminal UI."
 
 [dependencies]
 serde_json = { workspace = true }
+tracing = { workspace = true }
 # The terminal: its double buffer (only the cells that changed are written)
 # and crossterm underneath, through ratatui's re-export so both agree on it.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
