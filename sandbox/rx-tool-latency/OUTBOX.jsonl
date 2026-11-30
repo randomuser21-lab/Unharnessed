@@ -1,1 +1,0 @@
-{"kind":"result","ok":true,"status":"done","summary":"Rapport tool-latency.md: max 102s = backoff 429 (8x15s), p90 11.3s = busy-kernel; fix pool snapshot/restore (Firecracker <125ms, REAP 3.7x), pas streaming eager","files":[],"blocked":"","at":1796072663}
