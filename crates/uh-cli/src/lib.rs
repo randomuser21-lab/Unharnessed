@@ -215,10 +215,13 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     // TS main's startup branches read piped stdin for every mode but the
     // stdio-protocol one (acp keeps stdin for the transport),
     // with the idle window so an open, silent pipe cannot hang the boot.
-    let stdin_content = if app_mode == AppMode::Acp {
+    // The reader starts now and is joined after the engine build (just
+    // before the initial message), so the idle window overlaps startup
+    // instead of blocking the first output on a silent pipe.
+    let deferred_stdin = if app_mode == AppMode::Acp {
         None
     } else {
-        piped_stdin::read_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
+        piped_stdin::spawn_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
             std::env::var(piped_stdin::STDIN_IDLE_TIMEOUT_MS_ENV)
                 .ok()
                 .as_deref(),
@@ -244,6 +247,9 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
             }
         }
     };
+    let stdin_content = deferred_stdin
+        .as_ref()
+        .and_then(piped_stdin::DeferredStdinRead::finish);
     let initial_message = initial_message::build_initial_message(
         &mut cli_messages,
         file_text.as_deref(),
@@ -273,6 +279,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         file_args: parsed.file_args.clone(),
         list_models: parsed.list_models,
         agent,
+        deferred_stdin,
     };
 
     match runtime.run(&options) {

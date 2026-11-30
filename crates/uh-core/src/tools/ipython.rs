@@ -905,9 +905,9 @@ await _uh_main()
     any_error |= result.is_error;
 
     let body_text = blocks
-        .iter()
+        .into_iter()
         .filter_map(|block| match block {
-            ToolContentBlock::Text { text } => Some(text.clone()),
+            ToolContentBlock::Text { text } => Some(text),
             ToolContentBlock::Image { .. } => None,
         })
         .collect::<Vec<_>>()
@@ -1156,9 +1156,9 @@ async fn execute_isolated_batch(
                 Ok(result) => {
                     let text = result
                         .content
-                        .iter()
+                        .into_iter()
                         .filter_map(|block| match block {
-                            ToolContentBlock::Text { text } => Some(text.clone()),
+                            ToolContentBlock::Text { text } => Some(text),
                             ToolContentBlock::Image { .. } => None,
                         })
                         .collect::<Vec<_>>()

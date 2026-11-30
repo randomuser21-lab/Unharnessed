@@ -2,7 +2,6 @@
 //! the open/fork/new/materialize/adopt arm, and the fork's branch-copy
 //! helpers (TS SessionManager.forkFrom).
 
-use super::repair::repair_jsonl_damage;
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
     load_entries_from_file, migrate_to_current_version, AgentMessage, FileEntry, HashMap,
@@ -275,8 +274,11 @@ impl SessionManager {
         let session_dir = session_dir.to_owned();
         let path = session_file.to_owned();
         tokio::task::spawn_blocking(move || {
-            repair_jsonl_damage(&path);
             let Some(window) = super::window::WindowedSessionStore::open(&path)? else {
+                // The window already declines every shape the repair fixes
+                // (torn/zero row, generation mismatch, unterminated tail), so
+                // repairing here only duplicated the tail scan + parse on a
+                // clean resume. The fallback open repairs anyway.
                 return Ok(Self::open(&cwd, &session_dir, &path));
             };
             let mut manager = Self::persisted(&cwd, &session_dir);

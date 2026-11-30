@@ -213,8 +213,10 @@ impl Pages {
             return;
         }
         self.leaves = leaves;
+        // No leaves to dim is no row dimmed, and not the whole page.
+        let from = leaves;
         for page in &mut self.kept {
-            let from = leaves.min(page.lines.len());
+            let from = from.min(page.lines.len());
             for line in &mut page.lines[from..] {
                 line.alpha *= LEAVES;
             }
@@ -237,18 +239,27 @@ impl Pages {
 /// `text` as rows of at most `width` cells, in `base` ink.
 #[must_use]
 pub fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
-    render_kept(text, width, base, None)
+    render_kept(text, width, base, None, true)
 }
 
 /// `render`, with the pages of `pages` looked in first and the new one kept
-/// there. A page is the same text at the same width in the same ink, so what
-/// comes back is what `render` would have given, to the glyph.
+/// there, when `keep` says it is worth keeping: a text still streaming is laid
+/// out again at the next frame and never looked up, so keeping it would only
+/// copy the whole page for nothing. A page is the same text at the same width
+/// in the same ink, so what comes back is what `render` would have given, to
+/// the glyph.
 #[must_use]
-pub fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Vec<Line> {
-    render_kept(text, width, base, Some(pages))
+pub fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink, keep: bool) -> Vec<Line> {
+    render_kept(text, width, base, Some(pages), keep)
 }
 
-fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Vec<Line> {
+fn render_kept(
+    text: &str,
+    width: usize,
+    base: Ink,
+    mut pages: Option<&mut Pages>,
+    keep: bool,
+) -> Vec<Line> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
     let taken = pages.as_deref_mut().and_then(|pages| {
         let at = pages
@@ -263,13 +274,19 @@ fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages
         return page.lines;
     }
     let mut lines = laid_out(text, width, base);
-    let from = leaves.min(lines.len());
-    for line in &mut lines[from..] {
-        line.alpha *= LEAVES;
+    // No leaves to dim is no row dimmed, and not the whole page.
+    if leaves > 0 {
+        let from = leaves.min(lines.len());
+        for line in &mut lines[from..] {
+            line.alpha *= LEAVES;
+        }
     }
     let Some(pages) = pages else {
         return lines;
     };
+    if !keep {
+        return lines;
+    }
     if text.len() > KEPT_BYTES {
         return lines;
     }
@@ -649,13 +666,13 @@ mod tests {
             for wide in [60, 30, 12] {
                 for base in [Ink::text(), Ink::muted()] {
                     let fresh = render(text, wide, base);
-                    let kept = super::kept(&mut pages, text, wide, base);
+                    let kept = super::kept(&mut pages, text, wide, base, true);
                     assert_eq!(
                         format!("{fresh:?}"),
                         format!("{kept:?}"),
                         "{text:?} at {wide}"
                     );
-                    let again = super::kept(&mut pages, text, wide, base);
+                    let again = super::kept(&mut pages, text, wide, base, true);
                     assert_eq!(format!("{fresh:?}"), format!("{again:?}"), "again");
                 }
             }
@@ -664,7 +681,7 @@ mod tests {
         for at in 0..200 {
             let text = format!("answer number {at}, with a few words in it");
             let fresh = render(&text, 40, Ink::text());
-            let kept = super::kept(&mut pages, &text, 40, Ink::text());
+            let kept = super::kept(&mut pages, &text, 40, Ink::text(), true);
             assert_eq!(format!("{fresh:?}"), format!("{kept:?}"), "{at}");
         }
         let (held, bytes) = pages.held();
@@ -675,21 +692,21 @@ mod tests {
         // A text longer than the whole budget is rendered, and not kept.
         let long = "word ".repeat(300_000);
         let fresh = render(&long, 40, Ink::text());
-        let kept = super::kept(&mut pages, &long, 40, Ink::text());
+        let kept = super::kept(&mut pages, &long, 40, Ink::text(), true);
         assert_eq!(format!("{fresh:?}"), format!("{kept:?}"));
         assert!(pages.all_shorter_than(long.len()));
         // What the leaves do: the last rows of a page kept are dimmed, and a
         // page looked up for rows that are not dimmed is not.
         let plain = render(TABLE, 60, Ink::text());
-        let kept = super::kept(&mut pages, TABLE, 60, Ink::text());
+        let kept = super::kept(&mut pages, TABLE, 60, Ink::text(), true);
         assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
         // A page of three rows: the last is dimmed, the two before it are not.
         let three = "one\ntwo\nthree\n";
         let plain = render(three, 40, Ink::text());
-        let kept = super::kept(&mut pages, three, 40, Ink::text());
+        let kept = super::kept(&mut pages, three, 40, Ink::text(), true);
         assert_eq!(format!("{plain:?}"), format!("{kept:?}"));
         pages.leave(1);
-        let dimmed = super::kept(&mut pages, three, 40, Ink::text());
+        let dimmed = super::kept(&mut pages, three, 40, Ink::text(), true);
         assert_eq!(dimmed.len(), plain.len());
         for (at, line) in plain.iter().enumerate() {
             // The rows after the first `leaves` are dimmed, whatever their own ink.
@@ -706,7 +723,7 @@ mod tests {
             );
         }
         pages.leave(0);
-        let back = super::kept(&mut pages, three, 40, Ink::text());
+        let back = super::kept(&mut pages, three, 40, Ink::text(), true);
         let unkept = render(three, 40, Ink::text());
         assert_eq!(format!("{unkept:?}"), format!("{back:?}"));
     }
