@@ -75,9 +75,14 @@ _CELL_LINECACHE_CAP = 256
 _cell_filenames: deque[str] = deque()
 
 
+# Read once at import: the flag is process-wide configuration, and a per-cell
+# environ lookup on every execute is pure overhead.
+_RESOURCE_STATS = os.environ.get("UH_RESOURCE_STATS") == "1"
+
+
 def _resource_fields() -> dict[str, Any]:
     """Opt-in kernel counters for the execute `done` event; no cost when off."""
-    if os.environ.get("UH_RESOURCE_STATS") != "1":
+    if not _RESOURCE_STATS:
         return {}
     import resource
 
@@ -433,15 +438,24 @@ class _Pump:
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._lock = threading.Lock()
         self._watch: tuple[bytes, threading.Event] | None = None
+        # One reusable token and Event per pump: the token is unique per drain via
+        # the counter (only one drain is ever in flight, under _lock), so no
+        # uuid4/Event allocation per cell. A drain left over from a dead pump is
+        # cleared by the next one before it is reused.
+        self._seen = threading.Event()
+        self._drain_seq = 0
+        self._token = b"\xff<drain:"
         self._buf = b""
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def drain(self) -> None:
         """Block until every byte written to the fd so far has been shipped."""
-        token = b"\xff<drain:" + uuid.uuid4().hex.encode() + b">\xff"
-        seen = threading.Event()
         with self._lock:
+            self._drain_seq += 1
+            token = self._token + str(self._drain_seq).encode() + b">\xff"
+            seen = self._seen
+            seen.clear()
             self._watch = (token, seen)
         try:
             os.write(self._token_fd, token)
@@ -1900,7 +1914,8 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
         # A cell (or a snapshot-restored prior handler) may have rebound SIGINT; the
         # protocol handler must own it before each request. Mid-cell rebinds remain
         # that cell's own problem for that cell only.
-        signal.signal(signal.SIGINT, _sigint_handler)
+        if signal.getsignal(signal.SIGINT) is not _sigint_handler:
+            signal.signal(signal.SIGINT, _sigint_handler)
         if _CPU_BUDGET_S > 0 and hasattr(signal, "SIGVTALRM"):
             if signal.getsignal(signal.SIGVTALRM) is not _cpu_budget_handler:
                 signal.signal(signal.SIGVTALRM, _cpu_budget_handler)
@@ -2289,7 +2304,9 @@ def main() -> None:
             else asyncio.Task(coro, loop=loop, **kwargs)
         )
         cell = _current_cell.get()
-        if cell is not None:
+        # The cell's own body task is not user background work: registering it
+        # would put it in `background list` and cost a registry insert/remove per cell.
+        if cell is not None and getattr(coro, "cr_code", None) is not _run_codes.__code__:
             with _task_registry_lock:
                 _user_tasks.add(task)
                 _task_cells[id(task)] = cell

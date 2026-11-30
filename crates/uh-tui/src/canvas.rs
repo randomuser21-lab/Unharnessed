@@ -40,11 +40,19 @@ impl Cell {
     }
 }
 
-#[derive(PartialEq)]
 pub struct Canvas {
     pub width: u16,
     pub height: u16,
     cells: Vec<Cell>,
+    /// Whether every cell is still the blank page: lets `reset` skip a
+    /// redundant full-grid fill when nothing was drawn since the last one.
+    blank: bool,
+}
+
+impl PartialEq for Canvas {
+    fn eq(&self, other: &Canvas) -> bool {
+        self.width == other.width && self.height == other.height && self.cells == other.cells
+    }
 }
 
 impl Canvas {
@@ -55,6 +63,7 @@ impl Canvas {
             width,
             height,
             cells: vec![Cell::blank(BG); usize::from(width) * usize::from(height)],
+            blank: true,
         }
     }
 
@@ -66,8 +75,12 @@ impl Canvas {
             self.height = height;
             self.cells
                 .resize(usize::from(width) * usize::from(height), Cell::blank(BG));
+            self.cells.fill(Cell::blank(BG));
+            self.blank = true;
+        } else if !self.blank {
+            self.cells.fill(Cell::blank(BG));
+            self.blank = true;
         }
-        self.cells.fill(Cell::blank(BG));
     }
 
     fn at(&self, x: u16, y: u16) -> Option<usize> {
@@ -78,6 +91,7 @@ impl Canvas {
     /// Whatever wide glyph lies over the cell goes: both its cells come back blank.
     fn clear(&mut self, x: u16, y: u16) {
         let Some(at) = self.at(x, y) else { return };
+        self.blank = false;
         if self.cells[at].tail && x > 0 {
             let bg = self.cells[at - 1].bg;
             self.cells[at - 1] = Cell::blank(bg);
@@ -93,6 +107,7 @@ impl Canvas {
     /// Cells `from..to` of row `y` come back blank, the page behind them:
     /// what is drawn there next lies over what was.
     pub fn wipe(&mut self, y: u16, from: u16, to: u16) {
+        self.blank = false;
         for x in from..to.min(self.width) {
             self.clear(x, y);
             if let Some(at) = self.at(x, y) {
@@ -103,6 +118,7 @@ impl Canvas {
 
     /// Cells `from..to` of row `y` take `rgb` behind them, at `alpha` over what was there.
     pub fn fill(&mut self, y: u16, from: u16, to: u16, rgb: Rgb, alpha: f32) {
+        self.blank = false;
         for x in from..to.min(self.width) {
             if let Some(at) = self.at(x, y) {
                 self.cells[at].bg = self.cells[at].bg.mix(rgb, alpha);
@@ -113,6 +129,7 @@ impl Canvas {
     /// `glyphs` on row `y` from `x`, as far as `end` (not included); what
     /// does not fit is not drawn. `alpha` scales every glyph's own.
     pub fn put(&mut self, x: u16, y: u16, end: u16, glyphs: &[Glyph], alpha: f32) {
+        self.blank = false;
         let end = end.min(self.width);
         let mut x = x;
         for glyph in glyphs {
@@ -152,6 +169,9 @@ impl Canvas {
     /// The screen into ratatui's buffer, in the colours the terminal has.
     pub fn render(&self, buffer: &mut Buffer, depth: Depth) {
         let area = buffer.area;
+        // Reused across cells so a glyph with trailing marks needs no fresh
+        // String per cell; the common single-char case skips it entirely.
+        let mut symbol = [0u8; 64];
         for y in 0..self.height.min(area.height) {
             for x in 0..self.width.min(area.width) {
                 let Some(at) = self.at(x, y) else { continue };
@@ -168,11 +188,23 @@ impl Canvas {
                 modifier.set(Modifier::BOLD, cell.marks.bold);
                 modifier.set(Modifier::ITALIC, cell.marks.italic);
                 modifier.set(Modifier::UNDERLINED, cell.marks.underline);
-                let mut symbol = String::from(cell.ch);
                 if let Some(more) = &cell.more {
-                    symbol.push_str(more);
+                    let mut used = cell.ch.encode_utf8(&mut symbol).len();
+                    let extra = more.as_bytes();
+                    if used + extra.len() <= symbol.len() {
+                        symbol[used..used + extra.len()].copy_from_slice(extra);
+                        used += extra.len();
+                        // Built from a char and a `str`, so it is valid UTF-8.
+                        let text = std::str::from_utf8(&symbol[..used]).unwrap_or("\u{fffd}");
+                        target.set_symbol(text);
+                    } else {
+                        let mut text = String::from(cell.ch);
+                        text.push_str(more);
+                        target.set_symbol(&text);
+                    }
+                } else {
+                    target.set_char(cell.ch);
                 }
-                target.set_symbol(&symbol);
                 target.set_style(
                     Style::new()
                         .fg(depth.color(cell.fg))

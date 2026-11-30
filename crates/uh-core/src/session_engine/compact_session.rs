@@ -4,6 +4,9 @@
 use uh_types::session::{AgentMessage, FileEntry};
 
 use super::compaction::{estimate_context_tokens, find_cut_point, CutPointResult};
+// The bare `compaction_exec` binding serves the child summarization module
+// path literals; only the test-seam estimator references it now.
+#[cfg(test)]
 use super::compaction_exec;
 use super::compaction_exec::{
     build_summarization_request, build_turn_prefix_request, compaction_entry_for,
@@ -21,9 +24,13 @@ use crate::session::manager::SessionManager;
 // `super::compaction_utils::` path literals resolving unchanged.
 mod summarization;
 use summarization::{
-    estimate_summary_request_tokens, history_summary_completion_budget,
-    turn_prefix_summary_completion_budget,
+    history_summary_completion_budget, turn_prefix_summary_completion_budget,
 };
+// Re-exported for the test seam (`compact_session::tests` reaches it via
+// `use super::*`); production builds the request bodies once and estimates
+// from them with `required_summary_request_tokens`.
+#[cfg(test)]
+pub(crate) use summarization::estimate_summary_request_tokens;
 
 // The recent-state-anchor selection (the newest retained assistant text
 // the history summary anchors on, with its tail-truncation bound) moved to
@@ -240,7 +247,10 @@ pub async fn execute_compaction(
             "turnPrefixMessages": turn_prefix_messages.len(),
         }),
     );
-    let tokens_before = context_tokens(all_entries, session.get_leaf_id());
+    // Reuse the branch walk above: the tokens-before estimate reads the
+    // same root-to-leaf path, so it walks the branch slice instead of the
+    // whole file (which a rewind leaves with abandoned rows).
+    let tokens_before = context_tokens(&entries, leaf_id);
     super::compaction_trace::trace(
         "compact.tokens_before_computed",
         &serde_json::json!({ "tokensBefore": tokens_before }),
@@ -280,15 +290,30 @@ pub async fn execute_compaction(
     // resolution reads settings.json/models.json/auth storage (and a
     // `!command` secret key resolves a subprocess when configured), so it
     // runs on the blocking pool, never the async executor.
+    // Build each summarizer wire body ONCE: the auxiliary-model window
+    // estimate and the wire call below share the same request, so the
+    // conversation is serialized and the prompt formatted a single time
+    // per request instead of once per consumer. A split turn with no
+    // summarizable history issues no history request (the literal
+    // stand-in runs there).
+    let issues_history_call =
+        !history.is_empty() || !cut.is_split_turn || turn_prefix_messages.is_empty();
+    let history_request = issues_history_call.then(|| {
+        build_summarization_request(
+            &history,
+            options.custom_instructions,
+            previous_summary.as_deref(),
+            recent_state_anchor.as_deref(),
+            options.settings.reserve_tokens,
+        )
+    });
+    let turn_prefix_request = (!turn_prefix_messages.is_empty())
+        .then(|| build_turn_prefix_request(&turn_prefix_messages));
     let (model, api_key, summary_headers) = match options.auxiliary {
         Some(context) => {
-            let required = estimate_summary_request_tokens(
-                &history,
-                &turn_prefix_messages,
-                cut.is_split_turn,
-                previous_summary.as_deref(),
-                recent_state_anchor.as_deref(),
-                options.custom_instructions,
+            let required = summarization::required_summary_request_tokens(
+                history_request.as_deref(),
+                turn_prefix_request.as_deref(),
                 options.settings.reserve_tokens,
             );
             let join = {
@@ -332,14 +357,14 @@ pub async fn execute_compaction(
         }),
     );
     let history_call = async {
-        // The stand-in applies only inside the split arm (TS
-        // `messagesToSummarize.length > 0 ? generateSummary(...) : "No
-        // prior history."` — the arm runs when a turn prefix exists); a
-        // cut without a turn prefix makes the history call below.
-        if cut.is_split_turn && !turn_prefix_messages.is_empty() && history.is_empty() {
-            // The literal stand-in is the history slice the live block
-            // carries too (the flush below appends the split marker and
-            // the prefix behind it, exactly like the committed summary).
+        // A split turn whose kept cut leaves no summarizable history issues
+        // no history wire call (TS `messagesToSummarize.length > 0 ?
+        // generateSummary(...) : "No prior history."`): `history_request` is
+        // `None` exactly then, and the literal stand-in is the history slice
+        // the live block carries too (the flush below appends the split
+        // marker and the prefix behind it, exactly like the committed
+        // summary).
+        let Some(request) = history_request else {
             if let Some(sink) = options.summary_delta.as_ref() {
                 sink(NO_PRIOR_HISTORY);
             }
@@ -351,14 +376,7 @@ pub async fn execute_compaction(
                 summary: NO_PRIOR_HISTORY.to_string(),
                 usage: None,
             });
-        }
-        let request = build_summarization_request(
-            &history,
-            options.custom_instructions,
-            previous_summary.as_deref(),
-            recent_state_anchor.as_deref(),
-            options.settings.reserve_tokens,
-        );
+        };
         complete_summary_call(
             &model,
             api_key.clone(),
@@ -371,10 +389,12 @@ pub async fn execute_compaction(
         .await
     };
     let turn_prefix_call = async {
-        if !cut.is_split_turn || turn_prefix_messages.is_empty() {
+        // `turn_prefix_request` is `None` unless the cut carries a turn
+        // prefix (a non-split cut leaves the slice empty), so its absence is
+        // the no-prefix-call arm.
+        let Some(request) = turn_prefix_request else {
             return Ok::<Option<SummarySlice>, anyhow::Error>(None);
-        }
-        let request = build_turn_prefix_request(&turn_prefix_messages);
+        };
         let slice = complete_summary_call(
             &model,
             api_key.clone(),

@@ -50,9 +50,12 @@ const HEARTBEAT: Duration = Duration::from_secs(20);
 const LSOF_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The last `bash_activity("list")` answer: the panel is rescanned only when a
-/// kernel change invalidates it, never on every timer tick. The `lsof` answer
-/// travels with it, so the same set of process groups is never probed twice --
-/// that spawn is the 39-64 ms cost.
+/// kernel change invalidates it, or on the heartbeat, never on every timer tick.
+/// The `lsof` answer travels with it, so a tick that found no change and only
+/// re-read the list reuses the ports instead of spawning `lsof` again -- that
+/// spawn is the 39-64 ms cost. The heartbeat is the exception: a long-lived
+/// group can bind its port long after the first probe, so that rescan probes
+/// again.
 struct Listed {
     /// When the answer was read.
     at: Instant,
@@ -147,9 +150,13 @@ pub(super) async fn watch(
         // Only a real change invalidates the list: a tick that found none, with
         // no running command due for a refresh, reuses the cached rows and the
         // ports they carry.
+        let heartbeat = match &listed {
+            None => false,
+            Some(cache) => !cache.stale && !activity && now.duration_since(cache.at) >= HEARTBEAT,
+        };
         let rescan = match &listed {
             None => true,
-            Some(cache) => cache.stale || activity || now.duration_since(cache.at) >= HEARTBEAT,
+            Some(cache) => cache.stale || activity || heartbeat,
         };
         let commands: Vec<Value> = if rescan {
             let answer = mode.engine.bash_activity("list", None, 50).await.ok();
@@ -168,9 +175,11 @@ pub(super) async fn watch(
                 })
                 .unwrap_or_default();
             // `lsof` answers for the groups it was asked about: the same groups
-            // keep their answer, so an unchanged list spawns nothing.
+            // keep their answer, so an unchanged list spawns nothing -- except
+            // on the heartbeat, where a group that bound its port since the
+            // last probe is looked at again.
             let ports = match &listed {
-                Some(cache) if cache.probed.0 == groups => cache.probed.1.clone(),
+                Some(cache) if !heartbeat && cache.probed.0 == groups => cache.probed.1.clone(),
                 _ => listening_ports(&groups).await,
             };
             let rows = activity_rows(answer.as_ref(), &ports);
