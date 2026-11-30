@@ -24,17 +24,23 @@ pub(crate) async fn stream_assistant_response(
     emit: &AgentEventSink,
     stream_fn: Option<&StreamFn>,
 ) -> anyhow::Result<AssistantMessage> {
-    let mut partial_event: Option<Arc<crate::stream::AssistantMessageEvent>> = None;
     let mut added_partial = false;
+    let mut partial_snapshot: Option<Arc<AgentMessage>> = None;
 
     // The TS closure captures `partialMessage`/`addedPartial` by reference;
     // here the finish helper runs inline in the abort path below.
     macro_rules! finish_aborted_message {
         () => {{
-            let final_message = create_aborted_assistant_message(
-                config,
-                partial_event.as_deref().and_then(event_partial),
-            );
+            // Re-source the partial from the message snapshot the
+            // `MessageStart`/`MessageUpdate` events published, rather than
+            // duplicating it into the last delta event.
+            let partial = partial_snapshot.as_deref().and_then(|m| match m {
+                AgentMessage::Standard(crate::types::Message::Assistant(assistant)) => {
+                    Some(assistant)
+                }
+                _ => None,
+            });
+            let final_message = create_aborted_assistant_message(config, partial);
             if added_partial {
                 *context.messages.last_mut().unwrap() = AgentMessage::from(final_message.clone());
             } else {
@@ -60,8 +66,8 @@ pub(crate) async fn stream_assistant_response(
         signal,
         emit,
         stream_fn,
-        &mut partial_event,
         &mut added_partial,
+        &mut partial_snapshot,
     )
     .await;
 
@@ -86,8 +92,8 @@ async fn stream_assistant_response_inner(
     signal: Option<&AbortSignal>,
     emit: &AgentEventSink,
     stream_fn: Option<&StreamFn>,
-    partial_event: &mut Option<Arc<crate::stream::AssistantMessageEvent>>,
     added_partial: &mut bool,
+    partial_snapshot: &mut Option<Arc<AgentMessage>>,
 ) -> anyhow::Result<AssistantMessage> {
     crate::abort::throw_if_aborted_signal(signal)?;
 
@@ -173,32 +179,30 @@ async fn stream_assistant_response_inner(
 
         match event {
             crate::stream::AssistantMessageEvent::Start { partial } => {
-                let message = AgentMessage::from(partial.clone());
+                let message = AgentMessage::from(partial);
                 *added_partial = true;
                 context.messages.push(message.clone());
-                *partial_event = Some(Arc::new(crate::stream::AssistantMessageEvent::Start {
-                    partial,
-                }));
                 emit(AgentEvent::MessageStart { message }).await?;
             }
-            event if event.is_delta() => {
-                let mut event = event;
-                if let Some(partial) = event_partial_mut(&mut event) {
-                    // The stream handed us the event by value. Move its
-                    // accumulated partial into the snapshot listeners share;
-                    // the delta event keeps an identical copy (the wire
-                    // serializer reads it for `thinking_end`).
-                    let replacement = (*partial).clone();
-                    let original = std::mem::replace(partial, replacement);
-                    let message = Arc::new(AgentMessage::from(original));
-                    let event = Arc::new(event);
-                    *partial_event = Some(Arc::clone(&event));
-                    emit(AgentEvent::MessageUpdate {
-                        message,
-                        assistant_message_event: event,
-                    })
-                    .await?;
-                }
+            mut event if event.is_delta() => {
+                // The stream hands us the event by value with the accumulated
+                // partial inside. Move that partial into the snapshot the
+                // listeners share instead of cloning it per delta; the event
+                // keeps only the slim delta. The one consumer that reads a
+                // delta's `partial` (`thinking_end` on the wire) re-sources it
+                // from that snapshot, so no consumer sees a change.
+                let partial = std::mem::replace(
+                    event_partial_mut(&mut event).unwrap(),
+                    empty_partial(),
+                );
+                let message = Arc::new(AgentMessage::from(partial));
+                *partial_snapshot = Some(Arc::clone(&message));
+                let event = Arc::new(event);
+                emit(AgentEvent::MessageUpdate {
+                    message,
+                    assistant_message_event: event,
+                })
+                .await?;
             }
             ref event if event.terminal_message().is_some() => {
                 let mut final_message = event.terminal_message().unwrap().clone();
@@ -257,24 +261,29 @@ async fn stream_assistant_response_inner(
     Ok(final_message)
 }
 
-fn event_partial(event: &crate::stream::AssistantMessageEvent) -> Option<&AssistantMessage> {
-    match event {
-        crate::stream::AssistantMessageEvent::Start { partial }
-        | crate::stream::AssistantMessageEvent::TextStart { partial, .. }
-        | crate::stream::AssistantMessageEvent::TextDelta { partial, .. }
-        | crate::stream::AssistantMessageEvent::TextEnd { partial, .. }
-        | crate::stream::AssistantMessageEvent::ThinkingStart { partial, .. }
-        | crate::stream::AssistantMessageEvent::ThinkingDelta { partial, .. }
-        | crate::stream::AssistantMessageEvent::ThinkingEnd { partial, .. }
-        | crate::stream::AssistantMessageEvent::ToolCallStart { partial, .. }
-        | crate::stream::AssistantMessageEvent::ToolCallDelta { partial, .. }
-        | crate::stream::AssistantMessageEvent::ToolCallEnd { partial, .. } => Some(partial),
-        _ => None,
+/// The empty partial a moved-out delta leaves behind: the loop reads the
+/// accumulated message from the event only to move it into the snapshot, so
+/// the field's value after the move is never observed.
+fn empty_partial() -> AssistantMessage {
+    AssistantMessage {
+        content: Vec::new(),
+        api: String::new(),
+        provider: String::new(),
+        model: String::new(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: crate::types::Usage::zero(),
+        stop_reason: crate::types::StopReason::Stop,
+        stop_reason_raw: None,
+        error_message: None,
+        timestamp: 0,
     }
 }
 
-/// Mutable twin of [`event_partial`], used to move an owned delta's partial
-/// into the shared `AgentMessage` snapshot.
+/// Mutable accessor to a delta's partial, used to move an owned delta's
+/// accumulated partial into the shared `AgentMessage` snapshot instead of
+/// cloning it per delta.
 fn event_partial_mut(
     event: &mut crate::stream::AssistantMessageEvent,
 ) -> Option<&mut AssistantMessage> {

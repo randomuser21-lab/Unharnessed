@@ -21,8 +21,8 @@ pub struct ToolUsageLog {
     /// line. `None` until the first successful open; a failed open is not
     /// cached, so a later record can retry.
     file: Mutex<Option<Arc<File>>>,
-    /// Serializes the blocking writes of this process. Held only inside the
-    /// blocking task (see `record`), never across an await.
+    /// Serializes the writes of this process so concurrent callers append in
+    /// call order. Held only for the duration of the inline write in `record`.
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -55,33 +55,24 @@ impl ToolUsageLog {
         };
         let mut buf = line;
         buf.push('\n');
-        // One record = one atomic append. A single `write_all` of line + newline
-        // under an exclusive OS file lock keeps a second process from
-        // interleaving its own record between two writes. The in-process
+        // Write inline, in call order, so concurrent callers can't acquire the
+        // pool lock out of order and a dropped task can't lose a line at
+        // shutdown. One record = one atomic append: a single `write_all` of
+        // line + newline under an exclusive OS file lock keeps a second process
+        // from interleaving its own record between two writes. The in-process
         // `write_lock` only serializes threads of this process, so the OS lock
         // is still required for the many-agents case.
-        let write_lock = Arc::clone(&self.write_lock);
-        let write = move || {
-            let Ok(_guard) = write_lock.lock() else {
-                return;
-            };
-            if file.lock().is_err() {
-                return;
-            }
-            let mut handle = &*file;
-            let written = handle.write_all(buf.as_bytes());
-            let _ = file.unlock();
-            if let Err(error) = written {
-                tracing::warn!(?error, "could not append tool usage log entry");
-            }
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
         };
-        // Move the blocking write off the async worker when a runtime is
-        // available; fall back to an inline write (e.g. in unit tests) when it
-        // is not.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            std::mem::drop(handle.spawn_blocking(write));
-        } else {
-            write();
+        if file.lock().is_err() {
+            return;
+        }
+        let mut handle = &*file;
+        let written = handle.write_all(buf.as_bytes());
+        let _ = file.unlock();
+        if let Err(error) = written {
+            tracing::warn!(?error, "could not append tool usage log entry");
         }
     }
 

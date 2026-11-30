@@ -499,7 +499,6 @@ async fn watch_models(
         let forced = tokio::select! {
             _ = hourly.tick() => std::mem::take(&mut startup),
             () = auth_changes.notified() => {
-                in_process_config::refresh_after_auth_change(&state, &mode).await;
                 true
             }
         };

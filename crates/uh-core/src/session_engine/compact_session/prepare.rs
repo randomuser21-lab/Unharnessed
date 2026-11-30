@@ -3,9 +3,18 @@
 //! resolution, and the session-cut test seam.
 use super::recent_state_anchor::extract_recent_state_anchor;
 use super::{
-    context_tokens, find_cut_point, message_from_entry, AgentMessage, CutPointResult, FileEntry,
-    SessionManager,
+    context_tokens, find_cut_point, CutPointResult, FileEntry, SessionManager,
 };
+
+/// Whether an entry becomes summarizer input: `message_from_entry` yields a
+/// message for exactly the message and custom-message rows, so the
+/// emptiness guard reads the entry kind without cloning the body.
+fn entry_is_summarizer_input(entry: &FileEntry) -> bool {
+    matches!(
+        entry,
+        FileEntry::Message { .. } | FileEntry::CustomMessage { .. }
+    )
+}
 
 /// Why a compaction cannot prepare (TS `prepareCompaction` returning
 /// `undefined`).
@@ -111,14 +120,6 @@ pub fn prepare_compaction(
     } else {
         cut.first_kept_entry_index
     };
-    let messages: Vec<AgentMessage> = entries[boundary_start..history_end]
-        .iter()
-        .filter_map(message_from_entry)
-        .collect();
-    let turn_prefix_messages: Vec<AgentMessage> = entries[history_end..cut.first_kept_entry_index]
-        .iter()
-        .filter_map(message_from_entry)
-        .collect();
     // The recency anchor (TS #2385): the summarizer sees only messages
     // before the cut, so its summary would describe pre-tail state. The
     // newest retained assistant text is the state the next turn actually
@@ -127,8 +128,18 @@ pub fn prepare_compaction(
         extract_recent_state_anchor(entries, cut.first_kept_entry_index, entries.len());
 
     // Avoid a compaction that would summarize no history (TS prepareCompaction
-    // — a prior summary alone is enough to run: the update merges it).
-    if messages.is_empty() && turn_prefix_messages.is_empty() && previous_summary.is_none() {
+    // — a prior summary alone is enough to run: the update merges it). The
+    // would-be history and turn-prefix slices are not materialised here —
+    // execute_compaction builds them once — so the emptiness guard reads the
+    // entry kinds directly (`message_from_entry` yields a message for exactly
+    // these two).
+    let has_history = entries[boundary_start..history_end]
+        .iter()
+        .any(entry_is_summarizer_input);
+    let has_turn_prefix = entries[history_end..cut.first_kept_entry_index]
+        .iter()
+        .any(entry_is_summarizer_input);
+    if !has_history && !has_turn_prefix && previous_summary.is_none() {
         return Err(CompactSkip::TooShort);
     }
     Ok(CompactionPreparation {

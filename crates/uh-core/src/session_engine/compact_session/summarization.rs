@@ -32,18 +32,56 @@ pub(crate) fn summarizer_request_tokens(request: &[AgentMessage]) -> u64 {
 }
 
 /// Estimate the context window the compaction's summary calls need (TS
+/// #2411's `estimateSummaryRequestTokens`) from the request bodies the run
+/// will actually issue: the shared system prompt, the chars/4 body
+/// estimate, and each call's completion budget — the largest slice wins,
+/// because routing must fit every request the compaction will issue. The
+/// bodies are passed in already built (the wire calls build each one once
+/// and share it here), so the conversation is serialized and the prompt
+/// formatted a single time per request instead of once per consumer. A
+/// `None` body is a call the run skips (the no-history split arm).
+pub(crate) fn required_summary_request_tokens(
+    history_request: Option<&[AgentMessage]>,
+    turn_prefix_request: Option<&[AgentMessage]>,
+    reserve_tokens: u64,
+) -> u64 {
+    let system_prompt_tokens = (super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT
+        .chars()
+        .count() as u64)
+        .div_ceil(4);
+    let mut required = 0u64;
+    if let Some(request) = history_request {
+        required = required.max(
+            system_prompt_tokens
+                + summarizer_request_tokens(request)
+                + history_summary_completion_budget(reserve_tokens),
+        );
+    }
+    // A split turn's prefix summary is a separate request with its own
+    // body and a smaller completion budget, so it can exceed the history
+    // slice.
+    if let Some(request) = turn_prefix_request {
+        required = required.max(
+            system_prompt_tokens
+                + summarizer_request_tokens(request)
+                + turn_prefix_summary_completion_budget(reserve_tokens),
+        );
+    }
+    required
+}
+
+/// Estimate the context window the compaction's summary calls need (TS
 /// #2411's `estimateSummaryRequestTokens`): the exact request bodies
 /// through the same builders as the wire calls
-/// ([`build_summarization_request`], [`build_turn_prefix_request`]), the
-/// chars/4 heuristic, the shared system prompt, and each call's
-/// completion budget — the largest slice wins, because routing must fit
-/// every request the compaction will issue. `history` and `turn_prefix`
-/// are the messages the run will summarize (see [`execute_compaction`]).
-/// `recent_state_anchor` mirrors the anchor block the history wire request
-/// always carries when the kept tail has assistant text (TS follow-up
-/// 771611b14): an estimate without it would accept an auxiliary model
-/// whose window fits the underestimate while the real request goes
-/// over-limit.
+/// ([`build_summarization_request`], [`build_turn_prefix_request`]), then
+/// [`required_summary_request_tokens`] over them. `history` and
+/// `turn_prefix` are the messages the run will summarize (see
+/// [`execute_compaction`]). `recent_state_anchor` mirrors the anchor block
+/// the history wire request always carries when the kept tail has assistant
+/// text (TS follow-up 771611b14): an estimate without it would accept an
+/// auxiliary model whose window fits the underestimate while the real
+/// request goes over-limit.
+#[cfg(test)]
 pub fn estimate_summary_request_tokens(
     history: &[AgentMessage],
     turn_prefix: &[AgentMessage],
@@ -53,39 +91,24 @@ pub fn estimate_summary_request_tokens(
     custom_instructions: Option<&str>,
     reserve_tokens: u64,
 ) -> u64 {
-    let system_prompt_tokens = (super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT
-        .chars()
-        .count() as u64)
-        .div_ceil(4);
-    let mut required = 0u64;
     // The history slice runs for every compaction except a split turn
     // whose kept cut leaves no history ("No prior history." is a literal
     // stand-in, no wire call).
     let issues_history_call = !history.is_empty() || !is_split_turn || turn_prefix.is_empty();
-    if issues_history_call {
-        let request = super::compaction_exec::build_summarization_request(
+    let history_request = issues_history_call.then(|| {
+        super::compaction_exec::build_summarization_request(
             history,
             custom_instructions,
             previous_summary,
             recent_state_anchor,
             reserve_tokens,
-        );
-        required = required.max(
-            system_prompt_tokens
-                + summarizer_request_tokens(&request)
-                + history_summary_completion_budget(reserve_tokens),
-        );
-    }
-    // A split turn's prefix summary is a separate request with its own
-    // body and a smaller completion budget, so it can exceed the history
-    // slice.
-    if !turn_prefix.is_empty() {
-        let request = super::compaction_exec::build_turn_prefix_request(turn_prefix);
-        required = required.max(
-            system_prompt_tokens
-                + summarizer_request_tokens(&request)
-                + turn_prefix_summary_completion_budget(reserve_tokens),
-        );
-    }
-    required
+        )
+    });
+    let turn_prefix_request = (!turn_prefix.is_empty())
+        .then(|| super::compaction_exec::build_turn_prefix_request(turn_prefix));
+    required_summary_request_tokens(
+        history_request.as_deref(),
+        turn_prefix_request.as_deref(),
+        reserve_tokens,
+    )
 }

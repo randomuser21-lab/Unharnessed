@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use super::config_options::{
     acp_model_registry, config_options_value, fast_mode_option, model_value,
-    publish_config_options, session_config_options, ModelOptionsCache, PickerModel,
+    publish_config_options, session_config_options, ModelOptionsCache, PickerModel, RefreshKey,
     SessionConfigOption, FAST_MODE,
 };
 use super::jsonrpc;
@@ -183,7 +183,7 @@ async fn apply_in_process_config(
     mode: &AcpModeState,
     config_id: &str,
     value: &Value,
-) -> Result<Vec<SessionConfigOption>, ConfigOptionError> {
+) -> Result<Arc<[SessionConfigOption]>, ConfigOptionError> {
     if config_id == FAST_MODE {
         let enabled = value
             .as_bool()
@@ -560,7 +560,7 @@ async fn refresh_in_process_config(
     session: &Arc<AcpSession>,
     config: &Arc<InProcessConfig>,
     mode: &AcpModeState,
-) -> Vec<SessionConfigOption> {
+) -> Arc<[SessionConfigOption]> {
     let tracked = mode.current_model().await;
     let (agent_model, level) = session.agent().model_and_thinking_level().await;
     let thinking_level = uh_core::session_engine::provider_adapter::model_thinking_level(level)
@@ -572,6 +572,9 @@ async fn refresh_in_process_config(
     // tracked slot) supplies the map when the agent's view matches.
     let models = config.models.lock().await;
     let live_model = PickerModel::from_agent_model(&agent_model);
+    // The full registry model behind the live identity (the discovered list
+    // or the tracked slot): it supplies the supported levels and the
+    // `fast_mode` capability, so it is resolved before the early-out key.
     let full_model = models
         .iter()
         .find(|model| model.provider == live_model.provider && model.id == live_model.id)
@@ -582,6 +585,16 @@ async fn refresh_in_process_config(
                 .filter(|model| model.provider == live_model.provider && model.id == live_model.id)
                 .cloned()
         });
+    let fast = fast_mode(full_model.as_ref(), mode).await;
+    // The no-change early-out (TS `refreshConfig`'s gate): an unchanged
+    // turn (the `AgentEnd` common case) keeps the last published options —
+    // no rebuild of the ~1334-element set, no deep clone, no compare. The
+    // key covers every input the rendered options observe (see
+    // [`RefreshKey`]).
+    let key = RefreshKey::new(&live_model, &thinking_level, &models, fast.as_ref());
+    if let Some(options) = config.model_options.lock().await.memoized(&key) {
+        return options;
+    }
     let levels = match full_model.as_ref() {
         Some(model) => supported_levels(Some(model)),
         // No registry entry: the agent model's reasoning flag alone decides
@@ -606,10 +619,16 @@ async fn refresh_in_process_config(
         &mut *config.model_options.lock().await,
     );
     drop(models);
-    if let Some(fast) = fast_mode(full_model.as_ref(), mode).await {
+    if let Some(fast) = fast {
         options.push(fast);
     }
-    publish_config_options(session.producer(), &config.published, options.clone()).await;
+    let options: Arc<[SessionConfigOption]> = Arc::from(options);
+    publish_config_options(session.producer(), &config.published, &options).await;
+    config
+        .model_options
+        .lock()
+        .await
+        .record(key, Arc::clone(&options));
     options
 }
 

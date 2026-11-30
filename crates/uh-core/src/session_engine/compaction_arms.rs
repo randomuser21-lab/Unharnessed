@@ -31,13 +31,19 @@ impl AgentSession {
     /// combined input+output ceiling, whichever comes first). Usage
     /// from before the latest compaction never re-triggers.
     pub async fn auto_compaction_due(&self, model: &uh_types::ai::Model) -> bool {
-        let state = self.agent.state().await;
-        threshold_due(
-            &state.messages,
-            model,
-            state.thinking_level,
-            &self.compaction_settings(),
-        )
+        // Read the live loop context under its own state lock instead of the
+        // `state()` snapshot, which deep-clones the whole transcript (and the
+        // tools, prompt and streaming row) for a read-only threshold check.
+        // The thinking level is read without cloning the transcript too.
+        let thinking_level = self.agent.thinking_level().await;
+        let settings = self.compaction_settings();
+        let mut due = false;
+        self.agent
+            .mutate_messages(|messages| {
+                due = threshold_due(messages.as_slice(), model, thinking_level, &settings);
+            })
+            .await;
+        due
     }
 
     /// Record the full model the loop now runs (engine build and every
@@ -139,12 +145,15 @@ impl AgentSession {
                 )
             })
             .filter(|threshold| *threshold > 0);
-        let (cache_reusable, cache_reused, cache_saved) = session.branch_cache();
+        // One branch walk feeds both folds: `branch_usage_totals` returns the
+        // cost and the cache reuse over a single pass, instead of the two
+        // walks `branch_cost` + `branch_cache` each did.
+        let (cost, (cache_reusable, cache_reused, cache_saved)) = session.branch_usage_totals();
         compaction::SessionUsage {
             tokens: compaction::measured_context_tokens(&context.messages),
             context_window: model.context_window,
             compact_at,
-            cost: session.branch_cost(),
+            cost,
             cache_reusable,
             cache_reused,
             cache_saved,

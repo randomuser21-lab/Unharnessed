@@ -13,6 +13,7 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -559,25 +560,34 @@ fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn append_bounded(path: &std::path::Path, bytes: &[u8]) -> bool {
-    let file_len = std::fs::metadata(path).map_or(0, |m| m.len());
-    let session_used = path
-        .parent()
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .map_or(0, |entries| {
-            entries.filter_map(Result::ok).fold(0u64, |total, entry| {
-                total + std::fs::metadata(entry.path()).map_or(0, |m| m.len())
-            })
-        });
-    if file_len + bytes.len() as u64 > MAX_OUTPUT_FILE_BYTES
-        || session_used + bytes.len() as u64 > MAX_OUTPUT_SESSION_BYTES
-    {
+fn append_bounded(
+    path: &std::path::Path,
+    bytes: &[u8],
+    file_len: &AtomicU64,
+    session_used: &AtomicU64,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    // The per-file length and the running session total are cached by the
+    // caller (a fresh output file starts at zero; the session counter is
+    // seeded once from the existing files), so the caps are enforced without
+    // an O(files) `read_dir` + `metadata` storm on every streamed chunk.
+    let len = bytes.len() as u64;
+    let new_file = file_len.fetch_add(len, Ordering::Relaxed) + len;
+    let new_session = session_used.fetch_add(len, Ordering::Relaxed) + len;
+    if new_file > MAX_OUTPUT_FILE_BYTES || new_session > MAX_OUTPUT_SESSION_BYTES {
+        file_len.fetch_sub(len, Ordering::Relaxed);
+        session_used.fetch_sub(len, Ordering::Relaxed);
         return false;
     }
-    match private_file(path) {
-        Ok(mut file) => file.write_all(bytes).is_ok(),
-        Err(_) => false,
+    let written = private_file(path).is_ok_and(|mut file| file.write_all(bytes).is_ok());
+    if written {
+        return true;
     }
+    // The write failed (or the file could not be opened): undo the reservation
+    // so the cached totals keep matching the bytes that actually landed on disk.
+    file_len.fetch_sub(len, Ordering::Relaxed);
+    session_used.fetch_sub(len, Ordering::Relaxed);
+    false
 }
 
 /// Append a cell's final flush (trailing result and traceback) to its output
@@ -920,7 +930,6 @@ async fn execute_isolated_batch(
     options: &IpythonToolOptions,
     unique_cells: Vec<(usize, String)>,
     duplicates: Vec<(usize, usize)>,
-    background: bool,
     wait_handles: Vec<String>,
     signal: Option<crate::tools::tool_definition::AbortSignal>,
     on_update: Option<OnUpdate>,
@@ -987,380 +996,245 @@ async fn execute_isolated_batch(
         cells.push((execution_index, source_index, code, dir));
     }
 
-    if background {
-        let base = std::env::temp_dir().join("unharnessed-ipython");
-        let session_dir = base.join(&options.session_id);
-        let output_root = session_dir.join("ipython-output");
-        if let Err(error) = crate::platform::perms::create_dir_all_private(&output_root) {
-            return Err(anyhow::anyhow!("cannot create output dir: {error}"));
+    let base = std::env::temp_dir().join("unharnessed-ipython");
+    let session_dir = base.join(&options.session_id);
+    let output_root = session_dir.join("ipython-output");
+    if let Err(error) = crate::platform::perms::create_dir_all_private(&output_root) {
+        return Err(anyhow::anyhow!("cannot create output dir: {error}"));
+    }
+    // `create_dir_all` leaves pre-existing parents at the umask mode,
+    // which exposed session UUIDs to other users. Tighten every level
+    // (not just the leaf) to owner-only, including dirs created earlier.
+    #[cfg(unix)]
+    for dir in [&base, &session_dir, &output_root] {
+        if let Err(error) = crate::platform::perms::restrict_dir(dir) {
+            return Err(anyhow::anyhow!("cannot restrict output dir: {error}"));
         }
-        // `create_dir_all` leaves pre-existing parents at the umask mode,
-        // which exposed session UUIDs to other users. Tighten every level
-        // (not just the leaf) to owner-only, including dirs created earlier.
-        #[cfg(unix)]
-        for dir in [&base, &session_dir, &output_root] {
-            if let Err(error) = crate::platform::perms::restrict_dir(dir) {
-                return Err(anyhow::anyhow!("cannot restrict output dir: {error}"));
+    }
+    // Seed the session-wide output byte counter once from any files a previous
+    // batch left in this session's output dir; per-chunk appends then bump this
+    // running total instead of re-scanning the whole directory every chunk.
+    let session_used = Arc::new(AtomicU64::new(
+        std::fs::read_dir(&output_root).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| std::fs::metadata(entry.path()).map_or(0, |m| m.len()))
+                .sum()
+        }),
+    ));
+    let semaphore = Arc::clone(&options.jobs.semaphore);
+    let total_sources = cells.len() + duplicates.len();
+    let mut ack_lines: HashMap<usize, String> = HashMap::new();
+    for (execution_index, source_index, code, dir) in cells {
+        let jobs = Arc::clone(&options.jobs);
+        let handle = options.jobs.next_handle();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let output_path =
+            output_root.join(format!("bg-{}.out", handle.trim_start_matches("bg:")));
+        let provisioner = options.provisioner.spawn_child(
+            format!("{}-bg-{}", options.session_id, execution_index),
+            dir,
+        );
+        let child_session = options.session_id.clone();
+        options.jobs.register(
+            &handle,
+            execution_index,
+            cancel.clone(),
+            Arc::clone(&provisioner),
+            Some(output_path.clone()),
+        );
+        let line = if wait_handles.is_empty() {
+            format!("[{handle}] started")
+        } else {
+            format!("[{handle}] queued (waiting on {})", wait_handles.join(", "))
+        };
+        ack_lines.insert(source_index, line);
+
+        let stream_path = output_path.clone();
+        // A fresh output file starts at zero bytes; the session counter is
+        // shared across every cell's stream so the session cap still holds.
+        let file_len = AtomicU64::new(0);
+        let session_used = Arc::clone(&session_used);
+        let stream = Arc::new(move |update: ToolUpdate| {
+            // Startup/progress notes are not cell output: only `ok`
+            // updates carry stdout/stderr chunks worth persisting.
+            let is_output = update
+                .details
+                .as_ref()
+                .and_then(|details| details.get("status"))
+                .and_then(Value::as_str)
+                == Some("ok");
+            if !is_output {
+                return;
             }
-        }
-        let semaphore = Arc::clone(&options.jobs.semaphore);
-        let total_sources = cells.len() + duplicates.len();
-        let mut ack_lines: HashMap<usize, String> = HashMap::new();
-        for (execution_index, source_index, code, dir) in cells {
-            let jobs = Arc::clone(&options.jobs);
-            let handle = options.jobs.next_handle();
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let output_path =
-                output_root.join(format!("bg-{}.out", handle.trim_start_matches("bg:")));
-            let provisioner = options.provisioner.spawn_child(
-                format!("{}-bg-{}", options.session_id, execution_index),
-                dir,
-            );
-            let child_session = options.session_id.clone();
-            options.jobs.register(
-                &handle,
-                execution_index,
-                cancel.clone(),
-                Arc::clone(&provisioner),
-                Some(output_path.clone()),
-            );
-            let line = if wait_handles.is_empty() {
-                format!("[{handle}] started")
-            } else {
-                format!("[{handle}] queued (waiting on {})", wait_handles.join(", "))
-            };
-            ack_lines.insert(source_index, line);
+            let mut text = String::new();
+            for block in &update.content {
+                if let ToolContentBlock::Text { text: chunk } = block {
+                    text.push_str(chunk);
+                }
+            }
+            if !text.is_empty() {
+                let _ = append_bounded(&stream_path, text.as_bytes(), &file_len, &session_used);
+            }
+        }) as OnUpdate;
 
-            let stream_path = output_path.clone();
-            let stream = Arc::new(move |update: ToolUpdate| {
-                // Startup/progress notes are not cell output: only `ok`
-                // updates carry stdout/stderr chunks worth persisting.
-                let is_output = update
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.get("status"))
-                    .and_then(Value::as_str)
-                    == Some("ok");
-                if !is_output {
-                    return;
-                }
-                let mut text = String::new();
-                for block in &update.content {
-                    if let ToolContentBlock::Text { text: chunk } = block {
-                        text.push_str(chunk);
-                    }
-                }
-                if !text.is_empty() {
-                    let _ = append_bounded(&stream_path, text.as_bytes());
-                }
-            }) as OnUpdate;
-
-            let jobs_task = Arc::clone(&jobs);
-            let handle_task = handle.clone();
-            let temp = Arc::clone(&temp);
-            let semaphore = Arc::clone(&semaphore);
-            let on_update = on_update.clone();
-            let output_path_for_task = output_path.clone();
-            let task = tokio::spawn(async move {
-                // The barrier was consumed once by the caller before the
-                // tasks were spawned; waiting again here would mark the
-                // handles `consumed` for every task after the first.
-                let Ok(permit) = semaphore.acquire_owned().await else {
-                    jobs_task.mark_lost(&handle_task, "cell semaphore closed".to_string());
-                    jobs_task.reap(&handle_task).await;
-                    drop(temp);
-                    return;
-                };
-                jobs_task.mark_running(&handle_task);
-                if let Some(update) = &on_update {
-                    update(ToolUpdate {
-                        content: vec![ToolContentBlock::text(format!("[{handle_task}] started"))],
-                        details: Some(json!({ "status": "running" })),
-                    });
-                }
-                let child_options = IpythonToolOptions {
-                    provisioner,
-                    ui: None,
-                    jobs: Arc::clone(&jobs_task),
-                    session_id: child_session,
-                };
-                let started = Instant::now();
-                let result = tokio::select! {
-                    () = cancel.cancelled() => Err(anyhow::anyhow!("aborted by session teardown")),
-                    result = execute_ipython(
-                        &child_options,
-                        &code,
-                        Some(cancel.clone()),
-                        Some(stream),
-                    ) => result,
-                };
-                let duration_ms = started.elapsed().as_millis() as u64;
-                let (state, summary) = match result {
-                    Ok(result) => {
-                        let text = result
-                            .content
-                            .iter()
-                            .filter_map(|block| match block {
-                                ToolContentBlock::Text { text } => Some(text.clone()),
-                                ToolContentBlock::Image { .. } => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        // Streaming persisted stdout/stderr chunks already.
-                        // The trailing expression and the traceback never
-                        // ride that channel, so append them even when the
-                        // file is non-empty — otherwise a cell that prints
-                        // and then fails loses its traceback.
-                        let details = result.details.clone().unwrap_or_default();
-                        let mut final_text = String::new();
-                        if std::fs::metadata(&output_path_for_task).map_or(0, |m| m.len()) == 0 {
-                            final_text.push_str(&text);
-                        } else {
-                            if let Some(value) = details.get("result").and_then(Value::as_str) {
-                                final_text.push_str(value);
-                                final_text.push('\n');
-                            }
-                            if let Some(traceback) = details
-                                .get("error")
-                                .and_then(|error| error.get("traceback"))
-                                .and_then(Value::as_array)
-                            {
-                                for line in traceback.iter().filter_map(Value::as_str) {
-                                    final_text.push_str(line);
-                                    final_text.push('\n');
-                                }
-                            }
-                            if let Some(background) =
-                                details.get("backgroundOutput").and_then(Value::as_str)
-                            {
-                                final_text.push_str(background);
-                                if !background.ends_with('\n') {
-                                    final_text.push('\n');
-                                }
-                            }
-                        }
-                        // The streamed stdout may already have filled the
-                        // per-file cap; the final flush (trailing result and
-                        // traceback) must still land so a failing cell's
-                        // traceback is not dropped.
-                        append_final(&output_path_for_task, final_text.as_bytes());
-                        let full = std::fs::read_to_string(&output_path_for_task)
-                            .unwrap_or_else(|_| text.clone());
-                        let (head, omitted) = truncate_utf8(&full, 8 * 1024);
-                        let mut summary = head.to_string();
-                        if omitted > 0 {
-                            let _ = write!(
-                                summary,
-                                "\n[truncated — {omitted} bytes omitted; captured output (the kernel caps streams at 64 KiB): {}]\nRead it with your ipython tool: print(open('{}', encoding='utf-8').read())",
-                                output_path_for_task.display(),
-                                output_path_for_task.display(),
-                            );
-                        }
-                        let state = if result.is_error {
-                            JobState::Error
-                        } else {
-                            JobState::Ok
-                        };
-                        (state, summary)
-                    }
-                    Err(error) => {
-                        let state = if cancel.is_cancelled() {
-                            JobState::Aborted
-                        } else {
-                            JobState::Error
-                        };
-                        (state, format!("{error:#}"))
-                    }
-                };
-                jobs_task.finish(
-                    &handle_task,
-                    JobOutcome {
-                        state,
-                        summary,
-                        output_path: Some(output_path_for_task.clone()),
-                        duration_ms,
-                    },
-                );
-                drop(permit);
-                // The job is settled: reap its child kernel and detach the
-                // task handle instead of keeping the process resident until
-                // session teardown.
+        let jobs_task = Arc::clone(&jobs);
+        let handle_task = handle.clone();
+        let temp = Arc::clone(&temp);
+        let semaphore = Arc::clone(&semaphore);
+        let on_update = on_update.clone();
+        let output_path_for_task = output_path.clone();
+        let task = tokio::spawn(async move {
+            // The barrier was consumed once by the caller before the
+            // tasks were spawned; waiting again here would mark the
+            // handles `consumed` for every task after the first.
+            let Ok(permit) = semaphore.acquire_owned().await else {
+                jobs_task.mark_lost(&handle_task, "cell semaphore closed".to_string());
                 jobs_task.reap(&handle_task).await;
                 drop(temp);
-            });
-            options.jobs.set_task(&handle, task);
-        }
-        let mut text = wait_for_prefix(&waited);
-        for (source_index, first) in duplicates {
-            ack_lines.insert(
-                source_index,
-                format!(
-                    "[{source_index}] status=skipped (doublon de [{first}], ignoré — effets de bord non rejoués)"
-                ),
-            );
-        }
-        for index in 1..=total_sources {
-            if let Some(line) = ack_lines.remove(&index) {
-                text = if text.is_empty() {
-                    line
-                } else {
-                    format!("{text}\n{line}")
-                };
+                return;
+            };
+            jobs_task.mark_running(&handle_task);
+            if let Some(update) = &on_update {
+                update(ToolUpdate {
+                    content: vec![ToolContentBlock::text(format!("[{handle_task}] started"))],
+                    details: Some(json!({ "status": "running" })),
+                });
             }
-        }
-        return Ok(ToolExecutionResult {
-            content: vec![ToolContentBlock::text(text)],
-            details: Some(json!({ "status": "ok" })),
-            is_error: false,
-        });
-    }
-
-    // Synchronous isolated batch: one task per cell, results in input order.
-    let semaphore = Arc::clone(&options.jobs.semaphore);
-    let mut tasks = Vec::new();
-    for (execution_index, source_index, code, dir) in cells {
-        let provisioner = options
-            .provisioner
-            .spawn_child(format!("{}-{}", options.session_id, execution_index), dir);
-        let child_options = IpythonToolOptions {
-            provisioner,
-            ui: None,
-            jobs: Arc::clone(&options.jobs),
-            session_id: options.session_id.clone(),
-        };
-        let semaphore = Arc::clone(&semaphore);
-        let signal = signal.clone();
-        let on_update = on_update.clone();
-        tasks.push(tokio::spawn(async move {
-            let _permit = semaphore.acquire_owned().await?;
-            let prefixed = on_update.map(|update| {
-                let index = execution_index + 1;
-                Arc::new(move |mut tool_update: ToolUpdate| {
-                    if let Some(ToolContentBlock::Text { text }) = tool_update.content.first_mut() {
-                        *text = format!("[{index}] {text}");
+            let child_options = IpythonToolOptions {
+                provisioner,
+                ui: None,
+                jobs: Arc::clone(&jobs_task),
+                session_id: child_session,
+            };
+            let started = Instant::now();
+            let result = tokio::select! {
+                () = cancel.cancelled() => Err(anyhow::anyhow!("aborted by session teardown")),
+                result = execute_ipython(
+                    &child_options,
+                    &code,
+                    Some(cancel.clone()),
+                    Some(stream),
+                ) => result,
+            };
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let (state, summary) = match result {
+                Ok(result) => {
+                    let text = result
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ToolContentBlock::Text { text } => Some(text.clone()),
+                            ToolContentBlock::Image { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    // Streaming persisted stdout/stderr chunks already.
+                    // The trailing expression and the traceback never
+                    // ride that channel, so append them even when the
+                    // file is non-empty — otherwise a cell that prints
+                    // and then fails loses its traceback.
+                    let details = result.details.clone().unwrap_or_default();
+                    let mut final_text = String::new();
+                    if std::fs::metadata(&output_path_for_task).map_or(0, |m| m.len()) == 0 {
+                        final_text.push_str(&text);
+                    } else {
+                        if let Some(value) = details.get("result").and_then(Value::as_str) {
+                            final_text.push_str(value);
+                            final_text.push('\n');
+                        }
+                        if let Some(traceback) = details
+                            .get("error")
+                            .and_then(|error| error.get("traceback"))
+                            .and_then(Value::as_array)
+                        {
+                            for line in traceback.iter().filter_map(Value::as_str) {
+                                final_text.push_str(line);
+                                final_text.push('\n');
+                            }
+                        }
+                        if let Some(background) =
+                            details.get("backgroundOutput").and_then(Value::as_str)
+                        {
+                            final_text.push_str(background);
+                            if !background.ends_with('\n') {
+                                final_text.push('\n');
+                            }
+                        }
                     }
-                    update(tool_update);
-                }) as OnUpdate
-            });
-            let result = execute_ipython(&child_options, &code, signal, prefixed).await;
-            Ok::<(usize, usize, ToolExecutionResult), anyhow::Error>((
-                execution_index,
-                source_index,
-                result?,
-            ))
-        }));
+                    // The streamed stdout may already have filled the
+                    // per-file cap; the final flush (trailing result and
+                    // traceback) must still land so a failing cell's
+                    // traceback is not dropped.
+                    append_final(&output_path_for_task, final_text.as_bytes());
+                    let full = std::fs::read_to_string(&output_path_for_task)
+                        .unwrap_or_else(|_| text.clone());
+                    let (head, omitted) = truncate_utf8(&full, 8 * 1024);
+                    let mut summary = head.to_string();
+                    if omitted > 0 {
+                        let _ = write!(
+                            summary,
+                            "\n[truncated — {omitted} bytes omitted; captured output (the kernel caps streams at 64 KiB): {}]\nRead it with your ipython tool: print(open('{}', encoding='utf-8').read())",
+                            output_path_for_task.display(),
+                            output_path_for_task.display(),
+                        );
+                    }
+                    let state = if result.is_error {
+                        JobState::Error
+                    } else {
+                        JobState::Ok
+                    };
+                    (state, summary)
+                }
+                Err(error) => {
+                    let state = if cancel.is_cancelled() {
+                        JobState::Aborted
+                    } else {
+                        JobState::Error
+                    };
+                    (state, format!("{error:#}"))
+                }
+            };
+            jobs_task.finish(
+                &handle_task,
+                JobOutcome {
+                    state,
+                    summary,
+                    output_path: Some(output_path_for_task.clone()),
+                    duration_ms,
+                },
+            );
+            drop(permit);
+            // The job is settled: reap its child kernel and detach the
+            // task handle instead of keeping the process resident until
+            // session teardown.
+            jobs_task.reap(&handle_task).await;
+            drop(temp);
+        });
+        options.jobs.set_task(&handle, task);
     }
-
-    let mut ordered: Vec<Option<(usize, ToolExecutionResult)>> = vec![None; tasks.len()];
-    let mut any_error = false;
-    for task in tasks {
-        let (execution_index, source_index, result) = task
-            .await
-            .map_err(|error| anyhow::anyhow!("parallel cell task failed: {error}"))??;
-        any_error |= result.is_error;
-        ordered[execution_index] = Some((source_index, result));
-    }
-
     let mut text = wait_for_prefix(&waited);
-    let total_sources = ordered.len() + duplicates.len();
-    let mut by_source: HashMap<usize, (Vec<ToolContentBlock>, Value, bool)> = HashMap::new();
-
-    for (execution_index, entry) in ordered.into_iter().enumerate() {
-        let (source_index, result) =
-            entry.ok_or_else(|| anyhow::anyhow!("missing parallel cell result"))?;
-        let details = result.details.clone().unwrap_or_default();
-        let status = details
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("ok")
-            .to_string();
-        let duration_ms = details
-            .get("durationMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let error_ename = details.get("errorEname").and_then(Value::as_str);
-        let body = result
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ToolContentBlock::Text { text } => Some(text.clone()),
-                ToolContentBlock::Image { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let fence = fence_for(&body);
-        let block = if body.is_empty() {
-            format!("[{source_index}] status={status} duration={duration_ms}ms")
-        } else {
+    for (source_index, first) in duplicates {
+        ack_lines.insert(
+            source_index,
             format!(
-                "[{source_index}] status={status} duration={duration_ms}ms\n{fence}\n{body}\n{fence}"
-            )
-        };
-        let mut blocks = vec![ToolContentBlock::text(block)];
-        blocks.extend(
-            result
-                .content
-                .into_iter()
-                .filter(|block| matches!(block, ToolContentBlock::Image { .. })),
+                "[{source_index}] status=skipped (doublon de [{first}], ignoré — effets de bord non rejoués)"
+            ),
         );
-        let mut cell = json!({
-            "sourceIndex": source_index,
-            "executionIndex": execution_index,
-            "status": status,
-            "durationMs": duration_ms,
-        });
-        if let Some(ename) = error_ename {
-            cell["errorEname"] = json!(ename);
-        }
-        by_source.insert(source_index, (blocks, cell, result.is_error));
     }
-
-    for (source_index, first_index) in duplicates {
-        let cell = json!({
-            "sourceIndex": source_index,
-            "status": "skipped",
-            "duplicateOf": first_index,
-        });
-        let block = ToolContentBlock::text(format!(
-            "[{source_index}] status=skipped (doublon de [{first_index}], ignoré — effets de bord non rejoués)"
-        ));
-        by_source.insert(source_index, (vec![block], cell, false));
-    }
-
-    let mut cells_details = Vec::new();
-    let mut all_blocks: Vec<ToolContentBlock> = Vec::new();
-    for source_index in 1..=total_sources {
-        if let Some((blocks, cell, _error)) = by_source.remove(&source_index) {
-            cells_details.push(cell);
-            all_blocks.extend(blocks);
+    for index in 1..=total_sources {
+        if let Some(line) = ack_lines.remove(&index) {
+            text = if text.is_empty() {
+                line
+            } else {
+                format!("{text}\n{line}")
+            };
         }
     }
-    let blocks_text = all_blocks
-        .iter()
-        .filter_map(|block| match block {
-            ToolContentBlock::Text { text } => Some(text.clone()),
-            ToolContentBlock::Image { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    text = if text.is_empty() {
-        blocks_text
-    } else {
-        format!("{text}\n\n{blocks_text}")
-    };
-    let mut content = vec![ToolContentBlock::text(text)];
-    content.extend(
-        all_blocks
-            .into_iter()
-            .filter(|block| matches!(block, ToolContentBlock::Image { .. })),
-    );
     Ok(ToolExecutionResult {
-        content,
-        details: Some(json!({
-            "status": if any_error { "error" } else { "ok" },
-            "cells": cells_details,
-        })),
-        is_error: any_error,
+        content: vec![ToolContentBlock::text(text)],
+        details: Some(json!({ "status": "ok" })),
+        is_error: false,
     })
 }
 
@@ -1507,10 +1381,8 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     .await;
                 }
 
-                execute_isolated_batch(
-                    &options, unique, duplicates, background, wait_for, signal, on_update,
-                )
-                .await
+                execute_isolated_batch(&options, unique, duplicates, wait_for, signal, on_update)
+                    .await
             })
         })
     };

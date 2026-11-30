@@ -139,6 +139,50 @@ pub fn model_value(provider: &str, model_id: &str) -> String {
     serde_json::json!([provider, model_id]).to_string()
 }
 
+/// The identity of one per-turn refresh's *inputs* (the TS `refreshConfig`
+/// gate's key): an unchanged turn (the `AgentEnd` common case) keeps the
+/// last published options without rebuilding, cloning or comparing the
+/// ~1334-element set. Every field the rendered options observe is here —
+/// the live model's `(provider, id)`, the thinking-level wire value, the
+/// discovered catalog's identity, and the `fast_mode` tier — so a change
+/// to any of them misses the memo and republishes.
+///
+/// The catalog identity is the discovered slice's generation (its buffer
+/// address) and length: the same cheap identity [`ModelOptionsCache::discovered`]
+/// already trusts to reuse the rendered head. The slice is only ever
+/// replaced wholesale (a model switch, an auth change, a catalog refresh),
+/// never mutated in place, so a matching generation/len means the same
+/// rendered head — exactly the fingerprint's contract, without rebuilding
+/// the ~97 KB fingerprint string on the critical path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefreshKey {
+    provider: String,
+    id: String,
+    thinking_level: String,
+    models_gen: u64,
+    models_len: usize,
+    /// `None` when the model serves no `fast_mode` toggle, else its state.
+    fast: Option<bool>,
+}
+
+impl RefreshKey {
+    pub(crate) fn new(
+        model: &PickerModel,
+        thinking_level: &str,
+        models: &[Model],
+        fast: Option<&SessionConfigOption>,
+    ) -> RefreshKey {
+        RefreshKey {
+            provider: model.provider.clone(),
+            id: model.id.clone(),
+            thinking_level: thinking_level.to_string(),
+            models_gen: models.as_ptr() as usize as u64,
+            models_len: models.len(),
+            fast: fast.map(|option| matches!(option.current_value, ConfigValue::Boolean(true))),
+        }
+    }
+}
+
 /// The immutable discovered-model part of the `model` select (TS
 /// `sessionConfigOptions`'s discovered `Map`): the rendered options in
 /// discovery order, computed once per catalog and reused across the
@@ -167,6 +211,10 @@ pub(crate) struct ModelOptionsCache {
     /// and clones the ~1334 option elements once into the owned output Vec,
     /// instead of deep-copying them twice (`make_mut` then `to_vec`).
     options: Option<Arc<[SessionConfigSelectOption]>>,
+    /// The last refresh's input key and the options it produced, shared:
+    /// an unchanged turn returns the `Arc` (a refcount bump) and skips the
+    /// rebuild, the deep clone and the published compare entirely.
+    published: Option<(RefreshKey, Arc<[SessionConfigOption]>)>,
 }
 
 impl ModelOptionsCache {
@@ -192,6 +240,23 @@ impl ModelOptionsCache {
         }
         self.fingerprint = Some((generation, models.len(), fingerprint));
         Arc::clone(self.options.as_ref().expect("the head was just built"))
+    }
+
+    /// The options the last refresh published, when `key` matches the
+    /// inputs that produced them (the no-change early-out): the `Arc` is
+    /// cloned (a refcount bump), so an unchanged turn returns without
+    /// rebuilding, deep-cloning or comparing the option set.
+    pub(crate) fn memoized(&self, key: &RefreshKey) -> Option<Arc<[SessionConfigOption]>> {
+        self.published
+            .as_ref()
+            .filter(|(seen, _)| seen == key)
+            .map(|(_, options)| Arc::clone(options))
+    }
+
+    /// Record the options a refresh produced for `key`, so the next
+    /// unchanged turn short-circuits on [`Self::memoized`].
+    pub(crate) fn record(&mut self, key: RefreshKey, options: Arc<[SessionConfigOption]>) {
+        self.published = Some((key, options));
     }
 }
 
@@ -361,14 +426,17 @@ pub fn config_options_value(options: &[SessionConfigOption]) -> Value {
 pub async fn publish_config_options(
     producer: &Arc<UpdateProducer>,
     published: &tokio::sync::Mutex<Vec<SessionConfigOption>>,
-    options: Vec<SessionConfigOption>,
+    options: &[SessionConfigOption],
 ) {
     let changed = {
         let mut published = published.lock().await;
-        if *published == options {
+        if published.as_slice() == options {
             false
         } else {
-            (*published).clone_from(&options);
+            // Reuse the published allocation: clone the borrowed options in
+            // place instead of reallocating a fresh Vec.
+            published.clear();
+            published.extend_from_slice(options);
             true
         }
     };
@@ -376,7 +444,7 @@ pub async fn publish_config_options(
         return;
     }
     let update = AcpSessionUpdate::ConfigOptionUpdate {
-        config_options: options,
+        config_options: options.to_vec(),
     };
     let _ = producer
         .publish(&update, 0, super::meta::UnharnessedEventPhase::Event, None)
