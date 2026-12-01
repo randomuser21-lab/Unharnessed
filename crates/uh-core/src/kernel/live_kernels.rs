@@ -84,6 +84,10 @@ pub async fn shutdown_all_live_kernels() {
     for join in joins {
         let _ = join.await;
     }
+    // The warm pool holds strong references to provisioners whose kernels the
+    // loop above just tore down: drop them so no later handoff hands a dead
+    // manager to a new session.
+    crate::kernel::provisioner::warm_kernel_pool().drain();
 }
 
 /// The sessions the registry currently serves.
