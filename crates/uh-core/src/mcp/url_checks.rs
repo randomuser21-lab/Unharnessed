@@ -43,6 +43,21 @@ pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
         // IPv6 unique-local fc00::/7.
         return (segments[0] & 0xfe00) == 0xfc00;
     }
+    // Fail closed on shape: a quad-shaped host (four all-digit dot parts)
+    // that std rejected is out-of-range (e.g. `999.1.1.1`), and a v6-shaped
+    // host (a colon) that std rejected is malformed (e.g. `[zz::1]`). The TS
+    // parser refused both; a plain DNS name never matches either shape.
+    let parts: Vec<&str> = bare.split('.').collect();
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return true;
+    }
+    if bare.contains(':') {
+        return true;
+    }
     false
 }
 
