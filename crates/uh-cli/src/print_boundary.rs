@@ -248,6 +248,11 @@ impl TurnBoundary {
     ) -> Result<(), String> {
         let mut continues = 0;
         loop {
+            // Per-session spend cap (settings `cost.maxSessionUsd`): the cap
+            // helper already warned at 80%; at 100% the session stops here.
+            if engine.session.cost_cap_exceeded().await {
+                return Ok(());
+            }
             self.retry_failed_turn(engine).await?;
             let arm_finished = loop {
                 let outcome = self

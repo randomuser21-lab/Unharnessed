@@ -13,6 +13,6 @@ pub use storage::{
     FileSettingsStorage, InMemorySettingsStorage, SettingsScope, SettingsStorage, CONFIG_DIR_NAME,
 };
 pub use types::{
-    CompactionSettings, GoalSettings, McpServerConfig, ModelInstructions, QueueModeSetting,
-    Settings, ThinkingLevelSetting,
+    CompactionSettings, CostSettings, GoalSettings, McpServerConfig, ModelInstructions,
+    QueueModeSetting, Settings, ThinkingLevelSetting,
 };

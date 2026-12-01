@@ -62,6 +62,48 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = model;
     }
 
+    /// Set the per-session spend cap in dollars (settings
+    /// `cost.maxSessionUsd`); `None` leaves spending uncapped. A negative
+    /// cap is ignored (it is invalid and the settings loader drops it).
+    pub fn set_cost_cap(&self, cap: Option<f64>) {
+        *self
+            .cost_cap
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            cap.filter(|value| value.is_finite() && *value >= 0.0);
+    }
+
+    /// The per-session spend cap in dollars, if one is set.
+    pub fn cost_cap(&self) -> Option<f64> {
+        *self
+            .cost_cap
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Enforce the per-session spend cap at a turn boundary: logs a warning
+    /// once the active branch has spent 80% of the cap, and reports `true`
+    /// (a hard stop) once it has spent 100%. `false` when no cap is set or
+    /// the spend is still below the ceiling.
+    pub async fn cost_cap_exceeded(&self) -> bool {
+        let Some(cap) = self.cost_cap() else {
+            return false;
+        };
+        if cap <= 0.0 {
+            return false;
+        }
+        let session = self.session.lock().await;
+        let spent = session.branch_cost();
+        if spent >= cap {
+            tracing::warn!(event = "cost_cap_exceeded", spent, cap, "session reached its cost cap");
+            return true;
+        }
+        if spent >= cap * 0.8 {
+            tracing::warn!(event = "cost_cap_warning", spent, cap, "session passed 80% of its cost cap");
+        }
+        false
+    }
+
     /// Install the loop's after-turn stop (TS `_shouldStopAfterTurn`): a
     /// queued steer (`steering`), or a tool turn whose context crossed the
     /// compaction threshold (TS `_shouldStopForThresholdCompaction`) —

@@ -223,6 +223,13 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .goal
         .as_ref()
         .and_then(|goal| goal.max_continuations);
+    // Per-session spend cap (settings `cost.maxSessionUsd`): the turn
+    // boundary warns at 80% and stops the session at 100% of it.
+    let cost_cap = settings
+        .settings()
+        .cost
+        .as_ref()
+        .and_then(|cost| cost.max_session_usd);
     // The instructions per model, read once: a change waits for the next
     // session, a model switch in this one picks from these.
     let model_instructions = settings
@@ -670,6 +677,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             .keep_recent_tokens
             .unwrap_or(crate::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS),
     });
+    session.set_cost_cap(cost_cap);
     // TS #2411: the session's summarizer passes (compaction summaries;
     // branch summaries route through the same context at the daemon seam)
     // resolve their model through the `auxiliaryModel` setting with the

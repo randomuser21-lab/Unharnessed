@@ -141,6 +141,18 @@ pub struct ModelInstructions {
     pub text: String,
 }
 
+/// Per-session cost cap (settings `cost`). `maxSessionUsd` is a hard
+/// ceiling, in dollars, on what one session may spend: the loop logs a
+/// warning at 80% of the cap and stops the session at 100%. `None`/unset
+/// leaves spending uncapped (the default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostSettings {
+    /// Dollars; a negative value is invalid and loads as unset, like any
+    /// wrong-typed field.
+    pub max_session_usd: Option<f64>,
+}
+
 /// User-declared MCP server (settings `mcpServers` entry).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -231,6 +243,9 @@ pub struct Settings {
     /// Log per-request provider timing phases to the diagnostic log (TS
     /// `requestTiming`; unset means OFF, exactly the TS default).
     pub request_timing: Option<bool>,
+    /// Per-session spend cap (`cost.maxSessionUsd`): warn at 80%, stop at
+    /// 100%. `None` leaves spending uncapped.
+    pub cost: Option<CostSettings>,
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
