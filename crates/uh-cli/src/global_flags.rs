@@ -1,37 +1,14 @@
 //! Leading global-flag scanning, ported from `cli/global-flags.ts`. Both the
 //! public command router and the arg parser must agree on which token is the
-//! subcommand, so flag consumption mirrors `parse_args` exactly.
+//! subcommand, so flag consumption mirrors `parse_args` exactly. The flag
+//! lists are derived from the clap `Cli` surface (`args::declared_flags`), so
+//! the argv surface is declared in exactly one place.
 
 use std::collections::HashSet;
 
-/// Global flags that consume the next argument as their value.
-pub const GLOBAL_VALUE_FLAGS: [&str; 23] = [
-    "--mode",
-    "--provider",
-    "--model",
-    "--api-key",
-    "--cwd",
-    "--system-prompt",
-    "--append-system-prompt",
-    "--fork",
-    "--session-dir",
-    "--models",
-    "--tools",
-    "-t",
-    "--thinking",
-    "--skill",
-    "--prompt-template",
-    "--autonomous-gate",
-    "--autonomous-gate-retries",
-    "--autonomous-gate-timeout-ms",
-    "--autonomous-max-continuations",
-    "--autonomous-max-turns",
-    "--autonomous-max-tokens",
-    "--autonomous-timeout-ms",
-    "--background-wait-ms",
-];
+use crate::args::declared_flags;
 
-/// Value flags that also appear in `GLOBAL_VALUE_FLAGS`.
+/// Value flags that also accept free-form text starting with a single dash.
 const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
 /// Prompt value flags whose text may look like a long option.
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
@@ -40,24 +17,48 @@ const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-promp
 pub const PROMPT_RUN_FLAGS: [&str; 4] =
     ["--print", "-p", "--system-prompt", "--append-system-prompt"];
 
-/// parseArgs-known long flags that take no separate value.
-const GLOBAL_BOOLEAN_FLAGS: [&str; 12] = [
-    "--help",
-    "--version",
-    "--continue",
-    "--no-session",
-    "--no-tools",
-    "--no-builtin-tools",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-context-files",
-    "--autonomous",
-    "--verbose",
-    "--offline",
-];
+/// The set of long/short spellings for every flag that consumes a value token,
+/// derived from the clap `Cli` surface (including `--resume`/`-r`).
+fn value_flag_spellings() -> &'static HashSet<String> {
+    static SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set: HashSet<String> = HashSet::new();
+        for meta in declared_flags() {
+            if meta.takes_value {
+                set.insert(format!("--{}", meta.long));
+                for short in meta.shorts {
+                    set.insert(format!("-{short}"));
+                }
+            }
+        }
+        // `--resume`/`-r` optionally consume a value; treat them as value
+        // flags here so the scanner skips a following selector.
+        set.insert("--resume".to_string());
+        set.insert("-r".to_string());
+        set
+    })
+}
+
+/// The set of long/short spellings for every boolean (no-value) flag,
+/// derived from the clap `Cli` surface.
+fn boolean_flag_spellings() -> &'static HashSet<String> {
+    static SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set: HashSet<String> = HashSet::new();
+        for meta in declared_flags() {
+            if !meta.takes_value {
+                set.insert(format!("--{}", meta.long));
+                for short in meta.shorts {
+                    set.insert(format!("-{short}"));
+                }
+            }
+        }
+        set
+    })
+}
 
 /// True when parseArgs consumes the token after `args[index]` as part of the
-/// flag at `args[index]`, mirroring `consumesFollowingToken` in global-flags.ts.
+/// flag at `args[index]`, mirroring `consumesFollowingToken`.
 fn consumes_following_token(args: &[String], index: usize) -> bool {
     let Some(next) = args.get(index + 1) else {
         return false;
@@ -66,27 +67,170 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
         return false;
     }
     let arg = args[index].as_str();
-    if GLOBAL_VALUE_FLAGS.contains(&arg) {
+    // `--resume`/`-r` has its own rule: a selector never starts with `-` or `@`.
+    if arg == "--resume" || arg == "-r" {
+        return !next.starts_with('-') && !next.starts_with('@');
+    }
+    let value_flags = value_flag_spellings();
+    if value_flags.contains(arg) {
         if PROMPT_VALUE_FLAGS.contains(&arg) {
             return true;
         }
+        // A free-form value may start with a single `-` but not `--`; other
+        // value flags consume any non-`-` token (an `@file` after `--model`
+        // is its value, as in the TS product).
         return if FREEFORM_VALUE_FLAGS.contains(&arg) {
             !next.starts_with("--")
         } else {
             !next.starts_with('-')
         };
     }
-    if arg == "--resume" || arg == "-r" {
-        return !next.starts_with('-') && !next.starts_with('@');
-    }
     if arg == "--print" || arg == "-p" {
         return !next.starts_with('@') && (!next.starts_with('-') || next.starts_with("---"));
     }
+    let boolean_flags = boolean_flag_spellings();
     arg.starts_with("--")
         && !arg.contains('=')
-        && !GLOBAL_BOOLEAN_FLAGS.contains(&arg)
+        && !boolean_flags.contains(arg)
         && !next.starts_with('-')
         && !next.starts_with('@')
+}
+
+/// Which argv positions play which role for the agent-launch rewrite
+/// (`args::agent_args`): the messages and `@file` arguments (and the `--`
+/// before them), the flags that chose the conversation (`--continue`,
+/// `--resume`/`--fork` with their value), and `--no-session`. This is argv
+/// surgery, not parsing: clap produces the values, this produces the indices.
+#[derive(Debug, Clone, Default)]
+pub struct ArgIndexSets {
+    pub positional: Vec<usize>,
+    pub selecting: Vec<usize>,
+    pub unsaved: Vec<usize>,
+    /// `true` when a bare `--resume`/`-r` (no selector) was seen.
+    pub resume_bare: bool,
+    /// The `--resume`/`-r`/`--resume=` selector value, when present.
+    pub resume: Option<String>,
+    /// The message tokens (positionals that are not `@file` arguments).
+    pub messages: Vec<String>,
+    /// The `@file` argument paths (the `@` stripped), before any `--`.
+    pub file_args: Vec<String>,
+    /// `true` when a bare `-` token (an unknown option in the TS product) was
+    /// seen among the positionals.
+    pub bare_dash: bool,
+}
+
+/// Compute the positional/selecting/unsaved argv indices, mirroring the index
+/// bookkeeping of `parse_args`. `args` is the post-routing argv (with the
+/// internal runtime marker at index 0 when present).
+pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
+    use crate::args::INTERNAL_RUNTIME_COMMAND_MARKER;
+    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
+    let first = usize::from(internal);
+    let mut sets = ArgIndexSets::default();
+    let value_flags = value_flag_spellings();
+    let boolean_flags = boolean_flag_spellings();
+    let mut end_of_options = false;
+    let mut i = first;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if end_of_options {
+            sets.positional.push(i);
+            sets.messages.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
+            sets.positional.push(i);
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--continue" | "-c" => sets.selecting.push(i),
+            "--resume" | "-r" => {
+                sets.selecting.push(i);
+                match args.get(i + 1) {
+                    Some(next)
+                        if !next.starts_with('-') && !next.starts_with('@') && !next.is_empty() =>
+                    {
+                        sets.resume = Some(next.clone());
+                        sets.selecting.push(i + 1);
+                        i += 1;
+                    }
+                    Some(next) if next.is_empty() => {
+                        sets.resume_bare = true;
+                        sets.selecting.push(i + 1);
+                        i += 1;
+                    }
+                    _ => sets.resume_bare = true,
+                }
+            }
+            "--fork" => {
+                sets.selecting.push(i);
+                if consumes_following_token(args, i) {
+                    sets.selecting.push(i + 1);
+                    i += 1;
+                }
+            }
+            "--no-session" => sets.unsaved.push(i),
+            "--print" | "-p" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('@') && (!next.starts_with('-') || next.starts_with("---"))
+                    {
+                        sets.positional.push(i + 1);
+                        sets.messages.push(next.clone());
+                        i += 1;
+                    }
+                }
+            }
+            _ if arg.starts_with("--resume=") => {
+                sets.selecting.push(i);
+                let value = &arg["--resume=".len()..];
+                if value.is_empty() {
+                    sets.resume_bare = true;
+                } else {
+                    sets.resume = Some(value.to_string());
+                }
+            }
+            // `-r=<value>` is the short spelling of `--resume=<value>`; clap
+            // accepts it, so the scanner must too (a bare `-r=` is resume_bare).
+            _ if arg.starts_with("-r=") => {
+                sets.selecting.push(i);
+                let value = &arg["-r=".len()..];
+                if value.is_empty() {
+                    sets.resume_bare = true;
+                } else {
+                    sets.resume = Some(value.to_string());
+                }
+            }
+            _ if arg.starts_with('@') => {
+                sets.positional.push(i);
+                sets.file_args.push(arg[1..].to_string());
+            }
+            _ if boolean_flags.contains(arg) => {}
+            _ if value_flags.contains(arg) => {
+                if consumes_following_token(args, i) {
+                    i += 1;
+                }
+            }
+            // Multi-character short flags (normalized to long form for clap)
+            // are booleans the scanner must not treat as positionals.
+            "-nt" | "-nbt" | "-ns" | "-np" | "-nc" => {}
+            _ if arg.starts_with("--fork=") => sets.selecting.push(i),
+            // `--flag=value` forms are self-contained; never positional.
+            _ if arg.starts_with("--") && arg.contains('=') => {}
+            "-" => {
+                sets.positional.push(i);
+                sets.bare_dash = true;
+            }
+            _ => {
+                sets.positional.push(i);
+                sets.messages.push(arg.to_string());
+            }
+        }
+        i += 1;
+    }
+    sets
 }
 
 /// The first positional argument, skipping global flags the way parseArgs does.
@@ -143,9 +287,7 @@ pub fn is_command_positional(
 }
 
 /// Move leading global flags behind the subcommand they were written in front
-/// of, mirroring `rotateGlobalFlagsBeforeCommand`. Arguments are returned
-/// unchanged when no known command is present, when `--` already escaped the
-/// token, and for one-shot prompt runs.
+/// of, mirroring `rotateGlobalFlagsBeforeCommand`.
 pub fn rotate_global_flags_before_command(
     args: &[String],
     public_commands: &HashSet<&str>,
@@ -166,9 +308,6 @@ pub fn rotate_global_flags_before_command(
     {
         return args.to_vec();
     }
-    // Strict-argv commands must not receive the leading global flags at all:
-    // consume them rather than rotating them after the subcommand. Everything
-    // from the command onward (its own options and any `--`) is left intact.
     // `mcp` parses its own argv strictly (`require_count` /
     // `parse_mcp_add_args`), so a rotated `--offline` or `--model X` becomes
     // an unknown option: consume the leading global flags instead of rotating
@@ -197,8 +336,7 @@ pub fn rotate_global_flags_before_command(
 }
 
 /// The command path a `help` request names, with global run flags (and their
-/// values) excluded, mirroring `extractHelpCommandPath`. Returns `None` when
-/// the tail contains `--` or a bare explicit `--help`/`-h`.
+/// values) excluded, mirroring `extractHelpCommandPath`.
 pub fn extract_help_command_path(args: &[String], from: usize) -> Option<Vec<String>> {
     let mut path: Vec<String> = Vec::new();
     let mut index = from;
@@ -299,5 +437,45 @@ mod tests {
         assert_eq!(path, Some(args(&["status"])));
         let path = extract_help_command_path(&args(&["help", "--", "status"]), 1);
         assert_eq!(path, None);
+    }
+
+    // The derived value/boolean spelling sets are the new single source of
+    // truth for the scanner (replacing the old hand-kept GLOBAL_*_FLAGS const
+    // lists): a flag declared with the wrong arity would drop out of the right
+    // set and break rotation/help scanning.
+    #[test]
+    fn derived_flag_spellings_cover_the_declared_surface() {
+        let value = value_flag_spellings();
+        let boolean = boolean_flag_spellings();
+        // Value flags (long + the multi-char shorts normalized away, plus the
+        // optional-value `--resume`/`-r`).
+        for long in [
+            "--model",
+            "--provider",
+            "--mode",
+            "--tools",
+            "--goal",
+            "--system-prompt",
+        ] {
+            assert!(value.contains(long), "{long} should be a value flag");
+        }
+        assert!(value.contains("--resume") && value.contains("-r"));
+        // Boolean flags.
+        for long in [
+            "--offline",
+            "--verbose",
+            "--no-session",
+            "--continue",
+            "--print",
+        ] {
+            assert!(boolean.contains(long), "{long} should be a boolean flag");
+        }
+        // The two sets are disjoint on the long names.
+        for long in ["--model", "--offline"] {
+            assert!(
+                value.contains(long) != boolean.contains(long),
+                "{long} in exactly one set"
+            );
+        }
     }
 }

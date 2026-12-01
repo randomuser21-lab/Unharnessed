@@ -1,18 +1,17 @@
-//! CLI argument parsing, a faithful port of `cli/args.ts` from the TypeScript
-//! product. The parser is intentionally hand-written: `--resume`/`--print`
-//! optionally consume the next token and diagnostics carry their own
-//! formatting, none of which a stock derive-based parser can express.
+//! CLI argument parsing with `clap` v4 derive. `Cli` (below) declares the full
+//! argv surface and clap does the real parsing (flag recognition, values, `--`,
+//! positionals, unknown/missing-value errors). `parse_args` maps the typed
+//! matches onto the legacy `Args`, adding only the argv-index bookkeeping the
+//! agent rewrite needs (`global_flags::scan_arg_indices`) and the value
+//! validation the TS product performed (`runtimeConfigFromArgs`).
 
+use clap::Parser;
 use uh_types::ai::ModelThinkingLevel;
 
 /// Removed built-in tool names that used to exist and now produce an error.
 const REMOVED_BUILTIN_TOOL_NAMES: [&str; 5] = ["read", "write", "grep", "find", "ls"];
 /// Current built-in tool names reported in tool validation errors.
 const BUILTIN_TOOL_NAMES: [&str; 1] = ["ipython"];
-/// Value flags whose free-form text may legitimately start with a dash.
-const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
-/// Prompt value flags whose text may look like a long option (YAML frontmatter).
-const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
 /// Marker argv token that re-enables the internal runtime-only flag
 /// (`--list-models`) after the public command rewrite.
@@ -107,6 +106,254 @@ impl AutonomousConfig {
         })
     }
 }
+/// The clap derive declaration of the full argv surface: the single source of
+/// truth for which flags exist, their arity and help grouping. `parse_args`
+/// drives clap to do the real parsing (flag recognition, values, `--`,
+/// positionals, unknown/missing-value errors) and then maps the typed matches
+/// onto the legacy `Args`, adding only the argv-index bookkeeping the agent
+/// rewrite needs and the value validation the TS product performed.
+#[derive(Debug, Clone, Parser)]
+#[allow(clippy::struct_excessive_bools)] // the CLI flag surface mirrors the TS `Args` verbatim
+#[command(
+    name = "unharnessed",
+    about = "AI coding assistant with a Python REPL tool",
+    disable_help_flag = true,
+    disable_version_flag = true,
+    args_override_self = true
+)]
+struct Cli {
+    // ---- Run options ----
+    /// Print a response and exit
+    #[arg(long = "print", short = 'p', help_heading = "Run options")]
+    print: bool,
+    /// Select the output mode (default: text)
+    #[arg(
+        long = "mode",
+        value_name = "text|json|acp",
+        help_heading = "Run options"
+    )]
+    mode: Option<String>,
+    /// Use a specific working directory
+    #[arg(long = "cwd", value_name = "dir", help_heading = "Run options")]
+    cwd: Option<String>,
+    /// With -p, wait up to <n> ms for pending background bash()/ipython wakes
+    #[arg(
+        long = "background-wait-ms",
+        value_name = "n",
+        help_heading = "Run options"
+    )]
+    background_wait_ms: Option<String>,
+    /// Disable startup network operations
+    #[arg(long = "offline", help_heading = "Run options")]
+    offline: bool,
+    /// Force verbose startup
+    #[arg(long = "verbose", help_heading = "Run options")]
+    verbose: bool,
+
+    // ---- Model options ----
+    /// Select a model provider
+    #[arg(long = "provider", value_name = "name", help_heading = "Model options")]
+    provider: Option<String>,
+    /// Select a model
+    #[arg(long = "model", value_name = "id", help_heading = "Model options")]
+    model: Option<String>,
+    /// Use an API key for this run
+    #[arg(long = "api-key", value_name = "key", help_heading = "Model options")]
+    api_key: Option<String>,
+    /// Set comma-separated models for cycling
+    #[arg(
+        long = "models",
+        value_name = "patterns",
+        help_heading = "Model options"
+    )]
+    models: Option<String>,
+    /// Set reasoning: off, minimal, low, medium, high, xhigh, max
+    #[arg(
+        long = "thinking",
+        value_name = "level",
+        help_heading = "Model options"
+    )]
+    thinking: Option<String>,
+
+    // ---- Session options ----
+    /// Continue the previous session
+    #[arg(long = "continue", short = 'c', help_heading = "Session options")]
+    continue_: bool,
+    /// Open the agents view, or resume a saved session
+    #[arg(long = "resume", short = 'r', value_name = "path|id", num_args = 0..=1, help_heading = "Session options")]
+    resume: Option<String>,
+    /// Fork a saved session into a new session
+    #[arg(
+        long = "fork",
+        value_name = "path|id",
+        help_heading = "Session options"
+    )]
+    fork: Option<String>,
+    /// Use a custom session directory
+    #[arg(
+        long = "session-dir",
+        value_name = "dir",
+        help_heading = "Session options"
+    )]
+    session_dir: Option<String>,
+    /// Do not save the session
+    #[arg(long = "no-session", help_heading = "Session options")]
+    no_session: bool,
+    /// Seed a persistent goal for a new root session
+    #[arg(
+        long = "goal",
+        value_name = "objective",
+        help_heading = "Session options"
+    )]
+    goal: Option<String>,
+    /// Set a positive token budget for --goal
+    #[arg(
+        long = "goal-token-budget",
+        value_name = "n",
+        help_heading = "Session options"
+    )]
+    goal_token_budget: Option<String>,
+
+    // ---- Tool and resource options ----
+    /// Allowlist comma-separated tool names
+    #[arg(
+        long = "tools",
+        short = 't',
+        value_name = "list",
+        help_heading = "Tool and resource options"
+    )]
+    tools: Option<String>,
+    /// Disable all tools by default
+    #[arg(long = "no-tools", help_heading = "Tool and resource options")]
+    no_tools: bool,
+    /// Disable built-in tools by default
+    #[arg(long = "no-builtin-tools", help_heading = "Tool and resource options")]
+    no_builtin_tools: bool,
+    /// Load a skill (repeatable)
+    #[arg(
+        long = "skill",
+        value_name = "path",
+        help_heading = "Tool and resource options"
+    )]
+    skill: Vec<String>,
+    /// Disable skill discovery
+    #[arg(long = "no-skills", help_heading = "Tool and resource options")]
+    no_skills: bool,
+    /// Load a prompt template (repeatable)
+    #[arg(
+        long = "prompt-template",
+        value_name = "path",
+        help_heading = "Tool and resource options"
+    )]
+    prompt_template: Vec<String>,
+    /// Disable prompt template discovery
+    #[arg(
+        long = "no-prompt-templates",
+        help_heading = "Tool and resource options"
+    )]
+    no_prompt_templates: bool,
+    /// Disable AGENTS.md and CLAUDE.md discovery
+    #[arg(long = "no-context-files", help_heading = "Tool and resource options")]
+    no_context_files: bool,
+
+    // ---- Prompt options ----
+    /// Replace the default system prompt
+    #[arg(
+        long = "system-prompt",
+        value_name = "text",
+        allow_hyphen_values = true,
+        help_heading = "Prompt options"
+    )]
+    system_prompt: Option<String>,
+    /// Append to the system prompt (repeatable)
+    #[arg(
+        long = "append-system-prompt",
+        value_name = "text",
+        allow_hyphen_values = true,
+        help_heading = "Prompt options"
+    )]
+    append_system_prompt: Vec<String>,
+
+    // ---- Autonomous options ----
+    /// Continue until gates pass or a limit is reached
+    #[arg(long = "autonomous", help_heading = "Autonomous options")]
+    autonomous: bool,
+    /// Run a completion gate (repeatable)
+    #[arg(
+        long = "autonomous-gate",
+        value_name = "command",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_gate: Vec<String>,
+    /// Set positive retries per failed gate (default: 3)
+    #[arg(
+        long = "autonomous-gate-retries",
+        value_name = "n",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_gate_retries: Option<String>,
+    /// Set positive per-gate timeout in ms (default: 300000)
+    #[arg(
+        long = "autonomous-gate-timeout-ms",
+        value_name = "n",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_gate_timeout_ms: Option<String>,
+    /// Set positive follow-up limit (default: 3)
+    #[arg(
+        long = "autonomous-max-continuations",
+        value_name = "n",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_max_continuations: Option<String>,
+    /// Set positive assistant-turn limit (default: 12)
+    #[arg(
+        long = "autonomous-max-turns",
+        value_name = "n",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_max_turns: Option<String>,
+    /// Set positive token limit (default: 80000)
+    #[arg(
+        long = "autonomous-max-tokens",
+        value_name = "n",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_max_tokens: Option<String>,
+    /// Set positive wall-clock limit in ms (default: 1800000)
+    #[arg(
+        long = "autonomous-timeout-ms",
+        value_name = "n",
+        help_heading = "Autonomous options"
+    )]
+    autonomous_timeout_ms: Option<String>,
+
+    // ---- Help ----
+    /// Show version and exit
+    #[arg(long = "version", short = 'v', help_heading = "Help")]
+    version: bool,
+    /// Show this help
+    #[arg(long = "help", short = 'h', help_heading = "Help")]
+    help: bool,
+
+    /// Internal runtime-only model listing (set by the public command rewrite).
+    #[arg(long = "list-models", value_name = "search", num_args = 0..=1, hide = true)]
+    list_models: Option<String>,
+
+    /// Messages and `@file` arguments (and anything after `--`).
+    #[arg(value_name = "message", num_args = 0..)]
+    positional: Vec<String>,
+}
+
+/// Multi-character single-dash flags clap cannot declare as shorts; normalized
+/// to their long form (same token position) before parsing.
+const MULTI_CHAR_SHORTS: [(&str, &str); 5] = [
+    ("-nt", "--no-tools"),
+    ("-nbt", "--no-builtin-tools"),
+    ("-ns", "--no-skills"),
+    ("-np", "--no-prompt-templates"),
+    ("-nc", "--no-context-files"),
+];
 
 /// Parsed CLI arguments, mirroring `Args` in `cli/args.ts`.
 #[derive(Debug, Clone, Default)]
@@ -122,7 +369,7 @@ pub struct Args {
     pub continue_: bool,
     /// `true` when `--resume` was given without a selector.
     pub resume_bare: bool,
-    /// The `--resume <selector>` value.
+    /// The `--resume` value.
     pub resume: Option<String>,
     pub help: bool,
     pub version: bool,
@@ -148,357 +395,342 @@ pub struct Args {
     pub autonomous_max_turns: Option<u32>,
     pub autonomous_max_tokens: Option<u64>,
     pub autonomous_timeout_ms: Option<u64>,
-    /// `--background-wait-ms`: how long `-p` waits for pending wakes
-    /// (background `bash()`, goal backoff, quota park) once idle.
+    /// `--background-wait-ms`: how long `-p` waits for pending wakes.
     pub background_wait_ms: Option<u64>,
     pub goal: Option<String>,
     pub goal_token_budget: Option<u32>,
-    /// The `--list-models` flag's tri-state (None = absent,
-    /// Some(None) = the bare flag, Some(Some(x)) = with a value).
-    #[allow(clippy::option_option)] // the CLI flag's tri-state is genuinely a double Option
+    /// The `--list-models` tri-state (None = absent, Some(None) = bare,
+    /// Some(Some(x)) = with a value).
+    #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
     pub offline: bool,
     pub verbose: bool,
     pub messages: Vec<String>,
     #[allow(clippy::struct_field_names)]
-    // the trailing _args matches the TS `fileArgs` wire surface
     pub file_args: Vec<String>,
-    /// Where the messages and the `@file` arguments stand among the
-    /// arguments parsed, and the `--` before them.
+    /// Where the messages and `@file` arguments stand among the arguments
+    /// parsed, and the `--` before them.
     pub positional: Vec<usize>,
-    /// Where the arguments that choose the conversation stand: `--continue`,
-    /// `--resume` and `--fork`, each with its value; and where
-    /// `--no-session` does.
+    /// Where the arguments that choose the conversation stand.
     pub selecting: Vec<usize>,
     pub unsaved: Vec<usize>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Args {
-    /// True when `--resume` appeared (with or without a selector).
+    /// True when `--resume` appeared.
     pub fn has_resume(&self) -> bool {
         self.resume_bare || self.resume.is_some()
     }
 }
 
-fn parse_bounded<T>(
-    value: &str,
-    flag: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-    min: i128,
-    max: i128,
-    max_name: &str,
-) -> Option<T>
-where
-    T: TryFrom<i128>,
-{
-    // Number() accepts arbitrary precision, so parse as i128 to cover the
-    // full accepted range before the integer/positivity/range checks. A
-    // value past `max` is a user error, never a silent truncation into the
-    // flag's bounded field.
+fn parse_positive_u32(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u32> {
     match value.trim().parse::<i128>() {
-        Ok(parsed) if parsed >= min && parsed <= max => T::try_from(parsed).ok(),
+        Ok(parsed) if parsed > 0 && parsed <= i128::from(u32::MAX) => u32::try_from(parsed).ok(),
         _ => {
-            let kind = if min > 0 {
-                "a positive integer"
-            } else {
-                "an integer"
-            };
             diagnostics.push(Diagnostic::error(format!(
-                "{flag} must be {kind} between {min} and {max_name} ({max})"
+                "{flag} must be a positive integer between 1 and u32::MAX (4294967295)"
             )));
             None
         }
     }
 }
 
-/// Parse the CLI arguments the same way `parseArgs` in `cli/args.ts` does.
+fn parse_positive_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
+    match value.trim().parse::<i128>() {
+        Ok(parsed) if parsed > 0 && parsed <= i128::from(u64::MAX) => u64::try_from(parsed).ok(),
+        _ => {
+            diagnostics.push(Diagnostic::error(format!(
+                "{flag} must be a positive integer between 1 and u64::MAX (18446744073709551615)"
+            )));
+            None
+        }
+    }
+}
+
+fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
+    let parsed = value.trim().parse::<u64>().ok();
+    if parsed.is_none() {
+        diagnostics.push(Diagnostic::error(format!(
+            "{flag} must be an integer between 0 and u64::MAX (18446744073709551615)"
+        )));
+    }
+    parsed
+}
+
+/// Translate a clap parse error into the legacy single diagnostic text.
+fn translate_error(error: &clap::Error) -> Diagnostic {
+    use clap::error::{ContextKind, ErrorKind};
+    // The offending flag spelling, when clap recorded one (e.g. `--print`).
+    let invalid_arg = || {
+        error
+            .get(ContextKind::InvalidArg)
+            .and_then(|value| match value {
+                // clap records `--mode <text|json|acp>`; the TS product named only
+                // the flag, so keep the part before the first space.
+                clap::error::ContextValue::String(text) => {
+                    Some(text.split(' ').next().unwrap_or(text).to_string())
+                }
+                _ => None,
+            })
+    };
+    let message = match error.kind() {
+        // Unknown flag/subcommand, or a value given to a flag that takes none
+        // (`--print=1`): the TS product reported the whole token as unknown.
+        ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand | ErrorKind::TooManyValues => {
+            format!("Unknown option: {}", invalid_arg().unwrap_or_default())
+        }
+        _ => {
+            let text = error.to_string();
+            if text.contains("a value is required") || text.contains("requires a value") {
+                format!("{} requires a value", invalid_arg().unwrap_or_default())
+            } else {
+                // Never leak clap's multi-line usage block: keep the first line.
+                text.lines().next().unwrap_or_default().to_string()
+            }
+        }
+    };
+    Diagnostic::error(message)
+}
+
+/// Parse the CLI arguments with clap. The flag surface and value tokenizing are
+/// clap's; the argv-index bookkeeping (for the agent rewrite) comes from
+/// `global_flags::scan_arg_indices`, and the value validation mirrors the TS
+/// product's `runtimeConfigFromArgs` checks.
 pub fn parse_args(args: &[String]) -> Args {
+    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
+    let raw: Vec<String> = if internal {
+        args[1..].to_vec()
+    } else {
+        args.to_vec()
+    };
+    // Normalize multi-character short flags to their long form, in place.
+    // clap treats the first iterator element as the binary name, so prepend a
+    // dummy one (the real argv carries none: `main` already skipped argv[0]).
+    let mut normalized: Vec<String> = vec!["unharnessed".to_string()];
+    normalized.extend(raw.iter().map(|arg| {
+        MULTI_CHAR_SHORTS
+            .iter()
+            .find(|(short, _)| short == arg)
+            .map_or_else(|| arg.clone(), |(_, long)| (*long).to_string())
+    }));
+
     let mut result = Args::default();
-    let internal_runtime_command =
-        args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
-    let first_arg_index = usize::from(internal_runtime_command);
+    let indices = crate::global_flags::scan_arg_indices(args);
+    result.positional = indices.positional;
+    result.selecting = indices.selecting;
+    result.unsaved = indices.unsaved;
+    result.resume_bare = indices.resume_bare;
+    result.resume = indices.resume;
+    result.messages = indices.messages;
+    result.file_args = indices.file_args;
+    let bare_dash = indices.bare_dash;
 
-    let mut end_of_options = false;
-    let mut i = first_arg_index;
-    while i < args.len() {
-        let arg = args[i].as_str();
+    let command = <Cli as clap::CommandFactory>::command();
+    let matches = match command.try_get_matches_from(normalized.iter()) {
+        Ok(matches) => matches,
+        Err(error) => {
+            result.diagnostics.push(translate_error(&error));
+            return finish(result);
+        }
+    };
 
-        if end_of_options {
-            result.messages.push(arg.to_string());
-            result.positional.push(i);
-            i += 1;
-            continue;
-        }
-        if arg == "--" {
-            end_of_options = true;
-            result.positional.push(i);
-            i += 1;
-            continue;
-        }
+    result.print = matches.get_flag("print");
+    result.offline = matches.get_flag("offline");
+    result.verbose = matches.get_flag("verbose");
+    result.continue_ = matches.get_flag("continue_");
+    result.no_session = matches.get_flag("no_session");
+    result.no_tools = matches.get_flag("no_tools");
+    result.no_builtin_tools = matches.get_flag("no_builtin_tools");
+    result.no_skills = matches.get_flag("no_skills");
+    result.no_prompt_templates = matches.get_flag("no_prompt_templates");
+    result.no_context_files = matches.get_flag("no_context_files");
+    result.autonomous = matches.get_flag("autonomous");
+    result.version = matches.get_flag("version");
+    result.help = matches.get_flag("help");
 
-        macro_rules! require_value {
-            ($flag:expr) => {
-                match take_required_value(args, i, $flag, &mut result.diagnostics) {
-                    Some(value) => {
-                        i += 1;
-                        value
-                    }
-                    None => {
-                        i += 1;
-                        continue;
-                    }
-                }
-            };
-        }
+    result.provider = matches.get_one::<String>("provider").cloned();
+    result.model = matches.get_one::<String>("model").cloned();
+    result.api_key = matches.get_one::<String>("api_key").cloned();
+    result.cwd = matches.get_one::<String>("cwd").cloned();
+    result.session_dir = matches.get_one::<String>("session_dir").cloned();
+    result.fork = matches.get_one::<String>("fork").cloned();
+    result.system_prompt = matches.get_one::<String>("system_prompt").cloned();
+    result.append_system_prompt = matches
+        .get_many::<String>("append_system_prompt")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
+    result.skills = matches
+        .get_many::<String>("skill")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
+    result.prompt_templates = matches
+        .get_many::<String>("prompt_template")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
 
-        match arg {
-            "--help" | "-h" => result.help = true,
-            "--version" | "-v" => result.version = true,
-            "--mode" => {
-                let mode = require_value!(arg);
-                if let Some(mode) = Mode::parse(&mode) {
-                    result.mode = Some(mode);
-                } else {
-                    result.diagnostics.push(Diagnostic::error(format!(
-                        "Invalid --mode \"{mode}\". Valid values: text, json, acp"
-                    )));
-                }
-            }
-            "--continue" | "-c" => {
-                result.continue_ = true;
-                result.selecting.push(i);
-            }
-            "--resume" | "-r" => {
-                result.selecting.push(i);
-                match args.get(i + 1) {
-                    Some(next)
-                        if !next.starts_with('-') && !next.starts_with('@') && !next.is_empty() =>
-                    {
-                        result.resume = Some(next.clone());
-                        result.selecting.push(i + 1);
-                        i += 1;
-                    }
-                    Some(next) if next.is_empty() => {
-                        result.resume_bare = true;
-                        result.selecting.push(i + 1);
-                        i += 1;
-                    }
-                    _ => result.resume_bare = true,
-                }
-            }
-            "--provider" => result.provider = Some(require_value!(arg)),
-            "--model" => result.model = Some(require_value!(arg)),
-            "--api-key" => result.api_key = Some(require_value!(arg)),
-            "--cwd" => result.cwd = Some(require_value!(arg)),
-            "--system-prompt" => result.system_prompt = Some(require_value!(arg)),
-            "--append-system-prompt" => {
-                let value = require_value!(arg);
-                result.append_system_prompt.push(value);
-            }
-            "--no-session" => {
-                result.no_session = true;
-                result.unsaved.push(i);
-            }
-            "--fork" => {
-                // With its value, or alone where it has none.
-                result.selecting.push(i);
-                result.fork = Some(require_value!(arg));
-                result.selecting.push(i);
-            }
-            "--session-dir" => result.session_dir = Some(require_value!(arg)),
-            "--models" => {
-                let value = require_value!(arg);
-                result.models = Some(
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .map(str::to_string)
-                        .collect(),
-                );
-            }
-            "--no-tools" | "-nt" => result.no_tools = true,
-            "--no-builtin-tools" | "-nbt" => result.no_builtin_tools = true,
-            "--tools" | "-t" => {
-                let value = require_value!(arg);
-                let tools: Vec<String> = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let removed: Vec<&str> = tools
-                    .iter()
-                    .filter(|name| REMOVED_BUILTIN_TOOL_NAMES.contains(&name.as_str()))
-                    .map(String::as_str)
-                    .collect();
-                if !removed.is_empty() {
-                    result.diagnostics.push(Diagnostic::error(format!(
-                        "Unknown built-in tool(s): {}. Available built-in tools: {}",
-                        removed.join(", "),
-                        BUILTIN_TOOL_NAMES.join(", ")
-                    )));
-                }
-                result.tools = Some(tools);
-            }
-            "--thinking" => {
-                let level = require_value!(arg);
-                if let Some(level) = uh_types::ai::thinking_level_from_str(&level) {
-                    result.thinking = Some(level);
-                } else {
-                    result.diagnostics.push(Diagnostic::error(format!(
-                        "Invalid thinking level \"{level}\". Valid values: {}",
-                        uh_types::ai::EXTENDED_THINKING_LEVELS
-                            .iter()
-                            .map(|level| level.wire_name())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )));
-                }
-            }
-            "--print" | "-p" => {
-                result.print = true;
-                if let Some(next) = args.get(i + 1) {
-                    if !next.starts_with('@') && (!next.starts_with('-') || next.starts_with("---"))
-                    {
-                        result.messages.push(next.clone());
-                        result.positional.push(i + 1);
-                        i += 1;
-                    }
-                }
-            }
-            "--skill" => {
-                let value = require_value!(arg);
-                result.skills.push(value);
-            }
-            "--prompt-template" => {
-                let value = require_value!(arg);
-                result.prompt_templates.push(value);
-            }
-            "--no-skills" | "-ns" => result.no_skills = true,
-            "--no-prompt-templates" | "-np" => result.no_prompt_templates = true,
-            "--no-context-files" | "-nc" => result.no_context_files = true,
-            "--autonomous" => result.autonomous = true,
-            "--autonomous-gate" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result
-                    .autonomous_gates
-                    .get_or_insert_with(Vec::new)
-                    .push(value);
-            }
-            "--autonomous-gate-retries" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result.autonomous_gate_retries =
-                    parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
-            }
-            "--autonomous-gate-timeout-ms" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result.autonomous_gate_timeout_ms =
-                    parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 1, i128::from(u64::MAX), "u64::MAX");
-            }
-            "--autonomous-max-continuations" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result.autonomous_max_continuations =
-                    parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
-            }
-            "--autonomous-max-turns" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result.autonomous_max_turns =
-                    parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
-            }
-            "--autonomous-max-tokens" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result.autonomous_max_tokens =
-                    parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 1, i128::from(u64::MAX), "u64::MAX");
-            }
-            "--autonomous-timeout-ms" => {
-                result.autonomous = true;
-                let value = require_value!(arg);
-                result.autonomous_timeout_ms =
-                    parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 1, i128::from(u64::MAX), "u64::MAX");
-            }
-            "--background-wait-ms" => {
-                let value = require_value!(arg);
-                result.background_wait_ms = parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 0, i128::from(u64::MAX), "u64::MAX");
-            }
-            "--goal" => {
-                let value = require_value!(arg);
-                if value.trim().is_empty() {
-                    result
-                        .diagnostics
-                        .push(Diagnostic::error("--goal requires a non-empty objective"));
-                } else {
-                    result.goal = Some(value);
-                }
-            }
-            "--goal-token-budget" => {
-                let value = require_value!(arg);
-                result.goal_token_budget = parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
-            }
-            "--list-models" => {
-                let has_search = args
-                    .get(i + 1)
-                    .is_some_and(|next| !next.starts_with('-') && !next.starts_with('@'));
-                if !internal_runtime_command {
-                    result.diagnostics.push(Diagnostic::error(
-                        "--list-models was removed. Use \"unharnessed model list [search]\".",
-                    ));
-                    if has_search {
-                        i += 1;
-                    }
-                } else if has_search {
-                    result.list_models = Some(Some(args[i + 1].clone()));
-                    i += 1;
-                } else {
-                    result.list_models = Some(None);
-                }
-            }
-            "--verbose" => result.verbose = true,
-            "--offline" => result.offline = true,
-            _ if arg.starts_with("--resume=") => {
-                result.selecting.push(i);
-                let value = &arg["--resume=".len()..];
-                if value.is_empty() {
-                    result.resume_bare = true;
-                } else {
-                    result.resume = Some(value.to_string());
-                }
-            }
-            _ if arg.starts_with("--list-models=") => {
-                result.diagnostics.push(Diagnostic::error(
-                    "--list-models was removed. Use \"unharnessed model list [search]\".",
-                ));
-            }
-            _ if arg.starts_with('@') => {
-                result.file_args.push(arg[1..].to_string());
-                result.positional.push(i);
-            }
-            _ if arg.starts_with('-') => {
-                result
-                    .diagnostics
-                    .push(Diagnostic::error(format!("Unknown option: {arg}")));
-            }
-            _ => {
-                result.messages.push(arg.to_string());
-                result.positional.push(i);
-            }
+    // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.
+    // `--list-models`: only meaningful after the internal command rewrite.
+    if let Some(search) = matches.get_one::<String>("list_models") {
+        if internal {
+            result.list_models = Some(if search.is_empty() {
+                None
+            } else {
+                Some(search.clone())
+            });
+        } else {
+            result.diagnostics.push(Diagnostic::error(
+                "--list-models was removed. Use \"unharnessed model list [search]\".",
+            ));
         }
-        i += 1;
+    } else if matches.indices_of("list_models").is_some() {
+        if internal {
+            result.list_models = Some(None);
+        } else {
+            result.diagnostics.push(Diagnostic::error(
+                "--list-models was removed. Use \"unharnessed model list [search]\".",
+            ));
+        }
     }
 
+    if let Some(value) = matches.get_one::<String>("mode") {
+        if let Some(mode) = Mode::parse(value) {
+            result.mode = Some(mode);
+        } else {
+            result.diagnostics.push(Diagnostic::error(format!(
+                "Invalid --mode \"{value}\". Valid values: json, acp"
+            )));
+        }
+    }
+    if let Some(value) = matches.get_one::<String>("thinking") {
+        if let Some(level) = uh_types::ai::thinking_level_from_str(value) {
+            result.thinking = Some(level);
+        } else {
+            result.diagnostics.push(Diagnostic::error(format!(
+                "Invalid thinking level \"{value}\". Valid values: {}",
+                uh_types::ai::EXTENDED_THINKING_LEVELS
+                    .iter()
+                    .map(|level| level.wire_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    if let Some(value) = matches.get_one::<String>("models") {
+        result.models = Some(
+            value
+                .split(',')
+                .map(str::trim)
+                .map(str::to_string)
+                .collect(),
+        );
+    }
+    if let Some(value) = matches.get_one::<String>("tools") {
+        let tools: Vec<String> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let removed: Vec<&str> = tools
+            .iter()
+            .filter(|name| REMOVED_BUILTIN_TOOL_NAMES.contains(&name.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !removed.is_empty() {
+            result.diagnostics.push(Diagnostic::error(format!(
+                "Unknown built-in tool(s): {}. Available built-in tools: {}",
+                removed.join(", "),
+                BUILTIN_TOOL_NAMES.join(", ")
+            )));
+        }
+        result.tools = Some(tools);
+    }
+    if let Some(value) = matches.get_one::<String>("background_wait_ms") {
+        result.background_wait_ms =
+            parse_u64(value, "--background-wait-ms", &mut result.diagnostics);
+    }
+    if let Some(value) = matches.get_one::<String>("goal") {
+        if value.trim().is_empty() {
+            result
+                .diagnostics
+                .push(Diagnostic::error("--goal requires a non-empty objective"));
+        } else {
+            result.goal = Some(value.clone());
+        }
+    }
+    if let Some(value) = matches.get_one::<String>("goal_token_budget") {
+        result.goal_token_budget =
+            parse_positive_u32(value, "--goal-token-budget", &mut result.diagnostics);
+    }
+
+    // Autonomous numeric flags (each also flips `autonomous` on).
+    macro_rules! autonomous_u32 {
+        ($id:literal, $flag:literal, $field:ident) => {
+            if let Some(value) = matches.get_one::<String>($id) {
+                result.autonomous = true;
+                result.$field = parse_positive_u32(value, $flag, &mut result.diagnostics);
+            }
+        };
+    }
+    macro_rules! autonomous_u64 {
+        ($id:literal, $flag:literal, $field:ident) => {
+            if let Some(value) = matches.get_one::<String>($id) {
+                result.autonomous = true;
+                result.$field = parse_positive_u64(value, $flag, &mut result.diagnostics);
+            }
+        };
+    }
+    autonomous_u32!(
+        "autonomous_gate_retries",
+        "--autonomous-gate-retries",
+        autonomous_gate_retries
+    );
+    autonomous_u64!(
+        "autonomous_gate_timeout_ms",
+        "--autonomous-gate-timeout-ms",
+        autonomous_gate_timeout_ms
+    );
+    autonomous_u32!(
+        "autonomous_max_continuations",
+        "--autonomous-max-continuations",
+        autonomous_max_continuations
+    );
+    autonomous_u32!(
+        "autonomous_max_turns",
+        "--autonomous-max-turns",
+        autonomous_max_turns
+    );
+    autonomous_u64!(
+        "autonomous_max_tokens",
+        "--autonomous-max-tokens",
+        autonomous_max_tokens
+    );
+    autonomous_u64!(
+        "autonomous_timeout_ms",
+        "--autonomous-timeout-ms",
+        autonomous_timeout_ms
+    );
+    if let Some(values) = matches.get_many::<String>("autonomous_gate") {
+        result.autonomous = true;
+        result.autonomous_gates = Some(values.cloned().collect());
+    }
+
+    if bare_dash {
+        result
+            .diagnostics
+            .push(Diagnostic::error("Unknown option: -"));
+    }
+
+    finish(result)
+}
+
+fn finish(mut result: Args) -> Args {
     if result.goal_token_budget.is_some() && result.goal.is_none() {
         result
             .diagnostics
             .push(Diagnostic::error("--goal-token-budget requires --goal"));
     }
-    // The parse outcome, ids and flags only: the prompt text and the key
-    // values stay out of the log.
     tracing::debug!(
         target: "harness.cli",
         event = "cli_args",
@@ -520,28 +752,18 @@ pub fn parse_args(args: &[String]) -> Args {
         file_args = result.file_args.len(),
         diagnostics = result.diagnostics.len(),
     );
-
     result
 }
 
 /// The conversation an agent process is started on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentOn {
-    /// The one the launch chose; a new one where it chose none, or left
-    /// the choice to the user (`--resume` alone).
     Launch,
-    /// A new one, whatever the launch chose.
     New,
-    /// A saved one, which the client names itself (`--resume=<file>`).
     Saved,
 }
 
-/// The arguments of the agent process a client starts for this launch (the
-/// terminal UI): the launch's own options, without the messages and the
-/// `@file` arguments, which the client sends itself, then `--mode acp`.
-/// For another conversation than the launch's, they come without what
-/// chose that one; for a saved one, without `--no-session` either.
-/// `parsed` is what [`parse_args`] made of `args`.
+/// The arguments of the agent process a client starts for this launch.
 #[must_use]
 pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
     let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
@@ -565,28 +787,43 @@ pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
     out
 }
 
-/// `hasRequiredOptionValue` from args.ts: the value flag either consumes the
-/// next token or records a "requires a value" error.
-fn take_required_value(
-    args: &[String],
-    index: usize,
-    flag: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<String> {
-    let Some(next) = args.get(index + 1) else {
-        diagnostics.push(Diagnostic::error(format!("{flag} requires a value")));
-        return None;
-    };
-    let value_may_start_with_dash = FREEFORM_VALUE_FLAGS.contains(&flag);
-    let value_is_arbitrary_prompt_text = PROMPT_VALUE_FLAGS.contains(&flag);
-    if next == "--"
-        || (!value_is_arbitrary_prompt_text
-            && next.starts_with(if value_may_start_with_dash { "--" } else { "-" }))
-    {
-        diagnostics.push(Diagnostic::error(format!("{flag} requires a value")));
-        return None;
-    }
-    Some(next.clone())
+/// Metadata about a single declared flag, derived from the clap `Cli` surface.
+pub struct FlagMeta {
+    /// The canonical long flag, e.g. `--model`.
+    pub long: String,
+    /// Short aliases, e.g. `t` (the leading dash is added by callers).
+    pub shorts: Vec<char>,
+    /// True when the flag consumes a separate value token.
+    pub takes_value: bool,
+}
+
+/// Every declared flag, derived once from the clap `Cli` command metadata.
+/// `global_flags` and `command_registry` read their flag lists from here so
+/// the argv surface is declared in exactly one place (`Cli`).
+pub fn declared_flags() -> Vec<FlagMeta> {
+    use clap::CommandFactory;
+    let command = Cli::command();
+    command
+        .get_arguments()
+        .filter(|arg| {
+            arg.get_long().is_some()
+                || arg
+                    .get_short_and_visible_aliases()
+                    .is_some_and(|v| !v.is_empty())
+        })
+        .map(|arg| {
+            let mut shorts: Vec<char> = Vec::new();
+            if let Some(short) = arg.get_short() {
+                shorts.push(short);
+            }
+            shorts.extend(arg.get_visible_short_aliases().unwrap_or_default());
+            FlagMeta {
+                long: arg.get_long().map_or_else(String::new, str::to_string),
+                shorts,
+                takes_value: arg.get_action().takes_values(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -719,7 +956,7 @@ mod tests {
         assert!(read.messages.is_empty() && !out.contains(&"fix the tests".to_string()));
 
         // The launch's own mode does not win over the agent's.
-        let (_, read) = for_agent(&["--mode", "text", "hello"]);
+        let (_, read) = for_agent(&["--mode", "json", "hello"]);
         assert_eq!(read.mode, Some(Mode::Acp));
 
         // The internal marker is not an argument a process can be started with.
@@ -796,5 +1033,73 @@ mod tests {
         // The u64 flags accept the same value.
         let parsed = parse(&["--autonomous-timeout-ms", "4294967296"]);
         assert_eq!(parsed.autonomous_timeout_ms, Some(4_294_967_296));
+    }
+
+    // New clap-parsing paths (cases drawn from the review failure list): the
+    // value tokenizing is clap's, so these guard the mapping onto `Args`.
+    #[test]
+    fn clap_value_forms_and_multi_char_shorts() {
+        // `--flag=value` is accepted and mapped.
+        assert_eq!(
+            parse(&["--model=gpt-5", "hi"]).model.as_deref(),
+            Some("gpt-5")
+        );
+        // A value given to a boolean flag is an unknown option, not a clap dump.
+        assert_eq!(
+            last_error(&parse(&["--print=1"])),
+            "Unknown option: --print"
+        );
+        // Multi-character short flags are recognized, not positionals.
+        let parsed = parse(&["-nt", "-ns", "hello"]);
+        assert!(parsed.no_tools && parsed.no_skills);
+        assert_eq!(parsed.messages, ["hello"]);
+    }
+
+    #[test]
+    fn bare_dash_is_unknown_option() {
+        assert_eq!(last_error(&parse(&["-"])), "Unknown option: -");
+    }
+
+    #[test]
+    fn list_models_bare_outside_internal_is_removed() {
+        let parsed = parse(&["--list-models"]);
+        assert_eq!(
+            last_error(&parsed),
+            "--list-models was removed. Use \"unharnessed model list [search]\"."
+        );
+    }
+
+    #[test]
+    fn at_file_after_separator_is_a_message() {
+        let parsed = parse(&["--", "@foo"]);
+        assert!(parsed.file_args.is_empty());
+        assert_eq!(parsed.messages, ["@foo"]);
+    }
+
+    #[test]
+    fn resume_does_not_consume_an_at_file_as_selector() {
+        let parsed = parse(&["--resume", "@x"]);
+        assert!(parsed.resume_bare);
+        assert_eq!(parsed.file_args, ["x"]);
+    }
+
+    // Fixes from the wave-2 review: value flags consume an `@file` value,
+    // `--fork=<id>` is a conversation selector, a free-form flag rejects a
+    // `--`-prefixed value, and the value_name is stripped from diagnostics.
+    #[test]
+    fn value_flag_consumes_at_value_and_fork_equals_selects() {
+        let parsed = parse(&["--model", "@x", "hi"]);
+        assert_eq!(parsed.model.as_deref(), Some("@x"));
+        assert!(parsed.file_args.is_empty());
+        // `--fork=<id>` is a selecting argument (dropped for New/Saved).
+        let launch = ["--fork=abc", "--verbose"];
+        let args: Vec<String> = launch.iter().map(|s| s.to_string()).collect();
+        let out = agent_args(&args, &parse_args(&args), AgentOn::New);
+        assert_eq!(out, ["--verbose", "--mode", "acp"]);
+    }
+
+    #[test]
+    fn requires_value_names_only_the_flag() {
+        assert_eq!(last_error(&parse(&["--mode"])), "--mode requires a value");
     }
 }

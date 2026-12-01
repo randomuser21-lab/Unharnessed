@@ -20,6 +20,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # The `@file` image attachments are read as base64 payloads.
 base64 = "0.22"
+# argv parsing: clap derive is the single source of truth for the flag surface.
+clap = { version = "4", features = ["derive"] }
 
 [[bin]]
 name = "unharnessed"
