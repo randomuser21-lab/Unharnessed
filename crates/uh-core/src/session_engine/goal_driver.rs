@@ -109,12 +109,7 @@ pub struct GoalDriver {
     counted_no_progress_turn_ms: Option<i64>,
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
-}
+use crate::autonomous::now_millis;
 
 mod progress;
 

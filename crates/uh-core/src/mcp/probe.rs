@@ -151,14 +151,13 @@ async fn post_json_rpc(
         .bytes()
         .await
         .map_err(|_| PROBE_ERROR_INVALID_RESPONSE)?;
-    let payload = parse_rpc_response(status, &content_type, &bytes)?;
+    let payload = parse_rpc_response(&content_type, &bytes)?;
     Ok((status, session_id, payload))
 }
 
 /// Accept both single-JSON and SSE-framed streamable responses; only the
 /// JSON payload of `data:` lines is considered.
 fn parse_rpc_response(
-    status: u16,
     content_type: &str,
     body: &[u8],
 ) -> Result<Option<serde_json::Value>, &'static str> {
@@ -177,7 +176,6 @@ fn parse_rpc_response(
     } else {
         serde_json::from_slice::<serde_json::Value>(body).ok()
     };
-    let _ = status;
     Ok(value)
 }
 

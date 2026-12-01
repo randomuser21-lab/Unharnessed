@@ -83,25 +83,6 @@ def emit(data: dict[str, Any]) -> None:
     repl.emit(data)
 
 
-class _RlmNamespace:
-    """The `rlm.rlm` handle legacy kernel cells import.
-
-    The original RLM surface exposed sub-agent recursion through
-    ``rlm.spawn``. Recursion was retired, so the handle stays as a
-    compatibility surface: importing it still works, while ``spawn`` raises
-    an actionable error instead of leaving old cells with an ImportError
-    (or an AttributeError on a missing ``spawn``).
-    """
-
-    @staticmethod
-    def spawn(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError(
-            "rlm.spawn (sub-agents) is no longer supported in Unharnessed"
-        )
-
-
-rlm = _RlmNamespace()
-
 __all__ = [
     "BashHandle",
     "BashResult",
@@ -114,7 +95,6 @@ __all__ = [
     "emit",
     "gather",
     "host_request",
-    "rlm",
     "search_context",
 ]
 

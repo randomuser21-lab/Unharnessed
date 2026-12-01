@@ -30,7 +30,7 @@ mod stream;
 
 pub use stream::stream_openai_completions;
 
-pub const API_OPENAI_COMPLETIONS: &str = "openai-completions";
+const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 
 const REASONING_DETAILS_SIGNATURE_TYPE: &str = "openai-completions.reasoning_details.v1";
 pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
@@ -98,7 +98,7 @@ pub struct ResolvedCompat {
 
 /// Detect compatibility settings from provider and baseUrl for known providers.
 /// Provider takes precedence over URL-based detection since it's explicitly configured.
-pub fn detect_compat(model: &Model) -> ResolvedCompat {
+fn detect_compat(model: &Model) -> ResolvedCompat {
     let provider = model.provider.as_str();
     let base_url = model.base_url.as_str();
 

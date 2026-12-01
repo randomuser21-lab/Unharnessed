@@ -47,7 +47,11 @@ mod recent_state_anchor;
 // compact_session:: path stable (the facade's execute_compaction and
 // the tests glob).
 mod prepare;
-pub use prepare::{compute_cut, prepare_compaction, CompactSkip, CompactionPreparation};
+pub use prepare::{prepare_compaction, CompactSkip, CompactionPreparation};
+// The session-cut test seam is re-exported for the tests glob only (prod has no
+// `compute_cut` re-export).
+#[cfg(test)]
+pub(crate) use prepare::compute_cut;
 
 // The test mass (the in-file unit battery) moved to the child module at
 // the same tree position (compact_session::tests) and splits by test

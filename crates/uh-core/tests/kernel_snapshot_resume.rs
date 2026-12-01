@@ -195,6 +195,7 @@ async fn tool_result_texts(engine: &uh_core::session_engine::engine::SessionEngi
 /// Drive one prompt to idle and return the loop's settled messages.
 async fn run_turn(engine: &uh_core::session_engine::engine::SessionEngine, text: &str) {
     let outcome = engine
+        .session
         .prompt(text, PromptOptions::default())
         .await
         .expect("prompt");
@@ -233,8 +234,6 @@ impl Fixture {
         faux: &FauxSession,
     ) -> SessionEngineConfig {
         SessionEngineConfig {
-            steering_mode: None,
-            follow_up_mode: None,
             cwd: self.cwd.clone(),
             agent_dir: self.agent_dir.clone(),
             model: Some(agent_model(&faux.model)),

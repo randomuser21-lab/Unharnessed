@@ -223,7 +223,7 @@ class _Generation:
                         await self.session.initialize()
                         await self.discover()
                     except Exception as exc:
-                        if self._stderr is None or _is_exception_group(exc):
+                        if self._stderr is None or isinstance(exc, BaseExceptionGroup):
                             raise
                         startup_failure = exc
                     if startup_failure is None and self._stderr is not None:
@@ -1001,13 +1001,6 @@ def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
             raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
         env[key] = os.environ[source]
     return env
-
-
-def _is_exception_group(exc: BaseException) -> bool:
-    try:
-        return isinstance(exc, BaseExceptionGroup)
-    except NameError:  # pragma: no cover - Python 3.10
-        return False
 
 
 def _configured_stdio_values(config: dict[str, Any], env: dict[str, str]) -> tuple[str, ...]:

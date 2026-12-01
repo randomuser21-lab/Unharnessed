@@ -16,3 +16,7 @@ test-compile-*.log
 
 # Local agent state (credentials, sessions, kernel venv, tool logs)
 .unharnessed/
+
+# mx worker scratch (per-worker OUTBOX/logs) and local harness config
+sandbox/
+.opencode/

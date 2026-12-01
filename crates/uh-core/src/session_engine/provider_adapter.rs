@@ -10,19 +10,6 @@ use uh_agent::stream::{LlmContext, ModelStream, StreamFn, StreamRequestOptions};
 use uh_agent::types::{Model as AgentModel, ThinkingLevel};
 use uh_types::ai::Model;
 
-/// Generic wire-shape round-trip, retained only for the wire-shape regression
-/// tests in this module and the cross-crate test suites. Every production
-/// boundary uses the typed [`uh_agent::ai_convert`] conversions instead.
-pub fn json_round_trip<T, U>(value: &T) -> Option<U>
-where
-    T: serde::Serialize,
-    U: serde::de::DeserializeOwned,
-{
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
-}
-
 /// Thinking-level mapping across the two crates.
 #[must_use]
 pub fn map_thinking_level(level: uh_types::ai::ModelThinkingLevel) -> ThinkingLevel {
@@ -183,7 +170,6 @@ pub fn stream_once(
             timeout_ms: None,
         },
         reasoning: Some(model_thinking_level(options.reasoning)),
-        thinking_budgets: None,
     };
     let stream = uh_ai::stream_simple(model, &ai_context, Some(stream_options))
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -204,7 +190,11 @@ pub fn stream_once(
     });
     // Keep the pump task alive as long as the stream lives.
     let (forwarder, consumer) = (forwarder, consumer);
-    Ok(consumer_pump(forwarder, consumer, cancel))
+    Ok(Box::new(PumpedStream {
+        _forwarder: forwarder,
+        stream: consumer,
+        cancel,
+    }))
 }
 
 /// A stream adapter pinned to one target: the headless runtimes (print and
@@ -271,19 +261,6 @@ pub fn convert_stream_event_owned(
     uh_agent::ai_convert::stream_event_from_ai(event)
 }
 
-/// Wrap the consumer so the pump task is aborted when the stream drops.
-fn consumer_pump(
-    forwarder: tokio::task::JoinHandle<()>,
-    consumer: uh_agent::stream::AssistantMessageEventStream,
-    cancel: tokio_util::sync::CancellationToken,
-) -> Box<dyn ModelStream> {
-    Box::new(PumpedStream {
-        _forwarder: forwarder,
-        stream: consumer,
-        cancel,
-    })
-}
-
 /// A `ModelStream` whose lifetime keeps the uh-ai pump task alive and owns
 /// the fetch's cancellation token (the transport half of the turn-abort:
 /// the token cancels the in-flight request exactly where TS's fetch
@@ -334,6 +311,19 @@ mod tests {
     //! parts), leaving the provider with a system prompt only.
 
     use super::*;
+
+    /// Generic wire-shape round-trip for the wire-shape regression tests: every
+    /// production boundary uses the typed [`uh_agent::ai_convert`] conversions
+    /// instead.
+    fn json_round_trip<T, U>(value: &T) -> Option<U>
+    where
+        T: serde::Serialize,
+        U: serde::de::DeserializeOwned,
+    {
+        serde_json::to_value(value)
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+    }
 
     #[tokio::test]
     async fn live_target_service_tier_reaches_provider_and_reset() {

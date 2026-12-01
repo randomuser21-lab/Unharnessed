@@ -18,7 +18,7 @@ pub use uh_types::ai::{
     ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString, OpenAiCompletionsCompat,
     OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
     OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
-    TextSignaturePhase, TextSignatureV1, ThinkingBudgets, ThinkingContent, ThinkingFormat,
+    TextSignaturePhase, TextSignatureV1, ThinkingContent, ThinkingFormat,
     ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage, Transport, Usage,
     UsageCost, UserContent as UserMessageContent, UserContentBlock as UserOrToolContent,
     UserMessage, SESSION_TAIL_PREFIX,
@@ -118,7 +118,6 @@ pub struct SimpleStreamOptions {
     pub base: StreamOptions,
     /// Explicit model reasoning selection. Omit to preserve the provider default.
     pub reasoning: Option<ModelThinkingLevel>,
-    pub thinking_budgets: Option<ThinkingBudgets>,
 }
 
 impl SimpleStreamOptions {
@@ -127,7 +126,6 @@ impl SimpleStreamOptions {
         Self {
             base,
             reasoning: None,
-            thinking_budgets: None,
         }
     }
 }

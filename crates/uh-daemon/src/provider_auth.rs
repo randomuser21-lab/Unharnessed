@@ -15,17 +15,6 @@ pub enum AuthType {
     ApiKey,
 }
 
-impl AuthType {
-    /// The row's auth label (TS `authLabel`).
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            AuthType::Oauth => "subscription",
-            AuthType::ApiKey => "api key",
-        }
-    }
-}
-
 /// How the login runs: the frontend prompts for the key, or the
 /// composition root runs the provider's flow against the inline auth
 /// panel (TS splits the same way: `showApiKeyLoginDialog` vs the

@@ -33,21 +33,6 @@ pub fn calculate_context_tokens(usage: &Value) -> u64 {
         })
 }
 
-/// Assistant usage that is safe to read (TS `getAssistantUsage` skips
-/// aborted and error stops).
-pub fn valid_assistant_usage(message: &Value) -> Option<Value> {
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    if let Some("aborted" | "error") = message.get("stopReason").and_then(Value::as_str) {
-        return None;
-    }
-    message
-        .get("usage")
-        .cloned()
-        .filter(|usage| !usage.is_null())
-}
-
 /// Chars/4 heuristic token estimate (TS `estimateTokens`): text and thinking
 /// content counts, tool calls count their serialized arguments, images count
 /// as 4800 chars.
@@ -120,28 +105,6 @@ mod tests {
             ),
             42
         );
-    }
-
-    #[test]
-    fn assistant_usage_skips_aborted_and_error_stops() {
-        assert_eq!(
-            valid_assistant_usage(&json!({ "role": "user", "usage": { "input": 1 } })),
-            None
-        );
-        assert_eq!(
-            valid_assistant_usage(
-                &json!({ "role": "assistant", "stopReason": "aborted", "usage": { "input": 1 } })
-            ),
-            None
-        );
-        assert_eq!(
-            valid_assistant_usage(
-                &json!({ "role": "assistant", "stopReason": "error", "usage": { "input": 1 } })
-            ),
-            None
-        );
-        let usage = valid_assistant_usage(&json!({ "role": "assistant", "usage": { "input": 3 } }));
-        assert_eq!(usage, Some(json!({ "input": 3 })));
     }
 
     #[test]

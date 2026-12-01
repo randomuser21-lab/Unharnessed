@@ -18,8 +18,7 @@ fn is_process_alive(pid: u32) -> bool {
 /// Ported from `utils/dir-lock.ts`.
 pub(crate) enum DirLockAttempt {
     Acquired,
-    Held,
-    Reclaimed,
+    Busy,
 }
 
 fn strict_pid(raw: Option<&str>) -> Option<u32> {
@@ -56,7 +55,7 @@ fn try_acquire_dir_lock(lock_path: &Path) -> anyhow::Result<DirLockAttempt> {
         Ok(raw) => strict_pid(Some(&raw)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let _ = std::fs::remove_file(&temp_path);
-            return Ok(DirLockAttempt::Reclaimed);
+            return Ok(DirLockAttempt::Busy);
         }
         Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
             // Legacy directory lock from the old protocol.
@@ -80,17 +79,13 @@ fn try_acquire_dir_lock(lock_path: &Path) -> anyhow::Result<DirLockAttempt> {
         ));
         match std::fs::rename(lock_path, &aside_path) {
             Ok(()) => {
-                if std::fs::remove_file(&aside_path).is_ok() {
-                    DirLockAttempt::Reclaimed
-                } else {
-                    DirLockAttempt::Held
-                }
+                let _ = std::fs::remove_file(&aside_path);
+                DirLockAttempt::Busy
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DirLockAttempt::Reclaimed,
-            Err(_) => DirLockAttempt::Held,
+            Err(_) => DirLockAttempt::Busy,
         }
     } else {
-        DirLockAttempt::Held
+        DirLockAttempt::Busy
     };
     let _ = std::fs::remove_file(&temp_path);
     Ok(result)
@@ -127,7 +122,7 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
                 }
                 return Ok(Guard(lock_dir));
             }
-            DirLockAttempt::Held | DirLockAttempt::Reclaimed => {
+            DirLockAttempt::Busy => {
                 tokio::time::sleep(std::time::Duration::from_millis(BOOTSTRAP_LOCK_RETRY_MS)).await;
             }
         }

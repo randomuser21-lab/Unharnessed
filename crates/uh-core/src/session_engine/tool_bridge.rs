@@ -61,37 +61,21 @@ impl ToolDefinitionBridge {
     }
 }
 
-fn convert_content(result: ToolExecutionResult) -> Vec<ToolResultContent> {
-    // Truncate long text output at the source so a huge cell result cannot
-    // flood the model context; images pass through untouched.
-    let blocks = result
-        .content
-        .into_iter()
-        .map(|block| match block {
-            crate::tools::tool_definition::ToolContentBlock::Text { text } => {
-                let total = text.len() as u64;
-                crate::tools::tool_definition::ToolContentBlock::Text {
-                    text: crate::session_engine::ipython_jobs::truncate_tool_output(
-                        &text,
-                        None,
-                        total,
-                    ),
-                }
-            }
-            other => other,
-        })
-        .collect();
-    convert_content_blocks(blocks)
-}
-
 fn convert_content_blocks(
     blocks: Vec<crate::tools::tool_definition::ToolContentBlock>,
 ) -> Vec<ToolResultContent> {
+    // Truncate long text output at the source so a huge cell result cannot
+    // flood the model context; images pass through untouched.
     blocks
         .into_iter()
         .map(|block| match block {
             crate::tools::tool_definition::ToolContentBlock::Text { text } => {
-                ToolResultContent::text(text)
+                let total = text.len() as u64;
+                ToolResultContent::text(crate::session_engine::ipython_jobs::truncate_tool_output(
+                    &text,
+                    None,
+                    total,
+                ))
             }
             crate::tools::tool_definition::ToolContentBlock::Image { data, mime_type } => {
                 ToolResultContent::Image(uh_agent::types::ImageContent { data, mime_type })
@@ -391,15 +375,17 @@ impl AgentTool for ToolDefinitionBridge {
                         } else {
                             None
                         };
-                        log.record(super::tool_usage_log::ToolUsageLog::entry(
-                            &tool_name,
-                            &session_id,
-                            &tool_call_id,
-                            logged_params,
-                            duration_ms,
-                            !result.is_error,
-                            error_message.as_deref(),
-                            &excerpt,
+                        log.record(&super::tool_usage_log::ToolUsageLog::entry(
+                            super::tool_usage_log::Entry {
+                                tool: &tool_name,
+                                session_id: &session_id,
+                                tool_call_id: &tool_call_id,
+                                params: logged_params,
+                                duration_ms,
+                                ok: !result.is_error,
+                                error: error_message.as_deref(),
+                                output_excerpt: &excerpt,
+                            },
                         ));
                     }
                     let details = result.details.clone().unwrap_or(serde_json::Value::Null);
@@ -414,7 +400,7 @@ impl AgentTool for ToolDefinitionBridge {
                         ok = !is_error,
                     );
                     Ok(AgentToolResult {
-                        content: convert_content(result),
+                        content: convert_content_blocks(result.content),
                         details,
                         terminate: None,
                         is_error,
@@ -423,15 +409,17 @@ impl AgentTool for ToolDefinitionBridge {
                 Err(error) => {
                     if let (Some(log), Some(logged_params)) = (&log, logged_params.as_ref()) {
                         let message = format!("{error:#}");
-                        log.record(super::tool_usage_log::ToolUsageLog::entry(
-                            &tool_name,
-                            &session_id,
-                            &tool_call_id,
-                            logged_params,
-                            duration_ms,
-                            false,
-                            Some(&message),
-                            "",
+                        log.record(&super::tool_usage_log::ToolUsageLog::entry(
+                            super::tool_usage_log::Entry {
+                                tool: &tool_name,
+                                session_id: &session_id,
+                                tool_call_id: &tool_call_id,
+                                params: logged_params,
+                                duration_ms,
+                                ok: false,
+                                error: Some(&message),
+                                output_excerpt: "",
+                            },
                         ));
                     }
                     tracing::info!(
@@ -537,15 +525,17 @@ impl AgentTool for ToolDefinitionBridge {
                                 // No per-cell timing survives a failed merged
                                 // request; never present the batch wall time
                                 // as if it belonged to each call.
-                                log.record(super::tool_usage_log::ToolUsageLog::entry(
-                                    &tool_name,
-                                    &session_id,
-                                    &id,
-                                    &params,
-                                    0,
-                                    false,
-                                    Some(&message),
-                                    "",
+                                log.record(&super::tool_usage_log::ToolUsageLog::entry(
+                                    super::tool_usage_log::Entry {
+                                        tool: &tool_name,
+                                        session_id: &session_id,
+                                        tool_call_id: &id,
+                                        params: &params,
+                                        duration_ms: 0,
+                                        ok: false,
+                                        error: Some(&message),
+                                        output_excerpt: "",
+                                    },
                                 ));
                             }
                         }
@@ -616,15 +606,17 @@ impl AgentTool for ToolDefinitionBridge {
                         // provides one, and leave it unset otherwise.
                         let duration_ms =
                             cell_duration_ms(combined.details.as_ref(), local).unwrap_or(0);
-                        log.record(super::tool_usage_log::ToolUsageLog::entry(
-                            &tool_name,
-                            &session_id,
-                            &id,
-                            &params,
-                            duration_ms,
-                            !is_error,
-                            error.as_deref(),
-                            &body,
+                        log.record(&super::tool_usage_log::ToolUsageLog::entry(
+                            super::tool_usage_log::Entry {
+                                tool: &tool_name,
+                                session_id: &session_id,
+                                tool_call_id: &id,
+                                params: &params,
+                                duration_ms,
+                                ok: !is_error,
+                                error: error.as_deref(),
+                                output_excerpt: &body,
+                            },
                         ));
                     }
                     let total = body.len() as u64;

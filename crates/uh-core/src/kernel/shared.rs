@@ -178,22 +178,7 @@ pub struct HostRequestPayload {
 pub type HostHandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub type HostHandlerFn = Arc<dyn Fn(HostRequestPayload) -> HostHandlerFuture + Send + Sync>;
 
-/// Handles one typed request from Python code running in the kernel.
-/// The returned value is delivered verbatim to the Python caller.
-pub trait HostRequestHandler: Send + Sync {
-    fn handle(&self, payload: HostRequestPayload) -> HostHandlerFuture;
-}
-
-impl<F> HostRequestHandler for F
-where
-    F: Fn(HostRequestPayload) -> HostHandlerFuture + Send + Sync,
-{
-    fn handle(&self, payload: HostRequestPayload) -> HostHandlerFuture {
-        self(payload)
-    }
-}
-
-/// Build a [`HostRequestHandler`] from a closure returning a future.
+/// Build a [`HostHandlerFn`] from a closure returning a future.
 pub fn host_handler<F, Fut>(f: F) -> HostHandlerFn
 where
     F: Fn(HostRequestPayload) -> Fut + Send + Sync + 'static,

@@ -5,23 +5,6 @@
 
 use uh_types::ai::ModelThinkingLevel;
 
-/// Supported reasoning-effort levels (`THINKING_LEVELS` in the TS product).
-pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// Parse a thinking level value into the shared uh-types enum.
-pub fn parse_thinking_level(value: &str) -> Option<ModelThinkingLevel> {
-    match value {
-        "off" => Some(ModelThinkingLevel::Off),
-        "minimal" => Some(ModelThinkingLevel::Minimal),
-        "low" => Some(ModelThinkingLevel::Low),
-        "medium" => Some(ModelThinkingLevel::Medium),
-        "high" => Some(ModelThinkingLevel::High),
-        "xhigh" => Some(ModelThinkingLevel::Xhigh),
-        "max" => Some(ModelThinkingLevel::Max),
-        _ => None,
-    }
-}
-
 /// Removed built-in tool names that used to exist and now produce an error.
 const REMOVED_BUILTIN_TOOL_NAMES: [&str; 5] = ["read", "write", "grep", "find", "ls"];
 /// Current built-in tool names reported in tool validation errors.
@@ -38,7 +21,6 @@ pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0unharnessed-runtime-command
 /// Output mode selected by `--mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    Text,
     Json,
     Acp,
 }
@@ -46,7 +28,6 @@ pub enum Mode {
 impl Mode {
     pub fn parse(value: &str) -> Option<Mode> {
         match value {
-            "text" => Some(Mode::Text),
             "json" => Some(Mode::Json),
             "acp" => Some(Mode::Acp),
             _ => None,
@@ -55,7 +36,6 @@ impl Mode {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Mode::Text => "text",
             Mode::Json => "json",
             Mode::Acp => "acp",
         }
@@ -201,44 +181,35 @@ impl Args {
     }
 }
 
-fn parse_positive_u32(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u32> {
+fn parse_bounded<T>(
+    value: &str,
+    flag: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    min: i128,
+    max: i128,
+    max_name: &str,
+) -> Option<T>
+where
+    T: TryFrom<i128>,
+{
     // Number() accepts arbitrary precision, so parse as i128 to cover the
-    // full accepted range before the integer/positivity/range checks. The
-    // u32::MAX bound is the point of the function: a value past it is a
-    // user error, never a silent truncation into the flag's u32 field.
+    // full accepted range before the integer/positivity/range checks. A
+    // value past `max` is a user error, never a silent truncation into the
+    // flag's bounded field.
     match value.trim().parse::<i128>() {
-        Ok(parsed) if parsed > 0 && parsed <= i128::from(u32::MAX) => u32::try_from(parsed).ok(),
+        Ok(parsed) if parsed >= min && parsed <= max => T::try_from(parsed).ok(),
         _ => {
+            let kind = if min > 0 {
+                "a positive integer"
+            } else {
+                "an integer"
+            };
             diagnostics.push(Diagnostic::error(format!(
-                "{flag} must be a positive integer between 1 and u32::MAX (4294967295)"
+                "{flag} must be {kind} between {min} and {max_name} ({max})"
             )));
             None
         }
     }
-}
-
-fn parse_positive_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
-    // Number() accepts arbitrary precision, so parse as i128 to cover the
-    // full accepted range before the integer/positivity check.
-    match value.trim().parse::<i128>() {
-        Ok(parsed) if parsed > 0 && parsed <= i128::from(u64::MAX) => u64::try_from(parsed).ok(),
-        _ => {
-            diagnostics.push(Diagnostic::error(format!(
-                "{flag} must be a positive integer between 1 and u64::MAX (18446744073709551615)"
-            )));
-            None
-        }
-    }
-}
-
-fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
-    let parsed = value.trim().parse::<u64>().ok();
-    if parsed.is_none() {
-        diagnostics.push(Diagnostic::error(format!(
-            "{flag} must be an integer between 0 and u64::MAX (18446744073709551615)"
-        )));
-    }
-    parsed
 }
 
 /// Parse the CLI arguments the same way `parseArgs` in `cli/args.ts` does.
@@ -372,12 +343,16 @@ pub fn parse_args(args: &[String]) -> Args {
             }
             "--thinking" => {
                 let level = require_value!(arg);
-                if let Some(level) = parse_thinking_level(&level) {
+                if let Some(level) = uh_types::ai::thinking_level_from_str(&level) {
                     result.thinking = Some(level);
                 } else {
                     result.diagnostics.push(Diagnostic::error(format!(
                         "Invalid thinking level \"{level}\". Valid values: {}",
-                        THINKING_LEVELS.join(", ")
+                        uh_types::ai::EXTENDED_THINKING_LEVELS
+                            .iter()
+                            .map(|level| level.wire_name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )));
                 }
             }
@@ -416,41 +391,41 @@ pub fn parse_args(args: &[String]) -> Args {
                 result.autonomous = true;
                 let value = require_value!(arg);
                 result.autonomous_gate_retries =
-                    parse_positive_u32(&value, arg, &mut result.diagnostics);
+                    parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
             }
             "--autonomous-gate-timeout-ms" => {
                 result.autonomous = true;
                 let value = require_value!(arg);
                 result.autonomous_gate_timeout_ms =
-                    parse_positive_u64(&value, arg, &mut result.diagnostics);
+                    parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 1, i128::from(u64::MAX), "u64::MAX");
             }
             "--autonomous-max-continuations" => {
                 result.autonomous = true;
                 let value = require_value!(arg);
                 result.autonomous_max_continuations =
-                    parse_positive_u32(&value, arg, &mut result.diagnostics);
+                    parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
             }
             "--autonomous-max-turns" => {
                 result.autonomous = true;
                 let value = require_value!(arg);
                 result.autonomous_max_turns =
-                    parse_positive_u32(&value, arg, &mut result.diagnostics);
+                    parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
             }
             "--autonomous-max-tokens" => {
                 result.autonomous = true;
                 let value = require_value!(arg);
                 result.autonomous_max_tokens =
-                    parse_positive_u64(&value, arg, &mut result.diagnostics);
+                    parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 1, i128::from(u64::MAX), "u64::MAX");
             }
             "--autonomous-timeout-ms" => {
                 result.autonomous = true;
                 let value = require_value!(arg);
                 result.autonomous_timeout_ms =
-                    parse_positive_u64(&value, arg, &mut result.diagnostics);
+                    parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 1, i128::from(u64::MAX), "u64::MAX");
             }
             "--background-wait-ms" => {
                 let value = require_value!(arg);
-                result.background_wait_ms = parse_u64(&value, arg, &mut result.diagnostics);
+                result.background_wait_ms = parse_bounded::<u64>(&value, arg, &mut result.diagnostics, 0, i128::from(u64::MAX), "u64::MAX");
             }
             "--goal" => {
                 let value = require_value!(arg);
@@ -464,7 +439,7 @@ pub fn parse_args(args: &[String]) -> Args {
             }
             "--goal-token-budget" => {
                 let value = require_value!(arg);
-                result.goal_token_budget = parse_positive_u32(&value, arg, &mut result.diagnostics);
+                result.goal_token_budget = parse_bounded::<u32>(&value, arg, &mut result.diagnostics, 1, i128::from(u32::MAX), "u32::MAX");
             }
             "--list-models" => {
                 let has_search = args

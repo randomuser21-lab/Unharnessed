@@ -58,13 +58,6 @@ pub trait McpLoginUi: Send + Sync {
     fn on_manual_code_input(&self) -> Option<Pin<Box<dyn Future<Output = Option<String>> + Send>>>;
 }
 
-/// Wall-clock milliseconds since the epoch (the `expires` convention).
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(i64::MAX, |elapsed| elapsed.as_millis() as i64)
-}
-
 /// Build the credential the flow persists. A missing `expires_in` defaults
 /// to one hour; some servers omit `refresh_token` on refresh, so the prior
 /// one is kept.
@@ -85,7 +78,7 @@ fn to_credentials(
         // `expires_in` is unvalidated input from the token endpoint; a
         // huge or negative value must saturate, never overflow into a
         // wrapped expiry.
-        expires: now_ms()
+        expires: (super::now_ms() as i64)
             .saturating_add(
                 token
                     .expires_in
@@ -634,7 +627,7 @@ mod tests {
         // Adding the current time to MIN stays just above MIN (no wrap);
         // the buffered expiry must remain in the far past.
         assert!(expiry_for(i64::MIN) < 0);
-        assert!(expiry_for(-1) < now_ms());
+        assert!(expiry_for(-1) < crate::mcp::now_ms() as i64);
     }
 
     /// PRM metadata, its issuer's metadata, DCR, and the token endpoint —

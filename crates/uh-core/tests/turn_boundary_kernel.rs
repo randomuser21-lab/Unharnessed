@@ -215,8 +215,6 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
     let engine = create_session(SessionEngineConfig {
         queued_steering_probe: None,
         image_model_router: None,
-        steering_mode: None,
-        follow_up_mode: None,
         cwd: cwd.clone(),
         agent_dir,
         model: Some(model),
@@ -225,22 +223,20 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         tools: Vec::new(),
         custom_system_prompt: None,
         prompt_guidelines: Vec::new(),
-        generic_mcp_servers: Vec::new(),
         session_manager: Some(session),
-        extra_host_handlers: None,
         additional_skill_paths: Vec::new(),
         additional_prompt_paths: Vec::new(),
         extra_builtin_skill_overrides: Vec::new(),
         model_info: Some(registry_model()),
         mcp_manager: None,
         prewarm_ipython_kernel: None,
-        on_background_work_settled: None,
         queued_goal_context_purge: None,
     })
     .await
     .expect("create_session");
 
     let outcome = engine
+        .session
         .prompt("run the harness cell", PromptOptions::default())
         .await
         .expect("prompt");

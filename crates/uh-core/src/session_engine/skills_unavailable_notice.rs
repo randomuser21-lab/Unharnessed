@@ -20,12 +20,6 @@ use crate::kernel::bootstrap::UnavailablePythonSkills;
 /// The notice's `customType` (TS `PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE`).
 pub const PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE: &str = "python_skills_unavailable";
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
-}
-
 /// The notice text (TS `_onPythonSkillsUnavailable`'s builder): the
 /// `[python-skills-unavailable]` header, the per-skill import errors, and
 /// the fix hint.
@@ -58,7 +52,7 @@ pub fn notice_message(errors: &UnavailablePythonSkills) -> CustomMessage {
         details: Some(serde_json::json!({
             "skills": errors.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
         })),
-        timestamp: now_millis(),
+        timestamp: crate::session_engine::messages::now_millis(),
         rest: serde_json::Map::default(),
     }
 }

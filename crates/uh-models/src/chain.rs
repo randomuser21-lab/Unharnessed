@@ -34,7 +34,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::additions::{merge_model_additions, ModelAdditions, MODEL_ADDITIONS_URL};
 use crate::bundled::{load_bundled_models, BundledAssets};
@@ -47,28 +47,6 @@ use crate::Model;
 
 /// The provider-model-catalog cache file, beside models.json.
 pub const PROVIDER_CATALOG_CACHE_FILE: &str = "provider-model-catalog.v1.json";
-
-/// What started a refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefreshTrigger {
-    /// Process startup (background, non-blocking, forced).
-    Startup,
-    /// The hourly timer (interval-gated).
-    Hourly,
-    /// The model/plugin picker opened (interval-gated).
-    PickerOpen,
-    /// Auth changed (forced — the account's view may be different).
-    AuthChange,
-}
-
-impl RefreshTrigger {
-    /// Forced triggers skip the hourly gating window (startup and auth
-    /// change; the hourly and picker-open triggers stay gated).
-    #[must_use]
-    pub fn forced(self) -> bool {
-        matches!(self, RefreshTrigger::Startup | RefreshTrigger::AuthChange)
-    }
-}
 
 /// The catalog subsystem facade: no-cold-start resolution + refresh.
 pub struct ModelCatalog {
@@ -88,8 +66,6 @@ pub struct ModelCatalog {
     bundled: BundledAssets,
     templates: PinnedTemplates,
     compiled: Arc<Vec<Model>>,
-    /// Guards [`ModelCatalog::spawn_hourly_refresh`]: one loop per instance.
-    hourly_loop: OnceLock<()>,
 }
 
 impl ModelCatalog {
@@ -147,7 +123,6 @@ impl ModelCatalog {
                 .map_or_else(BundledAssets::at_package_root, BundledAssets::from_dir),
             templates,
             compiled,
-            hourly_loop: OnceLock::new(),
         }
     }
 
@@ -261,42 +236,6 @@ impl ModelCatalog {
                 "openrouter list refresh settled"
             );
         }
-    }
-
-    fn spawn_refresh(self: &Arc<Self>, trigger: RefreshTrigger, force: bool) {
-        let catalog = Arc::clone(self);
-        // Fire-and-forget: the spawned task must never keep the runtime
-        // alive on its own and must never propagate errors.
-        tokio::spawn(async move {
-            let refreshed = catalog.refresh(force).await;
-            tracing::debug!(
-                event = "model_catalog_refresh",
-                trigger = ?trigger,
-                refreshed = refreshed.map(|models| models.len()),
-                "catalog refresh settled"
-            );
-        });
-    }
-
-    /// The hourly background refresh loop. One loop per catalog instance:
-    /// the process-shared catalog (uh-core's `catalog_chain`) serves the
-    /// whole process, so the first caller arms it and later calls are
-    /// no-ops. Errors never surface; the task does not keep the runtime
-    /// alive.
-    pub fn spawn_hourly_refresh(self: &Arc<Self>) {
-        if self.hourly_loop.set(()).is_err() {
-            return;
-        }
-        let catalog = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(
-                crate::CATALOG_REFRESH_INTERVAL_MS,
-            ));
-            loop {
-                interval.tick().await;
-                catalog.spawn_refresh(RefreshTrigger::Hourly, false);
-            }
-        });
     }
 
     /// Awaited refresh of the public provider catalog and its additions.
@@ -473,14 +412,6 @@ mod tests {
                 .unwrap()
                 .base_url
         );
-    }
-
-    #[test]
-    fn triggers_force_per_trigger_kind() {
-        assert!(RefreshTrigger::Startup.forced());
-        assert!(RefreshTrigger::AuthChange.forced());
-        assert!(!RefreshTrigger::Hourly.forced());
-        assert!(!RefreshTrigger::PickerOpen.forced());
     }
 
     fn now_ms() -> u64 {

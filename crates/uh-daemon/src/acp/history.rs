@@ -523,7 +523,7 @@ async fn delete(
         session.get_session_dir().to_path_buf()
     };
     let agent_dir = Arc::clone(agent_dir);
-    blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let path = saved_file(&session_dir, &session_id)?;
         let _lease = hold(&path, &agent_dir)?;
         std::fs::remove_file(&path).map_err(|error| format!("It was not deleted: {error}"))?;
@@ -537,6 +537,7 @@ async fn delete(
         Ok(())
     })
     .await
+    .unwrap_or_else(|_| Err("The task failed.".to_string()))
 }
 
 /// The file of the saved session `session_id`.
@@ -565,12 +566,4 @@ fn hold(path: &Path, agent_dir: &Path) -> Result<crate::lease::SessionLease, Str
             format!("The conversation could not be locked: {error:#}")
         }
     })
-}
-
-async fn blocking(
-    work: impl FnOnce() -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|_| Err("The task failed.".to_string()))
 }

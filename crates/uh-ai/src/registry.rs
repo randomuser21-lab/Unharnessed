@@ -100,7 +100,7 @@ pub fn unregister_api_providers(source_id: &str) {
 ///
 /// Panics if the registry `RwLock` is poisoned (a thread panicked while
 /// holding it).
-pub fn register_builtin_api_providers() {
+fn register_builtin_api_providers() {
     let mut registry = registry().write().unwrap();
     let builtins: Vec<Arc<dyn Provider>> = vec![Arc::new(
         crate::providers::openai_completions::OpenAICompletionsProvider,

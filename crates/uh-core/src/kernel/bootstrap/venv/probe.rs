@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use super::{
-    collect_python_files, runtime_source::pinned_dill_version, Digest, HashMap, KernelPythonSkill,
+    collect_runtime_files, runtime_source::pinned_dill_version, Digest, HashMap, KernelPythonSkill,
     Mutex, Path, PathBuf, Stdio, DEFAULT_RLM_EXTRA_PACKAGES,
 };
 
@@ -408,7 +408,7 @@ fn installed_runtime_stat_key(python: &Path, venv: &Path) -> String {
 /// caches are excluded so imports don't move the signature.
 fn python_tree_stat_signature(dir: &Path) -> anyhow::Result<String> {
     let mut files = Vec::new();
-    collect_python_files(dir, &mut files)?;
+    collect_runtime_files(dir, &mut files)?;
     files.sort();
     let mut hasher = sha2::Sha256::new();
     for file in &files {
@@ -460,7 +460,7 @@ pub(super) fn installed_package_dir(venv: &Path, package: &str) -> Option<PathBu
 /// `hash_runtime_source`) — packaged data files included, caches excluded.
 fn hash_installed_tree(dir: &Path) -> anyhow::Result<String> {
     let mut files = Vec::new();
-    collect_python_files(dir, &mut files)?;
+    collect_runtime_files(dir, &mut files)?;
     files.sort();
     let mut hasher = sha2::Sha256::new();
     for file in &files {

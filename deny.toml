@@ -11,12 +11,6 @@ yanked = "deny"
 # Triaged exceptions — every entry must carry a reason and a review date;
 # a landed fix upstream means the entry is removed instead of silenced.
 ignore = [
-  # Marvin Attack timing sidechannel in rsa; no patch exists upstream
-  # (RustCrypto/RSA#626 tracks it). `rsa` is currently a dead dependency in
-  # uh-ai (declared, never referenced); no signing path executes it, so no
-  # timing oracle exists. Reviewed 2026-09-17; drop rsa (uh-ai lane) or
-  # re-triage when rsa publishes a fix.
-  { id = "RUSTSEC-2023-0071", reason = "unpatched upstream; rsa is an unused uh-ai dep, no signing path executes it (reviewed 2026-09-17)" },
   # unsafe-libyaml is archived upstream with no patch and no safe upgrade;
   # serde_yaml reaches it only for skill frontmatter parsing (one call site).
   # Re-triage if a safe drop-in parser replaces serde_yaml.

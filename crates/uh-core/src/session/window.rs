@@ -805,16 +805,6 @@ impl WindowedSessionStore {
         self.full
     }
 
-    /// The model in effect at the retained-window boundary (the newest
-    /// `model_change` in the discarded prefix): the per-model usage fold
-    /// seeds its timeline with this — retained summarizer rows before the
-    /// branch's first in-window `model_change` billed on it. `None` on a
-    /// full-history load or a prefix without `model_change` rows.
-    #[must_use]
-    pub fn boundary_model(&self) -> Option<&(String, String)> {
-        self.snapshot.boundary_model.as_ref()
-    }
-
     /// Model context with settings resolved across the entire active ancestry.
     ///
     /// # Panics

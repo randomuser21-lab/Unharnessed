@@ -124,9 +124,3 @@ pub(super) fn collect_runtime_files(dir: &Path, files: &mut Vec<PathBuf>) -> any
     }
     Ok(())
 }
-
-/// Historical name kept for the tree-copying test helper; now collects all
-/// behavior-affecting files through [`collect_runtime_files`].
-pub(super) fn collect_python_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    collect_runtime_files(dir, files)
-}

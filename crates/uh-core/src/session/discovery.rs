@@ -294,11 +294,9 @@ fn find_closest_session_id(
     for id in unique_ids {
         let normalized_id: Vec<char> = normalize_session_id(&id).chars().collect();
         let length = normalized_selector.len().min(normalized_id.len());
-        let prefix_distance = edit_distance(&normalized_selector, &normalized_id[..length]);
-        let suffix_distance = edit_distance(
-            &normalized_selector,
-            &normalized_id[normalized_id.len() - length..],
-        );
+        let prefix_distance = strsim::generic_levenshtein(&normalized_selector, &normalized_id[..length].to_vec());
+        let suffix_distance =
+            strsim::generic_levenshtein(&normalized_selector, &normalized_id[normalized_id.len() - length..].to_vec());
         let distance = prefix_distance.min(suffix_distance);
         match closest {
             Some((_, best)) if distance > best => {}
@@ -315,12 +313,6 @@ fn find_closest_session_id(
         Some((id, distance)) if !tied && distance <= maximum_distance => Some(id),
         _ => None,
     }
-}
-
-/// Edit distance (`editDistance`), over char slices so multi-byte ids stay
-/// in-bounds.
-fn edit_distance(left: &[char], right: &[char]) -> usize {
-    strsim::generic_levenshtein(&left.to_vec(), &right.to_vec())
 }
 
 #[cfg(test)]

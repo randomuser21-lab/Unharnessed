@@ -63,7 +63,7 @@ impl PluginsCatalogCache {
     /// yet, or the last one is `CATALOG_REFRESH_INTERVAL_MS` old or more).
     /// A warm list reads this and skips the refresh await entirely.
     fn refresh_due(&self) -> bool {
-        let now = now_ms();
+        let now = super::now_ms();
         self.last_attempt
             .lock()
             .unwrap()
@@ -73,18 +73,8 @@ impl PluginsCatalogCache {
     /// Record that this process just drove a refresh, arming the next
     /// hourly gate.
     fn mark_attempted(&self) {
-        *self.last_attempt.lock().unwrap() = Some(now_ms());
+        *self.last_attempt.lock().unwrap() = Some(super::now_ms());
     }
-}
-
-/// Epoch millis, saturating to `0` on an unreadable clock (the cache's
-/// own `now_ms` shape): the gate degrades to "due" rather than wedging.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|since| u64::try_from(since.as_millis()).ok())
-        .unwrap_or_default()
 }
 
 /// The process-shared plugins-catalog caches, keyed by the cache path.

@@ -53,24 +53,6 @@ impl From<String> for ConfigValue {
     }
 }
 
-impl PartialEq<str> for ConfigValue {
-    fn eq(&self, other: &str) -> bool {
-        matches!(self, ConfigValue::Select(value) if value == other)
-    }
-}
-
-impl PartialEq<&str> for ConfigValue {
-    fn eq(&self, other: &&str) -> bool {
-        self == *other
-    }
-}
-
-impl PartialEq<String> for ConfigValue {
-    fn eq(&self, other: &String) -> bool {
-        self == other.as_str()
-    }
-}
-
 /// One session configuration option (ACP `SessionConfigOption`): a
 /// `select` with its values, or a `boolean` toggle (no values).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -672,7 +654,10 @@ mod tests {
         assert_eq!(model_option.id, "model");
         assert_eq!(model_option.kind, "select");
         assert_eq!(model_option.category, "model");
-        assert_eq!(model_option.current_value, model_value("faux", "faux-1"));
+        assert_eq!(
+            model_option.current_value,
+            ConfigValue::from(model_value("faux", "faux-1"))
+        );
         // Discovery order, the current model appended when undiscovered.
         let values: Vec<&str> = model_option
             .options
@@ -693,7 +678,7 @@ mod tests {
         assert_eq!(effort.id, "thought_level");
         assert_eq!(effort.name, "Reasoning effort");
         assert_eq!(effort.category, "thought_level");
-        assert_eq!(effort.current_value, "medium");
+        assert_eq!(effort.current_value, ConfigValue::from("medium".to_string()));
         assert_eq!(
             effort
                 .options

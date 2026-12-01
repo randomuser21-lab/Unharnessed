@@ -55,11 +55,13 @@ use std::path::PathBuf;
 
 /// The runtime boundary: everything a mode-runner crate implements to plug
 /// into the `unharnessed` binary, plus the entry point that drives it.
-pub use mode::{AppMode, MissingSubsystem, RunOptions, Runtime, UnavailableRuntime};
+pub use mode::{AppMode, RunOptions, Runtime};
 pub(crate) mod piped_stdin;
 pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
 pub(crate) mod print_goal;
+pub(crate) mod print_faux;
+pub(crate) mod print_image_route;
 pub mod print_runtime;
 pub(crate) mod print_session_command;
 pub use print_runtime::PrintRuntime;
@@ -283,7 +285,10 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     // unexpanded: the `-p`/`--json`/ACP paths never clone the command line
     // three times before their first output.
     let agent_launch = AgentLaunchArgs::capture(&args, &parsed);
-    let agent = mode::AgentLaunch::new(agent_launch, launched_in);
+    let agent = mode::AgentLaunch {
+        launch: agent_launch,
+        dir: launched_in,
+    };
     let options = mode::RunOptions {
         app_mode,
         config: mode::runtime_config_from_args(&parsed, cwd, agent_dir, session_dir.clone()),
@@ -305,10 +310,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         deferred_stdin,
     };
 
-    match runtime.run(&options) {
-        Ok(exit_code) => Ok(exit_code),
-        Err(missing) => Err(missing.error_message()),
-    }
+    Ok(runtime.run(&options))
 }
 
 /// The launch's argv, kept unexpanded until the terminal UI asks for it.

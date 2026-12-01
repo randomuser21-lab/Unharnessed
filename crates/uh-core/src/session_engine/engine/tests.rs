@@ -2,6 +2,7 @@
 //! the MCP-gating unlock, and the goal handler
 //! registration.
 use super::*;
+use crate::session_engine::{PromptOptions, PromptOutcome};
 use crate::session_engine::tool_bridge::{bridge_tool, ToolDefinitionBridge};
 use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecutionResult};
 use uh_agent::scripted::ScriptedProvider;
@@ -57,8 +58,6 @@ async fn engine_runs_tool_loop_and_persists() {
     let engine = create_session(SessionEngineConfig {
         queued_steering_probe: None,
         image_model_router: None,
-        steering_mode: None,
-        follow_up_mode: None,
         cwd: cwd.clone(),
         agent_dir: tmp.path().join("agent"),
         mcp_manager: None,
@@ -68,14 +67,11 @@ async fn engine_runs_tool_loop_and_persists() {
         tools: vec![bridge_tool(echo_definition())],
         custom_system_prompt: None,
         prompt_guidelines: vec![],
-        generic_mcp_servers: vec![],
         session_manager: None,
-        extra_host_handlers: None,
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
         extra_builtin_skill_overrides: vec![],
         model_info: None,
-        on_background_work_settled: None,
         prewarm_ipython_kernel: None,
         queued_goal_context_purge: None,
     })
@@ -87,7 +83,7 @@ async fn engine_runs_tool_loop_and_persists() {
     assert!(engine.system_prompt.starts_with("# Unharnessed"));
 
     let outcome = engine
-        .prompt("run the echo tool", PromptOptions::default())
+        .session.prompt("run the echo tool", PromptOptions::default())
         .await
         .unwrap();
     assert_eq!(outcome, PromptOutcome::Prompt);
@@ -153,9 +149,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
         SessionEngineConfig {
             queued_steering_probe: None,
             image_model_router: None,
-            steering_mode: None,
-            follow_up_mode: None,
-            cwd: cwd.to_path_buf(),
+                    cwd: cwd.to_path_buf(),
             agent_dir: agent_dir.to_path_buf(),
             mcp_manager: None,
             model: Some(model()),
@@ -164,15 +158,12 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             tools: vec![],
             custom_system_prompt: None,
             prompt_guidelines: vec![],
-            generic_mcp_servers: vec![],
-            session_manager: None,
-            extra_host_handlers: None,
-            additional_skill_paths: vec![],
+                session_manager: None,
+                additional_skill_paths: vec![],
             additional_prompt_paths: vec![],
             extra_builtin_skill_overrides: vec![],
             model_info: None,
-            on_background_work_settled: None,
-            prewarm_ipython_kernel: None,
+                prewarm_ipython_kernel: None,
             queued_goal_context_purge: None,
         }
     }

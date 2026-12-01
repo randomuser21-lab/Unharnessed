@@ -192,8 +192,6 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
     provider.push_text_turn("the cell completed");
 
     let engine = create_session(SessionEngineConfig {
-        steering_mode: None,
-        follow_up_mode: None,
         cwd: cwd.clone(),
         agent_dir,
         model: Some(model),
@@ -202,16 +200,13 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
         tools: Vec::new(),
         custom_system_prompt: None,
         prompt_guidelines: Vec::new(),
-        generic_mcp_servers: Vec::new(),
         session_manager: Some(session),
-        extra_host_handlers: None,
         additional_skill_paths: Vec::new(),
         additional_prompt_paths: Vec::new(),
         extra_builtin_skill_overrides: Vec::new(),
         model_info: None,
         mcp_manager: None,
         prewarm_ipython_kernel: None,
-        on_background_work_settled: None,
         queued_goal_context_purge: None,
         queued_steering_probe: None,
         image_model_router: None,

@@ -233,20 +233,7 @@ impl UpdateProducer {
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> bool {
-        // Stamping and delivery must happen under one lock hold. Two
-        // concurrent publishers otherwise stamp 7 then 8 but can deliver 8
-        // first, breaking the strictly increasing sequence of delivered
-        // notifications (the sink is shared with the response writer).
-        let mut state = self.state.lock().await;
-        let frame = self.correlate(update, turn_id, phase, outcome);
-        match state.admission.mode {
-            AdmissionMode::Buffering => {
-                Self::hold(&mut state, frame, phase);
-                true
-            }
-            AdmissionMode::Open => self.send(frame).await,
-            AdmissionMode::Closed => false,
-        }
+        self.publish_many(&[update.clone()], turn_id, phase, outcome).await
     }
 
     /// Publish a whole batch under a single lock hold. Used when a caller

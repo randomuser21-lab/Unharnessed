@@ -1,6 +1,7 @@
 //! The manager-catalog unit battery: the resolution order, the endpoint
 //! pinning, the paste install, and the demand-driven verification.
 use super::*;
+use crate::mcp::now_ms;
 use crate::mcp::catalog_schema::{parse_plugins_catalog, McpServiceEntry};
 use crate::mcp::catalog_views::{fresh_mcp_login_allowed, is_pasteable_token_service};
 use crate::mcp::connection_store::McpConnectionStatus as RecordStatus;

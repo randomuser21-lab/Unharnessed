@@ -438,14 +438,16 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     // A teardown that timed out leaves the turn detached: it still owns a
     // `FrameSink` clone, so the writer's `recv()` never sees channel close.
     // Bound the final drain by the same deadline and abort the writer rather
-    // than hanging process exit forever on a stuck producer.
+    // than hanging process exit forever on a stuck producer. The handle is
+    // awaited at most once: a writer that drained within the deadline has
+    // already had its output taken, so re-polling it would panic.
     if tokio::time::timeout(TEARDOWN_TIMEOUT, &mut writer)
         .await
         .is_err()
     {
         writer.abort();
+        let _ = writer.await;
     }
-    let _ = writer.await;
     Ok(0)
 }
 

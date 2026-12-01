@@ -91,6 +91,7 @@ pub async fn shutdown_all_live_kernels() {
 }
 
 /// The sessions the registry currently serves.
+#[cfg(test)]
 pub fn live_kernel_count() -> usize {
     let mut entries = registry()
         .lock()

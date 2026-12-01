@@ -15,7 +15,7 @@ use crate::resources::{load_resources, ResourceLoaderOptions};
 use crate::session::manager::SessionManager;
 use crate::skills::PromptTemplate;
 
-use super::{AgentSession, PromptOptions, PromptOutcome};
+use super::AgentSession;
 
 /// Everything needed to assemble a session.
 #[derive(Default)]
@@ -34,13 +34,8 @@ pub struct SessionEngineConfig {
     pub custom_system_prompt: Option<String>,
     /// Prompt guideline bullets.
     pub prompt_guidelines: Vec<String>,
-    /// Enabled generic MCP server names.
-    pub generic_mcp_servers: Vec<String>,
     /// Session persistence (in-memory when None).
     pub session_manager: Option<SessionManager>,
-    /// Extra kernel host-request handlers (e.g. the daemon's message/observe
-    /// bridges), merged over the built-in goal registrations.
-    pub extra_host_handlers: Option<crate::kernel::shared::HostRequestHandlers>,
     /// Extra skill paths.
     pub additional_skill_paths: Vec<String>,
     /// Extra prompt-template paths.
@@ -63,13 +58,6 @@ pub struct SessionEngineConfig {
     /// input (TS agent-session.ts's `_steeringStopPending`; the follow-up
     /// lane never stops the run — `when_run_idle` waits for the settle).
     pub queued_steering_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
-    /// The session's queue delivery modes (TS `sdk.ts` passes
-    /// `settingsManager.getSteeringMode()`/`getFollowUpMode()` into the
-    /// Agent): the agent's steering/follow-up queues drain per the mode
-    /// at the loop boundary. `None` keeps the TS default
-    /// ("one-at-a-time").
-    pub steering_mode: Option<uh_agent::agent::QueueMode>,
-    pub follow_up_mode: Option<uh_agent::agent::QueueMode>,
     /// Boot the session's kernel in the background at creation (TS
     /// `prewarmIpythonKernel` from `createDefaultRuntimeFactory`): a
     /// session whose `ipython` tool is active starts its kernel without
@@ -77,11 +65,6 @@ pub struct SessionEngineConfig {
     /// surface on the next `ensure()`), and the lazy first-call start
     /// stays intact.
     pub prewarm_ipython_kernel: Option<bool>,
-    /// Fires when the session kernel's last live background `bash()`
-    /// handle settles (its activity track empties or the kernel tears
-    /// down): TS `AgentSession` wires its owed-continuation resume pair
-    /// here. `None` (embeddings without continuations) installs nothing.
-    pub on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
     /// An externally owned MCP manager (the daemon worker's session store):
     /// the engine adopts it instead of building its own, so ACP-admitted
     /// servers reach the prompt's MCP gating through the same store the
@@ -128,8 +111,6 @@ pub struct SessionEngine {
     /// this field (shared handle: the daemon worker and the engine gate
     /// prompts through one store).
     pub mcp_manager: std::sync::Arc<std::sync::Mutex<crate::mcp::McpManager>>,
-    /// The turn-boundary request surface (the `model.info` host request).
-    pub turn_boundary: std::sync::Arc<super::turn_boundary::TurnBoundaryRequests>,
     /// The session's kernel provisioner. The engine is the STRONG owner on
     /// purpose: the `ipython` tool on the agent and the compaction
     /// kernel-state probe on the session hold weak references, because the
@@ -171,16 +152,11 @@ async fn mcp_gating(
     // async runtime (session construction is async). The manager stays
     // alive on the session: it is the source for the `mcp.*` host
     // requests the kernel sends while serving generic MCP servers.
-    tokio::task::spawn_blocking(move || mcp_gating_blocking(user_servers, &agent_dir))
-        .await
-        .map_err(|error| anyhow::anyhow!("MCP gating task failed: {error}"))
-}
-
-fn mcp_gating_blocking(
-    user_servers: std::collections::HashMap<String, crate::mcp::McpServerConfig>,
-    agent_dir: &std::path::Path,
-) -> (Vec<String>, crate::mcp::McpManager) {
-    crate::mcp::McpManager::prompt_gating(user_servers, agent_dir)
+    tokio::task::spawn_blocking(move || {
+        crate::mcp::McpManager::prompt_gating(user_servers, &agent_dir)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("MCP gating task failed: {error}"))
 }
 
 /// Assemble a session: load resources, build the system prompt, and start the
@@ -252,12 +228,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .take()
         .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(built_manager)));
     let extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
-    let mut generic_mcp_servers = config.generic_mcp_servers.clone();
-    for server in mcp_generic_servers {
-        if !generic_mcp_servers.contains(&server) {
-            generic_mcp_servers.push(server);
-        }
-    }
+    let generic_mcp_servers = mcp_generic_servers;
     let resources = load_resources(ResourceLoaderOptions {
         cwd: cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -298,9 +269,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let python_skills = super::runtime_wiring::kernel_python_skills(&resources.skills);
     let session_id = wiring.session.lock().await.get_session_id().to_string();
     let mut handlers = wiring.handlers.clone();
-    if let Some(extra) = config.extra_host_handlers.clone() {
-        handlers.merge(extra);
-    }
     // The `mcp.*` host requests (config/refresh/begin_login) the kernel's
     // generic MCP registry sends while listing or calling generic servers.
     // The registration takes the shared manager: the
@@ -332,7 +300,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     {
         let jobs = Arc::clone(&ipython_jobs);
         let wakes_for_jobs = Arc::downgrade(&wakes);
-        let host = background_work_settled(&wakes, config.on_background_work_settled.clone());
+        let host = background_work_settled(&wakes);
         ipython_jobs.set_on_settled(Arc::new(move || {
             let notices = jobs
                 .take_notices()
@@ -426,10 +394,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         &config.agent_dir,
         session_artifact_dir,
         on_restore,
-        Some(background_work_settled(
-            &wakes,
-            config.on_background_work_settled.clone(),
-        )),
+        Some(background_work_settled(&wakes)),
         on_unavailable_skills,
     );
     {
@@ -646,10 +611,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 super::messages::create_output_limit_message(),
             ))
         })),
-        // TS `sdk.ts`: the Agent's steering/follow-up queues drain per
-        // the session's configured modes (default "one-at-a-time").
-        steering_mode: config.steering_mode,
-        follow_up_mode: config.follow_up_mode,
         // TS `sdk.ts` `sessionId`: the providers key their prompt cache on
         // it (OpenAI/Codex `prompt_cache_key`, the Codex `session_id`
         // header and its per-session WebSocket reuse).
@@ -846,7 +807,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         ledger_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
-        turn_boundary,
         provisioner,
         wakes,
         ipython_jobs,
@@ -858,14 +818,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
 /// runs the embedding's own callback.
 fn background_work_settled(
     wakes: &Arc<super::wakes::SessionWakes>,
-    host: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
 ) -> crate::kernel::shared::BackgroundWorkSettledCallback {
     let wakes = Arc::clone(wakes);
     Arc::new(move || {
         wakes.poke();
-        if let Some(host) = &host {
-            host();
-        }
     })
 }
 
@@ -907,21 +863,6 @@ impl SessionEngine {
         if let Some(purge) = &self.queued_goal_context_purge {
             purge();
         }
-    }
-
-    /// Prompt the session (delegates to `AgentSession::prompt`).
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying turn admission error: an invalid prompt, an
-    /// already-busy session under its admission rule, or the turn's own
-    /// failure.
-    pub async fn prompt(
-        &self,
-        text: &str,
-        options: PromptOptions,
-    ) -> anyhow::Result<PromptOutcome> {
-        self.session.prompt(text, options).await
     }
 
     /// Go back to `entry_id`, an entry on the current branch, while no

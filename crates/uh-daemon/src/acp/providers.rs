@@ -108,12 +108,8 @@ enum PendingPrompt {
     },
 }
 
-/// What a credential is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Method {
-    ApiKey,
-}
+/// What a credential is: the only kind is an API key (TS `method`).
+const METHOD_API_KEY: &str = "apiKey";
 
 /// How the client logs the row in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -131,7 +127,7 @@ enum Login {
 struct ProviderEntry {
     id: String,
     name: String,
-    method: Method,
+    method: &'static str,
     login: Login,
     /// A usable credential of this kind exists.
     connected: bool,
@@ -190,7 +186,7 @@ impl Providers {
             LOGIN => {
                 // The flow outlives this handler: it answers when it settles.
                 if let Err(details) = self.start_login(id, params, tx) {
-                    let _ = tx.send(invalid_params(id, &details)).await;
+                    let _ = tx.send(super::mcp::invalid_params(id, &details)).await;
                 }
                 return true;
             }
@@ -205,7 +201,7 @@ impl Providers {
         let _ = tx
             .send(match reply {
                 Ok(result) => jsonrpc::response(id, &result),
-                Err(details) => invalid_params(id, &details),
+                Err(details) => super::mcp::invalid_params(id, &details),
             })
             .await;
         true
@@ -220,7 +216,7 @@ impl Providers {
     }
 
     async fn set_api_key(&self, params: &Value) -> Result<Value, String> {
-        let provider_id = string_param(params, "providerId")?;
+        let provider_id = super::mcp::string_param(params, "providerId")?;
         let row = self
             .row(&provider_id, AuthFlow::ApiKeyPrompt)
             .await
@@ -232,7 +228,7 @@ impl Providers {
     }
 
     async fn logout(&self, params: &Value) -> Result<Value, String> {
-        let provider_id = string_param(params, "providerId")?;
+        let provider_id = super::mcp::string_param(params, "providerId")?;
         let row = self
             .auth
             .logout_options()
@@ -262,7 +258,7 @@ impl Providers {
     }
 
     async fn local_remove(&self, params: &Value) -> Result<Value, String> {
-        let provider_id = string_param(params, "providerId")?;
+        let provider_id = super::mcp::string_param(params, "providerId")?;
         let models_json = self.agent_dir.join("models.json");
         let removed = tokio::task::spawn_blocking(move || {
             local::remove_server(&models_json, &provider_id)?;
@@ -274,7 +270,7 @@ impl Providers {
     }
 
     fn start_login(&self, id: &Value, params: &Value, tx: &FrameSink) -> Result<(), String> {
-        let provider_id = string_param(params, "providerId")?;
+        let provider_id = super::mcp::string_param(params, "providerId")?;
         let (requests, inbox) = mpsc::unbounded_channel();
         let panel = AuthPanelHandle::new(requests);
         {
@@ -298,7 +294,7 @@ impl Providers {
             let Some(row) = row else {
                 providers.logins.lock().expect("logins lock").running = None;
                 let details = format!("no browser login for provider {provider_id}");
-                let _ = tx.send(invalid_params(&id, &details)).await;
+                let _ = tx.send(super::mcp::invalid_params(&id, &details)).await;
                 return;
             };
             let flow = providers.auth.login_on_panel(&row, panel);
@@ -496,7 +492,7 @@ impl Providers {
                 ProviderEntry {
                     id: row.id.clone(),
                     name: server.map_or_else(|| row.name.clone(), |server| server.name.clone()),
-                    method: Method::ApiKey,
+                    method: METHOD_API_KEY,
                     login: match row.flow {
                         AuthFlow::TerminalFlow => Login::Browser,
                         AuthFlow::ApiKeyPrompt => Login::ApiKey,
@@ -518,7 +514,7 @@ impl Providers {
 /// `local_probe`: the server, or why it could not be read, as a result
 /// the client shows.
 async fn local_probe(params: &Value) -> Result<Value, String> {
-    let base_url = string_param(params, "baseUrl")?;
+    let base_url = super::mcp::string_param(params, "baseUrl")?;
     let api_key = params.get("apiKey").and_then(Value::as_str);
     Ok(match local::probe(&base_url, api_key).await {
         Ok(server) => json!({ "server": server }),
@@ -547,22 +543,4 @@ fn mcp_login_row(provider_id: &str) -> Option<ProviderRow> {
         configured: false,
         available: true,
     })
-}
-
-fn string_param(params: &Value, name: &str) -> Result<String, String> {
-    params
-        .get(name)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| format!("{name} must be a non-empty string"))
-}
-
-fn invalid_params(id: &Value, details: &str) -> Value {
-    jsonrpc::error_response(
-        id,
-        jsonrpc::INVALID_PARAMS,
-        "Invalid params",
-        Some(&json!({ "details": details })),
-    )
 }

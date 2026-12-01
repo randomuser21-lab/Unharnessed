@@ -56,6 +56,16 @@ pub struct KernelStartOptions {
     pub on_bootstrap_progress: Option<KernelBootstrapProgressHandler>,
 }
 
+/// Byte index where the last `n` chars of `s` begin (0 when `s` has <= `n`
+/// chars). Walks at most `n` chars from the end — no `Vec<char>` allocation —
+/// and always lands on a valid UTF-8 char boundary.
+pub(crate) fn tail_start(s: &str, n: usize) -> usize {
+    if n == 0 {
+        return s.len();
+    }
+    s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
+}
+
 /// Lock a mutex, surviving poisoning: the guarded state is plain data, and a
 /// panicked reader must not cascade into an unusable kernel.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

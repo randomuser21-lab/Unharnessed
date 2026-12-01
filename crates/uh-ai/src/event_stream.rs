@@ -12,11 +12,9 @@
 //! because the type is owned by `uh-types`.
 
 use std::collections::VecDeque;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use futures::Stream;
 use serde_json::Map;
 
 pub use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
@@ -29,12 +27,6 @@ pub trait AssistantMessageEventExt {
     fn is_terminal(&self) -> bool;
     /// The final message carried by a terminal event, if any.
     fn terminal_message(&self) -> Option<AssistantMessage>;
-    /// The partial assistant message the event refers to.
-    fn partial(&self) -> &AssistantMessage;
-    /// Content index carried by content-block events (start/delta/end).
-    fn content_index(&self) -> Option<u64>;
-    /// Text delta for `*_delta` events.
-    fn delta(&self) -> Option<&str>;
 }
 
 impl AssistantMessageEventExt for AssistantMessageEvent {
@@ -70,48 +62,6 @@ impl AssistantMessageEventExt for AssistantMessageEvent {
         }
     }
 
-    fn partial(&self) -> &AssistantMessage {
-        match self {
-            AssistantMessageEvent::Start { partial }
-            | AssistantMessageEvent::TextStart { partial, .. }
-            | AssistantMessageEvent::TextDelta { partial, .. }
-            | AssistantMessageEvent::TextEnd { partial, .. }
-            | AssistantMessageEvent::ThinkingStart { partial, .. }
-            | AssistantMessageEvent::ThinkingDelta { partial, .. }
-            | AssistantMessageEvent::ThinkingEnd { partial, .. }
-            | AssistantMessageEvent::ToolcallStart { partial, .. }
-            | AssistantMessageEvent::ToolcallDelta { partial, .. }
-            | AssistantMessageEvent::ToolcallEnd { partial, .. }
-            | AssistantMessageEvent::Done {
-                message: partial, ..
-            }
-            | AssistantMessageEvent::Error { error: partial, .. } => partial,
-        }
-    }
-
-    fn content_index(&self) -> Option<u64> {
-        match self {
-            AssistantMessageEvent::TextStart { content_index, .. }
-            | AssistantMessageEvent::TextDelta { content_index, .. }
-            | AssistantMessageEvent::TextEnd { content_index, .. }
-            | AssistantMessageEvent::ThinkingStart { content_index, .. }
-            | AssistantMessageEvent::ThinkingDelta { content_index, .. }
-            | AssistantMessageEvent::ThinkingEnd { content_index, .. }
-            | AssistantMessageEvent::ToolcallStart { content_index, .. }
-            | AssistantMessageEvent::ToolcallDelta { content_index, .. }
-            | AssistantMessageEvent::ToolcallEnd { content_index, .. } => Some(*content_index),
-            _ => None,
-        }
-    }
-
-    fn delta(&self) -> Option<&str> {
-        match self {
-            AssistantMessageEvent::TextDelta { delta, .. }
-            | AssistantMessageEvent::ThinkingDelta { delta, .. }
-            | AssistantMessageEvent::ToolcallDelta { delta, .. } => Some(delta),
-            _ => None,
-        }
-    }
 }
 
 // -- Shared state ------------------------------------------------------------
@@ -324,14 +274,6 @@ impl AssistantMessageEventStream {
 impl Default for AssistantMessageEventStream {
     fn default() -> Self {
         Self::new().1
-    }
-}
-
-impl Stream for AssistantMessageEventStream {
-    type Item = AssistantMessageEvent;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        self.poll_next_event(cx)
     }
 }
 

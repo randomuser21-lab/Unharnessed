@@ -75,8 +75,6 @@ async fn faux_engine_with_settings(
         })
         .expect("a session manager");
     let engine = create_session(SessionEngineConfig {
-        steering_mode: None,
-        follow_up_mode: None,
         // The test engine never routes image turns (TS tests run the same
         // un-configured image-model default).
         image_model_router: None,
@@ -89,15 +87,12 @@ async fn faux_engine_with_settings(
         tools: Vec::new(),
         custom_system_prompt: None,
         prompt_guidelines: Vec::new(),
-        generic_mcp_servers: Vec::new(),
         session_manager: Some(session_manager),
-        extra_host_handlers: None,
         additional_skill_paths: Vec::new(),
         additional_prompt_paths: Vec::new(),
         extra_builtin_skill_overrides: Vec::new(),
         model_info: Some(model.clone()),
         prewarm_ipython_kernel: None,
-        on_background_work_settled: None,
         queued_goal_context_purge: None,
         queued_steering_probe: None,
     })

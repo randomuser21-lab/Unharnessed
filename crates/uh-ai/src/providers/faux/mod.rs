@@ -520,6 +520,16 @@ fn create_error_message(
     }
 }
 
+/// Push the aborted terminal event for `partial` and end the stream.
+fn abort_or(writer: &AssistantMessageEventWriter, partial: &AssistantMessage) {
+    let aborted = create_aborted_message(partial);
+    writer.push(AssistantMessageEvent::Error {
+        reason: ErrorStopReason::Aborted,
+        error: aborted.clone(),
+    });
+    writer.end(Some(aborted));
+}
+
 fn create_aborted_message(partial: &AssistantMessage) -> AssistantMessage {
     let mut aborted = partial.clone();
     aborted.stop_reason = StopReason::Aborted;
@@ -554,12 +564,7 @@ async fn stream_with_deltas(
     let mut partial = message.clone();
     partial.content = Vec::new();
     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-        let aborted = create_aborted_message(&partial);
-        writer.push(AssistantMessageEvent::Error {
-            reason: ErrorStopReason::Aborted,
-            error: aborted.clone(),
-        });
-        writer.end(Some(aborted));
+        abort_or(&writer, &partial);
         return;
     }
 
@@ -569,12 +574,7 @@ async fn stream_with_deltas(
 
     for index in 0..message.content.len() {
         if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            let aborted = create_aborted_message(&partial);
-            writer.push(AssistantMessageEvent::Error {
-                reason: ErrorStopReason::Aborted,
-                error: aborted.clone(),
-            });
-            writer.end(Some(aborted));
+            abort_or(&writer, &partial);
             return;
         }
 
@@ -601,12 +601,7 @@ async fn stream_with_deltas(
                 ) {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                        let aborted = create_aborted_message(&partial);
-                        writer.push(AssistantMessageEvent::Error {
-                            reason: ErrorStopReason::Aborted,
-                            error: aborted.clone(),
-                        });
-                        writer.end(Some(aborted));
+                        abort_or(&writer, &partial);
                         return;
                     }
                     if let Some(AssistantContent::Thinking(content)) =
@@ -641,12 +636,7 @@ async fn stream_with_deltas(
                 {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                        let aborted = create_aborted_message(&partial);
-                        writer.push(AssistantMessageEvent::Error {
-                            reason: ErrorStopReason::Aborted,
-                            error: aborted.clone(),
-                        });
-                        writer.end(Some(aborted));
+                        abort_or(&writer, &partial);
                         return;
                     }
                     if let Some(AssistantContent::Text(content)) = partial.content.get_mut(index) {
@@ -683,12 +673,7 @@ async fn stream_with_deltas(
                 {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                        let aborted = create_aborted_message(&partial);
-                        writer.push(AssistantMessageEvent::Error {
-                            reason: ErrorStopReason::Aborted,
-                            error: aborted.clone(),
-                        });
-                        writer.end(Some(aborted));
+                        abort_or(&writer, &partial);
                         return;
                     }
                     writer.push(AssistantMessageEvent::ToolcallDelta {
@@ -844,12 +829,7 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
                                 // the stream settles on the aborted message.
                                 let mut partial = message.clone();
                                 partial.content = Vec::new();
-                                let aborted = create_aborted_message(&partial);
-                                writer.push(AssistantMessageEvent::Error {
-                                    reason: ErrorStopReason::Aborted,
-                                    error: aborted.clone(),
-                                });
-                                writer.end(Some(aborted));
+                                abort_or(&writer, &partial);
                                 return;
                             }
                         }

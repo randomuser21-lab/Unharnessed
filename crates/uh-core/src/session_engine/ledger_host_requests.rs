@@ -20,7 +20,9 @@ pub fn handle_ledger_host_request(
 ) -> anyhow::Result<LedgerHostResponse> {
     let record = payload.as_object().cloned().unwrap_or_default();
     match request_type {
-        "ledger.list" => Ok(response(driver)),
+        "ledger.list" => Ok(LedgerHostResponse {
+            entries: driver.state().entries.clone(),
+        }),
         "ledger.add" => {
             let kind = record
                 .get("kind")
@@ -35,16 +37,22 @@ pub fn handle_ledger_host_request(
                 anyhow::bail!("ledger.add text must be a string");
             };
             driver.add(session, kind, text)?;
-            Ok(response(driver))
+            Ok(LedgerHostResponse {
+            entries: driver.state().entries.clone(),
+        })
         }
         "ledger.remove" => {
             let id = request_id(&record, request_type)?;
             driver.remove(session, id)?;
-            Ok(response(driver))
+            Ok(LedgerHostResponse {
+            entries: driver.state().entries.clone(),
+        })
         }
         "ledger.clear" => {
             driver.clear(session)?;
-            Ok(response(driver))
+            Ok(LedgerHostResponse {
+            entries: driver.state().entries.clone(),
+        })
         }
         _ => anyhow::bail!("unknown ledger request type \"{request_type}\""),
     }
@@ -58,8 +66,3 @@ fn request_id(record: &serde_json::Map<String, Value>, request_type: &str) -> an
         .ok_or_else(|| anyhow::anyhow!("{request_type} id must be a positive integer"))
 }
 
-fn response(driver: &LedgerDriver) -> LedgerHostResponse {
-    LedgerHostResponse {
-        entries: driver.state().entries.clone(),
-    }
-}

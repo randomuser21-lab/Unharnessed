@@ -25,7 +25,7 @@ use crate::utils_inner::stream_failure::{ProviderError, ProviderHttpError};
 /// key-less-order objects (real provider error bodies carry a string
 /// `error.message`): serde renders `1.0` as `1.0` where `JSON.stringify`
 /// renders `1`, and object keys sort alphabetically where JS keeps body order.
-pub fn openai_sdk_error_message(status: u16, body: &str) -> String {
+fn openai_sdk_error_message(status: u16, body: &str) -> String {
     let parsed = match serde_json::from_str::<Value>(body) {
         Ok(value) if js_truthy(&value) => Some(value),
         _ => None,

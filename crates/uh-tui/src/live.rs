@@ -700,9 +700,7 @@ impl Session {
         texts.extend((!written.is_empty()).then_some(written));
         ui.draft.insert(&texts.join("\n\n"));
         // Their images with them, before the ones of what is written.
-        images.append(&mut ui.images);
-        images.truncate(MOST);
-        ui.images = images;
+        merge_images(images, ui);
     }
 
     /// The running turn stops; what waited for its end no longer goes by
@@ -730,10 +728,7 @@ impl Session {
             let texts = [edit.message.text, written];
             let texts: Vec<_> = texts.into_iter().filter(|text| !text.is_empty()).collect();
             ui.draft.insert(&texts.join("\n\n"));
-            let mut images = edit.message.images;
-            images.append(&mut ui.images);
-            images.truncate(MOST);
-            ui.images = images;
+            merge_images(edit.message.images, ui);
         }
     }
 
@@ -2035,6 +2030,14 @@ fn farewell(going: impl Iterator<Item = JoinHandle<()>>) {
 /// `text` to the user's clipboard, through the terminal (OSC 52): it
 /// reaches the machine the terminal is on, whichever one the agent runs
 /// on. A terminal that does not take it leaves the clipboard as it was.
+/// The images of a head message with the ones already written, the most a
+/// message carries kept: the head's first, then what was written.
+fn merge_images(mut head: Vec<Attached>, ui: &mut Ui) {
+    head.append(&mut ui.images);
+    head.truncate(MOST);
+    ui.images = head;
+}
+
 fn copy(text: &str) {
     let coded = message::base64(text.as_bytes());
     let mut out = io::stdout();

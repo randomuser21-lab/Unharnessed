@@ -261,8 +261,13 @@ pub struct McpManager {
     acp_owner_id: std::sync::Mutex<Option<String>>,
 }
 
-fn provider_id(server: &str) -> String {
-    format!("mcp:{server}")
+/// Wall-clock milliseconds since the Unix epoch, saturating to `0` on an
+/// unreadable clock (the shared `now_ms` shape).
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 fn uses_oauth(config: &McpServerConfig) -> bool {
@@ -471,7 +476,7 @@ impl McpManager {
         };
         let all = self.auth_storage_blocking_snapshot();
         let credential = all
-            .get(&provider_id(&integration.server))
+            .get(&catalog_views::mcp_credential_key(&integration.server))
             .and_then(|value| {
                 serde_json::from_value::<crate::auth::types::AuthCredential>(value.clone()).ok()
             });
@@ -602,7 +607,7 @@ impl McpManager {
                     // worker's store must not serve the stale snapshot.
                     let mut store = auth.lock().await;
                     store.reload();
-                    let key = store.get_api_key(&provider_id(&server));
+                    let key = store.get_api_key(&catalog_views::mcp_credential_key(&server));
                     drop(store);
                     if key.is_none() {
                         return Err(anyhow::anyhow!(

@@ -2,7 +2,9 @@
 //! the prior-compaction boundary and previous-summary anchors, the cut
 //! resolution, and the session-cut test seam.
 use super::recent_state_anchor::extract_recent_state_anchor;
-use super::{context_tokens, find_cut_point, CutPointResult, FileEntry, SessionManager};
+use super::{find_cut_point, CutPointResult, FileEntry};
+#[cfg(test)]
+use super::{context_tokens, SessionManager};
 
 /// Whether an entry becomes summarizer input: `message_from_entry` yields a
 /// message for exactly the message and custom-message rows, so the
@@ -149,8 +151,9 @@ pub fn prepare_compaction(
 }
 
 /// The cut computed for a session (test seam for decision verification).
+#[cfg(test)]
 #[must_use]
-pub fn compute_cut(session: &SessionManager, keep_recent_tokens: u64) -> (CutPointResult, u64) {
+pub(crate) fn compute_cut(session: &SessionManager, keep_recent_tokens: u64) -> (CutPointResult, u64) {
     let entries = session.retained_entries();
     let start = usize::from(matches!(entries.first(), Some(FileEntry::Header { .. })));
     let cut = find_cut_point(entries, start, entries.len(), keep_recent_tokens);

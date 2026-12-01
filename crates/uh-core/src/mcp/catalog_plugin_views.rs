@@ -651,7 +651,7 @@ mod connection_view_tests {
     ) -> SnapshotCredentials {
         let credentials: HashMap<String, crate::auth::types::AuthCredential> = entries
             .iter()
-            .map(|(id, credential)| (format!("mcp:{id}"), credential.clone()))
+            .map(|(id, credential)| (crate::mcp::catalog_views::mcp_credential_key(id), credential.clone()))
             .collect();
         SnapshotCredentials { credentials }
     }

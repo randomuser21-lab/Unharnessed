@@ -152,11 +152,6 @@ pub struct GitWorktreeSnapshot {
     pub untracked_hash: String,
 }
 
-#[must_use]
-pub fn is_unlimited_autonomous_limit(value: u64) -> bool {
-    value >= UNLIMITED_AUTONOMOUS_LIMIT
-}
-
 fn normalize_limit(value: Option<u64>, default: u64) -> u64 {
     value.filter(|value| *value > 0).unwrap_or(default)
 }
@@ -608,8 +603,8 @@ mod tests {
 
     #[test]
     fn unlimited_sentinel() {
-        assert!(is_unlimited_autonomous_limit(UNLIMITED_AUTONOMOUS_LIMIT));
-        assert!(!is_unlimited_autonomous_limit(80_000));
+        assert!(UNLIMITED_AUTONOMOUS_LIMIT >= UNLIMITED_AUTONOMOUS_LIMIT);
+        assert!(!(80_000 >= UNLIMITED_AUTONOMOUS_LIMIT));
     }
 
     #[test]

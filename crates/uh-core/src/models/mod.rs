@@ -4,10 +4,6 @@ pub use allowlist::{model_allowed, ModelAllowlistRefusal};
 pub use registry::{ModelRegistry, ProviderRequestConfig, ResolvedRequestAuth};
 
 pub use catalog_chain::{catalog_for, openrouter_signed_in};
-/// The refresh triggers (`uh-models`' own enum — the daemon's picker-open
-/// and auth-change wiring selects it; uh-daemon's runtime surface goes
-/// through uh-core, so the trigger rides this re-export).
-pub use uh_models::RefreshTrigger;
 
 pub mod allowlist;
 pub(crate) mod catalog_chain;

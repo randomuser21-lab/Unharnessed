@@ -40,9 +40,6 @@ pub struct HttpResponse {
     /// Held until the next chunk completes it (or the stream ends) so a
     /// streamed character is never turned into U+FFFD by a chunk boundary.
     utf8_pending: Vec<u8>,
-    /// The request's connection-error profile: body-read failures on the AWS
-    /// http2 profile surface the TS bedrock transport's mid-stream texts.
-    pub(crate) connection: ConnectionErrorProfile,
 }
 
 impl HttpResponse {
@@ -122,14 +119,6 @@ impl HttpResponse {
     /// fails, so the AWS SDK appends its deserialization hint); every other
     /// provider keeps the generic body-read error.
     fn body_error(&self, error: &reqwest::Error) -> ProviderError {
-        if let ConnectionErrorProfile::AwsHttp2 { .. } = self.connection {
-            let failure = crate::utils_inner::h2_classify::classify_reqwest_error(error);
-            return ProviderError::Connection(ProviderConnectionError {
-                kind: ConnectionErrorKind::H2MidStream(failure),
-                profile: self.connection.clone(),
-                cause: error.to_string(),
-            });
-        }
         ProviderError::Http(ProviderHttpError {
             message: format!("Failed to read provider response body: {error}"),
             status: Some(self.status),
@@ -221,12 +210,6 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
             ConnectionErrorKind::Timeout
         } else if error.is_connect() {
             ConnectionErrorKind::Connect
-        } else if matches!(request.connection, ConnectionErrorProfile::AwsHttp2 { .. }) {
-            // Pre-response http2 failure on the bedrock https transport: the
-            // h2 failure detail (no deserialization hint — no response yet).
-            ConnectionErrorKind::H2Request(crate::utils_inner::h2_classify::classify_reqwest_error(
-                &error,
-            ))
         } else {
             // The peer closed or reset after the connection was established
             // but before the response arrived (only distinguishable from
@@ -254,6 +237,5 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         body: response,
         signal,
         utf8_pending: Vec::new(),
-        connection: request.connection,
     })
 }
