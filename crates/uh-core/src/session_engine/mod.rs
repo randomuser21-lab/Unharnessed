@@ -144,6 +144,10 @@ pub struct AgentSession {
     /// compaction path, `/compact` included); defaults until the engine
     /// wiring resolves them. Shared with the threshold stop hook.
     compaction: Arc<std::sync::RwLock<compaction::CompactionSettings>>,
+    /// Per-session spend cap in dollars (settings `cost.maxSessionUsd`);
+    /// `None` leaves spending uncapped. The turn boundary warns at 80% and
+    /// stops the session at 100% ([`AgentSession::cost_cap_exceeded`]).
+    cost_cap: Arc<std::sync::RwLock<Option<f64>>>,
     /// Set by the threshold stop hook when it ended a run mid tool chain:
     /// the turn boundary compacts, then re-issues the turn.
     threshold_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -241,6 +245,7 @@ impl AgentSession {
             compaction: Arc::new(std::sync::RwLock::new(
                 compaction::CompactionSettings::default(),
             )),
+            cost_cap: Arc::new(std::sync::RwLock::new(None)),
             threshold_stop: Arc::default(),
             live_model: Arc::default(),
             auxiliary_model: None,
