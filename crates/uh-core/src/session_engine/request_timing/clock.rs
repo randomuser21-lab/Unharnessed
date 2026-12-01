@@ -3,6 +3,8 @@
 //! impl moving whole), the outcome + timing state machine, and the phase
 //! entries' emit (TS `RequestTiming`).
 
+use std::sync::Arc;
+
 use super::{
     elapsed_ms, json, round_ms, Instant, Map, Mutex, PromptBuildTiming, RequestTimingLog,
     StreamRequestOptions, Value,
@@ -96,6 +98,11 @@ pub(super) struct RequestTiming {
     request_seq: u64,
     info: RequestInfo,
     log: RequestTimingLog,
+    /// The session counter the tool rows read (the wiring's, when request
+    /// timing is on): `mark_request_sent` publishes this request's number
+    /// there, so a tool call admitted by the request logs the same
+    /// `request_seq`. `None` leaves the counter untouched.
+    seq: Option<Arc<super::RequestSeqCounter>>,
     dispatched_at: Option<Instant>,
     prompt_built_at: Option<Instant>,
     context_entries: Option<usize>,
@@ -123,6 +130,7 @@ impl RequestTiming {
         request_seq: u64,
         prompt_build: Option<PromptBuildTiming>,
         log: RequestTimingLog,
+        seq: Option<Arc<super::RequestSeqCounter>>,
     ) -> Self {
         let timing = Self {
             request_seq,
@@ -133,6 +141,7 @@ impl RequestTiming {
                 session_id: options.session_id.clone(),
             },
             log,
+            seq,
             dispatched_at: prompt_build.map(|timing| timing.dispatched_at),
             prompt_built_at: prompt_build.map(|timing| timing.prompt_built_at),
             context_entries: prompt_build.map(|timing| timing.context_entries),
@@ -171,6 +180,11 @@ impl RequestTiming {
                 self.total_from_dispatch(now),
             )
         };
+        // The body is on the wire: publish this request's number for the
+        // tool rows (the one load-bearing store; see the stream-fn seam).
+        if let Some(seq) = self.seq.as_ref() {
+            seq.store(self.request_seq);
+        }
         let mut fields = Map::new();
         fields.insert("phase".to_string(), json!("request-sent"));
         fields.insert("phaseMs".to_string(), json!(phase_ms));
