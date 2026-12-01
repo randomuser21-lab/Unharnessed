@@ -167,10 +167,12 @@ impl ReplKernelManager {
         if let Some(signal) = &timeout_signal {
             signal.abort();
         }
-        tracing::debug!(
+        // One info line per admitted request: the kernel's lifecycle in
+        // the shared log, with the wall time the caller waited.
+        tracing::info!(
             event = "kernel_request",
             kind,
-            duration_ms = started.elapsed().as_millis() as u64,
+            elapsed_ms = started.elapsed().as_millis() as u64,
             ok = result.is_ok()
         );
         result

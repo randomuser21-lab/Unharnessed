@@ -433,32 +433,27 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             }
         }));
     }
-    let mut tools = config.tools.clone();
-    if !tools.iter().any(|tool| tool.name() == "ipython") {
-        let definition = crate::tools::ipython::create_ipython_tool_definition(
-            &cwd.to_string_lossy(),
-            super::runtime_wiring::ipython_tool_options(
-                provisioner.clone(),
-                Arc::clone(&ipython_jobs),
-                safe_session_id.clone(),
-            ),
-        );
-        let usage_log = Arc::new(super::tool_usage_log::ToolUsageLog::new(&config.agent_dir));
-        tools.push(Arc::new(
-            crate::session_engine::tool_bridge::ToolDefinitionBridge::with_log(
-                definition,
-                usage_log,
-                session_id.clone(),
-            ),
-        ));
-    }
-    if !tools.iter().any(|tool| tool.name() == "verify") {
-        tools.push(uh_agent::agent_loop::verify_tool_with_budget(
-            8,
-            Some(cwd.to_string_lossy().into_owned()),
-        ));
-    }
-    let active_tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
+    // Request timing (TS #2462, `sdk.ts` `requestTimingEnabled` + the
+    // instrumented seams): one wiring per session owns the flag probe, the
+    // JSONL log, and the prompt-build correlation state. The wrappers pass
+    // straight through while the flag is off — no timestamps, no payload
+    // serialization, no entries.
+    let request_timing_wiring = std::sync::Arc::new(
+        super::request_timing::RequestTimingWiring::new(
+            std::sync::Arc::new(move || {
+                super::request_timing::is_request_timing_enabled(request_timing_settings)
+            }),
+            super::request_timing::RequestTimingLog::new(&config.agent_dir),
+        )
+        // The outbound body capture rides the same flag: while request
+        // timing is on, every session — the daemon workers' included,
+        // this is the one build path they all share — records each
+        // request's final outbound body.
+        .with_payload_capture(super::request_timing::RequestPayloadCapture::new(
+            &config.agent_dir,
+        )),
+    );
+
 
     // The TS prewarm (agent-session.ts `_buildRuntime`, behind
     // `createDefaultRuntimeFactory`'s `prewarmIpythonKernel: true`): the
@@ -470,6 +465,39 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Failures are swallowed there and surface on the next `ensure()`, and
     // an already-started kernel short-circuits it, so the lazy first-call
     // start stays the fallback.
+    let mut tools = config.tools.clone();
+    if !tools.iter().any(|tool| tool.name() == "ipython") {
+        let definition = crate::tools::ipython::create_ipython_tool_definition(
+            &cwd.to_string_lossy(),
+            super::runtime_wiring::ipython_tool_options(
+                provisioner.clone(),
+                Arc::clone(&ipython_jobs),
+                safe_session_id.clone(),
+            ),
+        );
+        let usage_log = Arc::new(super::tool_usage_log::ToolUsageLog::new(&config.agent_dir));
+        // The tool rows carry the same request correlation as the
+        // `request_start`/`request_end` pair of the turn that admitted them.
+        let tool_request_seq = request_timing_wiring.seq_counter();
+        let tool_model = format!("{}/{}", model_info.provider, model_info.id);
+        tools.push(Arc::new(
+            crate::session_engine::tool_bridge::ToolDefinitionBridge::with_log(
+                definition,
+                usage_log,
+                session_id.clone(),
+                tool_request_seq,
+                tool_model,
+            ),
+        ));
+    }
+    if !tools.iter().any(|tool| tool.name() == "verify") {
+        tools.push(uh_agent::agent_loop::verify_tool_with_budget(
+            8,
+            Some(cwd.to_string_lossy().into_owned()),
+        ));
+    }
+    let active_tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
+
     let prewarm_configured = config.prewarm_ipython_kernel.unwrap_or(false);
     if (prewarm_configured || has_snapshot)
         && active_tool_names.iter().any(|name| name == "ipython")
@@ -566,28 +594,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         )
     };
 
-    // Request timing (TS #2462, `sdk.ts` `requestTimingEnabled` + the
-    // instrumented seams): one wiring per session owns the flag probe, the
-    // JSONL log, and the prompt-build correlation state. The wrappers pass
-    // straight through while the flag is off — no timestamps, no payload
-    // serialization, no entries.
-    let request_timing_wiring = std::sync::Arc::new(
-        super::request_timing::RequestTimingWiring::new(
-            std::sync::Arc::new(move || {
-                super::request_timing::is_request_timing_enabled(request_timing_settings)
-            }),
-            super::request_timing::RequestTimingLog::new(&config.agent_dir),
-        )
-        // The outbound body capture rides the same flag: while request
-        // timing is on, every session — the daemon workers' included,
-        // this is the one build path they all share — records each
-        // request's final outbound body.
-        .with_payload_capture(super::request_timing::RequestPayloadCapture::new(
-            &config.agent_dir,
-        )),
-    );
     // The lifecycle listener below logs the same identity.
     let log_session_id = session_id.clone();
+
     let agent = Agent::new(AgentOptions {
         initial_state: AgentInitialState {
             system_prompt: Some(system_prompt.clone()),
@@ -757,6 +766,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             })
             .await;
     }
+
     // The armed image route never outlives the run that armed it (TS
     // `_clearModelOverrideWhenIdle`: the override drops once the turn is
     // idle, so a picker switch between turns is live immediately — the

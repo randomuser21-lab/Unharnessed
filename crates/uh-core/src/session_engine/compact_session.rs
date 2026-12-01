@@ -213,7 +213,19 @@ pub async fn execute_compaction(
     let entries = branch_entries(all_entries, leaf_id);
     let preparation = match prepare_compaction(&entries, options.settings.keep_recent_tokens) {
         Ok(preparation) => preparation,
-        Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
+        Err(skip) => {
+            // Every arm settles the lifecycle pair: a skip is an outcome,
+            // not a silent return.
+            tracing::info!(
+                event = "compaction_end",
+                session_id = %session.get_session_id(),
+                tokens_before = 0u64,
+                tokens_after = 0u64,
+                outcome = "skipped",
+                reason = %skip.user_message(),
+            );
+            return Ok(CompactOutcome::Skipped(skip.user_message()));
+        }
     };
     let cut = preparation.cut;
     let previous_summary = preparation.previous_summary;
@@ -458,6 +470,13 @@ pub async fn execute_compaction(
         .abort
         .is_some_and(uh_agent::abort::AbortSignal::is_aborted)
     {
+        tracing::info!(
+            event = "compaction_end",
+            session_id = %session.get_session_id(),
+            tokens_before,
+            tokens_after = tokens_before,
+            outcome = "aborted",
+        );
         return Err(uh_agent::abort::aborted_error());
     }
 
@@ -537,6 +556,7 @@ pub async fn execute_compaction(
         session_id = %session.get_session_id(),
         tokens_before = result.tokens_before,
         tokens_after,
+        model = %model.id,
         outcome = "ok",
     );
     Ok(CompactOutcome::Ran(Box::new(CompactRun {

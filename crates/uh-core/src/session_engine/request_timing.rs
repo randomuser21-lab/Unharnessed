@@ -232,6 +232,42 @@ struct PromptBuildTiming {
     request_seq: u64,
 }
 
+/// The session's request-sequence counter, shared with the tool bridge: a
+/// tool call reads the number of the request in flight when it starts, so
+/// its `tool_start`/`tool_end` pair correlates with that request's
+/// `request_start`/`request_end` rows.
+#[derive(Debug)]
+pub struct RequestSeqCounter(Arc<AtomicU64>);
+
+impl RequestTimingWiring {
+    /// The session's request counter as a shared handle (see
+    /// [`RequestSeqCounter`]).
+    #[must_use]
+    pub fn seq_counter(self: &Arc<Self>) -> Arc<RequestSeqCounter> {
+        Arc::new(RequestSeqCounter(Arc::clone(&self.request_seq)))
+    }
+}
+
+impl RequestSeqCounter {
+    /// A handle that never advances: an unwired session logs `0`, the
+    /// correlation the `turn_start` row already uses at a turn boundary.
+    #[must_use]
+    pub fn inert() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// The current sequence number (`0` before the session's first request).
+    #[must_use]
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Publish the number of the request whose body just went out.
+    pub(crate) fn store(&self, request_seq: u64) {
+        self.0.store(request_seq, Ordering::Relaxed);
+    }
+}
+
 /// Per-session timing state: the TS module-level `WeakMap`s (dispatch,
 /// prompt build) and the request-sequence counter, bundled because the Rust
 /// seams share one session wiring.
@@ -243,7 +279,7 @@ pub struct RequestTimingWiring {
     payload_capture: Option<RequestPayloadCapture>,
     dispatch: Mutex<Option<Instant>>,
     prompt_build: Mutex<Option<PromptBuildTiming>>,
-    request_seq: AtomicU64,
+    request_seq: Arc<AtomicU64>,
 }
 
 impl RequestTimingWiring {
@@ -256,7 +292,7 @@ impl RequestTimingWiring {
             payload_capture: None,
             dispatch: Mutex::new(None),
             prompt_build: Mutex::new(None),
-            request_seq: AtomicU64::new(0),
+            request_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -322,6 +358,7 @@ impl RequestTimingWiring {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timing);
     }
 
+    /// TS `nextRequestSeq`: 1-based, one number per request.
     /// TS `nextRequestSeq`: 1-based, one number per request.
     fn next_request_seq(&self) -> u64 {
         self.request_seq.fetch_add(1, Ordering::Relaxed) + 1
@@ -471,6 +508,9 @@ pub fn instrument_stream_fn(wiring: Arc<RequestTimingWiring>, stream_fn: StreamF
                 request_seq,
                 prompt_build,
                 wiring.log().clone(),
+                // The tool rows correlate on the number published at
+                // request-sent (the clock owns that store).
+                Some(wiring.seq_counter()),
             ));
             let mut options = options;
             // The payload hook chains the inner hook first, then measures

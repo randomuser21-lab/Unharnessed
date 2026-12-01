@@ -19,6 +19,15 @@ pub struct ToolDefinitionBridge {
     definition: ToolDefinition,
     log: Option<Arc<super::tool_usage_log::ToolUsageLog>>,
     session_id: String,
+    /// The request the tool call belongs to (the request-timing sequence
+    /// number), so `tool_start`/`tool_end` correlate with the
+    /// `request_start`/`request_end` pair of the same turn. `0` when the
+    /// session wires no request timing (the correlation the `turn_start`
+    /// row already uses for a turn boundary).
+    request_seq: Arc<super::request_timing::RequestSeqCounter>,
+    /// The session model (`provider/id`), the same selector the turn rows
+    /// carry.
+    model: String,
 }
 
 impl ToolDefinitionBridge {
@@ -28,6 +37,8 @@ impl ToolDefinitionBridge {
             definition,
             log: None,
             session_id: String::new(),
+            request_seq: Arc::new(super::request_timing::RequestSeqCounter::inert()),
+            model: String::new(),
         }
     }
 
@@ -37,11 +48,15 @@ impl ToolDefinitionBridge {
         definition: ToolDefinition,
         log: Arc<super::tool_usage_log::ToolUsageLog>,
         session_id: String,
+        request_seq: Arc<super::request_timing::RequestSeqCounter>,
+        model: String,
     ) -> Self {
         Self {
             definition,
             log: Some(log),
             session_id,
+            request_seq,
+            model,
         }
     }
 }
@@ -271,6 +286,11 @@ impl AgentTool for ToolDefinitionBridge {
         let tool_name = self.definition.name.clone();
         let log = self.log.clone();
         let session_id = self.session_id.clone();
+        // The call's request correlation, read once: the counter is shared
+        // with the request-timing wiring, so a later request bumping it can
+        // never renumber a call still in flight.
+        let request_seq = self.request_seq.current();
+        let model = self.model.clone();
         Box::pin(async move {
             let abort = crate::tools::tool_definition::AbortSignal::new();
             // Ends the relay below when the call settles or is dropped: a
@@ -321,6 +341,8 @@ impl AgentTool for ToolDefinitionBridge {
                 event = "tool_start",
                 tool = %tool_name,
                 session_id = %session_id,
+                request_seq,
+                model = %model,
             );
             let executed: anyhow::Result<ToolExecutionResult> =
                 execute_fn(&tool_call_id, params, Some(abort), tool_on_update).await;
@@ -367,6 +389,8 @@ impl AgentTool for ToolDefinitionBridge {
                         event = "tool_end",
                         tool = %tool_name,
                         session_id = %session_id,
+                        request_seq,
+                        model = %model,
                         duration_ms,
                         ok = !is_error,
                     );
@@ -395,6 +419,8 @@ impl AgentTool for ToolDefinitionBridge {
                         event = "tool_end",
                         tool = %tool_name,
                         session_id = %session_id,
+                        request_seq,
+                        model = %model,
                         duration_ms,
                         ok = false,
                     );
@@ -422,6 +448,10 @@ impl AgentTool for ToolDefinitionBridge {
         let tool_name = self.definition.name.clone();
         let log = self.log.clone();
         let session_id = self.session_id.clone();
+        // One merged request is one tool call from the loop's side: the whole
+        // batch shares the request correlation.
+        let request_seq = self.request_seq.current();
+        let model = self.model.clone();
         Box::pin(async move {
             let total = calls.len();
             // Calls with different execution modes cannot share one request:
@@ -449,6 +479,14 @@ impl AgentTool for ToolDefinitionBridge {
                     "background": background,
                     "wait_for": wait_for,
                 });
+                tracing::info!(
+                    event = "tool_start",
+                    tool = %tool_name,
+                    session_id = %session_id,
+                    request_seq,
+                    model = %model,
+                );
+                let batch_started = Instant::now();
                 let abort = crate::tools::tool_definition::AbortSignal::new();
                 let settled = crate::tools::tool_definition::AbortSignal::new();
                 let _settled_guard = settled.clone().drop_guard();
@@ -463,6 +501,15 @@ impl AgentTool for ToolDefinitionBridge {
                 let combined = match execute_fn("batch", params, Some(abort), None).await {
                     Ok(combined) => combined,
                     Err(error) => {
+                        tracing::info!(
+                            event = "tool_end",
+                            tool = %tool_name,
+                            session_id = %session_id,
+                            request_seq,
+                            model = %model,
+                            duration_ms = batch_started.elapsed().as_millis() as u64,
+                            ok = false,
+                        );
                         // A merged request still stands for every call in it:
                         // log each one as failed with its own id/params.
                         if let Some(log) = &log {
@@ -486,6 +533,15 @@ impl AgentTool for ToolDefinitionBridge {
                         return Err(error);
                     }
                 };
+                tracing::info!(
+                    event = "tool_end",
+                    tool = %tool_name,
+                    session_id = %session_id,
+                    request_seq,
+                    model = %model,
+                    duration_ms = batch_started.elapsed().as_millis() as u64,
+                    ok = !combined.is_error,
+                );
                 let text = combined
                     .content
                     .iter()
