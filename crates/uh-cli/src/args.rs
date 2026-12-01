@@ -8,11 +8,6 @@
 use clap::Parser;
 use uh_types::ai::ModelThinkingLevel;
 
-/// Removed built-in tool names that used to exist and now produce an error.
-const REMOVED_BUILTIN_TOOL_NAMES: [&str; 5] = ["read", "write", "grep", "find", "ls"];
-/// Current built-in tool names reported in tool validation errors.
-const BUILTIN_TOOL_NAMES: [&str; 1] = ["ipython"];
-
 /// Marker argv token that re-enables the internal runtime-only flag
 /// (`--list-models`) after the public command rewrite.
 pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0unharnessed-runtime-command";
@@ -157,16 +152,6 @@ struct Cli {
     /// Select a model
     #[arg(long = "model", value_name = "id", help_heading = "Model options")]
     model: Option<String>,
-    /// Use an API key for this run
-    #[arg(long = "api-key", value_name = "key", help_heading = "Model options")]
-    api_key: Option<String>,
-    /// Set comma-separated models for cycling
-    #[arg(
-        long = "models",
-        value_name = "patterns",
-        help_heading = "Model options"
-    )]
-    models: Option<String>,
     /// Set reasoning: off, minimal, low, medium, high, xhigh, max
     #[arg(
         long = "thinking",
@@ -215,20 +200,6 @@ struct Cli {
     goal_token_budget: Option<String>,
 
     // ---- Tool and resource options ----
-    /// Allowlist comma-separated tool names
-    #[arg(
-        long = "tools",
-        short = 't',
-        value_name = "list",
-        help_heading = "Tool and resource options"
-    )]
-    tools: Option<String>,
-    /// Disable all tools by default
-    #[arg(long = "no-tools", help_heading = "Tool and resource options")]
-    no_tools: bool,
-    /// Disable built-in tools by default
-    #[arg(long = "no-builtin-tools", help_heading = "Tool and resource options")]
-    no_builtin_tools: bool,
     /// Load a skill (repeatable)
     #[arg(
         long = "skill",
@@ -236,9 +207,6 @@ struct Cli {
         help_heading = "Tool and resource options"
     )]
     skill: Vec<String>,
-    /// Disable skill discovery
-    #[arg(long = "no-skills", help_heading = "Tool and resource options")]
-    no_skills: bool,
     /// Load a prompt template (repeatable)
     #[arg(
         long = "prompt-template",
@@ -246,15 +214,6 @@ struct Cli {
         help_heading = "Tool and resource options"
     )]
     prompt_template: Vec<String>,
-    /// Disable prompt template discovery
-    #[arg(
-        long = "no-prompt-templates",
-        help_heading = "Tool and resource options"
-    )]
-    no_prompt_templates: bool,
-    /// Disable AGENTS.md and CLAUDE.md discovery
-    #[arg(long = "no-context-files", help_heading = "Tool and resource options")]
-    no_context_files: bool,
 
     // ---- Prompt options ----
     /// Replace the default system prompt
@@ -345,23 +304,12 @@ struct Cli {
     positional: Vec<String>,
 }
 
-/// Multi-character single-dash flags clap cannot declare as shorts; normalized
-/// to their long form (same token position) before parsing.
-const MULTI_CHAR_SHORTS: [(&str, &str); 5] = [
-    ("-nt", "--no-tools"),
-    ("-nbt", "--no-builtin-tools"),
-    ("-ns", "--no-skills"),
-    ("-np", "--no-prompt-templates"),
-    ("-nc", "--no-context-files"),
-];
-
 /// Parsed CLI arguments, mirroring `Args` in `cli/args.ts`.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // the TS `Args` surface mirrored verbatim
 pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
-    pub api_key: Option<String>,
     pub cwd: Option<String>,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
@@ -377,16 +325,9 @@ pub struct Args {
     pub no_session: bool,
     pub fork: Option<String>,
     pub session_dir: Option<String>,
-    pub models: Option<Vec<String>>,
-    pub tools: Option<Vec<String>>,
-    pub no_tools: bool,
-    pub no_builtin_tools: bool,
     pub print: bool,
-    pub no_skills: bool,
     pub skills: Vec<String>,
     pub prompt_templates: Vec<String>,
-    pub no_prompt_templates: bool,
-    pub no_context_files: bool,
     pub autonomous: bool,
     pub autonomous_gates: Option<Vec<String>>,
     pub autonomous_gate_retries: Option<u32>,
@@ -504,16 +445,11 @@ pub fn parse_args(args: &[String]) -> Args {
     } else {
         args.to_vec()
     };
-    // Normalize multi-character short flags to their long form, in place.
     // clap treats the first iterator element as the binary name, so prepend a
     // dummy one (the real argv carries none: `main` already skipped argv[0]).
-    let mut normalized: Vec<String> = vec!["unharnessed".to_string()];
-    normalized.extend(raw.iter().map(|arg| {
-        MULTI_CHAR_SHORTS
-            .iter()
-            .find(|(short, _)| short == arg)
-            .map_or_else(|| arg.clone(), |(_, long)| (*long).to_string())
-    }));
+    let normalized: Vec<String> = std::iter::once("unharnessed".to_string())
+        .chain(raw.iter().cloned())
+        .collect();
 
     let mut result = Args::default();
     let indices = crate::global_flags::scan_arg_indices(args);
@@ -540,18 +476,12 @@ pub fn parse_args(args: &[String]) -> Args {
     result.verbose = matches.get_flag("verbose");
     result.continue_ = matches.get_flag("continue_");
     result.no_session = matches.get_flag("no_session");
-    result.no_tools = matches.get_flag("no_tools");
-    result.no_builtin_tools = matches.get_flag("no_builtin_tools");
-    result.no_skills = matches.get_flag("no_skills");
-    result.no_prompt_templates = matches.get_flag("no_prompt_templates");
-    result.no_context_files = matches.get_flag("no_context_files");
     result.autonomous = matches.get_flag("autonomous");
     result.version = matches.get_flag("version");
     result.help = matches.get_flag("help");
 
     result.provider = matches.get_one::<String>("provider").cloned();
     result.model = matches.get_one::<String>("model").cloned();
-    result.api_key = matches.get_one::<String>("api_key").cloned();
     result.cwd = matches.get_one::<String>("cwd").cloned();
     result.session_dir = matches.get_one::<String>("session_dir").cloned();
     result.fork = matches.get_one::<String>("fork").cloned();
@@ -615,36 +545,6 @@ pub fn parse_args(args: &[String]) -> Args {
                     .join(", ")
             )));
         }
-    }
-    if let Some(value) = matches.get_one::<String>("models") {
-        result.models = Some(
-            value
-                .split(',')
-                .map(str::trim)
-                .map(str::to_string)
-                .collect(),
-        );
-    }
-    if let Some(value) = matches.get_one::<String>("tools") {
-        let tools: Vec<String> = value
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect();
-        let removed: Vec<&str> = tools
-            .iter()
-            .filter(|name| REMOVED_BUILTIN_TOOL_NAMES.contains(&name.as_str()))
-            .map(String::as_str)
-            .collect();
-        if !removed.is_empty() {
-            result.diagnostics.push(Diagnostic::error(format!(
-                "Unknown built-in tool(s): {}. Available built-in tools: {}",
-                removed.join(", "),
-                BUILTIN_TOOL_NAMES.join(", ")
-            )));
-        }
-        result.tools = Some(tools);
     }
     if let Some(value) = matches.get_one::<String>("background_wait_ms") {
         result.background_wait_ms =
@@ -741,8 +641,6 @@ fn finish(mut result: Args) -> Args {
         continue_ = result.continue_,
         resume = result.has_resume(),
         no_session = result.no_session,
-        no_tools = result.no_tools,
-        no_skills = result.no_skills,
         verbose = result.verbose,
         offline = result.offline,
         list_models = result.list_models.is_some(),
@@ -1049,10 +947,9 @@ mod tests {
             last_error(&parse(&["--print=1"])),
             "Unknown option: --print"
         );
-        // Multi-character short flags are recognized, not positionals.
-        let parsed = parse(&["-nt", "-ns", "hello"]);
-        assert!(parsed.no_tools && parsed.no_skills);
-        assert_eq!(parsed.messages, ["hello"]);
+        // A multi-character single-dash token is an unknown option, not a
+        // positional message (clap names the first short it cannot resolve).
+        assert_eq!(last_error(&parse(&["-nt", "hello"])), "Unknown option: -n");
     }
 
     #[test]

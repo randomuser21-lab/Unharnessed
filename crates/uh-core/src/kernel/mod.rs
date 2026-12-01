@@ -24,7 +24,7 @@ pub use bootstrap::{
 };
 pub use cancellation::AbortSignal;
 pub use manager::ReplKernelManager;
-pub use provisioner::{warm_kernel_pool, IpythonKernelProvisioner, WarmKernelPool, WarmKernelSpec};
+pub use provisioner::IpythonKernelProvisioner;
 pub use shared::{
     HostRequestHandlers, HostRequestPayload, KernelBusyAfterInterruptError, KernelDiffDisplay,
     KernelManagerOptions, KernelShutdownOptions, KernelSnapshotConfig, StreamName,

@@ -78,47 +78,18 @@ pub struct ExecuteResult {
     pub attachments: Vec<KernelAttachment>,
 }
 
-/// The kernel is still running a previously interrupted cell.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelBusyAfterInterruptError {
-    pub message: String,
-}
-
-impl std::fmt::Display for KernelBusyAfterInterruptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl Default for KernelBusyAfterInterruptError {
-    fn default() -> Self {
-        Self {
-            message: "The Python kernel is still running the previously interrupted cell. Wait and try again, or kill the kernel to start fresh.".to_string(),
-        }
-    }
-}
-
 /// Error surfaced by a kernel execute call.
 #[derive(Debug)]
 pub enum KernelExecError {
-    /// The kernel is busy with a previously interrupted cell.
-    BusyAfterInterrupt(KernelBusyAfterInterruptError),
-    /// Any other kernel failure.
+    /// Any kernel failure.
     Other(anyhow::Error),
 }
 
 impl KernelExecError {
-    /// True when this error is a busy-after-interrupt error.
-    #[must_use]
-    pub fn is_busy_after_interrupt(&self) -> bool {
-        matches!(self, KernelExecError::BusyAfterInterrupt(_))
-    }
-
     /// The model-facing message.
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            KernelExecError::BusyAfterInterrupt(err) => err.message.clone(),
             // The full context chain, not just the outermost layer: a bare
             // top-level message hides the actual cause of kernel failures.
             KernelExecError::Other(err) => format!("{err:#}"),
@@ -190,150 +161,10 @@ pub trait IpythonKernelProvisioner: Send + Sync {
     ) -> std::sync::Arc<dyn IpythonKernelProvisioner>;
 }
 
-// ---------------------------------------------------------------------------
-// Busy-kernel choice UI
-// ---------------------------------------------------------------------------
-
-pub const BUSY_KERNEL_WAIT_CHOICE: &str = "Wait and preserve state";
-pub const BUSY_KERNEL_KILL_CHOICE: &str = "Kill kernel and restart";
-
-pub fn busy_kernel_prompt() -> String {
-    [
-        "Interrupted Python cell is still running",
-        "Ctrl+C sent an interrupt, but the previous cell has not stopped yet. A new command cannot start until it finishes.",
-        "Waiting preserves the current kernel state. Killing restarts the kernel and loses in-memory variables, imports, and running tasks.",
-    ]
-    .join("\n")
-}
-
-pub fn kernel_restart_notice() -> &'static str {
-    "<ipython_kernel_reset>\nThe Python kernel was restarted after a previous interrupted cell kept running. Variables, imports, async tasks, and open resources from before the restart are no longer available; recreate them before using them.\n</ipython_kernel_reset>"
-}
-
-/// The UI surface the ipython tool needs from the host session (the TS
-/// tool context).
-pub trait IpythonToolUi: Send + Sync {
-    /// Prompt the user to choose between `choices`.
-    fn select(
-        &self,
-        prompt: &str,
-        choices: &[&str],
-        signal: Option<&AbortSignal>,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>;
-
-    /// Show/hide a transient working message.
-    fn set_working_message(&self, message: Option<&str>);
-}
-
-// ---------------------------------------------------------------------------
-// Tool definition
-// ---------------------------------------------------------------------------
-
-/// Turn kernel image attachments into image blocks; non-images are dropped.
-pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
-    attachments
-        .iter()
-        .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .map(|a| ToolContentBlock::Image {
-            data: a.data.clone(),
-            mime_type: a.mime_type.clone(),
-        })
-        .collect()
-}
-
-fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) -> String {
-    let mut text = result.stdout.clone();
-    if !result.stderr.is_empty() {
-        text.push_str(if text.is_empty() { "" } else { "\n" });
-        text.push_str(&result.stderr);
-    }
-    if let Some(result_text) = &result.result {
-        text.push_str(if text.is_empty() { "" } else { "\n" });
-        text.push_str(result_text);
-    }
-    if result.status == ExecuteStatus::Error {
-        if let Some(error) = &result.error {
-            text.push_str(if text.is_empty() { "" } else { "\n" });
-            text.push_str(&error.traceback.join("\n"));
-        }
-    }
-    if let Some(background) = background_output {
-        let separator = if text.is_empty() { "" } else { "\n" };
-        let _ = write!(
-            text,
-            "{separator}[background output (unattributed)]\n{background}"
-        );
-    }
-    text
-}
-
-async fn execute_with_busy_kernel_choice(
-    provisioner: &dyn IpythonKernelProvisioner,
-    report_startup_progress: &BootstrapProgressHandler,
-    code: &str,
-    signal: Option<AbortSignal>,
-    on_stream: StreamFn,
-    on_working_message: &(dyn Fn(Option<&str>) + Send + Sync),
-    ui: Option<&Arc<dyn IpythonToolUi>>,
-) -> Result<(ExecuteResult, bool), KernelExecError> {
-    let mut kernel_restarted = false;
-    loop {
-        let manager = provisioner
-            .ensure(Some(report_startup_progress.clone()), signal.clone())
-            .await
-            .map_err(KernelExecError::Other)?;
-        let result = manager
-            .execute(
-                code,
-                KernelExecuteOptions {
-                    signal: signal.clone(),
-                    on_stream: on_stream.clone(),
-                    _marker: std::marker::PhantomData,
-                },
-            )
-            .await;
-        match result {
-            Ok(result) => return Ok((result, kernel_restarted)),
-            Err(err) => {
-                let aborted = signal
-                    .as_ref()
-                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
-                if !err.is_busy_after_interrupt() || aborted {
-                    return Err(err);
-                }
-                // No UI (headless): cancel immediately.
-                let Some(ui) = ui else {
-                    return Err(err);
-                };
-                let choice = ui
-                    .select(
-                        &busy_kernel_prompt(),
-                        &[BUSY_KERNEL_WAIT_CHOICE, BUSY_KERNEL_KILL_CHOICE],
-                        signal.as_ref(),
-                    )
-                    .await;
-                match choice.as_deref() {
-                    Some(BUSY_KERNEL_WAIT_CHOICE) => {
-                        on_working_message(Some("Waiting for Python kernel..."));
-                    }
-                    Some(BUSY_KERNEL_KILL_CHOICE) => {
-                        on_working_message(Some("Restarting Python kernel..."));
-                        provisioner.kill().await;
-                        kernel_restarted = true;
-                    }
-                    _ => return Err(err),
-                }
-            }
-        }
-    }
-}
-
 /// Options for the ipython tool.
 pub struct IpythonToolOptions {
     /// Shared provisioner owning the kernel lifecycle.
     pub provisioner: Arc<dyn IpythonKernelProvisioner>,
-    /// UI surface; `None` in headless sessions.
-    pub ui: Option<Arc<dyn IpythonToolUi>>,
     /// Session-owned registry of detached cells (handles, barriers, permits).
     pub jobs: Arc<IpythonJobRegistry>,
     /// Sanitized session id, used to scope output files and child kernel ids.
@@ -424,7 +255,67 @@ fn validate_wait_for_handle(value: &Value) -> anyhow::Result<String> {
     Ok(handle.to_string())
 }
 
-/// Execute one ipython tool call against a provisioner.
+/// Turn kernel image attachments into image blocks; non-images are dropped.
+pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
+    attachments
+        .iter()
+        .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
+        .map(|a| ToolContentBlock::Image {
+            data: a.data.clone(),
+            mime_type: a.mime_type.clone(),
+        })
+        .collect()
+}
+
+fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) -> String {
+    let mut text = result.stdout.clone();
+    if !result.stderr.is_empty() {
+        text.push_str(if text.is_empty() { "" } else { "\n" });
+        text.push_str(&result.stderr);
+    }
+    if let Some(result_text) = &result.result {
+        text.push_str(if text.is_empty() { "" } else { "\n" });
+        text.push_str(result_text);
+    }
+    if result.status == ExecuteStatus::Error {
+        if let Some(error) = &result.error {
+            text.push_str(if text.is_empty() { "" } else { "\n" });
+            text.push_str(&error.traceback.join("\n"));
+        }
+    }
+    if let Some(background) = background_output {
+        let separator = if text.is_empty() { "" } else { "\n" };
+        let _ = write!(
+            text,
+            "{separator}[background output (unattributed)]\n{background}"
+        );
+    }
+    text
+}
+
+async fn execute_with_busy_kernel_choice(
+    provisioner: &dyn IpythonKernelProvisioner,
+    report_startup_progress: &BootstrapProgressHandler,
+    code: &str,
+    signal: Option<AbortSignal>,
+    on_stream: StreamFn,
+) -> Result<ExecuteResult, KernelExecError> {
+    let manager = provisioner
+        .ensure(Some(report_startup_progress.clone()), signal.clone())
+        .await
+        .map_err(KernelExecError::Other)?;
+    manager
+        .execute(
+            code,
+            KernelExecuteOptions {
+                signal,
+                on_stream,
+                _marker: std::marker::PhantomData,
+            },
+        )
+        .await
+}
+
 #[tracing::instrument(
     level = "debug",
     name = "tool_ipython_execute",
@@ -437,20 +328,9 @@ pub async fn execute_ipython(
     signal: Option<AbortSignal>,
     on_update: Option<OnUpdate>,
 ) -> anyhow::Result<ToolExecutionResult> {
-    let set_tool_working_message = |message: Option<&str>| {
-        if let Some(ui) = &options.ui {
-            ui.set_working_message(message);
-        }
-    };
-
-    let ui = options.ui.clone();
     let report_startup_progress: BootstrapProgressHandler = {
         let on_update = on_update.clone();
-        let ui = ui.clone();
         Arc::new(move |message: &str| {
-            if let Some(ui) = &ui {
-                ui.set_working_message(Some(message));
-            }
             if let Some(on_update) = &on_update {
                 on_update(ToolUpdate {
                     content: vec![ToolContentBlock::text(message.to_string())],
@@ -479,25 +359,12 @@ pub async fn execute_ipython(
         code,
         signal,
         stream_update,
-        &|message| {
-            set_tool_working_message(message);
-        },
-        options.ui.as_ref(),
     )
     .await;
 
-    set_tool_working_message(None);
+    let r = result.map_err(|err| anyhow::anyhow!("{}", err.message()))?;
 
-    let (r, kernel_restarted) = result.map_err(|err| anyhow::anyhow!("{}", err.message()))?;
-
-    let mut text = format_execute_text(&r, r.background_output.as_deref());
-    if kernel_restarted {
-        text = if text.is_empty() {
-            kernel_restart_notice().to_string()
-        } else {
-            format!("{}\n\n{}", kernel_restart_notice(), text)
-        };
-    }
+    let text = format_execute_text(&r, r.background_output.as_deref());
 
     let image_blocks = image_blocks_from_attachments(&r.attachments);
     let mut content = vec![ToolContentBlock::text(text)];
@@ -509,7 +376,6 @@ pub async fn execute_ipython(
             ExecuteStatus::Error => "error",
             ExecuteStatus::Aborted => "aborted",
         },
-        "kernelRestarted": kernel_restarted,
     });
     if let Some(duration) = r.duration_ms {
         details["durationMs"] = json!(duration);
@@ -1137,7 +1003,6 @@ async fn execute_isolated_batch(
             }
             let child_options = IpythonToolOptions {
                 provisioner,
-                ui: None,
                 jobs: Arc::clone(&jobs_task),
                 session_id: child_session,
             };

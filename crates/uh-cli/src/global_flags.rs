@@ -213,9 +213,6 @@ pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
                     i += 1;
                 }
             }
-            // Multi-character short flags (normalized to long form for clap)
-            // are booleans the scanner must not treat as positionals.
-            "-nt" | "-nbt" | "-ns" | "-np" | "-nc" => {}
             _ if arg.starts_with("--fork=") => sets.selecting.push(i),
             // `--flag=value` forms are self-contained; never positional.
             _ if arg.starts_with("--") && arg.contains('=') => {}
@@ -453,7 +450,6 @@ mod tests {
             "--model",
             "--provider",
             "--mode",
-            "--tools",
             "--goal",
             "--system-prompt",
         ] {

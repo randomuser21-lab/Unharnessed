@@ -45,8 +45,7 @@ pub use tools::path_utils::resolve_read_path;
 // ipython tool: definition + kernel lifecycle seam (RLM bootstrap included).
 pub use tools::ipython::{
     create_ipython_tool_definition, ExecuteResult, ExecuteStatus, IpythonKernelProvisioner,
-    IpythonToolOptions, IpythonToolUi, KernelAttachment, KernelBusyAfterInterruptError,
-    KernelErrorInfo, KernelExecError, KernelExecutor,
+    IpythonToolOptions, KernelAttachment, KernelErrorInfo, KernelExecError, KernelExecutor,
 };
 // RLM kernel subsystem: persistent IPython kernel lifecycle.
 pub mod auth;
