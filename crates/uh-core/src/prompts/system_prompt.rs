@@ -120,6 +120,13 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
             ));
         }
     }
+    // Prompt-version provenance: the hash changes whenever the core layer
+    // does, so a regression is attributable to a prompt revision.
+    tracing::info!(
+        target: "harness.prompt",
+        event = "prompt_hash",
+        hash = layers::core_hash(),
+    );
     // Then the instructions the settings give the model, after either.
     let instructions = model_instructions_for(options.model_instructions, options.model);
     if !instructions.is_empty() {
