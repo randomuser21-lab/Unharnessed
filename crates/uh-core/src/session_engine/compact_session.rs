@@ -23,6 +23,11 @@ use crate::session::manager::SessionManager;
 // bindings above keep the child's `super::compaction_exec::` and
 // `super::compaction_utils::` path literals resolving unchanged.
 mod summarization;
+
+// Reversible context editing: disk-backed side store of removed tool results
+// (`compress` / `decompress` / `search_context`). Host-side logic lives in the
+// child; the REPL surface reaches it through the `context.*` host handlers.
+pub mod context_store;
 use summarization::{history_summary_completion_budget, turn_prefix_summary_completion_budget};
 // Re-exported for the test seam (`compact_session::tests` reaches it via
 // `use super::*`); production builds the request bodies once and estimates
