@@ -1,9 +1,8 @@
 //! Provider retry policy: the single shared policy for provider-failure
 //! retries (permanent kinds, Retry-After-aware capped delays).
 //!
-//! Two consumers exist: the session auto-retry loop and one-shot completion
-//! helpers (side questions, compaction, session summaries). The
-//! decision logic is pure and clock-free so tests stay deterministic; the
+//! The session auto-retry loop and the provider-failover driver consume it.
+//! The decision logic is pure and clock-free so tests stay deterministic; the
 //! caller owns the actual sleep/attempt cycle.
 //!
 //! Structured failures ride the assistant message as a
@@ -11,8 +10,7 @@
 //! kind, HTTP status, and server-requested `retryAfterMs`.
 
 use serde_json::Value;
-use uh_agent::abort::AbortSignal;
-use uh_agent::types::{AssistantContent, AssistantMessage, StopReason};
+use uh_agent::types::{AssistantContent, AssistantMessage};
 
 /// The shared retry policy (TS `ProviderRetryPolicy`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,88 +299,6 @@ pub fn provider_retry_delay_jittered(
         .max(retry_after_ms.unwrap_or(0))
         .min(MAX_TIMER_DELAY_MS);
     ProviderRetryDelay::Wait { delay_ms }
-}
-
-/// One-shot completion with the shared retry policy, for consumers outside the
-/// session auto-retry loop (provider clients never retry internally).
-///
-/// `attempt` produces one assistant message per call; a message whose stop
-/// reason is `error` is classified against the policy and retried when
-/// transient. `wait` sleeps one retry delay; returning `false` marks the wait
-/// aborted and stops the loop with `Aborted` (a cancel that raced the failure
-/// is an abort, not a provider failure). An attempt error propagates to the
-/// caller, like a `throw` inside the TS attempt closure.
-///
-/// The wait future is injectable so deterministic callers (scripts, tests)
-/// can avoid real timers; poll it with any executor (`futures` works).
-///
-/// # Errors
-///
-/// Returns the `attempt` future's error when the completion attempt fails.
-pub async fn complete_with_provider_retry<A, AF, W, WF>(
-    policy: &ProviderRetryPolicy,
-    signal: Option<&AbortSignal>,
-    mut wait: W,
-    mut attempt: A,
-) -> anyhow::Result<AssistantMessage>
-where
-    A: FnMut() -> AF,
-    AF: std::future::Future<Output = anyhow::Result<AssistantMessage>>,
-    W: FnMut(std::time::Duration) -> WF,
-    WF: std::future::Future<Output = bool>,
-{
-    let max_retries = if policy.enabled {
-        policy.max_retries
-    } else {
-        0
-    };
-    let mut retries_performed = 0u32;
-    let mut total_waited_ms = 0u64;
-    loop {
-        let message = attempt().await?;
-        if message.stop_reason != StopReason::Error {
-            return Ok(message);
-        }
-        if signal.is_some_and(AbortSignal::is_aborted) {
-            return Ok(with_stop_reason_aborted(message));
-        }
-        if retries_performed >= max_retries
-            || is_agent_lifecycle_failure(&message)
-            || is_faux_provider_queue_exhausted(&message)
-            || is_unsupported_tool_failure(&message)
-        {
-            return Ok(message);
-        }
-        let kind = provider_stream_failure_kind(&message);
-        let status = provider_stream_failure_status(&message);
-        if is_permanent_provider_failure_kind(kind.as_deref(), retries_performed, status) {
-            return Ok(message);
-        }
-        let delay = provider_retry_delay_jittered(
-            retries_performed + 1,
-            provider_stream_failure_retry_after_ms(&message),
-            policy,
-            retry_jitter_rand01(),
-        );
-        let ProviderRetryDelay::Wait { delay_ms } = delay else {
-            return Ok(message);
-        };
-        if policy.max_total_retry_ms > 0
-            && total_waited_ms.saturating_add(delay_ms) > policy.max_total_retry_ms
-        {
-            return Ok(message);
-        }
-        total_waited_ms = total_waited_ms.saturating_add(delay_ms);
-        if !wait(std::time::Duration::from_millis(delay_ms)).await {
-            return Ok(with_stop_reason_aborted(message));
-        }
-        retries_performed += 1;
-    }
-}
-
-fn with_stop_reason_aborted(mut message: AssistantMessage) -> AssistantMessage {
-    message.stop_reason = StopReason::Aborted;
-    message
 }
 
 #[cfg(test)]

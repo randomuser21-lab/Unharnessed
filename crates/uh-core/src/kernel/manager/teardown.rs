@@ -2,7 +2,7 @@
 
 use super::{
     json, live_kernels, lock, oneshot, orphan_journal, Arc, Duration, Inner, KernelChange,
-    KernelShutdownOptions, KernelState, MemoSlot, Ordering, Signal,
+    KernelShutdownOptions, KernelState, Ordering, Signal,
     HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS,
 };
 
@@ -11,39 +11,6 @@ use super::{
 // ---------------------------------------------------------------------------
 
 impl Inner {
-    /// Resolves `true` when this call performed the cleanup (false: a
-    /// concurrent teardown won; a joiner's options are ignored — the first
-    /// caller's policy wins). The memoization joins concurrent callers onto
-    /// one in-flight shutdown.
-    pub(crate) async fn shutdown_for_cleanup(
-        self: &Arc<Self>,
-        opts: KernelShutdownOptions,
-    ) -> anyhow::Result<bool> {
-        let existing = lock(&self.shutdown_memo).as_ref().cloned();
-        if let Some(existing) = existing {
-            let _ = existing.wait().await;
-            return Ok(false);
-        }
-        let slot = {
-            let mut memo = lock(&self.shutdown_memo);
-            let slot = MemoSlot::new();
-            *memo = Some(slot.clone());
-            slot
-        };
-        lock(&self.guarded).teardown_in_flight += 1;
-        self.supersede_protocol_repair();
-        let performed = self.perform_shutdown(opts).await;
-        lock(&self.guarded).teardown_in_flight -= 1;
-        slot.finish(None);
-        {
-            let mut memo = lock(&self.shutdown_memo);
-            if matches!(memo.as_ref(), Some(current) if Arc::ptr_eq(current, &slot)) {
-                *memo = None;
-            }
-        }
-        Ok(performed)
-    }
-
     pub(crate) async fn perform_shutdown(self: &Arc<Self>, opts: KernelShutdownOptions) -> bool {
         if lock(&self.guarded).state == KernelState::Shutdown {
             live_kernels::remove(self);

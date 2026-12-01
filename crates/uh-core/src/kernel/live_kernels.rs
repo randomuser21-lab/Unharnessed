@@ -1,12 +1,10 @@
 //! The live-kernel registry: one registry serves every kernel client so
-//! process-wide cleanup (session end, signal-driven shutdown) can dispose
-//! them exactly once.
+//! process-wide bookkeeping can find every live kernel exactly once.
 //!
-//! Ported from the `liveKernels` registry and `installSignalHandlersOnce` in
-//! `core/kernel/shared.ts`. The TS process hooks (`beforeExit`/SIGINT/SIGTERM)
-//! live in the process layer here: the binary crate calls
-//! [`shutdown_all_live_kernels`] from its own signal handling, keeping the
-//! same flush-then-teardown ordering.
+//! Ported from the `liveKernels` registry in `core/kernel/shared.ts`. Entries
+//! are weak, so the manager lifecycle ([`add`]/[`remove`]) keeps the registry
+//! in step with the live object graph without a strong reference that would
+//! outlive teardown.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -57,39 +55,6 @@ fn contains(entries: &[Weak<Inner>], inner: &std::sync::Arc<Inner>) -> bool {
         .any(|weak| std::ptr::eq(Weak::as_ptr(weak), std::sync::Arc::as_ptr(inner)))
 }
 
-/// Flush and tear down every live kernel, discarding individual failures:
-/// the shutdown of one wedged kernel must not block the others.
-///
-/// Mirrors the TS async shutdown handler (`snapshot: true`, no host-request
-/// drain) run before process exit.
-pub async fn shutdown_all_live_kernels() {
-    let snapshots: Vec<std::sync::Arc<Inner>> = {
-        let mut entries = registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.retain(|weak| weak.strong_count() > 0);
-        entries.iter().filter_map(Weak::upgrade).collect()
-    };
-    let mut joins = Vec::new();
-    for inner in snapshots {
-        joins.push(tokio::spawn(async move {
-            let _ = inner
-                .shutdown_for_cleanup(crate::kernel::shared::KernelShutdownOptions {
-                    snapshot: true,
-                    drain_host_requests: false,
-                })
-                .await;
-        }));
-    }
-    for join in joins {
-        let _ = join.await;
-    }
-    // The warm pool holds strong references to provisioners whose kernels the
-    // loop above just tore down: drop them so no later handoff hands a dead
-    // manager to a new session.
-    crate::kernel::provisioner::warm_kernel_pool().drain();
-}
-
 /// The sessions the registry currently serves.
 #[cfg(test)]
 pub fn live_kernel_count() -> usize {
@@ -123,8 +88,4 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn shutdown_all_is_safe_with_no_kernels() {
-        shutdown_all_live_kernels().await;
-    }
 }

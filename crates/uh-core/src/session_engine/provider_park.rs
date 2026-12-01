@@ -33,14 +33,6 @@ pub const PROVIDER_RESUME_GRACE_MS: u64 = 30_000;
 /// long-horizon resets still get probed (TS `MAX_PROVIDER_PAUSE_MS`).
 pub const MAX_PROVIDER_PAUSE_MS: u64 = 7 * 86_400_000;
 
-/// Session-log entry recorded when a quota-blocked session parks until
-/// the provider reset (TS `QUOTA_PARK_CUSTOM_ENTRY_TYPE`).
-pub const PROVIDER_QUOTA_PARK_ENTRY: &str = "provider_quota_park";
-
-/// Session-log entry recorded when a parked session resumes (or when a
-/// wake had to be dropped) (TS `QUOTA_RESUME_CUSTOM_ENTRY_TYPE`).
-pub const PROVIDER_QUOTA_RESUME_ENTRY: &str = "provider_quota_resume";
-
 /// Label for the durable one-shot wake that resumes a parked session
 /// (TS `QUOTA_RESUME_CRON_LABEL`).
 pub const QUOTA_RESUME_CRON_LABEL: &str = "quota-resume";
@@ -175,79 +167,6 @@ pub fn is_quota_block_failure(message: &AssistantMessage) -> bool {
     provider_stream_failure_kind(message).as_deref() == Some("rate_limit")
 }
 
-/// One persisted park record: the `provider_quota_park` entry's data
-/// (TS `PersistedQuotaParkData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersistedQuotaPark {
-    /// Wall-clock wake time for the park (epoch ms).
-    pub resume_at_ms: u64,
-    /// Parks consumed in the episode when it parked.
-    pub park_count: u32,
-    /// Id of the durable one-shot wake job, when the entry carries one.
-    pub job_id: Option<String>,
-}
-
-/// One park scan's verdict: a newest-first entry walk distinguishes
-/// "found the branch's park" from "the episode resumed" (an older park
-/// behind a newer resume entry must not restore) and "no park entries
-/// here" (a windowed reader keeps scanning the older records).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BranchParkScan {
-    /// The newest relevant entry is a park: restore it.
-    Park(PersistedQuotaPark),
-    /// The newest relevant entry is a resume: no park.
-    Resumed,
-    /// No park or resume entries in the scanned range.
-    None,
-}
-
-/// The park this branch ended on (TS `_restoreQuotaPark`'s scan): the
-/// newest `provider_quota_park` entry not followed by a
-/// `provider_quota_resume` entry, newest first.
-///
-/// Takes borrowed entries so the active branch can be scanned without
-/// cloning its rows; `copied()` keeps each loop binding a plain
-/// `&FileEntry`, so the newest-first walk and its early exits are exactly
-/// the ones a `&[FileEntry]` caller used to get.
-pub fn scan_quota_park_entries(entries: &[&uh_types::session::FileEntry]) -> BranchParkScan {
-    for entry in entries.iter().rev().copied() {
-        let uh_types::session::FileEntry::Custom { payload, .. } = entry else {
-            continue;
-        };
-        if payload.custom_type == PROVIDER_QUOTA_RESUME_ENTRY {
-            // The episode resumed: no park.
-            return BranchParkScan::Resumed;
-        }
-        if payload.custom_type != PROVIDER_QUOTA_PARK_ENTRY {
-            continue;
-        }
-        let data = payload.data.clone().unwrap_or(serde_json::Value::Null);
-        let Some(resume_at_iso) = data.get("resumeAt").and_then(serde_json::Value::as_str) else {
-            return BranchParkScan::None;
-        };
-        let Some(resume_at_ms) = parse_iso_millis(resume_at_iso) else {
-            return BranchParkScan::None;
-        };
-        let Some(park_count) = data
-            .get("parkCount")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|count| u32::try_from(count).ok())
-        else {
-            return BranchParkScan::None;
-        };
-        let job_id = data
-            .get("jobId")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        return BranchParkScan::Park(PersistedQuotaPark {
-            resume_at_ms,
-            park_count,
-            job_id,
-        });
-    }
-    BranchParkScan::None
-}
-
 /// The provider-reported reset of a quota failure, in milliseconds
 /// (`retryAfterMs` on the stream-failure diagnostic — the codex usage
 /// limit parse and the Retry-After header both land there).
@@ -269,93 +188,6 @@ pub fn quota_parked_final_error(abort: &str, resume_at_ms: u64, error: &str) -> 
     )
 }
 
-/// ISO-8601 parse to epoch millis (RFC 3339 subset).
-fn parse_iso_millis(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (date, time) = text.split_once('T')?;
-    let date_parts: Vec<&str> = date.split('-').collect();
-    if date_parts.len() != 3 {
-        return None;
-    }
-    let year: i64 = date_parts[0].parse().ok()?;
-    let month: u32 = date_parts[1].parse().ok()?;
-    let day: u32 = date_parts[2].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days since epoch via civil-date inverse.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = i64::from(if month > 2 { month - 3 } else { month + 9 });
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let (time, offset_ms) = parse_time_with_offset(time)?;
-    let millis = days * 24 * 60 * 60 * 1000 + time - offset_ms;
-    Some(millis as u64)
-}
-
-/// Time-of-day parse: HH:MM[:SS[.fff]][Z|(+/-HH:MM)] -> millis + offset.
-fn parse_time_with_offset(time: &str) -> Option<(i64, i64)> {
-    let (time, offset) = if let Some(stripped) = time.strip_suffix('Z') {
-        (stripped, 0i64)
-    } else if let Some(index) = time
-        .rfind('+')
-        .or_else(|| time[1..].rfind('-').map(|i| i + 1))
-    {
-        let offset = parse_offset(&time[index..])?;
-        (&time[..index], offset)
-    } else {
-        (time, 0)
-    };
-    let parts: Vec<&str> = time.split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    let hours: i64 = parts.first()?.parse().ok()?;
-    let minutes: i64 = parts.get(1).map_or(Some(0), |p| p.parse::<i64>().ok())?;
-    let seconds_part = parts.get(2).copied().unwrap_or("0");
-    let (seconds, millis) = match seconds_part.split_once('.') {
-        Some((seconds, fraction)) => {
-            let seconds: i64 = seconds.parse().ok()?;
-            let fraction_ms = fraction_pad(fraction)?;
-            (seconds, fraction_ms)
-        }
-        None => (seconds_part.parse().ok()?, 0),
-    };
-    if hours > 23 || minutes > 59 || seconds > 59 {
-        return None;
-    }
-    Some((
-        hours * 3_600_000 + minutes * 60_000 + seconds * 1000 + millis,
-        offset,
-    ))
-}
-
-fn fraction_pad(fraction: &str) -> Option<i64> {
-    if fraction.is_empty() || !fraction.chars().all(|char| char.is_ascii_digit()) {
-        return None;
-    }
-    let mut padded = fraction.to_string();
-    while padded.len() < 3 {
-        padded.push('0');
-    }
-    let value = padded[..3].parse::<i64>().ok()?;
-    Some(value)
-}
-
-fn parse_offset(text: &str) -> Option<i64> {
-    let (sign, rest) = match text.strip_prefix('+') {
-        Some(rest) => (1i64, rest),
-        None => text.strip_prefix('-').map(|rest| (-1i64, rest))?,
-    };
-    let parts: Vec<&str> = rest.split(':').collect();
-    let hours: i64 = parts.first()?.parse().ok()?;
-    let minutes: i64 = parts.get(1).map_or(Some(0), |p| p.parse::<i64>().ok())?;
-    Some(sign * (hours * 60 + minutes) * 60_000)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,26 +196,9 @@ mod tests {
         AssistantContent, AssistantMessage, AssistantMessageDiagnostic, StopReason, TextContent,
         Usage,
     };
-    use uh_types::session::{CustomEntry, EntryBase, FileEntry};
 
     fn policy() -> ProviderParkPolicy {
         DEFAULT_PROVIDER_PARK_POLICY
-    }
-
-    fn custom_entry(custom_type: &str, data: Option<serde_json::Value>) -> FileEntry {
-        FileEntry::Custom {
-            payload: CustomEntry {
-                custom_type: custom_type.to_string(),
-                data,
-                rest: uh_types::JsonMap::new(),
-            },
-            base: EntryBase {
-                id: Some("e1".to_string()),
-                parent_id: None,
-                timestamp: None,
-                rest: uh_types::JsonMap::new(),
-            },
-        }
     }
 
     #[test]
@@ -515,74 +330,5 @@ mod tests {
             "Session parked until 2026-09-16T00:00:00.000Z and will resume automatically (retry.provider.waitForUsage.pauseUntilReset): You have hit your usage limit"
         ));
         assert!(message.starts_with("Provider requested a 4363s wait"));
-    }
-
-    #[test]
-    fn branch_scan_takes_the_newest_park() {
-        let entries = [
-            custom_entry(
-                PROVIDER_QUOTA_PARK_ENTRY,
-                Some(serde_json::json!({
-                    "resumeAt": "2026-09-16T01:00:00.000Z",
-                    "parkCount": 1,
-                    "jobId": "job-1",
-                })),
-            ),
-            custom_entry(
-                PROVIDER_QUOTA_PARK_ENTRY,
-                Some(serde_json::json!({
-                    "resumeAt": "2026-09-16T03:00:00.000Z",
-                    "parkCount": 2,
-                    "jobId": "job-2",
-                })),
-            ),
-        ];
-        let refs: Vec<&FileEntry> = entries.iter().collect();
-        match scan_quota_park_entries(&refs) {
-            BranchParkScan::Park(park) => {
-                assert_eq!(park.park_count, 2);
-                assert_eq!(park.resume_at_ms, 1_789_516_800_000 + 3 * 3_600_000);
-                assert_eq!(park.job_id.as_deref(), Some("job-2"));
-            }
-            other => panic!("expected a park, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn branch_scan_stops_at_a_newer_resume() {
-        let entries = [
-            custom_entry(
-                PROVIDER_QUOTA_PARK_ENTRY,
-                Some(serde_json::json!({
-                    "resumeAt": "2026-09-24T01:00:00.000Z",
-                    "parkCount": 3,
-                })),
-            ),
-            custom_entry(
-                PROVIDER_QUOTA_RESUME_ENTRY,
-                Some(serde_json::json!({
-                    "outcome": "wake",
-                })),
-            ),
-        ];
-        let refs: Vec<&FileEntry> = entries.iter().collect();
-        assert_eq!(scan_quota_park_entries(&refs), BranchParkScan::Resumed);
-    }
-
-    #[test]
-    fn branch_scan_ignores_unrelated_entries_and_bad_data() {
-        let entries = [
-            custom_entry("after-git-state", Some(serde_json::json!({ "keep": true }))),
-            custom_entry(
-                PROVIDER_QUOTA_PARK_ENTRY,
-                Some(serde_json::json!({
-                    "parkCount": 1,
-                })),
-            ),
-        ];
-        let refs: Vec<&FileEntry> = entries.iter().collect();
-        assert_eq!(scan_quota_park_entries(&refs), BranchParkScan::None);
-        let empty: Vec<&FileEntry> = Vec::new();
-        assert_eq!(scan_quota_park_entries(&empty), BranchParkScan::None);
     }
 }

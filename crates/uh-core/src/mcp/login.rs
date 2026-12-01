@@ -460,22 +460,15 @@ mod tests {
 
         // Gating flips: the server enables through the generic API.
         let gating_manager = Arc::clone(&manager);
-        let after = tokio::task::spawn_blocking(move || {
-            let manager = gating_manager.lock().unwrap();
-            (
-                manager.get_enabled_persistent_generic_servers(),
-                manager
-                    .list_status()
-                    .into_iter()
-                    .find(|row| row.server == "fixture")
-                    .unwrap(),
-            )
+        let enabled = tokio::task::spawn_blocking(move || {
+            gating_manager
+                .lock()
+                .unwrap()
+                .get_enabled_persistent_generic_servers()
         })
         .await
         .unwrap();
-        assert_eq!(after.0, vec!["fixture".to_string()]);
-        assert!(after.1.enabled);
-        assert!(after.1.uses_oauth);
+        assert_eq!(enabled, vec!["fixture".to_string()]);
     }
 
     /// A catalog service (Linear, from Prime's catalog): `begin_login` makes

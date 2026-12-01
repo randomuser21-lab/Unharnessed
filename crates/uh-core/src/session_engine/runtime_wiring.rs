@@ -276,7 +276,6 @@ pub fn ipython_tool_options(
 ) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
-        ui: None,
         jobs,
         session_id,
     }

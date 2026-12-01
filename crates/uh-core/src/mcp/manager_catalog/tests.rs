@@ -1,10 +1,10 @@
 //! The manager-catalog unit battery: the resolution order, the endpoint
 //! pinning, the paste install, and the demand-driven verification.
 use super::*;
-use crate::mcp::now_ms;
 use crate::mcp::catalog_schema::{parse_plugins_catalog, McpServiceEntry};
 use crate::mcp::catalog_views::{fresh_mcp_login_allowed, is_pasteable_token_service};
 use crate::mcp::connection_store::McpConnectionStatus as RecordStatus;
+use crate::mcp::now_ms;
 use crate::mcp::probe::McpEndpointProbeImpl;
 use crate::mcp::probe::ProbeOutcome;
 use crate::mcp::McpManagerOptions;
@@ -224,13 +224,13 @@ fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
         Some(endpoint_a),
         "the pin survives the catalog URL change"
     );
-    // And the record remains manageable: the roster still lists it.
-    let roster = manager.connection_roster();
-    let pinned = roster
-        .iter()
-        .find(|entry| entry.server == "pinned-service")
+    // And the record remains manageable: the live view still lists it.
+    let pinned_view = manager
+        .service_catalog_views()
+        .into_iter()
+        .find(|view| view.service_id == "pinned-service")
         .expect("the pinned connection stays manageable");
-    assert!(pinned.connected);
+    assert_eq!(pinned_view.connection_status.as_str(), "connected");
 }
 
 /// A vanished source keeps a durable pin built from the record: the
@@ -261,15 +261,14 @@ fn vanished_sources_pin_from_the_record_and_stay_manageable() {
         .expect("pinned from the record");
     assert!(pinned.pinned_from_record);
     assert_eq!(pinned.transport.endpoint(), Some(endpoint));
-    // Never one-click connectable, but still manageable (roster row).
+    // Never one-click connectable, but still manageable (live view row).
     assert!(!fresh_mcp_login_allowed(pinned));
-    let roster = manager.connection_roster();
-    assert!(
-        roster
-            .iter()
-            .any(|entry| entry.server == "vanished-service"),
-        "the pinned connection stays manageable (verify/disconnect)"
-    );
+    let vanished_view = manager
+        .service_catalog_views()
+        .into_iter()
+        .find(|view| view.service_id == "vanished-service")
+        .expect("the pinned connection stays manageable (verify/disconnect)");
+    assert_eq!(vanished_view.connection_status.as_str(), "not_connected");
     // The pinned service is NOT offered as pasteable (it is ready-shaped).
     assert!(!is_pasteable_token_service(pinned));
 }
@@ -492,20 +491,18 @@ async fn paste_flow_installs_a_bearer_token_service_end_to_end() {
     );
     // The post-install view: connected, with the record's verification.
     // The view reads snapshot the auth store (blocking) — the daemon
-    // wraps them in spawn_blocking; the test does the same.
-    let (views, roster, credential) = {
+    let (views, credential) = {
         let manager = std::sync::Arc::clone(&manager);
         tokio::task::spawn_blocking(move || {
             manager.lock().unwrap().refresh();
             let views = manager.lock().unwrap().service_catalog_views();
-            let roster = manager.lock().unwrap().connection_roster();
             let credential = manager
                 .lock()
                 .unwrap()
                 .credential_snapshot()
                 .get("mcp:paste-service")
                 .cloned();
-            (views, roster, credential)
+            (views, credential)
         })
         .await
         .expect("blocking view read")
@@ -517,16 +514,6 @@ async fn paste_flow_installs_a_bearer_token_service_end_to_end() {
     assert_eq!(after.connection_status.as_str(), "connected");
     assert_eq!(after.connection_ids, vec!["paste-service".to_string()]);
     assert_eq!(after.tool_count, Some(3));
-    // The roster shows the connection connected and generic.
-    let entry = roster
-        .iter()
-        .find(|entry| entry.server == "paste-service")
-        .expect("roster row");
-    assert!(entry.connected);
-    assert!(
-        entry.generic,
-        "the kernel dispatches it through the generic API"
-    );
     // The credential: typed, bound to the endpoint.
     let credential = credential.expect("credential stored");
     match credential {
@@ -602,17 +589,11 @@ fn real_github_entry_is_pasteable_with_one_aliased_credential() {
 #[test]
 fn the_real_catalog_resolves_through_the_manager() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
-    let manager = manager_with_remote(agent_dir.path().to_path_buf(), real_catalog().entries);
+    let mut manager = manager_with_remote(agent_dir.path().to_path_buf(), real_catalog().entries);
     assert_eq!(manager.service_descriptors().len(), 68);
     assert!(manager.service_descriptor("linear").is_some());
     assert!(manager.service_descriptor("notion").is_some());
+    manager.refresh();
     // All 68 http services resolve integrations with configs.
-    assert_eq!(
-        manager
-            .connection_roster()
-            .iter()
-            .filter(|entry| !entry.user_declared)
-            .count(),
-        68
-    );
+    assert_eq!(manager.integrations().len(), 68);
 }

@@ -121,11 +121,6 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         options: &[
             ("--provider <name>", "Select a model provider"),
             ("--model <id>", "Select a model"),
-            ("--api-key <key>", "Use an API key for this run"),
-            (
-                "--models <patterns>",
-                "Set comma-separated models for cycling",
-            ),
             (
                 "--thinking <level>",
                 "Set reasoning: off, minimal, low, medium, high, xhigh, max",
@@ -159,25 +154,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
     OptionGroup {
         heading: "Tool and resource options",
         options: &[
-            ("-t, --tools <list>", "Allowlist comma-separated tool names"),
-            ("-nt, --no-tools", "Disable all tools by default"),
-            (
-                "-nbt, --no-builtin-tools",
-                "Disable built-in tools by default",
-            ),
             ("--skill <path>", "Load a skill (repeatable)"),
-            ("-ns, --no-skills", "Disable skill discovery"),
             (
                 "--prompt-template <path>",
                 "Load a prompt template (repeatable)",
-            ),
-            (
-                "-np, --no-prompt-templates",
-                "Disable prompt template discovery",
-            ),
-            (
-                "-nc, --no-context-files",
-                "Disable AGENTS.md and CLAUDE.md discovery",
             ),
         ],
     },

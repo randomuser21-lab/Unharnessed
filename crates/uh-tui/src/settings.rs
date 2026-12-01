@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::json::{flag, refused, text};
+use crate::json::{flag, text};
 use crate::text::clean;
 
 pub const GET: &str = "_unharnessed/settings/get";
@@ -117,15 +117,6 @@ pub struct Settings {
     /// `skill:<path>`, [`CREATE`], [`FOLDER`]): the value shown until the
     /// agent answers.
     pub drafts: HashMap<String, Value>,
-    /// Why the last change under a key was refused.
-    pub errors: HashMap<String, String>,
-    /// The file of the skill just made.
-    pub created: Option<String>,
-    /// The restart keys' values when this agent first told them.
-    started: Option<Map<String, Value>>,
-    /// A sign-in to a server, a sign-out or a token since: the agent keeps
-    /// the servers it started with.
-    signed: bool,
     /// The servers are to be listed again: the setting that holds them changed.
     stale: bool,
     asked: HashMap<i64, Asked>,
@@ -242,44 +233,6 @@ impl Settings {
         self.value(key) == &Value::Bool(true)
     }
 
-    /// A change under `key` waits for the agent's answer.
-    #[must_use]
-    pub fn busy(&self, key: &str) -> bool {
-        self.drafts.contains_key(key)
-    }
-
-    /// What `key` is written as for it to hold `value`: a value that is
-    /// the default leaves the file, and the default applies.
-    #[must_use]
-    pub fn stored(&self, key: &str, value: Value) -> Value {
-        if &value == self.fallback(key) {
-            Value::Null
-        } else {
-            value
-        }
-    }
-
-    /// What a restart of the agent would apply: the restart keys changed
-    /// since it started, `skills`, `mcp`.
-    #[must_use]
-    pub fn pending(&self) -> Vec<String> {
-        let mut keys = Vec::new();
-        if let (Some(view), Some(started)) = (&self.view, &self.started) {
-            keys.extend(
-                (view.restart.iter())
-                    .filter(|key| view.values.get(*key) != started.get(*key))
-                    .cloned(),
-            );
-        }
-        if self.skills.as_ref().is_some_and(|skills| skills.restart) {
-            keys.push("skills".to_string());
-        }
-        if self.signed {
-            keys.push("mcp".to_string());
-        }
-        keys
-    }
-
     /// The server of that id.
     #[must_use]
     pub fn server(&self, id: &str) -> Option<&Server> {
@@ -288,7 +241,6 @@ impl Settings {
 
     /// A sign-in to an MCP server went through: its list shows it, a restart applies it.
     pub fn signed_in(&mut self) {
-        self.signed = true;
         self.stale = true;
     }
 
@@ -336,10 +288,6 @@ impl Settings {
         };
         if let Some(key) = &key {
             self.drafts.insert(key.clone(), draft);
-            self.errors.remove(key);
-            if key == CREATE {
-                self.created = None;
-            }
         }
         self.asked.insert(id, brings(key));
         true
@@ -354,14 +302,6 @@ impl Settings {
         let key = match asked {
             Asked::View(key) => {
                 if let Some(view) = view(result) {
-                    // What this agent started with: its first answer, before any change.
-                    if self.started.is_none() {
-                        let kept = |key: &String| {
-                            let value = view.values.get(key).cloned().unwrap_or(Value::Null);
-                            (key.clone(), value)
-                        };
-                        self.started = Some(view.restart.iter().map(kept).collect());
-                    }
                     self.view = Some(view);
                     // A server added, changed or removed changes their list.
                     self.stale |= key.as_deref() == Some(SERVERS);
@@ -371,25 +311,18 @@ impl Settings {
             Asked::Servers(key) => {
                 if let Some(servers) = servers(result) {
                     self.servers = Some(servers);
-                    self.signed |= key.is_some();
                 }
                 key
             }
             Asked::Skills(key) => {
                 if let Some(skills) = skills(result) {
                     self.skills = Some(skills);
-                    if key.as_deref() == Some(CREATE) {
-                        self.created = text(result, "created");
-                    }
                 }
                 key
             }
         };
         if let Some(key) = key {
             self.drafts.remove(&key);
-            if let Some(why) = refused(frame) {
-                self.errors.insert(key, why);
-            }
         }
         true
     }
@@ -409,81 +342,50 @@ mod tests {
         } })
     }
 
-    // How what a restart would apply could be told wrong: a key that
-    // applies at once (retries) counted; a restart key put back to what
-    // the agent started with still counted; what the agent started with
-    // taken from an answer after a change, so nothing ever counts; a
-    // refused change counted, or its draft left showing; the servers not
-    // listed again once their setting changed.
+    // A change shows at once, then gives way to the file's value once the
+    // agent answers; a refused change leaves the file's value showing; a
+    // server setting changed asks for the servers to be listed again, once.
     #[test]
-    fn a_restart_applies_what_changed_since_the_agent_started() {
+    fn a_change_shows_until_the_agent_answers() {
         let mut settings = Settings::default();
         let unset =
             json!({ "compaction.enabled": null, "retry.maxRetries": null, "mcpServers": null });
         assert!(settings.sent(1, GET, &json!({})));
         assert!(settings.answered(1, &told(&unset)));
         assert!(settings.on("compaction.enabled"));
-        assert!(settings.pending().is_empty());
-
-        settings.sent(2, SET, &json!({ "key": "retry.maxRetries", "value": 5 }));
-        assert_eq!(settings.value("retry.maxRetries"), &json!(5));
-        let mut set = unset;
-        set["retry.maxRetries"] = json!(5);
-        settings.answered(2, &told(&set));
-        assert!(settings.pending().is_empty() && !settings.busy("retry.maxRetries"));
 
         settings.sent(
-            3,
+            2,
             SET,
             &json!({ "key": "compaction.enabled", "value": false }),
         );
         assert!(!settings.on("compaction.enabled"));
+        let mut set = unset;
         set["compaction.enabled"] = json!(false);
-        settings.answered(3, &told(&set));
-        assert_eq!(settings.pending(), ["compaction.enabled"]);
+        settings.answered(2, &told(&set));
+        assert!(!settings.on("compaction.enabled"));
+
+        settings.sent(
+            3,
+            SET,
+            &json!({ "key": "mcpServers", "value": { "docs": {} } }),
+        );
+        let refusal = json!({ "id": 3, "error": { "message": "Invalid params" } });
+        settings.answered(3, &refusal);
+        assert_eq!(settings.value(SERVERS), &json!({}));
 
         settings.sent(
             4,
             SET,
-            &json!({ "key": "compaction.enabled", "value": null }),
-        );
-        assert!(settings.on("compaction.enabled"));
-        set["compaction.enabled"] = json!(null);
-        settings.answered(4, &told(&set));
-        assert!(settings.pending().is_empty());
-
-        settings.sent(
-            5,
-            SET,
-            &json!({ "key": "mcpServers", "value": { "docs": {} } }),
-        );
-        let refusal = json!({ "id": 5, "error": { "message": "Invalid params", "data": { "details": "docs needs a url" } } });
-        settings.answered(5, &refusal);
-        assert_eq!(
-            settings.errors.get(SERVERS).map(String::as_str),
-            Some("docs needs a url")
-        );
-        assert!(settings.pending().is_empty() && !settings.stale());
-        assert_eq!(settings.value(SERVERS), &json!({}));
-
-        settings.sent(
-            6,
-            SET,
             &json!({ "key": "mcpServers", "value": { "docs": { "url": "x" } } }),
         );
-        assert!(settings.errors.is_empty());
         set["mcpServers"] = json!({ "docs": { "url": "x" } });
-        settings.answered(6, &told(&set));
-        assert_eq!(settings.pending(), ["mcpServers"]);
+        settings.answered(4, &told(&set));
         assert!(settings.stale() && !settings.stale());
-        // What is the default is written as nothing: the file keeps no copy of it.
-        assert_eq!(settings.stored("retry.maxRetries", json!(3)), Value::Null);
-        assert_eq!(settings.stored("retry.maxRetries", json!(4)), json!(4));
     }
 
     // How the servers and the skills could be read wrong: a row without
-    // its id or its file kept; a service's other names lost to the search;
-    // a sign-out not counted for the restart, or a mere listing counted.
+    // its id or its file kept; a service's other names lost to the search.
     #[test]
     fn the_servers_and_the_skills_are_read_as_listed() {
         let mut settings = Settings::default();
@@ -500,11 +402,9 @@ mod tests {
         assert!(servers[0].user && servers[0].sign_in && !servers[0].signed_in);
         assert!(!servers[1].user && servers[1].signed_in);
         assert_eq!(servers[1].found_by, ["Project management", "issues"]);
-        assert!(settings.pending().is_empty());
+
         settings.sent(2, MCP_LOGOUT, &json!({ "id": "linear" }));
-        assert!(settings.busy("mcp:linear"));
         settings.answered(2, &listed);
-        assert_eq!(settings.pending(), ["mcp"]);
 
         settings.sent(
             3,
@@ -527,8 +427,6 @@ mod tests {
             ),
             (1, 1, 2)
         );
-        assert_eq!(settings.created.as_deref(), Some("/a/skills/tidy/SKILL.md"));
-        assert_eq!(settings.pending(), ["skills", "mcp"]);
         assert!(!settings.sent(4, "session/prompt", &json!({})) && !settings.answered(9, &made));
     }
 

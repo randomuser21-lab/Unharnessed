@@ -548,21 +548,8 @@ fn compaction_summary_timestamp(message: &AgentMessage) -> Option<u64> {
     if custom.role != "compactionSummary" {
         return None;
     }
-    if custom.payload.get("role").is_some() {
-        return legacy_compaction_summary_timestamp(message);
-    }
     let summary = uh_types::session::CompactionSummaryMessage::deserialize(&custom.payload).ok()?;
     Some(summary.timestamp)
-}
-
-/// The pre-accessor shape of [`compaction_summary_timestamp`], kept for the
-/// one payload shape the typed read cannot reproduce.
-fn legacy_compaction_summary_timestamp(message: &AgentMessage) -> Option<u64> {
-    let value = serde_json::to_value(message).ok()?;
-    match serde_json::from_value::<SessionAgentMessage>(value).ok()? {
-        SessionAgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
-        _ => None,
-    }
 }
 
 /// Whether the typed loop -> session conversion produces exactly the row the
