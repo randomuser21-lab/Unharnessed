@@ -35,6 +35,47 @@ async def host_request(request_type: str, payload: dict[str, Any] | None = None)
     return _parse_host_reply(request_type, reply)
 
 
+async def compress(key: str, content: str) -> str:
+    """Move ``content`` out of live context into the host's disk-backed side
+    store under ``key`` and return the tombstone that names the key.
+
+    Thin wrapper over the ``context.compress`` host handler: the bytes live
+    host-side (under the session directory) so a later cell, or a restored
+    kernel, can still ``decompress``/``search_context`` them.
+    """
+    if not isinstance(key, str) or not key:
+        raise TypeError("key must be a non-empty str")
+    if not isinstance(content, str):
+        raise TypeError(f"content must be a str, got {type(content).__name__}")
+    result = await host_request("context.compress", {"key": key, "content": content})
+    return str(result["placeholder"])
+
+
+async def decompress(key: str) -> str:
+    """Restore the exact content stored under ``key`` by :func:`compress`.
+
+    Raises ``KeyError`` when nothing is stored for ``key`` (the side store is
+    disk-backed, so this reads the same bytes a previous cell compressed).
+    """
+    if not isinstance(key, str) or not key:
+        raise TypeError("key must be a non-empty str")
+    result = await host_request("context.decompress", {"key": key})
+    if not result.get("found"):
+        raise KeyError(key)
+    return str(result["content"])
+
+
+async def search_context(query: str) -> list[dict[str, Any]]:
+    """Return every stored blob whose content contains ``query``
+    (case-insensitive), each a ``{"key", "chars", "snippet"}`` hit sorted by
+    key. An empty query matches nothing.
+    """
+    if not isinstance(query, str):
+        raise TypeError(f"query must be a str, got {type(query).__name__}")
+    result = await host_request("context.search", {"query": query})
+    return list(result["hits"])
+
+
 def emit(data: dict[str, Any]) -> None:
     """Ship one display event (dict of MIME type -> JSON payload) to the host."""
     from . import repl
@@ -68,10 +109,13 @@ __all__ = [
     "McpToolError",
     "NotEnabled",
     "bash",
+    "compress",
+    "decompress",
     "emit",
     "gather",
     "host_request",
     "rlm",
+    "search_context",
 ]
 
 # Lazily re-export the MCP base class. Kept lazy so `import rlm` never requires
