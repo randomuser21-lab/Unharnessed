@@ -537,9 +537,6 @@ impl AgentSession {
 /// only a custom `compactionSummary` row can hold a summary, so every other
 /// row is skipped by shape.
 ///
-/// A payload carrying its own `role` key keeps the old round-trip: a custom
-/// row serializes its `role` before the flattened payload, so such a payload
-/// decides the wire tag and can make the whole row unconvertible.
 #[must_use]
 fn compaction_summary_timestamp(message: &AgentMessage) -> Option<u64> {
     let AgentMessage::Custom(custom) = message else {
