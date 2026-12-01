@@ -485,7 +485,7 @@ mod tests {
             .collect();
         let result = uh_core::session_engine::headless::select_headless_terminal_result(&messages);
         let primary = result.primary.expect("the result row is the primary");
-        assert_eq!(primary.stdout_text().as_deref(), Some("No active goal."));
+        assert_eq!(primary.stdout_text(), "No active goal.");
     }
 
     #[tokio::test]

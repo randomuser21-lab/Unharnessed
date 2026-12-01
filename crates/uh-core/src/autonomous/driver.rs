@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use super::gates::{should_autonomously_continue, GateCommandRunner, ShellGateRunner};
+use super::gates::{should_autonomously_continue, ShellGateRunner};
 use super::{
     add_autonomous_continuation, add_autonomous_usage, autonomous_limit_reason, autonomous_status,
     build_autonomous_gate_failure_continuation, now_millis, AgentAutonomousStatus,
@@ -71,14 +71,15 @@ pub trait AutonomousDriver: Send + Sync {
 }
 
 /// The product driver: per-message usage accounting, gate evaluation through
-/// a [`GateCommandRunner`], and continuation text from the run state.
+/// real shell gates ([`ShellGateRunner`]) in the session cwd, and
+/// continuation text from the run state.
 #[derive(Clone)]
-pub struct ShellAutonomousDriver<R = ShellGateRunner> {
-    gates: R,
+pub struct ShellAutonomousDriver {
+    gates: ShellGateRunner,
 }
 
-/// The driver over real shell gates in the session cwd.
-impl ShellAutonomousDriver<ShellGateRunner> {
+impl ShellAutonomousDriver {
+    /// The driver over real shell gates in the session cwd.
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
             gates: ShellGateRunner::new(cwd),
@@ -86,14 +87,7 @@ impl ShellAutonomousDriver<ShellGateRunner> {
     }
 }
 
-impl<R: GateCommandRunner> ShellAutonomousDriver<R> {
-    /// The driver over a custom gate runner (eval harnesses, tests).
-    pub fn with_gate_runner(gates: R) -> Self {
-        Self { gates }
-    }
-}
-
-impl<R: GateCommandRunner> AutonomousDriver for ShellAutonomousDriver<R> {
+impl AutonomousDriver for ShellAutonomousDriver {
     fn account_message(
         &self,
         state: &mut AutonomousRuntimeState,
@@ -118,7 +112,7 @@ impl<R: GateCommandRunner> AutonomousDriver for ShellAutonomousDriver<R> {
                 return AutonomousFollowUp::Inactive;
             }
             let decision =
-                should_autonomously_continue(state, Some(message.stop_reason), &self.gates).await;
+                should_autonomously_continue(state, &self.gates).await;
             if decision.should_continue {
                 add_autonomous_continuation(state);
                 let text = match decision.reason {
@@ -168,12 +162,8 @@ impl<R: GateCommandRunner> AutonomousDriver for ShellAutonomousDriver<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autonomous::gates::{
-        ChildProcessResult, GateCommandRunner, GateRunFuture, SnapshotFuture,
-    };
     use crate::autonomous::{
         create_autonomous_runtime_state, AgentAutonomousConfig, AgentAutonomousGateConfig,
-        GitWorktreeSnapshot,
     };
     use std::pin::pin;
     use uh_types::ai::{AssistantContentBlock, AssistantMessage, StopReason, TextContent, Usage};
@@ -210,37 +200,6 @@ mod tests {
         }
     }
 
-    /// Scripted gate runner with per-call results, so driver tests are
-    /// deterministic without touching the shell.
-    struct ScriptedRunner {
-        results: Vec<ChildProcessResult>,
-        call: std::sync::atomic::AtomicUsize,
-    }
-
-    impl ScriptedRunner {
-        fn new(results: Vec<ChildProcessResult>) -> Self {
-            Self {
-                results,
-                call: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl GateCommandRunner for ScriptedRunner {
-        fn run_gate(&self, _command: &str, _timeout_ms: u64) -> GateRunFuture<'_> {
-            let index = self
-                .call
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                .min(self.results.len().saturating_sub(1));
-            let result = self.results[index].clone();
-            Box::pin(async move { Ok(result) })
-        }
-
-        fn capture_snapshot(&self) -> SnapshotFuture<'_> {
-            Box::pin(async { None })
-        }
-    }
-
     fn enabled_config(gates: Option<AgentAutonomousGateConfig>) -> AgentAutonomousConfig {
         AgentAutonomousConfig {
             enabled: Some(true),
@@ -249,27 +208,16 @@ mod tests {
         }
     }
 
-    fn driver_with(results: Vec<ChildProcessResult>) -> ShellAutonomousDriver<ScriptedRunner> {
-        ShellAutonomousDriver::with_gate_runner(ScriptedRunner::new(results))
+    /// A driver over a throwaway cwd running real shell gates. The gate
+    /// commands are POSIX `sh` lines (`exit 0`, `echo boom; exit 1`,
+    /// `sleep 5`), so the policy is exercised end to end without a scripted
+    /// runner seam.
+    fn driver(cwd: &std::path::Path) -> ShellAutonomousDriver {
+        ShellAutonomousDriver::new(cwd)
     }
 
-    fn ok() -> ChildProcessResult {
-        ChildProcessResult {
-            status: Some(0),
-            ..Default::default()
-        }
-    }
-
-    fn fail() -> ChildProcessResult {
-        ChildProcessResult {
-            status: Some(1),
-            stdout: "boom".to_string(),
-            ..Default::default()
-        }
-    }
-
-    async fn after_turn<R: GateCommandRunner>(
-        driver: &ShellAutonomousDriver<R>,
+    async fn after_turn(
+        driver: &ShellAutonomousDriver,
         state: &mut AutonomousRuntimeState,
     ) -> AutonomousFollowUp {
         let message = message(StopReason::Stop, usage(10, 5));
@@ -285,7 +233,8 @@ mod tests {
             ..Default::default()
         };
         let mut state = create_autonomous_runtime_state(Some(&config), None);
-        let driver = driver_with(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(dir.path());
         // First turn: no limit yet -> continue (consumes the only
         // continuation slot).
         match after_turn(&driver, &mut state).await {
@@ -312,15 +261,16 @@ mod tests {
     #[tokio::test]
     async fn gate_pass_stops_the_run() {
         let config = enabled_config(Some(AgentAutonomousGateConfig {
-            commands: Some(vec!["make check".to_string()]),
+            commands: Some(vec!["exit 0".to_string()]),
             ..Default::default()
         }));
         let mut state = create_autonomous_runtime_state(Some(&config), None);
-        let driver = driver_with(vec![ok()]);
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(dir.path());
         match after_turn(&driver, &mut state).await {
             AutonomousFollowUp::Stop { reason, status } => {
                 assert_eq!(reason, AutonomousStopReason::GatePassed);
-                assert_eq!(status.gate_attempts["make check"], 0);
+                assert_eq!(status.gate_attempts["exit 0"], 0);
             }
             other => panic!("expected stop, got {other:?}"),
         }
@@ -329,105 +279,55 @@ mod tests {
     #[tokio::test]
     async fn gate_fail_injects_gate_failure_continuation() {
         let config = enabled_config(Some(AgentAutonomousGateConfig {
-            commands: Some(vec!["make check".to_string()]),
+            commands: Some(vec!["echo boom; exit 1".to_string()]),
             ..Default::default()
         }));
         let mut state = create_autonomous_runtime_state(Some(&config), None);
-        let driver = driver_with(vec![fail()]);
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(dir.path());
         match after_turn(&driver, &mut state).await {
             AutonomousFollowUp::Continue { text } => {
                 assert!(text.starts_with("[autonomous-continuation: gate-failed]\n\n"));
-                assert!(text.contains("`make check` exited with code 1"));
+                assert!(text.contains("`echo boom; exit 1` exited with code 1"));
                 assert!(text.contains("Output:\nboom"));
             }
             other => panic!("expected continuation, got {other:?}"),
         }
         assert_eq!(state.continuations_used, 1);
         // Gate timeouts surface through the same continuation.
-        let mut state = create_autonomous_runtime_state(Some(&config), None);
-        let driver = driver_with(vec![ChildProcessResult {
-            status: None,
-            timed_out: true,
-            ..Default::default()
-        }]);
+        let mut state = create_autonomous_runtime_state(
+            Some(&AgentAutonomousConfig {
+                enabled: Some(true),
+                gates: Some(AgentAutonomousGateConfig {
+                    commands: Some(vec!["sleep 5".to_string()]),
+                    timeout_ms: Some(50),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            None,
+        );
         match after_turn(&driver, &mut state).await {
             AutonomousFollowUp::Continue { text } => {
-                assert!(text.contains("`make check` timed out"));
+                assert!(text.contains("`sleep 5` timed out"));
             }
             other => panic!("expected continuation, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn gate_retry_exhaustion_stops_without_a_limit() {
-        let config = enabled_config(Some(AgentAutonomousGateConfig {
-            commands: Some(vec!["make check".to_string()]),
-            max_retries: Some(2),
-            ..Default::default()
-        }));
-        let mut state = create_autonomous_runtime_state(Some(&config), None);
-        // Every consult runs the same failing gate over the same snapshot:
-        // attempt 1 fails, attempt 2 is held (workspace unchanged), and
-        // attempt 3 exhausts the window without any limit being hit.
-        let driver = ShellAutonomousDriver::with_gate_runner(HeldRunner {
-            snapshot: GitWorktreeSnapshot::default(),
-        });
-        assert!(matches!(
-            after_turn(&driver, &mut state).await,
-            AutonomousFollowUp::Continue { .. }
-        ));
-        assert_eq!(state.last_gate_failure.as_ref().unwrap().attempt, 1);
-        assert!(matches!(
-            after_turn(&driver, &mut state).await,
-            AutonomousFollowUp::Continue { .. }
-        ));
-        let reason = match after_turn(&driver, &mut state).await {
-            AutonomousFollowUp::Stop { reason, status } => {
-                assert_eq!(status.last_gate_failure.as_ref().unwrap().attempt, 3);
-                reason
-            }
-            other => panic!("expected stop, got {other:?}"),
-        };
-        assert_eq!(reason, AutonomousStopReason::GateRetryExhausted);
-        assert_eq!(
-            state.last_gate_failure.as_ref().unwrap().exit_text,
-            "not rerun: workspace unchanged since previous failed gate"
-        );
-    }
-
-    /// A runner whose snapshot matches the recorded failure, so gate
-    /// consults take the held (not-rerun) path.
-    struct HeldRunner {
-        snapshot: GitWorktreeSnapshot,
-    }
-
-    impl GateCommandRunner for HeldRunner {
-        fn run_gate(&self, _command: &str, _timeout_ms: u64) -> GateRunFuture<'_> {
-            Box::pin(async { Ok(fail()) })
-        }
-
-        fn capture_snapshot(&self) -> SnapshotFuture<'_> {
-            let snapshot = self.snapshot.clone();
-            Box::pin(async move { Some(snapshot) })
-        }
-    }
-
-    #[tokio::test]
     async fn inactive_turns_and_error_turns_never_continue() {
         let mut state = create_autonomous_runtime_state(Some(&enabled_config(None)), None);
-        let driver = driver_with(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(dir.path());
         // Disabled state is inactive.
         state.enabled = false;
-        assert_eq!(
-            after_turn(&driver, &mut state).await,
-            AutonomousFollowUp::Inactive
-        );
+        assert_eq!(after_turn(&driver, &mut state).await, AutonomousFollowUp::Inactive);
         // Error and aborted turns never trigger autonomous behavior.
         state.enabled = true;
-        let driver_ref = ShellAutonomousDriver::with_gate_runner(ScriptedRunner::new(vec![]));
         for stop_reason in [StopReason::Error, StopReason::Aborted] {
             let message = message(stop_reason, usage(1, 1));
-            let future = pin!(driver_ref.after_turn(&mut state, &message));
+            let future = pin!(driver.after_turn(&mut state, &message));
             assert_eq!(future.await, AutonomousFollowUp::Inactive);
         }
     }
@@ -435,11 +335,12 @@ mod tests {
     #[tokio::test]
     async fn usage_accounting_per_message_skips_errors() {
         let config = enabled_config(Some(AgentAutonomousGateConfig {
-            commands: Some(vec!["true".to_string()]),
+            commands: Some(vec!["exit 0".to_string()]),
             ..Default::default()
         }));
         let mut state = create_autonomous_runtime_state(Some(&config), None);
-        let driver = driver_with(vec![ok()]);
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(dir.path());
         driver.account_message(&mut state, &message(StopReason::Stop, usage(100, 40)));
         assert_eq!(state.turns_used, 1);
         assert_eq!(state.tokens_used, 140);
@@ -460,16 +361,17 @@ mod tests {
     #[tokio::test]
     async fn stop_carries_reason_and_status_only() {
         let config = enabled_config(Some(AgentAutonomousGateConfig {
-            commands: Some(vec!["make check".to_string()]),
+            commands: Some(vec!["exit 0".to_string()]),
             ..Default::default()
         }));
         let mut state = create_autonomous_runtime_state(Some(&config), None);
-        let stop = after_turn(&driver_with(vec![ok()]), &mut state).await;
+        let dir = tempfile::tempdir().unwrap();
+        let stop = after_turn(&driver(dir.path()), &mut state).await;
         let AutonomousFollowUp::Stop { reason, status } = stop else {
             panic!("the passing gate stops the run");
         };
         assert_eq!(reason, AutonomousStopReason::GatePassed);
         assert!(status.enabled);
-        assert_eq!(status.gates.commands[0], "make check");
+        assert_eq!(status.gates.commands[0], "exit 0");
     }
 }

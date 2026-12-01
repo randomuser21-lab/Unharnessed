@@ -19,22 +19,15 @@ pub struct ModelInfo {
     pub input: Vec<uh_types::ai::ModelInput>,
 }
 
-/// The runtime the handler reads once the session is assembled: the model
-/// facts `model.info` reports. The handler is registered before the
-/// session exists; `create_session` binds this before returning.
-pub struct TurnBoundaryRuntime {
-    pub model_info: ModelInfo,
-}
-
-/// The turn-boundary state: the late-bound runtime. Build it in `Arc` form
-/// so the registered host handler observes the same cell.
+/// The turn-boundary state: the model facts `model.info` reports, bound
+/// once the session is assembled. Build it in `Arc` form so the registered
+/// host handler observes the same cell.
 #[derive(Default)]
 pub struct TurnBoundaryRequests {
-    /// The late-bound runtime; `bind` is first-wins (the session assembles
-    /// once), `rebind_model_facts` swaps the model facts after a live
-    /// model switch (the registered handler reads through `bound()` on
-    /// every request, so it follows the model the session now runs).
-    runtime: std::sync::RwLock<Option<Arc<TurnBoundaryRuntime>>>,
+    /// The bound model facts; `bind` is first-wins (the session assembles
+    /// once) and the registered handler reads through `bound()` on every
+    /// request, so a re-bind follows the model the session now runs.
+    runtime: std::sync::RwLock<Option<Arc<ModelInfo>>>,
 }
 
 impl TurnBoundaryRequests {
@@ -43,36 +36,24 @@ impl TurnBoundaryRequests {
         Self::default()
     }
 
-    /// Bind the assembled session runtime (first bind wins).
-    pub fn bind(&self, runtime: TurnBoundaryRuntime) {
+    /// Bind the assembled session's model facts (first bind wins).
+    pub fn bind(&self, model_info: ModelInfo) {
         let mut cell = self
             .runtime
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cell.is_none() {
-            *cell = Some(Arc::new(runtime));
+            *cell = Some(Arc::new(model_info));
         }
     }
 
-    /// The bound runtime (`None` until the session is assembled).
-    pub fn bound(&self) -> Option<Arc<TurnBoundaryRuntime>> {
+    /// The bound model facts (`None` until the session is assembled).
+    pub fn bound(&self) -> Option<Arc<ModelInfo>> {
         self.runtime
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Re-bind the runtime's model facts after a live model switch
-    /// (`model.info` follows the new model — the TS runtime reads it from
-    /// the model the session runs, not the assembly-time one).
-    pub fn rebind_model_facts(&self, model_info: ModelInfo) {
-        let mut cell = self
-            .runtime
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cell.is_some() {
-            *cell = Some(Arc::new(TurnBoundaryRuntime { model_info }));
-        }
+            .as_ref()
+            .map(Arc::clone)
     }
 
     /// Register `model.info` (always present, like the TS `_hostHandlers`
@@ -100,10 +81,8 @@ impl TurnBoundaryRequests {
                     // answers, like the TS default map).
                     let model_info = requests
                         .upgrade()
-                        .and_then(|requests| {
-                            requests.bound().map(|runtime| runtime.model_info.clone())
-                        })
-                        .unwrap_or(model_info);
+                        .and_then(|requests| requests.bound())
+                        .map_or(model_info, |facts| (*facts).clone());
                     Ok(json!({
                         "id": model_info.id,
                         "provider": model_info.provider,

@@ -308,27 +308,31 @@ struct Cli {
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // the TS `Args` surface mirrored verbatim
 pub struct Args {
+    // ---- Boolean flags (grouped; the clap `Cli` declaration is the source) ----
+    pub continue_: bool,
+    pub help: bool,
+    pub version: bool,
+    pub no_session: bool,
+    pub print: bool,
+    pub autonomous: bool,
+    pub offline: bool,
+    pub verbose: bool,
+    /// `true` when `--resume` was given without a selector.
+    pub resume_bare: bool,
+    // ---- Value and list options ----
     pub provider: Option<String>,
     pub model: Option<String>,
     pub cwd: Option<String>,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
-    pub continue_: bool,
-    /// `true` when `--resume` was given without a selector.
-    pub resume_bare: bool,
     /// The `--resume` value.
     pub resume: Option<String>,
-    pub help: bool,
-    pub version: bool,
     pub mode: Option<Mode>,
-    pub no_session: bool,
     pub fork: Option<String>,
     pub session_dir: Option<String>,
-    pub print: bool,
     pub skills: Vec<String>,
     pub prompt_templates: Vec<String>,
-    pub autonomous: bool,
     pub autonomous_gates: Option<Vec<String>>,
     pub autonomous_gate_retries: Option<u32>,
     pub autonomous_gate_timeout_ms: Option<u64>,
@@ -344,8 +348,6 @@ pub struct Args {
     /// Some(Some(x)) = with a value).
     #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
-    pub offline: bool,
-    pub verbose: bool,
     pub messages: Vec<String>,
     #[allow(clippy::struct_field_names)]
     pub file_args: Vec<String>,

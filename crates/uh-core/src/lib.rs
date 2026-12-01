@@ -32,22 +32,12 @@
 
 pub(crate) mod tools;
 
-// Tool-definition contract.
-pub use tools::tool_definition::{
-    AbortSignal, ExecuteFn, ExecuteFuture, ExecutionMode, OnUpdate, PrepareArgumentsFn,
-    ToolContentBlock, ToolDefinition, ToolExecutionResult, ToolUpdate, WrappedTool,
-};
-
 // Path-resolution helper the CLI's `@file` expansion shares with the
-// tools (cwd-relative resolve with the macOS filename variants).
+// tools (cwd-relative resolve with the macOS filename variants). It is the
+// only tool-subsystem item another crate consumes through the facade; every
+// other tool/ipython type is reached through its own module path.
 pub use tools::path_utils::resolve_read_path;
 
-// ipython tool: definition + kernel lifecycle seam (RLM bootstrap included).
-pub use tools::ipython::{
-    create_ipython_tool_definition, ExecuteResult, ExecuteStatus, IpythonKernelProvisioner,
-    IpythonToolOptions, KernelAttachment, KernelErrorInfo, KernelExecError, KernelExecutor,
-};
-// RLM kernel subsystem: persistent IPython kernel lifecycle.
 pub mod auth;
 pub mod autonomous;
 pub mod goals;
@@ -65,4 +55,3 @@ pub mod settings;
 pub mod skills;
 pub mod slash_command_args;
 pub mod todos;
-pub use kernel::ReplKernelManager;

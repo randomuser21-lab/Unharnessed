@@ -624,7 +624,7 @@ mod connection_view_tests {
             connection_id,
             "https://alpha.example/mcp",
         );
-        record.status = crate::mcp::connection_store::McpConnectionStatus::Connected;
+        record.status = crate::mcp::connection_store::McpRecordStatus::Connected;
         record.verified_at = Some(1_700_000_000_000);
         record
     }

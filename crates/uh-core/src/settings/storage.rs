@@ -384,29 +384,22 @@ impl SettingsStorage for FileSettingsStorage {
     }
 }
 
-/// The TS `WriteFileAtomicOptions` (atomic-file.ts) for
-/// [`atomic_write_with`]: `fsync` is the durability opt-in and defaults to
-/// OFF, exactly like the TS reference.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct AtomicWriteOptions {
-    /// fsync the temp file before the rename (TS
-    /// `WriteFileAtomicOptions.fsync`; opt-in, default off).
-    pub fsync: bool,
-}
-
-// Test-only served-path counter: how many times this thread took the
-// opt-in fsync branch of `atomic_write_with`. The per-call-site durability
-// tests assert their writer's delta through the real write path (0 for the
-// TS-default no-sync sites) —
-// the anti-vacuity pattern: the oracle fails loudly if a site's durability
-// binding flips.
+/// Test-only served-path oracle: how many writes took a pre-rename fsync.
+///
+/// The TS `writeFileAtomicSync` default durability is NO fsync
+/// (atomic-file.ts: `if (options.fsync) fsyncSync(descriptor)`) and no call
+/// site opts in, so every atomic write here is TS-default and this counter
+/// stays 0. It is kept as the anti-vacuity oracle the per-call-site
+/// durability tests assert against (this module plus the mcp/auth storage
+/// tests, which live outside this edit zone): the binding fails loudly if a
+/// write path ever starts to sync.
 #[cfg(test)]
 thread_local! {
     static OPT_IN_FSYNC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The per-thread count of opt-in fsync branches taken by
-/// [`atomic_write_with`] (test-only; see the counter's declaration).
+/// The per-thread count of pre-rename fsyncs taken by [`atomic_write`]
+/// (test-only; always 0 — see the counter's declaration).
 #[cfg(test)]
 pub(crate) fn opt_in_fsync_calls() -> usize {
     OPT_IN_FSYNC.with(std::cell::Cell::get)
@@ -417,20 +410,11 @@ pub(crate) fn opt_in_fsync_calls() -> usize {
 ///
 /// The TS default durability: NO fsync. `writeFileAtomicSync`'s `fsync` is
 /// opt-in (atomic-file.ts: `if (options.fsync) fsyncSync(descriptor)`) and
-/// every non-journal TS call site passes only `{mode}` — the crash window is
-/// the one TS ships: the atomic rename still means a reader never sees a
-/// torn file, and a hard crash leaves either the previous file (before the
-/// rename) or the new file (after it). Sites whose crash-safety genuinely
-/// needs the pre-rename fsync opt in through [`atomic_write_with`] — the
-/// audit is per call site, never blanket.
+/// every TS call site passes only `{mode}` — the crash window is the one TS
+/// ships: the atomic rename still means a reader never sees a torn file, and
+/// a hard crash leaves either the previous file (before the rename) or the
+/// new file (after it).
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    atomic_write_with(path, content, AtomicWriteOptions::default())
-}
-
-/// [`atomic_write`] with explicit [`AtomicWriteOptions`]: the TS
-/// `writeFileAtomicSync(path, data, options)` shape. No call site opts in
-/// to `fsync: true` since the cron state (its only user) was removed.
-pub fn atomic_write_with(path: &Path, content: &str, options: AtomicWriteOptions) -> Result<()> {
     let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
     {
         let mut open = fs::OpenOptions::new();
@@ -438,11 +422,6 @@ pub fn atomic_write_with(path: &Path, content: &str, options: AtomicWriteOptions
         crate::platform::perms::set_private_mode(&mut open);
         let mut file = open.open(&temp)?;
         file.write_all(content.as_bytes())?;
-        if options.fsync {
-            #[cfg(test)]
-            OPT_IN_FSYNC.with(|count| count.set(count.get() + 1));
-            file.sync_all()?;
-        }
     }
     crate::platform::rename_onto(&temp, path)?;
     Ok(())
@@ -520,12 +499,12 @@ mod tests {
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
     }
 
-    /// The helper's TS-parity contract: the default takes NO fsync branch
-    /// (the served-path counter stays flat — TS `writeFileAtomicSync` without
-    /// `options.fsync`), the opt-in takes exactly one, and both land the
-    /// exact bytes through the private temp + rename.
+    /// The helper's TS-parity contract: the write takes NO fsync branch (the
+    /// served-path counter stays flat — TS `writeFileAtomicSync` without
+    /// `options.fsync`) and lands the exact bytes through the private temp +
+    /// rename, leaving no temp behind.
     #[test]
-    fn atomic_write_default_skips_fsync_and_opt_in_takes_exactly_one() {
+    fn atomic_write_takes_no_fsync_and_lands_exact_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
 
@@ -537,14 +516,7 @@ mod tests {
             "TS-default write must not sync"
         );
 
-        atomic_write_with(&path, "durable bytes\n", AtomicWriteOptions { fsync: true }).unwrap();
-        assert_eq!(
-            opt_in_fsync_calls(),
-            before + 1,
-            "the opt-in must sync once"
-        );
-
-        assert_eq!(fs::read_to_string(&path).unwrap(), "durable bytes\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "default bytes\n");
         #[cfg(unix)]
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
         // The temp never leaks: only the destination remains.

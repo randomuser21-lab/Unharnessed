@@ -23,7 +23,7 @@
 //! foreign file is cached as `None`, so the caller falls straight to the
 //! bundled asset just as it did before the cache existed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,7 +34,7 @@ use std::os::unix::fs::MetadataExt;
 use serde::Deserialize;
 
 use super::catalog_schema::{
-    parse_plugins_catalog, CatalogCounts, McpServiceEntry, PluginsCatalog,
+    parse_plugins_catalog, PluginsCatalog,
 };
 use uh_models::cache::PUBLIC_SCOPE;
 use uh_models::fetch::MCP_SERVICE_CATALOG_URL;
@@ -58,48 +58,6 @@ struct SnapshotEnvelope {
     payload: serde_json::Value,
 }
 
-/// The catalog document shape (the private
-/// `catalog_schema::CatalogFileEnvelope`, mirrored here with the same public
-/// field types and `deny_unknown_fields`). Deserializing it straight from
-/// the already-decoded snapshot `payload` removes the `Value -> Vec<u8> ->
-/// Value` round trip the disk-cache read used to pay.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CatalogPayload {
-    version: u8,
-    counts: CatalogCounts,
-    entries: Vec<McpServiceEntry>,
-}
-
-/// Parse an already-decoded catalog payload with the same whole-file
-/// fail-closed validation as `catalog_schema::parse_plugins_catalog`:
-/// supported version, every entry valid, unique ids, sorted by server id.
-/// Only the acceptance decision matters to the snapshot reader (it returns
-/// `Option`, not the parser's human-readable error), so no error text is
-/// produced here.
-fn parse_plugins_catalog_value(value: serde_json::Value) -> Option<PluginsCatalog> {
-    let envelope: CatalogPayload = serde_json::from_value(value).ok()?;
-    if envelope.version != 1 && envelope.version != 2 {
-        return None;
-    }
-    let mut entries = envelope.entries;
-    for entry in &entries {
-        entry.validate().ok()?;
-    }
-    let mut seen = HashSet::new();
-    for entry in &entries {
-        if !seen.insert(entry.server.clone()) {
-            return None;
-        }
-    }
-    entries.sort_by(|a, b| a.server.cmp(&b.server));
-    Some(PluginsCatalog {
-        version: envelope.version,
-        counts: envelope.counts,
-        entries,
-    })
-}
-
 /// The validated catalog inside one snapshot file, when the file is a
 /// well-formed snapshot of THIS catalog: the url and scope must match and
 /// the payload must parse as a plugins catalog. Any age serves
@@ -112,7 +70,12 @@ fn snapshot_catalog(bytes: &[u8]) -> Option<PluginsCatalog> {
     {
         return None;
     }
-    parse_plugins_catalog_value(envelope.payload)
+    // The payload is validated by the SHARED parser, reached through a
+    // `Value -> Vec<u8>` round trip: one whole-file fail-closed rule (supported
+    // version, every entry valid, unique ids, sorted by server id) instead of a
+    // second copy of it here.
+    let bytes = serde_json::to_vec(&envelope.payload).ok()?;
+    parse_plugins_catalog(&bytes).ok()
 }
 
 /// File identity used for cache invalidation: device + inode catch an
@@ -405,40 +368,6 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.server == "primary-only"));
-    }
-
-    /// Pure parser parity: the decoded-Value path used by the disk cache
-    /// accepts exactly the payloads the byte path (fetch lane / bundled
-    /// asset) accepts. The failures enumerated here are the real fixture,
-    /// an unsupported version, a duplicate id, a broken entry, an unknown
-    /// envelope key, and a non-object document.
-    #[test]
-    fn value_parser_matches_byte_parser() {
-        let fixture = include_str!("../../tests/fixtures/mcp/plugins-catalog.v2.json");
-        let from_bytes = parse_plugins_catalog(fixture.as_bytes()).expect("fixture parses");
-        let value: serde_json::Value = serde_json::from_str(fixture).expect("fixture is JSON");
-        let from_value = parse_plugins_catalog_value(value).expect("value parses");
-        assert_eq!(from_value.version, from_bytes.version);
-        assert_eq!(from_value.counts.total, from_bytes.counts.total);
-        assert_eq!(from_value.entries, from_bytes.entries);
-
-        let bad_payloads = [
-            serde_json::json!({ "version": 3, "counts": {}, "entries": [] }),
-            serde_json::json!({ "version": 2, "counts": {}, "entries": [
-                cache_only_entry(), cache_only_entry()
-            ] }),
-            serde_json::json!({ "version": 2, "counts": {}, "entries": [{ "server": "nope" }] }),
-            serde_json::json!({ "version": 2, "counts": {}, "entries": [], "surprise": 1 }),
-            serde_json::json!("not an object"),
-        ];
-        for payload in bad_payloads {
-            let bytes = serde_json::to_vec(&payload).expect("serialize payload");
-            assert_eq!(
-                parse_plugins_catalog(&bytes).is_ok(),
-                parse_plugins_catalog_value(payload).is_some(),
-                "byte path and decoded-Value path must agree"
-            );
-        }
     }
 
     /// A rewrite (or atomic rename-in) changes the file identity, so a

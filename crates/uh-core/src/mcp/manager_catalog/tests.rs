@@ -3,7 +3,7 @@
 use super::*;
 use crate::mcp::catalog_schema::{parse_plugins_catalog, McpServiceEntry};
 use crate::mcp::catalog_views::{fresh_mcp_login_allowed, is_pasteable_token_service};
-use crate::mcp::connection_store::McpConnectionStatus as RecordStatus;
+use crate::mcp::connection_store::McpRecordStatus as RecordStatus;
 use crate::mcp::now_ms;
 use crate::mcp::probe::McpEndpointProbeImpl;
 use crate::mcp::probe::ProbeOutcome;

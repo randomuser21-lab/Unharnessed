@@ -277,24 +277,25 @@ fn check_mcp_url(name: &str, url: &str) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err(format!("MCP server {name}: the URL is empty"));
     }
-    let Some((raw_scheme, rest)) = url.split_once(':') else {
+    // The shared `mcp::parse_url` split (no `url` crate): it yields the
+    // lowercased scheme and the raw rest, rejecting a missing or malformed
+    // scheme the same way the inline split used to.
+    let Some(parsed) = super::mcp::parse_url(url) else {
         return Err(format!(
             "MCP server {name}: MCP endpoint requires https:// (got no scheme)"
         ));
     };
-    let scheme = raw_scheme.to_ascii_lowercase();
-    let well_formed = scheme
+    let scheme = parsed.scheme;
+    if !scheme
         .chars()
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
-    if !well_formed {
+    {
         return Err(format!(
             "MCP server {name}: MCP endpoint requires https:// (got no scheme)"
         ));
     }
+    let rest = parsed.rest.as_str();
     if scheme == "https" {
         // `urlsplit("https:foo").hostname` is `None`: the authority must be
         // present, not just a path with a scheme in front of it. The kernel

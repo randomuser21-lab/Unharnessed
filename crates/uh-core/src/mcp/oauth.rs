@@ -427,61 +427,8 @@ pub async fn mcp_refresh_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::oauth_http::{OAuthHttpRequest, OAuthHttpResponse};
-    use std::collections::HashMap;
+    use crate::mcp::oauth_http::ScriptedHttp;
     use std::sync::Mutex;
-
-    /// A scripted transport: url -> response. Unknown urls fail the
-    /// request (the TS suite throws on unexpected fetches).
-    struct ScriptedHttp {
-        responses: HashMap<String, OAuthHttpResponse>,
-        seen: Mutex<Vec<(String, Option<String>)>>,
-    }
-
-    impl ScriptedHttp {
-        fn new(responses: Vec<(&str, u16, Option<&str>, &str)>) -> Self {
-            let responses = responses
-                .into_iter()
-                .map(|(url, status, header, body)| {
-                    let mut headers =
-                        vec![("content-type".to_string(), "application/json".to_string())];
-                    if let Some(header) = header {
-                        headers.push(("www-authenticate".to_string(), header.to_string()));
-                    }
-                    (
-                        url.to_string(),
-                        OAuthHttpResponse {
-                            status,
-                            headers,
-                            body: body.to_string(),
-                        },
-                    )
-                })
-                .collect();
-            ScriptedHttp {
-                responses,
-                seen: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl OAuthHttp for ScriptedHttp {
-        fn request(
-            &self,
-            request: OAuthHttpRequest,
-        ) -> futures::future::BoxFuture<'_, Result<OAuthHttpResponse>> {
-            Box::pin(async move {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .push((request.url.clone(), request.body.clone()));
-                match self.responses.get(&request.url) {
-                    Some(response) => Ok(response.clone()),
-                    None => Err(anyhow!("unexpected request: {}", request.url)),
-                }
-            })
-        }
-    }
 
     fn json_response(body: &serde_json::Value) -> String {
         body.to_string()
@@ -634,7 +581,7 @@ mod tests {
     /// the full Plane-style login through a manual paste.
     #[tokio::test]
     async fn discovers_protected_resource_metadata_and_external_issuer() {
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (RESOURCE, 401, None, ""),
             (
                 PLANE_PRM_URL,
@@ -703,9 +650,7 @@ mod tests {
         assert_eq!(param("code_challenge_method").as_deref(), Some("S256"));
         // The token request carried the resource indicator.
         let token_request = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .find(|(url, _)| url == PLANE_TOKEN)
             .cloned()
@@ -722,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn origin_level_metadata_without_protected_resource() {
         let origin_prm = "https://srv.test/.well-known/oauth-protected-resource/mcp";
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (ORIGIN_URL, 404, None, ""),
             (origin_prm, 404, None, ""),
             (ORIGIN_META_URL, 200, None, &json_response(&origin_meta())),
@@ -767,9 +712,7 @@ mod tests {
         assert!(!auth_url.query_pairs().any(|(key, _)| key == "resource"));
         // The root PRM location is never probed for a pathful resource.
         let urls: Vec<String> = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .map(|(url, _)| url.clone())
             .collect();
@@ -782,7 +725,7 @@ mod tests {
     #[tokio::test]
     async fn www_authenticate_pointer_preferred() {
         let pointer = "https://metadata.example/resources/plane";
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (
                 RESOURCE,
                 401,
@@ -833,9 +776,7 @@ mod tests {
         }
         // The derived PRM URL was never fetched.
         let urls: Vec<String> = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .map(|(url, _)| url.clone())
             .collect();
@@ -845,7 +786,7 @@ mod tests {
     /// Metadata for a different resource fails closed.
     #[tokio::test]
     async fn protected_resource_mismatch_fails() {
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (RESOURCE, 401, None, ""),
             (
                 PLANE_PRM_URL,
@@ -867,7 +808,7 @@ mod tests {
     /// An issuer that does not exactly match the PRM-selected one fails.
     #[tokio::test]
     async fn prm_selected_issuer_must_match_exactly() {
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (RESOURCE, 401, None, ""),
             (
                 PLANE_PRM_URL,
@@ -914,7 +855,7 @@ mod tests {
             "registration_endpoint": "https://login.example/tenant/register",
             "scopes_supported": ["read", "write"],
         });
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (RESOURCE, 404, None, ""),
             (
                 PLANE_PRM_URL,
@@ -968,7 +909,7 @@ mod tests {
             "token_endpoint": ORIGIN_TOKEN,
         });
         let origin_prm = "https://srv.test/.well-known/oauth-protected-resource/mcp";
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (ORIGIN_URL, 404, None, ""),
             (origin_prm, 404, None, ""),
             (ORIGIN_META_URL, 200, None, &json_response(&meta)),
@@ -996,7 +937,7 @@ mod tests {
             enterprise_url: None,
         };
         let origin_prm = "https://srv.test/.well-known/oauth-protected-resource/mcp";
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (ORIGIN_URL, 404, None, ""),
             (origin_prm, 404, None, ""),
             (ORIGIN_META_URL, 200, None, &json_response(&origin_meta())),
@@ -1025,7 +966,7 @@ mod tests {
             issuer: Some(PLANE_ISSUER.to_string()),
             enterprise_url: None,
         };
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (RESOURCE, 401, None, ""),
             (
                 PLANE_PRM_URL,
@@ -1073,9 +1014,7 @@ mod tests {
         }
         // The refresh request carried the resource and the stored client.
         let token_request = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .find(|(url, _)| url == PLANE_TOKEN)
             .cloned()
@@ -1124,9 +1063,7 @@ mod tests {
             .to_string();
         assert!(error.contains("token endpoint does not match"), "{error}");
         let urls: Vec<String> = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .map(|(url, _)| url.clone())
             .collect();
@@ -1149,7 +1086,7 @@ mod tests {
             issuer: None,
             enterprise_url: None,
         };
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (RESOURCE, 401, None, ""),
             (
                 PLANE_PRM_URL,
@@ -1168,9 +1105,7 @@ mod tests {
             .to_string();
         assert!(error.contains("discovery mode changed"), "{error}");
         let urls: Vec<String> = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .map(|(url, _)| url.clone())
             .collect();
@@ -1182,7 +1117,7 @@ mod tests {
     /// code.
     #[tokio::test]
     async fn manual_paste_state_mismatch_surfaces() {
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (ORIGIN_URL, 404, None, ""),
             (
                 "https://srv.test/.well-known/oauth-protected-resource/mcp",
@@ -1212,7 +1147,7 @@ mod tests {
     /// A pre-registered client id skips dynamic registration.
     #[tokio::test]
     async fn pre_registered_client_skips_registration() {
-        let http = ScriptedHttp::new(vec![
+        let http = ScriptedHttp::with_header(vec![
             (ORIGIN_URL, 404, None, ""),
             (
                 "https://srv.test/.well-known/oauth-protected-resource/mcp",
@@ -1242,9 +1177,7 @@ mod tests {
             other => panic!("oauth credential expected, got {other:?}"),
         }
         let urls: Vec<String> = http
-            .seen
-            .lock()
-            .unwrap()
+            .seen()
             .iter()
             .map(|(url, _)| url.clone())
             .collect();

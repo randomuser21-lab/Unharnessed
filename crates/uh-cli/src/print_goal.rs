@@ -653,21 +653,8 @@ impl PrintGoalSurface {
         api_key: Option<String>,
         message: &CustomMessage,
     ) -> Result<(), String> {
-        let label = compact_rlm_text(&custom_message_text(message), 160);
         self.arm_running_frame_at_turn_start();
-        self.emit_action_phase("preparing", &label).await;
-        self.emit_action_phase("committing", &label).await;
-        boundary
-            .run_pre_turn(engine, model, api_key.clone())
-            .await?;
-        engine
-            .session
-            .prompt_injected_message(message)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        engine.session.agent().wait_for_idle().await;
-        boundary
-            .run_at_settled_turn(engine, model, api_key.clone())
+        self.run_injected_turn(engine, boundary, model, api_key, message)
             .await?;
         if let Some(error_message) =
             crate::headless_autonomous::latest_assistant_error(engine).await
@@ -721,6 +708,25 @@ impl PrintGoalSurface {
         // guard releases before the boundary's next consult (the budget
         // steer consumed no slot — releasing is a no-op for it).
         engine.clear_pending_goal_continuation().await;
+        self.run_injected_turn(engine, boundary, model, api_key, message)
+            .await?;
+        self.emit_action_drained().await;
+        Ok(())
+    }
+
+    /// Drive one injected turn through the shared print-turn boundary pair:
+    /// the action's `preparing`/`committing` frames ahead of the turn, the
+    /// prompt, the idle wait, then the settled boundary's checks. Shared by
+    /// [`Self::run_session_command_continuation`] and [`Self::run_queued_turn`];
+    /// each caller adds its own pre-turn arming and post-settled follow-ups.
+    async fn run_injected_turn(
+        &self,
+        engine: &SessionEngine,
+        boundary: &mut crate::print_boundary::TurnBoundary,
+        model: &uh_types::ai::Model,
+        api_key: Option<String>,
+        message: &CustomMessage,
+    ) -> Result<(), String> {
         let label = compact_rlm_text(&custom_message_text(message), 160);
         self.emit_action_phase("preparing", &label).await;
         self.emit_action_phase("committing", &label).await;
@@ -734,7 +740,6 @@ impl PrintGoalSurface {
             .map_err(|error| format!("{error:#}"))?;
         engine.session.agent().wait_for_idle().await;
         boundary.run_at_settled_turn(engine, model, api_key).await?;
-        self.emit_action_drained().await;
         Ok(())
     }
 }
@@ -899,6 +904,26 @@ mod tests {
         settings: Value,
         seed: Option<(&str, Option<u64>)>,
     ) -> GoalBed {
+        goal_bed_with_manager(script, settings, seed, |dir| {
+            uh_core::session::manager::SessionManager::persisted(dir, &dir.join("sessions"))
+        })
+        .await
+    }
+
+    /// The shared bed assembly: a fresh agent dir and faux provider, the
+    /// session manager from `build_manager` (a plain persisted one, or a
+    /// resumed session carrying history and an active goal), the engine over
+    /// it, an optional seed applied before the publish baseline, and the
+    /// surface/accounting/hook wiring every goal test runs on. `build_manager`
+    /// receives the bed's root dir so a resumed manager persists under it.
+    async fn goal_bed_with_manager(
+        script: Value,
+        settings: Value,
+        seed: Option<(&str, Option<u64>)>,
+        build_manager: impl FnOnce(
+            &std::path::Path,
+        ) -> uh_core::session::manager::SessionManager,
+    ) -> GoalBed {
         let dir = tempfile::TempDir::new().unwrap();
         let agent_dir = dir.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
@@ -915,10 +940,7 @@ mod tests {
         let stream_fn =
             uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
         let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
-        let session_manager = uh_core::session::manager::SessionManager::persisted(
-            dir.path(),
-            &dir.path().join("sessions"),
-        );
+        let session_manager = build_manager(dir.path());
         let engine = Arc::new(
             uh_core::session_engine::engine::create_session(
                 uh_core::session_engine::engine::SessionEngineConfig {
@@ -1395,125 +1417,61 @@ mod tests {
     /// driver loads at construction — the print `-c` shape). The history
     /// turn gives the threshold compaction something to summarize.
     async fn goal_bed_with_resumed_goal(script: Value, settings: Value) -> GoalBed {
-        let dir = tempfile::TempDir::new().unwrap();
-        let agent_dir = dir.path().join("agent");
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
-        let parsed = uh_ai::faux::script::parse_faux_script(&script).unwrap();
-        let registration =
-            uh_ai::faux::register_faux_provider(uh_ai::faux::RegisterFauxProviderOptions {
-                models: Some(vec![parsed.model]),
-                ..Default::default()
-            });
-        registration.set_responses(parsed.responses);
-        registration.set_repeat_last_response(parsed.repeat_last_response);
-        let model = registration.get_model();
-        let stream_fn =
-            uh_core::session_engine::provider_adapter::real_stream_fn(None, model.clone());
-        let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
-        // The resumed session: one history turn (a user row and a settled
-        // assistant reply), then the active goal state.
-        let mut session_manager = uh_core::session::manager::SessionManager::persisted(
-            dir.path(),
-            &dir.path().join("sessions"),
-        );
-        session_manager.materialize_session_file(Some(dir.path().join("sessions")));
-        session_manager
-            .append_message(uh_types::session::AgentMessage::User(
-                uh_types::ai::UserMessage {
-                    content: uh_types::ai::UserContent::Text(
-                        // A large history turn: it crosses the reserve headroom
-                        // on the crossing turn's request estimate (the resumed
-                        // context rides every request), and the threshold
-                        // compaction summarizes it away — the post-compaction
-                        // context sits back under the headroom.
-                        String::from("a resumed history turn ") + &"x".repeat(60000),
-                    ),
-                    timestamp: 1,
-                    rest: serde_json::Map::default(),
-                },
+        let bed = goal_bed_with_manager(script, settings, None, |dir| {
+            // The resumed session: one history turn (a user row and a settled
+            // assistant reply), then the active goal state.
+            let mut session_manager =
+                uh_core::session::manager::SessionManager::persisted(dir, &dir.join("sessions"));
+            session_manager.materialize_session_file(Some(dir.join("sessions")));
+            session_manager
+                .append_message(uh_types::session::AgentMessage::User(
+                    uh_types::ai::UserMessage {
+                        content: uh_types::ai::UserContent::Text(
+                            // A large history turn: it crosses the reserve headroom
+                            // on the crossing turn's request estimate (the resumed
+                            // context rides every request), and the threshold
+                            // compaction summarizes it away — the post-compaction
+                            // context sits back under the headroom.
+                            String::from("a resumed history turn ") + &"x".repeat(60000),
+                        ),
+                        timestamp: 1,
+                        rest: serde_json::Map::default(),
+                    },
+                ))
+                .expect("the resumed user turn appends");
+            session_manager
+                .append_message(uh_types::session::AgentMessage::Assistant(
+                serde_json::from_value(json!({
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "resumed history reply" }],
+                    "api": "faux",
+                    "provider": "faux",
+                    "model": "faux-1",
+                    "usage": {
+                        "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                        "totalTokens": 0,
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
+                    },
+                    "stopReason": "stop",
+                    "timestamp": 2,
+                }))
+                .expect("the history reply deserializes"),
             ))
-            .expect("the resumed user turn appends");
-        session_manager
-            .append_message(uh_types::session::AgentMessage::Assistant(
-            serde_json::from_value(json!({
-                "role": "assistant",
-                "content": [{ "type": "text", "text": "resumed history reply" }],
-                "api": "faux",
-                "provider": "faux",
-                "model": "faux-1",
-                "usage": {
-                    "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
-                    "totalTokens": 0,
-                    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
-                },
-                "stopReason": "stop",
-                "timestamp": 2,
-            }))
-            .expect("the history reply deserializes"),
-        ))
-            .expect("the resumed history reply appends");
-        {
-            let mut driver = uh_core::session_engine::goal_driver::GoalDriver::new();
-            driver
-                .start(&mut session_manager, "finish the work", Some(1_000_000))
-                .unwrap();
-        }
-        let engine = Arc::new(
-            uh_core::session_engine::engine::create_session(
-                uh_core::session_engine::engine::SessionEngineConfig {
-                    cwd: dir.path().to_path_buf(),
-                    agent_dir,
-                    mcp_manager: None,
-                    model: Some(agent_model),
-                    thinking_level: None,
-                    stream_fn: Some(stream_fn),
-                    tools: Vec::new(),
-                    custom_system_prompt: None,
-                    prompt_guidelines: Vec::new(),
-                    session_manager: Some(session_manager),
-                    additional_skill_paths: Vec::new(),
-                    additional_prompt_paths: Vec::new(),
-                    extra_builtin_skill_overrides: Vec::new(),
-                    model_info: Some(model.clone()),
-                    prewarm_ipython_kernel: None,
-                    queued_goal_context_purge: None,
-                    queued_steering_probe: None,
-                    image_model_router: None,
-                },
-            )
-            .await
-            .unwrap(),
-        );
+                .expect("the resumed history reply appends");
+            {
+                let mut driver = uh_core::session_engine::goal_driver::GoalDriver::new();
+                driver
+                    .start(&mut session_manager, "finish the work", Some(1_000_000))
+                    .unwrap();
+            }
+            session_manager
+        })
+        .await;
         assert_eq!(
-            engine.goal_state().await.status,
+            bed.engine.goal_state().await.status,
             uh_types::goal::GoalStatus::Active,
             "the persisted goal state loads at construction"
         );
-        let (frames, sink) = capture_sink();
-        let surface = Arc::new(PrintGoalSurface::with_sink(true, sink));
-        surface.seed_publish_baseline(&engine).await;
-        let accounting = surface
-            .wire_accounting(&engine, engine.session.agent())
-            .await;
-        let autonomous_run = std::sync::Arc::new(
-            crate::headless_autonomous::HeadlessAutonomous::disabled(dir.path()),
-        );
-        crate::print_autonomous::wire_continuation_hook(
-            &engine,
-            engine.session.agent(),
-            &model,
-            &surface,
-            &autonomous_run,
-        );
-        GoalBed {
-            engine,
-            model,
-            surface,
-            frames,
-            _accounting: accounting,
-            _autonomous_run: autonomous_run,
-            _dir: dir,
-        }
+        bed
     }
 }

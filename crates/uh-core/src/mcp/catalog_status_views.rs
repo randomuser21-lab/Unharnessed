@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use super::connection_store::{McpConnectionRecord, McpConnectionStatus as RecordStatus};
+use super::connection_store::{McpConnectionRecord, McpRecordStatus as RecordStatus};
 use crate::auth::types::AuthCredential;
 
 /// Connection status vocabulary shared with the kernel host-request

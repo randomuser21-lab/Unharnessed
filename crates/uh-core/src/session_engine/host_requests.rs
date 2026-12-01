@@ -69,18 +69,28 @@ fn create_goal_from_host(
     token_budget: Option<u64>,
 ) -> anyhow::Result<GoalHostResponse> {
     match driver.state().status {
-        GoalStatus::Active => anyhow::bail!(
-            "cannot create a new goal because this thread already has an active goal; run `await goal.complete()` when it is achieved, or ask the user to clear it with /goal clear"
-        ),
-        GoalStatus::Paused => anyhow::bail!(
-            "cannot create a new goal because a paused goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
-        ),
-        GoalStatus::Blocked => anyhow::bail!(
-            "cannot create a new goal because a blocked goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
-        ),
-        GoalStatus::BudgetLimited => anyhow::bail!(
-            "cannot create a new goal because a budget-limited goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
-        ),
+        // One refusal for every non-startable status: the message only names
+        // the status the caller must clear, so the four arms share one bail.
+        GoalStatus::Active
+        | GoalStatus::Paused
+        | GoalStatus::Blocked
+        | GoalStatus::BudgetLimited => {
+            let reason = match driver.state().status {
+                GoalStatus::Active => {
+                    "this thread already has an active goal; run `await goal.complete()` when it is achieved, or ask the user to clear it with /goal clear"
+                }
+                GoalStatus::Paused => {
+                    "a paused goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
+                }
+                GoalStatus::Blocked => {
+                    "a blocked goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
+                }
+                _ => {
+                    "a budget-limited goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
+                }
+            };
+            anyhow::bail!("cannot create a new goal because {reason}")
+        }
         // Idle, or a terminal record (complete / error): start fresh.
         GoalStatus::Idle | GoalStatus::Complete | GoalStatus::Error => {
             let started = driver.start(session, objective, token_budget)?;

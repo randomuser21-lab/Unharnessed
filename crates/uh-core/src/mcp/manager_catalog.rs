@@ -18,7 +18,7 @@ use super::catalog_schema::{AuthStrategy, SetupStatus};
 use super::catalog_status_views::SnapshotCredentials;
 use super::catalog_views::{is_pasteable_token_service, mcp_login_eligibility};
 use super::connection_store::{
-    new_pending_record, McpConnectionRecord, McpConnectionStatus as RecordStatus,
+    new_pending_record, McpConnectionRecord, McpRecordStatus as RecordStatus,
     McpConnectionStore,
 };
 use super::probe::{McpEndpointProbe, PROBE_ERROR_UNAUTHORIZED};

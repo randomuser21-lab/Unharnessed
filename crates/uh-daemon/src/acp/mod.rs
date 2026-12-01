@@ -748,6 +748,32 @@ async fn handle_notification(method: String, params: Value, state: Arc<Mutex<Con
     session.agent().clear_all_queues();
 }
 
+/// The common admission gate for `session/new` and `session/load`: reserve
+/// the single-session slot before the first await, so two concurrent
+/// requests cannot both pass the empty-slot check while cwd reads are in
+/// flight. Returns `false` (after queuing the connection-busy error) when a
+/// session is already hosted or being admitted; `true` reserves the slot
+/// (the caller clears `session_new_in_flight` when it installs the session
+/// or gives up).
+async fn admit_session(
+    state: &Arc<Mutex<ConnectionState>>,
+    id: &Value,
+    tx: &producer::FrameSink,
+) -> bool {
+    let mut state = state.lock().await;
+    if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
+        let _ = tx
+            .send(internal_error(
+                id,
+                "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
+            ))
+            .await;
+        return false;
+    }
+    state.session_new_in_flight = true;
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_new(
     id: Value,
@@ -756,21 +782,8 @@ async fn handle_session_new(
     mode: AcpModeState,
     tx: producer::FrameSink,
 ) {
-    // Reserve the single-session slot before the first await: two
-    // concurrent requests must not both pass the empty-slot check while
-    // cwd reads are in flight.
-    {
-        let mut state = state.lock().await;
-        if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
-            let _ = tx
-                .send(internal_error(
-                    &id,
-                    "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
-                ))
-                .await;
-            return;
-        }
-        state.session_new_in_flight = true;
+    if !admit_session(&state, &id, &tx).await {
+        return;
     }
 
     let result = session_new(&id, params, &mode, tx.clone(), None).await;
@@ -820,18 +833,8 @@ async fn handle_session_load(
     mode: AcpModeState,
     tx: producer::FrameSink,
 ) {
-    {
-        let mut state = state.lock().await;
-        if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
-            let _ = tx
-                .send(internal_error(
-                    &id,
-                    "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
-                ))
-                .await;
-            return;
-        }
-        state.session_new_in_flight = true;
+    if !admit_session(&state, &id, &tx).await {
+        return;
     }
     let requested = session_id_params(&params);
     let (held, file, leaf) = {

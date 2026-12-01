@@ -24,22 +24,22 @@ pub enum HeadlessPrimary {
 }
 
 impl HeadlessPrimary {
-    /// Stdout content (None for failed assistant runs).
+    /// Stdout content (empty for a failed assistant run: stderr carries the
+    /// explanation and the exit code is non-zero).
     #[must_use]
-    pub fn stdout_text(&self) -> Option<String> {
+    pub fn stdout_text(&self) -> String {
         match self {
             HeadlessPrimary::Assistant(message) => {
-                let text = message
+                message
                     .content
                     .iter()
                     .filter_map(|block| match block {
                         uh_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
                         _ => None,
                     })
-                    .collect::<String>();
-                Some(text)
+                    .collect::<String>()
             }
-            HeadlessPrimary::SlashCommandResult { content, .. } => Some(content.clone()),
+            HeadlessPrimary::SlashCommandResult { content, .. } => content.clone(),
         }
     }
 
@@ -214,7 +214,7 @@ mod tests {
         ];
         let result = select_headless_terminal_result(&messages);
         let primary = result.primary.unwrap();
-        assert_eq!(primary.stdout_text().as_deref(), Some("final answer"));
+        assert_eq!(primary.stdout_text(), "final answer");
         let mut exit_code = 0;
         assert!(primary.stderr_text(&mut exit_code).is_none());
         assert_eq!(exit_code, 0);
@@ -264,10 +264,7 @@ mod tests {
             ),
         ];
         let result = select_headless_terminal_result(&messages);
-        assert_eq!(
-            result.primary.unwrap().stdout_text().as_deref(),
-            Some("answer")
-        );
+        assert_eq!(result.primary.unwrap().stdout_text(), "answer");
         assert_eq!(result.compaction_outcomes.len(), 2);
         assert_eq!(result.compaction_outcomes[0].content, "compacted 3 entries");
         assert_eq!(result.compaction_outcomes[1].outcome, "failed");
