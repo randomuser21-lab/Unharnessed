@@ -19,6 +19,17 @@ pub fn layer_source(name: &str) -> Option<&'static str> {
     }
 }
 
+/// A short, stable hash of the core layer, for the `prompt_hash` log field:
+/// a prompt-version change is visible in the JSONL without shipping the
+/// prompt itself. Hashes a `&'static str` (no allocation).
+#[must_use]
+pub fn core_hash() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    CORE_LAYER.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The layered static prefix: the core layer. The model's instructions
 /// (settings `modelInstructions`) follow it inside the cached prefix.
 #[must_use]
