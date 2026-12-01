@@ -62,7 +62,26 @@ impl ToolDefinitionBridge {
 }
 
 fn convert_content(result: ToolExecutionResult) -> Vec<ToolResultContent> {
-    convert_content_blocks(result.content)
+    // Truncate long text output at the source so a huge cell result cannot
+    // flood the model context; images pass through untouched.
+    let blocks = result
+        .content
+        .into_iter()
+        .map(|block| match block {
+            crate::tools::tool_definition::ToolContentBlock::Text { text } => {
+                let total = text.len() as u64;
+                crate::tools::tool_definition::ToolContentBlock::Text {
+                    text: crate::session_engine::ipython_jobs::truncate_tool_output(
+                        &text,
+                        None,
+                        total,
+                    ),
+                }
+            }
+            other => other,
+        })
+        .collect();
+    convert_content_blocks(blocks)
 }
 
 fn convert_content_blocks(
@@ -608,6 +627,12 @@ impl AgentTool for ToolDefinitionBridge {
                             &body,
                         ));
                     }
+                    let total = body.len() as u64;
+                    let body = crate::session_engine::ipython_jobs::truncate_tool_output(
+                        &body,
+                        None,
+                        total,
+                    );
                     results[global_index] = Some((
                         id,
                         AgentToolResult {

@@ -32,6 +32,22 @@ impl AbortSignal {
         signal
     }
 
+    /// A signal that fires after `delay`, and ends early if anyone aborts it.
+    /// One timer task per call; it exits as soon as either side fires, so a
+    /// caller that aborts the signal first leaves no task parked.
+    #[must_use]
+    pub fn after(delay: std::time::Duration) -> Self {
+        let signal = Self::new();
+        let timer = signal.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => timer.abort(),
+                () = timer.cancelled() => {}
+            }
+        });
+        signal
+    }
+
     /// Trigger the signal.
     pub fn abort(&self) {
         self.token.cancel();

@@ -27,7 +27,8 @@ use crate::types::{
 };
 use crate::utils_inner::http::{send, HttpResponse, RequestOptions};
 use crate::utils_inner::json_parse::{
-    parse_json_with_repair, parse_streaming_json, StreamingJsonAccumulator,
+    parse_json_with_repair, parse_streaming_json, repair_tool_call_arguments,
+    StreamingJsonAccumulator, ToolArgsRepair,
 };
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{record_stream_failure, ProviderError};
@@ -438,13 +439,30 @@ fn encode_reasoning_details_signature(state: &mut StreamingState) {
 
 /// Port of the TS catch settle: finalize tool-call blocks whose parsed
 /// preview may lag the accumulated text under the growth throttle.
+///
+/// The final parse is a bounded local repair ([`repair_tool_call_arguments`]):
+/// it runs the repair pass at most once and is explicit about an unrecoverable
+/// payload. A malformed tool call that cannot be recovered is logged once here
+/// (never silent) while the block settles with empty arguments, exactly as the
+/// streaming preview would have shown.
 fn settle_partial_tool_calls(state: &mut StreamingState) {
     for (index, accumulator) in &mut state.tool_call_partial_args {
         let Some(AssistantContent::ToolCall(block)) = state.output.content.get_mut(*index) else {
             continue;
         };
-        if let Some(parsed) = accumulator.flush() {
-            block.arguments = parsed.as_object().cloned().unwrap_or_default();
+        match repair_tool_call_arguments(accumulator.text()) {
+            ToolArgsRepair::Ok(value) => {
+                block.arguments = value.as_object().cloned().unwrap_or_default();
+            }
+            ToolArgsRepair::Failed { error } => {
+                block.arguments = Map::new();
+                tracing::warn!(
+                    event = "tool_call_arguments_unrecoverable",
+                    tool = %block.name,
+                    error = %error,
+                    "tool-call arguments could not be parsed after one repair attempt"
+                );
+            }
         }
     }
 }

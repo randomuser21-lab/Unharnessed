@@ -12,6 +12,7 @@
 //! concurrency, the notice a wake delivers, and the child provisioners/tasks
 //! that must be killed when the session ends.
 
+use std::fmt::Write as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,72 @@ pub const MAX_PARALLEL_CELLS: usize = 16;
 pub const MAX_WAIT_FOR_HANDLES: usize = 64;
 /// A barrier is bounded so a stuck cell can never wedge a turn forever.
 pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 300_000;
+
+/// Max characters of a single tool output kept inline before head/tail
+/// truncation kicks in. Beyond this the middle is dropped and a note points
+/// at the full capture, so a long cell result cannot flood the model context.
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
+
+/// Truncate a tool's captured output for the model context.
+///
+/// Up to [`MAX_TOOL_OUTPUT_CHARS`] characters pass through unchanged. Beyond
+/// that the head and tail are kept (split evenly) and the middle is replaced
+/// by a note reporting the full capture path and the total size, so the model
+/// knows how much it is missing and where to read the rest. Truncation always
+/// lands on a `char` boundary, never mid-UTF8.
+pub fn truncate_tool_output(
+    text: &str,
+    full_path: Option<&std::path::Path>,
+    total_bytes: u64,
+) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= MAX_TOOL_OUTPUT_CHARS {
+        return text.to_string();
+    }
+    let keep = MAX_TOOL_OUTPUT_CHARS / 2;
+    // Head: the first `keep` chars (byte index of the (keep+1)-th char).
+    let head_end = text
+        .char_indices()
+        .nth(keep)
+        .map_or(text.len(), |(idx, _)| idx);
+    // Tail: the last `keep` chars (byte index of the (keep+1)-th char back).
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(keep)
+        .map_or(0, |(idx, _)| idx);
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
+    let omitted_chars = total_chars - head.chars().count() - tail.chars().count();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(head);
+    match full_path {
+        Some(path) => {
+            let _ = write!(
+                out,
+                "
+
+[... {omitted_chars} chars omitted (total {total_bytes} bytes); full output at: {} — read it with: print(open('{}', encoding='utf-8').read()) ...]
+
+",
+                path.display(),
+                path.display(),
+            );
+        }
+        None => {
+            let _ = write!(
+                out,
+                "
+
+[... {omitted_chars} chars omitted (total {total_bytes} bytes) ...]
+
+",
+            );
+        }
+    }
+    out.push_str(tail);
+    out
+}
 
 pub fn resolve_max_parallel_cells(configured: Option<usize>) -> usize {
     configured

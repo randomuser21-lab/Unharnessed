@@ -463,6 +463,64 @@ impl PartialParser {
     }
 }
 
+/// The explicit outcome of a bounded, local repair of a (possibly malformed
+/// or truncated) tool-call argument string.
+///
+/// Never silent: a string that cannot be recovered is reported as
+/// [`ToolArgsRepair::Failed`] with the underlying error, not a fabricated
+/// empty object. [`ToolArgsRepair::Ok`] carries the recovered value, which may
+/// be a partial prefix of truncated JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolArgsRepair {
+    /// Arguments recovered: either parsed as-is, repaired, or recovered as a
+    /// truncation-tolerant partial value.
+    Ok(Value),
+    /// Arguments could not be recovered after a single repair attempt; the
+    /// payload is the strict parse error.
+    Failed { error: String },
+}
+
+/// Bounded local repair of a tool-call argument string: strict parse, then AT
+/// MOST ONE repair pass (`repair_json` runs at most once and its result is
+/// reused), then a truncation-tolerant partial parse of both the original and
+/// the repaired text. Returns an explicit [`ToolArgsRepair`]; it never
+/// silently substitutes an empty object for unrecoverable input.
+#[must_use]
+pub fn repair_tool_call_arguments(raw: &str) -> ToolArgsRepair {
+    // An empty (or whitespace-only) argument string is a legitimate empty
+    // object, not a malformed payload.
+    if raw.trim().is_empty() {
+        return ToolArgsRepair::Ok(Value::Object(Map::new()));
+    }
+    // 1. Strict parse of the original.
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        return ToolArgsRepair::Ok(value);
+    }
+    // 2. Repair once; reuse the repaired text for every later attempt so the
+    //    repair pass runs at most once.
+    let repaired = repair_json(raw);
+    let changed = repaired != raw;
+    if changed {
+        if let Ok(value) = serde_json::from_str::<Value>(&repaired) {
+            return ToolArgsRepair::Ok(value);
+        }
+    }
+    // 3. Truncation-tolerant partial parse: original first, then repaired.
+    if let Ok(value) = parse_partial_json(raw) {
+        return ToolArgsRepair::Ok(value);
+    }
+    if changed {
+        if let Ok(value) = parse_partial_json(&repaired) {
+            return ToolArgsRepair::Ok(value);
+        }
+    }
+    // 4. Unrecoverable: report the strict error explicitly.
+    let error = serde_json::from_str::<Value>(raw)
+        .err()
+        .map_or_else(|| "malformed tool-call arguments".to_string(), |e| e.to_string());
+    ToolArgsRepair::Failed { error }
+}
+
 /// Attempts to parse potentially incomplete JSON during streaming.
 /// Always returns a valid object, even if the JSON is incomplete.
 #[must_use]
@@ -470,21 +528,13 @@ pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
     let Some(partial_json) = partial_json else {
         return Value::Object(Map::new());
     };
-    if partial_json.trim().is_empty() {
-        return Value::Object(Map::new());
+    match repair_tool_call_arguments(partial_json) {
+        ToolArgsRepair::Ok(value) => value,
+        // Streaming previews have no channel to surface a hard failure: the
+        // block settle logs it instead (see the provider stream), so the
+        // preview falls back to an empty object here.
+        ToolArgsRepair::Failed { .. } => Value::Object(Map::new()),
     }
-
-    if let Ok(value) = parse_json_with_repair(partial_json) {
-        return value;
-    }
-    if let Ok(value) = parse_partial_json(partial_json) {
-        return value;
-    }
-    let repaired = repair_json(partial_json);
-    if let Ok(value) = parse_partial_json(&repaired) {
-        return value;
-    }
-    Value::Object(Map::new())
 }
 
 const EAGER_PARSE_LENGTH: usize = 8 * 1024;
@@ -619,6 +669,43 @@ mod tests {
         assert_eq!(parse_streaming_json(None), json!({}));
         assert_eq!(parse_streaming_json(Some("  ")), json!({}));
         assert_eq!(parse_streaming_json(Some("garbage {")), json!({}));
+    }
+    #[test]
+    fn repair_tool_call_arguments_is_explicit_and_bounded() {
+        // Failure list (not derived from the code): empty payload, valid
+        // JSON, invalid escape, truncated string/object, and genuinely
+        // malformed input.
+        // Empty / whitespace is a legitimate empty object.
+        assert_eq!(repair_tool_call_arguments(""), ToolArgsRepair::Ok(json!({})));
+        assert_eq!(repair_tool_call_arguments("   "), ToolArgsRepair::Ok(json!({})));
+        // Already-valid JSON passes through unrepaired.
+        assert_eq!(
+            repair_tool_call_arguments("{\"a\":1}"),
+            ToolArgsRepair::Ok(json!({"a": 1}))
+        );
+        // Invalid escape is repaired once.
+        assert_eq!(
+            repair_tool_call_arguments("{\"a\":\"\\q\"}"),
+            ToolArgsRepair::Ok(json!({"a": "\\q"}))
+        );
+        // Truncated string / object recover as a partial value.
+        assert_eq!(
+            repair_tool_call_arguments("{\"a\": \"b"),
+            ToolArgsRepair::Ok(json!({"a": "b"}))
+        );
+        assert_eq!(
+            repair_tool_call_arguments("{\"a\": [1, 2"),
+            ToolArgsRepair::Ok(json!({"a": [1, 2]}))
+        );
+        // Genuinely malformed input is an explicit failure, never a silent {}.
+        assert!(matches!(
+            repair_tool_call_arguments("xyz"),
+            ToolArgsRepair::Failed { .. }
+        ));
+        assert!(matches!(
+            repair_tool_call_arguments("{\"a\": @}"),
+            ToolArgsRepair::Failed { .. }
+        ));
     }
 
     #[test]

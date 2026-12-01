@@ -1207,16 +1207,11 @@ async fn execute_isolated_batch(
                     );
                     let full = std::fs::read_to_string(&output_path_for_task)
                         .unwrap_or_else(|_| text.clone());
-                    let (head, omitted) = truncate_utf8(&full, 8 * 1024);
-                    let mut summary = head.to_string();
-                    if omitted > 0 {
-                        let _ = write!(
-                            summary,
-                            "\n[truncated — {omitted} bytes omitted; captured output (the kernel caps streams at 64 KiB): {}]\nRead it with your ipython tool: print(open('{}', encoding='utf-8').read())",
-                            output_path_for_task.display(),
-                            output_path_for_task.display(),
-                        );
-                    }
+                    let summary = crate::session_engine::ipython_jobs::truncate_tool_output(
+                        &full,
+                        Some(&output_path_for_task),
+                        full.len() as u64,
+                    );
                     let state = if result.is_error {
                         JobState::Error
                     } else {
