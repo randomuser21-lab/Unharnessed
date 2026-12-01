@@ -189,8 +189,10 @@ mod response;
 mod run;
 mod tool_call;
 mod tools;
+mod verify;
 
 pub use entry::{run_agent_loop, run_agent_loop_continue};
+pub use verify::{verify_tool, verify_tool_with_budget, VerifyTool, VERIFY_TOOL_NAME};
 
 /// Short, char-boundary-safe error text for the JSONL log (never a body).
 pub(crate) fn log_message(message: &str) -> &str {
