@@ -10,6 +10,6 @@ fn main() {
     // installs nothing.
     let _log = uh_cli::init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = uh_cli::main_with_runtime(&args, &uh_cli::PrintRuntime);
+    let code = uh_cli::main_with_runtime(&args);
     std::process::exit(code);
 }

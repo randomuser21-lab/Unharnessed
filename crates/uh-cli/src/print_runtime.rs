@@ -62,8 +62,10 @@ fn run_inner(options: &RunOptions) -> i32 {
     }
 }
 
-impl crate::mode::Runtime for PrintRuntime {
-    fn run(&self, options: &RunOptions) -> i32 {
+impl PrintRuntime {
+    /// Execute the requested mode, returning the process exit code.
+    #[must_use]
+    pub fn run(&self, options: &RunOptions) -> i32 {
         let started = std::time::Instant::now();
         tracing::info!(
             target: "harness.cli",

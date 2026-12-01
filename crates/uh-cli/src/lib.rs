@@ -20,7 +20,8 @@
 //! uh-cli: the `unharnessed` binary. The argument surface, command routing,
 //! help output, and validation are faithful ports of the TypeScript product's
 //! `packages/coding-agent/src/main.ts` and `src/cli/*.ts`. Runtime execution
-//! lives behind the [`mode::Runtime`] boundary.
+//! lives behind the typed [`mode::RunOptions`] boundary, driven by
+//! [`main_with_runtime`] over [`PrintRuntime`].
 
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/uh-cli/README.md).
@@ -53,9 +54,6 @@ pub(crate) mod public_command;
 pub(crate) mod session_export;
 use std::path::PathBuf;
 
-/// The runtime boundary: everything a mode-runner crate implements to plug
-/// into the `unharnessed` binary, plus the entry point that drives it.
-pub use mode::{AppMode, RunOptions, Runtime};
 pub(crate) mod piped_stdin;
 pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
@@ -79,8 +77,8 @@ pub fn init_logging() -> Option<PathBuf> {
 
 /// Entry point shared by the binary and the integration tests. Returns the
 /// process exit code.
-pub fn main_with_runtime(args: &[String], runtime: &dyn mode::Runtime) -> i32 {
-    let code = match main_impl(args, runtime) {
+pub fn main_with_runtime(args: &[String]) -> i32 {
+    let code = match main_impl(args) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -91,7 +89,7 @@ pub fn main_with_runtime(args: &[String], runtime: &dyn mode::Runtime) -> i32 {
     code
 }
 
-fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String> {
+fn main_impl(args: &[String]) -> Result<i32, String> {
     use std::io::IsTerminal;
 
     // The launch's own lifecycle, before any mode runs: the argv count only
@@ -243,7 +241,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     // The reader starts now and is joined after the engine build (just
     // before the initial message), so the idle window overlaps startup
     // instead of blocking the first output on a silent pipe.
-    let deferred_stdin = if app_mode == AppMode::Acp {
+    let deferred_stdin = if app_mode == mode::AppMode::Acp {
         None
     } else {
         piped_stdin::spawn_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
@@ -310,7 +308,7 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         deferred_stdin,
     };
 
-    Ok(runtime.run(&options))
+    Ok(print_runtime::PrintRuntime.run(&options))
 }
 
 /// The launch's argv, kept unexpanded until the terminal UI asks for it.
