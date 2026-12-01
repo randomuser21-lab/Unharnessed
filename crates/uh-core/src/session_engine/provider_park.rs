@@ -33,10 +33,6 @@ pub const PROVIDER_RESUME_GRACE_MS: u64 = 30_000;
 /// long-horizon resets still get probed (TS `MAX_PROVIDER_PAUSE_MS`).
 pub const MAX_PROVIDER_PAUSE_MS: u64 = 7 * 86_400_000;
 
-/// Label for the durable one-shot wake that resumes a parked session
-/// (TS `QUOTA_RESUME_CRON_LABEL`).
-pub const QUOTA_RESUME_CRON_LABEL: &str = "quota-resume";
-
 /// In-context marker delivered on resume (TS `QUOTA_RESUME_MARKER_TEXT`):
 /// tells the model the pause happened and that it should continue the
 /// interrupted task. The same text is the durable wake job's prompt, so

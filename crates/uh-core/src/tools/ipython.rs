@@ -1,10 +1,10 @@
 //! The `ipython` tool: persistent Python REPL execution through a kernel.
 //!
 //! Port of the tool side of `packages/coding-agent/src/core/tools/ipython.ts`:
-//! the model-facing definition, result text composition, busy-kernel choice,
-//! and the rlm bootstrap code. Kernel process management itself lives behind
-//! the [`IpythonKernelProvisioner`] trait (TS: `ReplKernelManager`), owned by
-//! the kernel manager module.
+//! the model-facing definition, result text composition, and the rlm bootstrap
+//! code. Kernel process management itself lives behind the
+//! [`IpythonKernelProvisioner`] trait (TS: `ReplKernelManager`), owned by the
+//! kernel manager module.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -293,7 +293,7 @@ fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) 
     text
 }
 
-async fn execute_with_busy_kernel_choice(
+async fn ensure_and_execute(
     provisioner: &dyn IpythonKernelProvisioner,
     report_startup_progress: &BootstrapProgressHandler,
     code: &str,
@@ -353,7 +353,7 @@ pub async fn execute_ipython(
         }
     }));
 
-    let result = execute_with_busy_kernel_choice(
+    let result = ensure_and_execute(
         options.provisioner.as_ref(),
         &report_startup_progress,
         code,
