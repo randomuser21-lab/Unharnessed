@@ -4,9 +4,11 @@
 use super::{
     anyhow, json, lock, AbortSignal, ActiveExecution, Arc, AsyncWriteExt, Duration, ExecuteResult,
     ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState, Value,
-    KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
-    KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
+    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
+    KERNEL_BUSY_INTERRUPT_INTERVAL_MS, KERNEL_BUSY_REUSE_WAIT_MS,
+    MAX_BACKGROUND_OUTPUT_CHARS,
 };
+use crate::platform::process::{kill_pid, Signal};
 use std::fmt::Write as _;
 
 impl Inner {
@@ -56,6 +58,60 @@ impl Inner {
         self.resolve_execution(execution, false);
     }
 
+    /// Arm the busy-cell watchdog for the next execution to become active.
+    ///
+    /// The kernel runs one request at a time, so a cell that runs past the
+    /// reuse window (the p90/max evidence: 11.3s / 102s behind one busy cell)
+    /// holds the single REPL for as long as it runs. Called from the reuse
+    /// wait just before the request that will become the active execution is
+    /// admitted: the watchdog waits for that execution to appear, gives it the
+    /// reuse window to finish, interrupts it cooperatively first, and SIGKILLs
+    /// the kernel child if it is still active after the abort grace (the
+    /// child's teardown rejects the execution and resolves its result).
+    pub(crate) fn arm_busy_cell_watchdog(self: &Arc<Self>) {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            // Wait for the next execution to become active (the request being
+            // admitted right after this call).
+            let execution = loop {
+                let active = lock(&inner.guarded).active_execution.clone();
+                if let Some(execution) = active {
+                    break execution;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS)) => {}
+                () = inner.busy_notify.notified() => return,
+            }
+            // Still running past the window: cooperative interrupt first.
+            let _ = inner.interrupt(Some(&execution.request_id)).await;
+            let grace = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
+            tokio::select! {
+                () = inner.busy_notify.notified() => return,
+                () = grace.cancelled() => {}
+            }
+            if !matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution)) {
+                return;
+            }
+            // The cell ignored the interrupt: kill the process. Teardown
+            // rejects the execution and wakes the caller; if the process was
+            // already gone, force the settle here.
+            let pid = lock(&inner.child).as_ref().map_or(0, |c| c.pid);
+            if pid > 0 {
+                let _ = kill_pid(pid, Signal::Kill);
+            }
+            let settle = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
+            tokio::select! {
+                () = inner.busy_notify.notified() => {}
+                () = settle.cancelled() => {}
+            }
+            if matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution)) {
+                inner.force_abort(&execution);
+            }
+        });
+    }
+
     /// Wait until no execution is active, interrupting a busy cell, bounded by
     /// the busy-reuse window.
     pub(crate) async fn wait_for_active_execution_to_clear_for_reuse(
@@ -75,6 +131,8 @@ impl Inner {
             {
                 let g = lock(&self.guarded);
                 if g.active_execution.is_none() {
+                    drop(g);
+                    self.arm_busy_cell_watchdog();
                     return Ok(());
                 }
                 if g.state == KernelState::Shutdown {
@@ -120,6 +178,7 @@ impl Inner {
         if lock(&self.guarded).active_execution.is_some() {
             return Err(anyhow!("{KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE}"));
         }
+        self.arm_busy_cell_watchdog();
         Ok(())
     }
 

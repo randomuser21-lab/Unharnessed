@@ -47,7 +47,8 @@ pub mod utils {
 mod utils_inner;
 
 pub use utils::json_parse::{
-    parse_json_with_repair, parse_partial_json, parse_streaming_json, StreamingJsonAccumulator,
+    parse_json_with_repair, parse_partial_json, parse_streaming_json, repair_tool_call_arguments,
+    StreamingJsonAccumulator, ToolArgsRepair,
 };
 pub use utils::overflow::is_context_overflow;
 pub use utils::stream_failure::{
