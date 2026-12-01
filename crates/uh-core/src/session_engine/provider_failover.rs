@@ -35,7 +35,7 @@
 use std::future::Future;
 
 use uh_agent::abort::AbortSignal;
-use uh_agent::types::{AssistantMessage, StopReason};
+use uh_agent::types::{AssistantContent, AssistantMessage, StopReason, TextContent};
 use uh_types::ai::Model;
 
 use super::auto_retry::{run_turn_with_auto_retry, AutoRetryEvent, RetryStartReason};
@@ -236,11 +236,18 @@ where
     let mut retries_on_provider = 0u32;
     let mut candidate_index = 0usize;
     let mut switched = false;
+    // The model id the turn is currently bound to (the primary until the
+    // first switch, then the last backup). `None` until a switch is known,
+    // so the first backup is never mistaken for a substitution.
+    let mut current_model_id: Option<String> = None;
+    // Short "model substituted: X -> Y" notes, one per real model change,
+    // surfaced in the returned turn result text.
+    let mut substitutions: Vec<String> = Vec::new();
     // The provider the next switch comes from: "primary" until the first
     // backup generation, then the backup that just failed.
     let mut from_provider = String::from("primary");
     loop {
-        let message = match attempt().await {
+        let mut message = match attempt().await {
             Ok(message) => message,
             Err(error) => {
                 // A hard error on a post-switch attempt must not strand the
@@ -275,6 +282,7 @@ where
                 })
                 .await?;
             }
+            append_substitution_note(&mut message, &substitutions);
             return Ok(message);
         }
         if aborted() {
@@ -388,6 +396,24 @@ where
                 model = %next.id,
                 reason = "retry budget exhausted",
             );
+            // A failover normally re-serves the SAME model on a sibling
+            // provider; when the next candidate serves a DIFFERENT model id,
+            // surface the substitution (the model the turn actually
+            // continued on changed). The first switch has no known prior id
+            // (the primary is not passed in), so it is never a substitution.
+            if let Some(previous) = current_model_id.as_deref() {
+                if previous != next.id {
+                    tracing::warn!(
+                        event = "provider_failover_substitution",
+                        from = %previous,
+                        to = %next.id,
+                    );
+                    substitutions.push(
+                        format!("model substituted: {previous} -> {}", next.id),
+                    );
+                }
+            }
+            current_model_id = Some(next.id.clone());
             from_provider = backup_model.clone();
             if aborted() {
                 // The switch blocks on auth resolution: a cancel that raced
@@ -499,6 +525,20 @@ fn final_error_of(message: &AssistantMessage) -> String {
         .filter(|error| !error.is_empty())
         .unwrap_or("Unknown error")
         .to_string()
+}
+
+/// Append the "model substituted: X -> Y" notes (one text block per real
+/// model change during failover) to a successful turn result's text, so the
+/// caller sees that the turn continued on a different model. No-op when no
+/// substitution happened.
+fn append_substitution_note(message: &mut AssistantMessage, substitutions: &[String]) {
+    if substitutions.is_empty() {
+        return;
+    }
+    message.content.push(AssistantContent::Text(TextContent {
+        text: substitutions.join("\n"),
+        text_signature: None,
+    }));
 }
 
 fn with_stop_reason_aborted(mut message: AssistantMessage) -> AssistantMessage {
