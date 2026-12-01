@@ -1,7 +1,7 @@
 //! The runtime boundary: typed execution modes and options, mirroring the
 //! `resolveAppMode` / `runtimeConfigFromArgs` split in `main.ts`. The real
 //! runtime is [`crate::PrintRuntime`] (the headless print engine over the
-//! uh-core session engine); it plugs in behind [`Runtime::run`].
+//! uh-core session engine), which `main_with_runtime` drives directly.
 
 use std::path::PathBuf;
 
@@ -119,13 +119,6 @@ pub struct AgentLaunch {
     /// [`crate::AgentLaunchArgs`]).
     pub launch: crate::AgentLaunchArgs,
     pub dir: PathBuf,
-}
-
-/// The runtime boundary. `run` executes the requested mode and returns the
-/// process exit code; a runtime failure prints itself and exits non-zero.
-pub trait Runtime {
-    /// Execute the requested mode, returning the process exit code.
-    fn run(&self, options: &RunOptions) -> i32;
 }
 
 /// Build the runtime config from parsed args, mirroring `runtimeConfigFromArgs`.
