@@ -247,50 +247,10 @@ impl OAuthIntegration for McpOAuth {
 mod tests {
     use super::*;
     use crate::kernel::shared::{HostRequestHandlers, HostRequestPayload};
-    use crate::mcp::oauth_http::{OAuthHttpResponse, ReqwestOAuthHttp};
+    use crate::mcp::oauth_http::{ReqwestOAuthHttp, ScriptedHttp};
     use crate::mcp::{McpManagerOptions, McpServerConfig};
     use serde_json::json;
     use std::collections::HashMap;
-
-    /// A scripted transport (url -> response); unknown urls fail.
-    struct ScriptedHttp(HashMap<String, OAuthHttpResponse>);
-
-    impl ScriptedHttp {
-        fn new(responses: Vec<(&str, u16, &str)>) -> Self {
-            ScriptedHttp(
-                responses
-                    .into_iter()
-                    .map(|(url, status, body)| {
-                        (
-                            url.to_string(),
-                            OAuthHttpResponse {
-                                status,
-                                headers: vec![(
-                                    "content-type".to_string(),
-                                    "application/json".to_string(),
-                                )],
-                                body: body.to_string(),
-                            },
-                        )
-                    })
-                    .collect(),
-            )
-        }
-    }
-
-    impl OAuthHttp for ScriptedHttp {
-        fn request(
-            &self,
-            request: super::super::oauth_http::OAuthHttpRequest,
-        ) -> futures::future::BoxFuture<'_, Result<OAuthHttpResponse>> {
-            Box::pin(async move {
-                self.0
-                    .get(&request.url)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("unexpected request: {}", request.url))
-            })
-        }
-    }
 
     /// A UI that pastes the redirect URL derived from the authorization URL.
     struct PasteUi {

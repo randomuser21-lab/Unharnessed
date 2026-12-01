@@ -1216,14 +1216,12 @@ async fn run_prompts_and_emit(
                 // success-only, so without this the run exits 1 with no
                 // output on either stream (e.g. a malformed `/goal
                 // --budget`). Surface the content on stderr instead.
-                if let Some(text) = primary.stdout_text() {
-                    eprintln!("{text}");
-                }
+                let text = primary.stdout_text();
+                eprintln!("{text}");
             }
             if exit_code == 0 {
-                if let Some(text) = primary.stdout_text() {
-                    println!("{text}");
-                }
+                let text = primary.stdout_text();
+                println!("{text}");
             }
         }
         for outcome in result.compaction_outcomes {

@@ -82,11 +82,8 @@ pub struct GoalDriver {
     /// The surface releases it at admission
     /// ([`GoalDriver::continuation_consumed`]); a rollback or a goal
     /// going inactive drops it with the mint. In-memory only (never
-    /// persisted, never rehydrated). An atomic behind an [`Arc`] so
-    /// admission surfaces that cannot take the async driver lock (a
-    /// spawned settle task, a nested `block_on`) release it through
-    /// [`GoalDriver::pending_continuation_handle`].
-    pending_continuation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// persisted, never rehydrated).
+    pending_continuation: bool,
     /// The consecutive-no-progress continuation bookkeeping (the hot-loop
     /// killer, the 402 diagnosis's (b)): a mint consult that finds the
     /// just-settled turn produced no output counts once (keyed by the
@@ -129,7 +126,7 @@ impl GoalDriver {
             command_wait_until_ms: 0,
             relaunched_beside_a_command: None,
             completed_unhandled: false,
-            pending_continuation: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_continuation: false,
             no_progress_streak: 0,
             no_progress_backoff_until_ms: 0,
             parked_refusal_until_ms: 0,
@@ -391,38 +388,7 @@ impl GoalDriver {
     }
 
     fn set_state(&mut self, session: &mut SessionManager, next: GoalState) -> anyhow::Result<()> {
-        let now = now_millis();
-        let normalized = normalize_goal_state(GoalState {
-            updated_at: Some(now),
-            ..next
-        });
-        // The creation-based timer: every durable row carries the goal's
-        // age at the write — `time_used_seconds` recomputes from
-        // `created_at` (never accumulates), so a rehydrated session serves
-        // the same contract the live read does.
-        let normalized = match normalized.created_at {
-            Some(created_at) => GoalState {
-                time_used_seconds: creation_elapsed_seconds(Some(created_at), now),
-                ..normalized
-            },
-            None => normalized,
-        };
-        let value = serde_json::to_value(&normalized)?;
-        session.append_custom_entry(GOAL_STATE_CUSTOM_TYPE, Some(value))?;
-        session.flush_now()?;
-        // A goal leaving the active state drops its pending mint with the
-        // queued contexts (TS `_clearQueuedGoalContexts` at the pause/
-        // complete/clear state changes): a continuation owed to a dead
-        // goal never wedges the next one's mint. Nor does one still owed
-        // behind a command.
-        if normalized.status != GoalStatus::Active {
-            self.continuation_consumed();
-            self.owed_continuation = false;
-            self.command_wait_until_ms = 0;
-            self.relaunched_beside_a_command = None;
-        }
-        self.state = normalized;
-        Ok(())
+        self.set_state_mut(session, |state| *state = next)
     }
 
     /// The in-place form of [`GoalDriver::set_state`] for the per-turn scalar
@@ -449,20 +415,29 @@ impl GoalDriver {
         // age at the write — `time_used_seconds` recomputes from
         // `created_at` (never accumulates), so a rehydrated session serves
         // the same contract the live read does.
-        if let Some(created_at) = self.state.created_at {
-            self.state.time_used_seconds = creation_elapsed_seconds(Some(created_at), now);
-        }
-        let value = serde_json::to_value(&self.state)?;
+        let normalized = match self.state.created_at {
+            Some(created_at) => GoalState {
+                time_used_seconds: creation_elapsed_seconds(Some(created_at), now),
+                ..self.state.clone()
+            },
+            None => self.state.clone(),
+        };
+        let normalized = normalize_goal_state(normalized);
+        let value = serde_json::to_value(&normalized)?;
         session.append_custom_entry(GOAL_STATE_CUSTOM_TYPE, Some(value))?;
         session.flush_now()?;
-        // Same queued-context drop as `set_state`: a goal leaving the active
-        // state drops its pending mint and its command deferral.
-        if self.state.status != GoalStatus::Active {
+        // A goal leaving the active state drops its pending mint with the
+        // queued contexts (TS `_clearQueuedGoalContexts` at the pause/
+        // complete/clear state changes): a continuation owed to a dead
+        // goal never wedges the next one's mint. Nor does one still owed
+        // behind a command.
+        if normalized.status != GoalStatus::Active {
             self.continuation_consumed();
             self.owed_continuation = false;
             self.command_wait_until_ms = 0;
             self.relaunched_beside_a_command = None;
         }
+        self.state = normalized;
         Ok(())
     }
 
@@ -1008,8 +983,7 @@ impl GoalDriver {
     /// boundary may mint again. TS clears `_goalContinuationAwaitsRlmWork`
     /// at the same point (`_admitSessionInput`'s follow-up admission).
     pub fn continuation_consumed(&mut self) {
-        self.pending_continuation
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.pending_continuation = false;
     }
 
     /// Whether a minted continuation is still waiting for its surface's
@@ -1017,24 +991,12 @@ impl GoalDriver {
     #[must_use]
     pub fn pending_continuation(&self) -> bool {
         self.pending_continuation
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The pending guard's lock-free handle: admission surfaces that
-    /// cannot take the async driver lock (a spawned settle task, a nested
-    /// `block_on`, the worker's abort-cancel) release the guard through
-    /// it (`store(false)`) — the driver's own mint sites still read and
-    /// set it under the driver lock.
-    #[must_use]
-    pub fn pending_continuation_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::clone(&self.pending_continuation)
     }
 
     /// Arm the pending guard: one minted continuation is owed to the
     /// calling surface until it admits the turn.
     fn mark_continuation_pending(&mut self) {
-        self.pending_continuation
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.pending_continuation = true;
     }
 
     /// Roll back one just-minted continuation (TS `_getContinuationMessages`

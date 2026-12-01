@@ -187,16 +187,20 @@ fn validate_http_url(server: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct ParsedUrl {
-    scheme: String,
-    username: String,
-    password: Option<String>,
+pub(super) struct ParsedUrl {
+    pub scheme: String,
+    pub username: String,
+    pub password: Option<String>,
+    /// Everything after `scheme:` — the authority/path the caller classifies
+    /// with its own host rules (`settings::url_host`).
+    pub rest: String,
 }
 
-/// Minimal URL split for the admission checks: scheme, credentials, rest.
-/// Handles exactly what the TS checks read — `url.protocol`,
-/// `url.username`, and `url.password`.
-fn parse_url(url: &str) -> Option<ParsedUrl> {
+/// Minimal URL split for the admission checks (no `url` crate): scheme,
+/// credentials, and the raw rest. Shared by the ACP `mcpServers` validator
+/// and the settings-file validator, which read the pieces they need —
+/// `url.protocol`/`username`/`password` here, the scheme and host there.
+pub(super) fn parse_url(url: &str) -> Option<ParsedUrl> {
     let (scheme, rest) = url.split_once(':')?;
     if scheme.is_empty()
         || !scheme
@@ -213,6 +217,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
         scheme: scheme.to_lowercase(),
         username: username.to_string(),
         password: (!password.is_empty()).then(|| password.to_string()),
+        rest: rest.to_string(),
     })
 }
 

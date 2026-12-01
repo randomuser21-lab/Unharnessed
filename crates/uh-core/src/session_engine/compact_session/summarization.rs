@@ -91,9 +91,14 @@ pub fn estimate_summary_request_tokens(
     custom_instructions: Option<&str>,
     reserve_tokens: u64,
 ) -> u64 {
-    // The history slice runs for every compaction except a split turn
-    // whose kept cut leaves no history ("No prior history." is a literal
-    // stand-in, no wire call).
+    // Reflects prod exactly: the same `build_summarization_request` /
+    // `build_turn_prefix_request` builders and the same
+    // `required_summary_request_tokens` the production path
+    // (`super::compact_session`) issues, so the measured window is the real
+    // one. The history-call guard below is kept in lockstep with
+    // `compact_session`'s `issues_history_call` (same three-term formula): a
+    // split turn whose kept cut leaves no history issues no history request
+    // ("No prior history." is a literal stand-in, no wire call).
     let issues_history_call = !history.is_empty() || !is_split_turn || turn_prefix.is_empty();
     let history_request = issues_history_call.then(|| {
         super::compaction_exec::build_summarization_request(

@@ -3,12 +3,20 @@
 
 use super::{GitContext, Path};
 
+/// Common argument vector for both probe twins: the quiet lock flag followed
+/// by the subcommand, so the sync and async constructors share one definition.
+fn git_probe_args<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--no-optional-locks");
+    full.extend_from_slice(args);
+    full
+}
+
 /// One quiet git probe: `--no-optional-locks`, stdio ignore/pipe/ignore,
 /// `None` on any failure or empty output (TS `runGit` in utils/git.ts).
 fn run_git_probe(cwd: &Path, args: &[&str]) -> Option<String> {
     std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .args(args)
+        .args(git_probe_args(args))
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -26,8 +34,7 @@ fn run_git_probe(cwd: &Path, args: &[&str]) -> Option<String> {
 /// run concurrently.
 async fn run_git_probe_async(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = tokio::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .args(args)
+        .args(git_probe_args(args))
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

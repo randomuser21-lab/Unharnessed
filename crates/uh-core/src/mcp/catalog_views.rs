@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use super::catalog_schema::{AuthStrategy, McpSetupField, SetupFieldKind, SetupStatus};
-use super::connection_store::{McpConnectionRecord, McpConnectionStatus as RecordStatus};
+use super::connection_store::{McpConnectionRecord, McpRecordStatus as RecordStatus};
 use super::service_catalog::{DescriptorTransport, McpServiceDescriptor};
 use super::McpServerConfig;
 use crate::auth::types::AuthCredential;

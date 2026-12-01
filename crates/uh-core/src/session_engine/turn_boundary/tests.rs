@@ -43,12 +43,10 @@ async fn model_info_reports_the_bound_model() {
     assert_eq!(response["provider"], "faux");
     assert_eq!(response["input"], json!(["text"]));
     // A bound runtime stays authoritative.
-    requests.bind(TurnBoundaryRuntime {
-        model_info: ModelInfo {
-            id: "other-1".to_string(),
-            provider: "other".to_string(),
-            input: Vec::new(),
-        },
+    requests.bind(ModelInfo {
+        id: "other-1".to_string(),
+        provider: "other".to_string(),
+        input: Vec::new(),
     });
     let response = handler(&handlers, "model.info")(payload(json!({})))
         .await

@@ -187,7 +187,7 @@ impl KernelExecutor for KernelManagerExecutor {
     fn execute(
         &self,
         code: &str,
-        options: KernelExecuteOptions<'_>,
+        options: KernelExecuteOptions,
     ) -> Pin<
         Box<
             dyn Future<Output = Result<crate::tools::ipython::ExecuteResult, KernelExecError>>

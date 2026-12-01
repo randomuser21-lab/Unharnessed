@@ -156,27 +156,30 @@ async fn post_json_rpc(
 }
 
 /// Accept both single-JSON and SSE-framed streamable responses; only the
-/// JSON payload of `data:` lines is considered.
+/// JSON payload of `data:` lines is considered. The SSE framing is decoded by
+/// the SHARED `uh-ai` decoder (`SseDecoder`), so the MCP probe and the
+/// streaming providers agree on line breaks, comments, `event:`/`id:` fields
+/// and multi-line `data:` instead of keeping a second, looser reader here.
 fn parse_rpc_response(
     content_type: &str,
     body: &[u8],
 ) -> Result<Option<serde_json::Value>, &'static str> {
-    let is_sse = content_type.contains("text/event-stream");
-    let value = if is_sse {
-        let text = std::str::from_utf8(body).map_err(|_| PROBE_ERROR_INVALID_RESPONSE)?;
-        let mut parsed = None;
-        for line in text.lines() {
-            if let Some(data) = line.strip_prefix("data:") {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
-                    parsed = Some(value);
-                }
-            }
+    if !content_type.contains("text/event-stream") {
+        return Ok(serde_json::from_slice::<serde_json::Value>(body).ok());
+    }
+    let text = std::str::from_utf8(body).map_err(|_| PROBE_ERROR_INVALID_RESPONSE)?;
+    let mut decoder = uh_ai::utils::sse::SseDecoder::new();
+    let mut parsed = None;
+    for event in decoder
+        .push_text(text)
+        .into_iter()
+        .chain(decoder.finish())
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.data.trim()) {
+            parsed = Some(value);
         }
-        parsed
-    } else {
-        serde_json::from_slice::<serde_json::Value>(body).ok()
-    };
-    Ok(value)
+    }
+    Ok(parsed)
 }
 
 /// The full handshake: initialize, the initialized notification, tools/list.

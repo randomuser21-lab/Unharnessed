@@ -490,6 +490,11 @@ pub fn loop_convert_to_llm(
 /// One loop custom row as its session wire shape, when the row matches a
 /// known session role (`custom`, `bashExecution`, `compactionSummary`). Unknown shapes read as unconvertible (TS drops
 /// them via the exhaustive-switch default).
+// ASSUMED (B.2): the custom -> session crossing goes through one JSON
+// round-trip because the two sides are distinct wire structs over the shared
+// camelCase form; a hand-written field-by-field map would be a second source
+// of truth to keep in sync with serde. The round-trip is the boundary, kept
+// deliberately (behaviour unchanged).
 pub(crate) fn custom_message_to_session(
     custom: &uh_agent::types::CustomAgentMessage,
 ) -> Option<AgentMessage> {
@@ -500,6 +505,9 @@ pub(crate) fn custom_message_to_session(
 /// One converted session row back into its loop wire shape (the shared
 /// camelCase wire form crosses the uh-core/uh-agent boundary by JSON
 /// round-trip).
+// ASSUMED (B.2): the session -> loop crossing is the twin of
+// [`custom_message_to_session`]'s round-trip, in the opposite direction; kept
+// as the boundary (behaviour unchanged).
 fn session_llm_row_to_loop(message: &AgentMessage) -> Option<uh_agent::types::Message> {
     serde_json::from_value(serde_json::to_value(message).ok()?).ok()
 }

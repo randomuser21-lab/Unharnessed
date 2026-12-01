@@ -2,7 +2,6 @@
 
 use super::{
     AbortSignal, Arc, ExecuteOptions, Inner, InternalExecuteResult, ReplKernelManager, Request,
-    RestoreResult, SnapshotResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,29 +32,6 @@ impl ReplKernelManager {
         }
     }
 
-    pub(crate) async fn capture_snapshot(
-        &self,
-        timeout: Option<u64>,
-        prune: bool,
-    ) -> Option<SnapshotResult> {
-        self.inner.capture_snapshot(timeout, prune).await
-    }
-
-    pub(crate) async fn force_capture_snapshot_checked(
-        &self,
-        path: &std::path::Path,
-        manifest_path: &std::path::Path,
-        timeout_ms: u64,
-    ) -> anyhow::Result<SnapshotResult> {
-        self.inner
-            .force_capture_snapshot(path, manifest_path, timeout_ms)
-            .await
-    }
-
-    pub(crate) async fn perform_restore(&self, protocol_repair: bool) -> Option<RestoreResult> {
-        self.inner.perform_restore(protocol_repair).await
-    }
-
     pub(crate) async fn wait_for_active_execution_to_clear_for_reuse(
         &self,
         signal: Option<&AbortSignal>,
@@ -71,24 +47,13 @@ impl ReplKernelManager {
     ) -> anyhow::Result<()> {
         self.inner.ensure_kernel_rebootstrapped(signal).await
     }
-
-    pub(crate) fn supersede_protocol_repair(&self) {
-        self.inner.supersede_protocol_repair();
-    }
 }
 
 impl Inner {
-    /// Bridge the Inner-only call sites onto the shared request plumbing:
-    /// the manager struct is a thin Arc wrapper, so this is just a view.
-    fn as_manager(self: &Arc<Self>) -> ReplKernelManager {
-        ReplKernelManager {
-            inner: Arc::clone(self),
-        }
-    }
-
     /// Type-erased entry onto the shared request plumbing: the state-op /
     /// repair paths recurse back through the queue (rebootstrap -> enqueue),
-    /// so the cycle is broken with `dyn` here, not just `Box::pin`.
+    /// so the cycle is broken with `dyn` here, not just `Box::pin`. The
+    /// manager struct is a thin Arc wrapper, so the view is built inline.
     pub(crate) fn enqueue_request(
         self: &Arc<Self>,
         request: Request,
@@ -98,7 +63,9 @@ impl Inner {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = anyhow::Result<InternalExecuteResult>> + Send>,
     > {
-        let manager = self.as_manager();
+        let manager = ReplKernelManager {
+            inner: Arc::clone(self),
+        };
         let code = code.to_string();
         Box::pin(async move {
             manager

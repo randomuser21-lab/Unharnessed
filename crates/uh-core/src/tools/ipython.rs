@@ -103,14 +103,10 @@ impl KernelExecError {
 pub type StreamFn = Option<Arc<dyn Fn(&str, &'static str) + Send + Sync>>;
 
 /// Options for one kernel execute call.
-pub struct KernelExecuteOptions<'a> {
+pub struct KernelExecuteOptions {
     pub signal: Option<AbortSignal>,
     /// Streams cell output while the cell runs.
     pub on_stream: StreamFn,
-    /// Ties the options to the kernel call's borrow scope for API
-    /// compatibility; the stream callback itself is owned so it survives
-    /// into the kernel's `'static` execute future.
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 type ExecuteCellFuture =
@@ -119,7 +115,7 @@ type ExecuteCellFuture =
 /// A running kernel able to execute code cells.
 pub trait KernelExecutor: Send + Sync {
     /// Execute one cell in the persistent kernel.
-    fn execute(&self, code: &str, options: KernelExecuteOptions<'_>) -> ExecuteCellFuture;
+    fn execute(&self, code: &str, options: KernelExecuteOptions) -> ExecuteCellFuture;
 }
 
 /// Startup progress handler (TS: `KernelBootstrapProgressHandler`).
@@ -307,11 +303,7 @@ async fn ensure_and_execute(
     manager
         .execute(
             code,
-            KernelExecuteOptions {
-                signal,
-                on_stream,
-                _marker: std::marker::PhantomData,
-            },
+            KernelExecuteOptions { signal, on_stream },
         )
         .await
 }
@@ -561,14 +553,40 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
     (&text[..end], text.len() - end)
 }
 
-fn status_text(state: JobState) -> &'static str {
-    state.as_str()
-}
-
 /// Bound on the combined `wait_for` prefix prepended to a batch's result:
 /// many waited handles, each summarised up to 8 KiB, would otherwise flood
 /// the model context.
 const MAX_WAIT_FOR_PREFIX_CHARS: usize = 16 * 1024;
+
+/// Resolve the `wait_for` barrier once, pairing each handle with its outcome.
+///
+/// `wait_for` consumes handles (marks them consumed, withdraws their notices),
+/// so it must be resolved exactly once per call: resolving it inside every
+/// detached task made all but the first fail with "is consumed" and lose their
+/// result.
+async fn resolve_wait_for(
+    options: &IpythonToolOptions,
+    handles: &[String],
+    signal: Option<&AbortSignal>,
+) -> anyhow::Result<Vec<(String, JobOutcome)>> {
+    if handles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outcomes = options
+        .jobs
+        .wait_for(
+            handles,
+            signal.map(|token| KernelAbortSignal::from_token(token.clone())),
+            Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(outcomes
+        .into_iter()
+        .zip(handles.iter().cloned())
+        .map(|(outcome, handle)| (handle, outcome))
+        .collect::<Vec<(String, JobOutcome)>>())
+}
 
 /// Render the `wait_for` outcomes as a bounded prefix block.
 fn wait_for_prefix(waited: &[(String, JobOutcome)]) -> String {
@@ -577,7 +595,7 @@ fn wait_for_prefix(waited: &[(String, JobOutcome)]) -> String {
         .map(|(handle, outcome)| {
             format!(
                 "[{handle}] status={}\n{}",
-                status_text(outcome.state),
+                outcome.state.as_str(),
                 outcome.summary
             )
         })
@@ -821,29 +839,8 @@ async fn execute_isolated_batch(
     signal: Option<crate::tools::tool_definition::AbortSignal>,
     on_update: Option<OnUpdate>,
 ) -> anyhow::Result<ToolExecutionResult> {
-    // Resolve the barrier ONCE, before any child starts. `wait_for` consumes
-    // handles (marks them consumed, withdraws their notices), so resolving it
-    // in every detached task made all but the first task fail with "is
-    // consumed" and lose their result.
-    let waited = if wait_handles.is_empty() {
-        Vec::new()
-    } else {
-        options
-            .jobs
-            .wait_for(
-                &wait_handles,
-                signal
-                    .as_ref()
-                    .map(|token| KernelAbortSignal::from_token(token.clone())),
-                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?
-            .into_iter()
-            .zip(wait_handles.iter().cloned())
-            .map(|(outcome, handle)| (handle, outcome))
-            .collect::<Vec<(String, JobOutcome)>>()
-    };
+    // Resolve the barrier ONCE, before any child starts (see `resolve_wait_for`).
+    let waited = resolve_wait_for(&options, &wait_handles, signal.as_ref()).await?;
     let temp = Arc::new(
         tempfile::tempdir()
             .map_err(|error| anyhow::anyhow!("cannot create isolated cell workspace: {error}"))?,
@@ -1204,25 +1201,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
 
                 // A barrier alone still runs the single cell in the REPL.
                 if codes.len() == 1 && !background {
-                    let waited = if wait_for.is_empty() {
-                        Vec::new()
-                    } else {
-                        options
-                            .jobs
-                            .wait_for(
-                                &wait_for,
-                                signal
-                                    .as_ref()
-                                    .map(|token| KernelAbortSignal::from_token(token.clone())),
-                                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
-                            )
-                            .await
-                            .map_err(|error| anyhow::anyhow!(error))?
-                            .into_iter()
-                            .zip(wait_for)
-                            .map(|(outcome, handle)| (handle, outcome))
-                            .collect::<Vec<(String, JobOutcome)>>()
-                    };
+                    let waited = resolve_wait_for(&options, &wait_for, signal.as_ref()).await?;
                     let result = execute_ipython(&options, &codes[0], signal, on_update).await?;
                     if waited.is_empty() {
                         return Ok(result);
@@ -1255,25 +1234,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                 // kernels are only for detached background work: a lone unique
                 // cell with duplicates still writes to the parent namespace.
                 if !background {
-                    let waited = if wait_for.is_empty() {
-                        Vec::new()
-                    } else {
-                        options
-                            .jobs
-                            .wait_for(
-                                &wait_for,
-                                signal
-                                    .as_ref()
-                                    .map(|token| KernelAbortSignal::from_token(token.clone())),
-                                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
-                            )
-                            .await
-                            .map_err(|error| anyhow::anyhow!(error))?
-                            .into_iter()
-                            .zip(wait_for)
-                            .map(|(outcome, handle)| (handle, outcome))
-                            .collect::<Vec<(String, JobOutcome)>>()
-                    };
+                    let waited = resolve_wait_for(&options, &wait_for, signal.as_ref()).await?;
                     return execute_shared_concurrent_cells(
                         &options, unique, duplicates, waited, signal, on_update,
                     )

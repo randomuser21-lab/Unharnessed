@@ -16,7 +16,6 @@
 //! `get_available_models` / `set_model` / `set_thinking_level` wire
 //! commands — the rust forms of the TS `AgentConnection` seams.
 
-use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -134,8 +133,7 @@ pub fn model_value(provider: &str, model_id: &str) -> String {
 /// already trusts to reuse the rendered head. The slice is only ever
 /// replaced wholesale (a model switch, an auth change, a catalog refresh),
 /// never mutated in place, so a matching generation/len means the same
-/// rendered head — exactly the fingerprint's contract, without rebuilding
-/// the ~97 KB fingerprint string on the critical path.
+/// rendered head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RefreshKey {
     provider: String,
@@ -173,26 +171,24 @@ impl RefreshKey {
 /// auth-revoked or undiscovered current model stays selectable), so the
 /// cached head never goes stale on a model move.
 ///
-/// The cache is keyed by a fingerprint over exactly the fields the
-/// rendered options observe (model value, label name, and the `_meta`
-/// payload: context window, input kinds, price). A catalog refresh, an
-/// auth change that alters the available set, or a `models.json` edit
-/// changes the fingerprint and rebuilds; an unchanged catalog (the
+/// The cache is keyed by the models slice's identity (its buffer address
+/// and length): the catalog is only ever replaced wholesale — a catalog
+/// refresh, an auth change that alters the available set, or a
+/// `models.json` edit hands back a different slice — so a matching
+/// generation/len means the same rendered head. An unchanged catalog (the
 /// `AgentEnd` common case) reuses the head and only recomputes the small
 /// current-model / thinking-level parts.
 #[derive(Debug, Default)]
 pub(crate) struct ModelOptionsCache {
-    /// The discovered-model options' fingerprint (see
-    /// [`discovered_fingerprint`]) and the generation it was built from.
-    /// The `AgentEnd` common case hands back the same models slice, so the
-    /// cheap generation/len compare answers without rebuilding the ~97 KB
-    /// fingerprint string (the catalog is stable between refreshes); a
-    /// different slice recomputes the fingerprint and rebuilds the head.
-    fingerprint: Option<(u64, usize, String)>,
-    /// The rendered head, shared: a refresh takes an `Arc` refcount bump
-    /// and clones the ~1334 option elements once into the owned output Vec,
-    /// instead of deep-copying them twice (`make_mut` then `to_vec`).
-    options: Option<Arc<[SessionConfigSelectOption]>>,
+    /// The rendered head and the generation (the models slice's buffer
+    /// address) and length it was built from, shared: a refresh takes an
+    /// `Arc` refcount bump and clones the ~1334 option elements once into
+    /// the owned output Vec, instead of deep-copying them twice (`make_mut`
+    /// then `to_vec`). The `AgentEnd` common case hands back the same
+    /// slice, so the cheap generation/len compare reuses the head; a
+    /// different slice (the catalog is only ever replaced wholesale, never
+    /// mutated in place) rebuilds it.
+    discovered: Option<(u64, usize, Arc<[SessionConfigSelectOption]>)>,
     /// The last refresh's input key and the options it produced, shared:
     /// an unchanged turn returns the `Arc` (a refcount bump) and skips the
     /// rebuild, the deep clone and the published compare entirely.
@@ -201,27 +197,17 @@ pub(crate) struct ModelOptionsCache {
 
 impl ModelOptionsCache {
     /// The discovered-model options, recomputed only when `models`
-    /// changed since the last call (the generation/len fast path, then the
-    /// fingerprint compare).
+    /// changed since the last call (the generation/len pointer fast path).
     fn discovered(&mut self, models: &[Model]) -> Arc<[SessionConfigSelectOption]> {
         let generation = models.as_ptr() as usize as u64;
-        if let Some((seen_generation, seen_len, _)) = &self.fingerprint {
+        if let Some((seen_generation, seen_len, options)) = &self.discovered {
             if *seen_generation == generation && *seen_len == models.len() {
-                if let Some(options) = &self.options {
-                    return Arc::clone(options);
-                }
+                return Arc::clone(options);
             }
         }
-        let fingerprint = discovered_fingerprint(models);
-        let changed = self
-            .fingerprint
-            .as_ref()
-            .is_none_or(|(_, _, seen)| *seen != fingerprint);
-        if changed {
-            self.options = Some(Arc::from(discovered_model_options(models)));
-        }
-        self.fingerprint = Some((generation, models.len(), fingerprint));
-        Arc::clone(self.options.as_ref().expect("the head was just built"))
+        let options: Arc<[SessionConfigSelectOption]> = Arc::from(discovered_model_options(models));
+        self.discovered = Some((generation, models.len(), Arc::clone(&options)));
+        options
     }
 
     /// The options the last refresh published, when `key` matches the
@@ -240,32 +226,6 @@ impl ModelOptionsCache {
     pub(crate) fn record(&mut self, key: RefreshKey, options: Arc<[SessionConfigOption]>) {
         self.published = Some((key, options));
     }
-}
-
-/// The discovered models' rendered-option fingerprint: every field the
-/// rendered options read, in discovery order, with unit separators that
-/// cannot appear in a model field. A change here is exactly a change to
-/// the rendered head (or its order), so the compare is both necessary
-/// and sufficient.
-fn discovered_fingerprint(models: &[Model]) -> String {
-    let mut fingerprint = String::with_capacity(models.len() * 48);
-    for model in models {
-        fingerprint.push_str(&model.provider);
-        fingerprint.push('\u{1f}');
-        fingerprint.push_str(&model.id);
-        fingerprint.push('\u{1f}');
-        fingerprint.push_str(&model.name);
-        fingerprint.push('\u{1f}');
-        fingerprint.push_str(&model.context_window.to_string());
-        fingerprint.push('\u{1f}');
-        for input in &model.input {
-            let _ = write!(fingerprint, "{input:?},");
-        }
-        fingerprint.push('\u{1f}');
-        fingerprint.push_str(&model.cost.input.0.to_string());
-        fingerprint.push('\u{1e}');
-    }
-    fingerprint
 }
 
 /// The discovered models rendered as `model` select options in discovery

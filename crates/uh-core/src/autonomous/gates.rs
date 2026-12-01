@@ -81,23 +81,17 @@ pub struct ChildProcessResult {
     pub output_truncated: bool,
 }
 
-/// Decide whether an assistant turn should be followed by a continuation:
-/// gates first (a pass stops the run), then the budget limits.
+/// Decide whether an active, settled assistant turn should be followed by a
+/// continuation: gates first (a pass stops the run), then the budget limits.
+///
+/// The caller (the [`AutonomousDriver`](super::AutonomousDriver)) is the one
+/// place that checks whether autonomous mode applies at all (enabled, and a
+/// settled non-error/non-aborted turn); this function assumes it does and
+/// only weighs gates and limits.
 pub async fn should_autonomously_continue(
     state: &mut AutonomousRuntimeState,
-    stop_reason: Option<uh_types::ai::StopReason>,
     gates: &dyn GateCommandRunner,
 ) -> AutonomousDecision {
-    use uh_types::ai::StopReason;
-    if !state.enabled
-        || stop_reason == Some(StopReason::Error)
-        || stop_reason == Some(StopReason::Aborted)
-    {
-        return AutonomousDecision {
-            should_continue: false,
-            reason: AutonomousDecisionReason::NotNeeded,
-        };
-    }
     let gate_result = refresh_autonomous_quality_gates(state, gates).await;
     let limit_reason = super::autonomous_limit_reason(state, now_millis());
     match gate_result {
@@ -138,7 +132,7 @@ async fn refresh_autonomous_quality_gates(
     state: &mut AutonomousRuntimeState,
     gates: &dyn GateCommandRunner,
 ) -> Option<AutonomousGateResult> {
-    if !state.enabled || state.gates.commands.is_empty() {
+    if state.gates.commands.is_empty() {
         return None;
     }
     Some(run_autonomous_quality_gates(state, gates).await)
@@ -540,7 +534,6 @@ mod tests {
         create_autonomous_runtime_state, AgentAutonomousConfig, AgentAutonomousGateConfig,
         AutonomousDecisionReason,
     };
-    use uh_types::ai::StopReason;
 
     fn config(enabled: bool) -> AgentAutonomousConfig {
         AgentAutonomousConfig {
@@ -592,26 +585,17 @@ mod tests {
 
     #[tokio::test]
     async fn decisions_without_gates() {
+        // The enabled / error / aborted guard lives in the driver (the one
+        // place that decides whether autonomous mode applies); here the turn
+        // is active and settled, so no gates means missing terminal evidence.
         let mut state = create_autonomous_runtime_state(Some(&config(true)), None);
         let decision =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &ok_gates()).await;
+            should_autonomously_continue(&mut state, &ok_gates()).await;
         assert!(decision.should_continue);
         assert_eq!(
             decision.reason,
             AutonomousDecisionReason::MissingTerminalEvidence
         );
-        // Error and aborted turns never continue.
-        let stopped =
-            should_autonomously_continue(&mut state, Some(StopReason::Error), &ok_gates()).await;
-        assert!(!stopped.should_continue);
-        let aborted =
-            should_autonomously_continue(&mut state, Some(StopReason::Aborted), &ok_gates()).await;
-        assert!(!aborted.should_continue);
-        // Disabled state never continues.
-        state.enabled = false;
-        let disabled =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &ok_gates()).await;
-        assert!(!disabled.should_continue);
     }
 
     #[tokio::test]
@@ -630,7 +614,7 @@ mod tests {
         );
         // Failing gate -> continue with gate_failed.
         let failed =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &failing_gates())
+            should_autonomously_continue(&mut state, &failing_gates())
                 .await;
         assert!(failed.should_continue);
         assert_eq!(failed.reason, AutonomousDecisionReason::GateFailed);
@@ -641,19 +625,19 @@ mod tests {
         assert_eq!(failure.output, "boom");
         // Passing gate -> stop with not_needed.
         let passed =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &ok_gates()).await;
+            should_autonomously_continue(&mut state, &ok_gates()).await;
         assert!(!passed.should_continue);
         assert_eq!(passed.reason, AutonomousDecisionReason::NotNeeded);
         // The pass reset the retry counter, so this failure starts a fresh
         // retry window.
         let failed_again =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &failing_gates())
+            should_autonomously_continue(&mut state, &failing_gates())
                 .await;
         assert!(failed_again.should_continue);
         assert_eq!(failed_again.reason, AutonomousDecisionReason::GateFailed);
         // Without a pass in between, the next failure exhausts the window.
         let exhausted =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &failing_gates())
+            should_autonomously_continue(&mut state, &failing_gates())
                 .await;
         assert!(!exhausted.should_continue);
         assert_eq!(exhausted.reason, AutonomousDecisionReason::LimitReached);
@@ -677,12 +661,12 @@ mod tests {
         // next consult must not re-run the gate.
         let runner = failing_gates();
         let failed =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &runner).await;
+            should_autonomously_continue(&mut state, &runner).await;
         assert!(failed.should_continue);
         assert_eq!(state.last_gate_failure.as_ref().unwrap().attempt, 1);
         let mut runner = failing_gates();
         runner.snapshots = vec![state.last_gate_failure_snapshot.clone()];
-        let held = should_autonomously_continue(&mut state, Some(StopReason::Stop), &runner).await;
+        let held = should_autonomously_continue(&mut state, &runner).await;
         assert!(held.should_continue);
         let failure = state.last_gate_failure.as_ref().unwrap();
         assert_eq!(failure.attempt, 2);
@@ -695,7 +679,7 @@ mod tests {
             .starts_with("The autonomous gate was not rerun"));
         // Past the retry window the held failure exhausts the run.
         let exhausted =
-            should_autonomously_continue(&mut state, Some(StopReason::Stop), &runner).await;
+            should_autonomously_continue(&mut state, &runner).await;
         assert!(!exhausted.should_continue);
         assert_eq!(exhausted.reason, AutonomousDecisionReason::LimitReached);
     }

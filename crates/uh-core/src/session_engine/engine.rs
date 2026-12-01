@@ -786,7 +786,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     }
 
     // Bind the model facts `model.info` reports.
-    turn_boundary.bind(super::turn_boundary::TurnBoundaryRuntime { model_info });
+    turn_boundary.bind(model_info);
 
     let goal_driver = wiring.runtime.goal_driver().clone();
     if let Some(max) = goal_max_continuations {

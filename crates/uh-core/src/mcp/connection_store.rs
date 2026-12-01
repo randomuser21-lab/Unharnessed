@@ -31,7 +31,7 @@ pub struct McpConnectionRecord {
     /// Endpoint the record's verification ran against (the pin).
     pub endpoint: String,
     pub label: String,
-    pub status: McpConnectionStatus,
+    pub status: McpRecordStatus,
     pub created_at: u64,
     pub updated_at: u64,
     /// Epoch ms of the last successful handshake + tools/list.
@@ -49,18 +49,18 @@ pub struct McpConnectionRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum McpConnectionStatus {
+pub enum McpRecordStatus {
     Connected,
     Pending,
     Error,
 }
 
-impl McpConnectionStatus {
+impl McpRecordStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            McpConnectionStatus::Connected => "connected",
-            McpConnectionStatus::Pending => "pending",
-            McpConnectionStatus::Error => "error",
+            McpRecordStatus::Connected => "connected",
+            McpRecordStatus::Pending => "pending",
+            McpRecordStatus::Error => "error",
         }
     }
 }
@@ -265,7 +265,7 @@ pub fn new_pending_record(
         service_id: service_id.to_string(),
         endpoint: endpoint.to_string(),
         label: label.to_string(),
-        status: McpConnectionStatus::Pending,
+        status: McpRecordStatus::Pending,
         created_at: now,
         updated_at: now,
         verified_at: None,
@@ -292,7 +292,7 @@ mod tests {
             service_id: "acme".to_string(),
             endpoint: "https://acme.example/mcp".to_string(),
             label: "Acme".to_string(),
-            status: McpConnectionStatus::Connected,
+            status: McpRecordStatus::Connected,
             created_at: 1,
             updated_at: 1,
             verified_at: Some(2),

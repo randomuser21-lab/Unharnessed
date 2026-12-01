@@ -76,6 +76,16 @@ pub struct AutonomousLimits {
     pub timeout_ms: u64,
 }
 
+/// The durable, serializable snapshot of one autonomous run: the row the
+/// `/autonomous` output and the driver's stop events publish.
+///
+/// It is a projection of the mutable [`AutonomousRuntimeState`] built by
+/// [`autonomous_status`]: every field is copied across one-for-one except
+/// the two runtime-only fields the wire row omits —
+/// `continuation_prompt` (the host's prompt text, not run telemetry) and
+/// `last_gate_failure_snapshot` (the in-memory retry-valve evidence). The
+/// remaining fields (`enabled`, the `*_used` counters, `started_at`,
+/// `limits`, `gates`, `gate_attempts`, `last_gate_failure`) map directly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAutonomousStatus {

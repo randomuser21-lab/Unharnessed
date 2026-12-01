@@ -865,7 +865,7 @@ impl ReplKernelManager {
     /// `None` when the kernel isn\'t running or no snapshot target was
     /// configured. Never fails on kernel errors; they land in diagnostics.
     pub async fn snapshot_state(&self) -> Option<SnapshotResult> {
-        self.capture_snapshot(None, false).await
+        self.inner.capture_snapshot(None, false).await
     }
 
     /// Strict snapshot to explicit paths for isolated child kernels.
@@ -883,13 +883,15 @@ impl ReplKernelManager {
         manifest_path: &std::path::Path,
         timeout_ms: u64,
     ) -> anyhow::Result<SnapshotResult> {
-        self.force_capture_snapshot_checked(path, manifest_path, timeout_ms)
+        self.inner
+            .force_capture_snapshot(path, manifest_path, timeout_ms)
             .await
     }
 
     /// Persist the namespace, then remove variables above the per-variable cap.
     pub async fn prune_oversized_variables(&self) -> Option<SnapshotResult> {
-        self.capture_snapshot(Some(SNAPSHOT_EXECUTION_TIMEOUT_MS), true)
+        self.inner
+            .capture_snapshot(Some(SNAPSHOT_EXECUTION_TIMEOUT_MS), true)
             .await
     }
 
@@ -897,7 +899,7 @@ impl ReplKernelManager {
     /// after `start()` and before the runtime bootstrap, which then refreshes
     /// live handles (rlm, skills) over anything restored.
     pub async fn restore_state(&self) -> Option<RestoreResult> {
-        self.perform_restore(false).await
+        self.inner.perform_restore(false).await
     }
 
     /// Arm the one-shot post-restore snapshot skip: the debounced auto-snapshot
@@ -977,7 +979,7 @@ impl ReplKernelManager {
             slot
         };
         lock(&self.inner.guarded).teardown_in_flight += 1;
-        self.supersede_protocol_repair();
+        self.inner.supersede_protocol_repair();
         let inner = self.inner.clone();
         let result = tokio::spawn(async move {
             let performed = inner.perform_shutdown(opts).await;
@@ -995,7 +997,7 @@ impl ReplKernelManager {
     }
 
     pub fn kill(&self) {
-        self.supersede_protocol_repair();
+        self.inner.supersede_protocol_repair();
         {
             let mut g = lock(&self.inner.guarded);
             g.state = KernelState::Shutdown;

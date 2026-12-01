@@ -6,6 +6,8 @@
 //! or rebinding SSRF enforcement — request-time network policy stays with the
 //! host/runtime. DNS names that resolve to private space are out of scope.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 /// True when the host is a literal private, loopback, link-local or
 /// unspecified address (structural check only).
 pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
@@ -16,122 +18,32 @@ pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
     if bare == "localhost" || bare.ends_with(".localhost") {
         return true;
     }
-    if let Some(parsed) = parse_ipv4(&bare) {
-        let parts = match parsed {
-            ParsedIpv4::Refused => return true,
-            ParsedIpv4::Quad(quad) => quad,
-        };
-        let [a, b, _, _] = parts;
-        return a == 127
+    if let Ok(v4) = bare.parse::<Ipv4Addr>() {
+        let [a, b, _, _] = v4.octets();
+        return v4.is_loopback()
+            || v4.is_unspecified()
             || a == 10
-            || a == 0
             || (a == 172 && (16..=31).contains(&b))
             || (a == 192 && b == 168)
             || (a == 169 && b == 254);
     }
-    if bare.contains(':') {
-        match expand_ipv6(&bare) {
-            None => return true,
-            Some(words) => {
-                if words.iter().all(|word| word == &0) {
-                    return true;
-                }
-                if words[..7].iter().all(|word| word == &0) && words[7] == 1 {
-                    return true;
-                }
-                if words[..6].iter().all(|word| word == &0) && words[5] == 0xffff {
-                    let v4 = [
-                        words[6] >> 8,
-                        words[6] & 0xff,
-                        words[7] >> 8,
-                        words[7] & 0xff,
-                    ];
-                    return is_literal_private_or_loopback_host(&format!(
-                        "{}.{}.{}.{}",
-                        v4[0], v4[1], v4[2], v4[3]
-                    ));
-                }
-                if (words[0] & 0xffc0) == 0xfe80 {
-                    return true;
-                }
-                // IPv6 unique-local fc00::/7.
-                if (words[0] & 0xfe00) == 0xfc00 {
-                    return true;
-                }
-            }
+    if let Ok(v6) = bare.parse::<Ipv6Addr>() {
+        if v6.is_loopback() || v6.is_unspecified() {
+            return true;
         }
+        // IPv4-mapped (::ffff:0:0/96): the embedded v4 decides.
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return is_literal_private_or_loopback_host(&v4.to_string());
+        }
+        let segments = v6.segments();
+        // fe80::/10, link-local (the std predicate covers only /64).
+        if (segments[0] & 0xffc0) == 0xfe80 {
+            return true;
+        }
+        // IPv6 unique-local fc00::/7.
+        return (segments[0] & 0xfe00) == 0xfc00;
     }
     false
-}
-
-/// A dotted-quad IPv4 literal: `Ok` for a canonical quad, `Refused` for a
-/// malformed or out-of-range quad (refused like TS), `None` when the host is
-/// not quad-shaped at all.
-enum ParsedIpv4 {
-    Quad([u8; 4]),
-    Refused,
-}
-
-fn parse_ipv4(host: &str) -> Option<ParsedIpv4> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let mut octets = [0u8; 4];
-    for (index, part) in parts.iter().enumerate() {
-        let value: u32 = part.parse().ok()?;
-        if value > 255 {
-            // Out-of-range quad: refuse (matching TS Number.isInteger/<=255).
-            return Some(ParsedIpv4::Refused);
-        }
-        octets[index] = value as u8;
-    }
-    Some(ParsedIpv4::Quad(octets))
-}
-
-/// Expand an IPv6 address into eight numeric 16-bit words; `None` when
-/// malformed (the caller refuses malformed addresses).
-fn expand_ipv6(address: &str) -> Option<[u16; 8]> {
-    let (head, tail) = match address.split_once("::") {
-        Some((head, tail)) => (head, Some(tail)),
-        None => (address, None),
-    };
-    let head_parts: Vec<&str> = if head.is_empty() {
-        Vec::new()
-    } else {
-        head.split(':').collect()
-    };
-    let tail_parts: Vec<&str> = match tail {
-        None | Some("") => Vec::new(),
-        Some(tail) => tail.split(':').collect(),
-    };
-    let total = head_parts.len() + tail_parts.len();
-    let mut words = [0u16; 8];
-    let fill = if tail.is_none() {
-        // No "::": all eight groups must be present and non-empty.
-        if total != 8 || head_parts.iter().any(|part| part.is_empty()) {
-            return None;
-        }
-        0
-    } else if total > 7 {
-        return None;
-    } else {
-        8 - total
-    };
-    for (index, part) in head_parts.iter().enumerate() {
-        words[index] = parse_ipv6_word(part)?;
-    }
-    for index in 0..fill {
-        words[head_parts.len() + index] = 0;
-    }
-    for (index, part) in tail_parts.iter().enumerate() {
-        words[head_parts.len() + fill + index] = parse_ipv6_word(part)?;
-    }
-    Some(words)
-}
-
-fn parse_ipv6_word(part: &str) -> Option<u16> {
-    u16::from_str_radix(if part.is_empty() { "0" } else { part }, 16).ok()
 }
 
 #[cfg(test)]

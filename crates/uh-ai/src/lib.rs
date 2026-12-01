@@ -42,6 +42,7 @@ pub mod utils {
     pub use crate::utils_inner::diagnostics;
     pub use crate::utils_inner::json_parse;
     pub use crate::utils_inner::overflow;
+    pub use crate::utils_inner::sse;
     pub use crate::utils_inner::stream_failure;
 }
 mod utils_inner;

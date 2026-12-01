@@ -7,6 +7,12 @@
 //! so a redirected request must fail instead of silently following).
 
 use anyhow::{Context, Result};
+#[cfg(test)]
+use anyhow::anyhow;
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::Mutex;
 
 /// One OAuth HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +150,93 @@ fn method_label(method: OAuthHttpMethod) -> &'static str {
     match method {
         OAuthHttpMethod::Get => "GET",
         OAuthHttpMethod::Post => "POST",
+    }
+}
+
+/// A scripted transport for the OAuth flow tests: exact url -> response;
+/// unknown urls fail (the TS suite throws on unexpected fetches). Shared by the
+/// `oauth` and `login` test modules so both script the same way.
+#[cfg(test)]
+pub(crate) struct ScriptedHttp {
+    responses: HashMap<String, OAuthHttpResponse>,
+    /// Every request seen, in order: (url, body).
+    seen: Mutex<Vec<(String, Option<String>)>>,
+}
+
+#[cfg(test)]
+impl ScriptedHttp {
+    /// Script `url -> (status, body)` responses with a JSON content type.
+    pub(crate) fn new(responses: Vec<(&str, u16, &str)>) -> Self {
+        let responses = responses
+            .into_iter()
+            .map(|(url, status, body)| {
+                (
+                    url.to_string(),
+                    OAuthHttpResponse {
+                        status,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "application/json".to_string(),
+                        )],
+                        body: body.to_string(),
+                    },
+                )
+            })
+            .collect();
+        ScriptedHttp {
+            responses,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Script `url -> (status, optional WWW-Authenticate, body)`.
+    pub(crate) fn with_header(responses: Vec<(&str, u16, Option<&str>, &str)>) -> Self {
+        let responses = responses
+            .into_iter()
+            .map(|(url, status, header, body)| {
+                let mut headers =
+                    vec![("content-type".to_string(), "application/json".to_string())];
+                if let Some(header) = header {
+                    headers.push(("www-authenticate".to_string(), header.to_string()));
+                }
+                (
+                    url.to_string(),
+                    OAuthHttpResponse {
+                        status,
+                        headers,
+                        body: body.to_string(),
+                    },
+                )
+            })
+            .collect();
+        ScriptedHttp {
+            responses,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The requests issued so far, in order.
+    pub(crate) fn seen(&self) -> Vec<(String, Option<String>)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl OAuthHttp for ScriptedHttp {
+    fn request(
+        &self,
+        request: OAuthHttpRequest,
+    ) -> futures::future::BoxFuture<'_, Result<OAuthHttpResponse>> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.url.clone(), request.body.clone()));
+            self.responses
+                .get(&request.url)
+                .cloned()
+                .ok_or_else(|| anyhow!("unexpected request: {}", request.url))
+        })
     }
 }
 
