@@ -16,6 +16,7 @@ use crate::todos::TodoDriver;
 use super::goal_driver::GoalDriver;
 use super::host_requests::handle_goal_host_request;
 use super::ledger_host_requests::handle_ledger_host_request;
+use super::compact_session::context_store::handle_context_host_request;
 use super::todo_host_requests::handle_todo_host_request;
 
 /// The host-side purge of queued goal-context turns (TS
@@ -152,6 +153,30 @@ impl SessionRuntime {
                             &mut todo,
                             &goal,
                             &mut session,
+                        )?;
+                        host_ok(&response)
+                    })
+                }),
+            );
+        }
+        // Reversible context editing: the side store is disk-backed under the
+        // session directory, so one session lock per request is enough.
+        for request_type in [
+            "context.compress",
+            "context.decompress",
+            "context.search",
+        ] {
+            let session = session.clone();
+            handlers.register(
+                request_type,
+                host_handler(move |payload| {
+                    let session = session.clone();
+                    Box::pin(async move {
+                        let session = session.lock().await;
+                        let response = handle_context_host_request(
+                            request_type,
+                            &payload.data,
+                            &session,
                         )?;
                         host_ok(&response)
                     })
