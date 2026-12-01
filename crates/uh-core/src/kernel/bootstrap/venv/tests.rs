@@ -711,7 +711,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     for (source, target_dir) in [(&real_rlm, &rlm), (&real_dill, &dill)] {
         std::fs::create_dir_all(target_dir).unwrap();
         let mut files = Vec::new();
-        collect_python_files(source, &mut files).unwrap();
+        collect_runtime_files(source, &mut files).unwrap();
         for file in &files {
             let target = target_dir.join(file.strip_prefix(source).unwrap());
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -779,7 +779,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     );
 
     let mut files = Vec::new();
-    collect_python_files(&real_rlm, &mut files).unwrap();
+    collect_runtime_files(&real_rlm, &mut files).unwrap();
     for file in &files {
         let target = rlm.join(file.strip_prefix(&real_rlm).unwrap());
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -811,7 +811,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     // The counts above stay the pre-extension sequence the #2857
     // record carries; the extension below is labeled as such.
     let mut files = Vec::new();
-    collect_python_files(&real_dill, &mut files).unwrap();
+    collect_runtime_files(&real_dill, &mut files).unwrap();
     for file in &files {
         let target = dill.join(file.strip_prefix(&real_dill).unwrap());
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();

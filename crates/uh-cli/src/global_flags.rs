@@ -56,15 +56,6 @@ const GLOBAL_BOOLEAN_FLAGS: [&str; 12] = [
     "--offline",
 ];
 
-/// Commands that parse their own argv strictly and therefore cannot tolerate
-/// global flags being rotated behind them. `mcp` validates every token
-/// (`require_count` / `parse_mcp_add_args`), so a moved `--offline` or
-/// `--model X` becomes an unknown option. Leading global flags for these
-/// commands are consumed instead of rotated: they are either already applied
-/// process-wide (`--offline` sets the env flag before routing) or irrelevant
-/// to a management command that never reaches `parse_args`.
-const STRICT_ARGV_COMMANDS: [&str; 1] = ["mcp"];
-
 /// True when parseArgs consumes the token after `args[index]` as part of the
 /// flag at `args[index]`, mirroring `consumesFollowingToken` in global-flags.ts.
 fn consumes_following_token(args: &[String], index: usize) -> bool {
@@ -178,7 +169,11 @@ pub fn rotate_global_flags_before_command(
     // Strict-argv commands must not receive the leading global flags at all:
     // consume them rather than rotating them after the subcommand. Everything
     // from the command onward (its own options and any `--`) is left intact.
-    if STRICT_ARGV_COMMANDS.contains(&positional.value.as_str()) {
+    // `mcp` parses its own argv strictly (`require_count` /
+    // `parse_mcp_add_args`), so a rotated `--offline` or `--model X` becomes
+    // an unknown option: consume the leading global flags instead of rotating
+    // them after the subcommand.
+    if positional.value == "mcp" {
         let mut consumed = vec![positional.value];
         consumed.extend_from_slice(&args[positional.index + 1..]);
         return consumed;

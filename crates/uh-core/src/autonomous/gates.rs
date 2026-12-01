@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     now_millis, AgentAutonomousGateFailure, AutonomousDecision, AutonomousDecisionReason,
-    AutonomousGateResult, AutonomousLimitReason, AutonomousRuntimeState, GitWorktreeSnapshot,
+    AutonomousGateResult, AutonomousRuntimeState, GitWorktreeSnapshot,
 };
 
 /// Output cap for gate results surfaced in continuation text.
@@ -99,7 +99,7 @@ pub async fn should_autonomously_continue(
         };
     }
     let gate_result = refresh_autonomous_quality_gates(state, gates).await;
-    let limit_reason = autonomous_limit_reason_now(state);
+    let limit_reason = super::autonomous_limit_reason(state, now_millis());
     match gate_result {
         Some(AutonomousGateResult::Passed) => AutonomousDecision {
             should_continue: false,
@@ -131,10 +131,6 @@ pub async fn should_autonomously_continue(
             reason: AutonomousDecisionReason::MissingTerminalEvidence,
         },
     }
-}
-
-fn autonomous_limit_reason_now(state: &AutonomousRuntimeState) -> Option<AutonomousLimitReason> {
-    super::autonomous_limit_reason(state, now_millis())
 }
 
 /// Run the configured gates when enabled; `None` when no gates apply.

@@ -80,12 +80,6 @@ pub struct SessionCommandExecution {
     pub error: Option<String>,
 }
 
-impl SessionCommandExecution {
-    fn push_message(&mut self, message: CustomMessage) {
-        self.messages.push(message);
-    }
-}
-
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -173,7 +167,7 @@ pub async fn execute_session_command(
     // command BEFORE the queue runs it, so the command's own work (the
     // compaction branch) sees the echo row in the session branch.
     let echo = session_command_echo_row(command);
-    execution.push_message(echo.clone());
+    execution.messages.push(echo.clone());
     if let Err(error) = persist_rows(engine, std::iter::once(&echo)).await {
         execution.error = Some(error);
         return execution;
@@ -185,7 +179,7 @@ pub async fn execute_session_command(
         other => Err(format!("Unknown session command: {other}")),
     };
     if let Err(message) = result {
-        execution.push_message(slash_command_result(
+        execution.messages.push(slash_command_result(
             command,
             format!("Command failed: {message}"),
             false,
@@ -315,7 +309,7 @@ async fn execute_goal(
         } else {
             goal_status_text(driver.state())
         };
-        execution.push_message(slash_command_result(
+        execution.messages.push(slash_command_result(
             command,
             status_text,
             true,
@@ -348,7 +342,7 @@ fn execute_autonomous(
         AutonomousCommand::Off => set_autonomous_enabled(params.autonomous, false),
     }
     let status = autonomous_status(params.autonomous);
-    execution.push_message(CustomMessage {
+    execution.messages.push(CustomMessage {
         custom_type: AUTONOMOUS_STATUS_CUSTOM_TYPE.to_string(),
         content: uh_types::ai::UserContent::Text(format_autonomous_status(&status)),
         display: true,

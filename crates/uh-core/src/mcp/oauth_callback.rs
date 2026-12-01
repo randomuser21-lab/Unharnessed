@@ -184,9 +184,17 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
         return;
     }
     let query = target.split_once('?').map_or("", |(_, query)| query);
-    let code = query_param(query, "code");
-    let state = query_param(query, "state");
-    let error = query_param(query, "error");
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "code" if code.is_none() => code = Some(value.into_owned()),
+            "state" if state.is_none() => state = Some(value.into_owned()),
+            "error" if error.is_none() => error = Some(value.into_owned()),
+            _ => {}
+        }
+    }
     if let Some(error) = error {
         shared.settle(None).await;
         let _ = write_response(
@@ -260,43 +268,6 @@ async fn write_response(
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
     stream.flush().await
-}
-
-/// One decoded query parameter (`+` as space, percent-decoded).
-fn query_param(query: &str, name: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(&key.replace('+', " ")) == name {
-            return Some(percent_decode(&value.replace('+', " ")));
-        }
-    }
-    None
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            // Decode the two bytes after `%` as bytes — slicing the UTF-8
-            // string there could split a multi-byte character and panic,
-            // so malformed escapes fall through to the literal byte.
-            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    out.push(byte);
-                    index += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 fn escape_html(value: &str) -> String {
@@ -503,25 +474,4 @@ mod tests {
         assert!(server.wait_for_code().await.is_none());
     }
 
-    #[test]
-    fn percent_decoding_never_splits_a_multibyte_character() {
-        // A `%` followed by a multi-byte character used to slice the UTF-8
-        // string at `index+1..index+3`, splitting a character and panicking
-        // the handler task (the connection dropped, no settle happened).
-        assert_eq!(percent_decode("%\u{20ac}"), "%\u{20ac}");
-        assert_eq!(percent_decode("code=%\u{20ac}"), "code=%\u{20ac}");
-        assert_eq!(percent_decode("%9\u{e9}"), "%9\u{e9}");
-    }
-
-    #[test]
-    fn query_and_percent_decoding() {
-        assert_eq!(percent_decode("a%20b"), "a b");
-        assert_eq!(percent_decode("bad%2"), "bad%2");
-        assert_eq!(
-            query_param("code=1&state=2", "state"),
-            Some("2".to_string())
-        );
-        assert_eq!(query_param("code=a+b", "code"), Some("a b".to_string()));
-        assert_eq!(query_param("code", "state"), None);
-    }
 }

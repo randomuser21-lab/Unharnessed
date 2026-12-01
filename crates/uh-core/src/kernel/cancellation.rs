@@ -64,21 +64,6 @@ impl AbortSignal {
         self.token.cancelled().await;
     }
 
-    /// Underlying token for composition helpers.
-    #[must_use]
-    pub fn token(&self) -> &CancellationToken {
-        &self.token
-    }
-
-    /// True when no signal was provided, or the provided one has not fired.
-    #[must_use]
-    pub fn is_active(signal: Option<&AbortSignal>) -> bool {
-        match signal {
-            None => true,
-            Some(s) => !s.is_aborted(),
-        }
-    }
-
     /// Combine several signals: the merged signal fires when any source fires.
     #[must_use]
     pub fn any(sources: Vec<Option<AbortSignal>>) -> Option<AbortSignal> {

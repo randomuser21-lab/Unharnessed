@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,13 +82,6 @@ struct ConnectionsFile {
 pub struct McpConnectionStore {
     path: PathBuf,
     records: HashMap<String, McpConnectionRecord>,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 /// Keep only structurally valid records on load: a corrupt or partial entry
@@ -267,7 +259,7 @@ pub fn new_pending_record(
     label: &str,
     endpoint: &str,
 ) -> McpConnectionRecord {
-    let now = now_ms();
+    let now = super::now_ms();
     McpConnectionRecord {
         connection_id: connection_id.to_string(),
         service_id: service_id.to_string(),

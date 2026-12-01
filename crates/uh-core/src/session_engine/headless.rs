@@ -75,11 +75,9 @@ impl HeadlessPrimary {
 
 fn stop_reason_name(reason: uh_types::ai::StopReason) -> &'static str {
     match reason {
-        uh_types::ai::StopReason::Stop => "stop",
-        uh_types::ai::StopReason::Length => "length",
-        uh_types::ai::StopReason::ToolUse => "tool_use",
         uh_types::ai::StopReason::Error => "error",
         uh_types::ai::StopReason::Aborted => "aborted",
+        _ => "error",
     }
 }
 
@@ -91,7 +89,7 @@ pub struct CompactionOutcome {
 }
 
 /// The selected terminal result: primary message plus trailing outcomes.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessTerminalResult {
     pub primary: Option<HeadlessPrimary>,
     pub compaction_outcomes: Vec<CompactionOutcome>,

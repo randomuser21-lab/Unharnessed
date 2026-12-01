@@ -443,15 +443,7 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept
     let most = usize::from(if roomy { ((h - 14) / 3).clamp(1, 8) } else { 1 });
     let mut laid = ui.draft.lay(draft, most, Ink::text());
     // The message's mentions, found once for every row laid out from it.
-    let found = match ui.files.as_deref() {
-        Some(files) if ui.draft.text().contains('@') => {
-            mentions(ui.draft.text(), |path| files.knows(path))
-                .into_iter()
-                .map(|mention| (mention.start, mention.end))
-                .collect::<Vec<_>>()
-        }
-        _ => Vec::new(),
-    };
+    let found = found(ui.draft.text(), ui.files.as_deref());
     for row in &mut laid.rows {
         marked(row, &found);
     }
@@ -623,6 +615,20 @@ fn conversation(
 /// session's has lying on the accent, as a pill. `found` is the start..end
 /// spans `mentions` gave for that text, found once for every row drawn from
 /// it rather than once a row.
+/// The `start..end` spans `mentions` gives for a text, when `files` knows
+/// the paths it names; empty when there is no text to look through.
+fn found(text: &str, files: Option<&Paths>) -> Vec<(usize, usize)> {
+    match files {
+        Some(files) if text.contains('@') => {
+            mentions(text, |path| files.knows(path))
+                .into_iter()
+                .map(|mention| (mention.start, mention.end))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn marked(glyphs: &mut [Glyph], found: &[(usize, usize)]) {
     for glyph in glyphs {
         let at = glyph.src as usize;
@@ -1841,15 +1847,7 @@ fn bubble(
     let most = (width * 88 / 100).max(12).min(width);
     let inner = most.saturating_sub(4);
     let mut text = glyphs(prompt, Ink::text(), 0);
-    let found = match files {
-        Some(files) if prompt.contains('@') => {
-            mentions(prompt, |path| files.knows(path))
-                .into_iter()
-                .map(|mention| (mention.start, mention.end))
-                .collect::<Vec<_>>()
-        }
-        _ => Vec::new(),
-    };
+    let found = found(prompt, files);
     marked(&mut text, &found);
     let mut rows = if prompt.is_empty() {
         Vec::new()

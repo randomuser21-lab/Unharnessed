@@ -90,14 +90,6 @@ struct QueuedGoalTurn {
     lane: QueueLane,
 }
 
-impl QueuedGoalTurn {
-    /// The full message text (the queued preview: TS `queuedAgentMessagePreview`
-    /// returns the whole normalized text for a custom goal row).
-    fn preview_text(&self) -> String {
-        custom_message_text(&self.message)
-    }
-}
-
 /// The text of one custom row's content (the TS `normalizeMessageContent`
 /// text form: the plain text, or the text blocks joined).
 fn custom_message_text(message: &CustomMessage) -> String {
@@ -228,7 +220,7 @@ impl PrintGoalSurface {
     /// The snapshot of a queue holding one minted goal turn (the queued
     /// preview is the full row text, TS `queuedAgentMessagePreview`).
     fn queued_snapshot(turn: &QueuedGoalTurn) -> Value {
-        let preview = turn.preview_text();
+        let preview = custom_message_text(&turn.message);
         match turn.lane {
             QueueLane::Steering => json!({
                 "queuedCount": 1,
@@ -296,17 +288,6 @@ impl PrintGoalSurface {
             Some(QueueLane::FollowUp) => queued.take().map(|turn| turn.message),
             _ => None,
         }
-    }
-
-    /// The `preparing` phase frame (TS action lifecycle: `selected` projects
-    /// as `preparing`).
-    async fn emit_action_preparing(&self, label: &str) {
-        self.emit_action_phase("preparing", label).await;
-    }
-
-    /// The `committing` phase frame.
-    async fn emit_action_committing(&self, label: &str) {
-        self.emit_action_phase("committing", label).await;
     }
 
     async fn emit_action_phase(&self, phase: &str, label: &str) {
@@ -657,33 +638,11 @@ impl PrintGoalSurface {
         api_key: Option<String>,
         message: &CustomMessage,
     ) -> Result<(), String> {
-        let started = std::time::Instant::now();
-        tracing::info!(
-            target: "harness.cli",
-            event = "run_start",
-            mode = "session_command_continuation",
-        );
-        let outcome = self
-            .run_session_command_continuation_inner(engine, boundary, model, api_key, message)
-            .await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match &outcome {
-            Ok(()) => tracing::info!(
-                target: "harness.cli",
-                event = "run_end",
-                mode = "session_command_continuation",
-                duration_ms,
-                exit_code = 0,
-            ),
-            Err(error) => tracing::error!(
-                target: "harness.cli",
-                event = "run_error",
-                mode = "session_command_continuation",
-                duration_ms,
-                error = %error,
-            ),
-        }
-        outcome
+        timed_run(
+            "session_command_continuation",
+            self.run_session_command_continuation_inner(engine, boundary, model, api_key, message),
+        )
+        .await
     }
 
     async fn run_session_command_continuation_inner(
@@ -696,8 +655,8 @@ impl PrintGoalSurface {
     ) -> Result<(), String> {
         let label = compact_rlm_text(&custom_message_text(message), 160);
         self.arm_running_frame_at_turn_start();
-        self.emit_action_preparing(&label).await;
-        self.emit_action_committing(&label).await;
+        self.emit_action_phase("preparing", &label).await;
+        self.emit_action_phase("committing", &label).await;
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
@@ -742,33 +701,11 @@ impl PrintGoalSurface {
         api_key: Option<String>,
         message: &CustomMessage,
     ) -> Result<(), String> {
-        let started = std::time::Instant::now();
-        tracing::info!(
-            target: "harness.cli",
-            event = "run_start",
-            mode = "queued_turn",
-        );
-        let outcome = self
-            .run_queued_turn_inner(engine, boundary, model, api_key, message)
-            .await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match &outcome {
-            Ok(()) => tracing::info!(
-                target: "harness.cli",
-                event = "run_end",
-                mode = "queued_turn",
-                duration_ms,
-                exit_code = 0,
-            ),
-            Err(error) => tracing::error!(
-                target: "harness.cli",
-                event = "run_error",
-                mode = "queued_turn",
-                duration_ms,
-                error = %error,
-            ),
-        }
-        outcome
+        timed_run(
+            "queued_turn",
+            self.run_queued_turn_inner(engine, boundary, model, api_key, message),
+        )
+        .await
     }
 
     async fn run_queued_turn_inner(
@@ -785,8 +722,8 @@ impl PrintGoalSurface {
         // steer consumed no slot — releasing is a no-op for it).
         engine.clear_pending_goal_continuation().await;
         let label = compact_rlm_text(&custom_message_text(message), 160);
-        self.emit_action_preparing(&label).await;
-        self.emit_action_committing(&label).await;
+        self.emit_action_phase("preparing", &label).await;
+        self.emit_action_phase("committing", &label).await;
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
@@ -800,6 +737,37 @@ impl PrintGoalSurface {
         self.emit_action_drained().await;
         Ok(())
     }
+}
+
+/// Run `fut`, tracing the run's start, then its end (or error) with the
+/// wall-clock duration, and return its outcome unchanged. Shared by the goal
+/// surface's two run wrappers (`run_session_command_continuation` and
+/// `run_queued_turn`).
+async fn timed_run<T>(
+    mode: &str,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let started = std::time::Instant::now();
+    tracing::info!(target: "harness.cli", event = "run_start", mode);
+    let outcome = fut.await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match &outcome {
+        Ok(_) => tracing::info!(
+            target: "harness.cli",
+            event = "run_end",
+            mode,
+            duration_ms,
+            exit_code = 0,
+        ),
+        Err(error) => tracing::error!(
+            target: "harness.cli",
+            event = "run_error",
+            mode,
+            duration_ms,
+            error = %error,
+        ),
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -963,20 +931,15 @@ mod tests {
                     tools: Vec::new(),
                     custom_system_prompt: None,
                     prompt_guidelines: Vec::new(),
-                    generic_mcp_servers: Vec::new(),
                     session_manager: Some(session_manager),
-                    extra_host_handlers: None,
                     additional_skill_paths: Vec::new(),
                     additional_prompt_paths: Vec::new(),
                     extra_builtin_skill_overrides: Vec::new(),
                     model_info: Some(model.clone()),
                     prewarm_ipython_kernel: None,
-                    on_background_work_settled: None,
                     queued_goal_context_purge: None,
                     queued_steering_probe: None,
                     image_model_router: None,
-                    steering_mode: None,
-                    follow_up_mode: None,
                 },
             )
             .await
@@ -1508,20 +1471,15 @@ mod tests {
                     tools: Vec::new(),
                     custom_system_prompt: None,
                     prompt_guidelines: Vec::new(),
-                    generic_mcp_servers: Vec::new(),
                     session_manager: Some(session_manager),
-                    extra_host_handlers: None,
                     additional_skill_paths: Vec::new(),
                     additional_prompt_paths: Vec::new(),
                     extra_builtin_skill_overrides: Vec::new(),
                     model_info: Some(model.clone()),
                     prewarm_ipython_kernel: None,
-                    on_background_work_settled: None,
                     queued_goal_context_purge: None,
                     queued_steering_probe: None,
                     image_model_router: None,
-                    steering_mode: None,
-                    follow_up_mode: None,
                 },
             )
             .await

@@ -4,7 +4,7 @@
 use super::{
     anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt, BufReader,
     ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions, KernelStartOptions,
-    KernelState, Mutex, Ordering, Signal, StderrLog, Write, KERNEL_STDERR_LOG_BUDGET_MARKER,
+    KernelState, Mutex, Ordering, Signal, StderrLog, Write, tail_start, KERNEL_STDERR_LOG_BUDGET_MARKER,
     MAX_KERNEL_STDERR_CHARS, MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES,
     READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
 };
@@ -12,16 +12,6 @@ use super::{
 // ---------------------------------------------------------------------------
 // Startup and child wiring
 // ---------------------------------------------------------------------------
-
-/// Byte index where the last `n` chars of `s` begin (0 when `s` has <= `n`
-/// chars). Walks at most `n` chars from the end — no `Vec<char>` allocation —
-/// and always lands on a valid UTF-8 char boundary.
-fn tail_start(s: &str, n: usize) -> usize {
-    if n == 0 {
-        return s.len();
-    }
-    s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
-}
 
 impl Inner {
     /// True when a teardown (or newer start) superseded the start that

@@ -36,7 +36,7 @@ enum WireServer {
 }
 
 /// TS `SERVER_NAME_PATTERN`: admission allows up to 64 characters.
-const SERVER_NAME_PATTERN_MAX: usize = 64;
+pub(super) const SERVER_NAME_PATTERN_MAX: usize = 64;
 
 /// TS `acpMcpToolNames` pattern: tool names stay within providers'
 /// 64-char tool-name limits (`mcp_list_tools_<name>`).
@@ -44,7 +44,7 @@ const TOOL_NAME_PATTERN_MAX: usize = 48;
 
 /// TS `/^[A-Za-z0-9][A-Za-z0-9_-]{0, max-1}$/`: one leading alphanumeric,
 /// then up to `max - 1` more of alphanumerics, `_`, or `-`.
-fn server_name_matches_pattern(name: &str, max: usize) -> bool {
+pub(super) fn server_name_matches_pattern(name: &str, max: usize) -> bool {
     let mut chars = name.chars();
     let first = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
     let rest: String = chars.collect();
@@ -379,6 +379,27 @@ pub async fn release_session_servers(mode: &super::AcpModeState) {
     if manager.can_release_acp_servers(&mode.mcp_owner_id) {
         let _ = manager.replace_acp_servers(&[], &mode.mcp_owner_id);
     }
+}
+
+/// The JSON-RPC `-32602` reply the `_unharnessed/*` handlers share: the
+/// offending `params` detail under `data.details`.
+pub(super) fn invalid_params(id: &Value, details: &str) -> Value {
+    super::jsonrpc::error_response(
+        id,
+        super::jsonrpc::INVALID_PARAMS,
+        "Invalid params",
+        Some(&serde_json::json!({ "details": details })),
+    )
+}
+
+/// One non-empty string `params` field, else the `-32602` detail naming it.
+pub(super) fn string_param(params: &Value, name: &str) -> Result<String, String> {
+    params
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{name} must be a non-empty string"))
 }
 
 fn jsonrpc_invalid_params(reason: &str) -> Value {

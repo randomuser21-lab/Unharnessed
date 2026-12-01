@@ -83,26 +83,30 @@ pub fn get_last_assistant_usage(entries: &[FileEntry]) -> Option<uh_types::ai::U
     None
 }
 
+/// Chars/4 estimate of a user/custom/tool-result content body: text blocks
+/// count their characters, images a flat 4,800 chars (~1,200 tokens), and
+/// un-modeled blocks zero (TS sizes only typed blocks).
+fn user_content_tokens(content: &uh_types::ai::UserContent) -> u64 {
+    let chars = |text: &str| text.chars().count() as u64;
+    div4(match content {
+        uh_types::ai::UserContent::Text(text) => chars(text),
+        uh_types::ai::UserContent::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| match block {
+                uh_types::ai::UserContentBlock::Text(text) => chars(&text.text),
+                uh_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
+                uh_types::ai::UserContentBlock::Raw(_) => 0,
+            })
+            .sum(),
+    })
+}
+
 /// Chars/4 heuristic token estimate (conservative; overestimates).
 #[must_use]
 pub fn estimate_tokens(message: &AgentMessage) -> u64 {
     let chars = |text: &str| text.chars().count() as u64;
     match message {
-        AgentMessage::User(user) => match &user.content {
-            uh_types::ai::UserContent::Text(text) => div4(chars(text)),
-            uh_types::ai::UserContent::Blocks(blocks) => div4(
-                blocks
-                    .iter()
-                    .map(|block| match block {
-                        uh_types::ai::UserContentBlock::Text(text) => chars(&text.text),
-                        uh_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
-                        // Un-modeled blocks have no modeled size; TS sizes
-                        // only typed blocks, so estimate zero.
-                        uh_types::ai::UserContentBlock::Raw(_) => 0,
-                    })
-                    .sum(),
-            ),
-        },
+        AgentMessage::User(user) => user_content_tokens(&user.content),
         AgentMessage::Assistant(assistant) => {
             let mut total = 0u64;
             for block in &assistant.content {
@@ -120,21 +124,7 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
             }
             div4(total)
         }
-        AgentMessage::Custom(custom) => match &custom.content {
-            uh_types::ai::UserContent::Text(text) => div4(chars(text)),
-            uh_types::ai::UserContent::Blocks(blocks) => div4(
-                blocks
-                    .iter()
-                    .map(|block| match block {
-                        uh_types::ai::UserContentBlock::Text(text) => chars(&text.text),
-                        uh_types::ai::UserContentBlock::Image(_) => 4_800, // ~1200 tokens
-                        // Un-modeled blocks have no modeled size; TS sizes
-                        // only typed blocks, so estimate zero.
-                        uh_types::ai::UserContentBlock::Raw(_) => 0,
-                    })
-                    .sum(),
-            ),
-        },
+        AgentMessage::Custom(custom) => user_content_tokens(&custom.content),
         AgentMessage::ToolResult(result) => div4(
             result
                 .content
@@ -149,7 +139,6 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
         AgentMessage::BashExecution(bash) => div4(chars(&bash.command) + chars(&bash.output)),
         AgentMessage::CompactionSummary(summary) => div4(chars(&summary.summary)),
     }
-    .saturating_add(0) // keep type u64
 }
 
 fn div4(chars: u64) -> u64 {
@@ -273,6 +262,16 @@ fn message_timestamp(message: &AgentMessage) -> u64 {
     }
 }
 
+/// The newest compaction boundary's timestamp in `messages` (the latest
+/// `CompactionSummary`): usage from before it measured the pre-compaction
+/// context and must never re-trigger.
+fn latest_compaction_timestamp(messages: &[AgentMessage]) -> Option<u64> {
+    messages.iter().rev().find_map(|message| match message {
+        AgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
+        _ => None,
+    })
+}
+
 /// The threshold-crossing check behind the TS `_checkCompaction` threshold
 /// arm (TS `_getThresholdContextTokens` + `shouldCompact`): whether the
 /// live context crossed the effective threshold ([`compaction_threshold`]:
@@ -292,10 +291,7 @@ pub fn threshold_compaction_due(
     if !settings.enabled || context_window == 0 {
         return false;
     }
-    let compaction_timestamp = messages.iter().rev().find_map(|message| match message {
-        AgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
-        _ => None,
-    });
+    let compaction_timestamp = latest_compaction_timestamp(messages);
     let estimate = estimate_context_tokens(messages);
     let context_tokens = if let Some(index) = estimate.last_usage_index {
         // The usage anchor must postdate the latest compaction.
@@ -336,10 +332,7 @@ pub fn threshold_compaction_due(
 pub fn measured_context_tokens(messages: &[AgentMessage]) -> Option<u64> {
     let estimate = estimate_context_tokens(messages);
     let index = estimate.last_usage_index?;
-    let compacted_after = messages.iter().rev().find_map(|message| match message {
-        AgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
-        _ => None,
-    });
+    let compacted_after = latest_compaction_timestamp(messages);
     if compacted_after.is_some_and(|timestamp| message_timestamp(&messages[index]) <= timestamp) {
         return None;
     }
@@ -368,8 +361,7 @@ pub struct SessionUsage {
 
 /// Valid cut point indices: user/assistant/custom/compaction-summary
 /// messages plus `custom_message` entries. Never tool results.
-#[must_use]
-pub fn find_valid_cut_points(
+fn find_valid_cut_points(
     entries: &[FileEntry],
     start_index: usize,
     end_index: usize,
@@ -455,8 +447,6 @@ pub fn find_cut_point(
         .enumerate()
         .take(end_index.min(entries.len()))
         .skip(start_index)
-        .collect::<Vec<_>>()
-        .into_iter()
         .rev()
     {
         let FileEntry::Message { message, .. } = entry else {

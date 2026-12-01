@@ -1,7 +1,7 @@
 //! The runtime boundary: typed execution modes and options, mirroring the
-//! `resolveAppMode` / `runtimeConfigFromArgs` split in `main.ts`. Crates that
-//! provide the real runtime (uh-core session engine, uh-daemon workers,
-//! pa-tui) plug in behind [`Runtime::run`] at merge time.
+//! `resolveAppMode` / `runtimeConfigFromArgs` split in `main.ts`. The real
+//! runtime is [`crate::PrintRuntime`] (the headless print engine over the
+//! uh-core session engine); it plugs in behind [`Runtime::run`].
 
 use std::path::PathBuf;
 
@@ -129,73 +129,11 @@ pub struct AgentLaunch {
     pub dir: PathBuf,
 }
 
-impl AgentLaunch {
-    /// The launch in `dir`, its agent argv still unexpanded.
-    #[must_use]
-    pub fn new(launch: crate::AgentLaunchArgs, dir: PathBuf) -> Self {
-        Self { launch, dir }
-    }
-}
-
-/// A missing runtime subsystem, reported as a typed error instead of faked
-/// output. The enum makes the merge-time work explicit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissingSubsystem {
-    SessionEngine,
-    ModelRegistry,
-}
-
-impl MissingSubsystem {
-    #[must_use]
-    pub fn subsystem_name(&self) -> &'static str {
-        match self {
-            MissingSubsystem::SessionEngine => "the session engine (uh-core)",
-            MissingSubsystem::ModelRegistry => "the model registry (uh-ai)",
-        }
-    }
-
-    #[must_use]
-    pub fn error_message(&self) -> String {
-        format!(
-            "this invocation needs {}, which is not linked into the binary yet",
-            self.subsystem_name()
-        )
-    }
-}
-
-impl std::fmt::Display for MissingSubsystem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.subsystem_name())
-    }
-}
-
-impl std::error::Error for MissingSubsystem {}
-
-/// The runtime boundary. `run` executes the requested mode; the current build
-/// has only the [`UnavailableRuntime`] implementation, which produces typed
-/// [`MissingSubsystem`] errors for every mode that needs unmerged crates.
+/// The runtime boundary. `run` executes the requested mode and returns the
+/// process exit code; a runtime failure prints itself and exits non-zero.
 pub trait Runtime {
-    /// Execute the requested mode.
-    ///
-    /// # Errors
-    /// Returns a [`MissingSubsystem`] error naming the subsystem the
-    /// requested mode needs when it is not linked into the binary.
-    fn run(&self, options: &RunOptions) -> Result<i32, MissingSubsystem>;
-}
-
-/// The merge-time placeholder runtime: it never fakes output, it fails loudly
-/// with the precise missing subsystem for the requested mode.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnavailableRuntime;
-
-impl Runtime for UnavailableRuntime {
-    fn run(&self, options: &RunOptions) -> Result<i32, MissingSubsystem> {
-        if options.list_models.is_some() {
-            return Err(MissingSubsystem::ModelRegistry);
-        }
-        let _ = options.app_mode;
-        Err(MissingSubsystem::SessionEngine)
-    }
+    /// Execute the requested mode, returning the process exit code.
+    fn run(&self, options: &RunOptions) -> i32;
 }
 
 /// Build the runtime config from parsed args, mirroring `runtimeConfigFromArgs`.

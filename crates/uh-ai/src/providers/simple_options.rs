@@ -7,7 +7,7 @@ use crate::types::{Model, SimpleStreamOptions, StreamOptions};
 /// window (TS `buildBaseOptions` capped every request here). Requests ask for
 /// the model's whole max output and are clamped to the room the context
 /// leaves, so compaction only keeps this much.
-pub const COMPACTION_OUTPUT_RESERVE: u64 = 32_000;
+const COMPACTION_OUTPUT_RESERVE: u64 = 32_000;
 
 /// The default per-request output budget for a model: its declared max
 /// output, or `None` when the model declares none (providers that default

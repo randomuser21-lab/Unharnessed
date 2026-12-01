@@ -26,8 +26,8 @@ pub use cancellation::AbortSignal;
 pub use manager::ReplKernelManager;
 pub use provisioner::{warm_kernel_pool, IpythonKernelProvisioner, WarmKernelPool, WarmKernelSpec};
 pub use shared::{
-    HostRequestHandler, HostRequestHandlers, HostRequestPayload, KernelBusyAfterInterruptError,
-    KernelDiffDisplay, KernelManagerOptions, KernelShutdownOptions, KernelSnapshotConfig,
-    StreamName, EXECUTE_STATUS_ABORTED, EXECUTE_STATUS_ERROR, EXECUTE_STATUS_OK,
+    HostRequestHandlers, HostRequestPayload, KernelBusyAfterInterruptError, KernelDiffDisplay,
+    KernelManagerOptions, KernelShutdownOptions, KernelSnapshotConfig, StreamName,
+    EXECUTE_STATUS_ABORTED, EXECUTE_STATUS_ERROR, EXECUTE_STATUS_OK,
 };
 pub use state_snapshot::{manifest_path_in, snapshot_path_in, RestoreResult, SnapshotResult};

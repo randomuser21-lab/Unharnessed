@@ -8,7 +8,7 @@
 use crate::types::Usage;
 
 /// Multipliers per <https://developers.openai.com/api/docs/pricing>.
-pub fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {
+fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {
     match service_tier {
         Some("flex") => 0.5,
         Some("priority") => {

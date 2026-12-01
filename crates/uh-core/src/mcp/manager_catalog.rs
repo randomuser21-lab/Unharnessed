@@ -230,13 +230,6 @@ impl McpManager {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or_default()
-}
-
 fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         return std::env::var("HOME").map_or_else(|_| PathBuf::from("~"), PathBuf::from);
@@ -271,7 +264,7 @@ impl McpManager {
                 AuthStrategy::Oauth | AuthStrategy::Unknown
             );
             let record = records.get(&service.service_id);
-            let credential = credentials.get(&format!("mcp:{}", service.service_id));
+            let credential = credentials.get(&super::catalog_views::mcp_credential_key(&service.service_id));
             let eligibility = mcp_login_eligibility(
                 &service.service_id,
                 Some(service),
@@ -332,7 +325,7 @@ impl McpManager {
                 service.auth_strategy,
                 AuthStrategy::Oauth | AuthStrategy::Unknown
             );
-            let credential = credentials.get(&format!("mcp:{}", record.connection_id));
+            let credential = credentials.get(&super::catalog_views::mcp_credential_key(&record.connection_id));
             let eligibility = mcp_login_eligibility(
                 &record.connection_id,
                 Some(service),
@@ -449,7 +442,7 @@ pub async fn install_static_token(
     }
     // The credential: bound to exactly this endpoint (the pin), stored under
     // `mcp:<server>`. Setup field ids are metadata, never env vars.
-    let provider_id = format!("mcp:{}", inputs.server);
+    let provider_id = super::catalog_views::mcp_credential_key(&inputs.server);
     {
         let mut auth = inputs.auth_storage.lock().await;
         auth.set(
@@ -471,7 +464,7 @@ pub async fn install_static_token(
     match outcome {
         Ok(tool_count) => {
             record.status = RecordStatus::Connected;
-            record.verified_at = Some(now_ms());
+            record.verified_at = Some(super::now_ms());
             record.tool_count = Some(tool_count);
         }
         Err(PROBE_ERROR_UNAUTHORIZED) => {
@@ -541,7 +534,7 @@ pub async fn remove_mcp_connection(
     handles: &McpConnectionHandles,
     server: &str,
 ) -> Result<bool, String> {
-    let provider_id = format!("mcp:{server}");
+    let provider_id = super::catalog_views::mcp_credential_key(server);
     let credential_removed = {
         let mut auth = handles.auth_storage.lock().await;
         auth.remove(&provider_id);

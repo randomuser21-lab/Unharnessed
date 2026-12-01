@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 
 use url::Url;
 
+use crate::r#match::{contains, prefix, subsequence};
+
 /// The files the `@` menu offers at most.
 pub const SHOWN: usize = 50;
 
@@ -181,22 +183,16 @@ impl Paths {
 
 fn rank(path: &str, query: &str) -> Option<u8> {
     let name = name_of(path);
-    if name.starts_with(query) {
+    if prefix(name, query) {
         return Some(0);
     }
-    if name.contains(query) {
+    if contains(name, query) {
         return Some(1);
     }
-    if path.contains(query) {
+    if contains(path, query) {
         return Some(2);
     }
-    let mut wanted = query.chars().peekable();
-    for ch in path.chars() {
-        if wanted.peek() == Some(&ch) {
-            wanted.next();
-        }
-    }
-    wanted.peek().is_none().then_some(3)
+    subsequence(path, query).then_some(3)
 }
 
 /// A path's last part: a folder keeps its `/`.

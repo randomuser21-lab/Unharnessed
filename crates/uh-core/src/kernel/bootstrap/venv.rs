@@ -38,7 +38,7 @@ pub(crate) use probe::{
 };
 use probe::{has_unharnessed_runtime_memoized, installed_runtime_identity};
 pub use runtime_source::resolve_runtime_identity;
-use runtime_source::{collect_python_files, resolve_runtime_source_dir};
+use runtime_source::{collect_runtime_files, resolve_runtime_source_dir};
 pub(super) use runtime_source::{package_dir, packaged_runtime_dir};
 #[cfg(test)]
 use skills::{

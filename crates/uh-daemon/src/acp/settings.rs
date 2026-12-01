@@ -176,7 +176,7 @@ pub(super) async fn handle_request(
         SET => match parse_set(params) {
             Ok(write) => Some(write),
             Err(details) => {
-                let _ = tx.send(invalid_params(id, &details)).await;
+                let _ = tx.send(super::mcp::invalid_params(id, &details)).await;
                 return true;
             }
         },
@@ -199,7 +199,7 @@ pub(super) async fn handle_request(
     });
     let answer = match task.await {
         Ok(Ok(view)) => jsonrpc::response(id, &view),
-        Ok(Err(details)) => invalid_params(id, &details),
+        Ok(Err(details)) => super::mcp::invalid_params(id, &details),
         Err(_) => {
             jsonrpc::error_response(id, jsonrpc::INTERNAL_ERROR, "settings task failed", None)
         }
@@ -250,7 +250,7 @@ fn check_mcp_servers(value: &Value) -> Result<Value, String> {
         .as_object()
         .ok_or_else(|| "mcpServers takes an object of servers".to_string())?;
     for (name, config) in servers {
-        if !is_server_name(name) {
+        if !super::mcp::server_name_matches_pattern(name, super::mcp::SERVER_NAME_PATTERN_MAX) {
             return Err(format!(
                 "MCP server {name:?}: a name is 1 to 64 letters, digits, - or _, starting with a letter or digit"
             ));
@@ -440,16 +440,6 @@ fn check_model_instructions(value: &Value) -> Result<Value, String> {
     Ok(Value::Array(checked))
 }
 
-/// The names the agent can address a server by: `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`.
-fn is_server_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric())
-        && name.len() <= 64
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 /// The answer to `get` and `set`: the effective values the agent uses, not
 /// just the global ones the screen writes.
 fn view(settings: &SettingsManager) -> Value {
@@ -516,15 +506,6 @@ fn defaults() -> Value {
         "mcpServers": {},
         "modelInstructions": [],
     })
-}
-
-fn invalid_params(id: &Value, details: &str) -> Value {
-    jsonrpc::error_response(
-        id,
-        jsonrpc::INVALID_PARAMS,
-        "Invalid params",
-        Some(&json!({ "details": details })),
-    )
 }
 
 #[cfg(test)]

@@ -1,5 +1,3 @@
-#![allow(clippy::must_use_candidate, clippy::needless_pass_by_value)]
-
 //! Append-only JSONL log of tool executions, for debugging the tools.
 //!
 //! One line per executed tool call: tool, session, timing, arguments, status,
@@ -26,7 +24,20 @@ pub struct ToolUsageLog {
     write_lock: Arc<Mutex<()>>,
 }
 
+/// One tool call's log fields (the [`ToolUsageLog::entry`] builder's input).
+pub struct Entry<'a> {
+    pub tool: &'a str,
+    pub session_id: &'a str,
+    pub tool_call_id: &'a str,
+    pub params: &'a Value,
+    pub duration_ms: u64,
+    pub ok: bool,
+    pub error: Option<&'a str>,
+    pub output_excerpt: &'a str,
+}
+
 impl ToolUsageLog {
+    #[must_use]
     pub fn new(agent_dir: &std::path::Path) -> Self {
         let path = agent_dir.join("tool-usage.jsonl");
         // Hoisted out of `record`: create the parent once here instead of on
@@ -42,8 +53,8 @@ impl ToolUsageLog {
     }
 
     /// Append one JSON object. Errors are swallowed on purpose.
-    pub fn record(&self, entry: Value) {
-        let Ok(line) = serde_json::to_string(&entry) else {
+    pub fn record(&self, entry: &Value) {
+        let Ok(line) = serde_json::to_string(entry) else {
             return;
         };
         let Some(file) = self.cached_file() else {
@@ -95,29 +106,20 @@ impl ToolUsageLog {
     }
 
     /// Build the entry for one tool call; kept here so the bridge stays thin.
-    #[allow(clippy::too_many_arguments)]
-    pub fn entry(
-        tool: &str,
-        session_id: &str,
-        tool_call_id: &str,
-        params: &Value,
-        duration_ms: u64,
-        ok: bool,
-        error: Option<&str>,
-        output_excerpt: &str,
-    ) -> Value {
-        let (excerpt, truncated) = truncate_utf8(output_excerpt, 2 * 1024);
+    #[must_use]
+    pub fn entry(entry: Entry<'_>) -> Value {
+        let (excerpt, truncated) = truncate_utf8(entry.output_excerpt, 2 * 1024);
         json!({
-            "tool": tool,
-            "sessionId": session_id,
-            "toolCallId": tool_call_id,
+            "tool": entry.tool,
+            "sessionId": entry.session_id,
+            "toolCallId": entry.tool_call_id,
             "timestamp": crate::session_engine::messages::now_millis(),
-            "durationMs": duration_ms,
-            "ok": ok,
-            "error": error,
+            "durationMs": entry.duration_ms,
+            "ok": entry.ok,
+            "error": entry.error,
             "outputTruncated": truncated,
             "output": excerpt,
-            "arguments": params,
+            "arguments": entry.params,
         })
     }
 }

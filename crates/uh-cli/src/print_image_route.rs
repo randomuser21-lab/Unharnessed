@@ -1,0 +1,340 @@
+//! The headless image-model router: the per-batch routing decision over the
+//! CLI's settings + model registry and the serving-target swap, plus the
+//! per-process catalog memo (`ImageRouteCatalog`) the decision and the arm
+//! share. Split out of `print_runtime` (the headless print engine).
+
+/// The auth.json (and models.json) stat identity the image-route catalog
+/// memo keys on: a change to either file's size, mtime or inode supersedes
+/// the cached set, so an OAuth refresh that rewrites auth.json (or a
+/// models.json edit) is picked up on the next batch. `None` when the file
+/// is absent — an absent auth.json still caches (the env/credential view is
+/// stable within a process), keyed on the `None` identity.
+#[derive(Clone, PartialEq, Eq)]
+struct AuthFileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn auth_file_stamp(path: &std::path::Path) -> AuthFileStamp {
+    match std::fs::metadata(path) {
+        Ok(metadata) => AuthFileStamp {
+            len: metadata.len(),
+            mtime: metadata.modified().ok(),
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+        },
+        Err(_) => AuthFileStamp {
+            len: 0,
+            mtime: None,
+            #[cfg(unix)]
+            ino: 0,
+        },
+    }
+}
+
+/// The per-process memo of the image route's catalog view: the available
+/// models, the (provider, id) pairs whose request auth resolves, and each
+/// such pair's resolved request auth. Keyed on the agent dir plus the
+/// auth.json + models.json stat identity, so `decide()` does not rebuild the
+/// registry and call `get_api_key_and_headers()` for hundreds of models on
+/// every image batch, and the arm (`swap_target`) reuses the same resolved
+/// auth instead of rebuilding `AuthStorage` + `ModelRegistry` (a full
+/// catalog clone) per image arm. The resolution is recomputed only when the
+/// key changes; the cached values are cloned out under the lock so a
+/// concurrent batch never holds it across the (blocking) rebuild.
+struct ImageRouteCatalog {
+    /// The agent dir this view was resolved for: two dirs whose auth.json
+    /// and models.json are both absent share the same (empty) stat identity,
+    /// so the dir itself is part of the key.
+    agent_dir: std::path::PathBuf,
+    stamp: (AuthFileStamp, AuthFileStamp),
+    available: Vec<uh_types::ai::Model>,
+    resolvable_auth: std::collections::HashSet<(String, String)>,
+    resolved_auth:
+        std::collections::HashMap<(String, String), uh_core::models::ResolvedRequestAuth>,
+}
+
+static IMAGE_ROUTE_CATALOG: std::sync::OnceLock<std::sync::Mutex<Option<ImageRouteCatalog>>> =
+    std::sync::OnceLock::new();
+
+/// The memo's freshness key for `agent_dir`: the dir plus the auth.json and
+/// models.json stat identity.
+fn image_route_catalog_key(
+    agent_dir: &std::path::Path,
+) -> (std::path::PathBuf, (AuthFileStamp, AuthFileStamp)) {
+    (
+        agent_dir.to_path_buf(),
+        (
+            auth_file_stamp(&agent_dir.join("auth.json")),
+            auth_file_stamp(&agent_dir.join("models.json")),
+        ),
+    )
+}
+
+/// Runs `f` against the image-route catalog memo for `agent_dir`, rebuilding
+/// it (under the lock) when the agent dir or the auth.json/models.json stat
+/// identity changed. `f` clones out what it needs, so no lock is held across
+/// the caller's work.
+fn with_image_route_catalog<R>(
+    agent_dir: &std::path::Path,
+    f: impl FnOnce(&ImageRouteCatalog) -> R,
+) -> R {
+    let key = image_route_catalog_key(agent_dir);
+    let cache = IMAGE_ROUTE_CATALOG.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache.lock().expect("image route catalog lock");
+    let fresh = match guard.as_ref() {
+        Some(cached) => cached.agent_dir == key.0 && cached.stamp == key.1,
+        None => false,
+    };
+    if !fresh {
+        *guard = Some(build_image_route_catalog(agent_dir));
+    }
+    f(guard.as_ref().expect("image route catalog just built"))
+}
+
+/// The full catalog resolution over `agent_dir` (the memo's slow path): the
+/// available models, the (provider, id) pairs whose request auth resolves,
+/// and each pair's resolved request auth.
+fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
+    let models_json = agent_dir.join("models.json");
+    let auth = uh_core::auth::AuthStorage::create(agent_dir);
+    let mut registry = uh_core::models::ModelRegistry::create(auth, models_json.clone());
+    let available: Vec<uh_types::ai::Model> =
+        registry.get_available().into_iter().cloned().collect();
+    let mut resolved_auth: std::collections::HashMap<
+        (String, String),
+        uh_core::models::ResolvedRequestAuth,
+    > = std::collections::HashMap::with_capacity(available.len());
+    let mut resolvable_auth = std::collections::HashSet::with_capacity(available.len());
+    for model in &available {
+        let resolved = registry.get_api_key_and_headers(model, model.headers.as_ref());
+        if resolved.ok {
+            resolvable_auth.insert((model.provider.clone(), model.id.clone()));
+        }
+        resolved_auth.insert((model.provider.clone(), model.id.clone()), resolved);
+    }
+    // An OAuth refresh during resolution can rewrite auth.json: re-stat and
+    // cache against the post-resolution identity so the next batch hits the
+    // memo instead of rebuilding over the just-refreshed file.
+    let post_stamp = (
+        auth_file_stamp(&agent_dir.join("auth.json")),
+        auth_file_stamp(&models_json),
+    );
+    ImageRouteCatalog {
+        agent_dir: agent_dir.to_path_buf(),
+        stamp: post_stamp,
+        available,
+        resolvable_auth,
+        resolved_auth,
+    }
+}
+
+/// The image route's available models and resolvable-auth set, memoized per
+/// process against the agent dir + auth.json/models.json stat identity (see
+/// [`ImageRouteCatalog`]). The returned vectors are owned clones, so the
+/// caller holds no lock while it decides.
+fn image_route_catalog(
+    agent_dir: &std::path::Path,
+) -> (
+    Vec<uh_types::ai::Model>,
+    std::collections::HashSet<(String, String)>,
+) {
+    with_image_route_catalog(agent_dir, |catalog| {
+        (catalog.available.clone(), catalog.resolvable_auth.clone())
+    })
+}
+
+/// The resolved request auth for one `(provider, id)` from the same memo
+/// [`image_route_catalog`] uses, so the arm reuses the resolution `decide()`
+/// already performed instead of rebuilding `AuthStorage` + `ModelRegistry`
+/// (a full catalog clone) per image arm. `None` only when the pair is absent
+/// from the catalog (a route `decide()` accepted is always present).
+fn image_route_resolved_auth(
+    agent_dir: &std::path::Path,
+    model: &uh_types::ai::Model,
+) -> Option<uh_core::models::ResolvedRequestAuth> {
+    with_image_route_catalog(agent_dir, |catalog| {
+        catalog
+            .resolved_auth
+            .get(&(model.provider.clone(), model.id.clone()))
+            .cloned()
+    })
+}
+
+/// The headless image-model router (TS `resolveImageModelOverride` over the
+/// CLI's settings + registry, applied to the session's swappable stream
+/// target): the routing decision for one dispatched batch — `Err` is the
+/// actionable refusal that fails the turn — and the serving-target swap
+/// (`None` restores the session target).
+pub(crate) fn headless_image_model_router(
+    provider_target: &std::sync::Arc<
+        std::sync::RwLock<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
+    >,
+    armed_target: std::sync::Arc<
+        std::sync::Mutex<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
+    >,
+    cwd: std::path::PathBuf,
+    agent_dir: std::path::PathBuf,
+    session_model: uh_types::ai::Model,
+) -> uh_core::session_engine::image_model_routing::ImageModelRouter {
+    // The pre-route session target, captured at the FIRST arm (not at
+    // build): a mid-run model switch rewrites the live slot, and the
+    // capture-then-restore contract (arm -> serve the route -> settle ->
+    // restore) must return the SWITCHED-TO target, never the build-time
+    // snapshot. Cleared on every settle so the next arm re-captures
+    // whatever the session serves by then.
+    let armed_from = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // `armed_target` (the caller's slot, shared with the stream seam) holds
+    // the routed target the arm wrote, so the settle can tell a slot that
+    // still holds the route from one a mid-run `/model` switch rewrote.
+    let armed_to = armed_target;
+    let decide_agent_dir = agent_dir.clone();
+    let decide_provider_target = std::sync::Arc::clone(provider_target);
+    let decide_armed_from = std::sync::Arc::clone(&armed_from);
+    let decide = std::sync::Arc::new(
+        move |carries_images: bool,
+              thinking_level: uh_types::ai::ModelThinkingLevel|
+              -> Result<Option<uh_core::models::ResolvedImageModel>, String> {
+            if !carries_images {
+                return Ok(None);
+            }
+            // The routing decision runs at commit and needs the SESSION
+            // model. During an armed episode the live slot holds the
+            // ROUTED target (a consecutive image batch re-decides before
+            // the previous episode settles), so the capture is the
+            // session model; un-armed, the live slot is the session
+            // target (a mid-run model switch rewrote it). The build-time
+            // pair is the fallback only when both are somehow empty.
+            let armed_capture = decide_armed_from
+                .lock()
+                .expect("armed-from lock")
+                .as_ref()
+                .map(
+                    |target: &uh_core::session_engine::provider_adapter::ProviderTarget| {
+                        target.model.clone()
+                    },
+                );
+            let session_model = armed_capture
+                .or_else(|| {
+                    decide_provider_target
+                        .read()
+                        .expect("provider target lock")
+                        .as_ref()
+                        .map(|target| target.model.clone())
+                })
+                .unwrap_or_else(|| session_model.clone());
+            let settings = uh_core::settings::SettingsManager::create(&cwd, &decide_agent_dir);
+            let image_model_reference = settings.get_image_model();
+            let block_images = settings.get_block_images();
+            // The available-model set and each model's resolved-auth
+            // identity, memoized per process and keyed on the auth.json
+            // (and models.json) stat identity: a batch re-decides against
+            // the cached (provider, id) set instead of re-probing
+            // `get_api_key_and_headers` for hundreds of catalog models on
+            // every image batch. Route acceptance uses the same
+            // resolved-auth result the arm path installs: a provider can
+            // be signed in (the status probe) while its key resolution
+            // still fails, and a route accepted on the status probe alone
+            // would arm an unauthenticated target — the image turn's
+            // content would reach the provider without credentials
+            // instead of the actionable unresolvable-reference refusal
+            // (TS resolves the auth at request time and fails the turn
+            // before any request leaves; the port refuses the reference
+            // up front).
+            let (available, resolvable_auth) = image_route_catalog(&decide_agent_dir);
+            uh_core::models::resolve_image_model_override(
+                &uh_core::models::ImageModelRoutingInputs {
+                    session_model: &session_model,
+                    thinking_level,
+                    service_tier: None,
+                    image_model_reference: image_model_reference.as_deref(),
+                    available_models: &available,
+                    // Keyed (provider, id): one provider's authenticated
+                    // row must not vouch for another provider's same-id
+                    // model (the catalog allows shared ids across
+                    // providers).
+                    has_configured_auth: &|model| {
+                        resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
+                    },
+                    block_images,
+                },
+            )
+        },
+    );
+    let swap_target = {
+        let provider_target = std::sync::Arc::clone(provider_target);
+        let armed_to = std::sync::Arc::clone(&armed_to);
+        std::sync::Arc::new(move |route: Option<&uh_core::models::ResolvedImageModel>| {
+            if let Some(resolved) = route {
+                // The first swap of the episode captures the session
+                // target it replaces (the later arms re-write the slot,
+                // so only the arm preceding them holds it).
+                let mut armed_from = armed_from.lock().expect("armed-from lock");
+                if armed_from.is_none() {
+                    armed_from.clone_from(&provider_target.read().expect("provider target lock"));
+                }
+                // The routed model's request auth comes from the same memo
+                // `decide()` filled (agent dir + auth.json/models.json stat
+                // identity): the arm reuses that resolution instead of
+                // rebuilding `AuthStorage` + `ModelRegistry` (a full
+                // catalog clone) per image arm. A pair the memo lacks (only
+                // possible if the route was accepted against a catalog the
+                // memo no longer holds) resolves to no credentials, the
+                // same as a failed resolution.
+                let resolved_auth =
+                    image_route_resolved_auth(&agent_dir, &resolved.model).unwrap_or_default();
+                let target = uh_core::session_engine::provider_adapter::ProviderTarget {
+                    api_key: resolved_auth.api_key,
+                    headers: resolved_auth.headers,
+                    model: resolved.model.clone(),
+                    service_tier: resolved.service_tier,
+                };
+                // The arm records the routed target it writes so the
+                // settle's still-routed guard can tell a slot the route
+                // still holds from one a mid-run `/model` switch rewrote
+                // (without this write the guard always passes).
+                *armed_to.lock().expect("armed-to lock") = Some(target.clone());
+                *provider_target.write().expect("provider target lock") = Some(target);
+            } else {
+                // Restore the captured session target ONLY when the slot
+                // still holds the routed target the arm wrote: a mid-run
+                // `/model` switch rewrote the slot with the new session
+                // target, and the settle must not drag requests back to
+                // the pre-route model.
+                let captured = armed_from.lock().expect("armed-from lock").take();
+                let routed = armed_to.lock().expect("armed-to lock").take();
+                let current = provider_target
+                    .read()
+                    .expect("provider target lock")
+                    .clone();
+                // The full serving target, credentials included: an ACP
+                // model switch may keep the same model id while rotating
+                // its api key or headers, and the guard must treat that
+                // slot as switched, not as the route's own.
+                let still_routed = match (&current, &routed) {
+                    (Some(current), Some(routed)) => {
+                        current.model.id == routed.model.id
+                            && current.service_tier == routed.service_tier
+                            && current.api_key == routed.api_key
+                            && current.headers == routed.headers
+                    }
+                    _ => true,
+                };
+                if still_routed {
+                    if let Some(target) = captured.or(current) {
+                        *provider_target.write().expect("provider target lock") = Some(target);
+                    }
+                }
+            }
+        })
+    };
+    uh_core::session_engine::image_model_routing::ImageModelRouter {
+        decide,
+        swap_target,
+    }
+}

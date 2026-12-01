@@ -164,8 +164,6 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
         "the compaction summary".to_string(),
     ]);
     let engine = create_session(SessionEngineConfig {
-        steering_mode: None,
-        follow_up_mode: None,
         cwd: cwd.clone(),
         agent_dir: agent_dir.clone(),
         model: Some(agent_model(&faux.model)),
@@ -183,6 +181,7 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
     // Plain text turns: history for the compaction, no tool use.
     for turn in ["history turn one", "history turn two"] {
         let outcome = engine
+            .session
             .prompt(turn, PromptOptions::default())
             .await
             .expect("prompt");

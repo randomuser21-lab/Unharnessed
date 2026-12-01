@@ -245,7 +245,7 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
 
 /// The texts of the groups that list `model`, in order.
 #[must_use]
-pub fn model_instructions_for(groups: &[ModelInstructions], model: Option<&str>) -> Vec<String> {
+fn model_instructions_for(groups: &[ModelInstructions], model: Option<&str>) -> Vec<String> {
     let Some(model) = model else {
         return Vec::new();
     };

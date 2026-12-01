@@ -62,19 +62,19 @@ pub(super) async fn handle_request(
     let change = match method {
         LIST => None,
         SET_TOKEN | LOGOUT => {
-            let Some(server) = string_param(params, "id") else {
+            let Some(server) = super::mcp::string_param(params, "id").ok() else {
                 let _ = tx
-                    .send(invalid_params(id, "id must be a non-empty string"))
+                    .send(super::mcp::invalid_params(id, "id must be a non-empty string"))
                     .await;
                 return true;
             };
             if method == LOGOUT {
                 Some(Change::Logout(server))
-            } else if let Some(token) = string_param(params, "token") {
+            } else if let Some(token) = super::mcp::string_param(params, "token").ok() {
                 Some(Change::SetToken { server, token })
             } else {
                 let _ = tx
-                    .send(invalid_params(id, "token must be a non-empty string"))
+                    .send(super::mcp::invalid_params(id, "token must be a non-empty string"))
                     .await;
                 return true;
             }
@@ -83,7 +83,7 @@ pub(super) async fn handle_request(
     };
     let answer = match serve(change, Arc::clone(cwd), Arc::clone(agent_dir)).await {
         Ok(servers) => jsonrpc::response(id, &json!({ "servers": servers })),
-        Err(details) => invalid_params(id, &details),
+        Err(details) => super::mcp::invalid_params(id, &details),
     };
     let _ = tx.send(answer).await;
     true
@@ -298,21 +298,4 @@ async fn memoized_list(cwd: Arc<PathBuf>, agent_dir: Arc<PathBuf>) -> Result<Vec
     cache.clear();
     cache.insert(key, rows.clone());
     Ok(rows)
-}
-
-fn string_param(params: &Value, name: &str) -> Option<String> {
-    params
-        .get(name)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-}
-
-fn invalid_params(id: &Value, details: &str) -> Value {
-    jsonrpc::error_response(
-        id,
-        jsonrpc::INVALID_PARAMS,
-        "Invalid params",
-        Some(&json!({ "details": details })),
-    )
 }

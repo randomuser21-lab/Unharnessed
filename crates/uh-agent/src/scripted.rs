@@ -161,18 +161,14 @@ struct ScriptedStreamInner {
     notify: tokio::sync::Notify,
 }
 
-enum ScriptedMode {
-    Events(VecDeque<ScriptStep>),
+struct ScriptedStream {
+    steps: VecDeque<ScriptStep>,
     /// After the prelude is exhausted, stall forever: the agent loop races
     /// `next_event` against its abort signal, so an abort during the stall is
     /// handled by the loop exactly like the TS reference (the loop synthesizes
     /// the aborted assistant message; the stream is closed via
     /// [`ModelStream::close`]).
-    Stalled(VecDeque<ScriptStep>),
-}
-
-struct ScriptedStream {
-    mode: ScriptedMode,
+    stall_on_exhaust: bool,
     inner: Arc<ScriptedStreamInner>,
     finished: bool,
 }
@@ -180,7 +176,8 @@ struct ScriptedStream {
 impl ScriptedStream {
     fn events(_model: Model, steps: Vec<ScriptStep>) -> Self {
         ScriptedStream {
-            mode: ScriptedMode::Events(steps.into()),
+            steps: steps.into(),
+            stall_on_exhaust: false,
             inner: Arc::new(ScriptedStreamInner {
                 result: Mutex::new(None),
                 notify: tokio::sync::Notify::new(),
@@ -191,7 +188,8 @@ impl ScriptedStream {
 
     fn stalled(_model: Model, prelude: Vec<ScriptStep>) -> Self {
         ScriptedStream {
-            mode: ScriptedMode::Stalled(prelude.into()),
+            steps: prelude.into(),
+            stall_on_exhaust: true,
             inner: Arc::new(ScriptedStreamInner {
                 result: Mutex::new(None),
                 notify: tokio::sync::Notify::new(),
@@ -216,43 +214,27 @@ impl ModelStream for ScriptedStream {
                 return None;
             }
             loop {
-                match &mut self.mode {
-                    ScriptedMode::Events(steps) => match steps.pop_front() {
-                        Some(ScriptStep::SleepMs(ms)) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                        }
-                        Some(ScriptStep::Event(event)) => {
-                            let event = *event;
-                            if let Some(message) = event.terminal_message() {
-                                self.set_result(message.clone());
-                                self.finished = true;
-                            }
-                            return Some(event);
-                        }
-                        None => {
+                match self.steps.pop_front() {
+                    Some(ScriptStep::SleepMs(ms)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    Some(ScriptStep::Event(event)) => {
+                        let event = *event;
+                        if let Some(message) = event.terminal_message() {
+                            self.set_result(message.clone());
                             self.finished = true;
+                        }
+                        return Some(event);
+                    }
+                    None => {
+                        if self.stall_on_exhaust {
+                            // Stall: the loop's abort race is the only way
+                            // out (or a `close()` drops this future).
+                            std::future::pending::<()>().await;
                             return None;
                         }
-                    },
-                    ScriptedMode::Stalled(prelude) => {
-                        match prelude.pop_front() {
-                            Some(ScriptStep::SleepMs(ms)) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                            }
-                            Some(ScriptStep::Event(event)) => {
-                                if let Some(message) = event.terminal_message() {
-                                    self.set_result(message.clone());
-                                    self.finished = true;
-                                }
-                                return Some(*event);
-                            }
-                            None => {
-                                // Stall: the loop's abort race is the only way
-                                // out (or a `close()` drops this future).
-                                std::future::pending::<()>().await;
-                                return None;
-                            }
-                        }
+                        self.finished = true;
+                        return None;
                     }
                 }
             }

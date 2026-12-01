@@ -70,8 +70,6 @@ async fn acp_test_bed(
         create_session(SessionEngineConfig {
             queued_steering_probe: None,
             image_model_router: None,
-            steering_mode: None,
-            follow_up_mode: None,
             cwd: dir.path().to_path_buf(),
             agent_dir: agent_dir.clone(),
             mcp_manager: None,
@@ -81,15 +79,12 @@ async fn acp_test_bed(
             tools: Vec::new(),
             custom_system_prompt: None,
             prompt_guidelines: Vec::new(),
-            generic_mcp_servers: Vec::new(),
             session_manager: None,
-            extra_host_handlers: None,
             additional_skill_paths: Vec::new(),
             additional_prompt_paths: Vec::new(),
             extra_builtin_skill_overrides: Vec::new(),
             model_info: Some(model.clone()),
             prewarm_ipython_kernel: None,
-            on_background_work_settled: None,
             queued_goal_context_purge: None,
         })
         .await

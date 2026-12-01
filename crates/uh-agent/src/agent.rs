@@ -849,15 +849,6 @@ impl Agent {
         }
     }
 
-    /// Unsubscribe by the id returned from [`Agent::subscribe`] (for callers
-    /// not holding a [`Subscription`] guard).
-    pub async fn unsubscribe(&self, id: u64) {
-        let mut shared = self.inner.shared.lock().await;
-        shared
-            .listeners
-            .retain(|(listener_id, _)| *listener_id != id);
-    }
-
     /// Current agent state (snapshot).
     pub async fn state(&self) -> AgentStateSnapshot {
         let shared = self.inner.shared.lock().await;
@@ -979,17 +970,6 @@ impl Agent {
         ));
     }
 
-    /// The steering queue's mode.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `steering_queue` mutex is poisoned (another thread
-    /// panicked while holding it).
-    #[must_use]
-    pub fn steering_mode(&self) -> QueueMode {
-        self.inner.steering_queue.lock().unwrap().mode
-    }
-
     /// Set the steering queue's mode.
     ///
     /// # Panics
@@ -1105,12 +1085,6 @@ impl Agent {
     #[must_use]
     pub fn stream_fn(&self) -> Option<&StreamFn> {
         self.inner.stream_fn.as_ref()
-    }
-
-    /// The active run's abort signal, if any (TS `get signal`).
-    #[must_use]
-    pub fn signal(&self) -> Option<AbortSignal> {
-        self.inner.current_signal()
     }
 
     /// Abort the active run (TS `abort`).

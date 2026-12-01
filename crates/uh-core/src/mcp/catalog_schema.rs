@@ -308,10 +308,12 @@ pub enum OauthKind {
 /// A bounded echo of an entry id in errors: never reprint untrusted long
 /// (possibly secret-ish) input.
 fn safe_entry_id(entry_id: &str) -> String {
-    if entry_id.len() > 64 {
-        format!("{}\u{2026}", &entry_id[..64])
+    let mut chars = entry_id.chars();
+    let truncated: String = chars.by_ref().take(64).collect();
+    if chars.next().is_some() {
+        format!("{truncated}\u{2026}")
     } else {
-        entry_id.to_string()
+        truncated
     }
 }
 
@@ -469,11 +471,10 @@ impl McpServiceEntry {
 /// Stable service id pattern (also the kernel dispatch id grammar).
 pub(crate) fn server_id_valid(server: &str) -> bool {
     let mut chars = server.chars();
-    let first = match chars.next() {
-        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => first,
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
         _ => return false,
-    };
-    let _ = first;
+    }
     let rest: Vec<char> = chars.collect();
     rest.len() <= 63
         && rest

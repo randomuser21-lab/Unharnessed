@@ -2,8 +2,6 @@
 //! session engine with a real uh-ai provider. Port of the text-mode half of
 //! modes/print-mode.ts wired onto `create_session` (the Rust engine facade).
 
-use std::sync::Arc;
-
 use uh_agent::types::Model as AgentModel;
 use uh_core::session::discovery::{
     find_most_recent_session_for_cwd, resolve_session_path, ResolvedSession, SessionSelectorError,
@@ -11,11 +9,11 @@ use uh_core::session::discovery::{
 use uh_types::ai::Model;
 
 use crate::headless_autonomous::{autonomous_runtime_config, HeadlessAutonomous};
-use crate::mode::{AppMode, MissingSubsystem, RunOptions};
+use crate::mode::{AppMode, RunOptions};
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_core::session_engine::headless::{HeadlessTerminalResult, COMPACTION_OUTCOME_CUSTOM_TYPE};
 use uh_core::session_engine::provider_adapter::{
-    map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
+    map_thinking_level, stream_once, ProviderTarget,
 };
 use uh_core::session_engine::session_events::agent_event_json;
 use uh_types::session::AgentMessage;
@@ -26,8 +24,7 @@ use uh_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
 pub struct PrintRuntime;
 
 /// The mode dispatch, without the run bookends. It never fails: a runtime
-/// failure prints itself and exits non-zero, and the typed `MissingSubsystem`
-/// channel stays reserved for unwired subsystems.
+/// failure prints itself and exits non-zero.
 fn run_inner(options: &RunOptions) -> i32 {
     // `model list` takes the full runtime path in every mode and exits
     // (TS main: listModels runs after session assembly, before any mode
@@ -42,8 +39,7 @@ fn run_inner(options: &RunOptions) -> i32 {
         };
     }
     match options.app_mode {
-        // Runtime failures print themselves and exit non-zero; the typed
-        // MissingSubsystem channel stays reserved for unwired subsystems.
+        // Runtime failures print themselves and exit non-zero.
         AppMode::Print | AppMode::Json => match run_print_mode(options) {
             Ok(code) => code,
             Err(message) => {
@@ -67,7 +63,7 @@ fn run_inner(options: &RunOptions) -> i32 {
 }
 
 impl crate::mode::Runtime for PrintRuntime {
-    fn run(&self, options: &RunOptions) -> Result<i32, MissingSubsystem> {
+    fn run(&self, options: &RunOptions) -> i32 {
         let started = std::time::Instant::now();
         tracing::info!(
             target: "harness.cli",
@@ -83,7 +79,7 @@ impl crate::mode::Runtime for PrintRuntime {
             duration_ms,
             exit_code = outcome,
         );
-        Ok(outcome)
+        outcome
     }
 }
 
@@ -250,21 +246,15 @@ pub type ProviderTargetSlot = std::sync::Arc<std::sync::RwLock<Option<ProviderTa
 /// The assembled headless engine plus the model and request auth it runs
 /// on, so host transports can drive session-command executors
 /// (compact) with the session's own model.
-struct HeadlessEngine {
-    engine: uh_core::session_engine::engine::SessionEngine,
-    model: Model,
-    api_key: Option<String>,
+pub(crate) struct HeadlessEngine {
+    pub(crate) engine: uh_core::session_engine::engine::SessionEngine,
+    pub(crate) model: Model,
+    pub(crate) api_key: Option<String>,
     /// The live provider target: the stream reads it per call, and the
     /// ACP mode's picker switches swap it (TS `setModel`'s stream
     /// re-registration; `set_model` swaps it without rebuilding the
     /// session).
-    provider_target: ProviderTargetSlot,
-}
-
-async fn build_headless_engine_parts(options: &RunOptions) -> Result<HeadlessEngine, String> {
-    let (engine, lease) = build_headless_engine_parts_with_lease(options).await?;
-    std::mem::forget(lease);
-    Ok(engine)
+    pub(crate) provider_target: ProviderTargetSlot,
 }
 
 /// The same assembly, returning the opened session's runtime lease
@@ -276,7 +266,7 @@ async fn build_headless_engine_parts_with_lease(
 ) -> Result<(HeadlessEngine, Option<uh_daemon::lease::SessionLease>), String> {
     let (session_manager, lease) = select_session_manager_with_lease(options).await?;
     if let Ok(script) = std::env::var("UNHARNESSED_FAUX_SCRIPT") {
-        let engine = build_faux_engine_with(options, &script, session_manager).await?;
+        let engine = crate::print_faux::build_faux_engine_with(options, &script, session_manager).await?;
         return Ok((engine, lease));
     }
     let engine = build_headless_engine_with(options, session_manager).await?;
@@ -378,7 +368,7 @@ async fn build_headless_engine_with(
     // mid-run switch rewrites the serving slot) and receives the LIVE
     // thinking level per batch (the engine passes its agent state's level,
     // so a mid-run `/effort` or model switch never routes at a stale level).
-    let image_model_router = headless_image_model_router(
+    let image_model_router = crate::print_image_route::headless_image_model_router(
         &provider_target,
         std::sync::Arc::clone(&armed_target),
         config.cwd.clone(),
@@ -387,18 +377,6 @@ async fn build_headless_engine_with(
     );
     let agent_model: AgentModel = uh_agent::types::Model::from(model.clone());
 
-    // TS `sdk.ts` seeds the Agent's queue modes from the settings manager
-    // (`steeringMode`/`followUpMode`): the print runtime reads the same
-    // settings, so the agent-level queues drain per
-    // the configured modes (the steering default is "all"; follow-ups
-    // keep "one-at-a-time").
-    let queue_settings = uh_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
-    let queue_mode = |mode: uh_core::settings::QueueModeSetting| match mode {
-        uh_core::settings::QueueModeSetting::All => uh_agent::agent::QueueMode::All,
-        uh_core::settings::QueueModeSetting::OneAtATime => uh_agent::agent::QueueMode::OneAtATime,
-    };
-    let steering_mode = Some(queue_mode(queue_settings.get_steering_mode()));
-    let follow_up_mode = Some(queue_mode(queue_settings.get_follow_up_mode()));
     // TS `createAgentSessionServices` builds every CLI session — print
     // included — on a manager whose `getUserServers`/`getCatalogSources`
     // closures re-read settings on every resolution (construction and
@@ -420,20 +398,18 @@ async fn build_headless_engine_with(
     };
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {
-            steering_mode,
-            follow_up_mode,
             cwd: config.cwd.clone(),
             agent_dir: config.agent_dir.clone(),
             mcp_manager: Some(mcp_manager),
             model: Some(agent_model),
             thinking_level: Some(resolve_thinking_level(config, &model)),
             stream_fn: Some(stream_fn),
-            tools: builtin_tools(&config.cwd),
+            // No model-facing built-ins: the engine adds the kernel-backed
+            // `ipython` tool itself (the TS product exposes only the REPL tool).
+            tools: Vec::new(),
             custom_system_prompt: config.system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
-            generic_mcp_servers: vec![],
             session_manager,
-            extra_host_handlers: None,
             additional_skill_paths: config
                 .skills
                 .iter()
@@ -451,7 +427,6 @@ async fn build_headless_engine_with(
             // true), so the kernel boots in the background at creation;
             // the engine's depth-0 gate matches the TS session's.
             prewarm_ipython_kernel: Some(true),
-            on_background_work_settled: None,
             queued_goal_context_purge: None,
             queued_steering_probe: None,
             image_model_router: Some(image_model_router),
@@ -504,345 +479,13 @@ fn route_authoritative_stream_fn(
     )
 }
 
-/// The auth.json (and models.json) stat identity the image-route catalog
-/// memo keys on: a change to either file's size, mtime or inode supersedes
-/// the cached set, so an OAuth refresh that rewrites auth.json (or a
-/// models.json edit) is picked up on the next batch. `None` when the file
-/// is absent — an absent auth.json still caches (the env/credential view is
-/// stable within a process), keyed on the `None` identity.
-#[derive(Clone, PartialEq, Eq)]
-struct AuthFileStamp {
-    len: u64,
-    mtime: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-fn auth_file_stamp(path: &std::path::Path) -> AuthFileStamp {
-    match std::fs::metadata(path) {
-        Ok(metadata) => AuthFileStamp {
-            len: metadata.len(),
-            mtime: metadata.modified().ok(),
-            #[cfg(unix)]
-            ino: {
-                use std::os::unix::fs::MetadataExt;
-                metadata.ino()
-            },
-        },
-        Err(_) => AuthFileStamp {
-            len: 0,
-            mtime: None,
-            #[cfg(unix)]
-            ino: 0,
-        },
-    }
-}
-
-/// The per-process memo of the image route's catalog view: the available
-/// models, the (provider, id) pairs whose request auth resolves, and each
-/// such pair's resolved request auth. Keyed on the agent dir plus the
-/// auth.json + models.json stat identity, so `decide()` does not rebuild the
-/// registry and call `get_api_key_and_headers()` for hundreds of models on
-/// every image batch, and the arm (`swap_target`) reuses the same resolved
-/// auth instead of rebuilding `AuthStorage` + `ModelRegistry` (a full
-/// catalog clone) per image arm. The resolution is recomputed only when the
-/// key changes; the cached values are cloned out under the lock so a
-/// concurrent batch never holds it across the (blocking) rebuild.
-struct ImageRouteCatalog {
-    /// The agent dir this view was resolved for: two dirs whose auth.json
-    /// and models.json are both absent share the same (empty) stat identity,
-    /// so the dir itself is part of the key.
-    agent_dir: std::path::PathBuf,
-    stamp: (AuthFileStamp, AuthFileStamp),
-    available: Vec<uh_types::ai::Model>,
-    resolvable_auth: std::collections::HashSet<(String, String)>,
-    resolved_auth:
-        std::collections::HashMap<(String, String), uh_core::models::ResolvedRequestAuth>,
-}
-
-static IMAGE_ROUTE_CATALOG: std::sync::OnceLock<std::sync::Mutex<Option<ImageRouteCatalog>>> =
-    std::sync::OnceLock::new();
-
-/// The memo's freshness key for `agent_dir`: the dir plus the auth.json and
-/// models.json stat identity.
-fn image_route_catalog_key(
-    agent_dir: &std::path::Path,
-) -> (std::path::PathBuf, (AuthFileStamp, AuthFileStamp)) {
-    (
-        agent_dir.to_path_buf(),
-        (
-            auth_file_stamp(&agent_dir.join("auth.json")),
-            auth_file_stamp(&agent_dir.join("models.json")),
-        ),
-    )
-}
-
-/// Runs `f` against the image-route catalog memo for `agent_dir`, rebuilding
-/// it (under the lock) when the agent dir or the auth.json/models.json stat
-/// identity changed. `f` clones out what it needs, so no lock is held across
-/// the caller's work.
-fn with_image_route_catalog<R>(
-    agent_dir: &std::path::Path,
-    f: impl FnOnce(&ImageRouteCatalog) -> R,
-) -> R {
-    let key = image_route_catalog_key(agent_dir);
-    let cache = IMAGE_ROUTE_CATALOG.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = cache.lock().expect("image route catalog lock");
-    let fresh = match guard.as_ref() {
-        Some(cached) => cached.agent_dir == key.0 && cached.stamp == key.1,
-        None => false,
-    };
-    if !fresh {
-        *guard = Some(build_image_route_catalog(agent_dir));
-    }
-    f(guard.as_ref().expect("image route catalog just built"))
-}
-
-/// The full catalog resolution over `agent_dir` (the memo's slow path): the
-/// available models, the (provider, id) pairs whose request auth resolves,
-/// and each pair's resolved request auth.
-fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
-    let models_json = agent_dir.join("models.json");
-    let auth = uh_core::auth::AuthStorage::create(agent_dir);
-    let mut registry = uh_core::models::ModelRegistry::create(auth, models_json.clone());
-    let available: Vec<uh_types::ai::Model> =
-        registry.get_available().into_iter().cloned().collect();
-    let mut resolved_auth: std::collections::HashMap<
-        (String, String),
-        uh_core::models::ResolvedRequestAuth,
-    > = std::collections::HashMap::with_capacity(available.len());
-    let mut resolvable_auth = std::collections::HashSet::with_capacity(available.len());
-    for model in &available {
-        let resolved = registry.get_api_key_and_headers(model, model.headers.as_ref());
-        if resolved.ok {
-            resolvable_auth.insert((model.provider.clone(), model.id.clone()));
-        }
-        resolved_auth.insert((model.provider.clone(), model.id.clone()), resolved);
-    }
-    // An OAuth refresh during resolution can rewrite auth.json: re-stat and
-    // cache against the post-resolution identity so the next batch hits the
-    // memo instead of rebuilding over the just-refreshed file.
-    let post_stamp = (
-        auth_file_stamp(&agent_dir.join("auth.json")),
-        auth_file_stamp(&models_json),
-    );
-    ImageRouteCatalog {
-        agent_dir: agent_dir.to_path_buf(),
-        stamp: post_stamp,
-        available,
-        resolvable_auth,
-        resolved_auth,
-    }
-}
-
-/// The image route's available models and resolvable-auth set, memoized per
-/// process against the agent dir + auth.json/models.json stat identity (see
-/// [`ImageRouteCatalog`]). The returned vectors are owned clones, so the
-/// caller holds no lock while it decides.
-fn image_route_catalog(
-    agent_dir: &std::path::Path,
-) -> (
-    Vec<uh_types::ai::Model>,
-    std::collections::HashSet<(String, String)>,
-) {
-    with_image_route_catalog(agent_dir, |catalog| {
-        (catalog.available.clone(), catalog.resolvable_auth.clone())
-    })
-}
-
-/// The resolved request auth for one `(provider, id)` from the same memo
-/// [`image_route_catalog`] uses, so the arm reuses the resolution `decide()`
-/// already performed instead of rebuilding `AuthStorage` + `ModelRegistry`
-/// (a full catalog clone) per image arm. `None` only when the pair is absent
-/// from the catalog (a route `decide()` accepted is always present).
-fn image_route_resolved_auth(
-    agent_dir: &std::path::Path,
-    model: &uh_types::ai::Model,
-) -> Option<uh_core::models::ResolvedRequestAuth> {
-    with_image_route_catalog(agent_dir, |catalog| {
-        catalog
-            .resolved_auth
-            .get(&(model.provider.clone(), model.id.clone()))
-            .cloned()
-    })
-}
-
-/// The headless image-model router (TS `resolveImageModelOverride` over the
-/// CLI's settings + registry, applied to the session's swappable stream
-/// target): the routing decision for one dispatched batch — `Err` is the
-/// actionable refusal that fails the turn — and the serving-target swap
-/// (`None` restores the session target).
-fn headless_image_model_router(
-    provider_target: &std::sync::Arc<
-        std::sync::RwLock<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
-    >,
-    armed_target: std::sync::Arc<
-        std::sync::Mutex<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
-    >,
-    cwd: std::path::PathBuf,
-    agent_dir: std::path::PathBuf,
-    session_model: uh_types::ai::Model,
-) -> uh_core::session_engine::image_model_routing::ImageModelRouter {
-    // The pre-route session target, captured at the FIRST arm (not at
-    // build): a mid-run model switch rewrites the live slot, and the
-    // capture-then-restore contract (arm -> serve the route -> settle ->
-    // restore) must return the SWITCHED-TO target, never the build-time
-    // snapshot. Cleared on every settle so the next arm re-captures
-    // whatever the session serves by then.
-    let armed_from = std::sync::Arc::new(std::sync::Mutex::new(None));
-    // `armed_target` (the caller's slot, shared with the stream seam) holds
-    // the routed target the arm wrote, so the settle can tell a slot that
-    // still holds the route from one a mid-run `/model` switch rewrote.
-    let armed_to = armed_target;
-    let decide_agent_dir = agent_dir.clone();
-    let decide_provider_target = std::sync::Arc::clone(provider_target);
-    let decide_armed_from = std::sync::Arc::clone(&armed_from);
-    let decide = std::sync::Arc::new(
-        move |carries_images: bool,
-              thinking_level: uh_types::ai::ModelThinkingLevel|
-              -> Result<Option<uh_core::models::ResolvedImageModel>, String> {
-            if !carries_images {
-                return Ok(None);
-            }
-            // The routing decision runs at commit and needs the SESSION
-            // model. During an armed episode the live slot holds the
-            // ROUTED target (a consecutive image batch re-decides before
-            // the previous episode settles), so the capture is the
-            // session model; un-armed, the live slot is the session
-            // target (a mid-run model switch rewrote it). The build-time
-            // pair is the fallback only when both are somehow empty.
-            let armed_capture = decide_armed_from
-                .lock()
-                .expect("armed-from lock")
-                .as_ref()
-                .map(
-                    |target: &uh_core::session_engine::provider_adapter::ProviderTarget| {
-                        target.model.clone()
-                    },
-                );
-            let session_model = armed_capture
-                .or_else(|| {
-                    decide_provider_target
-                        .read()
-                        .expect("provider target lock")
-                        .as_ref()
-                        .map(|target| target.model.clone())
-                })
-                .unwrap_or_else(|| session_model.clone());
-            let settings = uh_core::settings::SettingsManager::create(&cwd, &decide_agent_dir);
-            let image_model_reference = settings.get_image_model();
-            let block_images = settings.get_block_images();
-            // The available-model set and each model's resolved-auth
-            // identity, memoized per process and keyed on the auth.json
-            // (and models.json) stat identity: a batch re-decides against
-            // the cached (provider, id) set instead of re-probing
-            // `get_api_key_and_headers` for hundreds of catalog models on
-            // every image batch. Route acceptance uses the same
-            // resolved-auth result the arm path installs: a provider can
-            // be signed in (the status probe) while its key resolution
-            // still fails, and a route accepted on the status probe alone
-            // would arm an unauthenticated target — the image turn's
-            // content would reach the provider without credentials
-            // instead of the actionable unresolvable-reference refusal
-            // (TS resolves the auth at request time and fails the turn
-            // before any request leaves; the port refuses the reference
-            // up front).
-            let (available, resolvable_auth) = image_route_catalog(&decide_agent_dir);
-            uh_core::models::resolve_image_model_override(
-                &uh_core::models::ImageModelRoutingInputs {
-                    session_model: &session_model,
-                    thinking_level,
-                    service_tier: None,
-                    image_model_reference: image_model_reference.as_deref(),
-                    available_models: &available,
-                    // Keyed (provider, id): one provider's authenticated
-                    // row must not vouch for another provider's same-id
-                    // model (the catalog allows shared ids across
-                    // providers).
-                    has_configured_auth: &|model| {
-                        resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
-                    },
-                    block_images,
-                },
-            )
-        },
-    );
-    let swap_target = {
-        let provider_target = std::sync::Arc::clone(provider_target);
-        let armed_to = std::sync::Arc::clone(&armed_to);
-        std::sync::Arc::new(move |route: Option<&uh_core::models::ResolvedImageModel>| {
-            if let Some(resolved) = route {
-                // The first swap of the episode captures the session
-                // target it replaces (the later arms re-write the slot,
-                // so only the arm preceding them holds it).
-                let mut armed_from = armed_from.lock().expect("armed-from lock");
-                if armed_from.is_none() {
-                    armed_from.clone_from(&provider_target.read().expect("provider target lock"));
-                }
-                // The routed model's request auth comes from the same memo
-                // `decide()` filled (agent dir + auth.json/models.json stat
-                // identity): the arm reuses that resolution instead of
-                // rebuilding `AuthStorage` + `ModelRegistry` (a full
-                // catalog clone) per image arm. A pair the memo lacks (only
-                // possible if the route was accepted against a catalog the
-                // memo no longer holds) resolves to no credentials, the
-                // same as a failed resolution.
-                let resolved_auth =
-                    image_route_resolved_auth(&agent_dir, &resolved.model).unwrap_or_default();
-                let target = uh_core::session_engine::provider_adapter::ProviderTarget {
-                    api_key: resolved_auth.api_key,
-                    headers: resolved_auth.headers,
-                    model: resolved.model.clone(),
-                    service_tier: resolved.service_tier,
-                };
-                // The arm records the routed target it writes so the
-                // settle's still-routed guard can tell a slot the route
-                // still holds from one a mid-run `/model` switch rewrote
-                // (without this write the guard always passes).
-                *armed_to.lock().expect("armed-to lock") = Some(target.clone());
-                *provider_target.write().expect("provider target lock") = Some(target);
-            } else {
-                // Restore the captured session target ONLY when the slot
-                // still holds the routed target the arm wrote: a mid-run
-                // `/model` switch rewrote the slot with the new session
-                // target, and the settle must not drag requests back to
-                // the pre-route model.
-                let captured = armed_from.lock().expect("armed-from lock").take();
-                let routed = armed_to.lock().expect("armed-to lock").take();
-                let current = provider_target
-                    .read()
-                    .expect("provider target lock")
-                    .clone();
-                // The full serving target, credentials included: an ACP
-                // model switch may keep the same model id while rotating
-                // its api key or headers, and the guard must treat that
-                // slot as switched, not as the route's own.
-                let still_routed = match (&current, &routed) {
-                    (Some(current), Some(routed)) => {
-                        current.model.id == routed.model.id
-                            && current.service_tier == routed.service_tier
-                            && current.api_key == routed.api_key
-                            && current.headers == routed.headers
-                    }
-                    _ => true,
-                };
-                if still_routed {
-                    if let Some(target) = captured.or(current) {
-                        *provider_target.write().expect("provider target lock") = Some(target);
-                    }
-                }
-            }
-        })
-    };
-    uh_core::session_engine::image_model_routing::ImageModelRouter {
-        decide,
-        swap_target,
-    }
-}
-
-/// The engine alone (callers that do not drive session commands).
+/// The engine alone (callers that do not drive session commands): the
+/// assembly, with the opened session's runtime lease forgotten (the one-shot
+/// print modes hold it for the process lifetime).
 async fn build_headless_engine(options: &RunOptions) -> Result<HeadlessEngine, String> {
-    build_headless_engine_parts(options).await
+    let (engine, lease) = build_headless_engine_parts_with_lease(options).await?;
+    std::mem::forget(lease);
+    Ok(engine)
 }
 
 /// The session header line: the session file's `type: "session"` entry in
@@ -947,7 +590,7 @@ fn select_model(
 /// Resolve the session thinking level with the sdk.ts `createAgentSession`
 /// order: the CLI flag, then the settings default, then "medium" — always
 /// clamped to what the model supports.
-fn resolve_thinking_level(
+pub(crate) fn resolve_thinking_level(
     config: &crate::mode::RuntimeConfig,
     model: &Model,
 ) -> uh_agent::types::ThinkingLevel {
@@ -1194,13 +837,6 @@ pub(crate) fn render_selector_error(error: &SessionSelectorError) -> String {
         error.message(),
         error.suggestion().unwrap_or_default()
     )
-}
-
-/// Model tools for the print runtime: `ipython` only (the TS product exposes
-/// only the REPL tool to the model; `bash` and `edit` live in the kernel).
-/// The engine adds the kernel-backed `ipython` tool itself.
-fn builtin_tools(_cwd: &std::path::Path) -> Vec<Arc<dyn uh_agent::types::AgentTool>> {
-    Vec::new()
 }
 
 /// How long `-p` waits, once idle, for a pending wake (`--background-wait-ms`).
@@ -1606,174 +1242,6 @@ async fn run_prompts_and_emit(
     Ok(exit_code)
 }
 
-/// The faux-script engine: identical session assembly, scripted provider.
-/// The faux assembly over one session-manager selection (the RPC mode's
-/// replacement builds share it under the same script).
-async fn build_faux_engine_with(
-    options: &RunOptions,
-    script: &str,
-    session_manager: Option<uh_core::session::manager::SessionManager>,
-) -> Result<HeadlessEngine, String> {
-    let config = &options.config;
-    let script: serde_json::Value = serde_json::from_str(script)
-        .map_err(|error| format!("invalid UNHARNESSED_FAUX_SCRIPT: {error}"))?;
-    // Response entries: a plain string answers with fixed text;
-    // `{"systemPrompt": true}` answers with the request's system prompt
-    // (binary-level verification of session assembly; never used by the
-    // product); any other object goes through the shared faux-script
-    // parser the daemon worker seam uses — `{"text": ...}`,
-    // `{"content": [...]}` blocks (thinking, text, tool calls), and the
-    // scripted `stopReason`/`errorMessage`/`delayMs` fields the
-    // overflow-recovery harnesses script provider error turns with.
-    let response_steps: Vec<uh_ai::faux::FauxResponseStep> = script
-        .get("responses")
-        .and_then(serde_json::Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|entry| match entry {
-                    serde_json::Value::String(text) => Ok(uh_ai::faux::FauxResponseStep::Message(
-                        uh_ai::faux::faux_assistant_text_message(
-                            text,
-                            uh_ai::faux::FauxAssistantMessageOptions::default(),
-                        ),
-                    )),
-                    serde_json::Value::Object(map)
-                        if map.get("systemPrompt").and_then(serde_json::Value::as_bool)
-                            == Some(true) =>
-                    {
-                        Ok(uh_ai::faux::FauxResponseStep::Factory(std::sync::Arc::new(
-                            |context, _options, _call, _model| {
-                                Ok(uh_ai::faux::faux_assistant_text_message(
-                                    context.system_prompt.as_deref().unwrap_or_default(),
-                                    uh_ai::faux::FauxAssistantMessageOptions::default(),
-                                ))
-                            },
-                        )))
-                    }
-                    serde_json::Value::Object(_) => {
-                        uh_ai::faux::script::parse_faux_script(&serde_json::json!({
-                            "responses": [entry]
-                        }))
-                        .map(|parsed| {
-                            let mut steps = parsed.responses.into_iter();
-                            let first = steps
-                                .next()
-                                .expect("an object entry parses into one response step");
-                            debug_assert!(steps.next().is_none());
-                            first
-                        })
-                    }
-                    _ => Ok(uh_ai::faux::FauxResponseStep::Message(
-                        uh_ai::faux::faux_assistant_text_message(
-                            "",
-                            uh_ai::faux::FauxAssistantMessageOptions::default(),
-                        ),
-                    )),
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })
-        .ok_or_else(|| "UNHARNESSED_FAUX_SCRIPT requires a responses array".to_string())??;
-    // The same faux-script model contract as the daemon worker seam: a
-    // `reasoning` model makes the harness script thinking-capable turns so
-    // thinking-level resolution can be verified without the network.
-    let reasoning = script
-        .get("reasoning")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    // The script pins the context window (the harness contract):
-    // threshold/overflow verifiers size it to the probe they run.
-    let context_window = script
-        .get("contextWindow")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(100_000);
-    // The script paces the stream like a model writing (the shared
-    // script contract): a client sees each delta arrive on its own.
-    let tokens_per_second = script
-        .get("tokensPerSecond")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|rate| *rate > 0.0);
-    // The script prices the model in the catalog's shape (dollars per
-    // million tokens: `input`, `output`, `cacheRead`, `cacheWrite`), so
-    // what a conversation costs can be verified without a paid provider.
-    let cost = script
-        .get("cost")
-        .cloned()
-        .and_then(|cost| serde_json::from_value::<uh_types::ai::ModelCost>(cost).ok());
-    // The stable faux identity (`api: "faux"`, `provider: "faux"`) the
-    // daemon's scripted engine registers under: verification fixtures can
-    // declare faux-provider models in models.json, and the ACP pickers'
-    // in-process discovery then resolves them like real auth-configured
-    // models.
-    let registration =
-        uh_ai::faux::register_faux_provider(uh_ai::faux::RegisterFauxProviderOptions {
-            api: Some("faux".to_string()),
-            provider: Some("faux".to_string()),
-            models: Some(vec![uh_ai::faux::FauxModelDefinition {
-                id: "faux-1".to_string(),
-                name: Some("Faux Model".to_string()),
-                reasoning: Some(reasoning),
-                input: Some(vec![uh_types::ai::ModelInput::Text]),
-                cost,
-                context_window: Some(context_window),
-                max_tokens: Some(4_096),
-            }]),
-            tokens_per_second,
-            ..Default::default()
-        });
-    registration.set_responses(response_steps);
-    let model = registration.get_model();
-    let agent_model = uh_agent::types::Model::from(model.clone());
-    let provider_target: ProviderTargetSlot =
-        std::sync::Arc::new(std::sync::RwLock::new(Some(ProviderTarget {
-            api_key: None,
-            model: model.clone(),
-            service_tier: None,
-            headers: None,
-        })));
-    let stream_fn = switchable_stream_fn(std::sync::Arc::clone(&provider_target));
-    // The faux path shares the session-manager wiring (persist / --no-session
-    // / --resume / --continue) with the real provider path so binary-level
-    // tests can verify persistence without the network.
-    let engine = uh_core::session_engine::engine::create_session(
-        uh_core::session_engine::engine::SessionEngineConfig {
-            steering_mode: None,
-            follow_up_mode: None,
-            cwd: config.cwd.clone(),
-            agent_dir: config.agent_dir.clone(),
-            mcp_manager: None,
-            model: Some(agent_model),
-            thinking_level: Some(resolve_thinking_level(config, &model)),
-            stream_fn: Some(stream_fn),
-            tools: builtin_tools(&config.cwd),
-            custom_system_prompt: config.system_prompt.clone(),
-            prompt_guidelines: config.append_system_prompt.clone(),
-            generic_mcp_servers: vec![],
-            session_manager,
-            extra_host_handlers: None,
-            additional_skill_paths: vec![],
-            additional_prompt_paths: vec![],
-            extra_builtin_skill_overrides: vec![],
-            model_info: Some(model.clone()),
-            // The faux engine is a Rust-only verification harness, not a
-            // product surface: no background kernel boot in tests.
-            prewarm_ipython_kernel: None,
-            on_background_work_settled: None,
-            queued_goal_context_purge: None,
-            queued_steering_probe: None,
-            image_model_router: None,
-        },
-    )
-    .await
-    .map_err(|error| format!("{error:#}"))?;
-    Ok(HeadlessEngine {
-        engine,
-        model,
-        api_key: None,
-        provider_target,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     // --- print-mode MCP wiring (TS `createAgentSessionServices` parity) ---
@@ -1832,7 +1300,7 @@ mod tests {
         let armed_target: std::sync::Arc<
             std::sync::Mutex<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
         > = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let router = super::headless_image_model_router(
+        let router = crate::print_image_route::headless_image_model_router(
             &provider_target,
             std::sync::Arc::clone(&armed_target),
             home.path().to_path_buf(),

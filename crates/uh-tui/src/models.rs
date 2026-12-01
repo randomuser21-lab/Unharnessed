@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+use crate::r#match::contains;
 use crate::providers::Provider;
 use crate::text::clean;
 
@@ -107,7 +108,7 @@ pub fn matching<'a>(
             let all = format!("{} {} {maker}", model.name, model.id).to_lowercase();
             words
                 .iter()
-                .all(|word| all.contains(word))
+                .all(|word| contains(&all, word))
                 .then_some((maker.to_lowercase(), model))
         })
         .collect();

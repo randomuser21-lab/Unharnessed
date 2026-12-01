@@ -23,7 +23,7 @@ use uh_core::session_engine::{PromptOptions, PromptOutcome, StreamingBehavior};
 use super::compaction_arms::{CompactionCheckRun, ThresholdGoalQueue};
 use super::goal_continuation;
 use super::internal_error;
-use super::meta::{self, UnharnessedAutonomousMeta, UnharnessedEventPhase, UnharnessedOutcome};
+use super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
 use super::session::{self, AcpSession, TurnBoundary};
 use super::stop_reason_response;
 use super::types::{AcpSessionUpdate, PromptParams};
@@ -33,12 +33,6 @@ use super::{events, jsonrpc, producer, AcpModeState, AcpStopReason, ConnectionSt
 /// A refresh that never finishes cannot park a detached turn (or its close)
 /// forever; a cancel escapes the wait earlier through `cancel_watcher`.
 const SETTLE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The `_meta.autonomous` accounting for a completion update: shared with
-/// the daemon-attached settlement (meta.rs).
-fn autonomous_meta(status: &AgentAutonomousStatus) -> UnharnessedAutonomousMeta {
-    meta::autonomous_meta(status)
-}
 
 pub(super) async fn handle_session_prompt(
     id: Value,
@@ -927,7 +921,7 @@ async fn run_session_command_segment(
         None
     };
     if let Some(event) = compaction_event {
-        publish_engine_event(session, &event).await;
+        session.publish_engine_event(&event).await;
     }
     publish_command_output(session, command.name, &execution).await;
     if command.name == "compact" && execution.compaction.is_some() {
@@ -1018,12 +1012,6 @@ async fn publish_command_output(
             .publish(&update, turn_id, UnharnessedEventPhase::Event, None)
             .await;
     }
-}
-
-/// Publish one adapter event through the session producer at the active
-/// turn.
-async fn publish_engine_event(session: &Arc<AcpSession>, event: &events::AcpEngineEvent) {
-    session.publish_engine_event(event).await;
 }
 
 /// Settle one finished turn: the correlated boundary envelope, the response,
@@ -1129,7 +1117,7 @@ async fn settle_turn(
         let status = session.autonomous_status().await;
         status.enabled.then_some(status)
     };
-    let autonomous_meta = autonomous_status.as_ref().map(autonomous_meta);
+    let autonomous_meta = autonomous_status.as_ref().map(meta::autonomous_meta);
     // The remaining continuation slots the quiescence observation reports:
     // the configured budget minus what the run consumed (zero when no
     // autonomous run is active).
