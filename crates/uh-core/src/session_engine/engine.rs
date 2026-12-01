@@ -452,6 +452,12 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             ),
         ));
     }
+    if !tools.iter().any(|tool| tool.name() == "verify") {
+        tools.push(uh_agent::agent_loop::verify_tool_with_budget(
+            8,
+            Some(cwd.to_string_lossy().into_owned()),
+        ));
+    }
     let active_tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
 
     // The TS prewarm (agent-session.ts `_buildRuntime`, behind
