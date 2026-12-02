@@ -28,14 +28,18 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v4", "v7"] }
 sha2 = "0.10"
 getrandom = "0.3"
+rand = "0.8"
 url = "2"
 globset = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 unicode-normalization = "0.1"
 serde_yaml = "0.9"
+toml = "0.8"
 ignore = "0.4"
 strsim = "0.11"
 tempfile = "3"
+# RFC3339 formatting via the well-known `time` format (orphan journal).
+time = { version = "0.3", features = ["formatting"] }
 
 [dev-dependencies]
 # The traces rate-gate test runs on paused tokio time (the 12s platform

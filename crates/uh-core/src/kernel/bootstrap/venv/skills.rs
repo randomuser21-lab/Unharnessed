@@ -41,68 +41,25 @@ pub(super) fn file_content_hash(path: &Path) -> String {
     }
 }
 
-/// The portion of a TOML line before an inline `#` comment. A `#` inside a
-/// single- or double-quoted string is data, not a comment (TOML double-quoted
-/// strings also honour backslash escapes; literal single-quoted ones do not).
-fn strip_inline_comment(line: &str) -> &str {
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, ch) {
-            (Some('"'), '\\') => escaped = true,
-            (Some(open), current) if current == open => quote = None,
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '#') => return &line[..index],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn read_toml_project_section(pyproject_path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(pyproject_path).ok()?;
-    let mut start = None;
-    for (index, line) in text.lines().enumerate() {
-        if strip_inline_comment(line).trim() == "[project]" {
-            start = Some(index + 1);
-            break;
-        }
-    }
-    let start = start?;
-    let mut section = String::new();
-    for line in text.lines().skip(start) {
-        let line = strip_inline_comment(line);
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            break;
-        }
-        section.push_str(line);
-        section.push('\n');
-    }
-    Some(section)
+/// Parse a pyproject.toml into a generic TOML value, or `None` when the file
+/// is unreadable or is not valid TOML. Every caller treats `None` as "no
+/// project metadata" and falls back to its default, matching the previous
+/// best-effort line parser (which never failed, only found nothing).
+fn read_pyproject_toml(skill: &BootstrapPythonSkill) -> Option<toml::Value> {
+    let text = std::fs::read_to_string(Path::new(&skill.pyproject_path)).ok()?;
+    text.parse::<toml::Value>().ok()
 }
 
 pub(super) fn read_python_skill_project_name(skill: &BootstrapPythonSkill) -> String {
-    let section = read_toml_project_section(Path::new(&skill.pyproject_path));
-    let name = section.and_then(|text| {
-        for line in text.lines() {
-            let trimmed = strip_inline_comment(line).trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("name")
-                .and_then(|r| r.trim_start().strip_prefix('='))
-            {
-                let value = rest.trim().trim_matches(|c| c == '"' || c == '\'');
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-        None
-    });
+    let name = read_pyproject_toml(skill)
+        .and_then(|value| {
+            value
+                .get("project")
+                .and_then(|project| project.get("name"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|name| !name.is_empty());
     name.unwrap_or_else(|| skill.import_name.replace('_', "-"))
 }
 
@@ -121,82 +78,25 @@ fn parse_dependency_package_name(dependency: &str) -> Option<String> {
     Some(name.replace('_', "-").to_lowercase())
 }
 
-/// Index of the first `]` outside quoted strings, or `None` when the array
-/// continues on a later line.
-fn dependency_array_end(text: &str) -> Option<usize> {
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, ch) {
-            (Some('"'), '\\') => escaped = true,
-            (Some(open), current) if current == open => quote = None,
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, ']') => return Some(index),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn push_dependency_names(fragment: &str, dependencies: &mut Vec<String>) {
-    for raw in fragment.split(',') {
-        let candidate = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-        if candidate.is_empty() {
-            continue;
-        }
-        if let Some(name) = parse_dependency_package_name(candidate) {
-            dependencies.push(name);
-        }
-    }
-}
-
-/// Names in the `[project] dependencies` array, tolerating quotes/escapes,
-/// inline comments, and both single-line and multiline array styles.
+/// Names in the `[project] dependencies` array. The `toml` crate already
+/// handles quotes/escapes, inline comments, and both single-line and
+/// multiline array styles, so each array element is one dependency string.
 pub(super) fn read_python_skill_dependency_names(skill: &BootstrapPythonSkill) -> Vec<String> {
-    let Some(section) = read_toml_project_section(Path::new(&skill.pyproject_path)) else {
+    let Some(value) = read_pyproject_toml(skill) else {
         return Vec::new();
     };
-    let mut dependencies = Vec::new();
-    // Contents of an array whose closing `]` has not been seen yet. Keeping
-    // this as owned text lets the same parser handle `dependencies = [a, b]`
-    // and `dependencies = [\n a,\n b,\n]` without inventing deps from the
-    // keys that follow the array.
-    let mut pending: Option<String> = None;
-    for line in section.lines() {
-        let trimmed = strip_inline_comment(line).trim();
-        if let Some(buffer) = pending.take() {
-            let mut buffer = buffer;
-            buffer.push(' ');
-            buffer.push_str(trimmed);
-            match dependency_array_end(&buffer) {
-                Some(end) => push_dependency_names(&buffer[..end], &mut dependencies),
-                None => pending = Some(buffer),
-            }
-            continue;
-        }
-        let Some(rest) = trimmed
-            .strip_prefix("dependencies")
-            .and_then(|rest| rest.trim_start().strip_prefix('='))
-        else {
-            continue;
-        };
-        let Some(bracket) = rest.find('[') else {
-            continue;
-        };
-        let after = rest[bracket + 1..].trim_start();
-        match dependency_array_end(after) {
-            Some(end) => push_dependency_names(&after[..end], &mut dependencies),
-            None => pending = Some(after.to_string()),
-        }
-    }
-    if let Some(buffer) = pending {
-        push_dependency_names(&buffer, &mut dependencies);
-    }
+    let Some(dependencies) = value
+        .get("project")
+        .and_then(|project| project.get("dependencies"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
     dependencies
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .filter_map(parse_dependency_package_name)
+        .collect()
 }
 
 pub(crate) fn to_bootstrap_skill(skill: &KernelPythonSkill) -> BootstrapPythonSkill {

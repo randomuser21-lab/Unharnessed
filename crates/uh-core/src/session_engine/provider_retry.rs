@@ -9,6 +9,7 @@
 //! `provider_stream_failure` diagnostic whose details carry the classified
 //! kind, HTTP status, and server-requested `retryAfterMs`.
 
+use rand::Rng;
 use serde_json::Value;
 use uh_agent::types::{AssistantContent, AssistantMessage};
 
@@ -230,22 +231,13 @@ pub fn jittered_delay_ms(delay_ms: u64, rand01: f64) -> u64 {
     ((delay_ms as f64) * factor).round() as u64
 }
 
-/// One uniform sample in `[0, 1]` for [`jittered_delay_ms`]: a time-seeded
-/// xorshift step (uniformity is not security here, only spread across
-/// concurrent processes).
+/// One uniform sample in `[0, 1]` for [`jittered_delay_ms`]: a coarse
+/// `rand` draw (uniformity is not security here, only spread across
+/// concurrent processes). The sample keeps the same 1/10_000 granularity as
+/// the previous hand-rolled xorshift, so the jitter distribution is
+/// unchanged.
 pub fn retry_jitter_rand01() -> f64 {
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let count = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::from(duration.subsec_nanos()) ^ (duration.as_secs() << 32)
-        });
-    let mut x = nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    (x % 10_000) as f64 / 10_000.0
+    rand::thread_rng().gen_range(0..10_000) as f64 / 10_000.0
 }
 
 /// The server-requested wait when it exceeds the policy cap (0 disables it).

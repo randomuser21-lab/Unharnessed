@@ -67,22 +67,8 @@ pub fn kind(bytes: &[u8]) -> Option<&'static str> {
 /// `bytes` in base64, padded.
 #[must_use]
 pub fn base64(bytes: &[u8]) -> String {
-    const SIXES: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut coded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let bits = (0..3).fold(0_u32, |bits, at| {
-            (bits << 8) | u32::from(chunk.get(at).copied().unwrap_or(0))
-        });
-        for at in 0..4 {
-            let six = (bits >> (18 - 6 * at)) & 63;
-            coded.push(if at <= chunk.len() {
-                char::from(SIXES[six as usize])
-            } else {
-                '='
-            });
-        }
-    }
-    coded
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// The image `bytes` are, called `name`, for a message to carry.

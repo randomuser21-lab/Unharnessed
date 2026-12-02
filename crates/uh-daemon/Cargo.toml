@@ -6,6 +6,7 @@ license.workspace = true
 description = "ACP stdio transport and session leases."
 
 [dependencies]
+base64 = "0.22"
 uh-types = { path = "../uh-types" }
 uh-core = { path = "../uh-core" }
 uh-agent = { path = "../uh-agent" }
@@ -17,6 +18,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 sha2 = "0.10"
+http = "1"
+url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 
 [dev-dependencies]

@@ -22,6 +22,8 @@ serde_json = { workspace = true }
 base64 = "0.22"
 # argv parsing: clap derive is the single source of truth for the flag surface.
 clap = { version = "4", features = ["derive"] }
+# MCP `add --url` validation/normalization goes through the `url` crate.
+url = "2"
 
 [[bin]]
 name = "unharnessed"
@@ -31,7 +33,6 @@ path = "src/main.rs"
 tempfile = "3"
 libc = "0.2"
 futures = { workspace = true }
-url = "2"
 
 [lints.clippy]
 # uh-cli keeps its OWN lints table (not `workspace = true`): the
