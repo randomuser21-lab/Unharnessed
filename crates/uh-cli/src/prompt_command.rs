@@ -34,9 +34,6 @@ fn parse_args(args: &[String]) -> Result<PromptCommandArgs, String> {
                 };
                 parsed.cwd = Some(value.clone());
             }
-            "--help" | "-h" => {
-                return Err(String::new());
-            }
             other => return Err(format!("unknown option {other:?}")),
         }
     }
@@ -205,11 +202,6 @@ mod tests {
             parse_args(&["--model".to_string()]),
             Err("--model requires a value".to_string())
         );
-    }
-
-    #[test]
-    fn help_request_prints_usage() {
-        assert_eq!(run_prompt_command(&["--help".to_string()]), 0);
     }
 
     #[test]

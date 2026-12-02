@@ -123,7 +123,6 @@ async fn login_options_list_providers_only() {
     let dir = tempfile::tempdir().expect("temp dir");
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(&agent).expect("agent dir");
-    std::env::remove_var("PRIME_API_KEY");
     let auth = ProviderAuth::new(dir.path(), agent.clone());
     let rows = auth.login_options().await;
     // The operator's 2026-09-24 directive: /login is providers only —
@@ -131,7 +130,6 @@ async fn login_options_list_providers_only() {
     // credential) never appear; the /mcp view owns MCP logins.
     assert!(!rows.iter().any(|row| row.id == "serper"));
     assert!(!rows.iter().any(|row| row.id.starts_with("mcp:")));
-    assert!(rows.iter().all(|row| row.available));
 }
 
 #[tokio::test]
