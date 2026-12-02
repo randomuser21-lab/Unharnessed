@@ -150,34 +150,14 @@ pub fn record_orphan_process_state(pid: i32, active: bool) {
 
 fn iso8601_now() -> String {
     // RFC3339 UTC timestamp with second precision; the field is informational.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs() as i64;
-    let (year, month, day, hh, mm, ss) = civil_from_unix(secs);
-    format!("{year:04}-{month:02}-{day:02}T{hh:02}:{mm:02}:{ss:02}Z")
-}
-
-fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    // Howard Hinnant's civil_from_days algorithm.
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (hh, mm, ss) = (
-        (rem / 3600) as u32,
-        ((rem % 3600) / 60) as u32,
-        (rem % 60) as u32,
-    );
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d, hh, mm, ss)
+    // `time`'s well-known Rfc3339 renders a whole-second instant without a
+    // fractional part and with a `Z` suffix, matching the previous hand-rolled
+    // formatting byte for byte.
+    let now = time::OffsetDateTime::now_utc();
+    let whole_seconds = now.replace_nanosecond(0).unwrap_or(now);
+    whole_seconds
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }
 
 /// Read the still-active orphan processes recorded by this host process.
@@ -291,11 +271,5 @@ mod tests {
         let id = get_process_start_id(std::process::id() as i32);
         let id = id.expect("own pid must be readable");
         assert!(id.starts_with("proc:") || id.starts_with("ps:"));
-    }
-
-    #[test]
-    fn civil_conversion_known_dates() {
-        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
-        assert_eq!(civil_from_unix(1_700_000_000), (2023, 11, 14, 22, 13, 20));
     }
 }

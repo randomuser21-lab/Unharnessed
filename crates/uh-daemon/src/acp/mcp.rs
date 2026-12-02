@@ -55,23 +55,17 @@ pub(super) fn server_name_matches_pattern(name: &str, max: usize) -> bool {
         && rest.chars().count() < max
 }
 
-/// Node `validateHeaderName`: an RFC 7230 token.
+/// Node `validateHeaderName`: an RFC 7230 token, as the `http` crate
+/// parses it (`HeaderName::from_bytes` rejects the separators and any
+/// non-token byte, and lowercases the name).
 fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().all(|c| {
-            matches!(
-                c,
-                '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '.' | '^' | '_' | '`' | '|' | '~'
-            ) || c.is_ascii_alphanumeric()
-                || c == '-'
-        })
+    http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
-/// Node `validateHeaderValue`: printable + HTAB, no NUL/CR/LF.
+/// Node `validateHeaderValue`: printable + HTAB, no NUL/CR/LF, which is
+/// exactly the byte range `HeaderValue::from_str` accepts.
 fn valid_header_value(value: &str) -> bool {
-    value
-        .chars()
-        .all(|c| c == '\t' || (' '..='~').contains(&c) || c as u32 >= 0x80)
+    http::header::HeaderValue::from_str(value).is_ok()
 }
 
 /// TS `entries()`: name/value pairs into a map with duplicate detection.
@@ -173,12 +167,16 @@ fn pair_list(object: &serde_json::Map<String, Value>, key: &str) -> Option<Vec<(
 }
 
 /// Validate an http(s) URL without embedded credentials (TS `new URL`
-/// parsing plus the protocol/username/password checks).
-fn validate_http_url(server: &str, url: &str) -> Result<(), String> {
-    let parsed = parse_url(url).ok_or(format!("MCP server {server} has an invalid HTTP URL"))?;
-    if (parsed.scheme != "http" && parsed.scheme != "https")
-        || !parsed.username.is_empty()
-        || parsed.password.is_some()
+/// parsing plus the protocol/username/password checks), using the WHATWG
+/// parser of the `url` crate.
+fn validate_http_url(server: &str, raw: &str) -> Result<(), String> {
+    // `Url::parse` fails on a missing or malformed scheme exactly where the
+    // hand-rolled split used to return `None`.
+    let invalid = || format!("MCP server {server} has an invalid HTTP URL");
+    let parsed = url::Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
     {
         return Err(format!(
             "MCP server {server} must use an HTTP(S) URL without embedded credentials"
@@ -187,38 +185,37 @@ fn validate_http_url(server: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The pieces of a URL the admission checks need, as the settings-file
+/// validator classifies them: the lowercased scheme and the raw text that
+/// followed `scheme:` (its own host rules keep seeing the bytes the user
+/// wrote). `parse` is [`url::Url::parse`], so the scheme is only accepted
+/// where the WHATWG parser accepts it; `rest` is `None` when the input does
+/// not separate into `scheme:` plus a remainder, which the parser rejects.
 pub(super) struct ParsedUrl {
     pub scheme: String,
-    pub username: String,
-    pub password: Option<String>,
-    /// Everything after `scheme:` — the authority/path the caller classifies
-    /// with its own host rules (`settings::url_host`).
-    pub rest: String,
+    pub rest: Option<String>,
 }
 
-/// Minimal URL split for the admission checks (no `url` crate): scheme,
-/// credentials, and the raw rest. Shared by the ACP `mcpServers` validator
-/// and the settings-file validator, which read the pieces they need —
-/// `url.protocol`/`username`/`password` here, the scheme and host there.
-pub(super) fn parse_url(url: &str) -> Option<ParsedUrl> {
-    let (scheme, rest) = url.split_once(':')?;
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-    {
-        return None;
+impl ParsedUrl {
+    pub(super) fn parse(url: &str) -> Option<Self> {
+        // Detect the scheme by the `scheme:` split, not `Url::parse`: the
+        // WHATWG parser rejects `https:` (empty host) as a whole, but the
+        // settings validator needs the scheme to tell "no scheme" from "no
+        // host" (the host rules are the caller's). A scheme is a non-empty
+        // run of alnum/`+`/`-`/`.` before the first `:`.
+        let (scheme, rest) = url.split_once(':')?;
+        if scheme.is_empty()
+            || !scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+        {
+            return None;
+        }
+        Some(Self {
+            scheme: scheme.to_lowercase(),
+            rest: Some(rest.to_string()),
+        })
     }
-    let rest = rest.trim_start_matches("//");
-    let (authority, _) = rest.split_once(['/', '?', '#']).unwrap_or((rest, ""));
-    let (credentials, _) = authority.rsplit_once('@').unwrap_or(("", authority));
-    let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
-    Some(ParsedUrl {
-        scheme: scheme.to_lowercase(),
-        username: username.to_string(),
-        password: (!password.is_empty()).then(|| password.to_string()),
-        rest: rest.to_string(),
-    })
 }
 
 /// Resolve the wire `mcpServers` array into session server configs,

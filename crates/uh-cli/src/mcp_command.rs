@@ -2,7 +2,6 @@
 //! with the minimal `mcpServers` settings store it reads and writes.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -505,215 +504,18 @@ fn validate_env_name(value: &str, option: &str) -> Result<String> {
 
 fn validate_http_url(value: &str) -> Result<String> {
     // Admission matches the daemon: an absolute http(s) URL with no embedded
-    // credentials. Normalization matches `new URL(value).toString()` so the
-    // stored value is exactly the form the daemon reads back: lowercase
-    // scheme/host, no default port, resolved dot segments, encoded space.
-    let Some((raw_scheme, rest)) = split_scheme(value) else {
-        bail!("Invalid MCP URL: {value}");
-    };
-    let scheme = raw_scheme.to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https") {
+    // credentials. The `url` crate is the WHATWG parser `new URL()` implements,
+    // so its serialization is exactly the stored form the daemon reads back:
+    // lowercase scheme/host, no default port, resolved dot segments, encoded
+    // space.
+    let parsed = url::Url::parse(value).map_err(|_| anyhow!("Invalid MCP URL: {value}"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         bail!("MCP URL must be an http(s) URL without embedded credentials.");
     }
-
-    // The WHATWG parser skips extra slashes/backslashes after the scheme and
-    // treats backslashes as slashes for special (http(s)) URLs.
-    let rest = rest.trim_start_matches(['/', '\\']);
-    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let tail = &rest[authority_end..];
-
-    let hostport = match authority.rsplit_once('@') {
-        Some((userinfo, hostport)) => {
-            let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-            if !username.is_empty() || !password.is_empty() {
-                bail!("MCP URL must be an http(s) URL without embedded credentials.");
-            }
-            hostport // `@host` has no credentials in WHATWG; they are dropped.
-        }
-        None => authority,
-    };
-
-    let (host, port) = split_host_port(hostport, value)?;
-    if host.is_empty()
-        || host
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-    {
-        bail!("Invalid MCP URL: {value}");
-    }
-    let default_port =
-        (scheme == "http" && port == Some(80)) || (scheme == "https" && port == Some(443));
-    let host_lower = host.to_ascii_lowercase();
-    let authority_out = match port {
-        Some(port) if !default_port => format!("{host_lower}:{port}"),
-        _ => host_lower,
-    };
-
-    Ok(format!(
-        "{scheme}://{authority_out}{}",
-        normalize_tail(tail)
-    ))
-}
-
-/// Split a `host[:port]` authority, rejecting a non-numeric or out-of-range
-/// port (`new URL("http://h:bad/x")` throws). An empty port means no port.
-fn split_host_port<'a>(hostport: &'a str, value: &str) -> Result<(&'a str, Option<u16>)> {
-    let (host, raw_port) = if let Some(bracketed) = hostport.strip_prefix('[') {
-        let Some(end) = bracketed.find(']') else {
-            bail!("Invalid MCP URL: {value}");
-        };
-        let close = end + 1; // index of `]` within `hostport`
-        let remainder = &hostport[close + 1..];
-        let port = match remainder {
-            "" => None,
-            rest => Some(
-                rest.strip_prefix(':')
-                    .ok_or_else(|| anyhow!("Invalid MCP URL: {value}"))?,
-            ),
-        };
-        (&hostport[..=close], port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (hostport, None),
-        }
-    };
-    let port = match raw_port {
-        None | Some("") => None,
-        Some(raw) if raw.bytes().all(|byte| byte.is_ascii_digit()) => Some(
-            raw.parse::<u16>()
-                .map_err(|_| anyhow!("Invalid MCP URL: {value}"))?,
-        ),
-        Some(_) => bail!("Invalid MCP URL: {value}"),
-    };
-    Ok((host, port))
-}
-
-/// Normalize everything after the authority: dot segments in the path, a
-/// leading `/` for an empty path, `\` as `/`, and percent-encoding of the
-/// characters `new URL()` encodes. Existing `%XX` escapes are preserved.
-fn normalize_tail(tail: &str) -> String {
-    let path_end = [tail.find('?'), tail.find('#')]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(tail.len());
-    let raw_path = &tail[..path_end];
-    let remainder = &tail[path_end..];
-    let (raw_query, raw_fragment) = match remainder.strip_prefix('?') {
-        Some(after_question) => match after_question.split_once('#') {
-            Some((query, fragment)) => (Some(query), Some(fragment)),
-            None => (Some(after_question), None),
-        },
-        None => (None, remainder.strip_prefix('#')),
-    };
-
-    let path = remove_dot_segments(&raw_path.replace('\\', "/"));
-    let mut out = percent_encode(&path, UrlComponent::Path);
-    if let Some(query) = raw_query {
-        out.push('?');
-        out.push_str(&percent_encode(query, UrlComponent::Query));
-    }
-    if let Some(fragment) = raw_fragment {
-        out.push('#');
-        out.push_str(&percent_encode(fragment, UrlComponent::Fragment));
-    }
-    out
-}
-
-#[derive(Clone, Copy)]
-enum UrlComponent {
-    Path,
-    Query,
-    Fragment,
-}
-
-fn remove_dot_segments(path: &str) -> String {
-    let absolute = path.starts_with('/');
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            _ => segments.push(segment),
-        }
-    }
-    let mut out = String::new();
-    if absolute {
-        out.push('/');
-    }
-    out.push_str(&segments.join("/"));
-    if trailing_slash && !out.ends_with('/') {
-        out.push('/');
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
-}
-
-fn percent_encode(input: &str, component: UrlComponent) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'%'
-            && index + 2 < bytes.len()
-            && bytes[index + 1].is_ascii_hexdigit()
-            && bytes[index + 2].is_ascii_hexdigit()
-        {
-            out.push('%');
-            out.push(bytes[index + 1] as char);
-            out.push(bytes[index + 2] as char);
-            index += 3;
-            continue;
-        }
-        if must_percent_encode(byte, component) {
-            write!(out, "%{byte:02X}").unwrap();
-        } else if byte.is_ascii() {
-            out.push(byte as char);
-        } else {
-            // Non-ASCII is emitted as its UTF-8 bytes, as `new URL()` does.
-            write!(out, "%{byte:02X}").unwrap();
-        }
-        index += 1;
-    }
-    out
-}
-
-fn must_percent_encode(byte: u8, component: UrlComponent) -> bool {
-    if byte <= b' ' || byte == 0x7f || !byte.is_ascii() {
-        return true;
-    }
-    match component {
-        UrlComponent::Path => matches!(byte, b'"' | b'<' | b'>' | b'`' | b'{' | b'}'),
-        UrlComponent::Query => matches!(byte, b'"' | b'\'' | b'<' | b'>'),
-        UrlComponent::Fragment => matches!(byte, b'"' | b'<' | b'>' | b'`'),
-    }
-}
-
-fn split_scheme(value: &str) -> Option<(&str, &str)> {
-    let (scheme, rest) = value.split_once(':')?;
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-    {
-        return None;
-    }
-    if !scheme
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-    {
-        return None;
-    }
-    Some((scheme, rest))
+    Ok(parsed.into())
 }
 
 #[cfg(test)]

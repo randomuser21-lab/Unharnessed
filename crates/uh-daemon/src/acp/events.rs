@@ -360,14 +360,12 @@ fn ipython_rich_output(result: &Value) -> Option<Value> {
     Some(Value::Object(rich))
 }
 
-/// Decoded byte length of a base64 payload, without materializing it.
+/// Decoded byte length of a base64 payload.
 fn base64_byte_length(data: &str) -> usize {
-    let padding = if data.ends_with("==") {
-        2
-    } else {
-        usize::from(data.ends_with('='))
-    };
-    ((data.len() * 3) / 4).saturating_sub(padding)
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_or(0, |decoded| decoded.len())
 }
 
 #[cfg(test)]

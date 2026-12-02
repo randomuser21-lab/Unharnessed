@@ -6,6 +6,7 @@ license.workspace = true
 description = "The terminal UI."
 
 [dependencies]
+base64 = "0.22"
 serde_json = { workspace = true }
 tracing = { workspace = true }
 # The terminal: its double buffer (only the cells that changed are written)
