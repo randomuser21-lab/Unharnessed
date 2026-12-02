@@ -46,7 +46,6 @@ fn run(home: &Path, args: &[&str], script: &Value) -> (String, String, i32) {
         .env_remove("UNHARNESSED_CODING_AGENT_DIR")
         .env_remove("UNHARNESSED_SESSION_DIR")
         .env_remove("UNHARNESSED_CODING_AGENT_SESSION_DIR")
-        .env_remove("PRIME_API_KEY")
         .current_dir(home)
         .output()
         .expect("binary present");

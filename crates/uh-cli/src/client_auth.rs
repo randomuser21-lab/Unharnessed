@@ -86,13 +86,13 @@ pub async fn run_mcp_auth_command(
                 format!("{error:#}")
             }
         },
-        (Some("login"), _, false) | (Some("login"), None, true) => {
+        (Some("login"), _, false) => {
             "Usage: /mcp login <name> (e.g. /mcp login linear)".to_string()
         }
-        (Some("paste"), _, false) | (Some("paste"), None, true) => {
+        (Some("paste"), _, false) => {
             "Usage: /mcp paste <name> (a requires-setup token service)".to_string()
         }
-        (Some("logout"), _, false) | (Some("logout"), None, true) => {
+        (Some("logout"), _, false) => {
             "Usage: /mcp logout <name>".to_string()
         }
         _ => "Usage: /mcp login <name> | /mcp paste <name> | /mcp logout <name>".to_string(),

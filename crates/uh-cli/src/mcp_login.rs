@@ -93,8 +93,6 @@ impl TerminalMcpAuth {
         ui: &dyn McpLoginUi,
         http: &dyn OAuthHttp,
     ) -> Result<String> {
-        // Unknown and non-OAuth servers fail with the TS wording
-        // (`runMcpLogin`'s provider lookup).
         let context = self.manager().login_context(server)?;
         context.run(ui, http).await?;
         // TS: `Connected <name>.` after the post-login reload; the skill

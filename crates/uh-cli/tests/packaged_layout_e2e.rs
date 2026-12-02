@@ -183,7 +183,6 @@ impl Sandbox {
             .env_remove("UNHARNESSED_KERNEL_VENV")
             .env_remove("UNHARNESSED_SESSION_DIR")
             .env_remove("UNHARNESSED_CODING_AGENT_SESSION_DIR")
-            .env_remove("PRIME_API_KEY")
             .current_dir(&self.cwd);
         command
     }

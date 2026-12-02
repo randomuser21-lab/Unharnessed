@@ -21,12 +21,6 @@ pub struct PublicCommandResult {
     pub exit_code: Option<i32>,
 }
 
-const HANDLED: fn() -> PublicCommandResult = || PublicCommandResult {
-    handled: true,
-    args: vec![],
-    exit_code: None,
-};
-
 fn continue_with(args: Vec<String>) -> PublicCommandResult {
     PublicCommandResult {
         handled: false,
@@ -35,8 +29,8 @@ fn continue_with(args: Vec<String>) -> PublicCommandResult {
     }
 }
 
-/// The error message used when a routed command needs a runtime subsystem that
-/// is not linked into this build yet.
+/// Print a routed command's error: `Error: <message>` (plus the optional hint)
+/// on stderr, yielding an exit-1 result.
 fn fail(message: impl AsRef<str>, hint: Option<String>) -> PublicCommandResult {
     eprintln!("Error: {}", message.as_ref());
     if let Some(hint) = hint {
@@ -49,8 +43,14 @@ fn fail(message: impl AsRef<str>, hint: Option<String>) -> PublicCommandResult {
     }
 }
 
+/// The result for a command that was fully handled in-process (no runtime
+/// needed): nothing left to run, no override exit code.
 fn handled() -> PublicCommandResult {
-    HANDLED()
+    PublicCommandResult {
+        handled: true,
+        args: vec![],
+        exit_code: None,
+    }
 }
 
 /// A handled invocation whose driver already printed everything, with its own
@@ -144,16 +144,12 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
         .collect();
     let suggestion =
         uh_types::slash_commands::find_slash_command_suggestion(&path[path.len() - 1], &candidates);
-    let mut message = format!("Unknown command: {}", path.join(" "));
+    let message = format!("Unknown command: {}", path.join(" "));
     let hint = suggestion.map(|suggestion| {
         let mut full = parent.clone();
         full.push(suggestion);
         format!("Did you mean \"{APP_NAME} help {}\"?", full.join(" "))
     });
-    if suggestion.is_none() {
-        // The exact TS message includes no hint when there is no suggestion.
-        message = format!("Unknown command: {}", path.join(" "));
-    }
     fail(message, hint)
 }
 

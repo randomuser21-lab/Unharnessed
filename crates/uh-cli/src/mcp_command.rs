@@ -11,8 +11,6 @@ use crate::config::get_agent_dir;
 use uh_core::auth::AuthStorageBackend;
 use uh_core::settings::SettingsStorage;
 
-const NAME_PATTERN: fn(&str) -> bool = is_valid_server_name;
-
 fn is_valid_server_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -381,7 +379,7 @@ fn require_count(args: &[String], count: usize, usage: &str) -> Result<()> {
 }
 
 fn validate_name(name: &str) -> Result<&str> {
-    if NAME_PATTERN(name) {
+    if is_valid_server_name(name) {
         Ok(name)
     } else {
         bail!("MCP server names must be 1-64 letters, numbers, underscores, or hyphens and start with a letter or number.")
@@ -554,8 +552,14 @@ mod tests {
 
     #[test]
     fn http_url_validation() {
-        assert!(validate_http_url("https://example.com/mcp").is_ok());
-        assert!(validate_http_url("http://localhost:8080").is_ok());
+        assert_eq!(
+            validate_http_url("https://example.com/mcp").unwrap(),
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            validate_http_url("http://localhost:8080").unwrap(),
+            "http://localhost:8080/"
+        );
         let err = validate_http_url("notaurl").unwrap_err().to_string();
         assert_eq!(err, "Invalid MCP URL: notaurl");
         let err = validate_http_url("ftp://example.com")
