@@ -343,8 +343,25 @@ pub(crate) fn build_headers(
 mod tests {
     use super::*;
     use crate::models::clamp_thinking_level;
-    use crate::models_generated;
     use crate::types::{Message, StreamOptions, UserMessage, UserMessageContent};
+
+    /// A models.json-shaped model: the built-in catalog is gone, so the
+    /// request-shaping tests build their fixture the way a custom entry does.
+    fn test_model(provider: &str, id: &str) -> Model {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "api": "openai-completions",
+            "provider": provider,
+            "baseUrl": "https://example.com",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 128_000,
+            "maxTokens": 4_096,
+        }))
+        .expect("test model parses")
+    }
 
     /// Port of the TS #2497 pin: the provider layer owns no team
     /// lookup — a request with a team id set and no caller header
@@ -353,10 +370,9 @@ mod tests {
     #[test]
     fn prime_inference_adds_no_team_header_the_caller_did_not_pass() {
         std::env::set_var("PRIME_TEAM_ID", "cli-profile-team");
-        let model = models_generated::get_model("openai", "gpt-4")
-            .expect("the catalog carries an openai model");
-        let compat = crate::providers::openai_completions::get_compat(model);
-        let headers = build_headers(model, "k", None, None, &compat);
+        let model = test_model("openai", "gpt-4");
+        let compat = crate::providers::openai_completions::get_compat(&model);
+        let headers = build_headers(&model, "k", None, None, &compat);
         std::env::remove_var("PRIME_TEAM_ID");
         assert!(
             headers
@@ -370,7 +386,7 @@ mod tests {
             "X-Prime-Team-ID".to_string(),
             "auth-owner-team".to_string(),
         )]);
-        let headers = build_headers(model, "k", Some(&caller), None, &compat);
+        let headers = build_headers(&model, "k", Some(&caller), None, &compat);
         assert!(
             headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("X-Prime-Team-ID") && value == "auth-owner-team"
@@ -379,11 +395,11 @@ mod tests {
         );
     }
 
-    /// Assemble params for a compiled catalog model with a reasoning level
-    /// requested. Mirrors `streamSimpleOpenAICompletions`: the requested
-    /// level clamps through the model's thinking-level map, the effort
-    /// rides along as `reasoning_effort` unless clamped to off, and the
-    /// explicit on/off toggle rides along as `reasoning_enabled`.
+    /// Assemble params for a model with a reasoning level requested.
+    /// Mirrors `streamSimpleOpenAICompletions`: the requested level clamps
+    /// through the model's thinking-level map, the effort rides along as
+    /// `reasoning_effort` unless clamped to off, and the explicit on/off
+    /// toggle rides along as `reasoning_enabled`.
     fn reasoning_params_for(model: &Model, level: ModelThinkingLevel) -> Map<String, Value> {
         let context = Context {
             system_prompt: None,
@@ -423,8 +439,7 @@ mod tests {
         model_id: &str,
         tier: Option<crate::types::ServiceTier>,
     ) -> Map<String, Value> {
-        let model = models_generated::get_model(provider, model_id)
-            .unwrap_or_else(|| panic!("compiled catalog carries {provider}/{model_id}"));
+        let model = test_model(provider, model_id);
         let context = Context {
             system_prompt: None,
             messages: vec![Message::User(UserMessage {
@@ -440,10 +455,10 @@ mod tests {
             ..Default::default()
         });
         let params = build_params(
-            model,
+            &model,
             &context,
             Some(&options),
-            &crate::providers::openai_completions::get_compat(model),
+            &crate::providers::openai_completions::get_compat(&model),
             CacheRetention::None,
             None,
         );
@@ -471,34 +486,18 @@ mod tests {
         );
     }
 
-    /// A compiled fallback catalog entry, straight from `models_generated`
-    /// (the conservative offline floor).
-    fn compiled_params(
-        provider: &str,
-        model_id: &str,
-        level: ModelThinkingLevel,
-    ) -> Map<String, Value> {
-        let model = models_generated::get_model(provider, model_id)
-            .unwrap_or_else(|| panic!("compiled catalog carries {provider}/{model_id}"));
-        reasoning_params_for(model, level)
-    }
-
     /// Port of the TS regression (#2519, gateway-verified 2026-09-21):
-    /// a Prime Inference route sends only the reasoning parameters its live
-    /// catalog declaration selects — an effort-declared route sends
-    /// `reasoning_effort` values, a toggle-declared route the `reasoning`
-    /// object — and `enable_thinking` never reaches a Prime Inference
-    /// route. The live declarations rebuild each model's compat and
-    /// thinking levels (uh-models `build_prime_inference_models`); these
-    /// fixtures hold the two rebuilt shapes, so the request shaping keeps
-    /// its #2519 coverage independent of the compiled fallback catalog.
+    /// a route sends only the reasoning parameters its compat selects —
+    /// an effort-declared route sends `reasoning_effort` values, a
+    /// toggle-declared route the `reasoning` object — and
+    /// `enable_thinking` never reaches an effort-declared route. These
+    /// fixtures hold the two rebuilt shapes so the request shaping keeps
+    /// its #2519 coverage independent of any catalog.
     #[test]
     fn sends_only_the_declared_reasoning_parameters_for_live_rebuilt_routes() {
-        // Effort-declared route (the glm-5.3 shape): reasoning_effort with
-        // the declared levels, no reasoning object, no enable_thinking.
-        let mut effort_model = models_generated::get_model("openai", "gpt-4")
-            .expect("compiled template")
-            .clone();
+        // Effort-declared route: reasoning_effort with the declared
+        // levels, no reasoning object, no enable_thinking.
+        let mut effort_model = test_model("openai", "gpt-4");
         effort_model.thinking_level_map = Some(
             [(
                 crate::types::ModelThinkingLevel::High,
@@ -527,8 +526,8 @@ mod tests {
             assert_eq!(params.get("reasoning_effort"), Some(&json!("high")));
         }
 
-        // Toggle-declared route (the glm-4.7 shape): the reasoning object
-        // only, with the declared on and off arms.
+        // Toggle-declared route: the reasoning object only, with the
+        // declared on and off arms.
         let mut toggle_model = effort_model;
         toggle_model.compat = Some(crate::types::ModelCompat::from_kind(
             crate::types::CompatKind::OpenAiCompletions(Box::new(
@@ -559,39 +558,5 @@ mod tests {
         }
         let params = reasoning_params_for(&toggle_model, ModelThinkingLevel::Off);
         assert_eq!(params.get("reasoning"), Some(&json!({ "enabled": false })));
-    }
-
-    /// The compiled fallback catalog is conservative (TS #2519: the live
-    /// catalog owns the reasoning declarations): offline, a route declares
-    /// neither the effort selector nor a thinking format, so a reasoning
-    /// request sends no reasoning parameter at all — and
-    /// `enable_thinking` still never reaches the route.
-    #[test]
-    fn compiled_fallback_routes_send_no_reasoning_parameters() {
-        for (model_id, level) in [
-            ("gpt-4", ModelThinkingLevel::High),
-            ("gpt-4", ModelThinkingLevel::Medium),
-        ] {
-            let params = compiled_params("openai", model_id, level);
-            for key in [
-                "enable_thinking",
-                "chat_template_kwargs",
-                "reasoning",
-                "reasoning_effort",
-            ] {
-                assert!(
-                    !params.contains_key(key),
-                    "compiled fallback {model_id}: request must not carry {key}"
-                );
-            }
-        }
-    }
-
-    /// The direct z.ai routes keep the toggle: their compat still selects the
-    /// zai thinking format, so reasoning requests send `enable_thinking`.
-    #[test]
-    fn keeps_the_zai_thinking_toggle_on_direct_zai_routes() {
-        let params = compiled_params("zai", "glm-4.7", ModelThinkingLevel::High);
-        assert_eq!(params.get("enable_thinking"), Some(&json!(true)));
     }
 }

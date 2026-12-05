@@ -508,18 +508,15 @@ async fn watch_models(
     mode: AcpModeState,
     auth_changes: Arc<tokio::sync::Notify>,
 ) {
-    let catalog = uh_core::models::catalog_for(Some(&mode.agent_dir.join("models.json")));
+    // The model catalog is gone: the only models are the user's models.json
+    // entries. Rediscover them at startup (the interval's first tick is
+    // immediate), hourly, and after each auth change.
     let mut hourly = tokio::time::interval(std::time::Duration::from_hours(1));
-    // The interval's first tick is immediate: the startup refresh.
-    let mut startup = true;
     loop {
-        let forced = tokio::select! {
-            _ = hourly.tick() => std::mem::take(&mut startup),
-            () = auth_changes.notified() => {
-                true
-            }
-        };
-        catalog.refresh(forced).await;
+        tokio::select! {
+            _ = hourly.tick() => {}
+            () = auth_changes.notified() => {}
+        }
         in_process_config::refresh_after_auth_change(&state, &mode).await;
     }
 }

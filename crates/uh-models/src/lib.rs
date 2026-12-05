@@ -1,40 +1,23 @@
-//! Live model catalog subsystem for Unharnessed.
+//! Shared catalog fetch/transport machinery for Unharnessed.
 //!
-//! Port of the TS catalog client (branch `feat/catalog-client`):
-//! - `packages/coding-agent/src/core/model-catalog-cache.ts` (fetch + cache
-//!   + hourly refresh coalescing) -> [`cache`] + [`fetch`]
-//! - `packages/ai/src/model-catalog.ts` (strict model catalog schema) ->
-//!   [`schema`]
-//! - `packages/ai/src/model-compat-schema.ts` -> [`compat`]
-//! - `packages/coding-agent/src/core/provider-model-catalog.ts` (transport
-//!   pinning) -> [`pinning`]
-//! - `packages/coding-agent/src/core/bundled-model-catalog.ts` -> [`bundled`]
+//! The model catalog (compiled providers, remote model catalog, bundled model
+//! assets, transport pinning) has been removed: the only models that exist are
+//! the user's `models.json` entries. What remains here is the generic,
+//! catalog-agnostic machinery the MCP service catalog reuses:
+//! - [`cache`]: the scope-keyed last-good disk cache + hourly coalesced
+//!   refresh (`model-catalog-cache.ts`);
+//! - [`fetch`]: the unauthenticated fetch layer (`readJsonResponse`);
+//! - [`offline`]: the `UNHARNESSED_OFFLINE` flag;
+//! - [`bundled`]: the packaged-asset directory (the MCP services snapshot).
 //!
-//! The compiled catalog data is kept intact; models whose `api` has no
-//! registered provider fail resolution with a clear error rather than a
-//! panic.
-//!
-//! The two fetched files are the client-facing catalog contract
-//! (`models/catalog.v1.json` + `plugins/catalog.v2.json` of the catalog
-//! repo). Everything the catalog can do is select among transports the
-//! client compiled in; it can never introduce a transport or change what a
-//! request sends.
-//!
-//! Ownership: uh-models depends on uh-ai (compiled transport templates) and
-//! uh-types (shared `Model`). Nothing above uh-agent may be depended on.
+//! Ownership: uh-models depends on uh-types (shared wire types). Nothing above
+//! uh-agent may be depended on.
 
 pub mod bundled;
 pub mod cache;
-pub mod compat;
 pub mod fetch;
 pub mod offline;
-pub mod pinning;
-pub mod schema;
-pub mod transports;
 
-mod chain;
-
-pub use chain::ModelCatalog;
 pub use uh_types::ai::Model;
 
 /// Refresh cadence: hourly — every [`CATALOG_REFRESH_INTERVAL_MS`]
