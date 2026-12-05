@@ -1749,6 +1749,7 @@ impl Session {
             Some(Click::Spot(spot)) => return self.spot(spot),
             Some(Click::Away) => self.desk.ui.pick = None,
             Some(Click::Edit(turn)) => self.edit(turn),
+            Some(Click::Copy(text)) => crate::clipboard::write(&text),
             Some(Click::Fold(_)) | None => {}
         }
         true

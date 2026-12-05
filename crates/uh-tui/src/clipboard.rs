@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::message::from_hex;
+use crate::message::{base64, from_hex};
+use std::io::Write;
 
 /// How long a clipboard tool may hold the selection before it is stopped.
 const CLIP_WAIT: Duration = Duration::from_secs(2);
@@ -145,4 +146,19 @@ pub(crate) fn image() -> Result<Clip, String> {
     } else {
         Err("To paste an image, install wl-clipboard or xclip.".to_string())
     }
+}
+
+/// Put `text` on the user's clipboard through the terminal (OSC 52): no tool
+/// to find, and it works over the session's own tty. A terminal that turns
+/// OSC 52 off shows nothing and does no harm.
+pub(crate) fn write(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut out = String::from("\x1b]52;c;");
+    out.push_str(&base64(text.as_bytes()));
+    out.push_str("\x07");
+    let mut screen = std::io::stdout();
+    let _ = screen.write_all(out.as_bytes());
+    let _ = screen.flush();
 }
