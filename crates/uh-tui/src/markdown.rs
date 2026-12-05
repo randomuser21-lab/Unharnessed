@@ -3,7 +3,8 @@
 //! columns aligned. Every glyph remembers the byte of the
 //! text it renders, so the streaming wave can time it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -197,10 +198,47 @@ struct Page {
 const KEPT_PAGES: usize = 32;
 const KEPT_BYTES: usize = 1 << 20;
 
+/// What a kept page is looked up by: its text, its width, and the ink it is
+/// drawn in. The ink holds floats, so it is keyed by their bits.
+type Key = (String, usize, InkKey);
+
+/// A page is the same text at the same width in the same ink; `Ink` carries
+/// floats, which are not `Hash`, so it is hashed by their bits while still
+/// compared by value.
+#[derive(Clone, Copy)]
+struct InkKey(Ink);
+
+impl PartialEq for InkKey {
+    fn eq(&self, other: &InkKey) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for InkKey {}
+
+impl Hash for InkKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.rgb.0.hash(state);
+        self.0.rgb.1.hash(state);
+        self.0.rgb.2.hash(state);
+        self.0.alpha.to_bits().hash(state);
+        self.0.bold.hash(state);
+        self.0.italic.hash(state);
+        self.0.underline.hash(state);
+        match self.0.bg {
+            Some((rgb, alpha)) => {
+                true.hash(state);
+                rgb.0.hash(state);
+                rgb.1.hash(state);
+                rgb.2.hash(state);
+                alpha.to_bits().hash(state);
+            }
+            None => false.hash(state),
+        }
+    }
+}
+
 struct KeptPage {
-    text: String,
-    width: usize,
-    base: Ink,
     lines: Vec<Line>,
     /// Each row's alpha before the leaves dimmed it.
     plain: Vec<f32>,
@@ -212,7 +250,12 @@ struct KeptPage {
 /// oldest.
 #[derive(Default)]
 pub(crate) struct Pages {
-    kept: VecDeque<KeptPage>,
+    /// The pages kept, by what they are looked up by.
+    kept: HashMap<Key, KeptPage>,
+    /// The keys in the order they were kept, oldest first. A page looked up
+    /// again leaves its key behind here; such a key, met when the oldest are
+    /// pushed out, is one no page is kept for any more.
+    order: VecDeque<Key>,
     bytes: usize,
     /// What the last page kept was drawn with, beside its own ink: the rows
     /// under the message being changed are dimmed, and a page kept for them is
@@ -228,11 +271,38 @@ impl Pages {
             return;
         }
         self.leaves = leaves;
-        for page in &mut self.kept {
+        for page in self.kept.values_mut() {
             for (line, plain) in page.lines.iter_mut().zip(&page.plain) {
                 line.alpha = *plain;
             }
             dim(&mut page.lines, leaves);
+        }
+    }
+
+    /// The page kept for `key`, let go of so the one that comes back is held
+    /// alone; `None` when none is.
+    fn take(&mut self, key: &Key) -> Option<KeptPage> {
+        self.kept.remove(key)
+    }
+
+    /// A page kept for `key`, the oldest pushed out to make it room.
+    fn keep(&mut self, key: Key, page: KeptPage) {
+        while self.kept.len() >= KEPT_PAGES || self.bytes + key.0.len() > KEPT_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            // A key met here may be one a page looked up again left behind, with
+            // no page kept for it: then there is nothing to push out.
+            if self.kept.remove(&old).is_some() {
+                self.bytes -= old.0.len();
+            }
+        }
+        self.bytes += key.0.len();
+        self.kept.insert(key.clone(), page);
+        self.order.push_back(key);
+        // Drop the keys of pages no longer kept, so the order cannot grow without end.
+        if self.order.len() > 4 * KEPT_PAGES {
+            self.order.retain(|key| self.kept.contains_key(key));
         }
     }
 
@@ -245,7 +315,7 @@ impl Pages {
     /// Whether every page kept is shorter than `len` bytes of text.
     #[cfg(test)]
     pub(super) fn all_shorter_than(&self, len: usize) -> bool {
-        self.kept.iter().all(|page| page.text.len() < len)
+        self.kept.keys().all(|(text, ..)| text.len() < len)
     }
 }
 
@@ -281,15 +351,9 @@ fn render_kept(
 ) -> Vec<Line> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
     // A text still streaming is never looked up: the doc of `kept` says so.
+    let key = || (text.to_string(), width, InkKey(base));
     let taken = keep
-        .then(|| {
-            pages.as_deref_mut().and_then(|pages| {
-                let at = pages.kept.iter().position(|page| {
-                    page.text == text && page.width == width && page.base == base
-                })?;
-                pages.kept.remove(at)
-            })
-        })
+        .then(|| pages.as_deref_mut().and_then(|pages| pages.take(&key())))
         .flatten();
     // The page is let go of, so the one that comes back is held alone: the wave
     // and the rest draw on it.
@@ -305,21 +369,14 @@ fn render_kept(
     if !keep || text.len() > KEPT_BYTES {
         return lines;
     }
-    while pages.kept.len() >= KEPT_PAGES || pages.bytes + text.len() > KEPT_BYTES {
-        let Some(dropped) = pages.kept.pop_front() else {
-            break;
-        };
-        pages.bytes -= dropped.text.len();
-    }
-    pages.bytes += text.len();
     pages.leaves = leaves;
-    pages.kept.push_back(KeptPage {
-        text: text.to_string(),
-        width,
-        base,
-        lines: lines.clone(),
-        plain,
-    });
+    pages.keep(
+        key(),
+        KeptPage {
+            lines: lines.clone(),
+            plain,
+        },
+    );
     lines
 }
 
