@@ -34,6 +34,14 @@ use super::{events, jsonrpc, producer, AcpModeState, AcpStopReason, ConnectionSt
 /// forever; a cancel escapes the wait earlier through `cancel_watcher`.
 const SETTLE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Hard ceiling on the settle loop's continuations: a backstop against a
+/// driver that re-mints a goal/autonomous continuation without the
+/// transcript advancing. The non-progression guard below settles the
+/// common case (a continuation that appended nothing) on the next turn;
+/// this bound stops the pathological case where each re-mint still appends
+/// a fresh row, so the loop can never spin forever.
+const MAX_SETTLE_CONTINUATIONS: u64 = 1024;
+
 pub(super) async fn handle_session_prompt(
     id: Value,
     raw_params: Value,
@@ -670,7 +678,20 @@ async fn run_prompt_turn(
     // automatic compaction arms at its boundary (TS `_checkCompaction` at
     // `agent_end`), then ask the autonomous driver what follows. A continuation runs as the next turn of the same
     // prompt, so every boundary in the run hosts its arms.
+    // Two O(1) guards keep a re-minting driver from spinning the loop
+    // forever: a continuation ceiling, and a non-progression check that
+    // settles as soon as a continuation leaves the latest assistant
+    // message unchanged (the re-mint appended nothing to classify).
+    let mut continuations: u64 = 0;
+    let mut last_progress_len: Option<usize> = None;
     loop {
+        continuations += 1;
+        if continuations > MAX_SETTLE_CONTINUATIONS {
+            turn_failure = Some(format!(
+                "the turn did not settle after {MAX_SETTLE_CONTINUATIONS} continuations"
+            ));
+            break;
+        }
         if session.cancel_requested() || !ran_model_turn {
             break;
         }
@@ -684,6 +705,17 @@ async fn run_prompt_turn(
         if boundary.contains_wire(&final_message) {
             break;
         }
+        // Non-progression guard: the transcript did not grow since the
+        // previous iteration, so the continuation re-minted without
+        // appending a turn (the latest assistant is unchanged). Settle
+        // instead of asking the driver again. The agent message count is
+        // a monotonic O(1) progress signal: every continuation that ran a
+        // turn appended rows and moved it.
+        let progress_len = mode.engine.session.agent().state().await.messages.len();
+        if last_progress_len == Some(progress_len) {
+            break;
+        }
+        last_progress_len = Some(progress_len);
         // An aborted turn resets the overflow machine and settles (TS
         // `_checkCompaction`'s abort arm).
         if final_message.stop_reason == uh_types::ai::StopReason::Aborted {
