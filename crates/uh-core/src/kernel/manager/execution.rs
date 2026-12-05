@@ -74,16 +74,24 @@ impl Inner {
             // admitted right after this call). Bounded: a request that fails
             // before installing its execution must not leave this watchdog
             // armed for the next, legitimate cell.
-            let deadline = Instant::now() + Duration::from_millis(2 * KERNEL_BUSY_REUSE_WAIT_MS);
+            // Event-driven: the request being admitted right after this call
+            // installs its execution and wakes `busy_notify`. The deadline is
+            // only the bound for a request that fails before installing one.
+            let deadline = tokio::time::sleep(Duration::from_millis(2 * KERNEL_BUSY_REUSE_WAIT_MS));
+            tokio::pin!(deadline);
             let execution = loop {
-                let active = lock(&inner.guarded).active_execution.clone();
-                if let Some(execution) = active {
+                let notified = inner.busy_notify.notified();
+                tokio::pin!(notified);
+                // Enable before the state read: a wake landing between the read
+                // and the first poll must not be lost.
+                notified.as_mut().enable();
+                if let Some(execution) = lock(&inner.guarded).active_execution.clone() {
                     break execution;
                 }
-                if Instant::now() >= deadline {
-                    return;
+                tokio::select! {
+                    () = notified => {}
+                    () = &mut deadline => return,
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
             };
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS)) => {}
@@ -155,9 +163,14 @@ impl Inner {
             if elapsed >= Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS) {
                 break;
             }
-            let wait_ms = (KERNEL_BUSY_REUSE_WAIT_MS - elapsed.as_millis() as u64)
-                .min(KERNEL_BUSY_INTERRUPT_INTERVAL_MS);
-            let wait = tokio::time::sleep(Duration::from_millis(wait_ms.max(1)));
+            // The interrupt cadence only bounds how often a wedged cell is
+            // poked again; the loop itself is event-driven (`notified`), so the
+            // wake-up rate is the rate of real state changes, not a timer.
+            // `notified` was enabled above and is still armed here: the select
+            // below polls it first.
+            let wait = tokio::time::sleep(Duration::from_millis(
+                KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
+            ));
             let active_id = lock(&self.guarded)
                 .active_execution
                 .as_ref()
