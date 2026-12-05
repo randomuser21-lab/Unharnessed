@@ -10,7 +10,7 @@
 
 use std::io::IsTerminal as _;
 use std::io::Read as _;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
 /// Env override for the no-input window of a non-interactive stdin read,
@@ -20,6 +20,15 @@ pub const STDIN_IDLE_TIMEOUT_MS_ENV: &str = "UNHARNESSED_STDIN_TIMEOUT_MS";
 
 const DEFAULT_STDIN_IDLE_TIMEOUT_MS: u64 = 250;
 const MAX_STDIN_IDLE_TIMEOUT_MS: u64 = 30_000;
+
+/// Hard cap on how many piped bytes a single initial read keeps. A
+/// chatty producer that never closes (`yes |`) would otherwise grow the
+/// queue without bound; past this many bytes the read stops.
+const MAX_STDIN_BYTES: usize = 1 << 20; // 1 MiB
+/// Slots in the bounded reader->collector channel. Bounding it applies
+/// backpressure to the reader thread so a fast producer cannot outrun the
+/// collector and pile up memory.
+const STDIN_QUEUE_CAPACITY: usize = 8;
 
 /// TS `resolveStdinIdleTimeoutMs`: absent, empty, or non-numeric/negative
 /// values fall back to the default; `0` opts out; the cap clamps.
@@ -61,7 +70,7 @@ pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
         );
         return None;
     }
-    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (sender, receiver) = sync_channel::<Vec<u8>>(STDIN_QUEUE_CAPACITY);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let mut buffer = [0u8; 8192];
@@ -126,16 +135,29 @@ pub fn read_piped_stdin(idle_timeout_ms: u64) -> Option<String> {
         .and_then(DeferredStdinRead::finish)
 }
 
-/// Drain chunks until EOF or the idle window lapses: the collected bytes
-/// and whether the window (not EOF) ended the read. A live producer
-/// resets the window on every chunk (TS `scheduleIdleTimeout` re-arms on
-/// each `data` event); only silence expires it.
+/// Drain chunks until EOF, the idle window lapses, or the byte cap is
+/// reached: the collected bytes and whether the window (not EOF/cap) ended
+/// the read. A live producer resets the window on every chunk (TS
+/// `scheduleIdleTimeout` re-arms on each `data` event); only silence
+/// expires it. The cap bounds memory for a producer that never closes.
 fn collect_from(receiver: &Receiver<Vec<u8>>, idle_timeout_ms: u64) -> (Vec<u8>, bool) {
     let idle_window = Duration::from_millis(idle_timeout_ms);
     let mut data = Vec::new();
     loop {
         match receiver.recv_timeout(idle_window) {
-            Ok(chunk) => data.extend_from_slice(&chunk),
+            Ok(chunk) => {
+                let room = MAX_STDIN_BYTES.saturating_sub(data.len());
+                if room == 0 {
+                    // Cap reached: stop reading a producer that never ends.
+                    return (data, false);
+                }
+                let take = room.min(chunk.len());
+                data.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    // The chunk straddles the cap; keep the prefix and stop.
+                    return (data, false);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => return (data, true),
             Err(RecvTimeoutError::Disconnected) => return (data, false),
         }
