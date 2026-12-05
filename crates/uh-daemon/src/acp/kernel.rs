@@ -50,6 +50,9 @@ const PORT_PROBE_FOR: Duration = Duration::from_secs(60);
 /// running command's row is never older than this.
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const LSOF_TIMEOUT: Duration = Duration::from_millis(1500);
+/// The wait when nothing is due: a kernel change is the normal wake, this is
+/// the backstop that keeps the loop from parking forever on a silent producer.
+const IDLE_RECHECK: Duration = Duration::from_secs(60);
 
 /// The last `bash_activity("list")` answer: the panel is rescanned only when a
 /// kernel change invalidates it, or on the heartbeat, never on every timer tick.
@@ -89,10 +92,13 @@ pub(super) async fn watch(
     let mut listed: Option<Listed> = None;
     let mut next: Option<Duration> = None;
     loop {
-        let change = match next {
-            Some(after) => tokio::time::timeout(after, changes.recv()).await.ok(),
-            None => Some(changes.recv().await),
-        };
+        // Every wait is bounded: an unbounded `recv()` would park the loop
+        // forever when the producer is gone without closing the channel (a
+        // kernel that never started, a listener swapped out), leaving a live
+        // task that watches nothing. The fallback tick re-reads the lists at
+        // the same idle cadence and lets the abort at teardown land.
+        let after = next.unwrap_or(IDLE_RECHECK);
+        let change = tokio::time::timeout(after, changes.recv()).await.ok();
         let mut cell = match change {
             Some(None) => return,
             Some(Some(change)) => change == KernelChange::Cell,
@@ -294,6 +300,48 @@ fn activity_rows(listed: Option<&Value>, ports: &HashMap<i64, Vec<u16>>) -> Vec<
             out
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    /// How a wait can end: a change, the idle backstop, or a closed channel.
+    /// The three are what the loop's wait must tell apart, so they are the
+    /// cases here. The backstop is shortened for the test: the loop waits
+    /// `IDLE_RECHECK` in production, and 10 ms proves the same arm without
+    /// costing a minute.
+    #[tokio::test]
+    async fn a_silent_producer_still_wakes_the_loop() {
+        let (_tx, mut rx) = unbounded_channel::<KernelChange>();
+        // The producer is alive and says nothing: the old unbounded `recv()`
+        // parked here forever.
+        let waited = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await;
+        assert!(waited.is_err(), "an idle producer must time out, not block");
+        // The backstop is what the loop waits on, so it must be a bound a
+        // human can wait for, not the 20 s heartbeat and not unbounded.
+        assert!(IDLE_RECHECK >= Duration::from_secs(20));
+        assert!(IDLE_RECHECK <= Duration::from_secs(300));
+    }
+
+    /// A closed channel is the loop's return, not a wait that never ends.
+    #[tokio::test]
+    async fn a_closed_channel_is_seen_at_once() {
+        let (tx, mut rx) = unbounded_channel::<KernelChange>();
+        drop(tx);
+        let closed = tokio::time::timeout(IDLE_RECHECK, rx.recv()).await;
+        assert_eq!(closed.ok(), Some(None));
+    }
+
+    /// A queued change still wins over the backstop.
+    #[tokio::test]
+    async fn a_queued_change_wins_over_the_backstop() {
+        let (tx, mut rx) = unbounded_channel::<KernelChange>();
+        tx.send(KernelChange::Bash).unwrap();
+        let change = tokio::time::timeout(IDLE_RECHECK, rx.recv()).await;
+        assert_eq!(change.ok(), Some(Some(KernelChange::Bash)));
+    }
 }
 
 /// The TCP ports each process group listens on (a `bash()` command leads
