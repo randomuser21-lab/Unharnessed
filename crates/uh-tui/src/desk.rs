@@ -673,25 +673,31 @@ impl Desk {
     ) -> io::Result<()> {
         let size = terminal.size()?;
         self.height = size.height;
-        // Twice when the line under the pointer changed: it lifts in the same frame.
-        for _ in 0..2 {
-            self.scratch.reset(size.width, size.height);
+        let (width, height) = (size.width, size.height);
+        // The second pass only when the first one left the line under the
+        // pointer or the screen's place changed: it lays the whole page out
+        // again, so a frame that settled is drawn once.
+        let mut again = false;
+        for pass in 0..2 {
+            if pass > 0 && !again {
+                break;
+            }
+            self.scratch.reset(width, height);
             self.screen = view::draw(&mut self.scratch, chat, &self.ui, now, &mut self.kept);
             // The cells the user is selecting stay lit over the frame.
             if let Some(select) = self.select {
                 self.scratch
                     .highlight(select.from.0, select.from.1, select.to.0, select.to.1);
             }
-            // Only a frame that differs from the last goes to the terminal, whole.
+            // Only a frame that differs from the last goes to the terminal, and
+            // then whole: the page it replaces is the scratch for the next one.
             if self.shown.as_ref() != Some(&self.scratch) {
                 io::stdout().execute(BeginSynchronizedUpdate)?;
                 terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
                 io::stdout().execute(EndSynchronizedUpdate)?;
                 // Keep the drawn page as what the terminal shows; the page it
                 // replaces becomes the scratch for the next frame, already sized.
-                let shown = self
-                    .shown
-                    .get_or_insert_with(|| Canvas::new(size.width, size.height));
+                let shown = self.shown.get_or_insert_with(|| Canvas::new(width, height));
                 std::mem::swap(&mut self.scratch, shown);
             }
             // The panel's rows left, or closed: it shows no further than its last.
@@ -708,9 +714,7 @@ impl Desk {
             let over = (self.pointer)
                 .and_then(|(x, y)| self.screen.spot_at(x, y))
                 .cloned();
-            if hover == self.ui.hover && over == self.ui.over && self.ui.top == top {
-                break;
-            }
+            again = hover != self.ui.hover || over != self.ui.over || self.ui.top != top;
             self.ui.hover = hover;
             self.ui.over = over;
         }
