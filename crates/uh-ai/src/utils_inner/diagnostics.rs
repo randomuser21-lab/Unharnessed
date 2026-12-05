@@ -24,7 +24,18 @@ pub fn create_assistant_message_diagnostic(
         type_: diagnostic_type.to_string(),
         timestamp: now_ms(),
         error,
-        details: details.and_then(|value| value.as_object().cloned()),
+        details: match details {
+            Some(serde_json::Value::Object(map)) => Some(map),
+            Some(other) => {
+                tracing::warn!(
+                    event = "diagnostic_details_dropped",
+                    details = %other,
+                    "diagnostic details must be a JSON object"
+                );
+                None
+            }
+            None => None,
+        },
     }
 }
 

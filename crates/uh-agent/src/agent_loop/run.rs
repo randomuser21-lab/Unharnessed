@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{
-    AgentContext, AgentEvent, AgentMessage, AssistantMessage, ShouldStopAfterTurnContext,
-    StopReason, ToolResultMessage,
+    AgentContext, AgentEvent, AgentMessage, AssistantContent, AssistantMessage,
+    ShouldStopAfterTurnContext, StopReason, ToolResultMessage,
 };
 
 use super::abort::{
@@ -135,7 +135,10 @@ pub(crate) async fn run_loop(
 
             // Only emptiness is needed here; `execute_tool_calls` derives its
             // own owned snapshot, so avoid a full deep clone of the batch.
-            let has_tool_calls = !message.tool_calls().is_empty();
+            let has_tool_calls = message
+                .content
+                .iter()
+                .any(|content| matches!(content, AssistantContent::ToolCall(_)));
 
             // The provider cut the response at the output limit before the
             // model ended its turn: it goes on from there. A response cut

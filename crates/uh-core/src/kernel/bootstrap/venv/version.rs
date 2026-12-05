@@ -54,7 +54,7 @@ pub(super) fn recorded_skills_cover(
 }
 
 pub(super) fn bootstrap_base_version_current(
-    version: Option<BootstrapVersion>,
+    version: Option<&BootstrapVersion>,
     runtime_identity: &str,
 ) -> bool {
     match version {
@@ -77,7 +77,7 @@ pub(super) fn bootstrap_version_current(
     python_skills: &[BootstrapPythonSkill],
 ) -> bool {
     version.is_some_and(|version| {
-        bootstrap_base_version_current(Some(version.clone()), runtime_identity)
+        bootstrap_base_version_current(Some(version), runtime_identity)
             && recorded_skills_cover(version.python_skills.as_deref(), python_skills)
     })
 }

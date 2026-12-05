@@ -122,7 +122,7 @@ fn version_file_round_trips() {
     assert_eq!(version.runtime.as_deref(), Some("sha256:abc"));
     assert!(bootstrap_version_current(Some(&version), "sha256:abc", &[]));
     assert!(!bootstrap_base_version_current(
-        read_bootstrap_version(dir.path()),
+        read_bootstrap_version(dir.path()).as_ref(),
         "sha256:other"
     ));
 }

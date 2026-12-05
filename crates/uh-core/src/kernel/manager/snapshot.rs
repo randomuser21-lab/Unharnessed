@@ -588,6 +588,9 @@ impl Inner {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
             if !drained {
+                // Reset before leaving: the flag outlives the drain loop, and a
+                // flush that gave up must not reject every later request.
+                lock(&self.guarded).flushing_snapshot_for_dispose = false;
                 return;
             }
             self.capture_snapshot(Some(SNAPSHOT_EXECUTION_TIMEOUT_MS), false)

@@ -12,7 +12,7 @@ schemas and transport pinning. Port of the TS catalog client (branch
   8 MiB cap (content-length AND streaming), redirects refused, ETag
   `If-None-Match` with 304 snapshot reuse; `UNHARNESSED_OFFLINE` disables the network.
 - No-cold-start chain: validated last-good disk cache -> build-time bundled
-  snapshot -> compiled fallback (42 transport tuples).
+  snapshot -> compiled fallback (29 transport tuples).
 - Strict schemas: serde `deny_unknown_fields`, version gates (models
   `schemaVersion == 1`), skip-invalid for remote model refresh, compat
   validation per `api`. Unsupported future versions keep last-good
@@ -42,7 +42,7 @@ schemas and transport pinning. Port of the TS catalog client (branch
 
 ## Public API
 
-- `ModelCatalog` (chain resolution + refresh cadence), `RefreshTrigger`
+- `ModelCatalog` (chain resolution + refresh cadence)
 - `cache::CatalogCache<T>` (generic last-good cache; the plugins lane
   instantiates it with its own fail-closed parser),
   `cache::{RefreshOptions, PUBLIC_SCOPE}`

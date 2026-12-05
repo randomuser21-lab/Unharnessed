@@ -2,7 +2,6 @@
 //! core/session-manager.ts (create/new/append/persist, crash repair, index).
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use uh_types::session::{
@@ -30,12 +29,13 @@ mod append;
 // the durable append arm, and the atomic write) moved to the child module
 // at the same tree position (session::manager::persist); the pub(super)
 // bumps carry the cross-child callers (lifecycle/queries refresh +
-// build_index + rewrite_file; append persist_entry; repair atomic_write)
+// build_index + rewrite_file; append persist_entry; repair
+// atomic_write_durable)
 // and the binding row serves the repair child bare call. on_persist,
 // is_persisted + flush_now keep their pub levels; try_rewrite_file +
 // notify_persist_listeners stay private (child-internal callers).
 mod persist;
-use persist::atomic_write;
+use persist::atomic_write_durable;
 
 // The queries concern (the derived state + accessor arm: the active
 // context/history snapshot, the branch scans, the window-backed reads,

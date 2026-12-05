@@ -333,7 +333,7 @@ pub async fn admit_session_servers(
         }
     };
     if let Err(details) = acp_mcp_tool_names(&resolved) {
-        return Err(super::internal_error_value(&details));
+        return Err(super::internal_error(&serde_json::Value::Null, &details));
     }
     // A second admission first clears the previous session's servers, even
     // when the new list is empty.
@@ -358,7 +358,7 @@ pub async fn admit_session_servers(
             })
     };
     if let Some(failure) = failure {
-        return Err(super::internal_error_value(&failure));
+        return Err(super::internal_error(&serde_json::Value::Null, &failure));
     }
     if !resolved.is_empty() {
         *mode.mcp_server_names.lock().await = resolved

@@ -21,6 +21,30 @@ fn resolve_provider(api: &str) -> Result<Arc<dyn crate::registry::Provider>, Pro
     })
 }
 
+/// Resolve the provider for `model` and emit the two logs every entry point
+/// writes per provider call (`stream` / `stream_simple`).
+fn prepare(
+    model: &Model,
+    api: &str,
+) -> Result<Arc<dyn crate::registry::Provider>, ProviderError> {
+    let provider = resolve_provider(api)?;
+    tracing::debug!(
+        event = "provider_resolved",
+        provider = %model.provider,
+        model = %model.id,
+        api = %api
+    );
+    // One `request_start` per provider call; the matching `request_end` is
+    // emitted by the event stream when the terminal event lands.
+    tracing::info!(
+        event = "request_start",
+        provider = %model.provider,
+        model = %model.id,
+        stream = true
+    );
+    Ok(provider)
+}
+
 // ---------------------------------------------------------------------------
 // Combined-ceiling output clamp
 // ---------------------------------------------------------------------------
@@ -92,6 +116,9 @@ fn message_timestamp(message: &crate::types::Message) -> u64 {
 // request. The cache is keyed by a structural hash of the JSON, so a repeat
 // request pays only a hash walk. `chars().count()` is kept exactly — it is
 // the TS `String.length` parity the clamp depends on.
+// A hash collision on a key yields a wrong estimate here: unlike the text
+// memo, the JSON memo keeps no content check (the clamp needs a stable
+// estimate, not an exact one).
 
 const JSON_CHAR_CACHE_LIMIT: usize = 4096;
 
@@ -193,8 +220,10 @@ fn json_chars(
     let chars = serde_json::to_string(value).map_or(0, |json| json.chars().count() as u64);
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= JSON_CHAR_CACHE_LIMIT {
-            if let Some(oldest) = cache.keys().next().copied() {
-                cache.remove(&oldest);
+            // `HashMap::keys()` has no order: the evicted entry is an
+            // arbitrary one, not the oldest.
+            if let Some(victim) = cache.keys().next().copied() {
+                cache.remove(&victim);
             }
         }
         let memo = cache.entry(key).or_insert(JsonCharMemo {
@@ -255,8 +284,9 @@ fn text_chars_in(text: &str, cache: &Mutex<HashMap<u64, TextCharMemo>>) -> u64 {
     let chars = text.chars().count() as u64;
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= TEXT_CHAR_CACHE_LIMIT {
-            if let Some(oldest) = cache.keys().next().copied() {
-                cache.remove(&oldest);
+            // Arbitrary entry, not the oldest (see `json_chars`).
+            if let Some(victim) = cache.keys().next().copied() {
+                cache.remove(&victim);
             }
         }
         match cache.entry(key) {
@@ -394,21 +424,7 @@ pub fn stream(
     context: &Context,
     options: Option<StreamOptions>,
 ) -> Result<AssistantMessageEventStream, ProviderError> {
-    let provider = resolve_provider(&model.api)?;
-    tracing::debug!(
-        event = "provider_resolved",
-        provider = %model.provider,
-        model = %model.id,
-        api = %model.api
-    );
-    // One `request_start` per provider call; the matching `request_end` is
-    // emitted by the event stream when the terminal event lands.
-    tracing::info!(
-        event = "request_start",
-        provider = %model.provider,
-        model = %model.id,
-        stream = true
-    );
+    let provider = prepare(model, &model.api)?;
     let mut options = options;
     clamp_output_budget(model, context, options.as_mut());
     Ok(provider.stream(model, context, options.as_ref()))
@@ -438,19 +454,7 @@ pub fn stream_simple(
     context: &Context,
     options: Option<SimpleStreamOptions>,
 ) -> Result<AssistantMessageEventStream, ProviderError> {
-    let provider = resolve_provider(&model.api)?;
-    tracing::debug!(
-        event = "provider_resolved",
-        provider = %model.provider,
-        model = %model.id,
-        api = %model.api
-    );
-    tracing::info!(
-        event = "request_start",
-        provider = %model.provider,
-        model = %model.id,
-        stream = true
-    );
+    let provider = prepare(model, &model.api)?;
     let mut options = options;
     // A `None` caller still gets the default output budget downstream
     // (`build_base_options` fills the model's max output), so

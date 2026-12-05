@@ -223,7 +223,6 @@ impl Inner {
             .and_then(parse_attachment_display)
         {
             Some(Err(_)) => {
-                buffers.attachment_oversized = true;
                 if !buffers.stderr.is_empty() {
                     buffers.stderr.push('\n');
                 }

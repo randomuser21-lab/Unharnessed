@@ -182,9 +182,8 @@ impl PendingMessageQueue {
             let drained: Vec<AgentMessage> = self.batches.drain(..).flatten().collect();
             return drained;
         }
-        if let Some(first) = self.batches.first().cloned() {
-            self.batches.remove(0);
-            return first;
+        if !self.batches.is_empty() {
+            return self.batches.remove(0);
         }
         Vec::new()
     }
@@ -426,25 +425,24 @@ impl AgentInner {
 
     /// Port of `handleRunFailure`.
     async fn handle_run_failure(self: &Arc<Self>, error: &anyhow::Error, aborted: bool) {
+        // Read the std-guarded slots before taking the async `shared` lock: a
+        // std guard must never ride it (see `run_with_lifecycle`).
+        let (run_model, override_model) = {
+            let run = self.run.lock().unwrap();
+            let model_override = self.model_override.lock().unwrap();
+            (
+                run.as_ref().map(|run| run.model.clone()),
+                model_override.as_ref().map(|routed| routed.model.clone()),
+            )
+        };
         let failure_message = {
             let shared = self.shared.lock().await;
             // The model that served the run when it started tags its
             // failures: a routed run keeps the override, and even a
             // mid-run override change cannot re-attribute an in-flight
             // request to a model that never saw it (TS `handleRunFailure`).
-            let model = self
-                .run
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|run| run.model.clone())
-                .or_else(|| {
-                    self.model_override
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|routed| routed.model.clone())
-                })
+            let model = run_model
+                .or(override_model)
                 .unwrap_or_else(|| shared.state.model.clone());
             crate::types::AssistantMessage {
                 content: vec![crate::types::AssistantContent::Text(
@@ -560,9 +558,6 @@ impl AgentInner {
             None => (shared.state.model.clone(), shared.state.thinking_level),
         };
         let mut config = AgentLoopConfig::new(model, Arc::clone(&self.convert_to_llm));
-        config.api_key = None;
-        config.temperature = None;
-        config.max_tokens = None;
         config.reasoning = reasoning;
         config.session_id.clone_from(&self.session_id);
         config.transform_context.clone_from(&self.transform_context);
@@ -1111,8 +1106,7 @@ impl Agent {
             let run = self.inner.run.lock().unwrap();
             run.as_ref().map(|run| run.idle_tx.subscribe())
         };
-        // If no run slot exists the run may still be finishing; watch until the
-        // slot is present and settles, or nothing is active at all.
+        // No run slot: nothing is active, so the agent is already idle.
         let Some(mut idle_rx) = idle_rx else {
             return;
         };
@@ -1216,7 +1210,7 @@ impl Agent {
         }
         Err(failed_rx
             .await
-            .expect("a dropped start signal answers with the refusal"))
+            .unwrap_or_else(|_| anyhow::anyhow!("agent run task panicked before admission")))
     }
 
     /// Continue from the current context (TS `continue`).

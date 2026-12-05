@@ -131,24 +131,9 @@ impl SlashCommandRegistry {
     }
 
     #[must_use]
-    pub fn is_builtin(&self, name: &str) -> bool {
-        self.by_name.contains_key(name) || self.alias_to_name.contains_key(name)
-    }
-
-    #[must_use]
     pub fn get(&self, name: &str) -> Option<&'static BuiltinSlashCommand> {
         self.resolve_name(name)
             .and_then(|name| self.by_name.get(name).copied())
-    }
-
-    /// Whether a builtin command consumes an argument (aliases included).
-    /// `/clear` stays the no-argument compat alias even though `/new` takes one.
-    #[must_use]
-    pub fn takes_argument(&self, name: &str) -> bool {
-        if name == "clear" {
-            return false;
-        }
-        self.get(name).is_some_and(|command| command.takes_argument)
     }
 
     /// Parse and resolve a full input line.
@@ -165,18 +150,6 @@ impl SlashCommandRegistry {
         })
     }
 
-    /// The suggestion candidates for a mistyped command: every canonical
-    /// name and alias, in registry order (`findSlashCommandSuggestion` in
-    /// core/slash-commands.ts searches this list).
-    #[must_use]
-    pub fn suggestion_candidates(&self) -> Vec<&'static str> {
-        let mut candidates = Vec::new();
-        for command in self.commands {
-            candidates.push(command.name);
-            candidates.extend(command.aliases.iter().copied());
-        }
-        candidates
-    }
 }
 
 /// A parsed and resolved slash command.
@@ -205,34 +178,27 @@ pub fn parse_slash_command(text: &str) -> Option<(String, String)> {
 
 /// Suggest the closest candidate command name, mirroring
 /// `findSlashCommandSuggestion` in core/slash-commands.ts.
-///
-/// # Panics
-///
-/// Cannot panic: the `unwrap` below only runs when `closest` already holds
-/// a candidate, because the `||` in the loop guard short-circuits first.
 #[must_use]
 pub fn find_slash_command_suggestion<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
     let mut closest: Option<(&str, usize)> = None;
     for &candidate in candidates {
-        let distance = slash_command_edit_distance(input, candidate);
-        if closest.is_none() || distance < closest.unwrap().1 {
+        let distance = strsim::levenshtein(input, candidate);
+        if closest.as_ref().is_none_or(|best| distance < best.1) {
             closest = Some((candidate, distance));
         }
     }
-    let threshold = if input.len() <= 3 {
+    // TS `.length` counts UTF-16 code units, so the threshold uses the same
+    // unit (a non-ASCII typo must not widen it).
+    let length = input.encode_utf16().count();
+    let threshold = if length <= 3 {
         1
     } else {
-        std::cmp::max(2, input.len() / 3)
+        std::cmp::max(2, length / 3)
     };
     match closest {
         Some((candidate, distance)) if distance <= threshold => Some(candidate),
         _ => None,
     }
-}
-
-/// Levenshtein edit distance (`slashCommandEditDistance`).
-fn slash_command_edit_distance(left: &str, right: &str) -> usize {
-    strsim::levenshtein(left, right)
 }
 
 #[cfg(test)]
@@ -247,11 +213,6 @@ mod tests {
         assert_eq!(registry.resolve_name("usage"), Some("context"));
         assert_eq!(registry.resolve_name("rename"), Some("name"));
         assert_eq!(registry.resolve_name("side"), Some("btw"));
-        assert!(registry.is_builtin("model"));
-        assert!(!registry.is_builtin("nope"));
-        // /clear remains the no-argument alias.
-        assert!(!registry.takes_argument("clear"));
-        assert!(registry.takes_argument("new"));
     }
 
     #[test]
@@ -260,15 +221,14 @@ mod tests {
         let cached = SlashCommandRegistry::builtin_cached();
         assert!(std::ptr::eq(cached, SlashCommandRegistry::builtin_cached()));
         assert_eq!(cached.all(), owned.all());
-        assert_eq!(
-            cached.suggestion_candidates(),
-            owned.suggestion_candidates()
-        );
-        for name in owned.suggestion_candidates().into_iter().chain(["unknown"]) {
+        for name in owned
+            .all()
+            .iter()
+            .flat_map(|command| std::iter::once(command.name).chain(command.aliases.iter().copied()))
+            .chain(["unknown"])
+        {
             assert_eq!(cached.resolve_name(name), owned.resolve_name(name));
             assert_eq!(cached.get(name), owned.get(name));
-            assert_eq!(cached.is_builtin(name), owned.is_builtin(name));
-            assert_eq!(cached.takes_argument(name), owned.takes_argument(name));
             let input = format!("/{name} -- example");
             assert_eq!(cached.parse(&input), owned.parse(&input));
         }
@@ -303,7 +263,13 @@ mod tests {
     #[test]
     fn suggestion_matches_close_names_only() {
         let registry = SlashCommandRegistry::builtin();
-        let candidates = registry.suggestion_candidates();
+        let candidates: Vec<&'static str> = registry
+            .all()
+            .iter()
+            .flat_map(|command| {
+                std::iter::once(command.name).chain(command.aliases.iter().copied())
+            })
+            .collect();
         assert_eq!(
             find_slash_command_suggestion("modle", &candidates),
             Some("model")
@@ -315,10 +281,4 @@ mod tests {
         assert_eq!(find_slash_command_suggestion("zzzzzz", &candidates), None);
     }
 
-    #[test]
-    fn edit_distance_counts_substitutions() {
-        assert_eq!(slash_command_edit_distance("abc", "abc"), 0);
-        assert_eq!(slash_command_edit_distance("ab", "ac"), 1);
-        assert_eq!(slash_command_edit_distance("", "abc"), 3);
-    }
 }

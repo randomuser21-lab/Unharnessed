@@ -5,7 +5,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -384,17 +383,14 @@ impl SettingsStorage for FileSettingsStorage {
     }
 }
 
-/// Test-only served-path oracle: how many writes took a pre-rename fsync.
-///
-/// The TS `writeFileAtomicSync` default durability is NO fsync
-/// (atomic-file.ts: `if (options.fsync) fsyncSync(descriptor)`) and no call
-/// site opts in, so every atomic write here is TS-default and this counter
-/// stays 0. It is kept as the anti-vacuity oracle the per-call-site
-/// durability tests assert against (this module plus the mcp/auth storage
-/// tests, which live outside this edit zone): the binding fails loudly if a
-/// write path ever starts to sync.
 #[cfg(test)]
 thread_local! {
+    /// Test-only served-path oracle: how many writes through [`atomic_write`]
+    /// took a pre-rename fsync.
+    ///
+    /// [`atomic_write`] has no fsync branch (the TS `writeFileAtomicSync`
+    /// default durability, see its doc), so the count is structurally 0; the
+    /// auth storage test asserts it stays flat across a write.
     static OPT_IN_FSYNC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -415,15 +411,7 @@ pub(crate) fn opt_in_fsync_calls() -> usize {
 /// a hard crash leaves either the previous file (before the rename) or the
 /// new file (after it).
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
-    {
-        let mut open = fs::OpenOptions::new();
-        open.create(true).write(true).truncate(true);
-        crate::platform::perms::set_private_mode(&mut open);
-        let mut file = open.open(&temp)?;
-        file.write_all(content.as_bytes())?;
-    }
-    crate::platform::rename_onto(&temp, path)?;
+    crate::platform::atomic_write(path, content, crate::platform::Durability::TsDefault)?;
     Ok(())
 }
 
@@ -499,22 +487,14 @@ mod tests {
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
     }
 
-    /// The helper's TS-parity contract: the write takes NO fsync branch (the
-    /// served-path counter stays flat — TS `writeFileAtomicSync` without
-    /// `options.fsync`) and lands the exact bytes through the private temp +
-    /// rename, leaving no temp behind.
+    /// The helper's TS-parity contract: the write lands the exact bytes
+    /// through the private temp + rename, leaving no temp behind.
     #[test]
-    fn atomic_write_takes_no_fsync_and_lands_exact_bytes() {
+    fn atomic_write_lands_exact_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
 
-        let before = opt_in_fsync_calls();
         atomic_write(&path, "default bytes\n").unwrap();
-        assert_eq!(
-            opt_in_fsync_calls(),
-            before,
-            "TS-default write must not sync"
-        );
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "default bytes\n");
         #[cfg(unix)]
@@ -527,20 +507,17 @@ mod tests {
         assert_eq!(names, ["state.json".to_string()]);
     }
 
-    /// Per-call-site served-path oracle (settings-manager.ts:390 passes only
+    /// Per-call-site contract (settings-manager.ts:390 passes only
     /// `{ mode: 0o600 }`): the settings write goes through the real
-    /// `with_lock` writer and takes NO fsync branch, landing the exact
-    /// document bytes.
+    /// `with_lock` writer and lands the exact document bytes.
     #[test]
-    fn settings_write_takes_the_ts_default_no_sync() {
+    fn settings_write_lands_the_document_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let storage = FileSettingsStorage::new(dir.path().join("cwd"), dir.path().join("agent"));
         let document = "{ \"defaultProvider\": \"openai\" }";
-        let before = opt_in_fsync_calls();
         storage
             .with_lock(SettingsScope::Global, &mut |_| Some(document.to_string()))
             .unwrap();
-        assert_eq!(opt_in_fsync_calls(), before);
         let path = dir.path().join("agent").join("settings.json");
         assert_eq!(fs::read_to_string(&path).unwrap(), document);
     }

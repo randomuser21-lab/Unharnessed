@@ -25,20 +25,3 @@ pub fn compiled_models() -> &'static [Model] {
     });
     &COMPILED
 }
-
-/// The compiled offline catalog entries as a cached, shared slice (the
-/// onboarding fallback before the first live catalog fetch). The set is
-/// computed once so the catalog chain borrows it on each resolve instead
-/// of re-cloning every `Model`.
-#[must_use]
-pub fn offline_catalog_entries_slice() -> &'static [Model] {
-    static OFFLINE: LazyLock<Vec<Model>> = LazyLock::new(|| compiled_models().to_vec());
-    &OFFLINE
-}
-
-/// Owned form of [`offline_catalog_entries_slice`] for callers that consume
-/// the entries by value (the bundled-asset join).
-#[must_use]
-pub fn offline_catalog_entries() -> Vec<Model> {
-    offline_catalog_entries_slice().to_vec()
-}

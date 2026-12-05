@@ -104,26 +104,40 @@ pub struct Summary {
 #[must_use]
 pub fn summary(code: &str) -> Summary {
     let bytes = code.as_bytes();
-    let mut from = 0;
-    while let Some(found) = code[from..].find("bash(") {
-        let at = from + found;
-        from = at + 5;
-        if at > 0 && (is_word(bytes[at - 1]) || bytes[at - 1] == b'.') {
+    let mut at = 0;
+    while at < bytes.len() {
+        // A comment runs to its line's end; a literal is not code that runs.
+        if bytes[at] == b'#' {
+            at = (bytes[at..].iter())
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |end| at + end);
             continue;
         }
-        let start = from + code[from..].len() - code[from..].trim_start().len();
-        let Some(end) = string_end(code, start) else {
+        if let Some(end) = string_end(code, at) {
+            at = end;
             continue;
-        };
-        let literal = code[start..end].trim_start_matches(|ch: char| "rRbBfFuU".contains(ch));
-        let quote = if literal.starts_with('"') { '"' } else { '\'' };
-        let command = literal.trim_matches(quote);
-        if let Some(line) = command.lines().map(str::trim).find(|line| !line.is_empty()) {
-            return Summary {
-                shell: true,
-                target: line.to_string(),
-            };
         }
+        if bytes[at..].starts_with(b"bash(")
+            && (at == 0 || !(is_word(bytes[at - 1]) || bytes[at - 1] == b'.'))
+        {
+            let from = at + 5;
+            let start = from + code[from..].len() - code[from..].trim_start().len();
+            if let Some(end) = string_end(code, start) {
+                let literal =
+                    code[start..end].trim_start_matches(|ch: char| "rRbBfFuU".contains(ch));
+                let quote = if literal.starts_with('"') { '"' } else { '\'' };
+                let command = literal.trim_matches(quote);
+                if let Some(line) = command.lines().map(str::trim).find(|line| !line.is_empty()) {
+                    return Summary {
+                        shell: true,
+                        target: line.to_string(),
+                    };
+                }
+            }
+            at = from;
+            continue;
+        }
+        at += 1;
     }
     let mut lines = code.lines().map(str::trim).filter(|line| !line.is_empty());
     let telling = lines.clone().find(|line| {

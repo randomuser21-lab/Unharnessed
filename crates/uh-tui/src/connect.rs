@@ -873,8 +873,7 @@ fn title(text: &str) -> Row {
 }
 
 /// The sign-in under way: its page to open, what it asks, how it goes,
-/// its other way, what stops it; or why it failed. Answers its rows, and
-/// those of the chosen team among them.
+/// its other way, what stops it; or why it failed. Answers its rows.
 fn sign_in_rows(
     sign_in: &SignIn,
     connect: &Connect,
@@ -882,7 +881,7 @@ fn sign_in_rows(
     inner: usize,
     now: f64,
     wall: f64,
-) -> (Vec<Row>, Option<(usize, usize)>) {
+) -> Vec<Row> {
     let mut rows = Vec::new();
     if let Some(error) = &sign_in.error {
         rows.extend(words(error, Ink::danger(), 0, inner));
@@ -894,7 +893,7 @@ fn sign_in_rows(
             ],
             0,
         ));
-        return (rows, None);
+        return rows;
     }
     if let Some(url) = &sign_in.url {
         let copied = (connect.copied).is_some_and(|copied| wall - copied < COPIED);
@@ -902,7 +901,6 @@ fn sign_in_rows(
     }
     let asked = asking(sign_in, connect);
     let other = beside(sign_in);
-    let seen = None;
     if let (Some(asked), false) = (asked, other) {
         rows.extend(prompt_rows(
             asked,
@@ -947,7 +945,7 @@ fn sign_in_rows(
     }
     let stop = buttons.button(Act::Stop, "Cancel", Look::Quiet, true);
     rows.push(side_by_side(vec![stop], 0));
-    (rows, seen)
+    rows
 }
 
 /// Draws the providers' screen under the wordmark: its title, a click on
@@ -961,15 +959,16 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, connect: &Connect, now: f
         focus: connect.focus,
         over: ui.over.as_ref(),
     };
-    let (name, (rows, seen)) = match &providers.sign_in {
+    let (name, rows, seen) = match &providers.sign_in {
         Some(sign_in) => (
             sign_in.name.as_str(),
             sign_in_rows(sign_in, connect, &buttons, inner, now, ui.wall),
+            None,
         ),
-        None => (
-            "Providers",
-            list_rows(providers, connect, &buttons, inner, now),
-        ),
+        None => {
+            let (rows, seen) = list_rows(providers, connect, &buttons, inner, now);
+            ("Providers", rows, seen)
+        }
     };
     page(
         canvas,

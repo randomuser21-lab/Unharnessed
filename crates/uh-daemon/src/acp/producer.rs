@@ -299,9 +299,13 @@ impl UpdateProducer {
                 .admission
                 .held
                 .iter()
-                .position(|(_, must_deliver)| !*must_deliver)
-                .unwrap_or(0);
-            state.admission.held.remove(victim);
+                .position(|(_, must_deliver)| !*must_deliver);
+            // All held frames are critical: the documented invariant wins
+            // over the bound (admission is a startup handshake, not a
+            // steady state), so nothing is evicted.
+            if let Some(victim) = victim {
+                state.admission.held.remove(victim);
+            }
         }
         state.admission.held.push((frame, critical));
     }

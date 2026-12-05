@@ -3,8 +3,7 @@
 //! session-file write (TS writeFileAtomicSync).
 
 use super::{
-    serialize_entry, AgentMessage, FileEntry, Path, PathBuf, SessionManager,
-    SessionPersistListener, Write,
+    serialize_entry, AgentMessage, FileEntry, Path, SessionManager, SessionPersistListener,
 };
 
 impl SessionManager {
@@ -78,7 +77,7 @@ impl SessionManager {
         if let Some(parent) = session_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        atomic_write(session_file, &content)?;
+        atomic_write_durable(session_file, &content)?;
         tracing::info!(
             event = "session_persisted",
             session_id = %self.session_id,
@@ -229,26 +228,6 @@ impl SessionManager {
 /// repair-on-open. Disclosed in the atomic-write durability audit: the
 /// session family keeps its fsync; every other `atomic_write` family site
 /// is TS-default (no fsync).
-pub(super) fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        crate::platform::perms::set_private_mode(&mut options);
-        let mut file = options.open(&temp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    crate::platform::rename_onto(&temp, path)?;
-    // The rename itself is only durable once the parent directory entry is
-    // synced; without this the fsynced temp inode can be lost on a hard crash
-    // even though its bytes were flushed before the rename. Best effort: a
-    // filesystem that cannot sync a directory must not fail the rewrite.
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+pub(super) fn atomic_write_durable(path: &Path, content: &str) -> std::io::Result<()> {
+    crate::platform::atomic_write(path, content, crate::platform::Durability::Fsync)
 }

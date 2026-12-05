@@ -69,7 +69,7 @@ pub fn truncate_tool_output(
     let head = &text[..head_end];
     let tail = &text[tail_start..];
     let omitted_chars = total_chars - head.chars().count() - tail.chars().count();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(MAX_TOOL_OUTPUT_CHARS + 512);
     out.push_str(head);
     match full_path {
         Some(path) => {
@@ -133,7 +133,6 @@ pub enum JobState {
     Killed,
     Lost,
     Consumed,
-    Expired,
 }
 
 impl JobState {
@@ -154,7 +153,6 @@ impl JobState {
             Self::Killed => "killed",
             Self::Lost => "lost",
             Self::Consumed => "consumed",
-            Self::Expired => "expired",
         }
     }
 
@@ -167,7 +165,6 @@ impl JobState {
             "aborted" => Self::Aborted,
             "killed" => Self::Killed,
             "consumed" => Self::Consumed,
-            "expired" => Self::Expired,
             _ => Self::Lost,
         }
     }
@@ -700,10 +697,7 @@ impl IpythonJobRegistry {
                         };
                         if matches!(
                             job.state,
-                            JobState::Consumed
-                                | JobState::Expired
-                                | JobState::Killed
-                                | JobState::Lost
+                            JobState::Consumed | JobState::Killed | JobState::Lost
                         ) {
                             return Err(format!(
                                 "wait_for handle {handle:?} is {}",
@@ -797,6 +791,15 @@ mod tests {
                 .is_err());
             assert!(registry
                 .wait_for(&["bg:1".to_string()], None, Duration::from_secs(1))
+                .await
+                .is_err());
+            // The duplicate guard: the same handle twice must be refused.
+            assert!(registry
+                .wait_for(
+                    &["bg:1".to_string(), "bg:1".to_string()],
+                    None,
+                    Duration::from_secs(1)
+                )
                 .await
                 .is_err());
         });

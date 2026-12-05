@@ -1,6 +1,6 @@
 use super::{
     auxiliary_model, compaction, image_model_routing, ipython_state, provider_adapter,
-    AgentSession, PromptBatchRow,
+    AgentSession,
 };
 
 impl AgentSession {
@@ -27,7 +27,6 @@ impl AgentSession {
     pub(super) async fn apply_image_model_routing(
         &self,
         images: &[uh_agent::types::ImageContent],
-        batch: &[PromptBatchRow],
     ) -> anyhow::Result<()> {
         let Some(router) = self.image_model_router.as_ref() else {
             return Ok(());
@@ -45,7 +44,7 @@ impl AgentSession {
             (router.swap_target)(None);
             self.agent.set_model_override(None);
         }
-        let carries_images = !images.is_empty() || batch.iter().any(|row| !row.images.is_empty());
+        let carries_images = !images.is_empty();
         // The live thinking level (the agent state's, matching
         // `output_reserve`'s read) rides the decision: a mid-run
         // `/effort` or model switch must not route with the build-time

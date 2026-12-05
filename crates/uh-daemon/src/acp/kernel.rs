@@ -19,6 +19,8 @@
 //! - `_unharnessed/kernel/preview` `{ sessionId, name }` answers `{ preview,
 //!   style: "code" | "text", truncated }`, or is refused (`data.details`):
 //!   `busy` while a cell runs, or the value could not be shown.
+//! - `_unharnessed/kernel/jobs` `{ sessionId }` answers `{ jobs }`, the
+//!   same command rows the `changed` notification carries.
 
 use std::collections::HashMap;
 use std::sync::Arc;

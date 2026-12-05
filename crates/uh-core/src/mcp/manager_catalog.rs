@@ -231,13 +231,14 @@ impl McpManager {
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
+    let Some(home) = uh_types::platform::home_dir() else {
+        return PathBuf::from(path);
+    };
     if path == "~" {
-        return std::env::var("HOME").map_or_else(|_| PathBuf::from("~"), PathBuf::from);
+        return home;
     }
     if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+        return home.join(rest);
     }
     PathBuf::from(path)
 }

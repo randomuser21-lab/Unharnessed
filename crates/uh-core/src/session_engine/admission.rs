@@ -70,7 +70,7 @@ impl AgentSession {
         // turn (TS `_startPreparedTurnActions` runs it per prepared turn
         // action): an injected row never carries images, so it clears a
         // route left behind by the previous dispatched turn.
-        self.apply_image_model_routing(&[], &[]).await?;
+        self.apply_image_model_routing(&[]).await?;
         self.agent
             .prompt(uh_agent::agent::AgentPromptInput::Messages(prompt_messages))
             .await?;
@@ -95,25 +95,19 @@ impl AgentSession {
     /// # Errors
     ///
     /// Returns an error when the prompt fails validation, the session is
-    /// busy under its admission rule, or the agent rejects the turn (with
-    /// [`PromptOptions::return_after_accepted`], a rejection after the run
-    /// registers rides the events instead of this result).
+    /// busy under its admission rule, or the agent rejects the turn.
     pub async fn prompt_with_images(
         &self,
         text: &str,
         images: Vec<uh_agent::types::ImageContent>,
         options: PromptOptions,
     ) -> anyhow::Result<PromptOutcome> {
-        let expand = options.expand_prompt_templates.unwrap_or(true);
         // TS `_finishSubmissionNormalization` order: skill commands expand
         // first (`/skill:<name>` into its `<skill>` block), prompt templates
-        // second; both are gated by the same policy flag.
-        let normalized = if expand {
-            let (skill_expanded, _) = crate::skills::expand_skill_command(text, &self.skills);
-            crate::skills::expand_prompt_template(&skill_expanded, &self.prompt_templates)
-        } else {
-            text.to_string()
-        };
+        // second.
+        let (skill_expanded, _) = crate::skills::expand_skill_command(text, &self.skills);
+        let normalized =
+            crate::skills::expand_prompt_template(&skill_expanded, &self.prompt_templates);
 
         if let Some(command) = parse_session_command(&self.slash_commands, &normalized) {
             return Ok(PromptOutcome::SessionCommand(command));
@@ -150,48 +144,11 @@ impl AgentSession {
             // batch routes to the host's configured image model or fails
             // with the actionable refusal, never silently downgrading the
             // images to placeholders.
-            self.apply_image_model_routing(&images, &options.batch)
-                .await?;
+            self.apply_image_model_routing(&images).await?;
             // The turn's prompt messages (TS preparedMessages).
             let mut prompt_messages = self.take_next_turn_rows().await;
             prompt_messages.push(user_prompt_message(&normalized, &images));
-            // The batched co-delivery rows (TS `_startPreparedTurnActions`'s
-            // `turns.flatMap(records)`): each batched action contributes its
-            // user row after the primary, through the same admission
-            // normalization (TS normalizes each submission at queue time;
-            // this engine normalizes every row at the shared admission).
-            for row in &options.batch {
-                let row_text = if expand {
-                    let (skill_expanded, _) =
-                        crate::skills::expand_skill_command(&row.text, &self.skills);
-                    crate::skills::expand_prompt_template(&skill_expanded, &self.prompt_templates)
-                } else {
-                    row.text.clone()
-                };
-                prompt_messages.push(user_prompt_message(&row_text, &row.images));
-            }
-            if options.return_after_accepted {
-                // TS `returnAfterAccepted: true` — the connection's prompt
-                // returns once the admitted turn delivers. The failure
-                // path unwinds the route exactly like the plain prompt
-                // branch below: this prompt never started, so its route
-                // must not survive (while no winner streams).
-                if let Err(error) = self
-                    .agent
-                    .prompt_until_accepted(uh_agent::agent::AgentPromptInput::Messages(
-                        prompt_messages,
-                    ))
-                    .await
-                {
-                    if !self.agent.is_streaming().await {
-                        if let Some(router) = self.image_model_router.as_ref() {
-                            (router.swap_target)(None);
-                            self.agent.set_model_override(None);
-                        }
-                    }
-                    return Err(error);
-                }
-            } else if let Err(error) = self
+            if let Err(error) = self
                 .agent
                 .prompt(uh_agent::agent::AgentPromptInput::Messages(prompt_messages))
                 .await

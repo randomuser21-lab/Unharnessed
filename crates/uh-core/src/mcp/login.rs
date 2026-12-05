@@ -3,7 +3,9 @@
 //! the `mcp.begin_login` host request in product paths (the TS manager's
 //! `beginLogin` seam, provided by the UI mode).
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{Mutex, Weak};
 
 use anyhow::{anyhow, Context as _, Result};
 
@@ -115,6 +117,7 @@ impl McpManager {
 ///
 /// The wired login panics if the MCP manager mutex is poisoned (a previous
 /// login panicked while holding the lock).
+#[cfg(test)]
 pub fn wire_begin_login(
     manager: &Arc<Mutex<McpManager>>,
     ui: Arc<dyn McpLoginUi>,
@@ -167,6 +170,7 @@ impl McpOAuth {
     }
 
     /// A fixed transport (tests and embedded hosts).
+    #[cfg(test)]
     pub fn with_http(http: Arc<dyn OAuthHttp>) -> Self {
         McpOAuth { http }
     }

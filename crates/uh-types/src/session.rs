@@ -524,37 +524,11 @@ impl<'de> Deserialize<'de> for FileEntry {
 }
 
 impl FileEntry {
-    #[must_use]
-    pub fn id(&self) -> Option<&str> {
-        let base = match self {
-            FileEntry::Header { header } => return Some(&header.id),
-            FileEntry::Unknown { rest } => {
-                return rest.get("id").and_then(|v| v.as_str());
-            }
-            FileEntry::Message { base, .. }
-            | FileEntry::ThinkingLevelChange { base, .. }
-            | FileEntry::ServiceTierChange { base, .. }
-            | FileEntry::ModelChange { base, .. }
-            | FileEntry::Compaction { base, .. }
-            | FileEntry::Custom { base, .. }
-            | FileEntry::ChildUsageAttributed { base, .. }
-            | FileEntry::Label { base, .. }
-            | FileEntry::SessionInfo { base, .. }
-            | FileEntry::SessionState { base, .. }
-            | FileEntry::GitState { base, .. }
-            | FileEntry::CustomMessage { base, .. } => base,
-        };
-        base.id.as_deref()
-    }
-
-    /// Parent entry id (None for the header / roots with no parent).
-    #[must_use]
-    pub fn parent_id(&self) -> Option<&str> {
-        let base = match self {
-            FileEntry::Header { .. } => return None,
-            FileEntry::Unknown { rest } => {
-                return rest.get("parentId").and_then(|v| v.as_str());
-            }
+    /// Fields shared by every non-header entry; `None` for the header and for
+    /// the verbatim `Unknown` entry, which carry their own field access.
+    fn base(&self) -> Option<&EntryBase> {
+        match self {
+            FileEntry::Header { .. } | FileEntry::Unknown { .. } => None,
             FileEntry::Message { base, .. }
             | FileEntry::ThinkingLevelChange { base, .. }
             | FileEntry::ServiceTierChange { base, .. }
@@ -567,35 +541,42 @@ impl FileEntry {
             | FileEntry::SessionState { base, .. }
             | FileEntry::GitState { base, .. }
             | FileEntry::CustomMessage { base, .. } => Some(base),
-        };
-        base?.parent_id.as_deref()
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            FileEntry::Header { header } => Some(&header.id),
+            FileEntry::Unknown { rest } => rest.get("id").and_then(Value::as_str),
+            _ => self.base()?.id.as_deref(),
+        }
+    }
+
+    /// Parent entry id (None for the header / roots with no parent).
+    #[must_use]
+    pub fn parent_id(&self) -> Option<&str> {
+        match self {
+            FileEntry::Header { .. } => None,
+            FileEntry::Unknown { rest } => rest.get("parentId").and_then(Value::as_str),
+            _ => self.base()?.parent_id.as_deref(),
+        }
     }
 
     /// ISO-8601 entry timestamp; empty string when absent (older v1 lines).
     #[must_use]
     pub fn timestamp(&self) -> &str {
-        let base = match self {
-            FileEntry::Header { header } => return header.timestamp.as_str(),
-            FileEntry::Unknown { rest } => {
-                return rest
-                    .get("timestamp")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default();
-            }
-            FileEntry::Message { base, .. }
-            | FileEntry::ThinkingLevelChange { base, .. }
-            | FileEntry::ServiceTierChange { base, .. }
-            | FileEntry::ModelChange { base, .. }
-            | FileEntry::Compaction { base, .. }
-            | FileEntry::Custom { base, .. }
-            | FileEntry::ChildUsageAttributed { base, .. }
-            | FileEntry::Label { base, .. }
-            | FileEntry::SessionInfo { base, .. }
-            | FileEntry::SessionState { base, .. }
-            | FileEntry::GitState { base, .. }
-            | FileEntry::CustomMessage { base, .. } => base,
-        };
-        base.timestamp.as_deref().unwrap_or_default()
+        match self {
+            FileEntry::Header { header } => header.timestamp.as_str(),
+            FileEntry::Unknown { rest } => rest
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            _ => self
+                .base()
+                .and_then(|base| base.timestamp.as_deref())
+                .unwrap_or_default(),
+        }
     }
 }
 

@@ -72,8 +72,15 @@ fn seconds(moment: &str) -> Option<i64> {
     let whole = time.split_once('.').map_or(time, |(whole, _)| whole);
     let mut time = whole.splitn(3, ':').map(str::parse::<i64>);
     let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
-    let fine = (1..=12).contains(&month)
-        && (1..=31).contains(&day)
+    // The month's length, February's leap day included.
+    let length = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => return None,
+    };
+    let fine = (1..=length).contains(&day)
         && (0..24).contains(&hour)
         && (0..60).contains(&minute)
         && (0..=60).contains(&second);

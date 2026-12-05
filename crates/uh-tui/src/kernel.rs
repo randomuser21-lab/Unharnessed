@@ -253,6 +253,11 @@ impl Kernel {
                 row.ended = Some(now);
             }
         }
+        // A command the agent dropped is not the panel's to time any more.
+        self.seen.retain(|id, _| {
+            list.iter()
+                .any(|command| command.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        });
     }
 
     fn set_variables(&mut self, now: f64, list: &[Value]) {
@@ -487,4 +492,20 @@ pub fn grouped(n: u64) -> String {
         out.push(digit);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // How a count is written: its groups of three, and the ones a comma
+    // would come at the start of.
+    #[test]
+    fn a_count_is_grouped_in_thousands() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(grouped(u64::MAX), "18,446,744,073,709,551,615");
+    }
 }

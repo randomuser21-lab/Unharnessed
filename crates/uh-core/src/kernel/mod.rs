@@ -26,8 +26,7 @@ pub use cancellation::AbortSignal;
 pub use manager::ReplKernelManager;
 pub use provisioner::IpythonKernelProvisioner;
 pub use shared::{
-    HostRequestHandlers, HostRequestPayload, KernelDiffDisplay,
-    KernelManagerOptions, KernelShutdownOptions, KernelSnapshotConfig, StreamName,
-    EXECUTE_STATUS_ABORTED, EXECUTE_STATUS_ERROR, EXECUTE_STATUS_OK,
+    HostRequestHandlers, HostRequestPayload, KernelDiffDisplay, KernelManagerOptions,
+    KernelShutdownOptions, KernelSnapshotConfig, StreamName,
 };
 pub use state_snapshot::{manifest_path_in, snapshot_path_in, RestoreResult, SnapshotResult};

@@ -3,7 +3,7 @@
 //! prompt-cache simulation, token-paced streaming with aborts, and queued
 //! response factories.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Map;
@@ -28,10 +28,6 @@ const DEFAULT_MODEL_NAME: &str = "Faux Model";
 const DEFAULT_BASE_URL: &str = "http://localhost:0";
 const DEFAULT_MIN_TOKEN_SIZE: usize = 3;
 const DEFAULT_MAX_TOKEN_SIZE: usize = 5;
-
-fn default_usage() -> Usage {
-    Usage::default()
-}
 
 /// Model definition accepted by `register_faux_provider`.
 #[derive(Debug, Clone, Default)]
@@ -78,10 +74,6 @@ pub fn faux_tool_call(
     })
 }
 
-fn normalize_faux_assistant_content(content: &str) -> Vec<AssistantContent> {
-    vec![faux_text(content)]
-}
-
 /// Build a faux assistant message from plain text (mirrors the TS
 /// `fauxAssistantMessage` string overload).
 #[must_use]
@@ -89,7 +81,7 @@ pub fn faux_assistant_text_message(
     text: &str,
     options: FauxAssistantMessageOptions,
 ) -> AssistantMessage {
-    faux_assistant_message(normalize_faux_assistant_content(text), options)
+    faux_assistant_message(vec![faux_text(text)], options)
 }
 
 /// Build a faux assistant message (helper mirroring `fauxAssistantMessage`).
@@ -105,7 +97,7 @@ pub fn faux_assistant_message(
         response_model: None,
         response_id: options.response_id,
         diagnostics: Some(Vec::new()),
-        usage: default_usage(),
+        usage: Usage::default(),
         stop_reason: options.stop_reason.unwrap_or(StopReason::Stop),
         stop_reason_raw: None,
         error_message: options.error_message,
@@ -155,7 +147,7 @@ pub struct FauxProviderRegistration {
 struct FauxSharedState {
     call_count: Mutex<u64>,
     received_api_keys: Mutex<Vec<Option<String>>>,
-    pending: Mutex<Vec<FauxResponseStep>>,
+    pending: Mutex<VecDeque<FauxResponseStep>>,
     prompt_cache: Mutex<HashMap<String, String>>,
     /// The last served step, recorded on every serve: an exhausted queue
     /// re-serves it in repeat-last mode instead of erroring (the record
@@ -190,7 +182,7 @@ impl FauxSharedState {
         match if pending.is_empty() {
             None
         } else {
-            Some(pending.remove(0))
+            pending.pop_front()
         } {
             Some(step) => {
                 *self.last_served.lock().unwrap() = Some(step.clone());
@@ -248,7 +240,7 @@ impl FauxProviderRegistration {
     /// Panics if the pending `Mutex` is poisoned (a thread panicked while
     /// holding the lock).
     pub fn set_responses(&self, responses: Vec<FauxResponseStep>) {
-        *self.state.pending.lock().unwrap() = responses;
+        *self.state.pending.lock().unwrap() = responses.into();
     }
 
     /// Append to the queued responses.
@@ -392,14 +384,10 @@ fn serialize_context(context: &Context) -> String {
 }
 
 fn common_prefix_length(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let length = a_chars.len().min(b_chars.len());
-    let mut index = 0;
-    while index < length && a_chars[index] == b_chars[index] {
-        index += 1;
-    }
-    index
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(left, right)| left == right)
+        .count()
 }
 
 fn with_usage_estimate(
@@ -426,15 +414,19 @@ fn with_usage_estimate(
     if let Some(session_id) = session_id {
         if !cache_retention_none.unwrap_or(false) {
             let mut cache = prompt_cache.lock().unwrap();
-            if let Some(previous_prompt) = cache.get(&session_id).cloned() {
-                let cached_chars = common_prefix_length(&previous_prompt, &prompt_text);
+            let cached = cache.get(&session_id).map(|previous_prompt| {
+                let cached_chars = common_prefix_length(previous_prompt, &prompt_text);
                 let cached_prefix: String = previous_prompt.chars().take(cached_chars).collect();
-                cache_read = estimate_tokens(&cached_prefix);
                 let remaining: String = prompt_text.chars().skip(cached_chars).collect();
-                cache_write = estimate_tokens(&remaining);
-                input = prompt_tokens.saturating_sub(cache_read);
-            } else {
-                cache_write = prompt_tokens;
+                (estimate_tokens(&cached_prefix), estimate_tokens(&remaining))
+            });
+            match cached {
+                Some((read, write)) => {
+                    cache_read = read;
+                    cache_write = write;
+                    input = prompt_tokens.saturating_sub(cache_read);
+                }
+                None => cache_write = prompt_tokens,
             }
             cache.insert(session_id, prompt_text);
         }
@@ -511,7 +503,7 @@ fn create_error_message(
         response_model: None,
         response_id: None,
         diagnostics: Some(Vec::new()),
-        usage: default_usage(),
+        usage: Usage::default(),
         stop_reason: StopReason::Error,
         stop_reason_raw: None,
         error_message: Some(message.to_string()),
@@ -898,7 +890,7 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
     let state = Arc::new(FauxSharedState {
         call_count: Mutex::new(0),
         received_api_keys: Mutex::new(Vec::new()),
-        pending: Mutex::new(Vec::new()),
+        pending: Mutex::new(VecDeque::new()),
         prompt_cache: Mutex::new(HashMap::new()),
         ..Default::default()
     });

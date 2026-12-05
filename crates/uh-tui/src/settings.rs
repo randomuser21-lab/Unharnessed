@@ -1,11 +1,9 @@
-//! The agent's settings as it tells them over its `_unharnessed/settings/*`,
-//! `mcp/*` and `skills/*` methods
-//! (`crates/uh-daemon/src/acp/{settings,mcp_servers,skills}.rs`): the
-//! effective settings (global file with project overrides) and their
-//! defaults, the MCP servers, the skills; what is being changed, and why a
-//! change was refused. An agent
-//! keeps what it started with of some of them: what a restart would apply
-//! is told from what its first answer said.
+//! The agent's settings as it tells them over its `_unharnessed/settings/get`
+//! and `_unharnessed/mcp/list` methods
+//! (`crates/uh-daemon/src/acp/{settings,mcp_servers}.rs`): the effective
+//! settings (global file with project overrides) and their defaults, and the
+//! MCP servers. The screen that wrote them is gone: the chat and the renderer
+//! read them, for images and for the servers a sign-in changed.
 
 use std::collections::HashMap;
 
@@ -15,22 +13,7 @@ use crate::json::{flag, text};
 use crate::text::clean;
 
 pub const GET: &str = "_unharnessed/settings/get";
-pub const SET: &str = "_unharnessed/settings/set";
 pub const MCP_LIST: &str = "_unharnessed/mcp/list";
-pub const MCP_SET_TOKEN: &str = "_unharnessed/mcp/set_token";
-pub const MCP_LOGOUT: &str = "_unharnessed/mcp/logout";
-pub const SKILLS_LIST: &str = "_unharnessed/skills/list";
-pub const SKILLS_SET: &str = "_unharnessed/skills/set";
-pub const SKILLS_CREATE: &str = "_unharnessed/skills/create";
-pub const SKILLS_ADD_FOLDER: &str = "_unharnessed/skills/add_folder";
-pub const SKILLS_REMOVE_FOLDER: &str = "_unharnessed/skills/remove_folder";
-
-/// The settings whose change is told by these names rather than by a
-/// key of the file: a skill made, and a folder of skills added or removed.
-pub const CREATE: &str = "skills/create";
-pub const FOLDER: &str = "skills/folder";
-/// The settings the screen writes whole.
-pub const SERVERS: &str = "mcpServers";
 
 /// The effective settings (`settings/get`): keys are the file's dotted
 /// paths, values what the agent uses after the project overrides.
@@ -40,11 +23,6 @@ pub struct View {
     pub values: Map<String, Value>,
     /// What the agent uses for an unset key; `null`: nothing.
     pub defaults: Map<String, Value>,
-    /// The keys read when the agent starts.
-    pub restart: Vec<String>,
-    /// Settings-file problems the agent reported: a corrupt file must not
-    /// look like a fresh install of defaults.
-    pub problems: Vec<String>,
 }
 
 /// One MCP server (`mcp/list`).
@@ -69,55 +47,20 @@ pub struct Server {
     pub token: Option<String>,
 }
 
-/// One skill (`skills/list`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Skill {
-    pub name: String,
-    pub description: String,
-    /// Its file.
-    pub path: String,
-    /// `builtin`, `user`, `folder`, `project`.
-    pub source: String,
-    /// The agent loads it when it starts; the running agent has it.
-    pub enabled: bool,
-    pub active: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Skills {
-    pub list: Vec<Skill>,
-    /// The folders added to the `skills` setting.
-    pub folders: Vec<String>,
-    /// What keeps a skill from loading, and its file.
-    pub problems: Vec<(String, Option<String>)>,
-    /// The next start loads other skills than the running agent has.
-    pub restart: bool,
-}
-
 /// What a request was for, until its answer comes.
 enum Asked {
-    /// The settings read, or one of them written under that key.
-    View(Option<String>),
-    /// The servers listed, or one changed under that key.
-    Servers(Option<String>),
-    /// The skills listed, or changed under that key.
-    Skills(Option<String>),
+    /// The settings read.
+    View,
+    /// The servers listed.
+    Servers,
 }
-
-/// What an answer brings, for the change that goes by that key.
-type Brings = fn(Option<String>) -> Asked;
 
 #[derive(Default)]
 pub struct Settings {
     /// `None` until the agent has answered.
     pub view: Option<View>,
     pub servers: Option<Vec<Server>>,
-    pub skills: Option<Skills>,
-    /// What is being changed, by its key (a setting's, `mcp:<id>`,
-    /// `skill:<path>`, [`CREATE`], [`FOLDER`]): the value shown until the
-    /// agent answers.
-    pub drafts: HashMap<String, Value>,
-    /// The servers are to be listed again: the setting that holds them changed.
+    /// The servers are to be listed again: a sign-in changed one.
     stale: bool,
     asked: HashMap<i64, Asked>,
 }
@@ -127,17 +70,6 @@ fn view(result: &Value) -> Option<View> {
     Some(View {
         values: map("values")?,
         defaults: map("defaults")?,
-        restart: (result.get("restart").and_then(Value::as_array))
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        problems: (result.get("errors").and_then(Value::as_array))
-            .into_iter()
-            .flatten()
-            .filter_map(|error| text(error, "message"))
-            .collect(),
     })
 }
 
@@ -175,55 +107,16 @@ fn servers(result: &Value) -> Option<Vec<Server>> {
     )
 }
 
-fn skills(result: &Value) -> Option<Skills> {
-    let rows = result.get("skills")?.as_array()?;
-    let list = |key: &str| (result.get(key).and_then(Value::as_array).into_iter()).flatten();
-    Some(Skills {
-        list: rows
-            .iter()
-            .filter_map(|row| {
-                Some(Skill {
-                    name: text(row, "name")?,
-                    description: text(row, "description").unwrap_or_default(),
-                    path: row.get("path")?.as_str()?.to_string(),
-                    source: text(row, "source").unwrap_or_default(),
-                    enabled: flag(row, "enabled"),
-                    active: flag(row, "active"),
-                })
-            })
-            .collect(),
-        folders: list("folders")
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        problems: list("problems")
-            .filter_map(|problem| Some((text(problem, "message")?, text(problem, "path"))))
-            .collect(),
-        restart: flag(result, "restart"),
-    })
-}
-
 impl Settings {
-    /// What the screen shows for `key`: what is being written, else the
-    /// file's value, else what the agent uses without one.
+    /// What the screen shows for `key`: the file's value, else what the
+    /// agent uses without one.
     #[must_use]
     pub fn value(&self, key: &str) -> &Value {
-        if let Some(draft) = self.drafts.get(key) {
-            return draft;
-        }
         let Some(view) = &self.view else {
             return &Value::Null;
         };
         (view.values.get(key).filter(|value| !value.is_null()))
             .or_else(|| view.defaults.get(key))
-            .unwrap_or(&Value::Null)
-    }
-
-    /// What the agent uses for `key` while the file sets nothing.
-    #[must_use]
-    pub fn fallback(&self, key: &str) -> &Value {
-        (self.view.as_ref())
-            .and_then(|view| view.defaults.get(key))
             .unwrap_or(&Value::Null)
     }
 
@@ -250,46 +143,13 @@ impl Settings {
     }
 
     /// A request the client sent; answers whether it was one of these.
-    pub fn sent(&mut self, id: i64, method: &str, params: &Value) -> bool {
-        let said = |key: &str| params.get(key).and_then(Value::as_str);
-        // What the answer brings, the key the change goes by, and what shows meanwhile.
-        let (brings, key, draft) = match method {
-            GET => (Asked::View as Brings, None, Value::Null),
-            MCP_LIST => (Asked::Servers as Brings, None, Value::Null),
-            SKILLS_LIST => (Asked::Skills as Brings, None, Value::Null),
-            SET => {
-                let Some(key) = said("key") else {
-                    return true;
-                };
-                let value = params.get("value").filter(|value| !value.is_null());
-                let shown = value.unwrap_or_else(|| self.fallback(key)).clone();
-                (Asked::View as Brings, Some(key.to_string()), shown)
-            }
-            MCP_SET_TOKEN | MCP_LOGOUT => {
-                let key = format!("mcp:{}", said("id").unwrap_or_default());
-                (Asked::Servers as Brings, Some(key), Value::Bool(true))
-            }
-            SKILLS_SET => {
-                let key = format!("skill:{}", said("path").unwrap_or_default());
-                let enabled = params.get("enabled").cloned().unwrap_or(Value::Null);
-                (Asked::Skills as Brings, Some(key), enabled)
-            }
-            SKILLS_CREATE => (
-                Asked::Skills as Brings,
-                Some(CREATE.to_string()),
-                Value::Bool(true),
-            ),
-            SKILLS_ADD_FOLDER | SKILLS_REMOVE_FOLDER => (
-                Asked::Skills as Brings,
-                Some(FOLDER.to_string()),
-                Value::Bool(true),
-            ),
+    pub fn sent(&mut self, id: i64, method: &str, _params: &Value) -> bool {
+        let asked = match method {
+            GET => Asked::View,
+            MCP_LIST => Asked::Servers,
             _ => return false,
         };
-        if let Some(key) = &key {
-            self.drafts.insert(key.clone(), draft);
-        }
-        self.asked.insert(id, brings(key));
+        self.asked.insert(id, asked);
         true
     }
 
@@ -299,30 +159,17 @@ impl Settings {
             return false;
         };
         let result = frame.get("result").unwrap_or(&Value::Null);
-        let key = match asked {
-            Asked::View(key) => {
+        match asked {
+            Asked::View => {
                 if let Some(view) = view(result) {
                     self.view = Some(view);
-                    // A server added, changed or removed changes their list.
-                    self.stale |= key.as_deref() == Some(SERVERS);
                 }
-                key
             }
-            Asked::Servers(key) => {
+            Asked::Servers => {
                 if let Some(servers) = servers(result) {
                     self.servers = Some(servers);
                 }
-                key
             }
-            Asked::Skills(key) => {
-                if let Some(skills) = skills(result) {
-                    self.skills = Some(skills);
-                }
-                key
-            }
-        };
-        if let Some(key) = key {
-            self.drafts.remove(&key);
         }
         true
     }
@@ -338,96 +185,42 @@ mod tests {
         json!({ "jsonrpc": "2.0", "id": 1, "result": {
             "values": values,
             "defaults": { "compaction.enabled": true, "retry.maxRetries": 3, "mcpServers": {} },
-            "restart": ["compaction.enabled", "mcpServers"],
         } })
     }
 
-    // A change shows at once, then gives way to the file's value once the
-    // agent answers; a refused change leaves the file's value showing; a
-    // server setting changed asks for the servers to be listed again, once.
+    // How the settings and the servers could be read wrong: a value the file
+    // leaves unset read as nothing rather than as the agent's default; a row
+    // without its id kept; a service's other names lost to the search; a
+    // sign-in that asks for the servers to be listed again, once.
     #[test]
-    fn a_change_shows_until_the_agent_answers() {
+    fn the_settings_and_the_servers_are_read_as_listed() {
         let mut settings = Settings::default();
         let unset =
             json!({ "compaction.enabled": null, "retry.maxRetries": null, "mcpServers": null });
         assert!(settings.sent(1, GET, &json!({})));
         assert!(settings.answered(1, &told(&unset)));
         assert!(settings.on("compaction.enabled"));
+        assert_eq!(settings.value("retry.maxRetries"), &json!(3));
+        assert_eq!(settings.value("mcpServers"), &json!({}));
 
-        settings.sent(
-            2,
-            SET,
-            &json!({ "key": "compaction.enabled", "value": false }),
-        );
-        assert!(!settings.on("compaction.enabled"));
-        let mut set = unset;
-        set["compaction.enabled"] = json!(false);
-        settings.answered(2, &told(&set));
-        assert!(!settings.on("compaction.enabled"));
-
-        settings.sent(
-            3,
-            SET,
-            &json!({ "key": "mcpServers", "value": { "docs": {} } }),
-        );
-        let refusal = json!({ "id": 3, "error": { "message": "Invalid params" } });
-        settings.answered(3, &refusal);
-        assert_eq!(settings.value(SERVERS), &json!({}));
-
-        settings.sent(
-            4,
-            SET,
-            &json!({ "key": "mcpServers", "value": { "docs": { "url": "x" } } }),
-        );
-        set["mcpServers"] = json!({ "docs": { "url": "x" } });
-        settings.answered(4, &told(&set));
-        assert!(settings.stale() && !settings.stale());
-    }
-
-    // How the servers and the skills could be read wrong: a row without
-    // its id or its file kept; a service's other names lost to the search.
-    #[test]
-    fn the_servers_and_the_skills_are_read_as_listed() {
-        let mut settings = Settings::default();
-        settings.sent(1, MCP_LIST, &json!({}));
-        let listed = json!({ "id": 1, "result": { "servers": [
+        settings.sent(2, MCP_LIST, &json!({}));
+        let listed = json!({ "id": 2, "result": { "servers": [
             { "id": "docs", "label": "docs", "source": "user", "status": "not_connected", "signIn": true, "signedIn": false },
             { "id": "linear", "label": "Linear", "source": "catalog", "status": "connected", "signIn": true, "signedIn": true,
               "category": "Project management", "aliases": ["issues"], "token": "Linear API key" },
             { "label": "No id" },
         ] } });
-        settings.answered(1, &listed);
+        settings.answered(2, &listed);
         let servers = settings.servers.clone().unwrap_or_default();
         assert_eq!(servers.len(), 2);
         assert!(servers[0].user && servers[0].sign_in && !servers[0].signed_in);
         assert!(!servers[1].user && servers[1].signed_in);
         assert_eq!(servers[1].found_by, ["Project management", "issues"]);
+        assert_eq!(settings.server("linear").map(|server| server.label.as_str()), Some("Linear"));
 
-        settings.sent(2, MCP_LOGOUT, &json!({ "id": "linear" }));
-        settings.answered(2, &listed);
-
-        settings.sent(
-            3,
-            SKILLS_CREATE,
-            &json!({ "name": "tidy", "description": "Tidy." }),
-        );
-        let made = json!({ "id": 3, "result": { "created": "/a/skills/tidy/SKILL.md", "restart": true,
-            "folders": ["/more"], "problems": [{ "message": "no name", "path": "/x/SKILL.md" }, { "message": "odd" }],
-            "skills": [
-                { "name": "tidy", "description": "Tidy.", "path": "/a/skills/tidy/SKILL.md", "source": "user", "enabled": true, "active": false },
-                { "name": "nowhere" },
-            ] } });
-        settings.answered(3, &made);
-        let skills = settings.skills.clone().unwrap_or_default();
-        assert_eq!(
-            (
-                skills.list.len(),
-                skills.folders.len(),
-                skills.problems.len()
-            ),
-            (1, 1, 2)
-        );
-        assert!(!settings.sent(4, "session/prompt", &json!({})) && !settings.answered(9, &made));
+        settings.signed_in();
+        assert!(settings.stale() && !settings.stale());
+        assert!(!settings.sent(3, "session/prompt", &json!({})) && !settings.answered(9, &listed));
     }
 
     // A corrupt settings file must not read as a fresh install: the load
@@ -435,14 +228,13 @@ mod tests {
     #[test]
     fn a_load_error_is_kept_with_the_view() {
         let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {
-            "values": {}, "defaults": {}, "restart": [],
+            "values": {}, "defaults": {},
             "errors": [{ "scope": "global", "message": "key must be a string at line 1 column 3" }],
         } });
         let mut settings = Settings::default();
         assert!(settings.sent(1, GET, &json!({})));
         assert!(settings.answered(1, &answer));
         let view = settings.view.expect("the view is still read");
-        assert_eq!(view.problems, ["key must be a string at line 1 column 3"]);
         assert!(
             view.values.is_empty(),
             "no value is invented for a broken file"

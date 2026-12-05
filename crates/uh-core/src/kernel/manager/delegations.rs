@@ -17,18 +17,11 @@ impl ReplKernelManager {
     }
 
     pub(crate) fn schedule_snapshot(&self) {
-        // Spawn on the shared runtime: the debounced snapshot must outlive the
-        // cell that scheduled it.
-        let inner = Arc::clone(&self.inner);
-        if tokio::runtime::Handle::try_current()
-            .map(|handle| {
-                handle.spawn(async move {
-                    inner.schedule_snapshot();
-                })
-            })
-            .is_err()
-        {
-            // No runtime (e.g. sync drop path): the snapshot stays pending.
+        // `schedule_snapshot` is synchronous and spawns its own debounce timer;
+        // only the runtime check belongs here (the sync drop path has none, and
+        // the snapshot stays pending).
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.inner.schedule_snapshot();
         }
     }
 

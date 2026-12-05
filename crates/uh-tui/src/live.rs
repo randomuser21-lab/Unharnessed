@@ -135,7 +135,7 @@ enum Stage {
     /// The saved conversation the agent holds is looked for (`session/list`).
     Finding(i64),
     /// `session/new` or `session/load` asked.
-    Opening,
+    Opening(i64),
     Open,
     /// The conversation to open is held by the agent that leaves it: its
     /// own agent starts once that one has exited.
@@ -288,8 +288,8 @@ impl Session {
             }
             None => "session/new",
         };
-        self.ask(method, &params);
-        self.stage = Stage::Opening;
+        let id = self.ask(method, &params);
+        self.stage = Stage::Opening(id);
     }
 
     /// A frame from the agent.
@@ -335,10 +335,26 @@ impl Session {
                 self.open_session(held.as_deref());
             }
             _ => {
+                // A `session/new` or `session/load` the agent refused leaves no session
+                // to write to: the conversation is over, as an agent that would not start.
+                if let Stage::Opening(id) = self.stage {
+                    if answers == Some(id) {
+                        if let Some(error) = frame.get("error") {
+                            let message = error.get("message").and_then(Value::as_str);
+                            let why = format!(
+                                "The session could not open: {}",
+                                message.unwrap_or("it did not say why")
+                            );
+                            self.chat.stopped(now, &why, &[]);
+                            self.stage = Stage::Over;
+                            return;
+                        }
+                    }
+                }
                 self.chat.received(now, frame);
                 self.offer();
                 self.rewound(now);
-                if self.stage == Stage::Opening && self.chat.session.is_some() {
+                if matches!(self.stage, Stage::Opening(_)) && self.chat.session.is_some() {
                     self.stage = Stage::Open;
                     tracing::info!(
                         event = "tui_attach",
@@ -936,7 +952,7 @@ impl Session {
         let mut said = None;
         if settings.on("images.blockImages") {
             said = Some(
-                "Images are blocked: turn off “Block images” in the settings to send them."
+                "Images are blocked: set “images.blockImages” to false in the settings file to send them."
                     .to_string(),
             );
         } else {
@@ -1910,7 +1926,7 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::Sender<Came>, ui: Ui) -> 
         desk: Desk::new(ui),
         chat: Chat::default(),
         agent: Some(agent),
-        stage: Stage::Opening,
+        stage: Stage::Opening(0),
         owed: start.choose,
         control: None,
         pressed: None,
@@ -2027,9 +2043,6 @@ fn farewell(going: impl Iterator<Item = JoinHandle<()>>) {
     let _ = teller.join();
 }
 
-/// `text` to the user's clipboard, through the terminal (OSC 52): it
-/// reaches the machine the terminal is on, whichever one the agent runs
-/// on. A terminal that does not take it leaves the clipboard as it was.
 /// The images of a head message with the ones already written, the most a
 /// message carries kept: the head's first, then what was written.
 fn merge_images(mut head: Vec<Attached>, ui: &mut Ui) {
@@ -2038,6 +2051,9 @@ fn merge_images(mut head: Vec<Attached>, ui: &mut Ui) {
     ui.images = head;
 }
 
+/// `text` to the user's clipboard, through the terminal (OSC 52): it
+/// reaches the machine the terminal is on, whichever one the agent runs
+/// on. A terminal that does not take it leaves the clipboard as it was.
 fn copy(text: &str) {
     let coded = message::base64(text.as_bytes());
     let mut out = io::stdout();

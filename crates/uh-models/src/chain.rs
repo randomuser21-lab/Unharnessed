@@ -32,6 +32,7 @@
 //! registry that owns models.json merges custom models over this list, and
 //! a refresh here can never clobber user config.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -182,9 +183,25 @@ impl ModelCatalog {
         let base: Arc<Vec<Model>> = match self.provider_cache.get(PUBLIC_SCOPE) {
             Some(remote) => {
                 // Step 1: validated last-good cache + the compiled offline
-                // catalog entries (borrowed from the cached slice).
+                // catalog entries it does not already list: every compiled
+                // tuple is in the real payload, so adding them
+                // unconditionally shows those models twice in the picker.
+                // The cached copy stays authoritative (pinned headers/cost).
                 let mut models = remote;
-                models.extend(transports::offline_catalog_entries_slice().iter().cloned());
+                let additions: Vec<Model> = {
+                    let listed: HashSet<(&str, &str)> = models
+                        .iter()
+                        .map(|model| (model.provider.as_str(), model.id.as_str()))
+                        .collect();
+                    transports::compiled_models()
+                        .iter()
+                        .filter(|model| {
+                            !listed.contains(&(model.provider.as_str(), model.id.as_str()))
+                        })
+                        .cloned()
+                        .collect()
+                };
+                models.extend(additions);
                 Arc::new(models)
             }
             // Step 2: packaged bundled snapshot (damaged assets are None).

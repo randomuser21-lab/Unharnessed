@@ -27,7 +27,7 @@ over an agent process of its own.
   context is used and, while the agent works, the mark of what stops it.
   On top of it, while the conversation has a goal, the goal.
   On the wordmark's row, in a live session, what leads to a new
-  conversation, to the saved ones and to the settings.
+  conversation and to the saved ones.
   Surfaces are whole cells, so their corners are square in every terminal
   and font; a terminal has no pictures, so a Python cell's mark is `py` in
   Python's blue and a command's is `>_`; reasoning has `✦`, a turn's
@@ -171,8 +171,7 @@ over an agent process of its own.
   else leaves; `Ctrl+D` on an empty box, `Ctrl+Q` and `/quit` leave;
   `Ctrl+O` opens or closes the conversation's folds, `Ctrl+K` closes or
   opens the panel; `Ctrl+P` opens the models, `Ctrl+T` the reasoning effort,
-  `Ctrl+R` the saved conversations, `Ctrl+N` a new one, `Ctrl+S` the
-  settings; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
+  `Ctrl+R` the saved conversations, `Ctrl+N` a new one; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
   asked of the kernel, again when they change. A message given at the
   launch is sent first, the launch's other messages after it. Leaving
   closes the agent's input: it saves its kernel and exits (the wait is
@@ -290,12 +289,7 @@ over an agent process of its own.
 On the providers' screen, a server of this machine (Ollama, LM Studio)
 cannot be added or have its models picked again, only removed; the
 credentials another agent changed meanwhile show once the screen is opened
-again. No fast mode switch. On the settings' screen: a skill's file is
-named, not opened (no editor is started from here); the compaction's token
-counts are not shown; a form's fields beyond the
-ones it shows (a server's headers, its tool filters) are kept, not
-edited; the rows are not the wheel's to choose, and a list of models in a
-form shows eight at a time. A restart stops the turn that runs, as leaving
+again. No fast mode switch. A restart stops the turn that runs, as leaving
 a conversation does. An image is never shrunk here: one past the agent's
 limit is refused while `images.autoResize` is on. Images show by their
 names, not as pictures, and a conversation that comes back has lost the
@@ -348,8 +342,7 @@ pseudo-terminal over its own agent, the faux provider answering and a real
 kernel running its cells; the providers' screen and the models' menu over
 the real providers, none of them reachable; a server stopped and a goal
 paused, resumed and ended from the screen; the `/` menu over a prompt
-template and a skill of the test's own; the settings written, a server
-and a skill made, changed and removed, the Marketplace over the catalog
+template and a skill of the test's own; the Marketplace over the catalog
 the repository's tests read, groups of instructions, a restart; a message
 changed and the conversation gone back; images dropped, pasted from a
 clipboard the test stands in for, sent and refused; `Cmd+V`, a file copied

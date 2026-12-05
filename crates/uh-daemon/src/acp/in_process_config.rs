@@ -145,7 +145,11 @@ pub(super) async fn handle_set_config_option(
         .send(jsonrpc::response(&id, &config_options_value(&options)))
         .await;
     // A model brings its own window; a reasoning level moves the threshold.
+    // Count the publication before it goes out: the terminal framing waits
+    // on this counter, so the update cannot land after quiescence.
+    mode.config_refresh_pending.send_modify(|count| *count += 1);
     session.usage.changed().await;
+    mode.config_refresh_pending.send_modify(|count| *count = count.saturating_sub(1));
 }
 
 /// One failed config operation: the TS handler's `RequestError` shape.
@@ -756,7 +760,10 @@ pub(super) async fn refresh_after_auth_change(
             Err(_) => return,
         }
     };
-    (*config.models.lock().await).clone_from(&models);
+    // Wholesale replacement, never `clone_from`: the refresh key is the
+    // buffer's address, so reusing the allocation would keep a stale memo
+    // alive across a login/logout that preserves the model count.
+    *config.models.lock().await = models.clone();
     if let Some(current) = mode.current_model().await {
         // The faux script's model (verification harness only) is never
         // discovered: a refresh landing after the session opened must not

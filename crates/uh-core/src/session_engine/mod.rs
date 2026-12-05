@@ -88,29 +88,8 @@ pub enum PromptOutcome {
 #[derive(Debug, Default)]
 pub struct PromptOptions {
     pub streaming_behavior: Option<StreamingBehavior>,
-    pub expand_prompt_templates: Option<bool>,
     /// Queue instead of erroring when the session is busy (agent messages).
     pub queue_if_busy: bool,
-    /// Co-delivered user rows of a batched turn (TS
-    /// `_startPreparedTurnActions`: same-lane, same-policy queued
-    /// actions delivered as ONE run under queue mode "all" or a forced
-    /// steering batch). Each row rides the turn after the primary, with
-    /// its own text and images, like the primary.
-    pub batch: Vec<PromptBatchRow>,
-    /// TS `returnAfterAccepted: true`: the admitted model turn runs
-    /// detached and the admission returns once its run registers (the TS
-    /// in-process connection's prompt shape: `preflightResult` fires at
-    /// the delivered ticket, the run settles on its own and its events
-    /// follow on the session stream) instead of awaiting the run's
-    /// completion.
-    pub return_after_accepted: bool,
-}
-
-/// One co-delivered user row of a batched prompt admission.
-#[derive(Debug, Clone)]
-pub struct PromptBatchRow {
-    pub text: String,
-    pub images: Vec<uh_agent::types::ImageContent>,
 }
 
 /// Which trailing assistant messages [`AgentSession::drop_trailing_assistant`]

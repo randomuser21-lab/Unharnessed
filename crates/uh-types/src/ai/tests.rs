@@ -191,3 +191,18 @@ fn user_content_text_helper() {
     .unwrap();
     assert_eq!(content.text(), "a b c");
 }
+
+#[test]
+fn user_content_known_tag_with_invalid_payload_is_preserved() {
+    // A known tag whose payload does not decode degrades to `Raw` (verbatim,
+    // tag included) instead of failing the load - the same catch-all contract
+    // `FileEntry` applies to whole entries.
+    assert_roundtrip::<Message>(r#"{"role":"user","content":[{"type":"text"}],"timestamp":5}"#);
+    let content: UserContent =
+        serde_json::from_str(r#"[{"type":"text"},{"type":"image","data":"QQ==","mimeType":"image/png"}]"#).unwrap();
+    let UserContent::Blocks(blocks) = content else {
+        panic!("expected blocks");
+    };
+    assert!(matches!(blocks[0], UserContentBlock::Raw(_)));
+    assert!(matches!(blocks[1], UserContentBlock::Image(_)));
+}

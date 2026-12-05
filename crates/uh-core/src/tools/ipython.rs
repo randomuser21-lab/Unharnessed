@@ -840,7 +840,7 @@ async fn execute_isolated_batch(
     on_update: Option<OnUpdate>,
 ) -> anyhow::Result<ToolExecutionResult> {
     // Resolve the barrier ONCE, before any child starts (see `resolve_wait_for`).
-    let waited = resolve_wait_for(&options, &wait_handles, signal.as_ref()).await?;
+    let waited = resolve_wait_for(options, &wait_handles, signal.as_ref()).await?;
     let temp = Arc::new(
         tempfile::tempdir()
             .map_err(|error| anyhow::anyhow!("cannot create isolated cell workspace: {error}"))?,

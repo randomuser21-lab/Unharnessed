@@ -21,18 +21,12 @@ mod remote_source;
 mod service_catalog;
 mod url_checks;
 
-pub use catalog_plugin_views::{McpPluginView, ViewSource};
-pub use catalog_status_views::McpConnectionStatus;
-pub use catalog_views::{
-    mcp_credential_field_prompt_label, mcp_paste_credential, McpPasteCredential,
-};
+pub use catalog_plugin_views::ViewSource;
+pub use catalog_views::{mcp_credential_field_prompt_label, mcp_paste_credential};
 pub use fetch_lane::refresh_plugins_catalog_for;
-pub use login::{wire_begin_login, McpLoginContext, McpOAuth};
-pub use manager_catalog::{
-    install_static_token, remove_mcp_connection, McpConnectionHandles, PasteInstallInputs,
-    StaticTokenInstall,
-};
-pub use oauth::{mcp_login, mcp_refresh_token, McpLoginUi, McpOAuthConfig};
+use login::McpOAuth;
+pub use manager_catalog::{install_static_token, remove_mcp_connection};
+pub use oauth::{mcp_login, McpLoginUi};
 pub use oauth_http::{OAuthHttp, OAuthHttpRequest, OAuthHttpResponse, ReqwestOAuthHttp};
 pub use probe::PROBE_ERROR_UNAUTHORIZED;
 
@@ -311,7 +305,7 @@ impl McpManager {
             acp_servers: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_owner_id: std::sync::Mutex::new(None),
         };
-        manager.resolve_integrations();
+        manager.resolve_integrations_over_catalog();
         manager
     }
 
@@ -367,7 +361,7 @@ impl McpManager {
 
     /// Re-read settings and re-resolve integrations; call after a reload.
     pub fn refresh(&mut self) {
-        self.resolve_integrations();
+        self.resolve_integrations_over_catalog();
     }
 
     /// The resolved integrations (login resolution and status displays).
@@ -385,10 +379,6 @@ impl McpManager {
     /// before the session registers host handlers.
     pub fn set_begin_login(&mut self, begin_login: Option<BeginLoginFn>) {
         self.begin_login = begin_login;
-    }
-
-    fn resolve_integrations(&mut self) {
-        self.resolve_integrations_over_catalog();
     }
 
     /// Whether ACP server configs owned by `owner_id` may be released.

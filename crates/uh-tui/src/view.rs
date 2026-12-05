@@ -575,9 +575,13 @@ fn conversation(
         let seen = part.from < first + rows && part.from + part.rows > first;
         let lines: &[Line] = match (&part.lines, part.turn) {
             (Some(lines), _) => lines,
-            (None, Some(index)) if seen => kept.lines(index, |pages| {
-                turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages)
-            }),
+            (None, Some(index)) if seen => kept.lines(
+                index,
+                key(&chat.turns[index], index, ui, usize::from(text)),
+                |pages| {
+                    turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages)
+                },
+            ),
             (None, Some(index)) => {
                 kept.rest(index);
                 continue;
@@ -611,10 +615,6 @@ fn conversation(
     (most, first, length, hits, turns)
 }
 
-/// `glyphs`, drawn from a text, with each mention of a file or a folder the
-/// session's has lying on the accent, as a pill. `found` is the start..end
-/// spans `mentions` gave for that text, found once for every row drawn from
-/// it rather than once a row.
 /// The `start..end` spans `mentions` gives for a text, when `files` knows
 /// the paths it names; empty when there is no text to look through.
 fn found(text: &str, files: Option<&Paths>) -> Vec<(usize, usize)> {
@@ -629,6 +629,10 @@ fn found(text: &str, files: Option<&Paths>) -> Vec<(usize, usize)> {
     }
 }
 
+/// `glyphs`, drawn from a text, with each mention of a file or a folder the
+/// session's has lying on the accent, as a pill. `found` is the start..end
+/// spans `mentions` gave for that text, found once for every row drawn from
+/// it rather than once a row.
 fn marked(glyphs: &mut [Glyph], found: &[(usize, usize)]) {
     for glyph in glyphs {
         let at = glyph.src as usize;
@@ -1426,7 +1430,8 @@ fn stop(chat: &Chat, ui: &Ui, now: f64) -> Vec<Glyph> {
 fn short(n: u64) -> String {
     let (value, unit) = match n {
         0..1_000 => return n.to_string(),
-        1_000..1_000_000 => (n as f64 / 1e3, "k"),
+        // `999,999` would round to `1000k`: the next unit reads better.
+        1_000..999_500 => (n as f64 / 1e3, "k"),
         _ => (n as f64 / 1e6, "M"),
     };
     if value < 10.0 && (value * 10.0).round() % 10.0 != 0.0 {
@@ -1527,9 +1532,22 @@ pub struct Kept {
     pages: Pages,
 }
 
+/// What a turn's rows were drawn from: they are kept while it stays the same.
+type Key = (usize, u64, (usize, u64, u64));
+
+/// The key of turn `index` drawn `width` cells wide.
+fn key(turn: &Turn, index: usize, ui: &Ui, width: usize) -> Key {
+    let ended = turn.ended.map_or(0, f64::to_bits);
+    (
+        width,
+        ui.folds.print(index),
+        (turn.items.len(), turn.at.to_bits(), ended),
+    )
+}
+
 struct KeptTurn {
     /// What the rows were drawn from: they are kept while it stays the same.
-    from: (usize, u64, (usize, u64, u64)),
+    from: Key,
     rows: usize,
     lines: Option<Vec<Line>>,
 }
@@ -1537,7 +1555,12 @@ struct KeptTurn {
 impl Kept {
     /// The rows kept of turn `index`, laid out again by `lay` if they were let go of.
     /// `lay` is given the pages kept beside them, and no two calls share it.
-    fn lines(&mut self, index: usize, lay: impl FnOnce(&mut Pages) -> Vec<Line>) -> &[Line] {
+    fn lines(
+        &mut self,
+        index: usize,
+        from: Key,
+        lay: impl FnOnce(&mut Pages) -> Vec<Line>,
+    ) -> &[Line] {
         if self
             .turns
             .get(&index)
@@ -1549,7 +1572,7 @@ impl Kept {
             self.turns.insert(
                 index,
                 KeptTurn {
-                    from: (0, 0, (0, 0, 0)),
+                    from,
                     rows: lines.len(),
                     lines: Some(lines),
                 },
@@ -1624,12 +1647,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
             place(lines.len(), Some(index), Some(lines));
             continue;
         }
-        let ended = turn.ended.map_or(0, f64::to_bits);
-        let from = (
-            width,
-            ui.folds.print(index),
-            (turn.items.len(), turn.at.to_bits(), ended),
-        );
+        let from = key(turn, index, ui, width);
         let rows = match kept.turns.get(&index) {
             Some(turn) if turn.from == from => turn.rows,
             _ => {
@@ -2760,4 +2778,23 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
     let mut out = vec![head];
     out.extend(folded(under, open).into_iter().map(|row| row.faded(alpha)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // How a count is shortened: the unit it is read in, and the one it
+    // rounds up to rather than read as a thousand thousands.
+    #[test]
+    fn a_count_is_shortened_to_its_unit() {
+        assert_eq!(short(0), "0");
+        assert_eq!(short(999), "999");
+        assert_eq!(short(1_000), "1k");
+        assert_eq!(short(1_600), "1.6k");
+        assert_eq!(short(999_499), "999k");
+        assert_eq!(short(999_999), "1M");
+        assert_eq!(short(1_000_000), "1M");
+        assert_eq!(short(1_200_000), "1.2M");
+    }
 }

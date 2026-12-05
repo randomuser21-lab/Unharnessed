@@ -28,7 +28,6 @@ const MAX_MODEL_CATALOG_MODELS: usize = 20_000;
 /// Parsed model catalog (`ModelCatalogV1` in the TS reference).
 #[derive(Debug, Clone)]
 pub struct ModelCatalogV1 {
-    pub schema_version: u64,
     pub models: Vec<Model>,
 }
 
@@ -100,7 +99,7 @@ pub fn parse_model_catalog(
         return Err("Unsupported model catalog schema version".into());
     }
     let Some(models) = object.get("models").and_then(serde_json::Value::as_array) else {
-        return Err("Invalid model catalog model count".into());
+        return Err("Invalid model catalog: missing models array".into());
     };
     if models.is_empty() || models.len() > MAX_MODEL_CATALOG_MODELS {
         return Err("Invalid model catalog model count".into());
@@ -133,10 +132,7 @@ pub fn parse_model_catalog(
     if parsed.is_empty() {
         return Err("Model catalog has no compatible entries".into());
     }
-    Ok(ModelCatalogV1 {
-        schema_version: 1,
-        models: parsed,
-    })
+    Ok(ModelCatalogV1 { models: parsed })
 }
 
 fn parse_entry(candidate: &serde_json::Value) -> Result<Model, String> {

@@ -215,7 +215,6 @@ impl ReplKernelManager {
                 std::mem::take(&mut g.pending_background_output_chars);
             buffers.background_output_truncated =
                 std::mem::replace(&mut g.pending_background_output_truncated, false);
-            g.active_execution = None; // reset below with the execution in hand
         }
         let (namespace_code, restores_namespace) = match &request {
             Request::Execute { .. } => (true, false),

@@ -35,7 +35,8 @@ pub fn calculate_context_tokens(usage: &Value) -> u64 {
 
 /// Chars/4 heuristic token estimate (TS `estimateTokens`): text and thinking
 /// content counts, tool calls count their serialized arguments, images count
-/// as 4800 chars.
+/// as 4800 chars. Lengths are UTF-16 code units, the unit the TS `.length`
+/// reference counts.
 pub fn estimate_tokens(message: &Value) -> u64 {
     let role = message
         .get("role")
@@ -44,7 +45,7 @@ pub fn estimate_tokens(message: &Value) -> u64 {
     let mut chars = 0u64;
     match message.get("content") {
         Some(Value::String(text)) if role == "user" || role == "custom" || role == "toolResult" => {
-            chars += text.chars().count() as u64;
+            chars += text.encode_utf16().count() as u64;
         }
         Some(Value::Array(blocks)) => {
             for block in blocks {
@@ -53,25 +54,25 @@ pub fn estimate_tokens(message: &Value) -> u64 {
                         chars += block
                             .get("text")
                             .and_then(Value::as_str)
-                            .map(|text| text.chars().count() as u64)
+                            .map(|text| text.encode_utf16().count() as u64)
                             .unwrap_or_default();
                     }
                     Some("thinking") => {
                         chars += block
                             .get("thinking")
                             .and_then(Value::as_str)
-                            .map(|text| text.chars().count() as u64)
+                            .map(|text| text.encode_utf16().count() as u64)
                             .unwrap_or_default();
                     }
                     Some("toolCall") => {
                         chars += block
                             .get("name")
                             .and_then(Value::as_str)
-                            .map(|name| name.chars().count() as u64)
+                            .map(|name| name.encode_utf16().count() as u64)
                             .unwrap_or_default();
                         if let Some(arguments) = block.get("arguments") {
                             chars += serde_json::to_string(arguments)
-                                .map(|text| text.chars().count() as u64)
+                                .map(|text| text.encode_utf16().count() as u64)
                                 .unwrap_or_default();
                         }
                     }

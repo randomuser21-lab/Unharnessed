@@ -7,7 +7,7 @@ pub mod thinking_levels;
 
 pub use thinking_levels::{
     clamp_thinking_level, get_supported_thinking_levels, models_are_equal, supports_thinking,
-    thinking_level_from_str, thinking_level_index, thinking_level_map, EXTENDED_THINKING_LEVELS,
+    thinking_level_from_str, thinking_level_map, EXTENDED_THINKING_LEVELS,
     SUPPORTED_THINKING_LEVELS,
 };
 
@@ -263,15 +263,20 @@ impl<'de> Deserialize<'de> for UserContentBlock {
             return Ok(Self::Raw(value));
         };
         let payload = strip_block_tag(&value);
-        match kind {
-            "text" => serde_json::from_value::<TextContent>(payload)
-                .map(Self::Text)
-                .map_err(|e| <D::Error as serde::de::Error>::custom(e.to_string())),
-            "image" => serde_json::from_value::<ImageContent>(payload)
-                .map(Self::Image)
-                .map_err(|e| <D::Error as serde::de::Error>::custom(e.to_string())),
-            _ => Ok(Self::Raw(value)),
-        }
+        // A known tag whose payload does not decode degrades to `Raw` (the
+        // verbatim block, tag included), never to an error: a corrupt block
+        // must not fail the session load.
+        Ok(match kind {
+            "text" => match serde_json::from_value::<TextContent>(payload) {
+                Ok(content) => Self::Text(content),
+                Err(_) => Self::Raw(value),
+            },
+            "image" => match serde_json::from_value::<ImageContent>(payload) {
+                Ok(content) => Self::Image(content),
+                Err(_) => Self::Raw(value),
+            },
+            _ => Self::Raw(value),
+        })
     }
 }
 
@@ -365,9 +370,7 @@ impl UserContent {
 pub struct UsageCost {
     pub input: JsNumber,
     pub output: JsNumber,
-    #[serde(rename = "cacheRead")]
     pub cache_read: JsNumber,
-    #[serde(rename = "cacheWrite")]
     pub cache_write: JsNumber,
     pub total: JsNumber,
 }
@@ -377,9 +380,7 @@ pub struct UsageCost {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
-    #[serde(rename = "cacheRead")]
     pub cache_read: u64,
-    #[serde(rename = "cacheWrite")]
     pub cache_write: u64,
     #[serde(rename = "totalTokens")]
     pub total_tokens: u64,
@@ -637,9 +638,7 @@ pub struct ModelCost {
     /// $/million tokens.
     pub input: JsNumber,
     pub output: JsNumber,
-    #[serde(rename = "cacheRead")]
     pub cache_read: JsNumber,
-    #[serde(rename = "cacheWrite")]
     pub cache_write: JsNumber,
 }
 
@@ -702,12 +701,10 @@ pub struct Model {
 }
 
 /// TS `supportsServiceTier` over the eligibility fields: whether a
-/// provider accepts (and honors) a requested service tier. The
-/// Model-typed [`supports_service_tier`] delegates here so the surfaces
-/// that only hold the connection-state model metadata (provider, api, id)
-/// share one predicate.
+/// provider accepts (and honors) a requested service tier. The Model-typed
+/// [`supports_service_tier`] delegates here.
 #[must_use]
-pub fn supports_service_tier_fields(
+fn supports_service_tier_fields(
     provider: &str,
     api: &str,
     model_id: &str,

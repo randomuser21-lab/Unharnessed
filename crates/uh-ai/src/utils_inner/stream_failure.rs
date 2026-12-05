@@ -4,7 +4,7 @@
 //! Ported from `packages/ai/src/utils/stream-failure.ts`.
 
 use std::fmt::Write as _;
-
+use std::sync::LazyLock;
 use serde::Serialize;
 use serde_json::Map;
 
@@ -13,6 +13,21 @@ use crate::utils::diagnostics::{
     append_assistant_message_diagnostic, create_assistant_message_diagnostic, now_ms,
     DiagnosticErrorInfo,
 };
+
+/// The classification patterns, compiled once per process instead of per
+/// failure (the classifier runs on every stream error).
+static SAFETY_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"sensitive|safety|prohibited_content|blocklist|spii|recitation|content.?filter|guardrail|flagged",
+    )
+    .expect("static regex")
+});
+static RATE_LIMIT_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"rate_limit|usage_limit|usage_not_included|throttl").expect("static regex")
+});
+static PERMISSION_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"permission|forbidden|access.?denied").expect("static regex")
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -498,40 +513,21 @@ impl From<ProviderHttpError> for ProviderError {
     }
 }
 
-const KIND_MESSAGES: &[(StreamFailureKind, &str)] = &[
-    (StreamFailureKind::Refusal, "Model refused to respond"),
-    (
-        StreamFailureKind::Safety,
-        "Response blocked by provider safety filters",
-    ),
-    (StreamFailureKind::Overloaded, "Provider overloaded"),
-    (StreamFailureKind::RateLimit, "Provider rate limit exceeded"),
-    (StreamFailureKind::ServerError, "Provider server error"),
-    (StreamFailureKind::Auth, "Provider authentication failed"),
-    (
-        StreamFailureKind::Permission,
-        "Provider denied access to the requested resource",
-    ),
-    (
-        StreamFailureKind::InvalidRequest,
-        "Provider rejected the request",
-    ),
-    (
-        StreamFailureKind::MalformedResponse,
-        "Provider returned a malformed response",
-    ),
-    (
-        StreamFailureKind::PaymentRequired,
-        "Provider requires payment",
-    ),
-    (StreamFailureKind::Unknown, "Provider stream failed"),
-];
-
+/// The user-facing one-liner for a classified failure kind.
 fn kind_message(kind: StreamFailureKind) -> &'static str {
-    KIND_MESSAGES
-        .iter()
-        .find(|(candidate, _)| *candidate == kind)
-        .map_or("Provider stream failed", |(_, message)| *message)
+    match kind {
+        StreamFailureKind::Refusal => "Model refused to respond",
+        StreamFailureKind::Safety => "Response blocked by provider safety filters",
+        StreamFailureKind::PaymentRequired => "Provider requires payment",
+        StreamFailureKind::Overloaded => "Provider overloaded",
+        StreamFailureKind::RateLimit => "Provider rate limit exceeded",
+        StreamFailureKind::ServerError => "Provider server error",
+        StreamFailureKind::Auth => "Provider authentication failed",
+        StreamFailureKind::Permission => "Provider denied access to the requested resource",
+        StreamFailureKind::InvalidRequest => "Provider rejected the request",
+        StreamFailureKind::MalformedResponse => "Provider returned a malformed response",
+        StreamFailureKind::Unknown => "Provider stream failed",
+    }
 }
 
 /// Build a user-facing message like "Provider overloaded (`overloaded_error`, 529) [`request_id`: `req_abc`]".
@@ -557,12 +553,6 @@ pub fn stream_failure_message(info: &StreamFailureInfo, detail: Option<&str>) ->
     message
 }
 
-/// Classify a stream failure from the provider's error type and status code.
-///
-/// # Panics
-///
-/// Panics only if one of the built-in regex patterns fails to compile; the
-/// patterns are static literals, so this never fires in practice.
 #[must_use]
 pub fn classify_stream_failure(
     provider_error_type: Option<&str>,
@@ -582,20 +572,14 @@ pub fn classify_stream_failure(
     if type_lower == "refusal" {
         return StreamFailureKind::Refusal;
     }
-    let safety = regex::Regex::new(
-        r"sensitive|safety|prohibited_content|blocklist|spii|recitation|content.?filter|guardrail|flagged",
-    )
-    .expect("static regex");
-    if safety.is_match(&type_lower) {
+    if SAFETY_PATTERN.is_match(&type_lower) {
         return StreamFailureKind::Safety;
     }
     if type_lower.contains("overloaded") || status == Some(529) {
         return StreamFailureKind::Overloaded;
     }
     // usage_not_included is Codex's plan-entitlement rejection, not bad credentials.
-    let rate_limit = regex::Regex::new(r"rate_limit|usage_limit|usage_not_included|throttl")
-        .expect("static regex");
-    if rate_limit.is_match(&type_lower) || status == Some(429) {
+    if RATE_LIMIT_PATTERN.is_match(&type_lower) || status == Some(429) {
         return StreamFailureKind::RateLimit;
     }
     // Permission/403 shapes are entitlement or policy denials, not bad credentials: never auth-stale.
@@ -605,9 +589,7 @@ pub fn classify_stream_failure(
     {
         return StreamFailureKind::Auth;
     }
-    let permission =
-        regex::Regex::new(r"permission|forbidden|access.?denied").expect("static regex");
-    if permission.is_match(&type_lower) || status == Some(403) {
+    if PERMISSION_PATTERN.is_match(&type_lower) || status == Some(403) {
         return StreamFailureKind::Permission;
     }
     if type_lower.contains("invalid_request")
@@ -701,11 +683,13 @@ fn extract_parts_from_http(error: &ProviderHttpError) -> ExtractedParts {
             // `error.error = {type|code, message}` (sometimes doubly nested).
             let mut node = &parsed;
             if let Some(nested) = node.get("error") {
-                if nested.is_object() && nested.get("error").is_some() {
-                    node = nested.get("error").unwrap();
-                }
                 if nested.is_object() {
-                    node = nested;
+                    // A doubly nested `error.error = {type|code, message}`
+                    // wins over the single `error` wrapper.
+                    node = nested
+                        .get("error")
+                        .filter(|inner| inner.is_object())
+                        .unwrap_or(nested);
                 }
             }
             if let Some(value) = node.get("type").or_else(|| node.get("code")) {
@@ -763,7 +747,7 @@ fn extract_parts_from_http(error: &ProviderHttpError) -> ExtractedParts {
 }
 
 /// Best-effort extraction of structured failure info from any provider error.
-pub fn extract_stream_failure_info(error: &ProviderError) -> StreamFailureInfo {
+pub(crate) fn extract_stream_failure_info(error: &ProviderError) -> StreamFailureInfo {
     match error {
         ProviderError::StreamFailure(failure) => failure.info.clone(),
         ProviderError::Http(http) => extract_parts_from_http(http).info,
