@@ -13,12 +13,6 @@
 //!
 //! A user always has models, offline or not, install or upgrade.
 //!
-//! The live `OpenRouter` list (`crate::openrouter`), when one was fetched,
-//! overlays the `OpenRouter` entries of whichever layer served. That overlay
-//! is auth-scoped: a refresh invalidates the last-good snapshot, and only the
-//! signed-in `refresh_openrouter` path re-arms it, so a logout can never keep
-//! showing the previous account's list.
-//!
 //! Refresh cadence: hourly, at startup, on picker open, and on auth change;
 //! fire-and-forget — errors are caught and last-good retained, never
 //! surfaced into a session. A mid-session refresh never retargets the
@@ -29,14 +23,11 @@
 //! registry that owns models.json merges custom models over this list, and
 //! a refresh here can never clobber user config.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::bundled::{load_bundled_models, BundledAssets};
 use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::{CatalogFetcher, MODEL_CATALOG_URL};
-use crate::openrouter::{merge_openrouter_models, OpenRouterCatalog, OPENROUTER_BASE_URL};
 use crate::pinning::{parse_provider_model_catalog, PinnedTemplates};
 use crate::transports;
 use crate::Model;
@@ -47,15 +38,6 @@ pub const PROVIDER_CATALOG_CACHE_FILE: &str = "provider-model-catalog.v1.json";
 /// The catalog subsystem facade: no-cold-start resolution + refresh.
 pub struct ModelCatalog {
     provider_cache: CatalogCache<Vec<Model>>,
-    /// The live `OpenRouter` list; `None` keeps the catalog's entries (the
-    /// hermetic [`ModelCatalog::with_urls`] seam never reaches `OpenRouter`).
-    openrouter: Option<OpenRouterCatalog>,
-    /// Whether the last-good `OpenRouter` snapshot may be overlaid at all.
-    /// A fresh process serves its disk snapshot (no cold start), but any
-    /// refresh invalidates it; only the caller-gated
-    /// [`ModelCatalog::refresh_openrouter`] re-arms it.
-    openrouter_enabled: AtomicBool,
-    models_dir: Option<PathBuf>,
     bundled: BundledAssets,
     templates: PinnedTemplates,
     compiled: Arc<Vec<Model>>,
@@ -67,7 +49,6 @@ impl ModelCatalog {
     #[must_use]
     pub fn new(models_dir: Option<std::path::PathBuf>) -> Self {
         Self::with_urls(models_dir, None, MODEL_CATALOG_URL)
-            .with_openrouter_url(OPENROUTER_BASE_URL)
     }
 
     /// [`ModelCatalog::new`] with an explicit bundled-asset directory
@@ -78,12 +59,10 @@ impl ModelCatalog {
         bundled_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self::with_urls(models_dir, bundled_dir, MODEL_CATALOG_URL)
-            .with_openrouter_url(OPENROUTER_BASE_URL)
     }
 
     /// [`ModelCatalog::new`] with the catalog URL overridden (hermetic
-    /// tests run the fetch layer against a local server). The live
-    /// `OpenRouter` layer stays off: see [`ModelCatalog::with_openrouter_url`].
+    /// tests run the fetch layer against a local server).
     pub fn with_urls(
         models_dir: Option<std::path::PathBuf>,
         bundled_dir: Option<std::path::PathBuf>,
@@ -109,9 +88,6 @@ impl ModelCatalog {
                 Arc::new(CatalogFetcher::new()),
                 parse,
             ),
-            openrouter: None,
-            openrouter_enabled: AtomicBool::new(true),
-            models_dir,
             bundled: bundled_dir
                 .map_or_else(BundledAssets::at_package_root, BundledAssets::from_dir),
             templates,
@@ -119,45 +95,12 @@ impl ModelCatalog {
         }
     }
 
-    /// Turn on the live `OpenRouter` list, fetched from `{base_url}/models`
-    /// and cached beside the models dir.
-    #[must_use]
-    pub fn with_openrouter_url(mut self, base_url: &str) -> Self {
-        self.openrouter = Some(OpenRouterCatalog::new(
-            self.models_dir.clone(),
-            base_url,
-            self.templates.clone(),
-        ));
-        self
-    }
-
-    /// Whether the last-good live `OpenRouter` list may be overlaid on the
-    /// resolved catalog ([`ModelCatalog::resolve`]). `true` on a fresh
-    /// process (the validated disk snapshot is served without a cold start),
-    /// cleared on every refresh, and re-armed by
-    /// [`ModelCatalog::refresh_openrouter`], which callers run only while
-    /// signed in to `OpenRouter`.
-    #[must_use]
-    pub(crate) fn openrouter_overlay_enabled(&self) -> bool {
-        self.openrouter_enabled.load(Ordering::SeqCst)
-    }
-
-    /// Invalidate (or explicitly re-arm) the live `OpenRouter` overlay.
-    /// Callers observing an auth change can invalidate immediately; the
-    /// signed-in fetch path re-arms it on its own. Failing closed here is
-    /// intentional: a stale overlay is worse than losing live-only ids.
-    pub fn set_openrouter_enabled(&self, enabled: bool) {
-        self.openrouter_enabled.store(enabled, Ordering::SeqCst);
-    }
-
     /// Resolve the current catalog through the no-cold-start chain.
     /// Never fails; never blocks on the network.
     ///
-    /// The result is shared (`Arc`): the common path (no live `OpenRouter`
-    /// overlay) hands back the cached base list without re-cloning it — the
-    /// compiled fallback returns the shared compiled `Arc` itself. A merge
-    /// only materialises a fresh `Vec` when an overlay actually applies,
-    /// reusing the base allocation when it is uniquely held.
+    /// The result is shared (`Arc`): the cached base list is handed back
+    /// without re-cloning it, and the compiled fallback returns the shared
+    /// compiled `Arc` itself.
     pub fn resolve(&self) -> Arc<Vec<Model>> {
         let base: Arc<Vec<Model>> = match self.provider_cache.get_shared(PUBLIC_SCOPE) {
             Some(remote) => {
@@ -187,49 +130,12 @@ impl ModelCatalog {
                 None => Arc::clone(&self.compiled),
             },
         };
-        if !self.openrouter_overlay_enabled() {
-            return base;
-        }
-        match self.openrouter.as_ref().and_then(OpenRouterCatalog::get) {
-            Some(openrouter) => Arc::new(merge_openrouter_models(
-                Arc::try_unwrap(base).unwrap_or_else(|arc| (*arc).clone()),
-                &openrouter,
-            )),
-            None => base,
-        }
-    }
-
-    /// Awaited refresh of the live `OpenRouter` list (`force` for the forced
-    /// triggers). Callers run it only for users signed in to `OpenRouter`:
-    /// nobody else's client contacts openrouter.ai. That same gate is what
-    /// re-arms the overlay invalidated by [`Self::refresh`], so a signed-out
-    /// refresh can never serve the old snapshot.
-    pub async fn refresh_openrouter(&self, force: bool) {
-        if let Some(openrouter) = &self.openrouter {
-            let refreshed = openrouter.refresh(force).await;
-            // Re-arm only once the signed-in refresh settles; a cancelled
-            // refresh leaves the overlay invalidated (fail closed). A failed
-            // fetch keeps its last-good snapshot, which is correct here
-            // because the caller has already confirmed the user is signed in.
-            self.set_openrouter_enabled(true);
-            tracing::debug!(
-                event = "model_catalog_refresh",
-                refreshed = refreshed.map(|models| models.len()),
-                "openrouter list refresh settled"
-            );
-        }
+        base
     }
 
     /// Awaited refresh of the public provider catalog.
     /// `refreshModelCatalog` in the TS reference.
-    ///
-    /// This is also the auth re-observation point: the last-good `OpenRouter`
-    /// overlay is invalidated here because it may belong to the previous
-    /// auth state. Only [`ModelCatalog::refresh_openrouter`], which callers
-    /// run while signed in to `OpenRouter`, re-arms it. After a logout the
-    /// caller skips that refresh, so `resolve` serves base models only.
     pub async fn refresh(&self, force: bool) -> Option<Vec<Model>> {
-        self.set_openrouter_enabled(false);
         let provider = self
             .provider_cache
             .refresh(PUBLIC_SCOPE, RefreshOptions { force });
@@ -380,102 +286,4 @@ mod tests {
         );
     }
 
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            .try_into()
-            .unwrap_or_default()
-    }
-
-    /// A raw public `/models` payload that survives the strict `OpenRouter`
-    /// mapping (tool-capable, finite prices, with token limits).
-    fn openrouter_payload() -> serde_json::Value {
-        json!({"data": [{
-            "id": "live-openrouter-model",
-            "name": "Live OpenRouter Model",
-            "supported_parameters": ["tools", "max_tokens"],
-            "pricing": {
-                "prompt": "0.000001",
-                "completion": "0.000002",
-                "input_cache_read": "0",
-                "input_cache_write": "0",
-            },
-            "context_length": 128_000,
-            "top_provider": {"max_completion_tokens": 4_096},
-        }]})
-    }
-
-    const OPENROUTER_TEST_URL: &str = "http://openrouter.test/api/v1";
-
-    /// A catalog with a validated last-good provider snapshot inside the
-    /// hourly gate (so `refresh(false)` stays hermetic) and a last-good
-    /// `OpenRouter` snapshot from a signed-in session.
-    fn catalog_with_live_openrouter(dir: &std::path::Path) -> ModelCatalog {
-        let models_dir = dir.join("models");
-        std::fs::create_dir_all(&models_dir).unwrap();
-        let provider = json!({
-            "url": MODEL_CATALOG_URL,
-            "scope": PUBLIC_SCOPE,
-            "fetchedAt": now_ms(),
-            "payload": serde_json::from_str::<serde_json::Value>(&models_json(&["base-a"])).unwrap(),
-        });
-        std::fs::write(
-            models_dir.join(PROVIDER_CATALOG_CACHE_FILE),
-            serde_json::to_string(&provider).unwrap(),
-        )
-        .unwrap();
-        let openrouter = json!({
-            "url": format!("{OPENROUTER_TEST_URL}/models"),
-            "scope": PUBLIC_SCOPE,
-            "fetchedAt": now_ms(),
-            "payload": openrouter_payload(),
-        });
-        std::fs::write(
-            models_dir.join("openrouter-models-cache.json"),
-            serde_json::to_string(&openrouter).unwrap(),
-        )
-        .unwrap();
-        ModelCatalog::with_urls(Some(models_dir), Some(dir.to_path_buf()), MODEL_CATALOG_URL)
-            .with_openrouter_url(OPENROUTER_TEST_URL)
-    }
-
-    /// A fresh process serves its validated `OpenRouter` disk snapshot (no
-    /// cold start), but the awaited refresh — the daemon's and the CLI's
-    /// auth-change path — invalidates it. A logout skips the signed-in
-    /// `refresh_openrouter`, so resolution falls back to base models only,
-    /// even though the old snapshot is still on disk.
-    #[tokio::test]
-    async fn logout_drops_the_live_openrouter_overlay() {
-        let dir = tempfile::tempdir().unwrap();
-        let catalog = catalog_with_live_openrouter(dir.path());
-        assert!(
-            catalog
-                .resolve()
-                .iter()
-                .any(|model| model.id == "live-openrouter-model"),
-            "the last-good snapshot is served before the auth re-observation"
-        );
-
-        // Logout: the caller re-reads auth, sees no OpenRouter credential,
-        // and therefore skips `refresh_openrouter` after this refresh.
-        catalog.refresh(false).await;
-        let after = catalog.resolve();
-        assert!(
-            !after
-                .iter()
-                .any(|model| model.id == "live-openrouter-model"),
-            "the signed-out account's overlay is gone"
-        );
-        assert!(after.iter().any(|model| model.id == "base-a"));
-
-        // The signed-in path re-arms the overlay: the catalog never guesses
-        // auth itself, it only applies the explicit re-arm.
-        catalog.set_openrouter_enabled(true);
-        assert!(catalog
-            .resolve()
-            .iter()
-            .any(|model| model.id == "live-openrouter-model"));
-    }
 }

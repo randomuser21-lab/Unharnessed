@@ -310,12 +310,6 @@ impl ModelRegistry {
     async fn refresh_available_models_forced(&mut self, force: bool) -> Vec<Model> {
         self.refresh();
         self.catalog.refresh(force).await;
-        if self
-            .auth
-            .has_auth(uh_models::openrouter::OPENROUTER_PROVIDER)
-        {
-            self.catalog.refresh_openrouter(force).await;
-        }
         self.load_models();
         self.get_available().into_iter().cloned().collect()
     }

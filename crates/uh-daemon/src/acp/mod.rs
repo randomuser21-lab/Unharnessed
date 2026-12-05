@@ -519,16 +519,7 @@ async fn watch_models(
                 true
             }
         };
-        let openrouter = tokio::task::spawn_blocking({
-            let agent_dir = Arc::clone(&mode.agent_dir);
-            move || uh_core::models::openrouter_signed_in(&agent_dir)
-        })
-        .await
-        .unwrap_or_default();
         catalog.refresh(forced).await;
-        if openrouter {
-            catalog.refresh_openrouter(forced).await;
-        }
         in_process_config::refresh_after_auth_change(&state, &mode).await;
     }
 }

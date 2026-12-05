@@ -34,20 +34,12 @@ fn service_tier_eligibility_matches_ts() {
     use ServiceTier::*;
     // `default` is always accepted (it means no tier request at all).
     for (provider, api, id) in [
-        ("openrouter", "openai-completions", "openai/gpt-5.5"),
         ("openai", "openai-responses", "gpt-5.5"),
         ("openai", "openai-completions", "gpt-4"),
     ] {
         let model = tier_model(provider, api, id);
         assert!(supports_service_tier(&model, Default));
     }
-    // OpenRouter accepts flex/priority for every completions model and
-    // nothing else.
-    let openrouter = tier_model("openrouter", "openai-completions", "openai/qwen-4.9");
-    assert!(supports_service_tier(&openrouter, Flex));
-    assert!(supports_service_tier(&openrouter, Priority));
-    assert!(!supports_service_tier(&openrouter, Auto));
-    assert!(!supports_service_tier(&openrouter, Scale));
     // The Responses API takes auto/scale everywhere, priority on the
     // eligible ids (gpt-6-astra joined the list with #2144), and flex
     // only on the API-key (openai) backend's eligible ids.
@@ -57,14 +49,11 @@ fn service_tier_eligibility_matches_ts() {
     assert!(supports_service_tier(&openai, Flex));
     let openai_ineligible = tier_model("openai", "openai-responses", "gpt-5.1");
     assert!(!supports_service_tier(&openai_ineligible, Priority));
-    // Completions models outside OpenRouter never take a tier.
+    // Completions models never take a tier.
     let direct = tier_model("openai", "openai-completions", "gpt-5.5");
     assert!(!supports_service_tier(&direct, Priority));
-    // supportsFastMode is the priority question — and #2144 makes the
-    // OpenRouter completions models fast-mode-eligible too (their
-    // priority tier is accepted).
+    // supportsFastMode is the priority question.
     assert!(supports_fast_mode(&openai));
-    assert!(supports_fast_mode(&openrouter));
     assert!(!supports_fast_mode(&openai_ineligible));
 }
 

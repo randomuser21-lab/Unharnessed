@@ -289,7 +289,7 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     let mut merged = base.map(|compat| compat.raw.clone()).unwrap_or_default();
     for (key, value) in over.raw {
         // Routing sub-objects merge instead of replacing.
-        if matches!(key.as_str(), "openRouterRouting" | "vercelGatewayRouting") {
+        if key == "vercelGatewayRouting" {
             if let (Some(existing), Some(incoming)) = (
                 merged.get(&key).and_then(|v| v.as_object()).cloned(),
                 value.as_object(),

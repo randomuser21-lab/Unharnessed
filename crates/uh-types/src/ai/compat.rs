@@ -1,7 +1,7 @@
 //! The model-compat family: the OpenAI-completions compat block, the
 //! format enums, the OpenAI-responses and Anthropic compat blocks, and
 //! the `ModelCompat`/`CompatKind` descriptor.
-use super::{Deserialize, JsonMap, OpenRouterRouting, Serialize, Value, VercelGatewayRouting};
+use super::{Deserialize, JsonMap, Serialize, Value, VercelGatewayRouting};
 
 /// Compatibility settings for OpenAI-compatible completions APIs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -27,8 +27,6 @@ pub struct OpenAiCompletionsCompat {
     pub requires_reasoning_content_on_assistant_messages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_format: Option<ThinkingFormat>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_router_routing: Option<OpenRouterRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vercel_gateway_routing: Option<VercelGatewayRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

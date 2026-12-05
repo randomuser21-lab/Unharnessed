@@ -3,7 +3,7 @@
 pub use allowlist::{model_allowed, ModelAllowlistRefusal};
 pub use registry::{ModelRegistry, ProviderRequestConfig, ResolvedRequestAuth};
 
-pub use catalog_chain::{catalog_for, openrouter_signed_in};
+pub use catalog_chain::catalog_for;
 
 pub mod allowlist;
 pub(crate) mod catalog_chain;
