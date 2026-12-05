@@ -144,7 +144,7 @@ done
 # avant (`cargo -j 4 check` -> "unexpected argument '-j' found"), et seules
 # les sous-commandes de compilation le connaissent (pas `metadata`, `fmt`...).
 case "${1:-}" in
-  build|check|clippy|test|nextest|run|bench|doc|rustc|fix|install) need_jobs=1 ;;
+  build|check|clippy|test|run|bench|doc|rustc|fix|install) need_jobs=1 ;;
   *) need_jobs=0 ;;
 esac
 
