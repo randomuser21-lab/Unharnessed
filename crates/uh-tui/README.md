@@ -336,15 +336,4 @@ Everything else is crate-private.
 ## Depends on
 
 No other crate of the workspace: the agent is a process, started by its
-path. Verifier, on the real binary:
-`scripts/unharnessed-tui-live-e2e.py` (a live session in a
-pseudo-terminal over its own agent, the faux provider answering and a real
-kernel running its cells; the providers' screen and the models' menu over
-the real providers, none of them reachable; a server stopped and a goal
-paused, resumed and ended from the screen; the `/` menu over a prompt
-template and a skill of the test's own; the Marketplace over the catalog
-the repository's tests read, groups of instructions, a restart; a message
-changed and the conversation gone back; images dropped, pasted from a
-clipboard the test stands in for, sent and refused; `Cmd+V`, a file copied
-in Finder, a path typed into the terminal, a screenshot's thumbnail). `ignore` lists the folder's files as
-git sees them, `url` writes a mention's link.
+path.
