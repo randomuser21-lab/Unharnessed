@@ -204,7 +204,12 @@ impl SessionManager {
         // Read-only: repairing would REWRITE the source (dropping a torn
         // row mid-append into a live file); the copy just skips a torn
         // tail like TS's `loadEntriesFromFile` (read + parse, no repair).
-        let mut entries = load_entries_from_file(source_path, false);
+        let mut entries = load_entries_from_file(source_path, false).map_err(|error| {
+            format!(
+                "Cannot fork: cannot read source session file {}: {error}",
+                source_path.display()
+            )
+        })?;
         if entries.is_empty() {
             return Err(format!(
                 "Cannot fork: source session file is empty or invalid: {}",
@@ -340,12 +345,28 @@ impl SessionManager {
         session_file: PathBuf,
         preloaded_entries: Option<Vec<FileEntry>>,
     ) {
+        let previous_file = self.session_file.clone();
         self.window = None;
         self.session_file = Some(session_file);
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
             let path = self.session_file.clone().unwrap();
-            let mut entries =
-                preloaded_entries.unwrap_or_else(|| load_entries_from_file(&path, self.persist));
+            let mut entries = match preloaded_entries {
+                Some(entries) => entries,
+                None => match load_entries_from_file(&path, self.persist) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        // Unreadable is not empty: truncating here would
+                        // destroy the transcription over a transient EIO.
+                        tracing::warn!(
+                            event = "session_load_failed",
+                            path = %path.display(),
+                            "session load failed: {error}"
+                        );
+                        self.session_file = previous_file;
+                        return;
+                    }
+                },
+            };
             self.refresh_has_assistant_entry(&entries);
 
             // Empty or corrupted (no valid header): truncate and start fresh.

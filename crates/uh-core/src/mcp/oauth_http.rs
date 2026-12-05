@@ -88,11 +88,16 @@ impl ReqwestOAuthHttp {
     /// Panics when the underlying `reqwest` client cannot be built; with no
     /// TLS configuration and redirects disabled this construction cannot
     /// fail.
+    ///
+    /// The request timeout is what keeps a mute authorization/token/registration
+    /// endpoint from wedging the login (and the `AuthStorage` lookup that
+    /// refreshes) forever.
     #[must_use]
     pub fn new() -> Self {
         ReqwestOAuthHttp {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("reqwest client construction cannot fail with no TLS config"),
         }

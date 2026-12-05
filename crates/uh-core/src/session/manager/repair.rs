@@ -152,18 +152,26 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) {
 }
 
 /// Load entries from a session file (repairing damage first when persisting).
-#[must_use]
-pub fn load_entries_from_file(file_path: &Path, repair: bool) -> Vec<FileEntry> {
+///
+/// An unreadable file is an error, not an empty session: the resume path
+/// truncates what it believes is an empty (corrupt) file, so a transient
+/// read failure must never be reported as zero entries.
+///
+/// # Errors
+///
+/// Returns the read error when the file exists but cannot be read.
+pub fn load_entries_from_file(
+    file_path: &Path,
+    repair: bool,
+) -> Result<Vec<FileEntry>, std::io::Error> {
     if !file_path.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if repair {
         repair_jsonl_damage(file_path);
     }
-    let Ok(content) = std::fs::read_to_string(file_path) else {
-        return Vec::new();
-    };
-    finalize_loaded_entries(parse_session_entries(&content))
+    let content = std::fs::read_to_string(file_path)?;
+    Ok(finalize_loaded_entries(parse_session_entries(&content)))
 }
 
 /// Finalize: entries need a valid header first; attributions fold in.

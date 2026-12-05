@@ -880,11 +880,23 @@ async fn handle_session_load(
     }
     producer.commit_session_new_response().await;
     let entries = match file {
-        Some(file) => tokio::task::spawn_blocking(move || {
-            uh_core::session::manager::load_entries_from_file(&file, false)
-        })
-        .await
-        .unwrap_or_default(),
+        Some(file) => {
+            match tokio::task::spawn_blocking(move || {
+                uh_core::session::manager::load_entries_from_file(&file, false)
+            })
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+            {
+                Ok(entries) => entries,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "session_history_load_failed",
+                        "session history load failed: {error}"
+                    );
+                    Vec::new()
+                }
+            }
+        }
         None => Vec::new(),
     };
     for turn in history::replay(&entries, leaf.as_deref()) {
@@ -1141,12 +1153,10 @@ async fn handle_session_close(
             let _ = tokio::time::timeout(TURN_ABORT_TIMEOUT, task).await;
         }
         producer.close().await;
-        writer_gone = tokio::time::timeout(
-            TURN_ABORT_TIMEOUT,
-            entry.session.agent().wait_for_idle(),
-        )
-        .await
-        .is_ok();
+        writer_gone =
+            tokio::time::timeout(TURN_ABORT_TIMEOUT, entry.session.agent().wait_for_idle())
+                .await
+                .is_ok();
     }
     // The session is fenced on both paths. Give up the file while this
     // connection is still open, so another process can resume it and a
