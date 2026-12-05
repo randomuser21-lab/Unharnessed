@@ -1,3 +1,10 @@
+[build]
+# Plafond par build. Sans lui, cargo prend nproc jobs (8 ici), donc N agents
+# lancent 8N processus rustc sur 8 coeurs : oversubscription, contention
+# memoire et swap, sans gain de debit. `scripts/cargo-mw.sh` ajoute le
+# plafond machine-wide (pool de jetons partage entre tous les agents).
+jobs = 4
+
 [alias]
 # From the project: cargo unharnessed -p "mon prompt"
 # Same binary, same -p flag as the globally installed: unharnessed -p "mon prompt"
