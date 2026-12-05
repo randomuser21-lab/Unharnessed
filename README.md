@@ -343,9 +343,7 @@ LM Studio) with a base URL and, if needed, an API key in
 provider-specific SDKs: the same one client speaks to every endpoint.
 
 The model catalog is fetched live (hourly, with a disk cache and a bundled
-fallback, so there is no cold start offline). Models published since the
-catalog repo's last update are kept in
-[`catalog/models.additions.v1.json`](catalog/models.additions.v1.json). A local
+fallback, so there is no cold start offline). A local
 `~/.unharnessed/models.json` takes precedence.
 
 ### When a provider fails
