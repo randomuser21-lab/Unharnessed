@@ -566,12 +566,17 @@ impl IpythonJobRegistry {
                 return;
             }
             job.state = JobState::Killed;
-            (
+            let entry = (
                 job.cancel.clone(),
                 job.provisioner.clone(),
                 job.task.take(),
                 job.output_path.clone(),
-            )
+            );
+            // Cancellation is terminal: drop the record so a killed job does
+            // not linger in the map for the rest of the session. The entry
+            // above already captured everything the teardown needs.
+            state.jobs.remove(handle);
+            entry
         };
         entry.0.cancel();
         if let Some(provisioner) = entry.1 {
@@ -590,6 +595,15 @@ impl IpythonJobRegistry {
     }
 
     pub async fn kill_all(&self) {
+        // Capture the session output directory before `kill` starts removing
+        // records: once every job is gone the map is empty, so the purge below
+        // can no longer discover the directory from a surviving record.
+        let output_dir = self
+            .lock_state()
+            .jobs
+            .values()
+            .filter_map(|job| job.output_path.as_ref())
+            .find_map(|path| path.parent().map(std::path::Path::to_path_buf));
         let handles = self
             .lock_state()
             .jobs
@@ -605,13 +619,7 @@ impl IpythonJobRegistry {
         // pipe from a surviving kernel keeps the host process alive.
         self.reap_all().await;
         // Purge the session-scoped output directory once all jobs are gone.
-        if let Some(first) = self
-            .lock_state()
-            .jobs
-            .values()
-            .filter_map(|job| job.output_path.as_ref())
-            .find_map(|path| path.parent())
-        {
+        if let Some(first) = output_dir {
             if first
                 .file_name()
                 .is_some_and(|name| name == "ipython-output")
@@ -719,9 +727,13 @@ impl IpythonJobRegistry {
                         None
                     } else {
                         for handle in handles {
-                            if let Some(job) = state.jobs.get_mut(handle) {
-                                job.state = JobState::Consumed;
-                            }
+                            // The barrier has now delivered this job's outcome, so
+                            // the record is dead weight: drop it instead of
+                            // leaving a `Consumed` entry forever (the monotone
+                            // leak on a long session). The outcome was cloned
+                            // into `outcomes` above, so the observable
+                            // handle/outcome/source_index are preserved.
+                            state.jobs.remove(handle);
                             state
                                 .notices
                                 .retain(|notice| notice.handle.as_str() != handle.as_str());
