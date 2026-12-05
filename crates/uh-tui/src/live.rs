@@ -1819,14 +1819,14 @@ impl Session {
                 .any(|command| command.phase == Phase::Running)
                 || self.chat.goal.as_ref().is_some_and(Goal::going);
             // The screen can differ only when something arrived, when the
-            // clock's second turned, or while an animation is still on its way:
-            // a fold or the panel moving, a message fading in, a command or a
-            // goal breathing, a spinner turning. A busy agent that is not
-            // streaming changes nothing, so it is not laid out again — the
-            // frames it sends wake the loop and set `fresh` on their own.
+            // clock's second turned, or while something is still on its way: a
+            // fold or the panel moving, a message fading in, a command or a
+            // goal breathing, a spinner turning, or a turn at work (its
+            // "Working" line breathes and shines even between frames).
             let animated = self.desk.moving()
                 || breathing
                 || reading
+                || self.chat.busy()
                 || self.chat.providers.signing_in()
                 || now - self.stirred < SETTLE;
             // No rebuild when nothing moved: the diff in `draw` already kept

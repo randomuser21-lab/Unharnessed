@@ -157,7 +157,7 @@ pub(crate) fn write(text: &str) {
     }
     let mut out = String::from("\x1b]52;c;");
     out.push_str(&base64(text.as_bytes()));
-    out.push_str("\x07");
+    out.push('\x07');
     let mut screen = std::io::stdout();
     let _ = screen.write_all(out.as_bytes());
     let _ = screen.flush();
