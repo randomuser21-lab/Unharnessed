@@ -13,6 +13,12 @@ use uh_types::session::{FileEntry, SessionHeader};
 use super::{build_session_context, SessionContext};
 
 const CHUNK_BYTES: usize = 64 * 1024;
+/// Upper bound on the retained transcript suffix a warm snapshot open will
+/// pull into memory. A session whose retained window grows past this cap
+/// falls back to the bounded reverse-scan `open` path instead of reading the
+/// whole suffix into a `String`, keeping peak RSS O(cap) rather than
+/// O(session size) on every open/resume.
+const MAX_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// Actual source read ranges and sidecar bytes for this open.
 #[derive(Default, Clone, Debug)]
 pub struct WindowReadStats {
@@ -597,10 +603,18 @@ impl WindowedSessionStore {
         let Ok(canonical) = serde_json::from_slice::<FileEntry>(&header) else {
             return Ok(None);
         };
+        let file_len = file.metadata()?.len();
         if serde_json::to_string(&canonical)? != snapshot.header
             || snapshot.start < header.len() as u64
-            || snapshot.start > file.metadata()?.len()
+            || snapshot.start > file_len
         {
+            return Ok(None);
+        }
+        // Bound the warm read: a retained suffix larger than the cap would
+        // make this open allocate O(session size) in one `read_to_string`,
+        // defeating the window contract. Fall back to the reverse-scan `open`
+        // path, which streams the file in bounded chunks.
+        if file_len - snapshot.start > MAX_WINDOW_BYTES {
             return Ok(None);
         }
         file.seek(SeekFrom::Start(snapshot.start))?;
