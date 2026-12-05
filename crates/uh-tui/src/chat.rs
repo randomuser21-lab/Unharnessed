@@ -97,23 +97,6 @@ impl Stream {
                 .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
         }
     }
-
-    /// The stream has gone quiet: its last chunk is too far back to still be
-    /// arriving, so the raw it was cleaned from is let go of and only the
-    /// clean text stays, halving what a finished turn holds. A chunk that
-    /// comes after this pushes the raw again from empty, which is right: the
-    /// wave times that chunk, not the whole text.
-    fn cool(&mut self, now: f64) {
-        if self.stale {
-            return;
-        }
-        let Some(last) = self.pending else {
-            return;
-        };
-        if now - last >= WAVE_KEEP {
-            self.raw.clear();
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,8 +245,7 @@ pub(crate) struct Chat {
     /// index is its identity throughout the screen — rewind cuts at an index,
     /// `forget` truncates, the transcript and the kept rows key on it — and a
     /// dropped turn has no rehydration path yet, the agent replays only what it
-    /// is asked to load. So the RAM this costs is documented, not yet capped;
-    /// the per-stream `raw` is dropped once quiet (see `Stream::cool`).
+    /// is asked to load. So the RAM this costs is documented, not yet capped.
     pub turns: Vec<Turn>,
     pub usage: Option<Usage>,
     /// The model's name and the reasoning effort, as the session's options give them.
@@ -1358,8 +1340,6 @@ impl Chat {
                         // Keep the waves from growing with every chunk: the
                         // front's history is bounded, the newest update kept.
                         stream.wave.prune(now, WAVE_KEEP);
-                        // A quiet stream keeps its clean text alone.
-                        stream.cool(now);
                     }
                     _ => {}
                 }
