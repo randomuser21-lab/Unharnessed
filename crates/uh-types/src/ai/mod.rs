@@ -12,6 +12,7 @@ pub use thinking_levels::{
 };
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use serde_json::Value;
 
 use crate::{JsNumber, JsonMap};
@@ -582,49 +583,49 @@ pub struct Context {
 )]
 pub enum AssistantMessageEvent {
     Start {
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     TextStart {
         content_index: u64,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     TextDelta {
         content_index: u64,
         delta: String,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     TextEnd {
         content_index: u64,
         content: String,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     ThinkingStart {
         content_index: u64,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     ThinkingDelta {
         content_index: u64,
         delta: String,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     ThinkingEnd {
         content_index: u64,
         content: String,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     ToolcallStart {
         content_index: u64,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     ToolcallDelta {
         content_index: u64,
         delta: String,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     ToolcallEnd {
         content_index: u64,
         tool_call: ToolCall,
-        partial: AssistantMessage,
+        partial: PartialAssistantMessage,
     },
     Done {
         reason: DoneStopReason,
@@ -634,6 +635,54 @@ pub enum AssistantMessageEvent {
         reason: ErrorStopReason,
         error: AssistantMessage,
     },
+}
+
+/// The `partial` message a streaming delta carries: the accumulator as it stands
+/// when the delta was produced.
+///
+/// A delta is produced per token, so the partial is handed over by reference: a
+/// clone bumps a reference count instead of deep-copying the whole accumulated
+/// message (content blocks included), which made a long stream quadratic in the
+/// number of deltas. The published message is never mutated afterwards (the
+/// producer keeps its own accumulator), and the wire shape is unchanged:
+/// serialization reads through the handle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartialAssistantMessage(Arc<AssistantMessage>);
+
+// The handle is the wire value: a delta's `partial` serializes (and parses) as
+// the message it shares, so the stream's JSON shape is unchanged.
+impl Serialize for PartialAssistantMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PartialAssistantMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AssistantMessage::deserialize(deserializer).map(Arc::new).map(Self)
+    }
+}
+
+impl PartialAssistantMessage {
+    /// Publish the accumulator as it stands for one delta.
+    #[must_use]
+    pub fn new(message: AssistantMessage) -> Self {
+        Self(Arc::new(message))
+    }
+}
+
+impl std::ops::Deref for PartialAssistantMessage {
+    type Target = AssistantMessage;
+
+    fn deref(&self) -> &AssistantMessage {
+        &self.0
+    }
+}
+
+impl From<PartialAssistantMessage> for AssistantMessage {
+    fn from(partial: PartialAssistantMessage) -> Self {
+        Arc::unwrap_or_clone(partial.0)
+    }
 }
 
 // ---------------------------------------------------------------------------
