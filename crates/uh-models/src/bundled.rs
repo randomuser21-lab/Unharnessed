@@ -1,22 +1,10 @@
-//! Bundled snapshot loading: the second step of the no-cold-start chain.
+//! The packaged-asset directory.
 //!
-//! Ported from `bundled-model-catalog.ts`: the packaged assets
-//! (`models.bundled.json` + `mcp-services.bundled.json`) are generated at
-//! build time and shipped beside the executable (a damaged installation
-//! still offers the compiled model definitions). The models asset is parsed
-//! with the strict schema, pinned to compiled transports, and joined with
-//! the compiled offline catalog entries so onboarding works before the
-//! first credentialed fetch.
+//! Assets (`mcp-services.bundled.json`) are generated at build time and shipped
+//! beside the executable. The model snapshot loader was removed with the model
+//! catalog; only the MCP services asset remains, parsed by the plugins lane.
 
 use std::path::{Path, PathBuf};
-
-use crate::pinning::{pin_catalog_models, PinnedTemplates};
-use crate::schema::{parse_model_catalog, InvalidEntries};
-use crate::transports;
-use crate::Model;
-
-/// The packaged models asset file name.
-pub const PACKAGED_MODEL_CATALOG_FILE: &str = "models.bundled.json";
 
 /// The packaged MCP services asset file name (parsed by the plugins lane).
 pub const PACKAGED_MCP_CATALOG_FILE: &str = "mcp-services.bundled.json";
@@ -58,12 +46,6 @@ impl BundledAssets {
         &self.dir
     }
 
-    /// Raw bytes of the bundled models snapshot, when the install has one.
-    #[must_use]
-    pub fn read_models(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join(PACKAGED_MODEL_CATALOG_FILE)).ok()
-    }
-
     /// Raw bytes of the bundled MCP services snapshot (the plugins lane owns
     /// parsing it).
     #[must_use]
@@ -72,66 +54,9 @@ impl BundledAssets {
     }
 }
 
-/// Load + pin the bundled models snapshot. `None` (missing/damaged asset)
-/// falls back to the compiled model definitions; the same shape TS
-/// `loadBundledModels` catches for.
-#[must_use]
-pub fn load_bundled_models(asset: &str, templates: &PinnedTemplates) -> Option<Vec<Model>> {
-    let payload: serde_json::Value = serde_json::from_str(asset).ok()?;
-    let catalog = parse_model_catalog(&payload, InvalidEntries::Reject).ok()?;
-    let mut models = pin_catalog_models(catalog.models, templates).ok()?;
-    // The compiled offline catalog entries are joined so onboarding works
-    // before the first live fetch (the packaged aggregate need not carry
-    // them).
-    let missing = transports::missing_compiled_models(&models);
-    models.extend(missing.into_iter().map(|model| (*model).clone()));
-    Some(models)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn asset(models: impl AsRef<[serde_json::Value]>) -> String {
-        serde_json::to_string_pretty(&json!({"schemaVersion": 1, "models": models.as_ref()}))
-            .unwrap()
-    }
-
-    fn entry(id: &str, provider: &str) -> serde_json::Value {
-        let compiled = transports::compiled_models();
-        let template = compiled
-            .iter()
-            .find(|m| m.provider == provider)
-            .expect("compiled provider");
-        json!({
-            "id": id,
-            "name": id,
-            "api": template.api,
-            "provider": template.provider,
-            "baseUrl": template.base_url,
-            "reasoning": false,
-            "input": ["text"],
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "contextWindow": 128_000,
-            "maxTokens": 4_096,
-        })
-    }
-
-    #[test]
-    fn loads_pins_and_joins_offline_entries() {
-        let asset = asset(vec![entry("m1", "openai"), entry("m2", "deepseek")]);
-        let models =
-            load_bundled_models(&asset, &PinnedTemplates::from_compiled()).expect("loaded");
-        assert!(models.len() > 29, "pinned entries + offline entries");
-    }
-
-    #[test]
-    fn damaged_asset_returns_none_for_the_compiled_fallback() {
-        assert!(load_bundled_models("{\"not json", &PinnedTemplates::from_compiled()).is_none());
-        let damaged = asset(vec![json!({"id": "broken"})]);
-        assert!(load_bundled_models(&damaged, &PinnedTemplates::from_compiled()).is_none());
-    }
 
     #[test]
     fn from_dir_reads_assets() {
@@ -139,7 +64,6 @@ mod tests {
         std::fs::write(dir.path().join(PACKAGED_MCP_CATALOG_FILE), "{}").unwrap();
         let assets = BundledAssets::from_dir(dir.path());
         assert!(assets.read_mcp_services().is_some());
-        assert!(assets.read_models().is_none());
         assert_eq!(assets.dir(), dir.path());
     }
 }

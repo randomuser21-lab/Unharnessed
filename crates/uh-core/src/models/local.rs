@@ -571,8 +571,9 @@ pub fn remove_server(models_json: &Path, provider_id: &str) -> Result<(), String
     write_document(models_json, &document)
 }
 
-fn built_in(provider: &str) -> bool {
-    !uh_ai::models_generated::get_models(provider).is_empty()
+fn built_in(_provider: &str) -> bool {
+    // No built-in providers remain: only models.json entries exist.
+    false
 }
 
 fn is_local(id: &str, provider: Option<&Value>) -> bool {
@@ -664,11 +665,7 @@ fn write_document(path: &Path, document: &Value) -> Result<(), String> {
     let content = serde_json::to_string_pretty(document)
         .map_err(|error| format!("models.json could not be written: {error}"))?;
     let content = format!("{content}\n");
-    let loaded = load_custom_models(&content, &built_in, &|provider| {
-        uh_ai::models_generated::get_models(provider)
-            .first()
-            .map(|model| (model.api.clone(), model.base_url.clone()))
-    });
+    let loaded = load_custom_models(&content, &built_in, &|_provider| None);
     if let Some(error) = loaded.error {
         return Err(error);
     }

@@ -3,10 +3,7 @@
 pub use allowlist::{model_allowed, ModelAllowlistRefusal};
 pub use registry::{ModelRegistry, ProviderRequestConfig, ResolvedRequestAuth};
 
-pub use catalog_chain::catalog_for;
-
 pub mod allowlist;
-pub(crate) mod catalog_chain;
 pub(crate) mod custom;
 pub mod image_model_routing;
 pub mod local;

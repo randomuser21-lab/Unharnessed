@@ -267,11 +267,11 @@ impl ProviderAuth {
                 provider.auth_storage(),
                 provider.agent_dir.join("models.json"),
             );
+            // No built-in providers remain: every provider comes from the
+            // user's models.json (registry.get_all), so the login rows list
+            // only custom providers.
             let built_in_provider_ids: std::collections::HashSet<String> =
-                uh_ai::models_generated::get_providers()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect();
+                std::collections::HashSet::new();
             let mut providers: Vec<String> = registry
                 .get_all()
                 .iter()
