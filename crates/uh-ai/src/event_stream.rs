@@ -372,7 +372,10 @@ pub(crate) fn initial_assistant_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AssistantContent, DoneStopReason, ErrorStopReason, TextContent, Usage};
+    use crate::types::{
+        AssistantContent, DoneStopReason, ErrorStopReason, PartialAssistantMessage, TextContent,
+        Usage,
+    };
 
     fn sample_message(text: &str) -> AssistantMessage {
         AssistantMessage {
@@ -402,12 +405,12 @@ mod tests {
         let final_message = sample_message("hi");
         let start_message = sample_message("");
         writer.push(AssistantMessageEvent::Start {
-            partial: start_message.clone(),
+            partial: PartialAssistantMessage::new(start_message.clone()),
         });
         writer.push(AssistantMessageEvent::TextDelta {
             content_index: 0,
             delta: "hi".into(),
-            partial: start_message,
+            partial: PartialAssistantMessage::new(start_message),
         });
         writer.push(AssistantMessageEvent::Done {
             reason: DoneStopReason::Stop,
@@ -456,7 +459,7 @@ mod tests {
         });
         assert!(writer.is_done());
         writer.push(AssistantMessageEvent::Start {
-            partial: sample_message(""),
+            partial: PartialAssistantMessage::new(sample_message("")),
         });
         let first = stream.next_event().await.unwrap();
         assert_eq!(first.event_type(), "done");
