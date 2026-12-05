@@ -33,8 +33,10 @@ use crate::view::{self, Edited, Editing, Kept, Menu, Screen, Ui, MENU_ROWS};
 /// How many rows a notch of the wheel scrolls.
 const WHEEL: usize = 3;
 /// The frames' pace while something moves, and the least time between two
-/// when the user acts (a pointer on its way must not hurry them), in ms.
-pub(crate) const FRAME: u64 = 33;
+/// when the user acts (a pointer on its way must not hurry them), in ms. Ten
+/// frames a second is the calm pace: animations still read, at a third of the
+/// frame rate's CPU.
+pub(crate) const FRAME: u64 = 100;
 pub(crate) const FRAME_LEAST: u64 = 16;
 
 /// Takes the terminal: raw mode, the alternate screen, the mouse reported
