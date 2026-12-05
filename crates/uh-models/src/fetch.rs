@@ -12,6 +12,7 @@
 //! - `304 Not Modified` keeps the snapshot (caller reuses the cached
 //!   payload and updates `fetchedAt`).
 
+use std::path::Path;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -29,6 +30,34 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hard response size cap for catalog fetches (8 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Hard cap when reading a local catalog file (disk cache or bundled asset)
+/// from disk: the network payload cap plus slack for the small JSON envelope
+/// the disk snapshot wraps the payload in (`{url, scope, fetchedAt, etag?,
+/// payload}`). A corrupted or oversized file is rejected instead of being
+/// read whole into memory.
+pub const MAX_CACHE_FILE_BYTES: usize = MAX_RESPONSE_BYTES + 64 * 1024;
+
+/// Read a local catalog file with a hard byte `cap`. Returns `None` when the
+/// file is missing, unreadable, not valid for the cap, or larger than `cap`,
+/// so a damaged install falls back instead of buffering an unbounded file.
+/// The reported size rejects the common case fast; the `take(cap + 1)` read
+/// is the authoritative guard against a file that grows between the stat and
+/// the read (it never buffers more than `cap + 1` bytes).
+#[must_use]
+pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if std::fs::metadata(path).ok()?.len() > cap as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > cap {
+        return None;
+    }
+    Some(bytes)
+}
 
 /// Failure of a catalog HTTP request (`CatalogRequestError` in the TS).
 #[derive(Debug, Error)]
