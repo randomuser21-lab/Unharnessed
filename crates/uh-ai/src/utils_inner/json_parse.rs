@@ -9,6 +9,15 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
+/// Maximum container nesting accepted by the partial parser.
+///
+/// `parse_value` recurses through `parse_array`/`parse_object`, so without a
+/// bound a deeply nested (but syntactically valid) JSON payload — a truncated
+/// SSE stream can produce one — grows the native stack until it overflows and
+/// aborts the process. Past this depth the parser returns
+/// [`ParseError::Invalid`] instead of recursing further.
+const MAX_JSON_DEPTH: usize = 128;
+
 const VALID_JSON_ESCAPES: [char; 8] = ['"', '\\', '/', 'b', 'f', 'n', 'r', 't'];
 
 fn is_control_character(ch: char) -> bool {
@@ -138,7 +147,7 @@ pub(crate) fn parse_partial_json(input: &str) -> Result<Value, ParseError> {
         pos: 0,
     };
     parser.skip_whitespace();
-    let value = match parser.parse_value() {
+    let value = match parser.parse_value(0) {
         Ok(value) => value,
         Err(ParseError::Truncated) => return Err(ParseError::Invalid),
         Err(error) => return Err(error),
@@ -175,10 +184,13 @@ impl PartialParser<'_> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<Value, ParseError> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, ParseError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(ParseError::Invalid);
+        }
         match self.peek() {
-            Some('{') => self.parse_object(),
-            Some('[') => self.parse_array(),
+            Some('{') => self.parse_object(depth + 1),
+            Some('[') => self.parse_array(depth + 1),
             Some('"') => self.parse_string().map(|(value, _)| Value::String(value)),
             Some('t') => self.parse_literal("true", Value::Bool(true)),
             Some('f') => self.parse_literal("false", Value::Bool(false)),
@@ -331,7 +343,7 @@ impl PartialParser<'_> {
         }
     }
 
-    fn parse_array(&mut self) -> Result<Value, ParseError> {
+    fn parse_array(&mut self, depth: usize) -> Result<Value, ParseError> {
         self.bump(); // '['
         let mut items: Vec<Value> = Vec::new();
         loop {
@@ -358,7 +370,7 @@ impl PartialParser<'_> {
                 }
                 Some(_) => {}
             }
-            match self.parse_value() {
+            match self.parse_value(depth) {
                 Ok(value) => items.push(value),
                 // Truncated member at EOF: drop it and close the array.
                 Err(ParseError::Truncated) => {
@@ -382,7 +394,7 @@ impl PartialParser<'_> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Value, ParseError> {
+    fn parse_object(&mut self, depth: usize) -> Result<Value, ParseError> {
         self.bump(); // '{'
         let mut object: Map<String, Value> = Map::new();
         loop {
@@ -428,7 +440,7 @@ impl PartialParser<'_> {
                 self.pos = self.text.len();
                 return Ok(Value::Object(object));
             }
-            let value = match self.parse_value() {
+            let value = match self.parse_value(depth) {
                 Ok(value) => value,
                 // Truncated value at EOF: drop the pair and close the object.
                 Err(ParseError::Truncated) => {
