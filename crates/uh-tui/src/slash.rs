@@ -12,7 +12,6 @@ use serde_json::Value;
 use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::pick::{self, Entry};
-use crate::r#match::contains;
 use crate::text::{clean, fit, glyphs, width, wrap, Glyph, Ink};
 use crate::theme::INK;
 use crate::view::{Area, Ui};
@@ -210,7 +209,7 @@ pub(crate) fn offer(text: &str, commands: &[Command]) -> Option<Offer> {
     let rest = text.strip_prefix('/')?;
     let Some(end) = rest.find(char::is_whitespace) else {
         // A path (`/tmp/notes.md`), not a command.
-        if contains(rest, "/") {
+        if rest.contains('/') {
             return None;
         }
         let query = rest.to_lowercase();

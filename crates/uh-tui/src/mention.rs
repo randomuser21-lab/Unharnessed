@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 
 use url::Url;
 
-use crate::r#match::{contains, prefix, subsequence};
+use crate::r#match::subsequence;
 
 /// The files the `@` menu offers at most.
 pub(crate) const SHOWN: usize = 50;
@@ -128,6 +128,10 @@ pub(crate) fn word_at(text: &str, caret: usize) -> Option<Word> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Paths {
     files: Vec<String>,
+    /// `files` lower-cased, parallel to `files`: computed once, not per keystroke.
+    lower: Vec<String>,
+    /// `files`' indices, the least deep first: computed once, not per keystroke.
+    by_depth: Vec<usize>,
     known: HashSet<String>,
 }
 
@@ -144,7 +148,15 @@ impl Paths {
             }
         }
         known.extend(files.iter().cloned());
-        Paths { files, known }
+        let lower: Vec<String> = files.iter().map(|file| file.to_lowercase()).collect();
+        let mut by_depth: Vec<usize> = (0..files.len()).collect();
+        by_depth.sort_by_key(|&at| files[at].split('/').count());
+        Paths {
+            files,
+            lower,
+            by_depth,
+            known,
+        }
     }
 
     #[must_use]
@@ -165,33 +177,33 @@ impl Paths {
     pub(crate) fn find(&self, query: &str) -> Vec<String> {
         let query = query.to_lowercase();
         if query.is_empty() {
-            let mut all: Vec<&String> = self.files.iter().collect();
-            all.sort_by_key(|path| path.split('/').count());
-            return all.into_iter().take(SHOWN).cloned().collect();
+            return (self.by_depth.iter().take(SHOWN))
+                .map(|&at| self.files[at].clone())
+                .collect();
         }
-        let mut ranked: Vec<(u8, &String)> = (self.files.iter())
-            .filter_map(|path| Some((rank(&path.to_lowercase(), &query)?, path)))
+        let mut ranked: Vec<(u8, usize)> = (self.lower.iter().enumerate())
+            .filter_map(|(at, path)| Some((rank(path, &query)?, at)))
             .collect();
         ranked.sort_by(|(a, one), (b, other)| {
             (a.cmp(b))
-                .then(one.len().cmp(&other.len()))
-                .then(one.cmp(other))
+                .then(self.files[*one].len().cmp(&self.files[*other].len()))
+                .then(self.files[*one].cmp(&self.files[*other]))
         });
         (ranked.into_iter().take(SHOWN))
-            .map(|(_, path)| path.clone())
+            .map(|(_, at)| self.files[at].clone())
             .collect()
     }
 }
 
 fn rank(path: &str, query: &str) -> Option<u8> {
     let name = name_of(path);
-    if prefix(name, query) {
+    if name.starts_with(query) {
         return Some(0);
     }
-    if contains(name, query) {
+    if name.contains(query) {
         return Some(1);
     }
-    if contains(path, query) {
+    if path.contains(query) {
         return Some(2);
     }
     subsequence(path, query).then_some(3)

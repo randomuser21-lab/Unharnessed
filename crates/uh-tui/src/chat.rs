@@ -59,10 +59,8 @@ pub(crate) fn named(images: &[Attached]) -> Value {
 /// How long before it came a saved conversation is dated: it happened
 /// before, so nothing of it moves in, and the panel opens on its variables.
 const LONG_AGO: f64 = 1.0e5;
-/// The longest a streamed wave can still change a frame: a thought cools
-/// over `WAVE_FADE + THOUGHT_COOL`. Past that, `since` is far enough along
-/// that `warmed` leaves the glyph alone and `alpha` is fully in, so an update
-/// older than this can be pruned without changing a pixel.
+/// How long a streamed update is kept before it is pruned: the wave no longer
+/// fades a frame, so this only bounds the front's history.
 const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 
 /// A text as it streams in.
@@ -241,6 +239,13 @@ struct Set {
 
 #[derive(Default)]
 pub(crate) struct Chat {
+    /// Every turn of the conversation, oldest first. Unbounded for now: a long
+    /// session keeps all of them, each with its items, in memory. Bounding it
+    /// (a budget or an LRU that drops the oldest) is not a local change: a turn's
+    /// index is its identity throughout the screen — rewind cuts at an index,
+    /// `forget` truncates, the transcript and the kept rows key on it — and a
+    /// dropped turn has no rehydration path yet, the agent replays only what it
+    /// is asked to load. So the RAM this costs is documented, not yet capped.
     pub turns: Vec<Turn>,
     pub usage: Option<Usage>,
     /// The model's name and the reasoning effort, as the session's options give them.
@@ -1332,9 +1337,8 @@ impl Chat {
                 match &mut item.kind {
                     Kind::Text(stream) | Kind::Thought { stream, .. } => {
                         stream.settle();
-                        // Keep the waves from growing with every chunk: each only
-                        // needs the updates its front has not left behind, plus one
-                        // predecessor to keep `alpha`/`since` starting where they did.
+                        // Keep the waves from growing with every chunk: the
+                        // front's history is bounded, the newest update kept.
                         stream.wave.prune(now, WAVE_KEEP);
                     }
                     _ => {}

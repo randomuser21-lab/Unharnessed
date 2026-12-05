@@ -140,7 +140,12 @@ impl History {
     /// the first that is not open already.
     #[must_use]
     pub(crate) fn on<'a>(&self, saved: &'a [Saved]) -> Option<&'a Saved> {
-        let shown = self.shown(saved);
+        self.on_shown(&self.shown(saved))
+    }
+
+    /// The row Enter opens among `shown`, the rows already filtered this frame.
+    #[must_use]
+    fn on_shown<'a>(&self, shown: &[&'a Saved]) -> Option<&'a Saved> {
         let chosen = |chat: &&&Saved| Some(&chat.id) == self.chosen.as_ref();
         (shown.iter().find(chosen))
             .or_else(|| shown.iter().find(|chat| !chat.current))
@@ -303,7 +308,7 @@ pub(crate) fn draw(
                 let none = format!("No conversation matches “{}”.", query.trim());
                 rows.extend(words(&none, Ink::muted(), 0, inner));
             }
-            let on = history.on(saved).map(|chat| &chat.id);
+            let on = history.on_shown(&shown).map(|chat| &chat.id);
             for chat in shown {
                 let chosen = Some(&chat.id) == on;
                 let over =

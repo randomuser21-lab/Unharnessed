@@ -33,8 +33,10 @@ use crate::view::{self, Edited, Editing, Kept, Menu, Screen, Ui, MENU_ROWS};
 /// How many rows a notch of the wheel scrolls.
 const WHEEL: usize = 3;
 /// The frames' pace while something moves, and the least time between two
-/// when the user acts (a pointer on its way must not hurry them), in ms.
-pub(crate) const FRAME: u64 = 33;
+/// when the user acts (a pointer on its way must not hurry them), in ms. Ten
+/// frames a second is the calm pace: animations still read, at a third of the
+/// frame rate's CPU.
+pub(crate) const FRAME: u64 = 100;
 pub(crate) const FRAME_LEAST: u64 = 16;
 
 /// Takes the terminal: raw mode, the alternate screen, the mouse reported
@@ -98,6 +100,8 @@ pub(crate) enum Click {
     Spot(Spot),
     /// Beside the menu open over the message box: it closes.
     Away,
+    /// A run of cells was selected and let go of: its text, to be copied.
+    Copy(String),
 }
 
 /// What a dismissal of the menu over the message box holds for, the
@@ -142,6 +146,13 @@ pub(crate) fn edit(draft: &mut Draft, key: KeyEvent, lines: bool) -> bool {
     true
 }
 
+/// A run of cells the user is selecting: where it began, and the pointer now.
+#[derive(Clone, Copy)]
+struct Selection {
+    from: (u16, u16),
+    to: (u16, u16),
+}
+
 /// The screen as the user drives it.
 pub(crate) struct Desk {
     pub ui: Ui,
@@ -159,6 +170,11 @@ pub(crate) struct Desk {
     depth: Depth,
     /// The line opened in the view's last rows, while what it opens grows.
     revealing: Option<Reveal>,
+    /// Where the left button went down, and whether a drag is selecting.
+    press: Option<(u16, u16)>,
+    dragging: bool,
+    /// The cells the user is selecting, kept lit until the next click.
+    select: Option<Selection>,
 }
 
 /// How few rows of the view under a line clicked open let it rise to show
@@ -188,6 +204,9 @@ impl Desk {
             kept: Kept::default(),
             depth: Depth::detect(),
             revealing: None,
+            press: None,
+            dragging: false,
+            select: None,
         }
     }
 
@@ -507,60 +526,92 @@ impl Desk {
         self.pointer = Some((mouse.column, mouse.row));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // While a menu is open over the message box, a click is on
-                // one of its rows, or closes it.
-                if self.ui.pick.is_some() {
-                    let spot = self.screen.spot_at(mouse.column, mouse.row);
-                    return Some(match spot {
-                        Some(spot @ (Spot::Choice(_) | Spot::Level(_))) => {
-                            Click::Spot(spot.clone())
+                // A press starts a possible drag; the click itself waits for the
+                // release, so a drag that selects is not taken for a click too.
+                self.press = Some((mouse.column, mouse.row));
+                self.dragging = false;
+                self.select = None;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(from) = self.press {
+                    let to = (mouse.column, mouse.row);
+                    if self.dragging {
+                        if let Some(select) = &mut self.select {
+                            select.to = to;
                         }
-                        _ => Click::Away,
-                    });
-                }
-                if self.screen.stop_at(mouse.column, mouse.row) {
-                    return Some(Click::Stop);
-                }
-                if let Some(spot) = self.screen.spot_at(mouse.column, mouse.row) {
-                    match spot {
-                        Spot::Panel => self.toggle_panel(),
-                        Spot::Queue => self.ui.toggle_queue(),
-                        _ => return Some(Click::Spot(spot.clone())),
+                    } else if to != from {
+                        self.dragging = true;
+                        self.select = Some(Selection { from, to });
                     }
-                    return None;
                 }
-                if let Some((row, cell)) = self.screen.field_at(mouse.column, mouse.row) {
-                    self.ui.draft.point(row, cell, self.screen.draft);
-                    self.suggest();
-                    return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let press = self.press.take();
+                if self.dragging {
+                    self.dragging = false;
+                    let text = self.select.map_or_else(String::new, |select| {
+                        self.scratch
+                            .text(select.from.0, select.from.1, select.to.0, select.to.1)
+                    });
+                    return Some(Click::Copy(text));
                 }
-                let fold = self.screen.fold_at(mouse.column, mouse.row)?;
-                if let Fold::Prompt(turn) = fold {
-                    return Some(Click::Edit(turn));
-                }
-                // The line clicked stays where it is: what it folds over
-                // opens under it, and the conversation waits there. In the
-                // view's last rows, it rises to show what opens.
-                let first = self.screen.first;
-                if self.ui.top.is_none() {
-                    self.ui.top = Some(first);
-                }
-                let opens = !self.ui.folds.open(fold);
-                self.ui.folds.toggle(fold, self.ui.wall);
-                let at = usize::from(mouse.row.saturating_sub(view::TOP));
-                let under = self.screen.rows.saturating_sub(at + 1);
-                self.revealing = (opens && under < REVEAL).then_some(Reveal {
-                    line: first + at,
-                    first,
-                    length: self.screen.length,
-                });
-                return Some(Click::Fold(fold));
+                return press.and_then(|(column, row)| self.click(column, row));
             }
             MouseEventKind::ScrollUp => self.wheel(mouse.column, -WHEEL.cast_signed()),
             MouseEventKind::ScrollDown => self.wheel(mouse.column, WHEEL.cast_signed()),
             _ => {}
         }
         None
+    }
+
+    /// A click at cell `column` of row `row`: what it opens, closes or changes.
+    fn click(&mut self, column: u16, row: u16) -> Option<Click> {
+        // While a menu is open over the message box, a click is on
+        // one of its rows, or closes it.
+        if self.ui.pick.is_some() {
+            let spot = self.screen.spot_at(column, row);
+            return Some(match spot {
+                Some(spot @ (Spot::Choice(_) | Spot::Level(_))) => Click::Spot(spot.clone()),
+                _ => Click::Away,
+            });
+        }
+        if self.screen.stop_at(column, row) {
+            return Some(Click::Stop);
+        }
+        if let Some(spot) = self.screen.spot_at(column, row) {
+            match spot {
+                Spot::Panel => self.toggle_panel(),
+                Spot::Queue => self.ui.toggle_queue(),
+                _ => return Some(Click::Spot(spot.clone())),
+            }
+            return None;
+        }
+        if let Some((line, cell)) = self.screen.field_at(column, row) {
+            self.ui.draft.point(line, cell, self.screen.draft);
+            self.suggest();
+            return None;
+        }
+        let fold = self.screen.fold_at(column, row)?;
+        if let Fold::Prompt(turn) = fold {
+            return Some(Click::Edit(turn));
+        }
+        // The line clicked stays where it is: what it folds over
+        // opens under it, and the conversation waits there. In the
+        // view's last rows, it rises to show what opens.
+        let first = self.screen.first;
+        if self.ui.top.is_none() {
+            self.ui.top = Some(first);
+        }
+        let opens = !self.ui.folds.open(fold);
+        self.ui.folds.toggle(fold, self.ui.wall);
+        let at = usize::from(row.saturating_sub(view::TOP));
+        let under = self.screen.rows.saturating_sub(at + 1);
+        self.revealing = (opens && under < REVEAL).then_some(Reveal {
+            line: first + at,
+            first,
+            length: self.screen.length,
+        });
+        Some(Click::Fold(fold))
     }
 
     /// The wheel, with the pointer at cell `x`: over the kernel's panel it
@@ -622,20 +673,31 @@ impl Desk {
     ) -> io::Result<()> {
         let size = terminal.size()?;
         self.height = size.height;
-        // Twice when the line under the pointer changed: it lifts in the same frame.
-        for _ in 0..2 {
-            self.scratch.reset(size.width, size.height);
+        let (width, height) = (size.width, size.height);
+        // The second pass only when the first one left the line under the
+        // pointer or the screen's place changed: it lays the whole page out
+        // again, so a frame that settled is drawn once.
+        let mut again = false;
+        for pass in 0..2 {
+            if pass > 0 && !again {
+                break;
+            }
+            self.scratch.reset(width, height);
             self.screen = view::draw(&mut self.scratch, chat, &self.ui, now, &mut self.kept);
-            // Only a frame that differs from the last goes to the terminal, whole.
+            // The cells the user is selecting stay lit over the frame.
+            if let Some(select) = self.select {
+                self.scratch
+                    .highlight(select.from.0, select.from.1, select.to.0, select.to.1);
+            }
+            // Only a frame that differs from the last goes to the terminal, and
+            // then whole: the page it replaces is the scratch for the next one.
             if self.shown.as_ref() != Some(&self.scratch) {
                 io::stdout().execute(BeginSynchronizedUpdate)?;
                 terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
                 io::stdout().execute(EndSynchronizedUpdate)?;
                 // Keep the drawn page as what the terminal shows; the page it
                 // replaces becomes the scratch for the next frame, already sized.
-                let shown = self
-                    .shown
-                    .get_or_insert_with(|| Canvas::new(size.width, size.height));
+                let shown = self.shown.get_or_insert_with(|| Canvas::new(width, height));
                 std::mem::swap(&mut self.scratch, shown);
             }
             // The panel's rows left, or closed: it shows no further than its last.
@@ -652,9 +714,7 @@ impl Desk {
             let over = (self.pointer)
                 .and_then(|(x, y)| self.screen.spot_at(x, y))
                 .cloned();
-            if hover == self.ui.hover && over == self.ui.over && self.ui.top == top {
-                break;
-            }
+            again = hover != self.ui.hover || over != self.ui.over || self.ui.top != top;
             self.ui.hover = hover;
             self.ui.over = over;
         }

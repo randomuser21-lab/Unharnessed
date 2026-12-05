@@ -35,9 +35,7 @@ use crate::markdown;
 use crate::markdown::Pages;
 use crate::mention::{mentions, name_of, Paths, Word};
 use crate::message::{Attached, Message};
-use crate::motion::{
-    breathe, landing, lit, progress, shine, spinner, FADE_IN, FOLD, THOUGHT_COOL, WAVE_FADE,
-};
+use crate::motion::{breathe, landing, lit, progress, shine, spinner, FADE_IN, FOLD};
 use crate::past::Past;
 use crate::pick::{self, Entry, Pick};
 use crate::slash::{self, Slash};
@@ -1604,10 +1602,12 @@ impl Kept {
 
 /// Nothing of the turn moves at `now`: it ended a while ago, no fold of it
 /// is on its way, the pointer is not on it.
-fn still(turn: &Turn, index: usize, ui: &Ui, now: f64) -> bool {
+fn still(turn: &Turn, index: usize, ui: &Ui, now: f64, folds_moving: bool) -> bool {
     turn.ended.is_some_and(|ended| now - ended > CALM)
         && now - turn.at > CALM
-        && !ui.folds.moving_in(index, ui.wall)
+        // When no fold is on its way anywhere, none is on its way in this turn:
+        // the whole set is then looked at once a frame, not once a turn.
+        && (!folds_moving || !ui.folds.moving_in(index, ui.wall))
         && ui.hover.and_then(Fold::turn) != Some(index)
 }
 
@@ -1650,8 +1650,11 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
             lines,
         });
     };
+    // Whether any fold is on its way, looked at once for the whole frame: a turn
+    // that is still then costs no search of the fold set.
+    let folds_moving = ui.folds.moving(ui.wall);
     for (index, turn) in chat.turns.iter().enumerate() {
-        if !still(turn, index, ui, now) {
+        if !still(turn, index, ui, now, folds_moving) {
             kept.turns.remove(&index);
             let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
             place(lines.len(), Some(index), Some(lines));
@@ -1971,9 +1974,7 @@ fn item_lines(
             };
             // A streaming text is laid out again at the next frame, so it is
             // not kept: the copy of the page would never be looked up.
-            let mut lines = markdown::kept(pages, &text, width, Ink::text(), !streaming);
-            waved(&mut lines, stream, now, WAVE_FADE);
-            lines
+            markdown::kept(pages, &text, width, Ink::text(), !streaming)
         }
         Kind::Tool { .. } => tool(item, Fold::Item(index, at), running, ui, width, now),
         Kind::Notice { tone, text } => {
@@ -2097,37 +2098,6 @@ pub(crate) fn landed(glyphs: &mut [Glyph], since: f64) {
     }
 }
 
-/// The streaming wave over a text's rows: each glyph is as far in as the
-/// front has brought it, a glyph taking `fade` seconds to come in.
-fn waved(lines: &mut [Line], stream: &Stream, now: f64, fade: f64) {
-    if stream.wave.settled(now, fade) {
-        return;
-    }
-    for glyph in lines.iter_mut().flat_map(|line| &mut line.glyphs) {
-        glyph.ink.alpha *= stream.wave.alpha(glyph.src, now, fade);
-    }
-}
-
-/// The streaming wave over the reasoning's rows. Its words are grey, and
-/// from the page to grey the front hardly shows: so each comes in as the
-/// answer's words do, up to the ink, then cools to its own grey.
-fn warmed(lines: &mut [Line], stream: &Stream, now: f64) {
-    if stream.wave.settled(now, WAVE_FADE + THOUGHT_COOL) {
-        return;
-    }
-    for glyph in lines.iter_mut().flat_map(|line| &mut line.glyphs) {
-        let Some(since) = stream.wave.since(glyph.src, now) else {
-            continue;
-        };
-        let inn = (since / WAVE_FADE).clamp(0.0, 1.0) as f32;
-        let cooled = ((since - WAVE_FADE) / THOUGHT_COOL).clamp(0.0, 1.0) as f32;
-        // Slow at first, so the bright front is as long as the answer's.
-        let warm = 1.0 - cooled * cooled * (3.0 - 2.0 * cooled);
-        let own = glyph.ink.alpha;
-        glyph.ink.alpha = inn * (own + (1.0 - own) * warm);
-    }
-}
-
 /// The model's reasoning. While it thinks, its words stream in a window
 /// that grows to a few rows, then keeps the newest in view under a fade;
 /// once it is over it folds into "Thought for 6s", which a click opens whole.
@@ -2181,7 +2151,6 @@ fn thought(
         .into_iter()
         .map(|row| Line::at(LEAD, row))
         .collect();
-    warmed(&mut rows, stream, now);
     // A row of the page between the line and the reasoning under it.
     let under = |rows: Vec<Line>| {
         let blank = (!rows.is_empty()).then(Line::blank);

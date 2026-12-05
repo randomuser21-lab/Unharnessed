@@ -156,6 +156,15 @@ pub(crate) fn width(glyphs: &[Glyph]) -> usize {
     glyphs.iter().map(|glyph| usize::from(glyph.width)).sum()
 }
 
+/// The cells `text` fills, without building its glyphs: the same sum
+/// [`width`] gives, grapheme by grapheme, capped at two cells each.
+#[must_use]
+pub(crate) fn width_of(text: &str) -> usize {
+    text.grapheme_indices(true)
+        .map(|(_, cluster)| UnicodeWidthStr::width(cluster).min(2))
+        .sum()
+}
+
 /// `text`'s words on one line, the runs of space between them gone.
 #[must_use]
 pub(crate) fn one_line(text: &str) -> String {
