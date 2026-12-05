@@ -160,6 +160,8 @@ impl Shared {
                 duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
                 input_tokens = usage.input,
                 output_tokens = usage.output,
+                cache_read_tokens = usage.cache_read,
+                cache_write_tokens = usage.cache_write,
                 total_tokens = usage.total_tokens
             );
         }
