@@ -603,10 +603,25 @@ impl McpManager {
                     // credential after this manager cached its store. The
                     // TS manager shares one in-process store; the daemon
                     // worker's store must not serve the stale snapshot.
-                    let mut store = auth.lock().await;
-                    store.reload();
-                    let key = store.get_api_key(&catalog_views::mcp_credential_key(&server));
-                    drop(store);
+                    //
+                    // The reload reads (and, under contention, retries the
+                    // lock on) auth.json: run it on a blocking thread so the
+                    // async worker never stalls on disk and the auth mutex is
+                    // never held across blocking I/O (which would also stall
+                    // the `spawn_blocking` snapshot readers waiting on it).
+                    let key = {
+                        let auth = auth.clone();
+                        let server = server.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let mut store = auth.blocking_lock();
+                            store.reload();
+                            store.get_api_key(&catalog_views::mcp_credential_key(&server))
+                        })
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!("MCP credential refresh failed: {error}")
+                        })?
+                    };
                     if key.is_none() {
                         return Err(anyhow::anyhow!(
                             "Could not refresh credentials for {server}"
