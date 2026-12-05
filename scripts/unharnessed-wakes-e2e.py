@@ -8,7 +8,7 @@ usage: scripts/unharnessed-wakes-e2e.py <out-dir>
 Each scenario writes <out-dir>/<name>.out: the command run, then every line
 the binary printed (ACP frames with the seconds since start). The kernel
 venv lives in <out-dir> (UNHARNESSED_BIN picks the binary, default
-target/release/unharnessed). Exits non-zero when a check fails.
+target/debug/unharnessed). Exits non-zero when a check fails.
 """
 import json
 import os
@@ -20,7 +20,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/release/unharnessed"))
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 WORK = OUT / "work"
 WORK.mkdir(parents=True, exist_ok=True)
@@ -48,13 +49,16 @@ def check(name, ok, detail=""):
 def run_print(name, responses, args):
     """Run `-p` on a faux script; return (exit code, seconds, json events)."""
     script = json.dumps({"responses": responses})
-    with open(OUT / f"{name}.out", "w") as out:
+    err_path = OUT / f"{name}.err"
+    with open(OUT / f"{name}.out", "w") as out, open(err_path, "w") as err:
         out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' unharnessed {' '.join(args)}\n")
         out.flush()
         start = time.time()
-        code = subprocess.run([BIN, *args], cwd=WORK, stdout=out, stderr=subprocess.DEVNULL,
+        code = subprocess.run([BIN, *args], cwd=WORK, stdout=out, stderr=err,
                               env=dict(ENV, UNHARNESSED_FAUX_SCRIPT=script), timeout=300).returncode
     seconds = time.time() - start
+    if code != 0:
+        print(f"# {name}: exit {code}\n{err_path.read_text()}", flush=True)
     lines = (OUT / f"{name}.out").read_text().splitlines()[1:]
     return code, seconds, [json.loads(line) for line in lines if line.startswith("{")]
 
@@ -74,9 +78,10 @@ def text_of(message):
 def run_acp(name, responses, steps):
     """Drive one ACP session; return the (seconds, frame) list."""
     script = json.dumps({"responses": responses})
+    err = open(OUT / f"{name}.err", "w")
     child = subprocess.Popen([BIN, "--mode", "acp", "--session-dir", str(WORK / "sessions")],
                              cwd=WORK, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True,
+                             stderr=err, text=True,
                              env=dict(ENV, UNHARNESSED_FAUX_SCRIPT=script))
     start = time.time()
     frames, inbox, answers = [], queue.Queue(), {}
@@ -139,8 +144,11 @@ def run_acp(name, responses, steps):
             wait(send("_unharnessed/kernel/kill", {"sessionId": session, "id": (row() or {}).get("id")}))
     wait(send("session/close", {"sessionId": session}))
     child.stdin.close()
-    child.wait(timeout=60)
+    code = child.wait(timeout=60)
     out.close()
+    err.close()
+    if code:
+        print(f"# {name}: exit {code}\n{(OUT / f'{name}.err').read_text()}", flush=True)
     return frames
 
 
@@ -187,7 +195,11 @@ code, seconds, _ = run_print("print_wait_limit", [
     call(f'h = bash("sleep 60; echo {marker}")'), "started a long command"],
     ["--mode", "text", "--no-session", "--background-wait-ms", "1500", "start a long command"])
 time.sleep(1)
+deadline = time.time() + 10
 alive = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+while alive and time.time() < deadline:
+    time.sleep(0.1)
+    alive = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
 check("-p stops waiting at the limit and kills the command",
       code == 0 and seconds < 20 and not alive, f"exit {code}, {seconds:.1f}s, alive pids {alive}")
 for pid in alive:

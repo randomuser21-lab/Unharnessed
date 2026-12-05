@@ -190,7 +190,7 @@ impl ReplKernelManager {
         opts: ExecuteOptions,
         started: Instant,
     ) -> anyhow::Result<InternalExecuteResult> {
-        let max_chars = opts.max_output_chars.unwrap_or(DEFAULT_MAX_OUTPUT_CHARS);
+        let max_chars = DEFAULT_MAX_OUTPUT_CHARS;
         let request_id = uuid::Uuid::new_v4().to_string();
 
         if let Some(signal) = &opts.signal {

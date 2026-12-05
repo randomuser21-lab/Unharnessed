@@ -250,7 +250,9 @@ impl HeadlessAutonomous {
 }
 
 /// The latest settled assistant message of the loop state, if any.
-async fn latest_assistant(engine: &SessionEngine) -> Option<uh_types::ai::AssistantMessage> {
+pub(crate) async fn latest_assistant_row(
+    engine: &SessionEngine,
+) -> Option<uh_agent::types::AssistantMessage> {
     let state = engine.session.agent().state().await;
     state
         .messages
@@ -259,9 +261,16 @@ async fn latest_assistant(engine: &SessionEngine) -> Option<uh_types::ai::Assist
         .find_map(|message| match message {
             uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::Assistant(
                 assistant,
-            )) => Some(uh_types::ai::AssistantMessage::from(assistant)),
+            )) => Some(assistant.clone()),
             _ => None,
         })
+}
+
+/// The latest settled assistant message of the loop state, if any.
+async fn latest_assistant(engine: &SessionEngine) -> Option<uh_types::ai::AssistantMessage> {
+    latest_assistant_row(engine)
+        .await
+        .map(|assistant| uh_types::ai::AssistantMessage::from(&assistant))
 }
 
 /// The latest settled assistant message's error text, when the loop's

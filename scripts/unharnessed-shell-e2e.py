@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
 EXE = ".exe" if os.name == "nt" else ""
 BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / f"target/debug/unharnessed{EXE}")).resolve())
 OUT = Path(sys.argv[1]).resolve()
@@ -122,7 +123,7 @@ check("exits 0", result.returncode == 0, f"exit {result.returncode}: {stderr[-30
 # The prompt the provider received.
 system = next((m["content"] for m in (REQUESTS[0]["messages"] if REQUESTS else []) if m["role"] == "system"), "")
 system = system if isinstance(system, str) else "".join(part.get("text", "") for part in system)
-os_name = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}[sys.platform]
+os_name = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, sys.platform)
 check(f"prompt: OS is {os_name}", f"\nOS: {os_name}\n" in system)
 shell_line = next((line for line in system.splitlines() if line.startswith("Shell: ")), "")
 if WINDOWS:

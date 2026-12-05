@@ -34,20 +34,6 @@ from typing import Any
 from .bash import _kill_live_handles
 
 
-def __getattr__(name: str) -> Any:
-    """Expose `ctypes` lazily: the Windows-only watchdog needs it, POSIX does not.
-
-    Keeping the module attribute (rather than only a function-local import)
-    preserves the historical patch point used by the owner-watchdog tests.
-    """
-    if name == "ctypes":
-        import ctypes as _ctypes
-
-        globals()["ctypes"] = _ctypes
-        return _ctypes
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 PROTOCOL_VERSION = 3
 
 DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
@@ -160,6 +146,24 @@ except ValueError:
     _CPU_BUDGET_S = 0.0
 
 
+_protocol_dead = False
+
+
+def _protocol_write_failed(exc: OSError) -> None:
+    """A dead protocol pipe ends the serving loop: no frame can reach the host.
+
+    The diagnostic is one-shot (a dead pipe fails on every write) and the
+    loop, not the writer, owns the exit: `_write_frame` runs on whatever
+    thread produced the frame, and `_exit` there would kill the process
+    under a live cell.
+    """
+    global _protocol_dead
+    if _protocol_dead:
+        return
+    _protocol_dead = True
+    print(f"rlm.repl: protocol write failed: {exc}", file=sys.stderr, flush=True)
+
+
 def _write_frame(data: bytes) -> None:
     """Write one encoded frame; the locked single write keeps frames atomic."""
     with _write_lock:
@@ -167,8 +171,8 @@ def _write_frame(data: bytes) -> None:
         try:
             while view:
                 view = view[os.write(_protocol_fd, view) :]
-        except OSError:
-            pass
+        except OSError as exc:
+            _protocol_write_failed(exc)
 
 
 def _write_framev(parts: tuple[bytes, ...]) -> None:
@@ -184,7 +188,8 @@ def _write_framev(parts: tuple[bytes, ...]) -> None:
         if hasattr(os, "writev"):
             try:
                 written = os.writev(_protocol_fd, parts)
-            except OSError:
+            except OSError as exc:
+                _protocol_write_failed(exc)
                 return
             if written == total:
                 return
@@ -195,8 +200,8 @@ def _write_framev(parts: tuple[bytes, ...]) -> None:
         try:
             while view:
                 view = view[os.write(_protocol_fd, view) :]
-        except OSError:
-            pass
+        except OSError as exc:
+            _protocol_write_failed(exc)
 
 
 def _flush_tagged_writers() -> None:
@@ -332,9 +337,7 @@ def background(action: str, target: str | None = None) -> Any:
                 )
         return rows
 
-    def bash_rows() -> list[dict[str, Any]]:
-        from .bash import activity_request
-
+    def bash_rows(activities: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
             {
                 "id": f"bash:{row['id']}",
@@ -345,13 +348,16 @@ def background(action: str, target: str | None = None) -> Any:
                 "detached": True,
                 "cancellable": True,
             }
-            for row in activity_request("list", None, 50).get("activities", [])
+            for row in activities
         ]
 
-    if action == "list":
-        return task_rows() + thread_rows() + bash_rows()
-
     from .bash import activity_request
+
+    # Built once: the list action renders it and kill_all iterates it.
+    activities = activity_request("list", None, 50).get("activities", [])
+
+    if action == "list":
+        return task_rows() + thread_rows() + bash_rows(activities)
 
     if action == "kill_all":
         with _task_registry_lock:
@@ -364,7 +370,7 @@ def background(action: str, target: str | None = None) -> Any:
             if _loop is not None:
                 _loop.call_soon_threadsafe(task.cancel)
             stopped.append(f"task:{id(task):016x}")
-        for row in activity_request("list", None, 50).get("activities", []):
+        for row in activities:
             if row.get("status") == "running" and activity_request("kill", row["id"]).get("killed"):
                 stopped.append(f"bash:{row['id']}")
         return stopped
@@ -1909,8 +1915,10 @@ async def _handle_request(
 
 
 async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> None:
-    while True:
+    while not _protocol_dead:
         req = await queue.get()
+        if _protocol_dead:
+            return
         # A cell (or a snapshot-restored prior handler) may have rebound SIGINT; the
         # protocol handler must own it before each request. Mid-cell rebinds remain
         # that cell's own problem for that cell only.

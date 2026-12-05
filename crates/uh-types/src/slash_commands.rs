@@ -120,7 +120,7 @@ impl SlashCommandRegistry {
 
     /// Resolve an alias to its canonical name.
     #[must_use]
-    pub fn resolve_name(&self, name: &str) -> Option<&'static str> {
+    pub(crate) fn resolve_name(&self, name: &str) -> Option<&'static str> {
         self.alias_to_name
             .get(name)
             .copied()
@@ -149,7 +149,6 @@ impl SlashCommandRegistry {
             args,
         })
     }
-
 }
 
 /// A parsed and resolved slash command.
@@ -165,6 +164,7 @@ pub struct ResolvedSlashCommand {
 /// Parse a `/name args` line. A leading `/` is required; the name is the
 /// token up to the first whitespace separator, the rest (trimmed) is the
 /// argument string.
+#[must_use]
 pub fn parse_slash_command(text: &str) -> Option<(String, String)> {
     if !text.starts_with('/') {
         return None;
@@ -224,7 +224,9 @@ mod tests {
         for name in owned
             .all()
             .iter()
-            .flat_map(|command| std::iter::once(command.name).chain(command.aliases.iter().copied()))
+            .flat_map(|command| {
+                std::iter::once(command.name).chain(command.aliases.iter().copied())
+            })
             .chain(["unknown"])
         {
             assert_eq!(cached.resolve_name(name), owned.resolve_name(name));
@@ -280,5 +282,4 @@ mod tests {
         );
         assert_eq!(find_slash_command_suggestion("zzzzzz", &candidates), None);
     }
-
 }

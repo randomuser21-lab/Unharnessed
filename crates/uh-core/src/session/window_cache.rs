@@ -73,7 +73,6 @@ pub(super) struct Snapshot {
     pub tier: Option<uh_types::ai::ServiceTier>,
     pub tier_present: bool,
     pub model: Option<(String, String)>,
-    pub boundary_model: Option<(String, String)>,
     pub metadata: Vec<String>,
     pub message_count: usize,
     pub compaction_count: usize,
@@ -114,9 +113,9 @@ pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Opt
     // scrutinee guard would live through the block and self-deadlock on
     // the eviction re-lock.
     let live = live_snapshots().lock().ok()?.get(path).cloned();
+    // A live hit reads no sidecar bytes, so `cache_bytes` stays untouched.
     if let Some(snapshot) = live {
         if snapshot.version == SNAPSHOT_VERSION && snapshot.generation.valid(file, path).ok()? {
-            stats.cache_bytes += serde_json::to_vec(&snapshot).ok()?.len() as u64;
             return Some(snapshot);
         }
         live_snapshots().lock().ok()?.remove(path);

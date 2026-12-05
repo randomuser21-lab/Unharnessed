@@ -15,24 +15,13 @@ pub use uh_types::ai::thinking_levels::{
 
 use crate::types::{Model, Usage, UsageCost};
 
-#[derive(Debug, Clone, Default)]
-pub struct CostOverrides {
-    pub cache_write: Option<f64>,
-}
-
 /// Compute and write the cost breakdown for a usage, in place on `usage.cost`.
-pub fn calculate_cost(model: &Model, usage: &mut Usage, overrides: Option<&CostOverrides>) {
-    usage.cost = calculate_cost_values(model, usage, overrides);
+pub(crate) fn calculate_cost(model: &Model, usage: &mut Usage) {
+    usage.cost = calculate_cost_values(model, usage);
 }
 
-fn calculate_cost_values(
-    model: &Model,
-    usage: &Usage,
-    overrides: Option<&CostOverrides>,
-) -> UsageCost {
-    let cache_write_cost = overrides
-        .and_then(|overrides| overrides.cache_write)
-        .unwrap_or_else(|| model.cost.cache_write.as_f64());
+fn calculate_cost_values(model: &Model, usage: &Usage) -> UsageCost {
+    let cache_write_cost = model.cost.cache_write.as_f64();
     // Token counts sit far below f64's 2^53 exact-integer range; the cost math is f64 by design.
     #[allow(clippy::cast_precision_loss)]
     let input = (model.cost.input.as_f64() / 1_000_000.0) * usage.input as f64;
@@ -102,7 +91,7 @@ mod tests {
             cache_write: 20_000,
             ..Usage::default()
         };
-        calculate_cost(&model, &mut usage, None);
+        calculate_cost(&model, &mut usage);
         assert!((usage.cost.input.as_f64() - 10.0).abs() < 1e-9);
         assert!((usage.cost.output.as_f64() - 5.0).abs() < 1e-9);
         assert!((usage.cost.cache_read.as_f64() - 0.01).abs() < 1e-9);

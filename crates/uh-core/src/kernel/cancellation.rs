@@ -4,12 +4,31 @@
 //! kernel out-of-band, aborting a start cancels the wait, and an already
 //! aborted signal short-circuits the operation.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
+
+/// Retires the per-source relays of [`AbortSignal::any`] once the merged
+/// signal is dropped: an abandoned merge (nobody aborts it and no source
+/// ever fires) must not park one task per source forever.
+#[derive(Debug)]
+struct RelayGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for RelayGuard {
+    fn drop(&mut self) {
+        // Level-triggered: a relay observes the retirement whenever it
+        // starts waiting, not only if it was already parked.
+        let _ = self.0.send(true);
+    }
+}
 
 /// Clonable, awaitable abort signal.
 #[derive(Debug, Clone, Default)]
 pub struct AbortSignal {
     token: CancellationToken,
+    /// Set by [`AbortSignal::any`]; the relays hold no clone of the signal,
+    /// so this is what retires them.
+    _relays: Option<Arc<RelayGuard>>,
 }
 
 impl AbortSignal {
@@ -21,7 +40,10 @@ impl AbortSignal {
     /// Wrap a raw cancellation token.
     #[must_use]
     pub fn from_token(token: tokio_util::sync::CancellationToken) -> Self {
-        Self { token }
+        Self {
+            token,
+            _relays: None,
+        }
     }
 
     /// Signal wrapping an already aborted state.
@@ -72,18 +94,26 @@ impl AbortSignal {
             return None;
         }
         let merged = AbortSignal::new();
+        let (retired, retirement) = tokio::sync::watch::channel(false);
+        let merged_token = merged.token.clone();
         for token in live {
-            let merged_clone = merged.clone();
+            let merged_token = merged_token.clone();
+            let mut retirement = retirement.clone();
             // Each relay also ends once the merged signal fired (any source,
-            // or the owner aborting it when done): no task outlives it.
+            // or the owner aborting it when done) or the merged signal was
+            // dropped without firing: no task outlives it.
             tokio::spawn(async move {
                 tokio::select! {
-                    () = token.cancelled() => merged_clone.abort(),
-                    () = merged_clone.cancelled() => {}
+                    () = token.cancelled() => merged_token.cancel(),
+                    () = merged_token.cancelled() => {}
+                    () = async { let _ = retirement.changed().await; } => {}
                 }
             });
         }
-        Some(merged)
+        Some(AbortSignal {
+            token: merged.token,
+            _relays: Some(Arc::new(RelayGuard(retired))),
+        })
     }
 }
 

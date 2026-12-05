@@ -12,27 +12,27 @@ use serde_json::Value;
 use crate::json::{flag, refused, text};
 use crate::text::clean;
 
-pub const LIST: &str = "_unharnessed/providers/list";
-pub const SET_API_KEY: &str = "_unharnessed/providers/set_api_key";
-pub const LOGOUT: &str = "_unharnessed/providers/logout";
-pub const LOGIN: &str = "_unharnessed/providers/login";
-pub const LOGIN_ANSWER: &str = "_unharnessed/providers/login_answer";
-pub const LOGIN_OPEN: &str = "_unharnessed/providers/login_open";
-pub const LOGIN_CANCEL: &str = "_unharnessed/providers/login_cancel";
-pub const LOGIN_UPDATE: &str = "_unharnessed/providers/login_update";
-pub const LOCAL_REMOVE: &str = "_unharnessed/providers/local_remove";
+pub(crate) const LIST: &str = "_unharnessed/providers/list";
+pub(crate) const SET_API_KEY: &str = "_unharnessed/providers/set_api_key";
+pub(crate) const LOGOUT: &str = "_unharnessed/providers/logout";
+pub(crate) const LOGIN: &str = "_unharnessed/providers/login";
+pub(crate) const LOGIN_ANSWER: &str = "_unharnessed/providers/login_answer";
+pub(crate) const LOGIN_OPEN: &str = "_unharnessed/providers/login_open";
+pub(crate) const LOGIN_CANCEL: &str = "_unharnessed/providers/login_cancel";
+pub(crate) const LOGIN_UPDATE: &str = "_unharnessed/providers/login_update";
+pub(crate) const LOCAL_REMOVE: &str = "_unharnessed/providers/local_remove";
 
 /// Which row of the list: Anthropic and xAI have one for their
 /// subscription and one for their API key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Key {
+pub(crate) struct Key {
     pub id: String,
     pub subscription: bool,
 }
 
 /// One row of the agent's list.
 #[derive(Clone, Debug)]
-pub struct Provider {
+pub(crate) struct Provider {
     pub key: Key,
     pub name: String,
     /// The agent runs the sign-in, in a browser; else the key is asked for here.
@@ -49,7 +49,7 @@ pub struct Provider {
 
 /// Something a sign-in asks to be written.
 #[derive(Clone, Debug)]
-pub struct Prompt {
+pub(crate) struct Prompt {
     pub id: u64,
     pub message: String,
     pub secret: bool,
@@ -66,7 +66,7 @@ enum Waits {
 
 /// The browser sign-in under way.
 #[derive(Clone, Debug)]
-pub struct SignIn {
+pub(crate) struct SignIn {
     pub provider: String,
     pub name: String,
     /// The sign-in page, and what the provider says to do there.
@@ -92,7 +92,7 @@ enum Asked {
 }
 
 #[derive(Default)]
-pub struct Providers {
+pub(crate) struct Providers {
     /// The rows; `None` until the agent listed them.
     pub list: Option<Vec<Provider>>,
     pub sign_in: Option<SignIn>,
@@ -141,31 +141,31 @@ fn rows(result: &Value) -> Option<Vec<Provider>> {
 impl Providers {
     /// A row of the list.
     #[must_use]
-    pub fn row(&self, key: &Key) -> Option<&Provider> {
+    pub(crate) fn row(&self, key: &Key) -> Option<&Provider> {
         self.list.iter().flatten().find(|row| row.key == *key)
     }
 
     /// The same provider's other credential, when that one is connected.
     #[must_use]
-    pub fn other(&self, key: &Key) -> Option<&Provider> {
+    pub(crate) fn other(&self, key: &Key) -> Option<&Provider> {
         (self.list.iter().flatten())
             .find(|row| row.key.id == key.id && row.key != *key && row.connected)
     }
 
     /// The agent listed its providers, and none is connected.
     #[must_use]
-    pub fn none_connected(&self) -> bool {
+    pub(crate) fn none_connected(&self) -> bool {
         (self.list.as_ref()).is_some_and(|list| !list.iter().any(|row| row.connected))
     }
 
     /// A sign-in is under way: one that failed is over.
     #[must_use]
-    pub fn signing_in(&self) -> bool {
+    pub(crate) fn signing_in(&self) -> bool {
         (self.sign_in.as_ref()).is_some_and(|sign_in| sign_in.error.is_none())
     }
 
     /// A request the client sent.
-    pub fn sent(&mut self, id: i64, method: &str, params: &Value) {
+    pub(crate) fn sent(&mut self, id: i64, method: &str, params: &Value) {
         match method {
             LIST => {
                 self.asked.insert(id, Asked::List);
@@ -212,7 +212,7 @@ impl Providers {
     }
 
     /// A step of the sign-in under way (`login_update`).
-    pub fn update(&mut self, params: &Value) {
+    pub(crate) fn update(&mut self, params: &Value) {
         let provider = params.get("providerId").and_then(Value::as_str);
         let Some(sign_in) = (self.sign_in.as_mut()).filter(|sign_in| {
             sign_in.error.is_none() && Some(sign_in.provider.as_str()) == provider
@@ -241,7 +241,7 @@ impl Providers {
     }
 
     /// The answer to request `id`, if it was one of these.
-    pub fn answered(&mut self, id: i64, frame: &Value) {
+    pub(crate) fn answered(&mut self, id: i64, frame: &Value) {
         let Some(asked) = self.asked.remove(&id) else {
             return;
         };
@@ -293,14 +293,14 @@ impl Providers {
     }
 
     /// The user leaves the screen of a sign-in that failed.
-    pub fn dismiss(&mut self) {
+    pub(crate) fn dismiss(&mut self) {
         if (self.sign_in.as_ref()).is_some_and(|sign_in| sign_in.error.is_some()) {
             self.sign_in = None;
         }
     }
 
     /// The agent's process ended: a sign-in runs in it, and ends with it.
-    pub fn stopped(&mut self) {
+    pub(crate) fn stopped(&mut self) {
         self.sign_in = None;
         self.busy = false;
         self.asked.clear();

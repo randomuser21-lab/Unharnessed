@@ -42,6 +42,7 @@ use uh_types::session::CustomMessage;
 /// Where the boundary's json events go: stdout in the product, a captured
 /// buffer in tests (the same sink contract `print_boundary` uses).
 pub(crate) type EventSink = std::sync::Arc<dyn Fn(&Value) + Send + Sync>;
+use crate::timed::timed_run;
 
 /// TS `compactRlmText(text, 160)`: collapse whitespace, cap at 160 chars
 /// with a trailing `...` (the session-action label form).
@@ -51,7 +52,13 @@ fn compact_rlm_text(text: &str, max_length: usize) -> String {
         return compact;
     }
     let keep = max_length.saturating_sub(3).min(compact.len());
-    let mut head = compact[..keep].to_string();
+    // Truncate on a char boundary: the byte cap can land inside a
+    // multi-byte character.
+    let mut boundary = keep;
+    while boundary > 0 && !compact.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let mut head = compact[..boundary].to_string();
     while head.ends_with(char::is_whitespace) {
         head.pop();
     }
@@ -183,7 +190,7 @@ impl PrintGoalSurface {
     /// (TS `_setGoalState` -> `_emitGoalUpdate` at every mutation site).
     pub(crate) async fn publish_goal_update(&self, engine: &SessionEngine) {
         let goal = engine.goal_state().await;
-        let changed = {
+        let published = {
             let mut last = self.last_published_goal.lock().await;
             // The dedupe is age-invariant: the creation-based timer's age
             // ticks with the wall clock (a second boundary between reads
@@ -191,16 +198,19 @@ impl PrintGoalSurface {
             if uh_core::goals::goal_update_dedupe_projection(&last)
                 == uh_core::goals::goal_update_dedupe_projection(&goal)
             {
-                false
+                None
             } else {
-                *last = goal.clone();
-                true
+                // Serialize before the state moves into the dedupe slot, so
+                // the publish pays no `Goal` clone.
+                let value = serde_json::to_value(&goal).unwrap_or(Value::Null);
+                *last = goal;
+                Some(value)
             }
         };
-        if changed {
+        if let Some(value) = published {
             self.emit(&json!({
                 "type": "goal_update",
-                "goal": serde_json::to_value(&goal).unwrap_or(Value::Null),
+                "goal": value,
             }));
         }
     }
@@ -744,37 +754,6 @@ impl PrintGoalSurface {
     }
 }
 
-/// Run `fut`, tracing the run's start, then its end (or error) with the
-/// wall-clock duration, and return its outcome unchanged. Shared by the goal
-/// surface's two run wrappers (`run_session_command_continuation` and
-/// `run_queued_turn`).
-async fn timed_run<T>(
-    mode: &str,
-    fut: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    let started = std::time::Instant::now();
-    tracing::info!(target: "harness.cli", event = "run_start", mode);
-    let outcome = fut.await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match &outcome {
-        Ok(_) => tracing::info!(
-            target: "harness.cli",
-            event = "run_end",
-            mode,
-            duration_ms,
-            exit_code = 0,
-        ),
-        Err(error) => tracing::error!(
-            target: "harness.cli",
-            event = "run_error",
-            mode,
-            duration_ms,
-            error = %error,
-        ),
-    }
-    outcome
-}
-
 #[cfg(test)]
 // The faux provider registry is process-global and shared across the
 // print-runtime tests: one std lock serializes every test that drives it
@@ -920,9 +899,7 @@ mod tests {
         script: Value,
         settings: Value,
         seed: Option<(&str, Option<u64>)>,
-        build_manager: impl FnOnce(
-            &std::path::Path,
-        ) -> uh_core::session::manager::SessionManager,
+        build_manager: impl FnOnce(&std::path::Path) -> uh_core::session::manager::SessionManager,
     ) -> GoalBed {
         let dir = tempfile::TempDir::new().unwrap();
         let agent_dir = dir.path().join("agent");

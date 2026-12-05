@@ -5,7 +5,7 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::types::{AssistantMessage, StopReason};
+use crate::types::{AssistantMessage, StopReason, Usage};
 
 fn overflow_patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -56,6 +56,19 @@ fn non_overflow_patterns() -> &'static Vec<Regex> {
     })
 }
 
+/// The context size the provider counted, matching the session engine's
+/// `calculate_context_tokens`: `total_tokens` when reported, else the sum of
+/// the four fields. `parse_chunk_usage` subtracts cache reads *and* cache
+/// writes from `input`, so the prompt only reconstitutes when both are added
+/// back.
+fn context_tokens(usage: &Usage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.input + usage.output + usage.cache_read + usage.cache_write
+    }
+}
+
 /// Check if an assistant message represents a context overflow error.
 ///
 /// Handles error-based overflow (`stop_reason` "error" with a pattern-matching
@@ -81,7 +94,7 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
 
     if let Some(context_window) = context_window {
         if message.stop_reason == StopReason::Stop {
-            let input_tokens = message.usage.input + message.usage.cache_read;
+            let input_tokens = context_tokens(&message.usage);
             if input_tokens > context_window {
                 return true;
             }
@@ -90,7 +103,7 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
         // Length-stop overflow (Xiaomi MiMo style): server truncates oversized
         // input to fit the context window, leaving no room for output.
         if message.stop_reason == StopReason::Length && message.usage.output == 0 {
-            let input_tokens = message.usage.input + message.usage.cache_read;
+            let input_tokens = context_tokens(&message.usage);
             // The 0.99 ratio threshold is the TS port's f64 comparison; token counts sit far below 2^53.
             #[allow(clippy::cast_precision_loss)]
             if (input_tokens as f64) >= context_window as f64 * 0.99 {
@@ -101,7 +114,6 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
 
     false
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -171,6 +183,26 @@ mod tests {
     #[test]
     fn detects_length_stop_overflow() {
         let m = message(StopReason::Length, None, usage(99_500, 0, 0));
+        assert!(is_context_overflow(&m, Some(100_000)));
+    }
+
+    #[test]
+    fn detects_silent_overflow_with_cache_write() {
+        // `parse_chunk_usage` subtracts cache reads and writes from `input`:
+        // summing only `input + cache_read` misses the prompt when the
+        // provider billed a cache write.
+        let m = message(
+            StopReason::Stop,
+            None,
+            Usage {
+                input: 40_000,
+                output: 10,
+                cache_read: 30_000,
+                cache_write: 40_000,
+                total_tokens: 0,
+                cost: UsageCost::default(),
+            },
+        );
         assert!(is_context_overflow(&m, Some(100_000)));
     }
 

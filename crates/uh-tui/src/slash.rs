@@ -5,13 +5,14 @@
 //! (`/new`, `/history`, ...). This file holds how they are read, which of
 //! them a message opens, what goes to the agent for a skill, and how the
 //! menu is drawn.
+use unicode_width::UnicodeWidthStr;
 
 use serde_json::Value;
 
 use crate::canvas::Canvas;
 use crate::connect::Spot;
-use crate::r#match::contains;
 use crate::pick::{self, Entry};
+use crate::r#match::contains;
 use crate::text::{clean, fit, glyphs, width, wrap, Glyph, Ink};
 use crate::theme::INK;
 use crate::view::{Area, Ui};
@@ -74,7 +75,7 @@ const SKILL: &str = "skill:";
 const ORDER: [Kind; 4] = [Kind::Command, Kind::Prompt, Kind::Skill, Kind::Own];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+pub(crate) enum Kind {
     /// The agent runs it (`/compact`).
     Command,
     /// A prompt template: its text goes as the message.
@@ -87,7 +88,7 @@ pub enum Kind {
 
 /// One command, typed as `/name` at the start of a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Command {
+pub(crate) struct Command {
     pub name: String,
     pub kind: Kind,
     /// What to write after the name, as the menu says it.
@@ -123,7 +124,7 @@ impl Command {
 /// commands, the prompt templates and the skills, in its order. Its
 /// built-in skills are its own business.
 #[must_use]
-pub fn listed(update: &Value) -> Vec<Command> {
+pub(crate) fn listed(update: &Value) -> Vec<Command> {
     let entries = update.get("availableCommands").and_then(Value::as_array);
     let commands = entries.into_iter().flatten().filter_map(|entry| {
         let meta = entry.pointer("/_meta/unharnessed");
@@ -177,7 +178,7 @@ pub fn listed(update: &Value) -> Vec<Command> {
 /// agent's named like one of the screen's is left out: that name runs the
 /// screen's.
 #[must_use]
-pub fn with_own(agent: &[Command]) -> Vec<Command> {
+pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
     let own = |name: &str| (OWN.iter()).any(|own| own.0 == name || own.1.contains(&name));
     let agent = agent.iter().filter(|command| !own(&command.name)).cloned();
     let own = OWN.iter().map(|(name, _, about)| Command {
@@ -192,7 +193,7 @@ pub fn with_own(agent: &[Command]) -> Vec<Command> {
 
 /// What a message opens of the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Offer {
+pub(crate) struct Offer {
     /// The commands that match what is typed after the `/`, the ones
     /// whose name starts with it first; once a space follows a command's
     /// name, that command alone.
@@ -205,7 +206,7 @@ pub struct Offer {
 /// message opens none: it does not start with a `/`, starts with a path,
 /// or names no command before its first space.
 #[must_use]
-pub fn offer(text: &str, commands: &[Command]) -> Option<Offer> {
+pub(crate) fn offer(text: &str, commands: &[Command]) -> Option<Offer> {
     let rest = text.strip_prefix('/')?;
     let Some(end) = rest.find(char::is_whitespace) else {
         // A path (`/tmp/notes.md`), not a command.
@@ -268,7 +269,7 @@ fn named<'a>(name: &str, commands: &[&'a Command]) -> Option<&'a Command> {
 /// (a command or a prompt of that name keeps it), and a name typed in
 /// another case goes as the agent has it.
 #[must_use]
-pub fn sent(text: &str, commands: &[Command]) -> String {
+pub(crate) fn sent(text: &str, commands: &[Command]) -> String {
     let all: Vec<&Command> = commands.iter().collect();
     let known = text.strip_prefix('/').and_then(|rest| {
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -281,7 +282,7 @@ pub fn sent(text: &str, commands: &[Command]) -> String {
 
 /// The menu as it is open over the message box.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Slash {
+pub(crate) struct Slash {
     pub found: Vec<Command>,
     /// A command's text is being written (how many bytes of it): its row
     /// stays alone, and Enter sends.
@@ -294,7 +295,7 @@ pub struct Slash {
 impl Slash {
     /// How many commands the arrows go through.
     #[must_use]
-    pub fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         match self.written {
             Some(_) => 0,
             None => self.found.len(),
@@ -303,7 +304,7 @@ impl Slash {
 
     /// The arrows: the command Enter picks moves a row up or down, round
     /// the ones found.
-    pub fn step(&mut self, down: bool) {
+    pub(crate) fn step(&mut self, down: bool) {
         let count = self.count();
         if count > 0 {
             let by = if down { 1 } else { count - 1 };
@@ -318,7 +319,7 @@ impl Slash {
     /// `text`: one of the screen's own takes nothing more, and a name
     /// typed whole was not waiting for the menu.
     #[must_use]
-    pub fn goes(command: &Command, text: &str) -> bool {
+    pub(crate) fn goes(command: &Command, text: &str) -> bool {
         let typed = text.strip_prefix('/').unwrap_or(text).to_lowercase();
         let mut names = command.names().into_iter();
         command.kind == Kind::Own || names.any(|name| name.to_lowercase() == typed)
@@ -342,7 +343,7 @@ fn head(command: &Command, lit: bool) -> Vec<Glyph> {
 /// under it what it does, whole. Answers the first row it covers, and
 /// where a click picks each command; `None` when the screen has no room
 /// for it.
-pub fn draw(
+pub(crate) fn draw(
     canvas: &mut Canvas,
     slash: &Slash,
     ui: &Ui,
@@ -354,11 +355,17 @@ pub fn draw(
     }
     // As wide as the widest of all it offers: it keeps its width, and
     // its names their column, while they are searched.
-    let all = ui.commands.as_deref().map_or(&[][..], Vec::as_slice);
+    let all = ui.commands.as_slice();
     let (mut names, mut abouts) = (0, 0);
     for command in all.iter().filter(|command| command.offered()) {
-        names = names.max(width(&head(command, false)));
-        abouts = abouts.max(width(&glyphs(&command.about, Ink::faint(), 0)));
+        names = names.max(
+            1 + UnicodeWidthStr::width(command.name.as_str())
+                + command
+                    .takes
+                    .as_ref()
+                    .map_or(0, |takes| 1 + UnicodeWidthStr::width(takes.as_str())),
+        );
+        abouts = abouts.max(UnicodeWidthStr::width(command.about.as_str()));
     }
     let names = names.min(NAME_MAX);
     let most = usize::from(area.3).min(WIDE_MAX);

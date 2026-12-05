@@ -10,9 +10,9 @@
 
 pub mod bootstrap;
 pub mod cancellation;
-pub mod live_kernels;
+pub(crate) mod live_kernels;
 pub mod manager;
-pub mod orphan_journal;
+pub(crate) mod orphan_journal;
 pub mod protocol;
 pub mod provisioner;
 pub mod shared;

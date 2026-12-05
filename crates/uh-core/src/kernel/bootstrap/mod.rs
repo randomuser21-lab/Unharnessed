@@ -84,7 +84,10 @@ impl EnsureKernelPythonOptions {
     pub(crate) fn report(&self, message: &str) {
         match &self.on_progress {
             Some(handler) => handler(message),
-            None => eprintln!("{message}"),
+            // No handler (a library embedder, the TUI): log it. Writing to
+            // the process stderr here would corrupt a TUI frame or a
+            // structured stdout stream.
+            None => tracing::info!(target: "kernel::bootstrap", "{message}"),
         }
     }
 }
@@ -250,6 +253,9 @@ async fn ensure_kernel_python_uncached(
         .await
         .with_context(|| format!("locking {} for its setup", venv.display()))?;
     let result: anyhow::Result<PathBuf> = async {
+        // Re-probed under the lock on purpose: another process may have
+        // built the venv while this one waited, and only the winner of the
+        // lock may skip the build.
         if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
             tracing::info!(
                 event = "venv_ready",

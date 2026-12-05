@@ -17,7 +17,7 @@ use crate::theme::{ACCENT, INK, RAISED_2, WHITE};
 use crate::view::{caret, effort_name, landed, with_caret, Area, Ui};
 
 /// The most models the menu shows at once.
-pub const ROWS: usize = 10;
+pub(crate) const ROWS: usize = 10;
 /// The widest the models' menu runs, and the narrowest.
 const WIDE_MAX: usize = 88;
 const WIDE_MIN: usize = 40;
@@ -28,7 +28,7 @@ const NAME_LEAST: usize = 30;
 
 /// The models' menu as the user left it.
 #[derive(Clone, Default)]
-pub struct Models {
+pub(crate) struct Models {
     /// What the models are searched by.
     pub query: Draft,
     /// The one Enter picks, among those shown, and the first one in view.
@@ -38,7 +38,7 @@ pub struct Models {
 
 /// The menu that is open over the message box.
 #[derive(Clone)]
-pub enum Pick {
+pub(crate) enum Pick {
     Models(Models),
     Effort,
 }
@@ -46,7 +46,7 @@ pub enum Pick {
 impl Models {
     /// The menu opens on the model in use.
     #[must_use]
-    pub fn on(chat: &Chat) -> Models {
+    pub(crate) fn on(chat: &Chat) -> Models {
         let mut models = Models::default();
         let shown = models.shown(chat);
         let current = |model: &&Model| Some(&model.value) == chat.chosen.as_ref();
@@ -57,7 +57,7 @@ impl Models {
 
     /// The models the search leaves, in the menu's order.
     #[must_use]
-    pub fn shown<'a>(&self, chat: &'a Chat) -> Vec<&'a Model> {
+    pub(crate) fn shown<'a>(&self, chat: &'a Chat) -> Vec<&'a Model> {
         let providers = chat.providers.list.as_deref().unwrap_or_default();
         matching(
             &chat.models,
@@ -68,7 +68,7 @@ impl Models {
     }
 
     /// The arrows: the model Enter picks moves `by` rows, round the `count` shown.
-    pub fn step(&mut self, by: isize, count: usize) {
+    pub(crate) fn step(&mut self, by: isize, count: usize) {
         if count > 0 {
             let at = self.at.min(count - 1).cast_signed() + by;
             self.at = at.rem_euclid(count.cast_signed()).cast_unsigned();
@@ -77,13 +77,14 @@ impl Models {
     }
 
     /// The wheel: the rows in view move `by`, of the `count` shown.
-    pub fn roll(&mut self, by: isize, count: usize) {
+    pub(crate) fn roll(&mut self, by: isize, count: usize) {
         let most = count.saturating_sub(ROWS);
         self.top = self.top.saturating_add_signed(by).min(most);
+        self.reveal(count);
     }
 
     /// A new search starts at its first result.
-    pub fn searched(&mut self) {
+    pub(crate) fn searched(&mut self) {
         self.at = 0;
         self.top = 0;
     }
@@ -101,7 +102,7 @@ impl Models {
 /// A row of a menu: its glyphs, whether it lies on the lighter surface of
 /// the one Enter picks, and what a click on its cells `from..to` lands on
 /// (counted from the menu's left edge).
-pub struct Entry {
+pub(crate) struct Entry {
     pub glyphs: Vec<Glyph>,
     pub lit: bool,
     pub spots: Vec<(usize, usize, Spot)>,
@@ -109,7 +110,7 @@ pub struct Entry {
 
 impl Entry {
     #[must_use]
-    pub fn of(glyphs: Vec<Glyph>) -> Entry {
+    pub(crate) fn of(glyphs: Vec<Glyph>) -> Entry {
         Entry {
             glyphs,
             lit: false,
@@ -118,7 +119,7 @@ impl Entry {
     }
 
     #[must_use]
-    pub fn blank() -> Entry {
+    pub(crate) fn blank() -> Entry {
         Entry::of(Vec::new())
     }
 }
@@ -127,7 +128,7 @@ impl Entry {
 /// first row, the row it ends before, its width): a row of its surface
 /// goes over and under them, and a row of the page over it.
 #[must_use]
-pub fn room(area: (u16, u16, u16, u16)) -> usize {
+pub(crate) fn room(area: (u16, u16, u16, u16)) -> usize {
     let (_, top, bottom, _) = area;
     usize::from(bottom.saturating_sub(top)).saturating_sub(3)
 }
@@ -136,7 +137,7 @@ pub fn room(area: (u16, u16, u16, u16)) -> usize {
 /// wide: its surface, then its rows set in by two cells. Answers the first
 /// row it covers, and where a click lands on what; `None` when it has no
 /// row, or the screen no room for them.
-pub fn frame(
+pub(crate) fn frame(
     canvas: &mut Canvas,
     area: (u16, u16, u16, u16),
     wide: usize,
@@ -174,7 +175,7 @@ pub fn frame(
 /// Draws the open menu over the last rows of the column `area` gives.
 /// Answers the first row it covers, and where a click lands on what;
 /// `None` when the screen has no room for it.
-pub fn draw(
+pub(crate) fn draw(
     canvas: &mut Canvas,
     pick: &Pick,
     chat: &Chat,
@@ -216,12 +217,16 @@ impl Said {
         let said = specs(model, priced);
         let columns = (said.iter().zip(self.wide).take(self.columns)).filter(|(_, wide)| *wide > 0);
         // Each to the right of its column, the cells before it kept.
-        let cells = columns.flat_map(|(said, wide)| {
+        let mut out = String::new();
+        for (said, wide) in columns {
             let said = said.as_deref().unwrap_or_default();
             let pad = (wide + COLUMN).saturating_sub(said.chars().count());
-            [" ".repeat(pad), said.to_string()]
-        });
-        glyphs(&cells.collect::<String>(), ink, 0)
+            for _ in 0..pad {
+                out.push(' ');
+            }
+            out.push_str(said);
+        }
+        glyphs(&out, ink, 0)
     }
 }
 
@@ -246,10 +251,15 @@ fn model_row(
         glyphs("   ", dim, 0)
     };
     let priced = !subscribed(providers, &model.provider);
-    let right = [said.of(model, priced, Ink::faint()), check].concat();
+    let mut right = said.of(model, priced, Ink::faint());
+    right.extend(check);
     let left = fit(left, inner.saturating_sub(width(&right)));
     let gap = inner.saturating_sub(width(&left) + width(&right));
-    [left, glyphs(&" ".repeat(gap), dim, 0), right].concat()
+    let mut row = Vec::with_capacity(inner);
+    row.extend(left);
+    row.extend(glyphs(&" ".repeat(gap), dim, 0));
+    row.extend(right);
+    row
 }
 
 /// The models' menu, in a column `column` cells wide with room for `room`

@@ -33,9 +33,7 @@ use std::os::unix::fs::MetadataExt;
 
 use serde::Deserialize;
 
-use super::catalog_schema::{
-    parse_plugins_catalog, PluginsCatalog,
-};
+use super::catalog_schema::{parse_plugins_catalog, PluginsCatalog};
 use uh_models::cache::PUBLIC_SCOPE;
 use uh_models::fetch::MCP_SERVICE_CATALOG_URL;
 

@@ -49,7 +49,7 @@ fn string_end(code: &str, at: usize) -> Option<usize> {
 /// `code`'s glyphs: its keywords in the cyan, its strings a step back, its
 /// comments faint. Their `src` counts from `src`.
 #[must_use]
-pub fn python(code: &str, src: u32) -> Vec<Glyph> {
+pub(crate) fn python(code: &str, src: u32) -> Vec<Glyph> {
     let keyword = Ink::of(ACCENT, 0.9);
     let string = Ink::of(INK, 0.6);
     let comment = Ink::faint().italic();
@@ -93,7 +93,7 @@ pub fn python(code: &str, src: u32) -> Vec<Glyph> {
 }
 
 /// What a cell does, in a few words.
-pub struct Summary {
+pub(crate) struct Summary {
     /// It runs a command: `target` is that command.
     pub shell: bool,
     pub target: String,
@@ -102,7 +102,7 @@ pub struct Summary {
 /// The command a cell runs (the first line of the first `bash("...")`), or
 /// its telling line: its first that is not an import or a comment.
 #[must_use]
-pub fn summary(code: &str) -> Summary {
+pub(crate) fn summary(code: &str) -> Summary {
     let bytes = code.as_bytes();
     let mut at = 0;
     while at < bytes.len() {

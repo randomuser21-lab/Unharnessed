@@ -7,11 +7,16 @@
 //!
 //! # Lossless round-trips
 //!
-//! Every wire struct carries a `#[serde(flatten)] rest: JsonMap` catch-all so
-//! fields the typed structs do not model yet are preserved on serialize. The
-//! round-trip contract used throughout the tests is: parse a JSON line into a
-//! typed value, serialize it back, and require the re-parsed JSON to equal the
-//! original parsed JSON.
+//! Entry and message types carry a `#[serde(flatten)] rest: JsonMap`
+//! catch-all, so fields the typed structs do not model yet are preserved on
+//! serialize. Nested payload structs (`Tool`, `Context`, `Model`, `Usage`,
+//! `GitContext`, `BashExecutionMessage`, `CompactionSummaryMessage`,
+//! `AssistantMessageDiagnostic`) have no catch-all: a field this version
+//! does not model inside one of them is dropped. The round-trip contract
+//! used throughout the tests is: parse a JSON line into a typed value,
+//! serialize it back, and require the re-parsed JSON to equal the original
+//! parsed JSON - value equality, not byte equality: key order is not
+//! preserved across a rewrite.
 
 pub mod ai;
 pub mod goal;
@@ -69,8 +74,8 @@ impl From<u64> for JsNumber {
 impl Serialize for JsNumber {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let v = self.0;
-        if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 {
-            // The guard proves the conversion exact: whole value, |v| < 2^53.
+        if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9.007_199_254_740_992e15 {
+            // The guard proves the conversion exact: whole value, |v| <= 2^53.
             #[allow(clippy::cast_possible_truncation)]
             let whole = v as i64;
             serializer.serialize_i64(whole)

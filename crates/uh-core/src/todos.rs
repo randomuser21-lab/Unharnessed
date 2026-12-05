@@ -396,7 +396,6 @@ pub fn persisted_todo_state(entry: &FileEntry) -> Option<TodoState> {
         .map(normalize_todo_state)
 }
 
-
 /// The `customType` of the next-turn row a resumed session receives when it
 /// revives a plan from `plan.md`.
 pub const TODO_RESTORED_CUSTOM_TYPE: &str = "thread_plan_restored";
@@ -460,7 +459,12 @@ pub fn parse_plan_md(text: &str) -> Option<TodoState> {
     for raw in text.lines() {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("## Phase ") {
-            phase = rest.trim().parse::<u32>().ok().filter(|p| *p >= 1).unwrap_or(1);
+            phase = rest
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|p| *p >= 1)
+                .unwrap_or(1);
             continue;
         }
         let Some(rest) = line.strip_prefix("- [") else {
@@ -504,10 +508,7 @@ pub fn parse_plan_md(text: &str) -> Option<TodoState> {
     if items.len() > MAX_TODO_ITEMS {
         return None;
     }
-    Some(normalize_todo_state(TodoState {
-        items,
-        next_id: 1,
-    }))
+    Some(normalize_todo_state(TodoState { items, next_id: 1 }))
 }
 
 /// Persist the plan mirror to `plan.md` in the session artifact directory.
@@ -643,7 +644,10 @@ pub fn restored_notice(state: &TodoState) -> Option<CustomMessage> {
     let gate_line = if state.items.is_empty() {
         String::new()
     } else if gate.open {
-        format!("\n\nPhase {} is complete; the plan may advance to the next phase.", gate.current_phase)
+        format!(
+            "\n\nPhase {} is complete; the plan may advance to the next phase.",
+            gate.current_phase
+        )
     } else {
         format!(
             "\n\nPhase {} is in progress; {} step(s) still block the gate: {}.",
@@ -674,7 +678,6 @@ pub fn restored_notice(state: &TodoState) -> Option<CustomMessage> {
         rest: serde_json::Map::default(),
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -766,7 +769,12 @@ mod tests {
         // Empty plan.
         assert_eq!(
             phase_gate(&TodoState::default()),
-            PhaseGate { current_phase: 0, blockers: vec![], open: true, next_phase: None }
+            PhaseGate {
+                current_phase: 0,
+                blockers: vec![],
+                open: true,
+                next_phase: None
+            }
         );
 
         // Single phase, all done: open, no next phase.
@@ -842,7 +850,9 @@ mod tests {
         let block = plan_block(Some(&one)).expect("block");
         assert!(block.starts_with(PLAN_BLOCK_HEADER));
         assert!(block.contains("- [ ] (1) step 1"));
-        assert!(compaction_instructions(&one).expect("instr").contains("- [ ] (1) step 1"));
+        assert!(compaction_instructions(&one)
+            .expect("instr")
+            .contains("- [ ] (1) step 1"));
         let notice = restored_notice(&one).expect("notice");
         assert_eq!(notice.custom_type, TODO_RESTORED_CUSTOM_TYPE);
     }

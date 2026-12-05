@@ -20,44 +20,11 @@ pub enum Signal {
     Kill,
 }
 
-/// Put the spawned child into its own process group so later group-scoped
-/// kills reach all of its descendants (TS: `detached: true` on POSIX).
-#[cfg(unix)]
-pub fn set_new_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-/// Windows: the libuv mapping of Node `detached: true` on win32 -
-/// `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`, plus `CREATE_NO_WINDOW`
-/// because every non-interactive spawn in the product is window-hidden
-/// (TS `spawnHidden`; console children of a windowless parent would flash
-/// a fresh console). Tree kills need none of it (`taskkill /T` walks the
-/// parent-child tree); the flags buy signal-group isolation and the
-/// detached-survives-parent behavior.
-#[cfg(windows)]
-pub fn set_new_process_group(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    /// `winbase.h`: new process group (no ctrl+c broadcast from the parent).
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    /// `winbase.h`: detached console, survives the parent's console close.
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    /// `winbase.h` `CREATE_NO_WINDOW` (TS `windowsHide`).
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn set_new_process_group(_command: &mut Command) {
-    // No detached-group mechanism on this platform; group-scoped kills are
-    // unavailable and callers fall back to single-pid kills.
-}
-
 /// Hide the console window of a non-interactive spawn (TS `windowsHide` /
 /// `spawnHidden`): the child gets no window instead of a fresh console.
-/// Only one of [`set_new_process_group`] and [`set_no_window`] may be
-/// applied to a command - creation flags replace each other, and the
-/// detached variant already includes the hidden window.
+/// Creation flags replace each other, so a window-hidden spawn needs only
+/// this pair: the detached-group variant that would also hide the window
+/// is not part of this wall.
 #[cfg(windows)]
 pub fn set_no_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -127,8 +94,8 @@ pub fn kill_process_group_or_pid(pid: i32) -> bool {
 /// Windows: `taskkill /F /T /PID <pid>` from the absolute System32 path -
 /// the hardened TS tree-kill (`killOrphanProcess`; a bare `taskkill` name
 /// could resolve a planted CWD executable). The tree is walked via the
-/// parent-child relationship, so the detached-group flags of
-/// [`set_new_process_group`] are irrelevant here. True only when taskkill
+/// parent-child relationship, so process-group flags are irrelevant here.
+/// True only when taskkill
 /// exited 0, the same proof TS's `result.status === 0` requires.
 #[cfg(windows)]
 pub fn kill_process_group_or_pid(pid: i32) -> bool {

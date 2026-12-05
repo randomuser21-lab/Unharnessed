@@ -282,10 +282,7 @@ pub fn event_stream() -> (
             tx,
             shared: shared.clone(),
         },
-        AssistantMessageEventStream {
-            rx,
-            shared,
-        },
+        AssistantMessageEventStream { rx, shared },
     )
 }
 

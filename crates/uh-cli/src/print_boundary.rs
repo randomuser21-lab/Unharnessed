@@ -54,7 +54,11 @@ use uh_types::session::AgentMessage as SessionAgentMessage;
 // through the type at pub(super).
 mod events;
 
-use events::{compaction_end_success_event, compaction_start_event};
+use crate::print_goal::EventSink;
+use crate::timed::timed_run;
+pub(crate) use events::{
+    compaction_end_success_event, compaction_end_unsuccessful_event, compaction_start_event,
+};
 
 // The divider logic (the TS `_checkCompaction` arms: the overflow
 // compact-and-retry machine with its three state enums, and the
@@ -67,10 +71,6 @@ use compaction_arms::{OverflowBoundary, OverflowOutcome, OverflowRecovery};
 
 #[cfg(test)]
 use compaction_arms::OVERFLOW_RECOVERY_FAILED_MESSAGE;
-
-/// Where the boundary's json events go: stdout in the product, a captured
-/// buffer in tests.
-type EventSink = std::sync::Arc<dyn Fn(&serde_json::Value) + Send + Sync>;
 
 /// What the settled boundary's provider retry needs from the run.
 pub(crate) struct PrintRetry {
@@ -158,31 +158,11 @@ impl TurnBoundary {
         model: &Model,
         api_key: Option<String>,
     ) -> Result<(), String> {
-        let started = std::time::Instant::now();
-        tracing::info!(
-            target: "harness.cli",
-            event = "run_start",
-            mode = "pre_turn_boundary",
-        );
-        let outcome = self.run_pre_turn_inner(engine, model, api_key).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match &outcome {
-            Ok(()) => tracing::info!(
-                target: "harness.cli",
-                event = "run_end",
-                mode = "pre_turn_boundary",
-                duration_ms,
-                exit_code = 0,
-            ),
-            Err(error) => tracing::error!(
-                target: "harness.cli",
-                event = "run_error",
-                mode = "pre_turn_boundary",
-                duration_ms,
-                error = %error,
-            ),
-        }
-        outcome
+        timed_run(
+            "pre_turn_boundary",
+            self.run_pre_turn_inner(engine, model, api_key),
+        )
+        .await
     }
 
     async fn run_pre_turn_inner(
@@ -213,31 +193,11 @@ impl TurnBoundary {
         model: &Model,
         api_key: Option<String>,
     ) -> Result<(), String> {
-        let started = std::time::Instant::now();
-        tracing::info!(
-            target: "harness.cli",
-            event = "run_start",
-            mode = "settled_turn_boundary",
-        );
-        let outcome = self.run_at_settled_turn_inner(engine, model, api_key).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match &outcome {
-            Ok(()) => tracing::info!(
-                target: "harness.cli",
-                event = "run_end",
-                mode = "settled_turn_boundary",
-                duration_ms,
-                exit_code = 0,
-            ),
-            Err(error) => tracing::error!(
-                target: "harness.cli",
-                event = "run_error",
-                mode = "settled_turn_boundary",
-                duration_ms,
-                error = %error,
-            ),
-        }
-        outcome
+        timed_run(
+            "settled_turn_boundary",
+            self.run_at_settled_turn_inner(engine, model, api_key),
+        )
+        .await
     }
 
     async fn run_at_settled_turn_inner(
@@ -302,20 +262,8 @@ impl TurnBoundary {
         let Some(retry) = &self.retry else {
             return Ok(());
         };
-        let failed = engine
-            .session
-            .agent()
-            .state()
+        let failed = crate::headless_autonomous::latest_assistant_row(engine)
             .await
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::Assistant(
-                    assistant,
-                )) => Some(assistant.clone()),
-                _ => None,
-            })
             .filter(|assistant| assistant.stop_reason == uh_agent::types::StopReason::Error);
         let Some(failed) = failed else {
             return Ok(());

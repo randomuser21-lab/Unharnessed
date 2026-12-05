@@ -88,6 +88,9 @@ pub struct AgentStateSnapshot {
 #[derive(Default)]
 pub struct AgentInitialState {
     pub system_prompt: Option<String>,
+    /// The session model. `None` falls back to [`Model::unknown`], which is
+    /// not routable: a host that omits it gets a first-turn failure instead
+    /// of a working default.
     pub model: Option<Model>,
     pub thinking_level: Option<ThinkingLevel>,
     pub tools: Option<Vec<Arc<dyn AgentTool>>>,
@@ -191,26 +194,12 @@ impl PendingMessageQueue {
     fn clear(&mut self) {
         self.batches.clear();
     }
-
-    #[cfg(test)]
-    fn remove_where(&mut self, predicate: &dyn Fn(&AgentMessage) -> bool) -> Vec<AgentMessage> {
-        let mut removed: Vec<AgentMessage> = Vec::new();
-        let mut retained: Vec<Vec<AgentMessage>> = Vec::new();
-        for batch in self.batches.drain(..) {
-            if batch.iter().any(predicate) {
-                removed.extend(batch);
-            } else {
-                retained.push(batch);
-            }
-        }
-        self.batches = retained;
-        removed
-    }
 }
 
 /// One or a batch of messages queued through `steer`/`followUp`.
-// The `Single` variant mirrors the TS union member shape; boxing both arms
-// would complicate every call site for no memory benefit in queue paths.
+// The `Single` variant mirrors the TS union member shape; the queue paths
+// only build and drain batches, so boxing both arms would add an allocation
+// the queue never needs.
 #[allow(clippy::large_enum_variant)]
 pub enum AgentMessageBatch {
     Single(AgentMessage),
@@ -882,11 +871,6 @@ impl Agent {
         (shared.state.model.clone(), shared.state.thinking_level)
     }
 
-    /// Terminal error message, without cloning the transcript.
-    pub async fn error_message(&self) -> Option<String> {
-        self.inner.shared.lock().await.state.error_message.clone()
-    }
-
     /// Set the system prompt used for future turns.
     pub async fn set_system_prompt(&self, system_prompt: impl Into<String>) {
         self.inner.shared.lock().await.state.system_prompt = system_prompt.into();
@@ -1066,7 +1050,7 @@ impl Agent {
     ///
     /// Panics if the `follow_up_queue` mutex is poisoned (another thread
     /// panicked while holding it).
-    pub fn clear_follow_up_queue(&self) {
+    fn clear_follow_up_queue(&self) {
         self.inner.follow_up_queue.lock().unwrap().clear();
     }
 
@@ -1306,16 +1290,6 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert!(queue.has_items());
         assert_eq!(queue.drain().len(), 2);
-    }
-
-    #[test]
-    fn remove_where_drops_matching_batches() {
-        let mut queue = PendingMessageQueue::new(QueueMode::OneAtATime);
-        queue.enqueue(AgentMessageBatch::Single(AgentMessage::user("drop-me")));
-        queue.enqueue(AgentMessageBatch::Single(AgentMessage::user("keep-me")));
-        let removed = queue.remove_where(&|m| matches!(m, AgentMessage::Standard(crate::types::Message::User(u)) if matches!(&u.content, crate::types::UserContent::Text(t) if t.contains("drop"))));
-        assert_eq!(removed.len(), 1);
-        assert!(queue.has_items());
     }
 
     // The per-run model override (TS `Agent.modelOverride`): the stream's

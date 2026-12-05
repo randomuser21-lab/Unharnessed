@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 WORK = OUT / "work"
@@ -52,14 +53,17 @@ def run_print(name, responses, cwd=WORK, env=None):
     """Run -p on a faux script; return (exit code, seconds, json events)."""
     script = json.dumps({"responses": responses})
     argv = ["--mode", "json", "--no-session", "go"]
-    with open(OUT / f"{name}.out", "w") as out:
+    err_path = OUT / f"{name}.err"
+    with open(OUT / f"{name}.out", "w") as out, open(err_path, "w") as err:
         out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' unharnessed {' '.join(argv)}\n")
         out.flush()
         start = time.time()
-        code = subprocess.run([BIN, *argv], cwd=cwd, stdout=out, stderr=subprocess.DEVNULL,
+        code = subprocess.run([BIN, *argv], cwd=cwd, stdout=out, stderr=err,
                               env=env or dict(ENV, UNHARNESSED_FAUX_SCRIPT=script),
                               timeout=600).returncode
     seconds = time.time() - start
+    if code != 0:
+        print(f"# {name}: exit {code}\n{err_path.read_text()}", flush=True)
     lines = (OUT / f"{name}.out").read_text().splitlines()[1:]
     return code, seconds, [json.loads(line) for line in lines if line.startswith("{")]
 
@@ -71,9 +75,10 @@ def launch(name, responses, cwd, env):
     out = open(OUT / f"{name}.out", "w")
     out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' unharnessed {' '.join(argv)}\n")
     out.flush()
-    proc = subprocess.Popen([BIN, *argv], cwd=cwd, stdout=out, stderr=subprocess.DEVNULL,
+    err = open(OUT / f"{name}.err", "w")
+    proc = subprocess.Popen([BIN, *argv], cwd=cwd, stdout=out, stderr=err,
                             env=dict(ENV, UNHARNESSED_FAUX_SCRIPT=script))
-    proc._out = out
+    proc.logs = (out, err)
     return proc
 
 
@@ -125,11 +130,7 @@ def call_order(events):
     return []
 
 
-CASES = {
-    "warmup": lambda: None,
-    "batch": lambda: None,
-    "shared-dir": lambda: None,
-}
+CASES = ("warmup", "batch", "shared-dir")
 
 selected = sys.argv[2:] or list(CASES)
 
@@ -185,8 +186,11 @@ if "shared-dir" in selected:
     proc_b = launch("shared-b", responses_b, WORK, ENV)
     code_a = proc_a.wait(timeout=600)
     code_b = proc_b.wait(timeout=600)
-    proc_a._out.close()
-    proc_b._out.close()
+    for name, proc, code in (("shared-a", proc_a, code_a), ("shared-b", proc_b, code_b)):
+        proc.logs[0].close()
+        proc.logs[1].close()
+        if code:
+            print(f"# {name}: exit {code}\n{(OUT / f'{name}.err').read_text()}", flush=True)
     total_calls = len(ids_a) + len(ids_b)
     lines = read_log()
     check("shared-dir: both runs succeeded", code_a == 0 and code_b == 0,

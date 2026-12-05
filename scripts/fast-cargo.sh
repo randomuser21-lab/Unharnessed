@@ -20,9 +20,6 @@ case "$MODE" in
   test)
     exec cargo nextest run "$@"
     ;;
-  test-unit)
-    exec cargo nextest run "$@"
-    ;;
   build-dev)
     exec cargo build -p uh-cli "$@"
     ;;

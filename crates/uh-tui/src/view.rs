@@ -15,8 +15,11 @@
 //! function of the conversation, what the user set on the screen, and the
 //! clocks.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use unicode_width::UnicodeWidthStr;
 
 use crate::canvas::Canvas;
 use crate::cell::{python, summary};
@@ -38,13 +41,13 @@ use crate::motion::{
 use crate::past::Past;
 use crate::pick::{self, Entry, Pick};
 use crate::slash::{self, Slash};
-use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
+use crate::text::{fit, glyphs, one_line, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{sunk, Rgb, ACCENT, BG, INK, MUTED, PYTHON_BLUE, RAISED, RAISED_2};
 
 /// The page's margin, left and right.
-pub const MARGIN: u16 = 2;
+pub(crate) const MARGIN: u16 = 2;
 /// The conversation's first row on the screen, under the wordmark's.
-pub const TOP: u16 = 2;
+pub(crate) const TOP: u16 = 2;
 /// The narrowest screen that shows the kernel's panel beside the conversation.
 const PANEL_FROM: u16 = 100;
 /// How wide the kernel's panel is once closed: a rail at the screen's
@@ -78,12 +81,12 @@ const END: &str = "×";
 const IMAGE: &str = "▣";
 const EDIT: &str = "✎";
 /// How long a word about the images stays on the message box, in seconds.
-pub const SAID: f64 = 6.0;
+pub(crate) const SAID: f64 = 6.0;
 /// How much of its ink the conversation keeps from the message being
 /// changed on: sending it takes that away.
-pub const LEAVES: f32 = 0.35;
+pub(crate) const LEAVES: f32 = 0.35;
 /// The most files the `@` menu shows at once.
-pub const MENU_ROWS: usize = 8;
+pub(crate) const MENU_ROWS: usize = 8;
 /// The widest the `@` menu runs, and the narrowest.
 const MENU_MAX: usize = 76;
 const MENU_MIN: usize = 34;
@@ -102,7 +105,7 @@ const RESUME: &str = "▶ Resume";
 
 /// The files offered for the `@` word being written in the message box.
 #[derive(Clone)]
-pub struct Menu {
+pub(crate) struct Menu {
     pub word: Word,
     /// The files that match what is typed of it, best first.
     pub found: Vec<String>,
@@ -113,7 +116,7 @@ pub struct Menu {
 
 /// What the message box holds to be changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edited {
+pub(crate) enum Edited {
     /// The message turn `turn` starts with.
     Turn(usize),
     /// A message that waits, by its number.
@@ -123,7 +126,7 @@ pub enum Edited {
 /// A message being changed in the message box: one sent before, or one
 /// that waits.
 #[derive(Clone)]
-pub struct Editing {
+pub(crate) struct Editing {
     pub of: Edited,
     /// What was in the message box before, which comes back after.
     pub saved: Message,
@@ -132,7 +135,7 @@ pub struct Editing {
 impl Editing {
     /// The turn whose message it is, when it is one sent before.
     #[must_use]
-    pub fn turn(&self) -> Option<usize> {
+    pub(crate) fn turn(&self) -> Option<usize> {
         match self.of {
             Edited::Turn(turn) => Some(turn),
             Edited::Waiting(_) => None,
@@ -142,7 +145,7 @@ impl Editing {
 
 /// The messages that wait, on top of the message box.
 #[derive(Clone, Copy)]
-pub struct Queue {
+pub(crate) struct Queue {
     /// How many were ever put in line: the last one's number.
     pub given: u64,
     /// Folded to their head; when they last opened or closed.
@@ -165,7 +168,7 @@ impl Default for Queue {
 
 /// A message written while the agent works: it waits its turn.
 #[derive(Clone, Debug)]
-pub struct Waiting {
+pub(crate) struct Waiting {
     /// Its number, which a click names it by.
     pub id: u64,
     pub message: Message,
@@ -177,7 +180,7 @@ pub struct Waiting {
 
 /// What the user set on the screen.
 #[derive(Clone)]
-pub struct Ui {
+pub(crate) struct Ui {
     /// The messages written while the agent works, in the order they go,
     /// and how they show.
     pub waiting: Vec<Waiting>,
@@ -205,9 +208,8 @@ pub struct Ui {
     pub menu: Option<Menu>,
     pub shut: Option<String>,
     /// What a `/` at the start of the message offers: the agent's
-    /// commands, prompts and skills, then the screen's own; `None` where
-    /// a `/` opens nothing. The menu of them, while the message opens it.
-    pub commands: Option<Arc<Vec<slash::Command>>>,
+    /// commands, prompts and skills, then the screen's own.
+    pub commands: Arc<Vec<slash::Command>>,
     pub slash: Option<Slash>,
     /// What is open: the cells with their code and output, the reasoning.
     pub folds: Folds,
@@ -240,8 +242,6 @@ pub struct Ui {
     pub live: bool,
     /// What the pointer is on, of what a click acts on.
     pub over: Option<Spot>,
-    /// A note at the top right.
-    pub note: String,
     /// The screen's own clock, in seconds: what the user moves follows it.
     pub wall: f64,
     /// The time it is, in seconds since 1970: a saved conversation's age counts from it.
@@ -263,7 +263,7 @@ impl Default for Ui {
             listed: 0,
             menu: None,
             shut: None,
-            commands: None,
+            commands: Arc::default(),
             slash: None,
             folds: Folds::default(),
             draft: Draft::default(),
@@ -278,7 +278,6 @@ impl Default for Ui {
             slid: None,
             live: false,
             over: None,
-            note: String::new(),
             wall: 0.0,
             clock: 0,
         }
@@ -287,13 +286,13 @@ impl Default for Ui {
 
 impl Ui {
     /// `message` waits its turn, last in line.
-    pub fn wait(&mut self, message: Message) {
+    pub(crate) fn wait(&mut self, message: Message) {
         let waiting = self.waiting_of(message);
         self.waiting.push(waiting);
     }
 
     /// `messages` wait, first in line, in their order.
-    pub fn wait_first(&mut self, messages: Vec<Message>) {
+    pub(crate) fn wait_first(&mut self, messages: Vec<Message>) {
         let first: Vec<Waiting> = (messages.into_iter())
             .map(|message| self.waiting_of(message))
             .collect();
@@ -311,14 +310,14 @@ impl Ui {
     }
 
     /// The messages that wait open on top of the message box, or fold to their head.
-    pub fn toggle_queue(&mut self) {
+    pub(crate) fn toggle_queue(&mut self) {
         self.queue.shut = !self.queue.shut;
         self.queue.at = self.wall;
     }
 }
 
 /// A row a click acts on: cells `from..to` of row `y` head `fold`.
-pub struct Hit {
+pub(crate) struct Hit {
     y: u16,
     from: u16,
     to: u16,
@@ -326,7 +325,7 @@ pub struct Hit {
 }
 
 /// Cells `from..to` of row `y`: a click there lands on `spot`.
-pub struct Area {
+pub(crate) struct Area {
     pub y: u16,
     pub from: u16,
     pub to: u16,
@@ -335,7 +334,7 @@ pub struct Area {
 
 /// What was drawn, for what the user does next on it.
 #[derive(Default)]
-pub struct Screen {
+pub(crate) struct Screen {
     /// How many rows the conversation can scroll, its first row in view,
     /// and how many rows it has.
     pub most: usize,
@@ -360,7 +359,7 @@ pub struct Screen {
 impl Screen {
     /// A screen that is no conversation: its rows scroll, and a click acts on `spots`.
     #[must_use]
-    pub fn page(most: usize, first: usize, spots: Vec<Area>) -> Screen {
+    pub(crate) fn page(most: usize, first: usize, spots: Vec<Area>) -> Screen {
         Screen {
             most,
             first,
@@ -371,7 +370,7 @@ impl Screen {
 
     /// What a click at cell `x` of row `y` lands on, other than a fold.
     #[must_use]
-    pub fn spot_at(&self, x: u16, y: u16) -> Option<&Spot> {
+    pub(crate) fn spot_at(&self, x: u16, y: u16) -> Option<&Spot> {
         self.spots
             .iter()
             .find(|area| area.y == y && (area.from..area.to).contains(&x))
@@ -380,7 +379,7 @@ impl Screen {
 
     /// The fold whose line is at cell `x` of row `y`.
     #[must_use]
-    pub fn fold_at(&self, x: u16, y: u16) -> Option<Fold> {
+    pub(crate) fn fold_at(&self, x: u16, y: u16) -> Option<Fold> {
         self.hits
             .iter()
             .find(|hit| hit.y == y && (hit.from..hit.to).contains(&x))
@@ -390,7 +389,7 @@ impl Screen {
     /// The row of the message box a click at cell `x` of row `y` lands on,
     /// and its cell there; a click beside a row lands on its nearest end.
     #[must_use]
-    pub fn field_at(&self, x: u16, y: u16) -> Option<(usize, usize)> {
+    pub(crate) fn field_at(&self, x: u16, y: u16) -> Option<(usize, usize)> {
         let (left, top, wide, rows) = self.field?;
         let inside = (top..top + rows).contains(&y)
             && (left.saturating_sub(2)..left + wide + 2).contains(&x);
@@ -399,7 +398,7 @@ impl Screen {
 
     /// The mark that stops the agent is at cell `x` of row `y`, or beside it.
     #[must_use]
-    pub fn stop_at(&self, x: u16, y: u16) -> bool {
+    pub(crate) fn stop_at(&self, x: u16, y: u16) -> bool {
         self.stop
             .is_some_and(|(row, cell)| y == row && x.abs_diff(cell) <= 1)
     }
@@ -407,7 +406,7 @@ impl Screen {
 
 /// Draws the screen. `kept` holds what the frame before it laid out and
 /// that has not moved since.
-pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept) -> Screen {
+pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept) -> Screen {
     let (w, h) = (canvas.width, canvas.height);
     if w < 44 || h < 12 {
         let note = fit(
@@ -447,7 +446,8 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept
     for row in &mut laid.rows {
         marked(row, &found);
     }
-    let goal_rows = tops(chat, ui, roomy);
+    let noted = noted(chat, ui);
+    let goal_rows = tops(chat, ui, roomy, noted.as_ref());
     let box_rows = cells(laid.rows.len().max(1)) + if roomy { 4 } else { 3 } + goal_rows;
     // On top of it all, the messages that wait: in what the screen has
     // left once the conversation has a few rows.
@@ -476,7 +476,15 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept
         spots.extend(picks);
     }
     let area = (MARGIN, composer, column, box_rows);
-    let (stop, links) = self::composer(canvas, chat, &laid, area, ui, (&tray, goal_rows, now));
+    let (stop, links) = self::composer(
+        canvas,
+        chat,
+        &laid,
+        area,
+        ui,
+        noted.as_ref(),
+        (&tray, goal_rows, now),
+    );
     spots.extend(links);
     let field = (!ui.draft.is_empty()).then(|| {
         let wide = column.saturating_sub(4);
@@ -512,12 +520,12 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept
 /// message being changed, the images, what is said of them; and a row
 /// before the message where there is room (`roomy`). Answers how many
 /// rows they take.
-fn tops(chat: &Chat, ui: &Ui, roomy: bool) -> u16 {
+fn tops(chat: &Chat, ui: &Ui, roomy: bool, noted: Option<&(String, bool)>) -> u16 {
     let tops = [
         chat.goal.is_some(),
         ui.editing.is_some(),
         !ui.images.is_empty(),
-        noted(chat, ui).is_some(),
+        noted.is_some(),
     ];
     match cells(tops.into_iter().filter(|top| *top).count()) {
         0 => 0,
@@ -578,9 +586,7 @@ fn conversation(
             (None, Some(index)) if seen => kept.lines(
                 index,
                 key(&chat.turns[index], index, ui, usize::from(text)),
-                |pages| {
-                    turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages)
-                },
+                |pages| turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages),
             ),
             (None, Some(index)) => {
                 kept.rest(index);
@@ -619,12 +625,10 @@ fn conversation(
 /// the paths it names; empty when there is no text to look through.
 fn found(text: &str, files: Option<&Paths>) -> Vec<(usize, usize)> {
     match files {
-        Some(files) if text.contains('@') => {
-            mentions(text, |path| files.knows(path))
-                .into_iter()
-                .map(|mention| (mention.start, mention.end))
-                .collect()
-        }
+        Some(files) if text.contains('@') => mentions(text, |path| files.knows(path))
+            .into_iter()
+            .map(|mention| (mention.start, mention.end))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -634,12 +638,14 @@ fn found(text: &str, files: Option<&Paths>) -> Vec<(usize, usize)> {
 /// spans `mentions` gave for that text, found once for every row drawn from
 /// it rather than once a row.
 fn marked(glyphs: &mut [Glyph], found: &[(usize, usize)]) {
+    // `found` is in the text's order: one cursor walks both.
+    let mut at = 0;
     for glyph in glyphs {
-        let at = glyph.src as usize;
-        if found
-            .iter()
-            .any(|(start, end)| (*start..*end).contains(&at))
-        {
+        let src = glyph.src as usize;
+        while at < found.len() && found[at].1 <= src {
+            at += 1;
+        }
+        if at < found.len() && found[at].0 <= src {
             glyph.ink = glyph.ink.on(ACCENT, 0.16);
         }
     }
@@ -671,7 +677,12 @@ fn menu(
         ])
     };
     let widest = (menu.found.iter())
-        .map(|path| width(&row(path, false)))
+        .map(|path| {
+            let name = name_of(path);
+            UnicodeWidthStr::width(name)
+                + 2
+                + UnicodeWidthStr::width(&path[..path.len() - name.len()])
+        })
         .max()
         .unwrap_or(0);
     let most = usize::from(area.3).min(MENU_MAX);
@@ -717,11 +728,7 @@ fn header(canvas: &mut Canvas, ui: &Ui, links: bool) -> Vec<Area> {
     let mut mark = glyphs("U", Ink::accent().bold(), 0);
     mark.extend(glyphs("nharnessed", Ink::text().bold(), 0));
     canvas.put(MARGIN, 0, canvas.width, &mark, 1.0);
-    let room = usize::from(canvas.width.saturating_sub(MARGIN * 2 + 14));
     if !(links && ui.live) {
-        let note = fit(glyphs(&ui.note, Ink::faint(), 0), room);
-        let x = canvas.width.saturating_sub(MARGIN + cells(width(&note)));
-        canvas.put(x, 0, canvas.width, &note, 1.0);
         return Vec::new();
     }
     let mut areas = Vec::new();
@@ -755,6 +762,7 @@ fn composer(
     laid: &Laid,
     area: (u16, u16, u16, u16),
     ui: &Ui,
+    noted: Option<&(String, bool)>,
     (tray, goal_rows, now): (&Tray, u16, f64),
 ) -> (Option<(u16, u16)>, Vec<Area>) {
     let (x, y, w, rows) = area;
@@ -813,7 +821,7 @@ fn composer(
         }));
         top += 1;
     }
-    if let Some((said, refused)) = noted(chat, ui) {
+    if let Some((said, refused)) = noted.map(|(said, refused)| (said, *refused)) {
         let ink = if refused { Ink::danger() } else { Ink::muted() };
         canvas.put(x + 2, top, x + w, &fit(glyphs(&said, ink, 0), room), 1.0);
     }
@@ -828,11 +836,12 @@ fn composer(
         canvas.put(x + 2, y + 1, x + w, &fit(ask, room), 1.0);
     } else {
         for (at, row) in laid.rows.iter().enumerate() {
-            let mut row = row.clone();
             if at == laid.caret.0 && writes {
-                row = with_caret(row, laid.caret.1, caret);
+                let row = with_caret(row.clone(), laid.caret.1, caret);
+                canvas.put(x + 2, y + 1 + cells(at), x + w, &row, 1.0);
+            } else {
+                canvas.put(x + 2, y + 1 + cells(at), x + w, row, 1.0);
             }
-            canvas.put(x + 2, y + 1 + cells(at), x + w, &row, 1.0);
         }
     }
     let (bar, links) = bar(chat, room, ui, now);
@@ -856,6 +865,17 @@ fn composer(
         });
     }
     (mark(STOP).map(|stop| (row, stop)), spots)
+}
+
+/// `left` at the row's start and `end` at its last cell, a gap between them:
+/// answers the row, and the cell `end` starts at.
+fn row_ending(left: Vec<Glyph>, end: Vec<Glyph>, room: usize) -> (Vec<Glyph>, usize) {
+    let at = room.saturating_sub(1);
+    let gap = at.saturating_sub(width(&left));
+    let mut row = left;
+    row.extend(glyphs(&" ".repeat(gap), Ink::faint(), 0));
+    row.extend(end);
+    (row, at)
 }
 
 /// The goal on top of the message box, `room` cells wide: its mark, where
@@ -885,12 +905,7 @@ fn goal_row(goal: &Goal, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, usize) 
     // Two cells stay between what it says and what ends it.
     let says = room.saturating_sub(width(&head) + 3);
     let left = joined([head, fit(glyphs(goal.says(), Ink::muted(), 0), says)]);
-    let at = room.saturating_sub(1);
-    let gap = at.saturating_sub(width(&left));
-    (
-        joined([left, glyphs(&" ".repeat(gap), Ink::faint(), 0), end]),
-        at,
-    )
+    row_ending(left, end, room)
 }
 
 /// What says, on top of the message box, that the message in it takes
@@ -910,12 +925,7 @@ fn editing_row(room: usize, ui: &Ui) -> (Vec<Glyph>, usize) {
     let over = ui.over == Some(Spot::Keep);
     let end = glyphs(END, if over { Ink::text() } else { Ink::faint() }, 0);
     let left = fit(left, room.saturating_sub(3));
-    let at = room.saturating_sub(1);
-    let gap = at.saturating_sub(width(&left));
-    (
-        joined([left, glyphs(&" ".repeat(gap), Ink::faint(), 0), end]),
-        at,
-    )
+    row_ending(left, end, room)
 }
 
 /// The messages that wait, as they stand on top of the message box: its
@@ -932,8 +942,7 @@ struct Tray {
 /// the pointer (three buttons of three cells), or what is happening to it.
 const QUEUE_END: usize = 9;
 
-/// The messages that wait for the agent (`Composer.tsx`'s queue), `room`
-/// cells wide and in `most` rows at the most: a head that says how many,
+/// The messages that wait for the agent, `room` cells wide and in `most` rows at the most: a head that says how many,
 /// a click on which folds them to it or opens them again; then a row
 /// each, in the order they go. First the ones sent into the running turn
 /// that it has not taken yet, a cyan dot breathing beside each; then the
@@ -1113,16 +1122,12 @@ fn waiting_row(
 
 /// What a message that waits says on its row: its words on one line, or
 /// how many images it carries when it is nothing but them.
-fn gist(message: &Message) -> String {
-    let words = message
-        .text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+fn gist(message: &Message) -> Cow<'_, str> {
+    let words = one_line(&message.text);
     match message.images.len() {
-        _ if !words.is_empty() => words,
-        1 => "1 image".to_string(),
-        count => format!("{count} images"),
+        _ if !words.is_empty() => Cow::Owned(words),
+        1 => Cow::Borrowed("1 image"),
+        count => Cow::Owned(format!("{count} images")),
     }
 }
 
@@ -1203,14 +1208,14 @@ fn images_row(room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
 
 /// The caret's ink on a surface of colour `surface`: the cell turned over.
 #[must_use]
-pub fn caret(surface: Rgb) -> Ink {
+pub(crate) fn caret(surface: Rgb) -> Ink {
     Ink::of(surface, 1.0).on(INK, 0.82)
 }
 
 /// `row` with the caret at its cell `at`: the cell it stands before, in
 /// the caret's ink; at the row's end, an empty one.
 #[must_use]
-pub fn with_caret(mut row: Vec<Glyph>, at: usize, caret: Ink) -> Vec<Glyph> {
+pub(crate) fn with_caret(mut row: Vec<Glyph>, at: usize, caret: Ink) -> Vec<Glyph> {
     let mut cell = 0;
     let under = row.iter_mut().find(|glyph| {
         let here = cell == at;
@@ -1230,7 +1235,7 @@ const CONNECT: &str = "Connect a provider";
 
 /// A reasoning effort's name.
 #[must_use]
-pub fn effort_name(level: &str) -> String {
+pub(crate) fn effort_name(level: &str) -> String {
     match level {
         "off" => "Off".to_string(),
         "minimal" => "Minimal".to_string(),
@@ -1311,6 +1316,7 @@ fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, 
     } else {
         joined([model.clone(), space(3), effort])
     };
+    let both_w = width(&both);
     // Until a reply measures the context, there is nothing to say of it.
     let (mut numbers, mut word) = (Vec::new(), Vec::new());
     if let Some((usage, tokens)) = chat.usage.and_then(|usage| Some((usage, usage.tokens?))) {
@@ -1358,9 +1364,13 @@ fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, 
     // joins. The stop mark stands before the numbers, so they stay where they
     // are when it comes and goes.
     let candidates = [
-        (width(&both), pair(stop_w, stop_e, num_w + word_w, num_e && word_e), 0u8),
-        (width(&both), pair(stop_w, stop_e, num_w, num_e), 1),
-        (width(&both), stop_w, 2),
+        (
+            both_w,
+            pair(stop_w, stop_e, num_w + word_w, num_e && word_e),
+            0u8,
+        ),
+        (both_w, pair(stop_w, stop_e, num_w, num_e), 1),
+        (both_w, stop_w, 2),
         (width(&model), stop_w, 3),
     ];
     let (left, right) = match candidates
@@ -1521,7 +1531,7 @@ const CALM: f64 = 2.0;
 /// how many rows it takes, and the rows themselves while they are in view.
 /// A long conversation is then laid out once, not at every frame.
 #[derive(Default)]
-pub struct Kept {
+pub(crate) struct Kept {
     turns: HashMap<usize, KeptTurn>,
     /// What the rows were drawn with, beside each turn's own: the list of
     /// the folder's files (a mention is marked by it), whether a message
@@ -2077,7 +2087,7 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
 
 /// `glyphs` landing, `since` seconds after they started to: each comes in
 /// blue, a little after the one before it, then turns to its own colour.
-pub fn landed(glyphs: &mut [Glyph], since: f64) {
+pub(crate) fn landed(glyphs: &mut [Glyph], since: f64) {
     let of = glyphs.len();
     for (at, glyph) in glyphs.iter_mut().enumerate() {
         let (inn, blue) = landing(since, at, of);
@@ -2234,7 +2244,10 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
         joined([lead(mark(cell.is_some(), shell, failed)), verb])
     };
     let opens = cell.is_some();
-    let target = cell.map_or_else(|| title.clone(), |cell| cell.target);
+    let target = cell.map_or_else(
+        || Cow::Borrowed(title.as_str()),
+        |cell| Cow::Owned(cell.target),
+    );
     let meta = match error {
         Some(error) if failed => joined([
             glyphs(" · ", Ink::faint(), 0),

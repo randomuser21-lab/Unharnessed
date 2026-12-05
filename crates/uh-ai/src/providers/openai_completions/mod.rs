@@ -8,15 +8,16 @@
 //! (provider/baseUrl heuristics plus explicit `model.compat`) and reasoning
 //! effort mapping live here.
 
+use std::sync::LazyLock;
+
 use serde_json::{json, Map, Value};
 
 use crate::env_api_keys::get_env_api_key;
-use crate::event_stream::{
-    create_assistant_message_event_stream, AssistantMessageEvent, AssistantMessageEventStream,
-};
+use crate::event_stream::{create_assistant_message_event_stream, AssistantMessageEventStream};
 use crate::models::clamp_thinking_level;
 use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
+use crate::types::AssistantMessageEvent;
 use crate::types::{
     AssistantContent, AssistantMessage, CacheRetention, Context, Model, ModelExt,
     ModelThinkingLevel, SimpleStreamOptions, StopReason, StreamOptions, Usage, UsageCost,
@@ -28,17 +29,16 @@ mod params;
 mod service_tier;
 mod stream;
 
-pub use stream::stream_openai_completions;
+pub(crate) use stream::stream_openai_completions;
 
 const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 
 const REASONING_DETAILS_SIGNATURE_TYPE: &str = "openai-completions.reasoning_details.v1";
 pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
 
-
 /// Provider-native options (`OpenAICompletionsOptions` in the TS reference).
 #[derive(Clone, Default)]
-pub struct OpenAICompletionsOptions {
+pub(crate) struct OpenAICompletionsOptions {
     pub base: StreamOptions,
     pub reasoning_effort: Option<ModelThinkingLevel>,
     /// Explicit reasoning toggle. `None` preserves the provider/model default.
@@ -46,7 +46,7 @@ pub struct OpenAICompletionsOptions {
 }
 
 impl OpenAICompletionsOptions {
-    pub fn from_base(base: StreamOptions) -> Self {
+    pub(crate) fn from_base(base: StreamOptions) -> Self {
         Self {
             base,
             reasoning_effort: None,
@@ -76,7 +76,7 @@ impl OpenAICompatCacheControl {
 // A flat capability-flag contract mirroring the upstream compat table; reshaping is an API change.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedCompat {
+pub(crate) struct ResolvedCompat {
     pub supports_store: bool,
     pub supports_developer_role: bool,
     pub supports_reasoning_effort: bool,
@@ -162,7 +162,7 @@ fn detect_compat(model: &Model) -> ResolvedCompat {
 
 /// Resolve compat for a model: explicit `model.compat` fields override the
 /// detected defaults.
-pub fn get_compat(model: &Model) -> ResolvedCompat {
+pub(crate) fn get_compat(model: &Model) -> ResolvedCompat {
     let detected = detect_compat(model);
     let Some(compat) = model.compat_kind() else {
         return detected;
@@ -220,14 +220,18 @@ pub fn get_compat(model: &Model) -> ResolvedCompat {
     }
 }
 
-pub fn resolve_cache_retention(cache_retention: Option<CacheRetention>) -> CacheRetention {
-    if let Some(retention) = cache_retention {
-        return retention;
-    }
-    if std::env::var("UNHARNESSED_CACHE_RETENTION").as_deref() == Ok("long") {
-        return CacheRetention::Long;
-    }
-    CacheRetention::Short
+/// The process-wide `UNHARNESSED_CACHE_RETENTION` override, read once: the
+/// variable is set before the process starts and the resolver runs on every
+/// request.
+static CACHE_RETENTION_OVERRIDE: LazyLock<Option<CacheRetention>> = LazyLock::new(|| {
+    (std::env::var("UNHARNESSED_CACHE_RETENTION").as_deref() == Ok("long"))
+        .then_some(CacheRetention::Long)
+});
+
+pub(crate) fn resolve_cache_retention(cache_retention: Option<CacheRetention>) -> CacheRetention {
+    cache_retention
+        .or(*CACHE_RETENTION_OVERRIDE)
+        .unwrap_or(CacheRetention::Short)
 }
 
 pub(crate) fn get_compat_cache_control(
@@ -297,7 +301,7 @@ pub(crate) fn decode_reasoning_details(signature: Option<&str>) -> Option<Vec<Va
 }
 
 /// Port of `streamSimpleOpenAICompletions`.
-pub fn stream_simple_openai_completions(
+pub(crate) fn stream_simple_openai_completions(
     model: &Model,
     context: &Context,
     options: Option<&SimpleStreamOptions>,

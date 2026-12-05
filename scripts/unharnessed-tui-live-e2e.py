@@ -82,6 +82,7 @@ from pathlib import Path
 import pyte
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
@@ -234,29 +235,38 @@ class Terminal:
     def waits(self, words, label, timeout=30.0):
         """Whether the screen comes to show `words`; the screen then goes to the trace."""
         end = time.time() + timeout
-        while words not in self.text() and time.time() < end:
+        shown = words in self.text()
+        while not shown and time.time() < end:
             self.read(0.1)
+            shown = words in self.text()
         self.read(0.4)
+        shown = words in self.text()
         self.trace.note(f"-- the screen, {label}:\n" + self.text())
-        return words in self.text()
+        return shown
 
     def leaves(self, words, label, timeout=15.0):
         """Whether the screen comes to no longer show `words`; the screen then goes to the trace."""
         end = time.time() + timeout
-        while words in self.text() and time.time() < end:
+        shown = words in self.text()
+        while shown and time.time() < end:
             self.read(0.1)
+            shown = words in self.text()
         self.read(0.4)
+        shown = words in self.text()
         self.trace.note(f"-- the screen, {label}:\n" + self.text())
-        return words not in self.text()
+        return not shown
 
     def until(self, holds, label, timeout=15.0):
         """Whether `holds()` comes to be true of the screen; the screen then goes to the trace."""
         end = time.time() + timeout
-        while not holds() and time.time() < end:
+        done = holds()
+        while not done and time.time() < end:
             self.read(0.1)
+            done = holds()
         self.read(0.4)
+        done = holds()
         self.trace.note(f"-- the screen, {label}:\n" + self.text())
-        return bool(holds())
+        return bool(done)
 
     def click_on(self, words, label):
         """A click on the first place the screen shows `words`, a cell in."""
@@ -586,7 +596,6 @@ def scenario_composer(state):
     term.waits("also say hi", "a message on its way into the turn")
     answered = term.waits("Answer after the nap.", "the turn went on with the message", timeout=60)
     text = term.settles("the turn over", 2.0)
-    order = [term.find(words)[1] for words in ("Worked for", "also say hi", "Answer after the nap.") if term.find(words)]
 
     term.keys("nap again\r", "a second message")
     term.waits("Running", "the agent working again")
@@ -596,11 +605,8 @@ def scenario_composer(state):
     term.keys("\r", "Enter, the message box empty")
     term.settles("the first of them on its way into the turn", 1.0)
     term.keys("\x1b", "Esc")
-    stopped = term.waits("Stopped", "the agent stopped")
-    text = term.settles("after the stop")
+    term.waits("Stopped", "the agent stopped")
     row = term.find("Faux Model")[1]
-    written = [line.strip() for line in term.rows()[row - 4:row - 1]]
-
     term.keys("\x03", "Ctrl+C")
     term.settles("the message box emptied")
     seen = []
@@ -638,13 +644,6 @@ def scenario_composer(state):
     term.settles("after Up", 0.4)
     term.keys("\x11", "Ctrl+Q")
     term.exit()
-
-
-
-# How the screen names a reasoning effort.
-EFFORTS = {"off": "Off", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "XHigh", "max": "Max"}
-
-
 
 
 def scenario_pickers(state):
@@ -1336,7 +1335,6 @@ def scenario_rewind(state):
     term.keys("\x03\x11", "Ctrl+C, Ctrl+Q")
     code = term.exit(timeout=60)
     check("rewind: the session leaves", code == 0 and term.given_back())
-    back = OUT / "live-rewind-back.rec"
     term = Terminal(trace, home, ["--continue"])
     restored = term.waits("Answer 4.", "the conversation back", timeout=60)
     text = term.settles("the conversation as it was left", 1.0)

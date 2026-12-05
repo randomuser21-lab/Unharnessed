@@ -9,7 +9,7 @@ use crate::text::clean;
 
 /// Where a goal stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
+pub(crate) enum Status {
     /// The agent goes on by itself until it is reached.
     Active,
     Paused,
@@ -22,7 +22,7 @@ pub enum Status {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Goal {
+pub(crate) struct Goal {
     pub status: Status,
     /// The status in the agent's word: what the conversation's line says.
     pub named: String,
@@ -42,7 +42,7 @@ impl Goal {
     /// The goal an update tells of at `now`; none once it is cleared.
     /// `before`: the one the box shows, which this one may be still.
     #[must_use]
-    pub fn read(now: f64, goal: &Value, before: Option<&Goal>) -> Option<Goal> {
+    pub(crate) fn read(now: f64, goal: &Value, before: Option<&Goal>) -> Option<Goal> {
         let text = |key: &str| goal.get(key).and_then(Value::as_str);
         let named = text("status")?;
         let status = match named {
@@ -83,13 +83,13 @@ impl Goal {
 
     /// The agent goes on by itself.
     #[must_use]
-    pub fn going(&self) -> bool {
+    pub(crate) fn going(&self) -> bool {
         self.status == Status::Active
     }
 
     /// It waits for the user to let it go on.
     #[must_use]
-    pub fn waits(&self) -> bool {
+    pub(crate) fn waits(&self) -> bool {
         matches!(
             self.status,
             Status::Paused | Status::Blocked | Status::Budget
@@ -98,13 +98,13 @@ impl Goal {
 
     /// Reached or failed: it only stays to be read.
     #[must_use]
-    pub fn over(&self) -> bool {
+    pub(crate) fn over(&self) -> bool {
         matches!(self.status, Status::Complete | Status::Failed)
     }
 
     /// Where it stands, in a word or two.
     #[must_use]
-    pub fn state(&self) -> &'static str {
+    pub(crate) fn state(&self) -> &'static str {
         match self.status {
             Status::Active => "Goal",
             Status::Paused => "Paused",
@@ -117,7 +117,7 @@ impl Goal {
 
     /// What the box says beside where it stands: what it is after; blocked, why.
     #[must_use]
-    pub fn says(&self) -> &str {
+    pub(crate) fn says(&self) -> &str {
         match (&self.reason, self.status) {
             (Some(why), Status::Blocked) => why,
             _ => &self.objective,
@@ -128,7 +128,7 @@ impl Goal {
     /// goal is active, and stands where it last changed otherwise. None
     /// when the agent does not date it.
     #[must_use]
-    pub fn seconds(&self, now: f64) -> Option<u64> {
+    pub(crate) fn seconds(&self, now: f64) -> Option<u64> {
         let since = if self.going() {
             (now - self.told).max(0.0)
         } else {
@@ -140,7 +140,7 @@ impl Goal {
 
 /// `4:07`, `1:04:07`.
 #[must_use]
-pub fn clock(seconds: u64) -> String {
+pub(crate) fn clock(seconds: u64) -> String {
     let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
     if hours > 0 {
         format!("{hours}:{minutes:02}:{rest:02}")

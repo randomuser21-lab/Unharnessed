@@ -1,7 +1,7 @@
 use super::*;
 use uh_agent::types::{
-    AssistantContent, AssistantMessageDiagnostic, StopReason, TextContent, ThinkingContent, ToolCall,
-    Usage,
+    AssistantContent, AssistantMessageDiagnostic, StopReason, TextContent, ThinkingContent,
+    ToolCall, Usage,
 };
 
 fn error_message(

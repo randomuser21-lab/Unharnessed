@@ -82,7 +82,7 @@ pub type AbortSignal = tokio_util::sync::CancellationToken;
 /// Streaming update callback (TS: `onUpdate`).
 pub type OnUpdate = Arc<dyn Fn(ToolUpdate) + Send + Sync>;
 
-pub type ExecuteFuture = Pin<Box<dyn Future<Output = anyhow::Result<ToolExecutionResult>> + Send>>;
+type ExecuteFuture = Pin<Box<dyn Future<Output = anyhow::Result<ToolExecutionResult>> + Send>>;
 
 pub type ExecuteFn = Arc<
     dyn Fn(&str, serde_json::Value, Option<AbortSignal>, Option<OnUpdate>) -> ExecuteFuture
@@ -91,7 +91,7 @@ pub type ExecuteFn = Arc<
 >;
 
 /// Normalizes tool arguments before schema validation (TS: `prepareArguments`).
-pub type PrepareArgumentsFn = fn(serde_json::Value) -> serde_json::Value;
+type PrepareArgumentsFn = fn(serde_json::Value) -> serde_json::Value;
 
 /// A model-facing tool definition: exact name, JSON schema, and executor.
 #[derive(Clone)]

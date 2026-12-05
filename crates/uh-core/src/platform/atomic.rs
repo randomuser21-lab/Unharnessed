@@ -22,6 +22,11 @@ pub enum Durability {
 }
 
 /// Write `content` to `path` through a private temp file and a rename.
+///
+/// # Errors
+///
+/// Returns the temp-file create/write error, or the rename error when the
+/// destination cannot be replaced.
 pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::io::Result<()> {
     let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
     {

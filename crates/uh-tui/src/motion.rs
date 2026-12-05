@@ -11,33 +11,33 @@ fn soft(p: f64) -> f64 {
 
 /// How far a move of `span` seconds started at `from` has come, eased.
 #[must_use]
-pub fn progress(now: f64, from: f64, span: f64) -> f64 {
+pub(crate) fn progress(now: f64, from: f64, span: f64) -> f64 {
     soft((now - from) / span)
 }
 
 /// How long something new takes to come in (`uh-fade-in`).
-pub const FADE_IN: f64 = 0.32;
+pub(crate) const FADE_IN: f64 = 0.32;
 /// How long a fold takes to close or open.
-pub const FOLD: f64 = 0.36;
+pub(crate) const FOLD: f64 = 0.36;
 
 /// The spinner beside what runs.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[must_use]
-pub fn spinner(now: f64) -> char {
+pub(crate) fn spinner(now: f64) -> char {
     SPINNER[((now.max(0.0) / 0.08) as usize) % SPINNER.len()]
 }
 
 /// A slow breath between 0 and 1 (`uh-breathe`).
 #[must_use]
-pub fn breathe(now: f64) -> f32 {
+pub(crate) fn breathe(now: f64) -> f32 {
     (0.5 - 0.5 * (now * std::f64::consts::TAU / 2.2).cos()) as f32
 }
 
 /// The light that crosses a live word every 1.4 s (`uh-shine`): how bright
 /// letter `at` of `of` is, 0 to 1.
 #[must_use]
-pub fn shine(now: f64, at: usize, of: usize) -> f32 {
+pub(crate) fn shine(now: f64, at: usize, of: usize) -> f32 {
     let p = now.rem_euclid(1.4) / 1.4;
     // It rests a moment at each end.
     let p = ((p - 0.08) / 0.77).clamp(0.0, 1.0);
@@ -51,7 +51,7 @@ pub fn shine(now: f64, at: usize, of: usize) -> f32 {
 /// letter `at`'s colour `since` seconds after it started. From its own
 /// colour it flashes white, turns cyan, and comes back.
 #[must_use]
-pub fn lit(base: Rgb, since: f64, at: usize) -> Rgb {
+pub(crate) fn lit(base: Rgb, since: f64, at: usize) -> Rgb {
     let p = (since - 0.022 * at as f64) / 0.9;
     if !(0.0..1.0).contains(&p) {
         return base;
@@ -69,7 +69,7 @@ pub fn lit(base: Rgb, since: f64, at: usize) -> Rgb {
 
 /// How long a line that lands takes to be in: its letters come in one
 /// after another, blue, then turn to their own colour (`landing`).
-pub const LANDS: f64 = 1.6;
+pub(crate) const LANDS: f64 = 1.6;
 /// The longest its letters take to start, first to last, and the least
 /// time between two; how long one takes to turn from the blue.
 const LAND_SPREAD: f64 = 0.6;
@@ -80,7 +80,7 @@ const LAND_COOL: f64 = 0.75;
 /// letter `at` of `of`, `since` seconds after the first started. Answers
 /// how far in it is, and how much of the blue it still has, each 0 to 1.
 #[must_use]
-pub fn landing(since: f64, at: usize, of: usize) -> (f32, f32) {
+pub(crate) fn landing(since: f64, at: usize, of: usize) -> (f32, f32) {
     let step = (LAND_SPREAD / of.max(1) as f64).min(LAND_STEP);
     let since = since - step * at as f64;
     let inn = (since / WAVE_FADE).clamp(0.0, 1.0);
@@ -90,11 +90,11 @@ pub fn landing(since: f64, at: usize, of: usize) -> (f32, f32) {
 }
 
 /// How long a streamed word takes to come in once the front reaches it.
-pub const WAVE_FADE: f64 = 0.26;
+pub(crate) const WAVE_FADE: f64 = 0.26;
 /// The reasoning's words are grey: from the page to them is half the way to
 /// the ink, too little for the front to show. So they come in as the
 /// answer's do, as bright, then cool to their grey over this long.
-pub const THOUGHT_COOL: f64 = 0.7;
+pub(crate) const THOUGHT_COOL: f64 = 0.7;
 /// How far apart the text's updates come, until the stream says otherwise; the most a pause counts for.
 const WAVE_GAP: f64 = 0.06;
 const WAVE_GAP_MAX: f64 = 0.25;
@@ -107,7 +107,7 @@ const WAVE_MIN_SPAN: f64 = 0.03;
 /// next update is expected, and fade in from the page behind the front. The
 /// effect follows the stream, never the reverse.
 #[derive(Clone, Debug, Default)]
-pub struct Wave {
+pub(crate) struct Wave {
     /// Each update: where its text ends (bytes), and when the front enters and leaves it.
     updates: Vec<(u32, f64, f64)>,
     /// When the last update came, and how far apart they come (smoothed).
@@ -117,7 +117,7 @@ pub struct Wave {
 
 impl Wave {
     /// The text grew to `end` bytes at `now`.
-    pub fn arrive(&mut self, now: f64, end: u32) {
+    pub(crate) fn arrive(&mut self, now: f64, end: u32) {
         if let Some(last) = self.last {
             let since = (now - last).clamp(0.016, WAVE_GAP_MAX);
             self.gap = self.gap * 0.6 + since * 0.4;
@@ -141,7 +141,7 @@ impl Wave {
     /// first still-live update must stay, or that update would lose its true
     /// `start` and the frame would jump. The last update stays too: it
     /// carries `settled`/`last`.
-    pub fn prune(&mut self, now: f64, fade: f64) {
+    pub(crate) fn prune(&mut self, now: f64, fade: f64) {
         // `to` grows with every update, so the front of this partition is the
         // first update whose fade has not finished.
         let live = self.updates.partition_point(|&(_, _, to)| to + fade < now);
@@ -155,27 +155,22 @@ impl Wave {
 
     /// When the text last grew.
     #[must_use]
-    pub fn last(&self) -> Option<f64> {
+    pub(crate) fn last(&self) -> Option<f64> {
         self.last
     }
 
     /// How much of the character at byte `src` is in at `now`, 0 to 1, when
     /// a character takes `fade` seconds to come in.
     #[must_use]
-    pub fn alpha(&self, src: u32, now: f64, fade: f64) -> f32 {
-        let at = self.updates.partition_point(|update| update.0 <= src);
-        let Some(&(end, from, to)) = self.updates.get(at) else {
-            return 1.0;
-        };
-        let start = at.checked_sub(1).map_or(0, |before| self.updates[before].0);
-        let p = f64::from(src - start) / f64::from((end - start).max(1));
-        (((now - (from + p * (to - from))) / fade).clamp(0.0, 1.0)) as f32
+    pub(crate) fn alpha(&self, src: u32, now: f64, fade: f64) -> f32 {
+        self.since(src, now)
+            .map_or(1.0, |since| (since / fade).clamp(0.0, 1.0) as f32)
     }
 
     /// How long ago the front reached the character at byte `src`; negative
     /// while it is still to come. `None` once the wave has nothing on it.
     #[must_use]
-    pub fn since(&self, src: u32, now: f64) -> Option<f64> {
+    pub(crate) fn since(&self, src: u32, now: f64) -> Option<f64> {
         let at = self.updates.partition_point(|update| update.0 <= src);
         let &(end, from, to) = self.updates.get(at)?;
         let start = at.checked_sub(1).map_or(0, |before| self.updates[before].0);
@@ -185,7 +180,7 @@ impl Wave {
 
     /// Everything is in: nothing moves any more.
     #[must_use]
-    pub fn settled(&self, now: f64, fade: f64) -> bool {
+    pub(crate) fn settled(&self, now: f64, fade: f64) -> bool {
         self.updates
             .last()
             .is_none_or(|update| now > update.2 + fade)

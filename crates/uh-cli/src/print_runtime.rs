@@ -12,9 +12,7 @@ use crate::headless_autonomous::{autonomous_runtime_config, HeadlessAutonomous};
 use crate::mode::{AppMode, RunOptions};
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_core::session_engine::headless::{HeadlessTerminalResult, COMPACTION_OUTCOME_CUSTOM_TYPE};
-use uh_core::session_engine::provider_adapter::{
-    map_thinking_level, stream_once, ProviderTarget,
-};
+use uh_core::session_engine::provider_adapter::{map_thinking_level, stream_once, ProviderTarget};
 use uh_core::session_engine::session_events::agent_event_json;
 use uh_types::session::AgentMessage;
 use uh_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
@@ -66,22 +64,7 @@ impl PrintRuntime {
     /// Execute the requested mode, returning the process exit code.
     #[must_use]
     pub fn run(&self, options: &RunOptions) -> i32 {
-        let started = std::time::Instant::now();
-        tracing::info!(
-            target: "harness.cli",
-            event = "run_start",
-            mode = ?options.app_mode,
-        );
-        let outcome = run_inner(options);
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(
-            target: "harness.cli",
-            event = "run_end",
-            mode = ?options.app_mode,
-            duration_ms,
-            exit_code = outcome,
-        );
-        outcome
+        crate::timed::timed_run_sync(&format!("{:?}", options.app_mode), || run_inner(options))
     }
 }
 
@@ -268,7 +251,8 @@ async fn build_headless_engine_parts_with_lease(
 ) -> Result<(HeadlessEngine, Option<uh_daemon::lease::SessionLease>), String> {
     let (session_manager, lease) = select_session_manager_with_lease(options).await?;
     if let Ok(script) = std::env::var("UNHARNESSED_FAUX_SCRIPT") {
-        let engine = crate::print_faux::build_faux_engine_with(options, &script, session_manager).await?;
+        let engine =
+            crate::print_faux::build_faux_engine_with(options, &script, session_manager).await?;
         return Ok((engine, lease));
     }
     let engine = build_headless_engine_with(options, session_manager).await?;
@@ -1191,13 +1175,6 @@ async fn run_prompts_and_emit(
         eprintln!("{error}");
         return Ok(1);
     }
-    let state = engine.session.agent().state().await;
-    let messages: Vec<uh_types::session::AgentMessage> = state
-        .messages
-        .iter()
-        .filter_map(uh_core::session_engine::provider_adapter::agent_message_to_session)
-        .collect();
-    let result = select_print_terminal_result(&messages);
     // The TS print-mode exit contract (modes/print-mode.ts): json mode
     // never derives the exit code from the terminal selection — the event
     // stream carries everything, and only the autonomous gates (or a thrown
@@ -1209,6 +1186,13 @@ async fn run_prompts_and_emit(
     // prints nothing and leaves the exit code to the outcome rows.
     let mut exit_code = 0;
     if !json_mode {
+        let state = engine.session.agent().state().await;
+        let messages: Vec<uh_types::session::AgentMessage> = state
+            .messages
+            .iter()
+            .filter_map(uh_core::session_engine::provider_adapter::agent_message_to_session)
+            .collect();
+        let result = select_print_terminal_result(&messages);
         if let Some(primary) = result.primary {
             if let Some(stderr) = primary.stderr_text(&mut exit_code) {
                 eprintln!("{stderr}");

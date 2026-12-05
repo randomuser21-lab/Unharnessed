@@ -12,8 +12,8 @@
 //! concurrency, the notice a wake delivers, and the child provisioners/tasks
 //! that must be killed when the session ends.
 
-use std::fmt::Write as _;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

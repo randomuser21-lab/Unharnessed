@@ -3,7 +3,7 @@ name = "uh-models"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Live model catalog: fetch, no-cold-start chain, transport pinning, Prime Inference."
+description = "Live model catalog: fetch, no-cold-start chain, transport pinning."
 
 [dependencies]
 uh-ai = { path = "../uh-ai" }
@@ -12,7 +12,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { version = "0.1", features = ["attributes"] }
+tracing = "0.1"
 reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }

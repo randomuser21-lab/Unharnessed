@@ -2,6 +2,8 @@
 //! goes to the terminal through ratatui's buffer (in the colours the
 //! terminal has).
 
+use std::sync::Arc;
+
 use ratatui::buffer::Buffer;
 use ratatui::style::{Modifier, Style};
 
@@ -19,7 +21,7 @@ struct Marks {
 #[derive(Clone, Debug, PartialEq)]
 struct Cell {
     ch: char,
-    more: Option<Box<str>>,
+    more: Option<Arc<str>>,
     fg: Rgb,
     bg: Rgb,
     marks: Marks,
@@ -40,7 +42,7 @@ impl Cell {
     }
 }
 
-pub struct Canvas {
+pub(crate) struct Canvas {
     pub width: u16,
     pub height: u16,
     cells: Vec<Cell>,
@@ -58,7 +60,7 @@ impl PartialEq for Canvas {
 impl Canvas {
     /// A page of `width` by `height` cells.
     #[must_use]
-    pub fn new(width: u16, height: u16) -> Canvas {
+    pub(crate) fn new(width: u16, height: u16) -> Canvas {
         Canvas {
             width,
             height,
@@ -73,9 +75,12 @@ impl Canvas {
         if (self.width, self.height) != (width, height) {
             self.width = width;
             self.height = height;
-            self.cells
-                .resize(usize::from(width) * usize::from(height), Cell::blank(BG));
-            self.cells.fill(Cell::blank(BG));
+            let cells = usize::from(width) * usize::from(height);
+            // The cells that were there come back blank; the ones a resize
+            // added already are.
+            let kept = self.cells.len().min(cells);
+            self.cells.resize(cells, Cell::blank(BG));
+            self.cells[..kept].fill(Cell::blank(BG));
             self.blank = true;
         } else if !self.blank {
             self.cells.fill(Cell::blank(BG));
@@ -106,7 +111,7 @@ impl Canvas {
 
     /// Cells `from..to` of row `y` come back blank, the page behind them:
     /// what is drawn there next lies over what was.
-    pub fn wipe(&mut self, y: u16, from: u16, to: u16) {
+    pub(crate) fn wipe(&mut self, y: u16, from: u16, to: u16) {
         self.blank = false;
         for x in from..to.min(self.width) {
             self.clear(x, y);
@@ -117,7 +122,7 @@ impl Canvas {
     }
 
     /// Cells `from..to` of row `y` take `rgb` behind them, at `alpha` over what was there.
-    pub fn fill(&mut self, y: u16, from: u16, to: u16, rgb: Rgb, alpha: f32) {
+    pub(crate) fn fill(&mut self, y: u16, from: u16, to: u16, rgb: Rgb, alpha: f32) {
         self.blank = false;
         for x in from..to.min(self.width) {
             if let Some(at) = self.at(x, y) {
@@ -128,7 +133,7 @@ impl Canvas {
 
     /// `glyphs` on row `y` from `x`, as far as `end` (not included); what
     /// does not fit is not drawn. `alpha` scales every glyph's own.
-    pub fn put(&mut self, x: u16, y: u16, end: u16, glyphs: &[Glyph], alpha: f32) {
+    pub(crate) fn put(&mut self, x: u16, y: u16, end: u16, glyphs: &[Glyph], alpha: f32) {
         self.blank = false;
         let end = end.min(self.width);
         let mut x = x;
@@ -167,7 +172,7 @@ impl Canvas {
     }
 
     /// The screen into ratatui's buffer, in the colours the terminal has.
-    pub fn render(&self, buffer: &mut Buffer, depth: Depth) {
+    pub(crate) fn render(&self, buffer: &mut Buffer, depth: Depth) {
         let area = buffer.area;
         // Reused across cells so a glyph with trailing marks needs no fresh
         // String per cell; the common single-char case skips it entirely.

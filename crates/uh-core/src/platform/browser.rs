@@ -58,9 +58,12 @@ mod tests {
         let url = "https://example.com/login";
         let (program, args) = opener(url);
         #[cfg(target_os = "macos")]
-        assert_eq!((program, args), ("open", vec![url.to_string()]));
+        assert_eq!((program, args), ("open".to_string(), vec![url.to_string()]));
         #[cfg(all(unix, not(target_os = "macos")))]
-        assert_eq!((program, args), ("xdg-open", vec![url.to_string()]));
+        assert_eq!(
+            (program, args),
+            ("xdg-open".to_string(), vec![url.to_string()])
+        );
         #[cfg(windows)]
         {
             assert_eq!(program, "rundll32");

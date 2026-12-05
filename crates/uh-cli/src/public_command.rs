@@ -205,8 +205,10 @@ fn rewrite_nested_command(
         let candidate = args.first().map(String::as_str);
         return match candidate {
             Some(candidate) => {
-                let suggestion =
-                    uh_types::slash_commands::find_slash_command_suggestion(candidate, &[subcommand]);
+                let suggestion = uh_types::slash_commands::find_slash_command_suggestion(
+                    candidate,
+                    &[subcommand],
+                );
                 fail(
                     format!("Unknown {parent} command: {candidate}"),
                     Some(suggestion.map_or_else(

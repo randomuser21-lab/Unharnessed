@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::json;
 use uh_core::autonomous::AutonomousRuntimeState;
 use uh_core::session_engine::engine::SessionEngine;
 use uh_core::session_engine::session_commands::{
@@ -30,6 +30,7 @@ use uh_core::session_engine::session_commands::{
 use uh_core::session_engine::slash_commands::SessionSlashCommand;
 use uh_types::ai::Model;
 
+use crate::print_boundary::{compaction_end_success_event, compaction_end_unsuccessful_event};
 use crate::print_goal::PrintGoalSurface;
 
 /// `/compact <args>`: the args are the summary-focus instructions (the
@@ -37,62 +38,6 @@ use crate::print_goal::PrintGoalSurface;
 fn compact_custom_instructions(command: &SessionSlashCommand) -> Option<String> {
     let args = command.args.trim();
     (!args.is_empty()).then(|| args.to_string())
-}
-
-/// The successful manual `compaction_end` event: the TS `CompactionResult`
-/// wire shape (the boundary arm's event with `willRetry: false`).
-fn manual_compaction_end_success(
-    execution: &SessionCommandExecution,
-    custom_instructions: Option<&str>,
-) -> Value {
-    let compaction = execution
-        .compaction
-        .as_ref()
-        .expect("manual compaction_end success requires the compaction run");
-    let result = json!({
-        "summary": compaction.result.summary,
-        "firstKeptEntryId": compaction.result.first_kept_entry_id,
-        "tokensBefore": compaction.result.tokens_before,
-        "details": compaction
-            .entry
-            .details
-            .clone()
-            .unwrap_or(json!({ "readFiles": [], "modifiedFiles": [] })),
-    });
-    let mut event = json!({
-        "type": "compaction_end",
-        "reason": "manual",
-        "result": result,
-        "aborted": false,
-        "willRetry": false,
-    });
-    if let Some(instructions) = custom_instructions {
-        event["customInstructions"] = json!(instructions);
-    }
-    event
-}
-
-/// The unsuccessful manual `compaction_end` event: a skip carries its
-/// message with `warning` severity, a failure carries the
-/// `Compaction failed: <message>` text with `error` severity (TS
-/// `AgentSession.compact`'s catch arm).
-fn manual_compaction_end_unsuccessful(
-    message: &str,
-    severity: &str,
-    custom_instructions: Option<&str>,
-) -> Value {
-    let mut event = json!({
-        "type": "compaction_end",
-        "reason": "manual",
-        "aborted": false,
-        "willRetry": false,
-        "errorMessage": message,
-        "errorSeverity": severity,
-    });
-    if let Some(instructions) = custom_instructions {
-        event["customInstructions"] = json!(instructions);
-    }
-    event
 }
 
 /// Execute one session command and stream its surface. The driver owns
@@ -151,18 +96,30 @@ pub(crate) async fn execute_prompt_session_command(
         {
             goal.emit_row_pair(message);
         }
-        let end = if execution.compaction.is_some() {
-            manual_compaction_end_success(&execution, custom_instructions.as_deref())
+        let end = if let Some(compaction) = execution.compaction.as_ref() {
+            compaction_end_success_event(
+                "manual",
+                &compaction.result,
+                &compaction.entry,
+                false,
+                custom_instructions.as_deref(),
+            )
         } else if let Some(skipped) = execution.compaction_skipped {
-            manual_compaction_end_unsuccessful(skipped, "warning", custom_instructions.as_deref())
+            compaction_end_unsuccessful_event(
+                "manual",
+                skipped,
+                Some("warning"),
+                custom_instructions.as_deref(),
+            )
         } else {
             let error = execution
                 .error
                 .as_deref()
                 .unwrap_or("compaction did not run");
-            manual_compaction_end_unsuccessful(
+            compaction_end_unsuccessful_event(
+                "manual",
                 &format!("Compaction failed: {error}"),
-                "error",
+                Some("error"),
                 custom_instructions.as_deref(),
             )
         };
@@ -209,7 +166,7 @@ mod tests {
     use super::*;
     use crate::print_boundary::TurnBoundary;
     use crate::print_goal::PrintGoalSurface;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use uh_core::session_engine::slash_commands::{parse_session_command, SlashCommandRegistry};
 
     /// One test at a time over the global faux registry (the same contract

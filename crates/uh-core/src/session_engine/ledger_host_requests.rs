@@ -38,21 +38,21 @@ pub fn handle_ledger_host_request(
             };
             driver.add(session, kind, text)?;
             Ok(LedgerHostResponse {
-            entries: driver.state().entries.clone(),
-        })
+                entries: driver.state().entries.clone(),
+            })
         }
         "ledger.remove" => {
             let id = request_id(&record, request_type)?;
             driver.remove(session, id)?;
             Ok(LedgerHostResponse {
-            entries: driver.state().entries.clone(),
-        })
+                entries: driver.state().entries.clone(),
+            })
         }
         "ledger.clear" => {
             driver.clear(session)?;
             Ok(LedgerHostResponse {
-            entries: driver.state().entries.clone(),
-        })
+                entries: driver.state().entries.clone(),
+            })
         }
         _ => anyhow::bail!("unknown ledger request type \"{request_type}\""),
     }
@@ -65,4 +65,3 @@ fn request_id(record: &serde_json::Map<String, Value>, request_type: &str) -> an
         .filter(|id| *id > 0)
         .ok_or_else(|| anyhow::anyhow!("{request_type} id must be a positive integer"))
 }
-

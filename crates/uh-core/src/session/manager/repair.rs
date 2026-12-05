@@ -138,8 +138,16 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) {
         content.push('\n');
     }
     // TS repairs crash damage through `writeFileAtomicSync`: the repaired
-    // file lands by rename, never as a torn in-place write.
-    let _ = atomic_write_durable(file_path, &content);
+    // file lands by rename, never as a torn in-place write. A failed
+    // rewrite is surfaced, not swallowed: the damaged file is re-read
+    // as-is and the next open retries the repair.
+    if let Err(error) = atomic_write_durable(file_path, &content) {
+        tracing::warn!(
+            event = "session_repair_write_failed",
+            path = %file_path.display(),
+            "session repair rewrite failed: {error}"
+        );
+    }
     let _ = (repaired_tail, dropped_lines);
 }
 

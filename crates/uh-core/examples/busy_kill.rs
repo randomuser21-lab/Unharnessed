@@ -43,22 +43,29 @@ async fn main() {
         stderr_log_path: None,
     };
     let manager = ReplKernelManager::new(options);
-    manager.start(KernelStartOptions::default()).await.expect("start");
-    let boot = manager.execute(&build_rlm_bootstrap_code(&[]), ExecuteOptions::default()).await.expect("bootstrap");
+    manager
+        .start(KernelStartOptions::default())
+        .await
+        .expect("start");
+    let boot = manager
+        .execute(&build_rlm_bootstrap_code(&[]), ExecuteOptions::default())
+        .await
+        .expect("bootstrap");
     assert_eq!(boot.status, ExecuteStatus::Ok, "bootstrap: {}", boot.stderr);
 
     // A cell that ignores the cooperative interrupt: a long C-level sleep the
     // runtime's KeyboardInterrupt cannot break out of quickly.
     let busy = "import time\ntime.sleep(60)\nprint('busy done')";
     let busy_mgr = manager.clone();
-    let busy_task = tokio::spawn(async move {
-        busy_mgr.execute(busy, ExecuteOptions::default()).await
-    });
+    let busy_task =
+        tokio::spawn(async move { busy_mgr.execute(busy, ExecuteOptions::default()).await });
     // Let the busy cell reach the kernel and start running.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     let second = Instant::now();
-    let result = manager.execute("print('second ran')", ExecuteOptions::default()).await;
+    let result = manager
+        .execute("print('second ran')", ExecuteOptions::default())
+        .await;
     let waited = second.elapsed();
 
     eprintln!("second execute waited {waited:?}: {result:?}");

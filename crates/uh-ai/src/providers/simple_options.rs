@@ -14,11 +14,11 @@ const COMPACTION_OUTPUT_RESERVE: u64 = 32_000;
 /// server-side). Reasoning counts against it, so a lower cap cuts long
 /// thinking short.
 #[must_use]
-pub fn default_request_max_tokens(model: &Model) -> Option<u64> {
+pub(crate) fn default_request_max_tokens(model: &Model) -> Option<u64> {
     (model.max_tokens > 0).then_some(model.max_tokens)
 }
 
-pub fn build_base_options(
+pub(crate) fn build_base_options(
     model: &Model,
     options: Option<&SimpleStreamOptions>,
     api_key: Option<&str>,

@@ -55,8 +55,9 @@ pub fn is_model_compat(api: &str, compat: Option<&serde_json::Map<String, Value>
         return false;
     }
     let keys = OPENAI_COMPLETIONS_KEYS;
-    compat.keys().all(|key| keys.contains(&key.as_str()))
-        && compat.iter().all(|(key, value)| field_valid(key, value))
+    compat
+        .iter()
+        .all(|(key, value)| keys.contains(&key.as_str()) && field_valid(key, value))
 }
 
 fn field_valid(key: &str, value: &Value) -> bool {

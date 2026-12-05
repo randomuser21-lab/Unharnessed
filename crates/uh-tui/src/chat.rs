@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::goal::Goal;
 use crate::history::{self, Saved};
+use crate::json::why;
 use crate::kernel::{Kernel, Preview};
 use crate::mention::without_links;
 use crate::message::{Attached, Message, UNNAMED};
@@ -29,28 +30,28 @@ use crate::slash::{self, Command};
 use crate::text::clean;
 
 /// A message into the running turn (`crates/uh-daemon/src/acp/steer.rs`).
-pub const STEER: &str = "_unharnessed/session/steer";
+pub(crate) const STEER: &str = "_unharnessed/session/steer";
 /// What stops a command the agent left running (`crates/uh-daemon/src/acp/kernel.rs`).
-pub const KILL: &str = "_unharnessed/kernel/kill";
+pub(crate) const KILL: &str = "_unharnessed/kernel/kill";
 /// Where a prompt says, for this screen, that the user did not write it
 /// (a button sent it): it shows no message.
-pub const QUIET: &str = "/_meta/unharnessedTui/quiet";
+pub(crate) const QUIET: &str = "/params/_meta/unharnessedTui/quiet";
 /// Takes the conversation back to before a prompt, to send it again
 /// changed (`crates/uh-daemon/src/acp/rewind.rs`).
-pub const REWIND: &str = "_unharnessed/session/rewind";
+pub(crate) const REWIND: &str = "_unharnessed/session/rewind";
 /// Where a prompt names its images, for this screen: the agent takes their
 /// bytes only.
 const NAMES: &str = "/_meta/unharnessedTui/images";
 
 /// What a prompt the user did not write carries beside its blocks (`_meta`).
 #[must_use]
-pub fn quiet() -> Value {
+pub(crate) fn quiet() -> Value {
     serde_json::json!({ "unharnessedTui": { "quiet": true } })
 }
 
 /// What a prompt with images carries beside its blocks (`_meta`): their names.
 #[must_use]
-pub fn named(images: &[Attached]) -> Value {
+pub(crate) fn named(images: &[Attached]) -> Value {
     let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
     serde_json::json!({ "unharnessedTui": { "images": names } })
 }
@@ -66,39 +67,56 @@ const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 
 /// A text as it streams in.
 #[derive(Clone, Debug, Default)]
-pub struct Stream {
+pub(crate) struct Stream {
     /// As it came.
     raw: String,
     /// Clean, as shown.
     pub text: String,
     pub wave: Wave,
+    /// The raw text has not been cleaned since the last chunk.
+    stale: bool,
+    /// When the last chunk came, until the frame settles it.
+    pending: Option<f64>,
 }
 
 impl Stream {
     fn push(&mut self, now: f64, chunk: &str) {
         self.raw.push_str(chunk);
+        self.stale = true;
+        self.pending = Some(now);
+    }
+
+    /// The chunks that came since the last frame, cleaned once: `clean` walks
+    /// the whole text, so it runs a frame at a time and not a chunk at a time.
+    fn settle(&mut self) {
+        if !self.stale {
+            return;
+        }
+        self.stale = false;
         self.text = clean(&self.raw);
-        self.wave
-            .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
+        if let Some(now) = self.pending.take() {
+            self.wave
+                .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolStatus {
+pub(crate) enum ToolStatus {
     Running,
     Done,
     Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
+pub(crate) enum Tone {
     Info,
     Warning,
     Error,
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind {
+pub(crate) enum Kind {
     /// The model's reasoning: when it started, and when it was over.
     Thought {
         stream: Stream,
@@ -141,14 +159,14 @@ pub enum Kind {
 
 /// What a turn shows, in the order the agent did it.
 #[derive(Clone, Debug)]
-pub struct Item {
+pub(crate) struct Item {
     /// When it came.
     pub at: f64,
     pub kind: Kind,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum TurnState {
+pub(crate) enum TurnState {
     Running,
     Done,
     Cancelled,
@@ -156,7 +174,7 @@ pub enum TurnState {
 }
 
 #[derive(Clone, Debug)]
-pub struct Turn {
+pub(crate) struct Turn {
     /// What the user sent; absent on a turn the agent started on its own.
     pub prompt: Option<String>,
     /// The images that went with it.
@@ -179,14 +197,14 @@ pub struct Turn {
 
 impl Turn {
     #[must_use]
-    pub fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.state == TurnState::Running
     }
 }
 
 /// What the conversation has used (`_meta.unharnessed.usage`).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Usage {
+pub(crate) struct Usage {
     /// The context's tokens; absent until a reply measures it.
     pub tokens: Option<u64>,
     /// The model's context window; 0 when unknown.
@@ -222,7 +240,7 @@ struct Set {
 }
 
 #[derive(Default)]
-pub struct Chat {
+pub(crate) struct Chat {
     pub turns: Vec<Turn>,
     pub usage: Option<Usage>,
     /// The model's name and the reasoning effort, as the session's options give them.
@@ -277,7 +295,7 @@ pub struct Chat {
     /// The agent's turn ids, ours.
     ids: HashMap<i64, usize>,
     /// The last streamed item's message and kind: chunks of the same join it.
-    streaming: Option<String>,
+    streaming: Option<(bool, String)>,
     /// The reasoning under way: its turn and its place there.
     thinking: Option<(usize, usize)>,
     /// The compaction under way: its turn and its place there.
@@ -286,7 +304,7 @@ pub struct Chat {
 
 impl Chat {
     /// A frame the client sent at `now`.
-    pub fn sent(&mut self, now: f64, frame: &Value) {
+    pub(crate) fn sent(&mut self, now: f64, frame: &Value) {
         let method = frame.get("method").and_then(Value::as_str);
         let Some(id) = frame.get("id").and_then(Value::as_i64) else {
             // A turn the agent started answers no request: stopped, it ends here.
@@ -335,7 +353,7 @@ impl Chat {
                 self.asked.insert(id, Asked::Steer);
             }
             Some("session/prompt") => {
-                let quiet = frame.pointer(&format!("/params{QUIET}")) == Some(&Value::Bool(true));
+                let quiet = frame.pointer(QUIET) == Some(&Value::Bool(true));
                 self.prompted(now, id, quiet, params);
             }
             Some("_unharnessed/kernel/tail") => {
@@ -462,7 +480,7 @@ impl Chat {
     }
 
     /// A frame the agent sent at `now`.
-    pub fn received(&mut self, now: f64, frame: &Value) {
+    pub(crate) fn received(&mut self, now: f64, frame: &Value) {
         let params = frame.get("params").unwrap_or(&Value::Null);
         match frame.get("method").and_then(Value::as_str) {
             Some("session/update") => {
@@ -498,12 +516,22 @@ impl Chat {
             return;
         };
         let Some(asked) = self.asked.remove(&id) else {
-            if !self.settings.answered(id, frame) {
-                self.providers.answered(id, frame);
-                // Signed in to an MCP server: its list shows it, a restart applies it.
-                let signed = self.providers.signed.take();
-                if signed.is_some_and(|provider| provider.starts_with("mcp:")) {
-                    self.settings.signed_in();
+            match self.settings.answered(id, frame) {
+                Some(false) => self.line(
+                    now,
+                    vec![(
+                        Tone::Warning,
+                        "The agent's settings could not be read.".to_string(),
+                    )],
+                ),
+                Some(true) => {}
+                None => {
+                    self.providers.answered(id, frame);
+                    // Signed in to an MCP server: its list shows it, a restart applies it.
+                    let signed = self.providers.signed.take();
+                    if signed.is_some_and(|provider| provider.starts_with("mcp:")) {
+                        self.settings.signed_in();
+                    }
                 }
             }
             return;
@@ -694,20 +722,20 @@ impl Chat {
 
     /// A word of the client's own in the conversation's place: what it
     /// waits for before the agent is there.
-    pub fn told(&mut self, now: f64, text: &str) {
+    pub(crate) fn told(&mut self, now: f64, text: &str) {
         self.line(now, vec![(Tone::Info, text.to_string())]);
     }
 
     /// The agent works: on our prompt, or on a turn it started.
     #[must_use]
-    pub fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.sent_turn.is_some() || self.live.is_some()
     }
 
     /// The agent's id for the turn running, once it said it started: a
     /// message can be sent into it.
     #[must_use]
-    pub fn joinable(&self) -> Option<i64> {
+    pub(crate) fn joinable(&self) -> Option<i64> {
         let live = self.live.filter(|live| self.turns[*live].running())?;
         (self.ids.iter())
             .find(|(_, turn)| **turn == live)
@@ -715,19 +743,19 @@ impl Chat {
     }
 
     /// The messages sent into the running turn that it has not taken yet.
-    pub fn steering(&self) -> impl Iterator<Item = &Message> {
+    pub(crate) fn steering(&self) -> impl Iterator<Item = &Message> {
         self.steering.iter().map(|(_, message)| message)
     }
 
     /// The messages the turn did not take, for the client to send again:
     /// they are no longer kept here.
-    pub fn returned(&mut self) -> Vec<Message> {
+    pub(crate) fn returned(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.back)
     }
 
     /// The messages sent into the running turn are the client's again,
     /// with the ones it already gave back: the user stopped the turn.
-    pub fn unsteer(&mut self) -> Vec<Message> {
+    pub(crate) fn unsteer(&mut self) -> Vec<Message> {
         let mut all = std::mem::take(&mut self.back);
         all.extend(self.steering.drain(..).map(|(_, text)| text));
         all
@@ -736,7 +764,7 @@ impl Chat {
     /// No provider is connected, and the model the session opened on is
     /// one of theirs: nothing can answer until one is.
     #[must_use]
-    pub fn unconnected(&self) -> bool {
+    pub(crate) fn unconnected(&self) -> bool {
         let listed =
             |maker: &String| (self.providers.list.iter().flatten()).any(|row| row.key.id == *maker);
         self.providers.none_connected() && self.maker.as_ref().is_none_or(listed)
@@ -744,7 +772,7 @@ impl Chat {
 
     /// The agent's process ended, `how` (and what it last wrote, `said`):
     /// what ran did not finish, and nothing more comes.
-    pub fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
+    pub(crate) fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
         self.loading = false;
         for turn in [self.sent_turn, self.live].into_iter().flatten() {
             self.end(
@@ -764,7 +792,7 @@ impl Chat {
 
     /// The next going back (`REWIND`) is to before turn `turn`: what it
     /// cuts the conversation at, once the agent went back.
-    pub fn rewinding(&mut self, turn: usize) {
+    pub(crate) fn rewinding(&mut self, turn: usize) {
         self.cut = Some(turn);
     }
 
@@ -791,7 +819,7 @@ impl Chat {
 
     /// `message` was to take the place of an earlier one, and the agent
     /// could not go back to it (`why`): it shows as a turn that failed.
-    pub fn unsent(&mut self, now: f64, message: Message, why: &str) {
+    pub(crate) fn unsent(&mut self, now: f64, message: Message, why: &str) {
         self.turns.push(Turn {
             prompt: Some(message.text),
             images: message.images,
@@ -807,7 +835,7 @@ impl Chat {
     }
 
     /// The goal the box shows was read to its end: one reached or failed leaves it.
-    pub fn read_goal(&mut self) {
+    pub(crate) fn read_goal(&mut self) {
         if self.goal.as_ref().is_some_and(Goal::over) {
             self.goal = None;
         }
@@ -1001,8 +1029,11 @@ impl Chat {
         if text.is_empty() {
             return;
         }
-        let key = format!("{}:{message}", if thought { "thought" } else { "text" });
-        if self.streaming.as_deref() == Some(&key) {
+        if self
+            .streaming
+            .as_ref()
+            .is_some_and(|(was, said)| *was == thought && said == message)
+        {
             match self.turns[turn].items.last_mut().map(|item| &mut item.kind) {
                 Some(Kind::Thought { stream, .. }) if thought => return stream.push(now, text),
                 Some(Kind::Text(stream)) if !thought => return stream.push(now, text),
@@ -1026,7 +1057,7 @@ impl Chat {
         } else {
             self.push(now, turn, Kind::Text(stream));
         }
-        self.streaming = Some(key);
+        self.streaming = Some((thought, message.to_string()));
     }
 
     /// The reasoning under way is over.
@@ -1124,7 +1155,7 @@ impl Chat {
                         ended: None,
                     },
                 );
-                self.streaming = Some(format!("thought:{message}"));
+                self.streaming = Some((true, message.to_string()));
                 self.thinking = Some((turn, self.turns[turn].items.len() - 1));
             }
             Some("end") => self.settle(now),
@@ -1284,24 +1315,26 @@ impl Chat {
     /// The variables whose value the panel shows and does not have, and the
     /// running commands whose last lines it shows and are due: what to ask
     /// the agent now, `open` telling which rows are open.
-    pub fn wanted(&mut self, now: f64, open: &crate::fold::Folds) -> (Vec<String>, Vec<String>) {
+    pub(crate) fn wanted(
+        &mut self,
+        now: f64,
+        open: &crate::fold::Folds,
+    ) -> (Vec<String>, Vec<String>) {
         self.kernel.wanted(now, open)
     }
 
-    /// Time passed: what finished leaving goes.
-    pub fn tick(&mut self, now: f64) {
+    /// Time passed: what finished leaving goes, and the streams are cleaned
+    /// once for the frame.
+    pub(crate) fn tick(&mut self, now: f64) {
         self.kernel.tick(now);
-        self.prune_waves(now);
-    }
-
-    /// Keep streaming waves from growing with every chunk. Each one only
-    /// needs the updates its front has not left behind, plus one predecessor
-    /// to keep `alpha`/`since` starting where they did; `prune` keeps both.
-    fn prune_waves(&mut self, now: f64) {
         for turn in &mut self.turns {
             for item in &mut turn.items {
                 match &mut item.kind {
                     Kind::Text(stream) | Kind::Thought { stream, .. } => {
+                        stream.settle();
+                        // Keep the waves from growing with every chunk: each only
+                        // needs the updates its front has not left behind, plus one
+                        // predecessor to keep `alpha`/`since` starting where they did.
                         stream.wave.prune(now, WAVE_KEEP);
                     }
                     _ => {}
@@ -1313,7 +1346,7 @@ impl Chat {
 
 /// The turn is `/compact`: a compaction in it is the user's, not one of its own.
 fn compacts(turn: &Turn) -> bool {
-    let text = turn.prompt.as_deref().unwrap_or_default().trim();
+    let text = turn.prompt.as_deref().unwrap_or_default();
     text.strip_prefix("/compact")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
@@ -1354,19 +1387,6 @@ fn image(block: &Value, name: &str) -> Option<Attached> {
         mime: block.get("mimeType")?.as_str()?.to_string(),
         data: block.get("data")?.as_str()?.into(),
     })
-}
-
-/// Why the agent refused a request: its own words (`data.details`, or
-/// `data.reason`), else the error's message, else `otherwise`.
-fn why(frame: &Value, otherwise: &str) -> String {
-    clean(
-        frame
-            .pointer("/error/data/details")
-            .or_else(|| frame.pointer("/error/data/reason"))
-            .or_else(|| frame.pointer("/error/message"))
-            .and_then(Value::as_str)
-            .unwrap_or(otherwise),
-    )
 }
 
 #[cfg(test)]
@@ -1432,7 +1452,10 @@ mod tests {
     fn a_refusal_is_read_from_its_details() {
         let refused = |error: Value| json!({ "error": error });
         assert_eq!(
-            why(&refused(json!({ "data": { "details": "no key", "reason": "why" } })), "gone"),
+            why(
+                &refused(json!({ "data": { "details": "no key", "reason": "why" } })),
+                "gone"
+            ),
             "no key"
         );
         assert_eq!(

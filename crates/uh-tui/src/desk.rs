@@ -34,8 +34,8 @@ use crate::view::{self, Edited, Editing, Kept, Menu, Screen, Ui, MENU_ROWS};
 const WHEEL: usize = 3;
 /// The frames' pace while something moves, and the least time between two
 /// when the user acts (a pointer on its way must not hurry them), in ms.
-pub const FRAME: u64 = 33;
-pub const FRAME_LEAST: u64 = 16;
+pub(crate) const FRAME: u64 = 33;
+pub(crate) const FRAME_LEAST: u64 = 16;
 
 /// Takes the terminal: raw mode, the alternate screen, the mouse reported
 /// and the pastes marked. A panic gives it back too (the process ends with
@@ -44,7 +44,7 @@ pub const FRAME_LEAST: u64 = 16;
 /// # Errors
 ///
 /// The terminal refused the mouse or the pastes: it is given back first.
-pub fn enter() -> io::Result<ratatui::DefaultTerminal> {
+pub(crate) fn enter() -> io::Result<ratatui::DefaultTerminal> {
     // The screen is the application's own: its surfaces are colours, so they
     // are drawn even where NO_COLOR asks command output to stay plain.
     ratatui::crossterm::style::force_color_output(true);
@@ -72,7 +72,7 @@ pub fn enter() -> io::Result<ratatui::DefaultTerminal> {
 }
 
 /// Gives the terminal back as it was.
-pub fn leave() {
+pub(crate) fn leave() {
     release();
     ratatui::restore();
 }
@@ -86,7 +86,7 @@ fn release() {
 
 /// What a click landed on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Click {
+pub(crate) enum Click {
     /// A line that folds: it opened, or closed.
     Fold(Fold),
     /// The message of that turn: it is to be changed.
@@ -111,7 +111,7 @@ fn dismissal(text: &str, written: Option<usize>) -> &str {
 /// A key that edits `draft`: what is typed is written, the arrows move the
 /// caret. A message takes line breaks (`lines`); a field is one line.
 /// Answers whether the key was one of them.
-pub fn edit(draft: &mut Draft, key: KeyEvent, lines: bool) -> bool {
+pub(crate) fn edit(draft: &mut Draft, key: KeyEvent, lines: bool) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -143,7 +143,7 @@ pub fn edit(draft: &mut Draft, key: KeyEvent, lines: bool) -> bool {
 }
 
 /// The screen as the user drives it.
-pub struct Desk {
+pub(crate) struct Desk {
     pub ui: Ui,
     /// What the terminal shows, and where the pointer is on it.
     screen: Screen,
@@ -177,7 +177,7 @@ struct Reveal {
 
 impl Desk {
     #[must_use]
-    pub fn new(ui: Ui) -> Desk {
+    pub(crate) fn new(ui: Ui) -> Desk {
         Desk {
             ui,
             screen: Screen::default(),
@@ -193,7 +193,7 @@ impl Desk {
 
     /// Another conversation takes the screen: nothing of what the user
     /// set on the one before stays, but what is being written.
-    pub fn fresh(&mut self) {
+    pub(crate) fn fresh(&mut self) {
         self.keep();
         self.kept = Kept::default();
         self.revealing = None;
@@ -210,7 +210,7 @@ impl Desk {
     /// one sent before, whose turn comes into view, or one that waits,
     /// at which the line then waits. What was being written there is kept
     /// for after.
-    pub fn edit(&mut self, of: Edited, written: Message) {
+    pub(crate) fn edit(&mut self, of: Edited, written: Message) {
         let ui = &mut self.ui;
         // From one message to another, what is kept is still what was being written.
         let saved = match ui.editing.take() {
@@ -245,7 +245,7 @@ impl Desk {
     /// written before comes back to the message box, the line no longer
     /// waits at it. Answers the message that was in the box, when one was
     /// being changed.
-    pub fn keep(&mut self) -> Option<Message> {
+    pub(crate) fn keep(&mut self) -> Option<Message> {
         let ui = &mut self.ui;
         let editing = ui.editing.take()?;
         for waiting in &mut ui.waiting {
@@ -263,14 +263,14 @@ impl Desk {
 
     /// The conversation went back to before turn `turn`: nothing set on
     /// that turn and the ones after stays.
-    pub fn forget_from(&mut self, turn: usize) {
+    pub(crate) fn forget_from(&mut self, turn: usize) {
         self.kept = Kept::default();
         self.ui.folds.forget_from(turn);
     }
 
     /// The conversation's row `to` comes first in view, or that of the
     /// screen in its place.
-    pub fn show(&mut self, to: usize) {
+    fn show(&mut self, to: usize) {
         self.revealing = None;
         let to = to.min(self.screen.most);
         // Several moves may come before the next frame: each starts from the last.
@@ -288,14 +288,14 @@ impl Desk {
     }
 
     /// The conversation `rows` down (up, when negative) from where it shows.
-    pub fn scroll(&mut self, rows: isize) {
+    pub(crate) fn scroll(&mut self, rows: isize) {
         self.show(self.screen.first.saturating_add_signed(rows));
     }
 
     /// A key for the message box or the conversation's place: what is typed
     /// is written, the arrows move the caret, bring back the messages sent
-    /// before, or scroll. Answers whether the key was one of them.
-    pub fn write(&mut self, key: KeyEvent) -> bool {
+    /// before, or scroll.
+    pub(crate) fn write(&mut self, key: KeyEvent) {
         let page = self.page();
         let width = self.screen.draft;
         let ui = &mut self.ui;
@@ -333,25 +333,23 @@ impl Desk {
                         (mentions(ui.draft.text(), |path| files.knows(path)).into_iter())
                             .find(|mention| mention.end == ui.draft.caret())
                     });
-                let known = match whole {
-                    Some(mention) => {
-                        ui.draft.cut(mention.start, mention.end);
-                        true
+                match whole {
+                    Some(mention) => ui.draft.cut(mention.start, mention.end),
+                    None => {
+                        edit(&mut ui.draft, key, true);
                     }
-                    None => edit(&mut ui.draft, key, true),
-                };
+                }
                 // A message brought back and changed is the one being written.
                 if ui.draft.text().len() != was {
                     ui.past.leave();
                 }
-                return known;
+                return;
             }
         }
-        true
     }
 
     /// What was pasted goes into the message.
-    pub fn paste(&mut self, text: &str) {
+    pub(crate) fn paste(&mut self, text: &str) {
         self.ui.draft.insert(text);
         self.ui.past.leave();
         self.suggest();
@@ -364,12 +362,12 @@ impl Desk {
     /// is typed of it, also in a command's text. A menu the user dismissed
     /// stays shut until the message changes; a message brought back is
     /// not one being written, and opens none of the commands.
-    pub fn suggest(&mut self) {
+    pub(crate) fn suggest(&mut self) {
         let ui = &mut self.ui;
         let text = ui.draft.text();
-        let offer = (ui.commands.as_deref())
-            .filter(|_| !ui.past.browsing())
-            .and_then(|commands| slash::offer(text, commands));
+        let offer = (!ui.past.browsing())
+            .then(|| slash::offer(text, &ui.commands))
+            .flatten();
         let listing = offer.as_ref().is_some_and(|offer| offer.written.is_none());
         let word = (ui.live && !listing)
             .then(|| mention::word_at(text, ui.draft.caret()))
@@ -412,7 +410,7 @@ impl Desk {
     /// the commands: the arrows choose a row, Enter and Tab pick it, Esc
     /// dismisses the menu. Answers whether the key was the menu's: Enter
     /// on a command that goes at once (`pick`) is still to send it.
-    pub fn menu_key(&mut self, key: KeyEvent) -> bool {
+    pub(crate) fn menu_key(&mut self, key: KeyEvent) -> bool {
         let ui = &mut self.ui;
         let (count, at) = match (&ui.slash, &ui.menu) {
             (Some(slash), _) => (slash.count(), slash.at),
@@ -452,7 +450,7 @@ impl Desk {
     /// file, a space after it. A command is written whole, a space after
     /// it for what it takes; one that takes nothing more (`Slash::goes`)
     /// is written as it runs. Answers whether the message is to go at once.
-    pub fn pick(&mut self, at: usize) -> bool {
+    pub(crate) fn pick(&mut self, at: usize) -> bool {
         if let Some(slash) = &self.ui.slash {
             let Some(command) = slash.found.get(at).filter(|_| slash.written.is_none()) else {
                 return false;
@@ -499,13 +497,13 @@ impl Desk {
 
     /// How many rows a page key moves the screen by.
     #[must_use]
-    pub fn page(&self) -> isize {
+    pub(crate) fn page(&self) -> isize {
         isize::from(self.height.saturating_sub(10).max(1).cast_signed())
     }
 
     /// The mouse: the wheel scrolls, a click opens or closes the line it is
     /// on. Answers what was clicked.
-    pub fn mouse(&mut self, mouse: MouseEvent) -> Option<Click> {
+    pub(crate) fn mouse(&mut self, mouse: MouseEvent) -> Option<Click> {
         self.pointer = Some((mouse.column, mouse.row));
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -594,7 +592,7 @@ impl Desk {
     }
 
     /// The kernel's panel opens, or closes to its rail.
-    pub fn toggle_panel(&mut self) {
+    pub(crate) fn toggle_panel(&mut self) {
         self.ui.panel = !self.ui.panel;
         self.ui.panel_at = self.ui.wall;
         self.ui.panel_top = 0;
@@ -603,7 +601,7 @@ impl Desk {
     /// A fold the user set is on its way, or the panel, the messages that
     /// wait, or the effort's track.
     #[must_use]
-    pub fn moving(&self) -> bool {
+    pub(crate) fn moving(&self) -> bool {
         let wall = self.ui.wall;
         self.ui.folds.moving(wall)
             || wall - self.ui.panel_at < FADE_IN
@@ -616,7 +614,7 @@ impl Desk {
     /// # Errors
     ///
     /// The terminal could not be written.
-    pub fn draw(
+    pub(crate) fn draw(
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
         chat: &Chat,

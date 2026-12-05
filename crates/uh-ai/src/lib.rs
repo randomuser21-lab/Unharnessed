@@ -10,8 +10,8 @@
 //! surface is the streaming facade ([`stream`]/[`complete`]/[`stream_simple`]/
 //! [`complete_simple`]), the [`Provider`] trait, the
 //! faux provider for tests/tooling, model helpers, env-key resolution, and the
-//! overflow / stream-failure / JSON-repair utilities consumed by the agent
-//! layer.
+//! overflow / stream-failure / JSON-repair utilities consumed by the session
+//! engine.
 //!
 //! Wire-shape enums mirror the TS tagged unions 1:1, so `large_enum_variant`
 //! and `result_large_err` are allowed crate-wide rather than boxing payloads.
@@ -29,15 +29,15 @@ mod stream;
 
 pub use event_stream::{AssistantMessageEventExt, AssistantMessageEventStream};
 pub use providers::faux;
-pub use providers::simple_options::{compaction_output_reserve, default_request_max_tokens};
+pub use providers::simple_options::compaction_output_reserve;
 pub use registry::Provider;
 pub use stream::{complete, complete_simple, stream, stream_simple};
 
-// Cross-crate surface consumed by the agent layer (uh-ai owned).
+// Cross-crate surface consumed by the session engine (uh-ai owned).
 pub mod utils {
     //! Overflow detection, stream-failure classification, JSON repair parsing,
-    //! and structured diagnostics — the parts of the TS `utils/` the agent
-    //! layer calls. SSE decoding is re-exported for consumers; HTTP plumbing
+    //! and structured diagnostics — the parts of the TS `utils/` the session
+    //! engine calls. SSE decoding is re-exported for consumers; HTTP plumbing
     //! and the hash helpers stay crate-internal.
     pub use crate::utils_inner::diagnostics;
     pub use crate::utils_inner::json_parse;

@@ -91,12 +91,19 @@ impl Agent {
         });
         let said = tell.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(errors).lines().map_while(Result::ok) {
+            // A line that is not UTF-8 is an error, not the end of the output.
+            for line in BufReader::new(errors).lines().filter_map(Result::ok) {
                 said(Told::Said(line));
             }
         });
         std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
+            for line in BufReader::new(output).lines().filter_map(|line| match line {
+                Ok(line) => Some(line),
+                Err(error) => {
+                    tracing::error!(event = "tui_error", error = %error, "the agent's output is not UTF-8");
+                    None
+                }
+            }) {
                 // What is not a frame is not for the conversation.
                 if let Ok(frame) = serde_json::from_str::<Value>(&line) {
                     tell(Told::Frame(frame));

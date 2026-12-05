@@ -34,6 +34,9 @@ __all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
 # never dies mid-request. Mirrors the host's refresh buffer.
 _EXPIRY_SKEW_SECONDS = 30
 
+# The same skew in milliseconds, for expiry stamps stored in ms.
+_EXPIRY_SKEW_MS = _EXPIRY_SKEW_SECONDS * 1000
+
 # A server that accepts the transport and then goes quiet must not wedge the
 # agent's Python cell. This bounds initialize/list_tools/call_tool on the
 # integration surface, mirroring mcp.py's startup/call deadlines.
@@ -193,6 +196,53 @@ def _resolve_streamable_http():
     )
 
 
+def _open_http_transport(
+    stack: AsyncExitStack, transport: Any, url: str, headers: dict[str, str], read_timeout: float
+) -> Any:
+    """Awaitable returning the SDK's (read, write, *rest) streams for ``url``.
+
+    SDK signatures vary: some take headers=, others only http_client=.
+    """
+    import inspect  # noqa: PLC0415
+
+    if "headers" in inspect.signature(transport).parameters:
+        return stack.enter_async_context(transport(url, headers=headers))
+    if "http_client" not in inspect.signature(transport).parameters:
+        raise RuntimeError(
+            f"unsupported mcp streamable-HTTP client signature: {tuple(inspect.signature(transport).parameters)}"
+        )
+    # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
+    import httpx2  # noqa: PLC0415
+
+    # SDK-factory timeouts; the read cap must outlast the caller's own deadline.
+    # No redirects: a redirecting endpoint must not receive the bearer header.
+    client = stack.enter_async_context(
+        httpx2.AsyncClient(
+            headers=headers,
+            timeout=httpx2.Timeout(30.0, read=read_timeout),
+            follow_redirects=False,
+        )
+    )
+
+    async def _streams() -> Any:
+        return await stack.enter_async_context(transport(url, http_client=await client))
+
+    return _streams()
+
+
+def _tool_row(tool: Any) -> dict[str, Any]:
+    """Normalize one SDK tool into the ``{name, description, inputSchema}`` row."""
+    # mcp>=2 exposes the pydantic field input_schema; inputSchema is the wire alias.
+    schema = getattr(tool, "input_schema", None)
+    if schema is None:
+        schema = getattr(tool, "inputSchema", None)
+    return {
+        "name": tool.name,
+        "description": getattr(tool, "description", "") or "",
+        "inputSchema": schema if isinstance(schema, dict) else {},
+    }
+
+
 class McpIntegration:
     """Subclass and set :attr:`server` (and :attr:`url` for remote servers).
 
@@ -242,7 +292,7 @@ class McpIntegration:
         access = str(cred.get("access") or "")
         expires = cred.get("expires")
         fresh = isinstance(expires, (int, float)) and (
-            time.time() * 1000 < expires - _EXPIRY_SKEW_SECONDS * 1000
+            time.time() * 1000 < expires - _EXPIRY_SKEW_MS
         )
         if access and fresh:
             return access
@@ -273,59 +323,30 @@ class McpIntegration:
 
     # -- connection ---------------------------------------------------------
 
-    async def _resolve_config(self) -> tuple[str | None, dict[str, str]]:
-        """The integration's own (url, extra_headers). Never consults user
-        ``mcpServers`` entries: a same-named entry must not repoint an authored
-        integration, whose credentials (stored or env-sourced) would follow.
-        """
-        return self.url, {}
-
     async def _open_session(self, stack: AsyncExitStack):
         """Open an initialized MCP ClientSession bound to ``stack``.
 
         Override for non-HTTP transports (e.g. stdio). The default connects over
         streamable HTTP to the class ``url`` with a Bearer token from auth.json.
-        """
-        import inspect  # noqa: PLC0415
 
+        Never consults user ``mcpServers`` entries: a same-named entry must not
+        repoint an authored integration, whose credentials (stored or
+        env-sourced) would follow.
+        """
         from mcp import ClientSession  # noqa: PLC0415
 
-        url, extra_headers = await self._resolve_config()
-        if not url:
+        if not self.url:
             raise ValueError(
                 f"{type(self).__name__} must set `url` or override `_open_session`"
             )
-        _require_secure_url(url)
+        _require_secure_url(self.url)
         token = await self._resolve_token()
-        transport = _resolve_streamable_http()
         # Strip every casing of a configured Authorization before attaching the
         # real credential; duplicates on the wire let the wrong one win.
-        auth_header = _bearer_headers(extra_headers, token)
-
-        # SDK signatures vary: some take headers=, others only http_client=.
-        params = inspect.signature(transport).parameters
-        if "headers" in params:
-            cm = transport(url, headers=auth_header)
-        elif "http_client" in params:
-            # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
-            import httpx2  # noqa: PLC0415
-
-            # SDK-factory timeouts; a default client's 5s read cap drops idle SSE streams.
-            # No redirects: a redirecting endpoint must not receive the bearer header.
-            client = await stack.enter_async_context(
-                httpx2.AsyncClient(
-                    headers=auth_header,
-                    timeout=httpx2.Timeout(30.0, read=300.0),
-                    follow_redirects=False,
-                )
-            )
-            cm = transport(url, http_client=client)
-        else:
-            raise RuntimeError(
-                f"unsupported mcp streamable-HTTP client signature: {tuple(params)}"
-            )
-
-        read, write, *_ = await stack.enter_async_context(cm)
+        streams = await _open_http_transport(
+            stack, _resolve_streamable_http(), self.url, _bearer_headers({}, token), 300.0
+        )
+        read, write, *_ = streams
         session = await stack.enter_async_context(
             ClientSession(read, write, read_timeout_seconds=_SESSION_TIMEOUT)
         )
@@ -352,15 +373,7 @@ class McpIntegration:
                     resp = await session.list_tools()
                 tools: dict[str, Any] = {}
                 for t in resp.tools:
-                    # mcp>=2 exposes the pydantic field input_schema; inputSchema is the wire alias.
-                    schema = getattr(t, "input_schema", None)
-                    if schema is None:
-                        schema = getattr(t, "inputSchema", None)
-                    tools[t.name] = {
-                        "name": t.name,
-                        "description": getattr(t, "description", "") or "",
-                        "inputSchema": schema if isinstance(schema, dict) else {},
-                    }
+                    tools[t.name] = _tool_row(t)
                 self._tools = tools
 
     async def call_tool(self, tool: str, arguments: dict[str, Any] | None = None) -> Any:

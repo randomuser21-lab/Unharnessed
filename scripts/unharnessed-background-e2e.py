@@ -12,7 +12,7 @@ stopped by closing its input or by SIGTERM saves its kernel first), stop-big
 (how long that save takes for a big namespace).
 Writes <out-dir>/<case>-*.out: the command run, then every ACP frame with the
 seconds since start. The kernel venv lives in <out-dir> (UNHARNESSED_BIN picks
-the binary, default target/release/unharnessed). Exits non-zero when a check
+the binary, default target/debug/unharnessed). Exits non-zero when a check
 fails.
 """
 import json
@@ -26,7 +26,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/release/unharnessed"))
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 CASES = sys.argv[2:] or ["identity", "reload", "venv-lock", "stop", "stop-big"]
 # A throwaway HOME and agent dirs: no credentials, so the faux provider is

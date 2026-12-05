@@ -14,12 +14,12 @@ use crate::fold::{Fold, Folds};
 use crate::text::clean;
 
 /// A command's lines the panel shows.
-pub const TAIL_LINES: usize = 7;
+pub(crate) const TAIL_LINES: usize = 7;
 /// An ended command stays this long, then goes; a stopped one, less.
 const OK_STAYS: f64 = 2.8;
 const KILLED_STAYS: f64 = 0.9;
 /// How long a row takes to leave.
-pub const LEAVE: f64 = 0.46;
+pub(crate) const LEAVE: f64 = 0.46;
 /// How often an open command's last lines are asked for again, and a value
 /// the kernel was too busy to give.
 const TAIL_EVERY: f64 = 1.0;
@@ -29,7 +29,7 @@ const INTERRUPT: &str = "^C";
 
 /// How a command stands on the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
+pub(crate) enum Phase {
     Running,
     Ok,
     Killed,
@@ -37,14 +37,14 @@ pub enum Phase {
 }
 
 #[derive(Clone, Debug)]
-pub struct TailLine {
+pub(crate) struct TailLine {
     pub text: String,
     /// When it came, if the tail had lines before it: it comes in.
     pub fresh: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
-pub struct Command {
+pub(crate) struct Command {
     /// Its own number on the panel, for as long as it is listed.
     pub key: usize,
     pub id: String,
@@ -77,7 +77,7 @@ impl Command {
 
     /// When the row starts to leave, once the command has ended.
     #[must_use]
-    pub fn leaves(&self) -> Option<f64> {
+    pub(crate) fn leaves(&self) -> Option<f64> {
         let stays = match self.phase {
             Phase::Running => return None,
             Phase::Ok => OK_STAYS,
@@ -90,7 +90,7 @@ impl Command {
 
 /// The start of a variable's value, as the kernel formats it.
 #[derive(Clone, Debug)]
-pub struct Preview {
+pub(crate) struct Preview {
     pub text: String,
     /// It keeps its columns (a table, a repr over lines); else it wraps.
     pub code: bool,
@@ -99,7 +99,7 @@ pub struct Preview {
 }
 
 #[derive(Clone, Debug)]
-pub struct Variable {
+pub(crate) struct Variable {
     /// Its own number on the panel, for as long as it is listed.
     pub key: usize,
     pub name: String,
@@ -123,7 +123,7 @@ pub struct Variable {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Job {
+pub(crate) struct Job {
     pub id: String,
     pub status: String,
     pub source_index: usize,
@@ -131,7 +131,7 @@ pub struct Job {
 }
 
 #[derive(Debug, Default)]
-pub struct Kernel {
+pub(crate) struct Kernel {
     pub commands: Vec<Command>,
     pub jobs: Vec<Job>,
     pub variables: Vec<Variable>,
@@ -146,12 +146,12 @@ pub struct Kernel {
 impl Kernel {
     /// Nothing to show: the panel is not drawn.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.commands.is_empty() && self.jobs.is_empty() && self.variables.is_empty()
     }
 
     /// `_unharnessed/kernel/changed`: a list, again, each time it changes.
-    pub fn changed(&mut self, now: f64, params: &Value) {
+    pub(crate) fn changed(&mut self, now: f64, params: &Value) {
         if let Some(commands) = params.get("commands").and_then(Value::as_array) {
             self.set_commands(now, commands);
         }
@@ -186,7 +186,13 @@ impl Kernel {
         for command in list {
             let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default();
             let id = text("id");
-            let started = *self.seen.entry(id.to_string()).or_insert(now);
+            let started = match self.seen.get(id) {
+                Some(started) => *started,
+                None => {
+                    self.seen.insert(id.to_string(), now);
+                    now
+                }
+            };
             let running = text("status") == "running";
             let killed = command
                 .get("killed")
@@ -312,7 +318,7 @@ impl Kernel {
     /// The panel asked the agent to stop command `id`
     /// (`_unharnessed/kernel/kill`): it shows stopped at once; the agent's
     /// list then says it ended.
-    pub fn stop(&mut self, now: f64, id: &str) {
+    pub(crate) fn stop(&mut self, now: f64, id: &str) {
         let running = |row: &&mut Command| row.id == id && row.phase == Phase::Running;
         if let Some(row) = self.commands.iter_mut().find(running) {
             row.phase = Phase::Killed;
@@ -321,7 +327,7 @@ impl Kernel {
     }
 
     /// The agent could not stop command `id`: it runs on, and shows so.
-    pub fn unstopped(&mut self, id: &str) {
+    pub(crate) fn unstopped(&mut self, id: &str) {
         let stopping =
             |row: &&mut Command| row.id == id && row.phase == Phase::Killed && row.ended.is_none();
         if let Some(row) = self.commands.iter_mut().find(stopping) {
@@ -335,7 +341,7 @@ impl Kernel {
     /// `_unharnessed/kernel/preview` answered for the variable `name`: the
     /// start of its value, or why the kernel could not show it. While a cell
     /// runs the kernel reads no value (`busy`): what was shown stays.
-    pub fn previewed(&mut self, name: &str, preview: Result<Preview, String>) {
+    pub(crate) fn previewed(&mut self, name: &str, preview: Result<Preview, String>) {
         let Some(row) = self
             .variables
             .iter_mut()
@@ -358,7 +364,7 @@ impl Kernel {
     /// variables whose value is missing or of an object since replaced, and
     /// the ids of the open running commands whose last lines are due. They
     /// count as asked from `now`.
-    pub fn wanted(&mut self, now: f64, open: &Folds) -> (Vec<String>, Vec<String>) {
+    pub(crate) fn wanted(&mut self, now: f64, open: &Folds) -> (Vec<String>, Vec<String>) {
         let due = |asked: Option<f64>, every: f64| asked.is_none_or(|asked| now - asked >= every);
         let mut names = Vec::new();
         for row in &mut self.variables {
@@ -386,7 +392,7 @@ impl Kernel {
 
     /// `_unharnessed/kernel/tail` answered: command `id`'s last lines. The
     /// new tail is the old one moved up; the lines that came since come in.
-    pub fn tail(&mut self, now: f64, id: &str, tail: &str) {
+    pub(crate) fn tail(&mut self, now: f64, id: &str, tail: &str) {
         // A stopped command's lines are closed: what was asked before stays out.
         let listed = |row: &&mut Command| row.id == id && row.phase != Phase::Killed;
         let Some(row) = self.commands.iter_mut().find(listed) else {
@@ -426,7 +432,7 @@ impl Kernel {
     }
 
     /// The kernel went with its agent: every row leaves.
-    pub fn gone(&mut self, now: f64) {
+    pub(crate) fn gone(&mut self, now: f64) {
         for row in &mut self.commands {
             if row.ended.is_none() {
                 row.phase = Phase::Ended;
@@ -439,7 +445,7 @@ impl Kernel {
     }
 
     /// The rows that finished leaving are dropped.
-    pub fn tick(&mut self, now: f64) {
+    pub(crate) fn tick(&mut self, now: f64) {
         self.commands
             .retain(|row| row.leaves().is_none_or(|leaves| now < leaves + LEAVE));
         self.variables
@@ -482,7 +488,7 @@ fn meta_of(variable: &Value) -> String {
 
 /// `1,204,000`.
 #[must_use]
-pub fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (at, digit) in digits.chars().enumerate() {

@@ -76,7 +76,9 @@ pub enum KernelChange {
     Bash,
     Cell,
     Restored,
-    /// A detached ipython job was registered, transitioned or killed.
+    /// A detached ipython job was registered, transitioned or killed. The
+    /// kernel never emits this: the host raises it itself (the session
+    /// engine's job registry), so a kernel-only listener never sees it.
     IpythonJob,
 }
 
@@ -137,8 +139,6 @@ pub struct ExecuteOptions {
     pub signal: Option<crate::kernel::cancellation::AbortSignal>,
     /// Streaming callback for stdout/stderr chunks.
     pub on_stream: Option<StreamCallback>,
-    /// Cap stdout / stderr / result at this many characters. Default 65536.
-    pub max_output_chars: Option<usize>,
     /// Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution.
     pub internal: bool,
     /// The protocol repair's own request; exempt from waiting on the repair it belongs to.
@@ -182,18 +182,6 @@ impl HostRequestHandlers {
         let mut map = Arc::try_unwrap(std::mem::take(&mut self.handlers))
             .unwrap_or_else(|shared| (*shared).clone());
         map.insert(request_type.into(), handler);
-        self.handlers = Arc::new(map);
-    }
-
-    /// Merge another registry into this one; the other registry's entries
-    /// win on key collisions (later registrations override).
-    pub fn merge(&mut self, other: Self) {
-        let other_map = Arc::try_unwrap(other.handlers).unwrap_or_else(|shared| (*shared).clone());
-        let mut map = Arc::try_unwrap(std::mem::take(&mut self.handlers))
-            .unwrap_or_else(|shared| (*shared).clone());
-        for (key, handler) in other_map {
-            map.insert(key, handler);
-        }
         self.handlers = Arc::new(map);
     }
 

@@ -24,15 +24,26 @@ child = subprocess.Popen(
     stdout=subprocess.PIPE,
     text=True,
 )
-frames: "queue.Queue[dict]" = queue.Queue()
+frames: "queue.Queue[dict | None]" = queue.Queue()
+bad: list[str] = []
 
 
 def read_frames() -> None:
     for line in child.stdout:
         line = line.strip()
-        if line:
-            print(line, flush=True)
-            frames.put(json.loads(line))
+        if not line:
+            continue
+        print(line, flush=True)
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError as exc:
+            bad.append(f"non-JSON frame ({exc}): {line}")
+            break
+        if not isinstance(frame, dict):
+            bad.append(f"non-object frame: {line}")
+            break
+        frames.put(frame)
+    frames.put(None)
 
 
 threading.Thread(target=read_frames, daemon=True).start()
@@ -46,6 +57,8 @@ def request(method: str, params: dict) -> dict:
     child.stdin.flush()
     while True:
         frame = frames.get(timeout=TIMEOUT_S)
+        if frame is None:
+            sys.exit(f"{method} failed: the agent sent no answer ({'; '.join(bad) or 'its output ended'})")
         if frame.get("id") == next_id and "method" not in frame:
             if "error" in frame:
                 sys.exit(f"{method} failed: {frame['error']}")

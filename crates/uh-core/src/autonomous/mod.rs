@@ -340,7 +340,7 @@ pub fn add_autonomous_continuation(state: &mut AutonomousRuntimeState) {
 /// Cache-read tokens are repeated context served from the provider cache;
 /// count input + output + cache-write only.
 #[must_use]
-pub fn autonomous_token_delta(usage: Option<&uh_types::ai::Usage>) -> u64 {
+fn autonomous_token_delta(usage: Option<&uh_types::ai::Usage>) -> u64 {
     match usage {
         Some(usage) => usage.input + usage.output + usage.cache_write,
         None => 0,

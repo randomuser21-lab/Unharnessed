@@ -233,7 +233,8 @@ impl UpdateProducer {
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> bool {
-        self.publish_many(&[update.clone()], turn_id, phase, outcome).await
+        self.publish_many(&[update.clone()], turn_id, phase, outcome)
+            .await
     }
 
     /// Publish a whole batch under a single lock hold. Used when a caller

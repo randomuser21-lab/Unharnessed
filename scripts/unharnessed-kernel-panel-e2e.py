@@ -10,7 +10,7 @@ usage: scripts/unharnessed-kernel-panel-e2e.py <out-dir>
 Writes <out-dir>/kernel_panel.out and kernel_panel_prewarm.out: the command
 run, then every ACP frame with the seconds since start. The kernel venv
 lives in <out-dir> (UNHARNESSED_BIN picks the binary, default
-target/release/unharnessed). Exits non-zero when a check fails.
+target/debug/unharnessed). Exits non-zero when a check fails.
 """
 import json
 import os
@@ -23,7 +23,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/release/unharnessed"))
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 WORK = OUT / "work"
 WORK.mkdir(parents=True, exist_ok=True)
@@ -71,10 +72,10 @@ RESPONSES = [call(CELL), "started", "quick noted", "server stop noted", "spare",
 
 def launch(name, env, header):
     """Start one `--mode acp` process; the helpers below talk to the last one."""
-    global child, start, frames, inbox, answers, out, ids
+    global child, start, frames, inbox, answers, out, ids, err
     child = subprocess.Popen([BIN, "--mode", "acp", "--session-dir", str(WORK / "sessions")],
                              cwd=WORK, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True, env=env)
+                             stderr=open(OUT / f"{name}.err", "w"), text=True, env=env)
     start = time.time()
     frames, inbox, answers = [], queue.Queue(), {}
     out = open(OUT / f"{name}.out", "w")
@@ -97,8 +98,11 @@ def launch(name, env, header):
 def close(session):
     wait(send("session/close", {"sessionId": session}))
     child.stdin.close()
-    child.wait(timeout=60)
+    code = child.wait(timeout=60)
     out.close()
+    err.close()
+    if code:
+        print(f"# {out.name}: exit {code}\n{Path(err.name).read_text()}", flush=True)
 
 
 def send(method, params):

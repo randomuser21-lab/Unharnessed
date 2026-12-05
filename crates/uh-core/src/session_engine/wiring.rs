@@ -1,6 +1,5 @@
 use super::{
-    auxiliary_model, compaction, image_model_routing, ipython_state, provider_adapter,
-    AgentSession,
+    auxiliary_model, compaction, image_model_routing, ipython_state, provider_adapter, AgentSession,
 };
 
 impl AgentSession {

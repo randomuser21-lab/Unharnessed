@@ -170,11 +170,7 @@ fn parse_rpc_response(
     let text = std::str::from_utf8(body).map_err(|_| PROBE_ERROR_INVALID_RESPONSE)?;
     let mut decoder = uh_ai::utils::sse::SseDecoder::new();
     let mut parsed = None;
-    for event in decoder
-        .push_text(text)
-        .into_iter()
-        .chain(decoder.finish())
-    {
+    for event in decoder.push_text(text).into_iter().chain(decoder.finish()) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.data.trim()) {
             parsed = Some(value);
         }

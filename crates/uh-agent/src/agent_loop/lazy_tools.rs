@@ -36,9 +36,6 @@ pub const DESCRIPTION_PREVIEW_CHARS: usize = 200;
 /// Default cap on how many tools one `search_tools` call returns.
 pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 
-/// Rough chars-per-token ratio used only for the evidence estimate.
-const CHARS_PER_TOKEN: usize = 4;
-
 /// One tool's full definition as the registry stores it: everything the model
 /// would otherwise see eagerly, plus the live tool the stub delegates to.
 pub struct LoadedTool {
@@ -68,20 +65,13 @@ pub struct SearchHit {
 /// an ellipsis when it was cut. `max == 0` yields just the ellipsis when the
 /// text is non-empty.
 #[must_use]
-pub fn truncate_description(text: &str, max: usize) -> String {
+fn truncate_description(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
     let mut out: String = text.chars().take(max).collect();
     out.push('\u{2026}');
     out
-}
-
-/// Rough token estimate (~`CHARS_PER_TOKEN` chars/token). Evidence only — the
-/// lazy path never branches on it.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(CHARS_PER_TOKEN)
 }
 
 /// The placeholder schema a stub exposes until the tool is loaded. Valid but
@@ -174,10 +164,7 @@ impl LazyToolRegistry {
                 loaded.insert(tool.name.clone());
                 SearchHit {
                     name: tool.name.clone(),
-                    description: truncate_description(
-                        &tool.description,
-                        DESCRIPTION_PREVIEW_CHARS,
-                    ),
+                    description: truncate_description(&tool.description, DESCRIPTION_PREVIEW_CHARS),
                     parameters: tool.parameters.clone(),
                 }
             })
@@ -195,10 +182,7 @@ impl LazyToolRegistry {
             .map(|tool| {
                 Arc::new(LazyToolStub {
                     name: tool.name.clone(),
-                    description: truncate_description(
-                        &tool.description,
-                        DESCRIPTION_PREVIEW_CHARS,
-                    ),
+                    description: truncate_description(&tool.description, DESCRIPTION_PREVIEW_CHARS),
                     full_parameters: tool.parameters.clone(),
                     placeholder: placeholder_schema(),
                     tool: Arc::clone(&tool.tool),
@@ -269,7 +253,9 @@ impl AgentTool for LazyToolStub {
         signal: AbortSignal,
         on_update: AgentToolUpdateCallback,
     ) -> crate::BoxFut<'static, anyhow::Result<AgentToolResult>> {
-        self.tool.clone().execute(tool_call_id, params, signal, on_update)
+        self.tool
+            .clone()
+            .execute(tool_call_id, params, signal, on_update)
     }
 
     fn execute_batch(
@@ -295,7 +281,7 @@ impl AgentTool for SearchToolsTool {
         SEARCH_TOOLS_TOOL_NAME
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Find tools by name or purpose and load their full parameter schemas. \
          Call this before using any tool whose schema you have not seen: pass a \
          `query` (a word from the tool's name or what it does; empty lists the \
@@ -430,20 +416,17 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tokens_rounds_up() {
-        assert_eq!(estimate_tokens(""), 0);
-        assert_eq!(estimate_tokens("abcd"), 1);
-        assert_eq!(estimate_tokens("abcde"), 2);
-    }
-
-    #[test]
     fn stub_hides_schema_until_searched() {
-        let registry = LazyToolRegistry::from_tools(vec![tool("read_file", "Read a file from disk")]);
+        let registry =
+            LazyToolRegistry::from_tools(vec![tool("read_file", "Read a file from disk")]);
         let stubs = registry.stub_tools();
         let stub = &stubs[0];
         assert_eq!(stub.name(), "read_file");
         // Placeholder schema exposes no properties before loading.
-        assert!(stub.parameters()["properties"].as_object().unwrap().is_empty());
+        assert!(stub.parameters()["properties"]
+            .as_object()
+            .unwrap()
+            .is_empty());
         assert!(!registry.is_loaded("read_file"));
 
         // A search loads it and upgrades the stub's schema in place.

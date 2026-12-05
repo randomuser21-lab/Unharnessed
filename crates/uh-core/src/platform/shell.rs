@@ -182,7 +182,7 @@ fn windows_git_bash_search_paths() -> Vec<String> {
 /// POSIX uses `/bin/bash` else `/bin/sh`. `None` when no shell resolves
 /// (kernel startup must not fail; `bash()` raises its teaching error).
 #[cfg(unix)]
-pub fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
+fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
     if let Some(explicit) = custom_shell_path.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(explicit.to_string());
     }
@@ -200,7 +200,7 @@ pub fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<Stri
 /// input, the same trust-laundering class as PATH. `None` means no shell:
 /// kernel startup must not fail, `bash()` raises its teaching error.
 #[cfg(windows)]
-pub fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
+fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
     const WINDOWS_GIT_BASH_PATHS: [&str; 2] = [
         r"C:\Program Files\Git\bin\bash.exe",
         r"C:\Program Files (x86)\Git\bin\bash.exe",
@@ -252,7 +252,7 @@ fn resolve_kernel_powershell() -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
+fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
     custom_shell_path
         .map(str::trim)
         .filter(|s| !s.is_empty())

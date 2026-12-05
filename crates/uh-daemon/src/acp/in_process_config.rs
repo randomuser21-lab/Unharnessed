@@ -149,7 +149,8 @@ pub(super) async fn handle_set_config_option(
     // on this counter, so the update cannot land after quiescence.
     mode.config_refresh_pending.send_modify(|count| *count += 1);
     session.usage.changed().await;
-    mode.config_refresh_pending.send_modify(|count| *count = count.saturating_sub(1));
+    mode.config_refresh_pending
+        .send_modify(|count| *count = count.saturating_sub(1));
 }
 
 /// One failed config operation: the TS handler's `RequestError` shape.

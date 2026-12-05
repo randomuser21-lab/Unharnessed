@@ -30,7 +30,7 @@ fn escape_control_character(ch: char) -> String {
 /// - escaping raw control characters inside strings
 /// - doubling backslashes before invalid escape characters
 #[must_use]
-pub fn repair_json(json: &str) -> String {
+pub(crate) fn repair_json(json: &str) -> String {
     let mut repaired = String::with_capacity(json.len());
     let mut in_string = false;
     let mut chars = json.chars().peekable();
@@ -100,7 +100,7 @@ pub fn repair_json(json: &str) -> String {
 /// Returns the original parse error when the text stays invalid after repair
 /// (including when the repair leaves it unchanged), otherwise the parse error
 /// of the repaired text.
-pub fn parse_json_with_repair(json: &str) -> Result<Value, serde_json::Error> {
+pub(crate) fn parse_json_with_repair(json: &str) -> Result<Value, serde_json::Error> {
     match serde_json::from_str::<Value>(json) {
         Ok(value) => Ok(value),
         Err(error) => {
@@ -132,8 +132,11 @@ pub enum ParseError {
 /// Returns `Err(ParseError::Invalid)` when the input is not usable even with
 /// truncation tolerance: a truncated top-level literal, malformed input, or
 /// trailing non-whitespace after the recovered value.
-pub fn parse_partial_json(input: &str) -> Result<Value, ParseError> {
-    let mut parser = PartialParser { text: input, pos: 0 };
+pub(crate) fn parse_partial_json(input: &str) -> Result<Value, ParseError> {
+    let mut parser = PartialParser {
+        text: input,
+        pos: 0,
+    };
     parser.skip_whitespace();
     let value = match parser.parse_value() {
         Ok(value) => value,
@@ -459,7 +462,7 @@ impl PartialParser<'_> {
 /// empty object. [`ToolArgsRepair::Ok`] carries the recovered value, which may
 /// be a partial prefix of truncated JSON.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ToolArgsRepair {
+pub(crate) enum ToolArgsRepair {
     /// Arguments recovered: either parsed as-is, repaired, or recovered as a
     /// truncation-tolerant partial value.
     Ok(Value),
@@ -474,7 +477,7 @@ pub enum ToolArgsRepair {
 /// the repaired text. Returns an explicit [`ToolArgsRepair`]; it never
 /// silently substitutes an empty object for unrecoverable input.
 #[must_use]
-pub fn repair_tool_call_arguments(raw: &str) -> ToolArgsRepair {
+pub(crate) fn repair_tool_call_arguments(raw: &str) -> ToolArgsRepair {
     // An empty (or whitespace-only) argument string is a legitimate empty
     // object, not a malformed payload.
     if raw.trim().is_empty() {
@@ -513,7 +516,7 @@ pub fn repair_tool_call_arguments(raw: &str) -> ToolArgsRepair {
 /// Attempts to parse potentially incomplete JSON during streaming.
 /// Always returns a valid object, even if the JSON is incomplete.
 #[must_use]
-pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
+pub(crate) fn parse_streaming_json(partial_json: Option<&str>) -> Value {
     let Some(partial_json) = partial_json else {
         return Value::Object(Map::new());
     };
@@ -665,8 +668,14 @@ mod tests {
         // JSON, invalid escape, truncated string/object, and genuinely
         // malformed input.
         // Empty / whitespace is a legitimate empty object.
-        assert_eq!(repair_tool_call_arguments(""), ToolArgsRepair::Ok(json!({})));
-        assert_eq!(repair_tool_call_arguments("   "), ToolArgsRepair::Ok(json!({})));
+        assert_eq!(
+            repair_tool_call_arguments(""),
+            ToolArgsRepair::Ok(json!({}))
+        );
+        assert_eq!(
+            repair_tool_call_arguments("   "),
+            ToolArgsRepair::Ok(json!({}))
+        );
         // Already-valid JSON passes through unrepaired.
         assert_eq!(
             repair_tool_call_arguments("{\"a\":1}"),

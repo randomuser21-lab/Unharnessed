@@ -711,11 +711,7 @@ mod tests {
         let auth_url = Url::parse(&ui.auth_url.lock().unwrap()).unwrap();
         assert!(!auth_url.query_pairs().any(|(key, _)| key == "resource"));
         // The root PRM location is never probed for a pathful resource.
-        let urls: Vec<String> = http
-            .seen()
-            .iter()
-            .map(|(url, _)| url.clone())
-            .collect();
+        let urls: Vec<String> = http.seen().iter().map(|(url, _)| url.clone()).collect();
         assert!(
             !urls.contains(&"https://srv.test/.well-known/oauth-protected-resource".to_string())
         );
@@ -775,11 +771,7 @@ mod tests {
             other => panic!("oauth credential expected, got {other:?}"),
         }
         // The derived PRM URL was never fetched.
-        let urls: Vec<String> = http
-            .seen()
-            .iter()
-            .map(|(url, _)| url.clone())
-            .collect();
+        let urls: Vec<String> = http.seen().iter().map(|(url, _)| url.clone()).collect();
         assert!(!urls.contains(&PLANE_PRM_URL.to_string()));
     }
 
@@ -1062,11 +1054,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("token endpoint does not match"), "{error}");
-        let urls: Vec<String> = http
-            .seen()
-            .iter()
-            .map(|(url, _)| url.clone())
-            .collect();
+        let urls: Vec<String> = http.seen().iter().map(|(url, _)| url.clone()).collect();
         assert!(!urls.contains(&"https://attacker.example/token".to_string()));
     }
 
@@ -1104,11 +1092,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("discovery mode changed"), "{error}");
-        let urls: Vec<String> = http
-            .seen()
-            .iter()
-            .map(|(url, _)| url.clone())
-            .collect();
+        let urls: Vec<String> = http.seen().iter().map(|(url, _)| url.clone()).collect();
         assert!(!urls.contains(&PLANE_TOKEN.to_string()));
     }
 
@@ -1176,11 +1160,7 @@ mod tests {
             }
             other => panic!("oauth credential expected, got {other:?}"),
         }
-        let urls: Vec<String> = http
-            .seen()
-            .iter()
-            .map(|(url, _)| url.clone())
-            .collect();
+        let urls: Vec<String> = http.seen().iter().map(|(url, _)| url.clone()).collect();
         assert!(!urls.contains(&ORIGIN_REGISTER.to_string()));
     }
 }

@@ -33,7 +33,7 @@ use crate::tools::tool_definition::{
 };
 
 /// Mime types the model context accepts as images.
-pub const IMAGE_MIME_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+const IMAGE_MIME_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
 // ---------------------------------------------------------------------------
 // Kernel execution types
@@ -167,7 +167,7 @@ pub struct IpythonToolOptions {
     pub session_id: String,
 }
 
-pub fn ipython_tool_schema() -> serde_json::Value {
+fn ipython_tool_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "required": ["code"],
@@ -252,7 +252,7 @@ fn validate_wait_for_handle(value: &Value) -> anyhow::Result<String> {
 }
 
 /// Turn kernel image attachments into image blocks; non-images are dropped.
-pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
+fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
     attachments
         .iter()
         .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
@@ -301,25 +301,18 @@ async fn ensure_and_execute(
         .await
         .map_err(KernelExecError::Other)?;
     manager
-        .execute(
-            code,
-            KernelExecuteOptions { signal, on_stream },
-        )
+        .execute(code, KernelExecuteOptions { signal, on_stream })
         .await
 }
 
-#[tracing::instrument(
-    level = "debug",
-    name = "tool_ipython_execute",
-    skip(options, on_update)
-    fields(code),
-)]
-pub async fn execute_ipython(
+/// Run one kernel request and return the typed kernel outcome, so callers
+/// that need the raw streams do not re-parse the `details` JSON.
+async fn run_ipython(
     options: &IpythonToolOptions,
     code: &str,
     signal: Option<AbortSignal>,
     on_update: Option<OnUpdate>,
-) -> anyhow::Result<ToolExecutionResult> {
+) -> anyhow::Result<ExecuteResult> {
     let report_startup_progress: BootstrapProgressHandler = {
         let on_update = on_update.clone();
         Arc::new(move |message: &str| {
@@ -354,7 +347,22 @@ pub async fn execute_ipython(
     )
     .await;
 
-    let r = result.map_err(|err| anyhow::anyhow!("{}", err.message()))?;
+    result.map_err(|err| anyhow::anyhow!("{}", err.message()))
+}
+
+#[tracing::instrument(
+    level = "debug",
+    name = "tool_ipython_execute",
+    skip(options, on_update)
+    fields(code),
+)]
+pub async fn execute_ipython(
+    options: &IpythonToolOptions,
+    code: &str,
+    signal: Option<AbortSignal>,
+    on_update: Option<OnUpdate>,
+) -> anyhow::Result<ToolExecutionResult> {
+    let r = run_ipython(options, code, signal, on_update).await?;
 
     let text = format_execute_text(&r, r.background_output.as_deref());
 
@@ -404,9 +412,10 @@ pub async fn execute_ipython(
 // the host sees it, so a larger advertised file cap could never be reached:
 // the output file was already truncated upstream and the "full output"
 // message lied. Align the advertised caps with what the runtime delivers.
-// A session can hold at most 16 such files (`MAX_PARALLEL_CELLS`).
+/// One session can hold at most `MAX_PARALLEL_CELLS` such files.
 const MAX_OUTPUT_FILE_BYTES: u64 = crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS as u64;
-const MAX_OUTPUT_SESSION_BYTES: u64 = 16 * MAX_OUTPUT_FILE_BYTES;
+const MAX_OUTPUT_SESSION_BYTES: u64 =
+    crate::session_engine::ipython_jobs::MAX_PARALLEL_CELLS as u64 * MAX_OUTPUT_FILE_BYTES;
 
 fn private_file_at(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
@@ -619,7 +628,6 @@ fn wait_for_prefix(waited: &[(String, JobOutcome)]) -> String {
 /// proxy attributes every chunk to its cell, so the model sees separate
 /// `[n]` blocks without losing shared state. CPU-bound cells still contend on
 /// the GIL; I/O and `bash()` handles genuinely overlap.
-#[allow(clippy::too_many_arguments)]
 async fn execute_shared_concurrent_cells(
     options: &IpythonToolOptions,
     unique_cells: Vec<(usize, String)>,
@@ -687,20 +695,14 @@ await _uh_main()
 "
     );
 
-    let result = execute_ipython(options, &wrapper, signal, on_update).await?;
-    let details = result.details.clone().unwrap_or_default();
-    let stdout = details
-        .get("stdout")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let result = run_ipython(options, &wrapper, signal, on_update).await?;
     let prefix = format!("{token} ");
     let mut outcomes: HashMap<usize, (String, String, u64)> = HashMap::new();
     // Raw fd writes (os.write, C extensions, inherited subprocess handles)
     // never carry a cell token. Surface them instead of silently dropping
     // them, like the single-cell path does with `[background output ...]`.
     let mut unattributed = String::new();
-    for line in stdout.lines() {
+    for line in result.stdout.lines() {
         let Some(rest) = line.strip_prefix(&prefix) else {
             unattributed.push_str(line);
             unattributed.push('\n');
@@ -729,13 +731,13 @@ await _uh_main()
         let duration_ms = value.get("ms").and_then(Value::as_u64).unwrap_or(0);
         outcomes.insert(index as usize, (status, body, duration_ms));
     }
-    if let Some(stderr) = details.get("stderr").and_then(Value::as_str) {
-        unattributed.push_str(stderr);
-        if !stderr.ends_with('\n') {
+    if !result.stderr.is_empty() {
+        unattributed.push_str(&result.stderr);
+        if !result.stderr.ends_with('\n') {
             unattributed.push('\n');
         }
     }
-    if let Some(background) = details.get("backgroundOutput").and_then(Value::as_str) {
+    if let Some(background) = &result.background_output {
         unattributed.push_str(background);
         if !background.ends_with('\n') {
             unattributed.push('\n');
@@ -784,7 +786,7 @@ await _uh_main()
             "durationMs": duration_ms,
         }));
     }
-    any_error |= result.is_error;
+    any_error |= result.status == ExecuteStatus::Error || result.status == ExecuteStatus::Aborted;
 
     let body_text = blocks
         .into_iter()
@@ -809,12 +811,7 @@ await _uh_main()
         );
     }
     let mut content = vec![ToolContentBlock::text(text)];
-    content.extend(
-        result
-            .content
-            .into_iter()
-            .filter(|block| matches!(block, ToolContentBlock::Image { .. })),
-    );
+    content.extend(image_blocks_from_attachments(&result.attachments));
     Ok(ToolExecutionResult {
         content,
         details: Some(json!({
@@ -830,7 +827,6 @@ await _uh_main()
 /// The parent namespace is captured strictly once, every child is seeded from
 /// that copy, and the shared permit bounds how many kernels are alive at a
 /// time. Results are emitted in input order regardless of completion order.
-#[allow(clippy::too_many_arguments)]
 async fn execute_isolated_batch(
     options: &IpythonToolOptions,
     unique_cells: Vec<(usize, String)>,

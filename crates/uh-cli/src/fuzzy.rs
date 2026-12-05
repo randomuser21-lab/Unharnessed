@@ -3,18 +3,25 @@
 //! rank better. Space-separated query tokens must all match.
 
 /// One fuzzy match: `Some(score)` when the query matches (lower is better).
+#[cfg(test)]
 #[must_use]
 pub fn fuzzy_match(query: &str, text: &str) -> Option<f64> {
     let query_lower: Vec<char> = query.to_lowercase().chars().collect();
     let text_lower: Vec<char> = text.to_lowercase().chars().collect();
-    let primary = match_query(&query_lower, &text_lower);
+    fuzzy_match_lower(&query_lower, &text_lower)
+}
+
+/// [`fuzzy_match`] over an already-lowercased query and text: the filter
+/// lowercases an item's text once and scores every token against it.
+fn fuzzy_match_lower(query_lower: &[char], text_lower: &[char]) -> Option<f64> {
+    let primary = match_query(query_lower, text_lower);
     if primary.is_some() {
         return primary;
     }
     // Letter/digit transpositions get a second chance (TS swaps the digit and
     // letter groups and retries with a small penalty).
-    let swapped_query = swapped_groups(&query_lower)?;
-    let swapped = match_query(&swapped_query, &text_lower)?;
+    let swapped_query = swapped_groups(query_lower)?;
+    let swapped = match_query(&swapped_query, text_lower)?;
     Some(swapped + 5.0)
 }
 
@@ -83,33 +90,33 @@ fn match_query(query_lower: &[char], text_lower: &[char]) -> Option<f64> {
 /// Filter items by fuzzy match quality against their text, best-first.
 /// Space-separated query tokens must all match; ties keep input order.
 pub fn fuzzy_filter<T: Clone>(items: &[T], query: &str, get_text: impl Fn(&T) -> String) -> Vec<T> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect();
+    let tokens: Vec<&str> = query.split_whitespace().collect();
     if tokens.is_empty() {
         return items.to_vec();
     }
-    let mut scored: Vec<(T, f64)> = Vec::new();
+    let mut scored: Vec<(&T, f64)> = Vec::new();
     for item in items {
         let text = get_text(item);
+        // One lowercase pass over the item's text, reused by every token.
+        let text_lower: Vec<char> = text.to_lowercase().chars().collect();
         let mut total = 0.0f64;
         let mut all_match = true;
         for token in &tokens {
-            if let Some(score) = fuzzy_match(token, &text) {
-                total += score;
-            } else {
-                all_match = false;
-                break;
+            let query_lower: Vec<char> = token.to_lowercase().chars().collect();
+            match fuzzy_match_lower(&query_lower, &text_lower) {
+                Some(score) => total += score,
+                None => {
+                    all_match = false;
+                    break;
+                }
             }
         }
         if all_match {
-            scored.push((item.clone(), total));
+            scored.push((item, total));
         }
     }
     scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.into_iter().map(|(item, _)| item).collect()
+    scored.into_iter().map(|(item, _)| item.clone()).collect()
 }
 
 #[cfg(test)]

@@ -48,66 +48,55 @@ pub(crate) fn wire_continuation_hook(
     goal: &Arc<PrintGoalSurface>,
     autonomous: &Arc<HeadlessAutonomous>,
 ) {
-    let started = std::time::Instant::now();
-    tracing::info!(
-        target: "harness.cli",
-        event = "run_start",
-        mode = "continuation_hook",
-    );
-    let weak_engine = Arc::downgrade(engine);
-    let weak_goal = Arc::downgrade(goal);
-    let weak_autonomous = Arc::downgrade(autonomous);
-    let model = Arc::new(model.clone());
-    agent.set_continuation_hook(Some(Arc::new(move |context, _signal| {
-        let weak_engine = weak_engine.clone();
-        let weak_goal = weak_goal.clone();
-        let weak_autonomous = weak_autonomous.clone();
-        let model = Arc::clone(&model);
-        Box::pin(async move {
-            let (Some(engine), Some(goal), Some(autonomous)) = (
-                weak_engine.upgrade(),
-                weak_goal.upgrade(),
-                weak_autonomous.upgrade(),
-            ) else {
-                return Ok(Vec::new());
-            };
-            let continuation = goal.natural_continuation(&engine, &model).await;
-            // A blocked goal (this boundary may have just blocked it) waits
-            // for the user: the autonomous arm must not keep the run going.
-            if engine.goal_state().await.status == uh_types::goal::GoalStatus::Blocked {
-                return Ok(Vec::new());
-            }
-            match continuation {
-                NaturalContinuation::QueuedInput => Ok(Vec::new()),
-                NaturalContinuation::ThresholdDue => {
-                    // The autonomous continuation the threshold arm owes:
-                    // minted (budget bumped) and held, the run ends, the
-                    // boundary compacts, the driver admits the held turn.
-                    if let Some(text) = autonomous.follow_up_text(&context.message).await {
-                        autonomous.hold_threshold_continuation(text).await;
-                    }
-                    Ok(Vec::new())
+    crate::timed::timed_run_sync("continuation_hook", || {
+        let weak_engine = Arc::downgrade(engine);
+        let weak_goal = Arc::downgrade(goal);
+        let weak_autonomous = Arc::downgrade(autonomous);
+        let model = Arc::new(model.clone());
+        agent.set_continuation_hook(Some(Arc::new(move |context, _signal| {
+            let weak_engine = weak_engine.clone();
+            let weak_goal = weak_goal.clone();
+            let weak_autonomous = weak_autonomous.clone();
+            let model = Arc::clone(&model);
+            Box::pin(async move {
+                let (Some(engine), Some(goal), Some(autonomous)) = (
+                    weak_engine.upgrade(),
+                    weak_goal.upgrade(),
+                    weak_autonomous.upgrade(),
+                ) else {
+                    return Ok(Vec::new());
+                };
+                let continuation = goal.natural_continuation(&engine, &model).await;
+                // A blocked goal (this boundary may have just blocked it) waits
+                // for the user: the autonomous arm must not keep the run going.
+                if engine.goal_state().await.status == uh_types::goal::GoalStatus::Blocked {
+                    return Ok(Vec::new());
                 }
-                NaturalContinuation::GoalRow(row) => Ok(vec![*row]),
-                NaturalContinuation::FallThrough => {
-                    // The natural autonomous mint: the continuation user row
-                    // runs as the next turn of the same run (TS
-                    // pendingMessages).
-                    match autonomous.follow_up_text(&context.message).await {
-                        Some(text) => Ok(vec![autonomous_continuation_row(&text)]),
-                        None => Ok(Vec::new()),
+                match continuation {
+                    NaturalContinuation::QueuedInput => Ok(Vec::new()),
+                    NaturalContinuation::ThresholdDue => {
+                        // The autonomous continuation the threshold arm owes:
+                        // minted (budget bumped) and held, the run ends, the
+                        // boundary compacts, the driver admits the held turn.
+                        if let Some(text) = autonomous.follow_up_text(&context.message).await {
+                            autonomous.hold_threshold_continuation(text).await;
+                        }
+                        Ok(Vec::new())
+                    }
+                    NaturalContinuation::GoalRow(row) => Ok(vec![*row]),
+                    NaturalContinuation::FallThrough => {
+                        // The natural autonomous mint: the continuation user row
+                        // runs as the next turn of the same run (TS
+                        // pendingMessages).
+                        match autonomous.follow_up_text(&context.message).await {
+                            Some(text) => Ok(vec![autonomous_continuation_row(&text)]),
+                            None => Ok(Vec::new()),
+                        }
                     }
                 }
-            }
-        }) as uh_agent::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>>
-    })));
-    tracing::info!(
-        target: "harness.cli",
-        event = "run_end",
-        mode = "continuation_hook",
-        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        exit_code = 0,
-    );
+            }) as uh_agent::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>>
+        })));
+    })
 }
 
 /// The continuation user row for the agent loop (TS

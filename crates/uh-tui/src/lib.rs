@@ -10,6 +10,9 @@
 //! uh-tui: the terminal UI. A live session over a running agent, as its
 //! ACP client (`live`).
 
+// The crate's surface is `live` (the terminal UI's entry points) and `agent`
+// (the process it drives), read by `crates/uh-cli`. Every other module is
+// private, and its `pub(crate)` items are the crate's own.
 pub mod agent;
 mod canvas;
 mod cell;
@@ -36,8 +39,7 @@ mod past;
 mod pick;
 mod providers;
 // The agent's effective settings are still read here: the chat and the
-// renderer consult them for images. Only the settings *screen* was removed;
-// some accessors of the shared data served that screen alone.
+// renderer consult them for images. Only the settings *screen* was removed.
 mod settings;
 mod slash;
 mod text;

@@ -2,8 +2,8 @@
 
 use super::{
     json, live_kernels, lock, oneshot, orphan_journal, Arc, Duration, Inner, KernelChange,
-    KernelShutdownOptions, KernelState, Ordering, Signal,
-    HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS,
+    KernelShutdownOptions, KernelState, Ordering, Signal, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS,
+    KERNEL_SHUTDOWN_TIMEOUT_MS,
 };
 
 // ---------------------------------------------------------------------------

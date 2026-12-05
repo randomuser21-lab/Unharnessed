@@ -9,7 +9,7 @@ Provider trait + one streaming client for the OpenAI-compatible `openai-completi
 No agent loop, no tool execution, no session state, no UI. Receives/returns `uh-types` messages.
 
 ## Public API
-`Provider` trait, model lookup/resolution, faux provider. Per-provider internals are `pub(crate)`.
+`Provider` trait, the streaming facade (`stream`/`complete`/`stream_simple`/`complete_simple`), model lookup/resolution, faux provider, and the `utils` surface (overflow, stream-failure, JSON repair, SSE, diagnostics). Per-provider internals are `pub(crate)`.
 
 ## Depends on
 uh-types (one-way).

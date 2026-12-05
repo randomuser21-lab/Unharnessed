@@ -153,7 +153,6 @@ pub struct ThinkingLevelChangeEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceTierChangeEntry {
-    #[serde(default)]
     pub service_tier: Option<ServiceTier>,
 }
 
@@ -581,6 +580,10 @@ impl FileEntry {
 }
 
 /// Fields shared by every non-header entry.
+///
+/// Serialized after the payload fields, so a rewritten entry keeps the
+/// `type` tag first and these fields last: value-equal to the TS line, not
+/// byte-equal (the TS declaration order interleaves them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryBase {
@@ -650,5 +653,24 @@ mod tests {
     #[test]
     fn non_object_entry_is_rejected() {
         assert!(serde_json::from_str::<FileEntry>(r#""not an entry""#).is_err());
+    }
+
+    #[test]
+    fn entry_key_order_is_payload_then_base() {
+        // Documented divergence from the TS line order (see `EntryBase`):
+        // the `type` tag, then the payload fields, then the base fields.
+        let line = r#"{"type":"model_change","id":"m1","provider":"p","modelId":"m"}"#;
+        let out = serde_json::to_string(&entry(line)).expect("serialize entry");
+        let reparsed: Value = serde_json::from_str(&out).expect("reparse entry");
+        let keys: Vec<&str> = reparsed
+            .as_object()
+            .expect("entry object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["type", "provider", "modelId", "id", "parentId", "timestamp"]
+        );
     }
 }

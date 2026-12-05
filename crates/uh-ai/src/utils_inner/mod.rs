@@ -2,7 +2,7 @@
 //! tolerance, SSE decoding, and HTTP plumbing.
 
 pub mod diagnostics;
-pub mod http;
+pub(crate) mod http;
 pub mod json_parse;
 pub mod overflow;
 pub mod sse;

@@ -33,7 +33,7 @@ Ways it can fail, and the scenario that checks each:
 Each scenario writes <out-dir>/<name>.out: the command run, then every line
 the binary printed with the seconds since start. The kernel venv and a
 throwaway HOME live in <out-dir> (UNHARNESSED_BIN picks the binary, default
-target/release/unharnessed). Exits non-zero when a check fails.
+target/debug/unharnessed). Exits non-zero when a check fails.
 """
 import json
 import os
@@ -47,7 +47,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/release/unharnessed")).resolve())
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/debug/unharnessed")).resolve())
 OUT = Path(sys.argv[1]).resolve()
 QUICK = "--quick" in sys.argv[2:]
 WORK = OUT / "work"
@@ -126,8 +127,9 @@ def run_print(name, responses, args, script=None, agent_dir=None, stop=None, tim
     trace.write(f"$ UNHARNESSED_FAUX_SCRIPT='{body}' unharnessed {' '.join(args)}\n")
     trace.flush()
     start = time.time()
+    err = open(OUT / f"{name}.err", "w")
     child = subprocess.Popen([BIN, *args], cwd=cwd or scenario_dir(name), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+                             stdout=subprocess.PIPE, stderr=err, text=True, env=env)
     events = []
 
     def read():
@@ -155,9 +157,13 @@ def run_print(name, responses, args, script=None, agent_dir=None, stop=None, tim
         time.sleep(0.1)
     reader.join(timeout=5)
     seconds = time.time() - start
-    trace.write(f"{round(seconds, 2)} exit {child.returncode}\n")
+    code = child.returncode
+    trace.write(f"{round(seconds, 2)} exit {code}\n")
     trace.close()
-    return child.returncode, seconds, events
+    err.close()
+    if code:
+        print(f"# {name}: exit {code}\n{(OUT / f'{name}.err').read_text()}", flush=True)
+    return code, seconds, events
 
 
 def rows(events, kind=None):
@@ -204,9 +210,10 @@ class Acp:
         if agent_dir:
             env["UNHARNESSED_CODING_AGENT_DIR"] = str(agent_dir)
         self.cwd = scenario_dir(name)
+        self.err = open(OUT / f"{name}.err", "w")
         self.child = subprocess.Popen([BIN, "--mode", "acp", "--session-dir", str(self.cwd / "sessions")],
                                       cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, text=True, env=env)
+                                      stderr=self.err, text=True, env=env)
         self.start = time.time()
         self.frames, self.inbox, self.answers = [], queue.Queue(), {}
         self.trace = open(OUT / f"{name}.out", "w")
@@ -258,8 +265,11 @@ class Acp:
     def close(self):
         self.wait(self.send("session/close", {"sessionId": self.session}))
         self.child.stdin.close()
-        self.child.wait(timeout=60)
+        code = self.child.wait(timeout=60)
         self.trace.close()
+        self.err.close()
+        if code:
+            print(f"# {self.trace.name}: exit {code}\n{Path(self.err.name).read_text()}", flush=True)
 
     def metas(self, key):
         """(seconds, value) of one `_meta.unharnessed` key across the frames."""
@@ -843,7 +853,7 @@ def guarded(scenario):
 
 
 subprocess.run([BIN, "--unharnessed-bootstrap"], env=ENV, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-with ThreadPoolExecutor(max_workers=len(SCENARIOS)) as pool:
+with ThreadPoolExecutor(max_workers=min(4, len(SCENARIOS))) as pool:
     list(pool.map(guarded, SCENARIOS))
 print(f"{len(FAILED)} failed" if FAILED else "all passed")
 sys.exit(1 if FAILED else 0)

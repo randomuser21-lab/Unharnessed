@@ -5,8 +5,8 @@
 //! build time and shipped beside the executable (a damaged installation
 //! still offers the compiled model definitions). The models asset is parsed
 //! with the strict schema, pinned to compiled transports, and joined with
-//! the compiled offline Prime Inference entries so onboarding works before
-//! the first credentialed fetch.
+//! the compiled offline catalog entries so onboarding works before the
+//! first credentialed fetch.
 
 use std::path::{Path, PathBuf};
 
@@ -83,14 +83,8 @@ pub fn load_bundled_models(asset: &str, templates: &PinnedTemplates) -> Option<V
     // The compiled offline catalog entries are joined so onboarding works
     // before the first live fetch (the packaged aggregate need not carry
     // them).
-    for model in transports::compiled_models() {
-        if !models
-            .iter()
-            .any(|existing| existing.id == model.id && existing.provider == model.provider)
-        {
-            models.push(model.clone());
-        }
-    }
+    let missing = transports::missing_compiled_models(&models);
+    models.extend(missing.into_iter().map(|model| (*model).clone()));
     Some(models)
 }
 

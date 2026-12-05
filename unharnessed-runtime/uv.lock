@@ -770,24 +770,18 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "cloudpickle" },
+    { name = "dill" },
     { name = "mcp" },
     { name = "tyro" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "dill" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cloudpickle", specifier = ">=3,<4" },
+    { name = "dill" },
     { name = "mcp", specifier = ">=2,<3" },
     { name = "tyro" },
 ]
-
-[package.metadata.requires-dev]
-dev = [{ name = "dill" }]
 
 [[package]]
 name = "uvicorn"

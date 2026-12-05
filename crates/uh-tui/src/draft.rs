@@ -13,7 +13,7 @@ use crate::text::{clean, glyphs, Glyph, Ink};
 const LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
-pub struct Draft {
+pub(crate) struct Draft {
     text: String,
     /// The caret's byte in `text`.
     caret: usize,
@@ -24,7 +24,7 @@ pub struct Draft {
 }
 
 /// The message as the box shows it.
-pub struct Laid {
+pub(crate) struct Laid {
     /// The rows in view.
     pub rows: Vec<Vec<Glyph>>,
     /// The caret's row among them, and its cell there.
@@ -102,23 +102,23 @@ fn near((start, glyphs): &(u32, Vec<Glyph>), aim: usize) -> usize {
 impl Draft {
     /// What is written.
     #[must_use]
-    pub fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.text
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 
     /// The message as written, the box left empty.
-    pub fn take(&mut self) -> String {
+    pub(crate) fn take(&mut self) -> String {
         std::mem::take(self).text
     }
 
     /// `text` as if it had just been written: the caret at its end.
     #[must_use]
-    pub fn holding(text: &str) -> Draft {
+    pub(crate) fn holding(text: &str) -> Draft {
         let mut draft = Draft::default();
         draft.insert(text);
         draft
@@ -126,13 +126,13 @@ impl Draft {
 
     /// The caret's byte in what is written.
     #[must_use]
-    pub fn caret(&self) -> usize {
+    pub(crate) fn caret(&self) -> usize {
         self.caret
     }
 
     /// Bytes `from..to` go, the caret where they were; nothing goes if
     /// they are not a stretch of the text.
-    pub fn cut(&mut self, from: usize, to: usize) {
+    pub(crate) fn cut(&mut self, from: usize, to: usize) {
         if from <= to && self.text.get(from..to).is_some() {
             self.remove(from, to);
         }
@@ -140,7 +140,7 @@ impl Draft {
 
     /// What was typed or pasted goes in at the caret, made safe to show: a
     /// paste's line ends (CR, CR LF) are line breaks.
-    pub fn insert(&mut self, text: &str) {
+    pub(crate) fn insert(&mut self, text: &str) {
         let mut text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
         let mut room = LIMIT.saturating_sub(self.text.len()).min(text.len());
         while !text.is_char_boundary(room) {
@@ -156,13 +156,13 @@ impl Draft {
     /// cluster before it (a combining mark, a joiner).
     fn settle(&mut self) {
         self.aim = None;
-        while self.caret < self.text.len()
-            && !self
-                .text
-                .grapheme_indices(true)
-                .any(|(at, _)| at == self.caret)
+        // One pass: the segmentation starts over at every byte otherwise.
+        if let Some((at, _)) = self
+            .text
+            .grapheme_indices(true)
+            .find(|(at, _)| *at >= self.caret)
         {
-            self.caret += 1;
+            self.caret = at;
         }
     }
 
@@ -209,36 +209,36 @@ impl Draft {
         self.aim = None;
     }
 
-    pub fn backspace(&mut self) {
+    pub(crate) fn backspace(&mut self) {
         self.remove(self.before(), self.caret);
     }
 
-    pub fn delete(&mut self) {
+    pub(crate) fn delete(&mut self) {
         self.remove(self.caret, self.after());
     }
 
-    pub fn delete_word(&mut self) {
+    pub(crate) fn delete_word(&mut self) {
         self.remove(self.word_before(), self.caret);
     }
 
     /// Its line goes, from its start to the caret.
-    pub fn delete_to_start(&mut self) {
+    pub(crate) fn delete_to_start(&mut self) {
         self.remove(self.line_start(), self.caret);
     }
 
-    pub fn left(&mut self) {
+    pub(crate) fn left(&mut self) {
         self.go(self.before());
     }
 
-    pub fn right(&mut self) {
+    pub(crate) fn right(&mut self) {
         self.go(self.after());
     }
 
-    pub fn word_left(&mut self) {
+    pub(crate) fn word_left(&mut self) {
         self.go(self.word_before());
     }
 
-    pub fn word_right(&mut self) {
+    pub(crate) fn word_right(&mut self) {
         self.go(self.word_after());
     }
 
@@ -247,11 +247,11 @@ impl Draft {
     }
 
     /// To the start of the caret's line, and to its end.
-    pub fn home(&mut self) {
+    pub(crate) fn home(&mut self) {
         self.go(self.line_start());
     }
 
-    pub fn end(&mut self) {
+    pub(crate) fn end(&mut self) {
         let end = self.text[self.caret..]
             .find('\n')
             .map_or(self.text.len(), |at| self.caret + at);
@@ -277,7 +277,7 @@ impl Draft {
     /// The caret a row up (`by` -1) or down (1) in a box `width` cells
     /// wide, near the cell it started from; answers whether there was a row
     /// to go to.
-    pub fn vertical(&mut self, by: isize, width: usize) -> bool {
+    pub(crate) fn vertical(&mut self, by: isize, width: usize) -> bool {
         let rows = rows(glyphs(&self.text, Ink::text(), 0), width.max(2) - 1);
         let (row, cell) = self.place(&rows);
         let Some(to) = row.checked_add_signed(by).filter(|to| *to < rows.len()) else {
@@ -291,7 +291,7 @@ impl Draft {
 
     /// The caret where a click landed: cell `cell` of the `row`th row the
     /// box shows, `width` cells wide; past the last row, on the last.
-    pub fn point(&mut self, row: usize, cell: usize, width: usize) {
+    pub(crate) fn point(&mut self, row: usize, cell: usize, width: usize) {
         let rows = rows(glyphs(&self.text, Ink::text(), 0), width.max(2) - 1);
         let row = (self.first.get() + row).min(rows.len() - 1);
         self.go(near(&rows[row], cell));
@@ -301,7 +301,7 @@ impl Draft {
     /// rows in view (the caret's among them), written in `ink`. A cell is
     /// kept at each row's end for the caret.
     #[must_use]
-    pub fn lay(&self, width: usize, most: usize, ink: Ink) -> Laid {
+    pub(crate) fn lay(&self, width: usize, most: usize, ink: Ink) -> Laid {
         let rows = rows(glyphs(&self.text, ink, 0), width.max(2) - 1);
         let (row, cell) = self.place(&rows);
         let most = most.max(1);

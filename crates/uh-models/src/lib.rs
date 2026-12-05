@@ -43,6 +43,6 @@ mod chain;
 pub use chain::ModelCatalog;
 pub use uh_types::ai::Model;
 
-/// Refresh cadence: every [`CATALOG_REFRESH_INTERVAL_MS`] milliseconds
-/// (`CATALOG_REFRESH_INTERVAL_MS` in the TS reference).
+/// Refresh cadence: hourly — every [`CATALOG_REFRESH_INTERVAL_MS`]
+/// milliseconds.
 pub const CATALOG_REFRESH_INTERVAL_MS: u64 = 60 * 60_000;

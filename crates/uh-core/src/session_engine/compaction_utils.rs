@@ -201,11 +201,12 @@ fn truncate_for_summary(text: &str, max_chars: usize) -> String {
     // The elision marker's own length, counted without building the string
     // (only its width feeds the head budget below; the marker itself is
     // formatted once, with the final numbers, in the result).
-    let marker_max =         "[...  characters truncated; first  and last  kept ...]"
-            .chars().count()
-            + char_count.to_string().len()
-            + max_chars.to_string().len()
-            + TOOL_RESULT_TAIL_CHARS.to_string().len();
+    let marker_max = "[...  characters truncated; first  and last  kept ...]"
+        .chars()
+        .count()
+        + char_count.to_string().len()
+        + max_chars.to_string().len()
+        + TOOL_RESULT_TAIL_CHARS.to_string().len();
     let head_chars = max_chars.saturating_sub(TOOL_RESULT_TAIL_CHARS + marker_max + 4);
     let elided = char_count - head_chars - TOOL_RESULT_TAIL_CHARS;
     let head: String = chars[..head_chars].iter().collect();

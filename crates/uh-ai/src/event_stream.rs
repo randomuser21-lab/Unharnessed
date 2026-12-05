@@ -15,10 +15,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-pub use crate::types::{AssistantMessage, AssistantMessageEvent};
-#[cfg(test)]
-use crate::types::StopReason;
-#[cfg(test)]
+use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
 use serde_json::Map;
 
 /// Provider-side helpers over the shared [`AssistantMessageEvent`] wire enum.
@@ -63,7 +60,6 @@ impl AssistantMessageEventExt for AssistantMessageEvent {
             _ => None,
         }
     }
-
 }
 
 // -- Shared state ------------------------------------------------------------
@@ -246,7 +242,9 @@ impl AssistantMessageEventStream {
     /// while holding the lock).
     ///
     /// A stream terminated without a resolved message (for example
-    /// `end(None)`) never resolves: this future hangs instead of panicking.
+    /// `end(None)`) resolves on [`unresolved_terminal_message`] instead of
+    /// hanging: the terminal event is already queued, so no later writer
+    /// can fill the slot.
     pub async fn result(self) -> AssistantMessage {
         if let Some(message) = self.try_result() {
             return message;
@@ -256,6 +254,11 @@ impl AssistantMessageEventStream {
             let mut state = self.shared.state.lock().unwrap();
             if let Some(message) = &state.resolved {
                 return message.clone();
+            }
+            if state.done {
+                let message = unresolved_terminal_message();
+                state.resolve(message.clone());
+                return message;
             }
             state.waiters.push(tx);
         }
@@ -274,6 +277,28 @@ impl AssistantMessageEventStream {
     }
 }
 
+/// The result of a stream that terminated without a message
+/// (`writer.end(None)`): a synthetic error message, so
+/// [`AssistantMessageEventStream::result`] never hangs on a slot no writer
+/// will fill.
+fn unresolved_terminal_message() -> AssistantMessage {
+    AssistantMessage {
+        content: Vec::new(),
+        api: String::new(),
+        provider: String::new(),
+        model: String::new(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: crate::types::Usage::default(),
+        stop_reason: StopReason::Error,
+        stop_reason_raw: None,
+        error_message: Some("stream ended without a final message".to_string()),
+        timestamp: crate::utils_inner::diagnostics::now_ms(),
+        rest: Map::default(),
+    }
+}
+
 impl Default for AssistantMessageEventStream {
     fn default() -> Self {
         Self::new().1
@@ -281,7 +306,7 @@ impl Default for AssistantMessageEventStream {
 }
 
 /// Convenience constructor matching the TS `createAssistantMessageEventStream()`.
-pub fn create_assistant_message_event_stream(
+pub(crate) fn create_assistant_message_event_stream(
 ) -> (AssistantMessageEventWriter, AssistantMessageEventStream) {
     AssistantMessageEventStream::new()
 }
@@ -289,7 +314,11 @@ pub fn create_assistant_message_event_stream(
 /// Initial assistant message shape shared by every provider (the stream
 /// bench builds its parity fixture with it).
 #[cfg(test)]
-pub fn initial_assistant_message(api: &str, provider: &str, model_id: &str) -> AssistantMessage {
+pub(crate) fn initial_assistant_message(
+    api: &str,
+    provider: &str,
+    model_id: &str,
+) -> AssistantMessage {
     // Epoch millis fit u64 for ~584 million years; the u128 duration's millis are the wire's u64 convention.
     #[allow(clippy::cast_possible_truncation)]
     let timestamp_ms = std::time::SystemTime::now()
@@ -377,6 +406,17 @@ mod tests {
         let resolved = stream.result().await;
         assert_eq!(resolved.stop_reason, StopReason::Error);
         assert_eq!(resolved.content, message.content);
+    }
+
+    #[tokio::test]
+    async fn result_resolves_when_end_had_no_message() {
+        // A producer that terminates without a terminal event (`end(None)`)
+        // leaves the result slot empty forever: `result()` must not hang.
+        let (writer, stream) = AssistantMessageEventStream::new();
+        writer.end(None);
+        let resolved = stream.result().await;
+        assert_eq!(resolved.stop_reason, StopReason::Error);
+        assert!(resolved.error_message.is_some());
     }
 
     #[tokio::test]

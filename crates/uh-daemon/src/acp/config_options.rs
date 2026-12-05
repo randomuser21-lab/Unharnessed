@@ -638,7 +638,10 @@ mod tests {
         assert_eq!(effort.id, "thought_level");
         assert_eq!(effort.name, "Reasoning effort");
         assert_eq!(effort.category, "thought_level");
-        assert_eq!(effort.current_value, ConfigValue::from("medium".to_string()));
+        assert_eq!(
+            effort.current_value,
+            ConfigValue::from("medium".to_string())
+        );
         assert_eq!(
             effort
                 .options

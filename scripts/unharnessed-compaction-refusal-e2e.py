@@ -16,7 +16,7 @@ Ways it can fail, each checked below:
 
 Writes <out-dir>/<case>.out (the command run, then its json-mode stdout),
 <case>.err, and <case>-requests.json for every run (UNHARNESSED_BIN picks
-the binary, default target/release/unharnessed). Exits non-zero when a
+the binary, default target/debug/unharnessed). Exits non-zero when a
 check fails.
 """
 import json
@@ -28,7 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/release/unharnessed")).resolve())
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/debug/unharnessed")).resolve())
 OUT = Path(sys.argv[1]).resolve()
 HOME = OUT / "home"
 HOME.mkdir(parents=True, exist_ok=True)

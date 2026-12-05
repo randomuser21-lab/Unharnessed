@@ -56,7 +56,7 @@ pub fn parse_model_additions(
 /// Append the additions `base` has no `(provider, id)` entry for.
 #[must_use]
 pub fn merge_model_additions(mut base: Vec<Model>, additions: &[Model]) -> Vec<Model> {
-    let missing: Vec<Model> = {
+    let missing: Vec<&Model> = {
         let listed: HashSet<(&str, &str)> = base
             .iter()
             .map(|model| (model.provider.as_str(), model.id.as_str()))
@@ -64,10 +64,9 @@ pub fn merge_model_additions(mut base: Vec<Model>, additions: &[Model]) -> Vec<M
         additions
             .iter()
             .filter(|model| !listed.contains(&(model.provider.as_str(), model.id.as_str())))
-            .cloned()
             .collect()
     };
-    base.extend(missing);
+    base.extend(missing.into_iter().cloned());
     base
 }
 

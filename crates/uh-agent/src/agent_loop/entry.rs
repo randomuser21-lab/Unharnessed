@@ -36,7 +36,9 @@ pub async fn run_agent_loop(
         tools: context.tools.clone(),
         messages: context.messages.clone(),
     };
-    current_context.messages.extend(new_messages.iter().cloned());
+    current_context
+        .messages
+        .extend(new_messages.iter().cloned());
 
     emit(AgentEvent::AgentStart).await?;
     emit(AgentEvent::TurnStart).await?;

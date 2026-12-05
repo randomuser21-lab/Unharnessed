@@ -5,9 +5,7 @@
 // the narrowing sits at OS/protocol boundaries where the values are
 // bounded (pid syscalls, epoch/elapsed milliseconds, calendar math,
 // guarded parses), and checked conversions would add panic paths where
-// silent wrap was deliberate (the one genuinely-suspect family, args.rs's
-// parse_positive_u32 lacking its u32::MAX bound, is flagged in the lane
-// dossier for the conductor).
+// silent wrap was deliberate.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -51,14 +49,14 @@ pub(crate) mod mode;
 pub(crate) mod prompt_command;
 pub(crate) mod provider_login;
 pub(crate) mod public_command;
-pub(crate) mod session_export;
+pub(crate) mod timed;
 use std::path::PathBuf;
 
 pub(crate) mod piped_stdin;
 pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
-pub(crate) mod print_goal;
 pub(crate) mod print_faux;
+pub(crate) mod print_goal;
 pub(crate) mod print_image_route;
 pub mod print_runtime;
 pub(crate) mod print_session_command;
@@ -116,12 +114,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         return run_runtime_bootstrap();
     }
 
-    // The terminal UI's verifier: a recorded conversation replayed on the
-    // screen, or drawn into text (crates/uh-tui).
-    if args.first().map(String::as_str) == Some("--tui-replay") {
-        return Ok(uh_tui::replay::run(&args[1..]));
-    }
-
     // Public command routing: help requests, removed commands, management
     // commands, and the model/session rewrites.
     let public_command = public_command::handle_public_command(args);
@@ -162,18 +154,11 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
 
-    if parsed.export.is_some() {
-        // The TS product only reaches the export subsystem through the
-        // `session export <file> [output]` rewrite; a standalone `--export`
-        // already exited as a removed-flag diagnostic above.
-        return session_export::run(&parsed, &crate::config::get_agent_dir());
-    }
-
     if parsed.mode == Some(args::Mode::Acp) && !parsed.file_args.is_empty() {
         return Err("@file arguments are not supported in ACP mode".to_string());
     }
 
-    if let Some(fork) = &parsed.fork {
+    if parsed.fork.is_some() {
         let mut conflicting_flags: Vec<&str> = Vec::new();
         if parsed.continue_ {
             conflicting_flags.push("--continue");
@@ -190,7 +175,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
                 conflicting_flags.join(", ")
             ));
         }
-        let _ = fork;
     }
 
     // cwd: chdir before anything cwd-bound runs.
@@ -277,8 +261,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         &mut cli_messages,
         file_text.as_deref(),
         stdin_content.as_deref(),
-    )
-    .initial_message;
+    );
     // Only the terminal UI starts an agent, so the launch keeps its argv
     // unexpanded: the `-p`/`--json`/ACP paths never clone the command line
     // three times before their first output.

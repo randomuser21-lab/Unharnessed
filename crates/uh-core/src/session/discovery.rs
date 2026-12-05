@@ -294,9 +294,12 @@ fn find_closest_session_id(
     for id in unique_ids {
         let normalized_id: Vec<char> = normalize_session_id(&id).chars().collect();
         let length = normalized_selector.len().min(normalized_id.len());
-        let prefix_distance = strsim::generic_levenshtein(&normalized_selector, &normalized_id[..length].to_vec());
-        let suffix_distance =
-            strsim::generic_levenshtein(&normalized_selector, &normalized_id[normalized_id.len() - length..].to_vec());
+        let prefix_distance =
+            strsim::generic_levenshtein(&normalized_selector, &normalized_id[..length].to_vec());
+        let suffix_distance = strsim::generic_levenshtein(
+            &normalized_selector,
+            &normalized_id[normalized_id.len() - length..].to_vec(),
+        );
         let distance = prefix_distance.min(suffix_distance);
         match closest {
             Some((_, best)) if distance > best => {}
