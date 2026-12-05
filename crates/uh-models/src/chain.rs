@@ -13,9 +13,6 @@
 //!
 //! A user always has models, offline or not, install or upgrade.
 //!
-//! The model additions (`crate::additions`: models released since the
-//! catalog repo's last update), when fetched, extend whichever layer served.
-//!
 //! The live `OpenRouter` list (`crate::openrouter`), when one was fetched,
 //! overlays the `OpenRouter` entries of whichever layer served. That overlay
 //! is auth-scoped: a refresh invalidates the last-good snapshot, and only the
@@ -36,7 +33,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::additions::{merge_model_additions, ModelAdditions, MODEL_ADDITIONS_URL};
 use crate::bundled::{load_bundled_models, BundledAssets};
 use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::{CatalogFetcher, MODEL_CATALOG_URL};
@@ -59,9 +55,6 @@ pub struct ModelCatalog {
     /// refresh invalidates it; only the caller-gated
     /// [`ModelCatalog::refresh_openrouter`] re-arms it.
     openrouter_enabled: AtomicBool,
-    /// The model additions; `None` leaves the catalog as fetched (the
-    /// hermetic [`ModelCatalog::with_urls`] seam never fetches them).
-    additions: Option<ModelAdditions>,
     models_dir: Option<PathBuf>,
     bundled: BundledAssets,
     templates: PinnedTemplates,
@@ -75,7 +68,6 @@ impl ModelCatalog {
     pub fn new(models_dir: Option<std::path::PathBuf>) -> Self {
         Self::with_urls(models_dir, None, MODEL_CATALOG_URL)
             .with_openrouter_url(OPENROUTER_BASE_URL)
-            .with_additions_url(MODEL_ADDITIONS_URL)
     }
 
     /// [`ModelCatalog::new`] with an explicit bundled-asset directory
@@ -87,14 +79,11 @@ impl ModelCatalog {
     ) -> Self {
         Self::with_urls(models_dir, bundled_dir, MODEL_CATALOG_URL)
             .with_openrouter_url(OPENROUTER_BASE_URL)
-            .with_additions_url(MODEL_ADDITIONS_URL)
     }
 
     /// [`ModelCatalog::new`] with the catalog URL overridden (hermetic
     /// tests run the fetch layer against a local server). The live
-    /// `OpenRouter` layer and the model additions stay off: see
-    /// [`ModelCatalog::with_openrouter_url`] and
-    /// [`ModelCatalog::with_additions_url`].
+    /// `OpenRouter` layer stays off: see [`ModelCatalog::with_openrouter_url`].
     pub fn with_urls(
         models_dir: Option<std::path::PathBuf>,
         bundled_dir: Option<std::path::PathBuf>,
@@ -122,7 +111,6 @@ impl ModelCatalog {
             ),
             openrouter: None,
             openrouter_enabled: AtomicBool::new(true),
-            additions: None,
             models_dir,
             bundled: bundled_dir
                 .map_or_else(BundledAssets::at_package_root, BundledAssets::from_dir),
@@ -138,18 +126,6 @@ impl ModelCatalog {
         self.openrouter = Some(OpenRouterCatalog::new(
             self.models_dir.clone(),
             base_url,
-            self.templates.clone(),
-        ));
-        self
-    }
-
-    /// Turn on the model additions, fetched from `url` and cached beside the
-    /// models dir.
-    #[must_use]
-    pub fn with_additions_url(mut self, url: &str) -> Self {
-        self.additions = Some(ModelAdditions::new(
-            self.models_dir.clone(),
-            url,
             self.templates.clone(),
         ));
         self
@@ -177,12 +153,11 @@ impl ModelCatalog {
     /// Resolve the current catalog through the no-cold-start chain.
     /// Never fails; never blocks on the network.
     ///
-    /// The result is shared (`Arc`): the common path (no additions, no
-    /// live `OpenRouter` overlay) hands back the cached base list without
-    /// re-cloning it — the compiled fallback returns the shared compiled
-    /// `Arc` itself. A merge only materialises a fresh `Vec` when an
-    /// overlay actually applies, reusing the base allocation when it is
-    /// uniquely held.
+    /// The result is shared (`Arc`): the common path (no live `OpenRouter`
+    /// overlay) hands back the cached base list without re-cloning it — the
+    /// compiled fallback returns the shared compiled `Arc` itself. A merge
+    /// only materialises a fresh `Vec` when an overlay actually applies,
+    /// reusing the base allocation when it is uniquely held.
     pub fn resolve(&self) -> Arc<Vec<Model>> {
         let base: Arc<Vec<Model>> = match self.provider_cache.get_shared(PUBLIC_SCOPE) {
             Some(remote) => {
@@ -211,13 +186,6 @@ impl ModelCatalog {
                 // Step 3: compiled fallback — share the compiled list, no clone.
                 None => Arc::clone(&self.compiled),
             },
-        };
-        let base = match self.additions.as_ref().and_then(ModelAdditions::get) {
-            Some(additions) => Arc::new(merge_model_additions(
-                Arc::try_unwrap(base).unwrap_or_else(|arc| (*arc).clone()),
-                &additions,
-            )),
-            None => base,
         };
         if !self.openrouter_overlay_enabled() {
             return base;
@@ -252,7 +220,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Awaited refresh of the public provider catalog and its additions.
+    /// Awaited refresh of the public provider catalog.
     /// `refreshModelCatalog` in the TS reference.
     ///
     /// This is also the auth re-observation point: the last-good `OpenRouter`
@@ -265,18 +233,7 @@ impl ModelCatalog {
         let provider = self
             .provider_cache
             .refresh(PUBLIC_SCOPE, RefreshOptions { force });
-        // The additions ride every catalog refresh, on the same gating.
-        let additions = async {
-            if let Some(additions) = &self.additions {
-                let refreshed = additions.refresh(force).await;
-                tracing::debug!(
-                    event = "model_catalog_refresh",
-                    refreshed = refreshed.map(|models| models.len()),
-                    "model additions refresh settled"
-                );
-            }
-        };
-        tokio::join!(provider, additions).0
+        provider.await
     }
 }
 
