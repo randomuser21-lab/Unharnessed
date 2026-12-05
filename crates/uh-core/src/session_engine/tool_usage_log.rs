@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -27,6 +28,11 @@ pub struct ToolUsageLog {
     /// one lock covers both the cache and the in-process append order; the OS
     /// file lock below still guards the many-agents (cross-process) case.
     file: Mutex<Option<Arc<File>>>,
+    /// Count of records that could not be written (serialize, lock, open or
+    /// write/flush failure). Persistent for this process and exposed via
+    /// [`ToolUsageLog::lost_lines`] so a degraded log is observable instead of
+    /// silently dropping lines.
+    lost: AtomicU64,
 }
 
 /// One tool call's log fields (the [`ToolUsageLog::entry`] builder's input).
@@ -54,12 +60,19 @@ impl ToolUsageLog {
         Self {
             path,
             file: Mutex::new(None),
+            lost: AtomicU64::new(0),
         }
     }
 
-    /// Append one JSON object. Errors are swallowed on purpose.
+    /// Append one JSON object. Errors are swallowed on purpose (logging must
+    /// never break a tool call) but each one bumps the persistent `lost` counter
+    /// so a degraded log is observable via [`ToolUsageLog::lost_lines`].
     pub fn record(&self, entry: &Value) {
+        let lost = || {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        };
         let Ok(line) = serde_json::to_string(entry) else {
+            lost();
             return;
         };
         let mut buf = line;
@@ -70,6 +83,7 @@ impl ToolUsageLog {
         // `write_all` of line + newline under an exclusive OS file lock keeps a
         // second process from interleaving its own record between two writes.
         let Ok(mut guard) = self.file.lock() else {
+            lost();
             return;
         };
         if guard.is_none() {
@@ -78,22 +92,37 @@ impl ToolUsageLog {
                 .append(true)
                 .open(&self.path)
             else {
+                lost();
                 return;
             };
             *guard = Some(Arc::new(file));
         }
         let file = guard.as_ref().expect("just opened");
         if file.lock().is_err() {
+            lost();
             return;
         }
         let mut handle = &**file;
-        let written = handle.write_all(buf.as_bytes());
+        // `write_all` only pushes bytes to the kernel; flush + sync_data force
+        // them to disk so a crash right after the call can't lose the line.
+        let written = handle
+            .write_all(buf.as_bytes())
+            .and_then(|()| handle.flush())
+            .and_then(|()| handle.sync_data());
         let _ = file.unlock();
         if let Err(error) = written {
             // The file keeps its own record; the shared log only notes the
             // degraded write.
+            lost();
             tracing::debug!(event = "tool_usage_write", outcome = "error", error = %error);
         }
+    }
+
+    /// Number of records dropped since this log was created (serialize, lock,
+    /// open or write/flush failure). Exposed so a degraded log is observable.
+    #[must_use]
+    pub fn lost_lines(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Build the entry for one tool call; kept here so the bridge stays thin.
