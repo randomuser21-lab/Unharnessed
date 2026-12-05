@@ -203,7 +203,19 @@ impl AgentTool for ToolDefinitionBridge {
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_string);
                             Some(from_details.unwrap_or_else(|| {
-                                excerpt.lines().next().unwrap_or("tool error").to_string()
+                                excerpt
+                                    .lines()
+                                    .find(|line| line.contains("status=error"))
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        result
+                                            .details
+                                            .as_ref()
+                                            .and_then(|details| details.get("status"))
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(|status| format!("status={status}"))
+                                    })
+                                    .unwrap_or_else(|| "tool error".to_string())
                             }))
                         } else {
                             None
