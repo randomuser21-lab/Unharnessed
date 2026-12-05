@@ -56,8 +56,10 @@ use crate::view::{Edited, Editing, Ui};
 /// agent is idle: a command left running, or an active goal.
 const IDLE: u64 = 250;
 /// How long after something happened the screen keeps the pace of what
-/// moves: what came in finishes coming in, what leaves the panel leaves.
-const SETTLE: f64 = 4.0;
+/// moves: a message's answer fades in over `WAVE_FADE + THOUGHT_COOL` (0.96 s)
+/// and the pace covers that and no more — a screen that only looks busy is not
+/// laid out again.
+const SETTLE: f64 = 1.0;
 /// The most frames taken between two drawings.
 const BATCH: usize = 2000;
 /// How long the agent has to save its kernel and exit once its input
@@ -1816,26 +1818,31 @@ impl Session {
             let breathing = (self.chat.kernel.commands.iter())
                 .any(|command| command.phase == Phase::Running)
                 || self.chat.goal.as_ref().is_some_and(Goal::going);
-            let lively = self.fresh
-                || self.chat.busy()
-                || self.desk.moving()
-                || self.chat.providers.signing_in()
+            // The screen can differ only when something arrived, when the
+            // clock's second turned, or while an animation is still on its way:
+            // a fold or the panel moving, a message fading in, a command or a
+            // goal breathing, a spinner turning. A busy agent that is not
+            // streaming changes nothing, so it is not laid out again — the
+            // frames it sends wake the loop and set `fresh` on their own.
+            let animated = self.desk.moving()
+                || breathing
                 || reading
+                || self.chat.providers.signing_in()
                 || now - self.stirred < SETTLE;
             // No rebuild when nothing moved: the diff in `draw` already kept
             // unchanged frames off the terminal, now it also keeps the whole
             // screen from being laid out four times for one visible change.
-            if lively || breathing || turned {
+            if self.fresh || turned || animated {
                 self.desk.draw(terminal, &self.chat, now)?;
             }
             // The frame a key or a paste asked for is drawn; only what
             // changes the screen keeps the pace after it.
             self.fresh = false;
             let drawn = Instant::now();
-            let wait = if lively {
-                Duration::from_millis(FRAME)
-            } else if breathing {
+            let wait = if breathing {
                 Duration::from_millis(IDLE)
+            } else if animated {
+                Duration::from_millis(FRAME)
             } else {
                 Self::next_tick()
             };
@@ -1874,7 +1881,10 @@ fn reader(tell: mpsc::Sender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinH
         while !left.load(Ordering::Relaxed) {
             let read = match next.take() {
                 Some(event) => Ok(event),
-                None => match event::poll(Duration::from_millis(50)) {
+                // The timeout only bounds how often the `left` flag is
+                // checked: input wakes `poll` at once, so a longer wait costs
+                // nothing but a slower shutdown.
+                None => match event::poll(Duration::from_millis(200)) {
                     Ok(false) => continue,
                     Ok(true) => event::read(),
                     Err(error) => Err(error),
