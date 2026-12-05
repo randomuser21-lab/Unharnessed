@@ -138,6 +138,7 @@ impl SessionManager {
             unpersisted_leaf_id: None,
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
+            branch_cache: std::sync::OnceLock::new(),
         };
         match session_file {
             Some(file) => manager.set_session_file(file, None),

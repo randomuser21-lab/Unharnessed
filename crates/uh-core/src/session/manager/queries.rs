@@ -66,6 +66,7 @@ impl SessionManager {
     /// the entries or the leaf must call it.
     pub(super) fn invalidate_context_cache(&mut self) {
         self.context_cache = std::sync::OnceLock::new();
+        self.branch_cache = std::sync::OnceLock::new();
     }
 
     /// Loaded current-context records; not a whole-history view.
@@ -220,13 +221,28 @@ impl SessionManager {
             .any(|entry| matches!(entry, FileEntry::ServiceTierChange { .. }))
     }
 
+    /// The active branch's rows, root-first, memoized per entry/leaf state.
+    /// Every branch getter (cost, cache, settings scans) asks for this, so
+    /// re-walking the parent chain per getter was O(n) each time. The memo
+    /// holds the index path behind an `Arc`: a repeat read is an `Arc` clone
+    /// plus a fresh `Vec` of references (O(1) for the walk, the reference
+    /// vector is the O(n) the caller's own `Vec` already costs), and the next
+    /// mutation drops the memo through `invalidate_context_cache` (O(n) once
+    /// per append, O(1) amortized per read).
     fn active_branch_entries(&self) -> Vec<&FileEntry> {
+        let leaf_id = self.served_leaf_id();
+        let revision = self.file_entries.len() as u64;
+        if let Some((cached_revision, cached_leaf, branch)) = self.branch_cache.get() {
+            if *cached_revision == revision && cached_leaf.as_deref() == leaf_id {
+                return branch.iter().map(|&index| &self.file_entries[index]).collect();
+            }
+        }
         let mut branch = Vec::new();
         let mut visited = std::collections::HashSet::new();
         // Same served tip as `active_context`: a retained-but-unpersisted
         // row is part of the active branch for cost/cache/settings scans
         // even though it is deliberately absent from the durable id index.
-        let mut id = self.served_leaf_id();
+        let mut id = leaf_id;
         while let Some(current_id) = id {
             let index = self.by_id.get(current_id).copied().or_else(|| {
                 self.file_entries
@@ -240,12 +256,15 @@ impl SessionManager {
             if !visited.insert(index) {
                 break;
             }
-            let entry = &self.file_entries[index];
-            branch.push(entry);
-            id = entry.parent_id();
+            branch.push(index);
+            id = self.file_entries[index].parent_id();
         }
         branch.reverse();
-        branch
+        let branch: std::sync::Arc<[usize]> = branch.into();
+        let _ = self
+            .branch_cache
+            .set((revision, leaf_id.map(str::to_string), std::sync::Arc::clone(&branch)));
+        branch.iter().map(|&index| &self.file_entries[index]).collect()
     }
 
     #[must_use]
