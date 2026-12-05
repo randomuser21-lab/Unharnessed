@@ -1,5 +1,5 @@
-//! `ModelRegistry`: composes the built-in catalog with custom (models.json)
-//! entries; resolves request auth per provider/model. Port of model-registry.ts.
+//! `ModelRegistry`: holds the user custom (models.json) entries; resolves
+//! request auth per provider/model. Port of model-registry.ts.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -8,10 +8,7 @@ use uh_types::ai::Model;
 
 use crate::auth::manager::AuthStorage;
 
-use super::catalog_chain;
-use super::custom::{
-    apply_model_override, load_custom_models_from_config, merge_compat, CustomModelsResult,
-};
+use super::custom::{load_custom_models_from_config, CustomModelsResult};
 
 /// Request-auth bits a provider can configure in models.json.
 #[derive(Debug, Clone, Default)]
@@ -42,9 +39,6 @@ pub struct ModelRegistry {
     load_error: Option<String>,
     provider_request_configs: HashMap<String, ProviderRequestConfig>,
     model_request_headers: HashMap<String, BTreeMap<String, String>>,
-    /// The process-shared live catalog chain (`catalog_chain::catalog_for`):
-    /// `resolve()` sources built-ins from it.
-    catalog: std::sync::Arc<uh_models::ModelCatalog>,
 }
 
 impl ModelRegistry {
@@ -57,7 +51,6 @@ impl ModelRegistry {
     }
 
     fn new(auth: AuthStorage, models_json_path: Option<PathBuf>) -> Self {
-        let catalog = catalog_chain::catalog_for(models_json_path.as_deref());
         let mut registry = Self {
             auth,
             models_json_path,
@@ -65,7 +58,6 @@ impl ModelRegistry {
             load_error: None,
             provider_request_configs: HashMap::new(),
             model_request_headers: HashMap::new(),
-            catalog,
         };
         registry.load_models();
         registry
@@ -154,8 +146,7 @@ impl ModelRegistry {
         if let Some(error) = &result.error {
             self.load_error = Some(error.clone());
         }
-        let built_in = self.load_built_in_models(&result);
-        self.models = Self::merge_custom_models(built_in, result.models);
+        self.models = result.models;
     }
 
     fn load_custom_models_file(&mut self, path: &Path) -> CustomModelsResult {
@@ -178,12 +169,8 @@ impl ModelRegistry {
         let mut result = match &config {
             Ok(config) => load_custom_models_from_config(
                 config,
-                &|provider| !uh_ai::models_generated::get_models(provider).is_empty(),
-                &|provider| {
-                    uh_ai::models_generated::get_models(provider)
-                        .first()
-                        .map(|model| (model.api.clone(), model.base_url.clone()))
-                },
+                &|_provider| false,
+                &|_provider| None,
             ),
             Err(error) => CustomModelsResult {
                 error: Some(error.clone()),
@@ -254,62 +241,10 @@ impl ModelRegistry {
         }
     }
 
-    /// Built-ins through the no-cold-start chain (validated disk snapshot |
-    /// bundled asset | compiled fallback), with custom overrides applied.
-    fn load_built_in_models(&self, custom: &CustomModelsResult) -> Vec<Model> {
-        let models = self
-            .catalog
-            .resolve()
-            .iter()
-            .cloned()
-            .map(|mut model| {
-                if let Some(provider_override) = custom.provider_overrides.get(&model.provider) {
-                    if provider_override.base_url.is_some() {
-                        model.base_url = provider_override
-                            .base_url
-                            .clone()
-                            .unwrap_or_else(|| model.base_url.clone());
-                    }
-                    if provider_override.compat.is_some() {
-                        model.compat =
-                            merge_compat(model.compat.as_ref(), provider_override.compat.clone());
-                    }
-                }
-                if let Some(model_override) = custom
-                    .model_overrides
-                    .get(&model.provider)
-                    .and_then(|overrides| overrides.get(&model.id))
-                {
-                    model = apply_model_override(&model, model_override);
-                }
-                model
-            })
-            .collect();
-        models
-    }
 
-    /// Custom models win on provider+id conflicts.
-    fn merge_custom_models(mut built_in: Vec<Model>, custom: Vec<Model>) -> Vec<Model> {
-        for custom_model in custom {
-            match built_in.iter().position(|model| {
-                model.provider == custom_model.provider && model.id == custom_model.id
-            }) {
-                Some(index) => built_in[index] = custom_model,
-                None => built_in.push(custom_model),
-            }
-        }
-        built_in
-    }
-
-    /// Reload local state and await the gated catalog refresh so resolved
-    /// models reflect it as soon as this call returns.
+    /// Reload local state and re-resolve the available models.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
-        self.refresh_available_models_forced(false).await
-    }
-
-    async fn refresh_available_models_forced(&mut self, force: bool) -> Vec<Model> {
         self.refresh();
-        self.catalog.refresh(force).await;
         self.load_models();
         self.get_available().into_iter().cloned().collect()
     }
