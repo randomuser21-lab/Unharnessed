@@ -10,6 +10,10 @@ use super::{
     SkillKind, SkillPythonMetadata, SourceScope,
 };
 
+/// Maximum directory nesting depth explored during skill discovery. Guards
+/// against unbounded recursion (e.g. a symlink cycle) causing a stack overflow.
+const MAX_SKILL_DISCOVERY_DEPTH: usize = 64;
+
 /// Sources that pick up a synthetic scope.
 fn scope_for_source(source: &str) -> SourceScope {
     match source {
@@ -244,14 +248,20 @@ pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult
         root: dir.to_path_buf(),
         lines: Vec::new(),
     };
-    load_skills_from_dir_internal(dir, source, true, state).0
+    // Seed the ancestor stack with the root's canonical path so a symlink that
+    // points back at the root (or any ancestor) is detected as a cycle.
+    let root_canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut ancestors = vec![root_canonical];
+    load_skills_from_dir_internal(dir, source, true, 0, state, &mut ancestors).0
 }
 
 fn load_skills_from_dir_internal(
     dir: &Path,
     source: &str,
     include_root_files: bool,
+    depth: usize,
     mut state: DiscoveryState,
+    ancestors: &mut Vec<PathBuf>,
 ) -> (LoadSkillsFromDirResult, DiscoveryState) {
     let mut skills = Vec::new();
     let mut diagnostics = Vec::new();
@@ -339,13 +349,26 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
+            // Depth bound: never descend past MAX_SKILL_DISCOVERY_DEPTH levels.
+            if depth >= MAX_SKILL_DISCOVERY_DEPTH {
+                continue;
+            }
+            // Cycle detection: canonicalize this directory and skip it if it is
+            // already one of our ancestors (a symlink back up the tree).
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if ancestors.contains(&canonical) {
+                continue;
+            }
             // Recurse: children inherit this dir's ignore rules; sibling
             // directories see rules children discovered too (TS shares one ig).
             let sub_state = DiscoveryState {
                 root: state.root.clone(),
                 lines: state.lines.clone(),
             };
-            let (sub, sub_state) = load_skills_from_dir_internal(&path, source, false, sub_state);
+            ancestors.push(canonical);
+            let (sub, sub_state) =
+                load_skills_from_dir_internal(&path, source, false, depth + 1, sub_state, ancestors);
+            ancestors.pop();
             state.lines = sub_state.lines;
             skills.extend(sub.skills);
             diagnostics.extend(sub.diagnostics);
