@@ -192,7 +192,7 @@ struct Session {
     /// The providers' screen was offered, or there was no need: once per session.
     offered: bool,
     /// Where what comes is told: the folder's files come from a thread of their own.
-    tell: mpsc::Sender<Came>,
+    tell: mpsc::SyncSender<Came>,
     /// What is being read on a thread of its own.
     reading: Reading,
     /// How many agents were started: the last one is the session's.
@@ -1867,7 +1867,7 @@ impl Session {
 /// The terminal read from a thread of its own, until `left` says the
 /// session is over: the session then waits for the terminal and for the
 /// agent at once.
-fn reader(tell: mpsc::Sender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+fn reader(tell: mpsc::SyncSender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut next = None;
@@ -1950,7 +1950,7 @@ fn at_once(keys: &mut Vec<Event>, home: Option<&Path>) -> Option<Event> {
 
 /// Builds the session the live loop drives: the UI it was handed, the agent
 /// it started, all in the state `run` seeds.
-fn new_session(start: Start, agent: Agent, tell: mpsc::Sender<Came>, ui: Ui) -> Session {
+fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui) -> Session {
     Session {
         desk: Desk::new(ui),
         chat: Chat::default(),
@@ -1987,7 +1987,7 @@ pub fn run(start: Start) -> i32 {
         );
         return 1;
     }
-    let (tell, comes) = mpsc::channel::<Came>();
+    let (tell, comes) = mpsc::sync_channel::<Came>(4096);
     let agent = Agent::start(&start.launch, {
         let tell = tell.clone();
         move |told| {
