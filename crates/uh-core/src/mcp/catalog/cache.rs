@@ -215,8 +215,14 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
             return;
         };
         // Invalid or missing disk state falls back to the bundled catalog.
-        if let Ok(snapshot) = self.read_snapshot(&path, scope) {
-            state.snapshot = Some(snapshot);
+        match self.read_snapshot(&path, scope) {
+            Ok(snapshot) => state.snapshot = Some(snapshot),
+            Err(error) => tracing::debug!(
+                event = "model_catalog_cache",
+                path = %path.display(),
+                message = crate::mcp::catalog::fetch::log_message(&error),
+                "catalog cache snapshot rejected",
+            ),
         }
     }
 
@@ -388,13 +394,17 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                         return self.keep_last_good(scope, generation);
                     }
                 };
-                let Ok(models) = (self.parse)(&payload, scope) else {
-                    tracing::warn!(
-                        event = "model_catalog_error",
-                        source = &*self.url,
-                        message = "catalog payload rejected",
-                    );
-                    return self.keep_last_good(scope, generation);
+                let models = match (self.parse)(&payload, scope) {
+                    Ok(models) => models,
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "model_catalog_error",
+                            source = &*self.url,
+                            path = ?self.cache_path,
+                            message = crate::mcp::catalog::fetch::log_message(&error),
+                        );
+                        return self.keep_last_good(scope, generation);
+                    }
                 };
                 if !self.is_current(scope, generation) {
                     return None;
@@ -477,7 +487,12 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         if let Some((path, bytes)) = write {
             if let Err(error) = write_atomic(path, &bytes) {
                 // Keep the validated in-memory snapshot if persistence fails.
-                tracing::debug!(path = %path.display(), %error, "catalog cache write failed");
+                tracing::warn!(
+                    event = "model_catalog_cache",
+                    path = %path.display(),
+                    message = crate::mcp::catalog::fetch::log_message(&error.to_string()),
+                    "catalog cache write failed",
+                );
             }
         }
     }
