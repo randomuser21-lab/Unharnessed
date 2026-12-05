@@ -5,7 +5,6 @@
 use serde_json::Value;
 
 use crate::providers::Provider;
-use crate::r#match::contains;
 use crate::text::clean;
 
 /// One model of the session's `model` option.
@@ -108,7 +107,7 @@ pub(crate) fn matching<'a>(
             let all = format!("{} {} {}", model.name, model.id, maker).to_lowercase();
             words
                 .iter()
-                .all(|word| contains(&all, word))
+                .all(|word| all.contains(word))
                 .then_some((maker, model))
         })
         .collect();

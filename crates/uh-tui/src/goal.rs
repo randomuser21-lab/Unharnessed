@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use crate::text::clean;
+use crate::text::{clean, one_line};
 
 /// Where a goal stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl Goal {
             // `idle`, or a status of a later agent: nothing the box can show.
             _ => return None,
         };
-        let objective = one_line(text("objective")?);
+        let objective = clean(&one_line(text("objective")?));
         if objective.is_empty() {
             return None;
         }
@@ -73,7 +73,7 @@ impl Goal {
             named: named.to_string(),
             objective,
             reason: text("lastReason")
-                .map(one_line)
+                .map(|why| clean(&one_line(why)))
                 .filter(|why| !why.is_empty()),
             ran,
             told: now,
@@ -147,12 +147,6 @@ pub(crate) fn clock(seconds: u64) -> String {
     } else {
         format!("{minutes}:{rest:02}")
     }
-}
-
-/// A text of the agent's on one line of the box: its line ends are spaces.
-fn one_line(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    clean(&words.join(" "))
 }
 
 #[cfg(test)]
