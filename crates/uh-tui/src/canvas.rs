@@ -171,6 +171,58 @@ impl Canvas {
         }
     }
 
+    /// The text in the rectangle `x1..=x2`, `y1..=y2`, row by row: trailing
+    /// spaces dropped, a wide glyph's second cell skipped, blank edge lines gone.
+    #[must_use]
+    pub(crate) fn text(&self, x1: u16, y1: u16, x2: u16, y2: u16) -> String {
+        let (x1, x2) = (x1.min(x2), x1.max(x2));
+        let (y1, y2) = (y1.min(y2), y1.max(y2));
+        let (last_x, last_y) = (self.width.saturating_sub(1), self.height.saturating_sub(1));
+        let mut lines: Vec<String> = Vec::new();
+        for y in y1..=y2.min(last_y) {
+            let mut row = String::new();
+            for x in x1..=x2.min(last_x) {
+                if let Some(at) = self.at(x, y) {
+                    let cell = &self.cells[at];
+                    if !cell.tail {
+                        row.push(cell.ch);
+                        if let Some(more) = &cell.more {
+                            row.push_str(more);
+                        }
+                    }
+                }
+            }
+            while row.ends_with(' ') {
+                row.pop();
+            }
+            lines.push(row);
+        }
+        while lines.first().is_some_and(String::is_empty) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// The rectangle `x1..=x2`, `y1..=y2` is marked as selected: each cell's
+    /// colours are swapped, so the text reads on a lit band.
+    pub(crate) fn highlight(&mut self, x1: u16, y1: u16, x2: u16, y2: u16) {
+        let (x1, x2) = (x1.min(x2), x1.max(x2));
+        let (y1, y2) = (y1.min(y2), y1.max(y2));
+        let (last_x, last_y) = (self.width.saturating_sub(1), self.height.saturating_sub(1));
+        for y in y1..=y2.min(last_y) {
+            for x in x1..=x2.min(last_x) {
+                if let Some(at) = self.at(x, y) {
+                    let cell = &mut self.cells[at];
+                    std::mem::swap(&mut cell.fg, &mut cell.bg);
+                }
+            }
+        }
+        self.blank = false;
+    }
+
     /// The screen into ratatui's buffer, in the colours the terminal has.
     pub(crate) fn render(&self, buffer: &mut Buffer, depth: Depth) {
         let area = buffer.area;

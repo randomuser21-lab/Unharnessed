@@ -13,7 +13,7 @@ use crate::draft::Draft;
 use crate::line::{cells, Line};
 use crate::motion::spinner;
 use crate::providers::{Key, Prompt, Provider, Providers, SignIn};
-use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
+use crate::text::{fit, glyphs, width, width_of, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{ACCENT, DANGER, INK, RAISED};
 use crate::view::{caret, with_caret, Area, Screen, Ui, MARGIN};
 
@@ -702,7 +702,7 @@ fn list_rows(
             .collect();
     let names = (said.iter())
         .filter(|(_, said)| !said.is_empty())
-        .map(|(row, _)| width(&glyphs(&row.name, Ink::text(), 0)))
+        .map(|(row, _)| width_of(&row.name))
         .max()
         .unwrap_or(0)
         .min(NAME_MAX);

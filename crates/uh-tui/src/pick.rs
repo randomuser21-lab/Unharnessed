@@ -12,7 +12,7 @@ use crate::line::{cells, Line};
 use crate::models::{maker, matching, specs, subscribed, Model};
 use crate::motion::progress;
 use crate::providers::Provider;
-use crate::text::{fit, glyphs, width, Glyph, Ink};
+use crate::text::{fit, glyphs, width, width_of, Glyph, Ink};
 use crate::theme::{ACCENT, INK, RAISED_2, WHITE};
 use crate::view::{caret, effort_name, landed, with_caret, Area, Ui};
 
@@ -283,7 +283,7 @@ fn models_entries(
     let mut names = 0;
     for model in &chat.models {
         let name = format!("{}  {}", model.name, maker(providers, &model.provider));
-        names = names.max(width(&glyphs(&name, Ink::text(), 0)));
+        names = names.max(width_of(&name));
         for (wide, said) in said.wide.iter_mut().zip(specs(model, priced(model))) {
             *wide = (*wide).max(said.map_or(0, |said| said.chars().count()));
         }

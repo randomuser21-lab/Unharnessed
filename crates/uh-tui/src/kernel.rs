@@ -267,7 +267,17 @@ impl Kernel {
     }
 
     fn set_variables(&mut self, now: f64, list: &[Value]) {
-        let mut listed = Vec::with_capacity(list.len());
+        use std::collections::{HashMap, HashSet};
+        // Each listed variable's row, by name, so the update stays linear in the
+        // list's length rather than a scan of every row for each of them.
+        let mut index: HashMap<String, usize> = self
+            .variables
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.left.is_none())
+            .map(|(at, row)| (row.name.clone(), at))
+            .collect();
+        let mut listed: HashSet<String> = HashSet::with_capacity(list.len());
         for variable in list {
             let text = |key: &str| {
                 variable
@@ -277,11 +287,8 @@ impl Kernel {
             };
             let name = clean(text("name"));
             let meta = meta_of(variable);
-            if let Some(row) = self
-                .variables
-                .iter_mut()
-                .find(|row| row.name == name && row.left.is_none())
-            {
+            if let Some(&at) = index.get(&name) {
+                let row = &mut self.variables[at];
                 if row.rev != text("rev") || row.meta != meta {
                     row.lit = Some(now);
                 }
@@ -290,6 +297,7 @@ impl Kernel {
                 row.meta = meta;
             } else {
                 self.listed += 1;
+                let at = self.variables.len();
                 self.variables.push(Variable {
                     key: self.listed,
                     name: name.clone(),
@@ -304,8 +312,9 @@ impl Kernel {
                     waits: false,
                     of: None,
                 });
+                index.insert(name.clone(), at);
             }
-            listed.push(name);
+            listed.insert(name);
         }
         // The ones the kernel dropped leave.
         for row in &mut self.variables {
