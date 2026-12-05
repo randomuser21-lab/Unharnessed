@@ -73,19 +73,6 @@ pub fn openai_http_error(
     })
 }
 
-/// The `OpenRouter` extra-information field the TS provider appends to the
-/// error message: `error.metadata.raw` on the SDK error (the response body's
-/// `error` object). `None` unless truthy per JS rules.
-pub fn openrouter_raw_metadata(error: &ProviderError) -> Option<String> {
-    let body = match error {
-        ProviderError::Http(http) => http.body.as_deref()?,
-        _ => return None,
-    };
-    let parsed = serde_json::from_str::<Value>(body).ok()?;
-    let raw = parsed.get("error")?.get("metadata")?.get("raw")?.clone();
-    js_truthy(&raw).then(|| js_to_string(&raw))
-}
-
 /// JS truthiness for JSON values: `null`, `false`, `0`, and `""` are falsy;
 /// every other value is truthy.
 fn js_truthy(value: &Value) -> bool {
@@ -98,26 +85,6 @@ fn js_truthy(value: &Value) -> bool {
     }
 }
 
-/// JS `String(value)` coercion for the template-literal append in the TS
-/// provider. Objects stringify as `"[object Object]"`, arrays join their
-/// elements with `,` (recursively, `null`/`undefined` as empty).
-fn js_to_string(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Bool(bool) => bool.to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::Null => String::new(),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| match item {
-                Value::Null => String::new(),
-                other => js_to_string(other),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Value::Object(_) => "[object Object]".to_string(),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -204,30 +171,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn openrouter_metadata_appends_only_when_truthy() {
-        let body = r#"{"error": {"message": "boom", "metadata": {"raw": "extra context"}}}"#;
-        let error = openai_http_error(400, body, HashMap::default());
-        assert_eq!(
-            openrouter_raw_metadata(&error).as_deref(),
-            Some("extra context")
-        );
-
-        let no_metadata =
-            openai_http_error(400, r#"{"error": {"message": "boom"}}"#, HashMap::default());
-        assert_eq!(openrouter_raw_metadata(&no_metadata), None);
-
-        let falsy = openai_http_error(
-            400,
-            r#"{"error": {"message": "boom", "metadata": {"raw": ""}}}"#,
-            HashMap::default(),
-        );
-        assert_eq!(openrouter_raw_metadata(&falsy), None);
-
-        // Non-HTTP errors never carry the field.
-        assert_eq!(
-            openrouter_raw_metadata(&ProviderError::Message("boom".into())),
-            None
-        );
-    }
 }

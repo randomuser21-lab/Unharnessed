@@ -92,7 +92,6 @@ pub(crate) struct ResolvedCompat {
     pub send_session_affinity_headers: bool,
     pub supports_long_cache_retention: bool,
     pub zai_tool_stream: bool,
-    pub open_router_routing: Option<crate::types::OpenRouterRouting>,
     pub vercel_gateway_routing: Option<uh_types::ai::VercelGatewayRouting>,
 }
 
@@ -150,7 +149,6 @@ fn detect_compat(model: &Model) -> ResolvedCompat {
         } else {
             crate::types::ThinkingFormat::Openai
         },
-        open_router_routing: None,
         vercel_gateway_routing: None,
         zai_tool_stream: false,
         supports_strict_mode: !is_moonshot && !is_cloudflare_ai_gateway,
@@ -196,10 +194,6 @@ pub(crate) fn get_compat(model: &Model) -> ResolvedCompat {
             .requires_reasoning_content_on_assistant_messages
             .unwrap_or(detected.requires_reasoning_content_on_assistant_messages),
         thinking_format: compat.thinking_format.unwrap_or(detected.thinking_format),
-        open_router_routing: compat
-            .open_router_routing
-            .clone()
-            .or(detected.open_router_routing),
         vercel_gateway_routing: compat
             .vercel_gateway_routing
             .clone()

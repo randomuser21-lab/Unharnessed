@@ -507,30 +507,6 @@ compat: Some(RawCompat {
         compat: None,
     },
     RawModel {
-        provider: "openrouter",
-        id: "~anthropic/claude-fable-latest",
-        name: "Anthropic: Claude Fable Latest",
-        api: "openai-completions",
-        base_url: "https://openrouter.ai/api/v1",
-        reasoning: true,
-        thinking_levels: &[
-                (crate::types::ModelThinkingLevel::Off, None),
-                (crate::types::ModelThinkingLevel::Minimal, None),
-                (crate::types::ModelThinkingLevel::Low, Some("low")),
-                (crate::types::ModelThinkingLevel::Medium, Some("medium")),
-                (crate::types::ModelThinkingLevel::High, Some("high")),
-                (crate::types::ModelThinkingLevel::Xhigh, Some("xhigh")),
-                (crate::types::ModelThinkingLevel::Max, Some("max")),
-        ],
-        input: &[crate::types::ModelInput::Text, crate::types::ModelInput::Image],
-        cost: (10.0, 50.0, 0.25, 12.5),
-        context_window: 1_000_000,
-        max_tokens: 128_000,
-        featured: None,
-        headers: &[],
-        compat: None,
-    },
-    RawModel {
         provider: "vercel-ai-gateway",
         id: "alibaba/qwen-3-14b",
         name: "Qwen3-14B",
@@ -779,14 +755,14 @@ mod tests {
         let providers = get_providers();
         assert_eq!(
             providers.len(),
-            23,
+            22,
             "the OpenAI-compatible fallback provider list"
         );
         let total: usize = providers
             .iter()
             .map(|provider| get_models(provider).len())
             .sum();
-        assert_eq!(total, 29, "the OpenAI-compatible fallback model list");
+        assert_eq!(total, 28, "the OpenAI-compatible fallback model list");
         // The compiled transport table: one-plus template per tuple.
         // The models are collected first: the tuples borrow from them, so
         // the values must outlive the loop.
@@ -804,7 +780,7 @@ mod tests {
         }
         assert_eq!(
             tuples.len(),
-            29,
+            28,
             "one transport tuple per OpenAI-compatible model"
         );
     }

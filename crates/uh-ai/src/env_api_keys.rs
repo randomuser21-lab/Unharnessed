@@ -7,7 +7,6 @@
 pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
     let env_var = match provider {
         "openai" => "OPENAI_API_KEY",
-        "openrouter" => "OPENROUTER_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
         "groq" => "GROQ_API_KEY",
         "cerebras" => "CEREBRAS_API_KEY",

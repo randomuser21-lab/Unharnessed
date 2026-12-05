@@ -18,7 +18,7 @@ fn overflow_patterns() -> &'static Vec<Regex> {
             r"(?i)input token count.*exceeds the maximum", // Google (Gemini)
             r"(?i)maximum prompt length is \d+", // xAI (Grok)
             r"(?i)reduce the length of the messages", // Groq
-            r"(?i)maximum context length is \d+ tokens", // OpenRouter (all backends)
+            r"(?i)maximum context length is \d+ tokens", // OpenAI-compatible gateways
             r"(?i)exceeds the model's maximum context length", // LiteLLM
             r"(?i)exceeds the limit of \d+", // GitHub Copilot
             r"(?i)exceeds the available context size", // llama.cpp server
