@@ -13,15 +13,17 @@
 //! # Backpressure policy
 //!
 //! The write queue is **bounded** ([`FRAME_QUEUE_CAPACITY`]). Every send
-//! awaits capacity while the producer's state lock is held, so a client
-//! that stops reading backpressures publishers instead of growing an
-//! unbounded queue in memory. Frames are **never dropped**: dropping an
-//! ordinary `Event` can orphan a correlated stream (a delta without its
-//! `messageStart`), and response-boundary / terminal-quiescence frames
-//! must never be lost. Stamping and delivery stay in one critical section,
-//! so the strictly increasing sequence is also the *delivered* order and
-//! the startup handshake (held updates behind the admission response) is
-//! preserved. The short admission buffer has its own bound
+//! is a non-blocking `try_send` performed while the producer's state lock
+//! is held: a client that stops reading must never freeze every publisher,
+//! so a full queue drops the frame explicitly in O(1) and reports `false`
+//! rather than awaiting capacity under the lock. The trade-off is a gap in
+//! the stream instead of a stalled turn; a `false` return on a
+//! response-boundary / terminal-quiescence frame fails the prompt (callers
+//! bail), which is preferable to an unbounded freeze. Stamping and delivery
+//! stay in one critical section, so the strictly increasing sequence is
+//! also the *delivered* order and the startup handshake (held updates
+//! behind the admission response) is preserved. The short admission buffer
+//! has its own bound
 //! ([`HELD_FRAME_LIMIT`]); if it is ever exceeded, the oldest ordinary
 //! held frame is discarded rather than letting admission grow without
 //! limit — boundary/terminal frames are never discarded.
@@ -206,10 +208,11 @@ impl UpdateProducer {
         // Flush while still holding the lock that opened admission: the
         // bounded channel preserves FIFO order, so no later publish can
         // slip a higher-sequence frame ahead of a held one. A full queue
-        // backpressures here rather than dropping the handshake frames.
+        // drops the frame explicitly (O(1)) rather than blocking every
+        // publisher behind a client that stopped reading.
         let mut delivered = true;
         for (frame, _) in std::mem::take(&mut state.admission.held) {
-            delivered &= self.send(frame).await;
+            delivered &= self.send(frame);
         }
         delivered
     }
@@ -259,7 +262,7 @@ impl UpdateProducer {
             let frame = self.correlate(update, turn_id, phase, outcome);
             match state.admission.mode {
                 AdmissionMode::Buffering => Self::hold(&mut state, frame, phase),
-                AdmissionMode::Open => delivered &= self.send(frame).await,
+                AdmissionMode::Open => delivered &= self.send(frame),
                 AdmissionMode::Closed => unreachable!("checked above; lock is held"),
             }
         }
@@ -356,7 +359,29 @@ impl UpdateProducer {
         )
     }
 
-    async fn send(&self, frame: Value) -> bool {
-        self.sink.send(frame).await.is_ok()
+    /// Send one frame without ever blocking the producer's state lock.
+    ///
+    /// The shared write queue is bounded ([`FRAME_QUEUE_CAPACITY`]). A
+    /// client that stops reading must never freeze every publisher: a full
+    /// queue drops this frame explicitly in O(1) and reports `false`
+    /// instead of awaiting capacity while the state lock is held. FIFO
+    /// order for the frames that *are* enqueued is preserved, so the
+    /// delivered `eventSequence` stays strictly increasing; a dropped frame
+    /// only leaves a gap. A `false` return on a response-boundary / terminal
+    /// frame fails the prompt (callers bail), which is preferable to an
+    /// unbounded freeze.
+    fn send(&self, frame: Value) -> bool {
+        match self.sink.try_send(frame) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    session = %self.session_id,
+                    capacity = FRAME_QUEUE_CAPACITY,
+                    "acp write queue full; dropping session/update frame"
+                );
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 }
