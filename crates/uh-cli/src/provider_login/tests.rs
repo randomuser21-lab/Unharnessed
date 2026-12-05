@@ -23,7 +23,7 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "configured".to_string()
         })
     );
-    // A subscription credential on an api-key row warns.
+    // An OAuth credential on an api-key row warns.
     assert_eq!(
         status_indicator(
             Some(&AuthCredential::Oauth {
@@ -43,7 +43,7 @@ fn the_status_indicator_maps_the_ts_labels() {
         ),
         Some(AuthStatusIndicator {
             style: AuthStatusStyle::Warning,
-            label: "subscription configured".to_string()
+            label: "OAuth configured".to_string()
         })
     );
     // An env key marks the api-key row configured.
@@ -62,7 +62,7 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "env: OPENAI_API_KEY".to_string()
         })
     );
-    // An unconfigured subscription row stays muted.
+    // An unconfigured OAuth row stays muted.
     assert_eq!(
         status_indicator(None, &AuthStatus::default(), AuthType::Oauth),
         Some(AuthStatusIndicator {
@@ -110,7 +110,7 @@ fn the_api_key_login_rule_matches_ts() {
     // provider.
     assert!(is_api_key_login_provider("my-endpoint", &built_in));
     // A built-in provider without a display name is not an api-key
-    // login (its subscription flows apply).
+    // login (its OAuth flow applies).
     assert!(!is_api_key_login_provider("faux", &{
         let mut set = std::collections::HashSet::new();
         set.insert("faux".to_string());
