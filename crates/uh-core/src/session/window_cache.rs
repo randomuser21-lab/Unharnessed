@@ -103,9 +103,69 @@ fn cache_path(path: &Path) -> PathBuf {
     path.with_extension("window-cache.json")
 }
 
-fn live_snapshots() -> &'static Mutex<HashMap<PathBuf, Snapshot>> {
-    static SNAPSHOTS: OnceLock<Mutex<HashMap<PathBuf, Snapshot>>> = OnceLock::new();
-    SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Constant bound on the in-process certified-snapshot cache. A long-lived
+/// process that walks many distinct sessions would otherwise accumulate one
+/// live `Snapshot` per path forever; the LRU evicts the least-recently-used
+/// entry past this capacity bound, keeping memory O(cap) instead of
+/// O(snapshots).
+const LIVE_SNAPSHOT_CAP: usize = 128;
+
+struct LiveSnapshots {
+    map: HashMap<PathBuf, Snapshot>,
+    /// Recency order, front = most-recently-used. A path appears at most once.
+    lru: std::collections::VecDeque<PathBuf>,
+}
+
+impl LiveSnapshots {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            lru: std::collections::VecDeque::new(),
+        }
+    }
+    /// Mark `path` as most-recently-used, if present.
+    fn touch(&mut self, path: &Path) {
+        if let Some(pos) = self.lru.iter().position(|p| p == path) {
+            self.lru.remove(pos);
+            self.lru.push_front(path.to_owned());
+        }
+    }
+    /// Insert or replace a snapshot, marking it most-recently-used and
+    /// evicting the least-recently-used entry past the capacity bound.
+    fn insert(&mut self, path: PathBuf, snapshot: Snapshot) {
+        if self.map.insert(path.clone(), snapshot).is_none() {
+            self.lru.push_front(path);
+        } else {
+            self.touch(&path);
+        }
+        while self.map.len() > LIVE_SNAPSHOT_CAP {
+            if let Some(old) = self.lru.pop_back() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+    fn get(&self, path: &Path) -> Option<&Snapshot> {
+        self.map.get(path)
+    }
+    /// Mutable access that also refreshes recency (an in-place update is a use).
+    fn get_mut(&mut self, path: &Path) -> Option<&mut Snapshot> {
+        self.touch(path);
+        self.map.get_mut(path)
+    }
+    fn remove(&mut self, path: &Path) {
+        if self.map.remove(path).is_some() {
+            if let Some(pos) = self.lru.iter().position(|p| p == path) {
+                self.lru.remove(pos);
+            }
+        }
+    }
+}
+
+fn live_snapshots() -> &'static Mutex<LiveSnapshots> {
+    static SNAPSHOTS: OnceLock<Mutex<LiveSnapshots>> = OnceLock::new();
+    SNAPSHOTS.get_or_init(|| Mutex::new(LiveSnapshots::new()))
 }
 
 pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Option<Snapshot> {
@@ -116,6 +176,8 @@ pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Opt
     // A live hit reads no sidecar bytes, so `cache_bytes` stays untouched.
     if let Some(snapshot) = live {
         if snapshot.version == SNAPSHOT_VERSION && snapshot.generation.valid(file, path).ok()? {
+            // Refresh recency so a repeatedly-read session is not evicted.
+            live_snapshots().lock().ok()?.touch(path);
             return Some(snapshot);
         }
         live_snapshots().lock().ok()?.remove(path);
