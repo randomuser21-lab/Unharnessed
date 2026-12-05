@@ -10,18 +10,23 @@ set -euo pipefail
 export TMPDIR=/home/lancelot/.cache/uh-tmp
 export RUSTC_WRAPPER=/home/lancelot/.local/bin/sccache
 
+# Tous les builds passent par le budget CPU machine-wide : plusieurs agents en
+# parallele ne peuvent plus depasser UH_BUILD_CPUS coeurs au total.
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+MW="$HERE/cargo-mw.sh"
+
 MODE=${1:-check}
 shift || true
 
 case "$MODE" in
   check)
-    exec cargo check --workspace "$@"
+    exec "$MW" check --workspace "$@"
     ;;
   test)
-    exec cargo nextest run "$@"
+    exec "$MW" nextest run "$@"
     ;;
   build-dev)
-    exec cargo build -p uh-cli "$@"
+    exec "$MW" build -p uh-cli "$@"
     ;;
   release-fast)
     # Validation intermédiaire : même code, profil allégé par variables
@@ -29,13 +34,13 @@ case "$MODE" in
     export CARGO_INCREMENTAL=0
     export CARGO_PROFILE_RELEASE_LTO=off
     export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-    exec cargo build --release -p uh-cli "$@"
+    exec "$MW" build --release -p uh-cli "$@"
     ;;
   release-full)
     # Binaire livré : profil release intact (LTO fat, 1 codegen unit).
     unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
     export CARGO_INCREMENTAL=0
-    exec cargo build --release -p uh-cli "$@"
+    exec "$MW" build --release -p uh-cli "$@"
     ;;
   stats)
     sccache --show-stats
