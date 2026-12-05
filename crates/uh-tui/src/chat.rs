@@ -1330,9 +1330,8 @@ impl Chat {
                 match &mut item.kind {
                     Kind::Text(stream) | Kind::Thought { stream, .. } => {
                         stream.settle();
-                        // Keep the waves from growing with every chunk: each only
-                        // needs the updates its front has not left behind, plus one
-                        // predecessor to keep `alpha`/`since` starting where they did.
+                        // Keep the waves from growing with every chunk: the
+                        // front's history is bounded, the newest update kept.
                         stream.wave.prune(now, WAVE_KEEP);
                     }
                     _ => {}

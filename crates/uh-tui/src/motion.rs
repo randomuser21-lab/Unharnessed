@@ -155,5 +155,4 @@ impl Wave {
     pub(crate) fn last(&self) -> Option<f64> {
         self.last
     }
-
 }

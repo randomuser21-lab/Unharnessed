@@ -186,6 +186,9 @@ impl Canvas {
                     let cell = &self.cells[at];
                     if !cell.tail {
                         row.push(cell.ch);
+                        if let Some(more) = &cell.more {
+                            row.push_str(more);
+                        }
                     }
                 }
             }
