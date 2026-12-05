@@ -1602,10 +1602,12 @@ impl Kept {
 
 /// Nothing of the turn moves at `now`: it ended a while ago, no fold of it
 /// is on its way, the pointer is not on it.
-fn still(turn: &Turn, index: usize, ui: &Ui, now: f64) -> bool {
+fn still(turn: &Turn, index: usize, ui: &Ui, now: f64, folds_moving: bool) -> bool {
     turn.ended.is_some_and(|ended| now - ended > CALM)
         && now - turn.at > CALM
-        && !ui.folds.moving_in(index, ui.wall)
+        // When no fold is on its way anywhere, none is on its way in this turn:
+        // the whole set is then looked at once a frame, not once a turn.
+        && (!folds_moving || !ui.folds.moving_in(index, ui.wall))
         && ui.hover.and_then(Fold::turn) != Some(index)
 }
 
@@ -1648,8 +1650,11 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
             lines,
         });
     };
+    // Whether any fold is on its way, looked at once for the whole frame: a turn
+    // that is still then costs no search of the fold set.
+    let folds_moving = ui.folds.moving(ui.wall);
     for (index, turn) in chat.turns.iter().enumerate() {
-        if !still(turn, index, ui, now) {
+        if !still(turn, index, ui, now, folds_moving) {
             kept.turns.remove(&index);
             let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
             place(lines.len(), Some(index), Some(lines));
