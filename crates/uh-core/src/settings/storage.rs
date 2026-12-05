@@ -118,7 +118,7 @@ impl FileSettingsStorage {
                 }
                 Err(error) => return Err(error.into()),
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            crate::platform::retry_sleep(std::time::Duration::from_millis(20));
         }
         Err(anyhow!(
             "Failed to acquire settings lock: {}",

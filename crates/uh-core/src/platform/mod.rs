@@ -37,3 +37,27 @@ pub(crate) fn brief(text: &str, max: usize) -> &str {
     }
     &text[..end]
 }
+
+/// Park the current thread for `delay` without starving a Tokio runtime.
+///
+/// The settings and auth storage locks retry synchronously (the trait methods
+/// that call them, and their callers, are sync), but those callers run on a
+/// multi-threaded Tokio runtime: a plain `thread::sleep` parks a runtime worker
+/// for the whole backoff (10 x 20ms on contention, up to 45s waiting on a
+/// peer's refresh) and the runtime can schedule nothing else on that worker.
+/// Inside a multi-thread runtime we hand the worker back with `block_in_place`
+/// and drive the async timer, so the runtime spawns a replacement and keeps
+/// making progress; on a current-thread runtime (no spare worker to free) and
+/// outside any runtime (tests, embedded hosts) it stays a plain
+/// `thread::sleep`. The retry counts and the deadline are unchanged.
+pub(crate) fn retry_sleep(delay: std::time::Duration) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if handle.runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)))
+        }
+        _ => std::thread::sleep(delay),
+    }
+}
