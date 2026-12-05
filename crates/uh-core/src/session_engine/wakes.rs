@@ -28,6 +28,13 @@ use crate::kernel::shared::{host_handler, HostRequestHandlers};
 /// running beside it: the notices then go together, in one turn.
 const NOTICE_BATCH_MS: u64 = 2 * 60 * 1000;
 
+/// Cap on each pending-completion queue. A blocked goal (or a host that
+/// never reaches a settled boundary) stops draining the queues, so without a
+/// cap the undelivered notices grow without bound. Past the cap the oldest
+/// rows drop, with a trace: a completion nobody consumed in time is stale
+/// anyway, and the wake itself (poke/changed) is preserved.
+const MAX_QUEUED_NOTICES: usize = 256;
+
 /// What wakes an idle session.
 #[derive(Debug, Clone)]
 pub enum Wake {
@@ -124,7 +131,45 @@ impl SessionWakes {
         if notices.is_empty() {
             return;
         }
-        self.state().ipython_notices.extend(notices);
+        let mut state = self.state();
+        state.ipython_notices.extend(notices);
+        let overflow = state.ipython_notices.len().saturating_sub(MAX_QUEUED_NOTICES);
+        if overflow > 0 {
+            tracing::warn!(
+                event = "wake",
+                queue = "ipython_notices",
+                dropped = overflow,
+                kept = MAX_QUEUED_NOTICES,
+                "pending ipython notices past the cap; dropping the oldest"
+            );
+            state.ipython_notices.drain(..overflow);
+        }
+        drop(state);
+        self.poke();
+    }
+
+    /// Append a `bash()` completion notice, dropping the oldest past the cap
+    /// (see [`MAX_QUEUED_NOTICES`]). The `poke` keeps the wake semantics.
+    fn push_bash_notice(
+        &self,
+        pid: u32,
+        command: String,
+        message: uh_types::session::CustomMessage,
+    ) {
+        let mut state = self.state();
+        state.notices.push((pid, command, message));
+        let overflow = state.notices.len().saturating_sub(MAX_QUEUED_NOTICES);
+        if overflow > 0 {
+            tracing::warn!(
+                event = "wake",
+                queue = "notices",
+                dropped = overflow,
+                kept = MAX_QUEUED_NOTICES,
+                "pending bash notices past the cap; dropping the oldest"
+            );
+            state.notices.drain(..overflow);
+        }
+        drop(state);
         self.poke();
     }
 
@@ -184,8 +229,7 @@ impl SessionWakes {
                     if let Some(seconds) = timeout_seconds {
                         mark_async_bash_timeout(&mut message, seconds);
                     }
-                    wakes.state().notices.push((pid, command, message));
-                    wakes.poke();
+                    wakes.push_bash_notice(pid, command, message);
                     Ok(serde_json::json!({}))
                 }
             }),
