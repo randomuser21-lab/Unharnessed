@@ -1039,23 +1039,34 @@ fn valid_goal(entry: &FileEntry) -> Option<crate::goals::GoalState> {
         .ok()
         .map(crate::goals::normalize_goal_state)
 }
+
+/// Fold `child_usage_attributed` aggregates into their target assistant rows.
+/// An id -> row index is built once, so the fold is O(m + e) instead of
+/// O(m * e): every attribution used to rescan every entry. Later rows win,
+/// which is the file-order fold the previous nested loop produced.
 fn apply_attributions(entries: &mut [FileEntry], metadata: &[String]) {
+    let index: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(position, entry)| entry.id().map(|id| (id.to_owned(), position)))
+        .collect();
     for row in metadata {
-        if let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row) {
-            for entry in entries.iter_mut() {
-                if entry.id() == Some(payload.target_id.as_str()) {
-                    if let FileEntry::Message {
-                        message: uh_types::session::AgentMessage::Assistant(message),
-                        ..
-                    } = entry
-                    {
-                        message.usage = payload.aggregate_usage;
-                    }
-                }
+        let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row)
+        else {
+            continue;
+        };
+        if let Some(&position) = index.get(&payload.target_id) {
+            if let FileEntry::Message {
+                message: uh_types::session::AgentMessage::Assistant(message),
+                ..
+            } = &mut entries[position]
+            {
+                message.usage = payload.aggregate_usage;
             }
         }
     }
 }
+
 pub(super) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     if !matches!(
         entry,
