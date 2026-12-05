@@ -174,7 +174,13 @@ impl HeadlessAutonomous {
         model: &Model,
         api_key: Option<String>,
     ) -> Result<(), String> {
-        while let Some(text) = self.held.lock().await.take() {
+        // `loop` + a scoped guard, not `while let`: the scrutinee's guard
+        // would otherwise live for the whole body, and the end-of-turn hook
+        // re-locks `held` from inside `admit_continuation`.
+        loop {
+            let Some(text) = self.held.lock().await.take() else {
+                break;
+            };
             boundary
                 .admit_continuation(engine, model, api_key.clone(), &text)
                 .await?;

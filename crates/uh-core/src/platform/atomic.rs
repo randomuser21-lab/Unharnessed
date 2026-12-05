@@ -28,10 +28,20 @@ pub enum Durability {
 /// Returns the temp-file create/write error, or the rename error when the
 /// destination cannot be replaced.
 pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::io::Result<()> {
-    let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
+    // One temp per writer: a pid-only name lets two threads of this process
+    // truncate each other's temp and publish a torn document (`models.json`
+    // has no process lock). `create_new` turns a collision into an error
+    // instead of a silent overwrite.
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = PathBuf::from(format!(
+        "{}.{}-{}.tmp",
+        path.display(),
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     {
         let mut options = fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
+        options.create_new(true).write(true);
         crate::platform::perms::set_private_mode(&mut options);
         let mut file = options.open(&temp)?;
         file.write_all(content.as_bytes())?;

@@ -134,8 +134,13 @@ if "dedup" in selected:
     code, _, events = run_print("dedup", [
         call(["print('dup')", "print('dup')", "print('other')"]), "DONE"])
     text = tool_text(events)
+    # The unique cell after a duplicate keeps its own outcome index: it must
+    # report ok and its own stdout, not "cell produced no result".
     check("dedup: skipped block", code == 0 and "doublon de [1]" in text and "[3]" in text,
           text[:300])
+    check("dedup: unique cell after duplicate keeps its output",
+          "[3] status=ok" in text and "other" in text and "cell produced no result" not in text,
+          text[:400])
 
 if "error-cell" in selected:
     code, _, events = run_print("error-cell", [

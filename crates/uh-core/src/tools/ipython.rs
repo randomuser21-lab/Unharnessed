@@ -751,6 +751,9 @@ await _uh_main()
     let mut blocks: Vec<ToolContentBlock> = Vec::new();
     let mut cells_details = Vec::new();
     let mut any_error = false;
+    // The Python wrapper enumerates unique cells only, so `outcomes` is keyed
+    // 0..unique_cells.len(); duplicates must not consume an index.
+    let mut unique_index = 0usize;
     for index in 0..total_sources {
         let source_index = index + 1;
         if let Some(first) = duplicate_of.remove(&source_index) {
@@ -764,7 +767,7 @@ await _uh_main()
             )));
             continue;
         }
-        let (status, body, duration_ms) = outcomes.remove(&index).unwrap_or_else(|| {
+        let (status, body, duration_ms) = outcomes.remove(&unique_index).unwrap_or_else(|| {
             (
                 "error".to_string(),
                 "cell produced no result".to_string(),
@@ -781,10 +784,11 @@ await _uh_main()
         blocks.push(ToolContentBlock::text(block));
         cells_details.push(json!({
             "sourceIndex": source_index,
-            "executionIndex": index,
+            "executionIndex": unique_index,
             "status": status,
             "durationMs": duration_ms,
         }));
+        unique_index += 1;
     }
     any_error |= result.status == ExecuteStatus::Error || result.status == ExecuteStatus::Aborted;
 
