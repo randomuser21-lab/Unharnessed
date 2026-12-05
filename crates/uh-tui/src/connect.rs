@@ -1,5 +1,5 @@
 //! The providers' screen: every provider the agent knows, in groups
-//! (connected, the servers of this machine, subscriptions, API keys), a
+//! (connected, the servers of this machine, API keys), a
 //! row opening on its key or on a question before its credential changes;
 //! and the screen of a browser sign-in under way. It takes the place of the
 //! conversation. This file holds what the user set on it and how it is
@@ -174,12 +174,7 @@ pub(crate) fn groups<'a>(list: &'a [Provider], query: &str) -> Vec<Group<'a>> {
     let mut groups = vec![
         group("Connected", &|row| row.local.is_none() && row.connected),
         group("Local", &|row| row.local.is_some()),
-        group("Subscriptions", &|row| {
-            row.local.is_none() && !row.connected && row.key.subscription
-        }),
-        group("API keys", &|row| {
-            row.local.is_none() && !row.connected && !row.key.subscription
-        }),
+        group("API keys", &|row| row.local.is_none() && !row.connected),
     ];
     groups.retain(|group| !group.rows.is_empty());
     groups
@@ -250,7 +245,6 @@ impl Connect {
             tracing::info!(
                 event = "auth_login",
                 provider = %row.id,
-                subscription = row.subscription
             );
         }
         self.chosen = Some(row.clone());
@@ -559,7 +553,6 @@ fn status(provider: &Provider) -> Vec<Glyph> {
                 Some(name) => format!(" with {name} from your environment"),
                 None => format!(" via {note}"),
             },
-            None if provider.key.subscription => " with your subscription".to_string(),
             None => " with a saved API key".to_string(),
         };
         let mut out = glyphs("Connected", Ink::of(ACCENT, 0.9), 0);
@@ -567,7 +560,7 @@ fn status(provider: &Provider) -> Vec<Glyph> {
         return out;
     }
     match note {
-        Some("subscription configured") => muted("The subscription sign-in is used instead"),
+        Some("OAuth configured") => muted("The OAuth sign-in is used instead"),
         Some("API key configured") => muted("The saved API key is used instead"),
         Some("expired") => muted("Sign-in expired"),
         Some(note) => muted(note),
@@ -603,14 +596,13 @@ fn says(form: &Form, provider: &Provider, other: Option<&Provider>) -> Option<St
                 format!("Signing in replaces the saved {} API key.", other.name)
             }
             other => format!(
-                "Once you are signed in, the subscription is used instead of the {} API key.",
+                "Once you are signed in, the sign-in is used instead of the {} API key.",
                 other.map_or(name.as_str(), |other| other.name.as_str())
             ),
         }),
         Mode::Leave if provider.local.is_some() => Some(format!(
             "Remove {name} and its models from the model menu?"
         )),
-        Mode::Leave if provider.key.subscription => Some(format!("Sign out of {name}?")),
         Mode::Leave => Some(format!("Remove the saved {name} API key?")),
     }
 }
@@ -681,7 +673,7 @@ fn list_rows(
         let title = glyphs("Connect a provider", Ink::text().bold(), 0);
         rows.push(Row::of(Line::of(title)));
         rows.push(Row::blank());
-        let what = "Sign in with a subscription, or add an API key.";
+        let what = "Add an API key to connect a provider.";
         rows.extend(words(what, Ink::muted(), 0, inner));
         rows.push(Row::blank());
     }

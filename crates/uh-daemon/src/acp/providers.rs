@@ -135,8 +135,8 @@ struct ProviderEntry {
     /// the environment or models.json is connected but not removable.
     removable: bool,
     /// Where an outside credential comes from (`env: OPENAI_API_KEY`), or
-    /// why the row is not connected (`subscription configured`: the
-    /// provider's slot holds the other kind of credential; `expired`).
+    /// why the row is not connected (`OAuth configured`: the provider's
+    /// slot holds the other kind of credential; `expired`).
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     /// A local server's address and models, from models.json.

@@ -79,7 +79,7 @@ fn status_indicator(
         });
     }
     // A non-stored source: env keys and config mark api-key providers
-    // configured; subscription rows stay "unconfigured".
+    // configured; OAuth rows stay "unconfigured".
     if let Some(source) = status.source {
         if source != AuthSource::Stored {
             return match auth_type {
@@ -110,7 +110,7 @@ fn status_indicator(
             AuthStatusIndicator {
                 style: AuthStatusStyle::Warning,
                 label: match credential_type {
-                    AuthType::Oauth => "subscription configured".to_string(),
+                    AuthType::Oauth => "OAuth configured".to_string(),
                     AuthType::ApiKey => "API key configured".to_string(),
                 },
             }
