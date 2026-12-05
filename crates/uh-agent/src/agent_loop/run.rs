@@ -125,9 +125,16 @@ pub(crate) async fn run_loop(
                 tracing::info!(
                     event = "agent_turn_end",
                     request_seq,
+                    provider = %message.provider,
+                    model = %message.model,
                     stop_reason = ?message.stop_reason,
                     duration_ms = u64::try_from(turn_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
+                    input_tokens = message.usage.input,
+                    output_tokens = message.usage.output,
+                    cache_read_tokens = message.usage.cache_read,
+                    cache_write_tokens = message.usage.cache_write,
+                    total_tokens = message.usage.total_tokens,
                 );
                 finish_run!();
                 return Ok(());
@@ -180,9 +187,16 @@ pub(crate) async fn run_loop(
             tracing::info!(
                 event = "agent_turn_end",
                 request_seq,
+                provider = %message.provider,
+                model = %message.model,
                 stop_reason = ?message.stop_reason,
                 duration_ms = u64::try_from(turn_started.elapsed().as_millis())
                     .unwrap_or(u64::MAX),
+                input_tokens = message.usage.input,
+                output_tokens = message.usage.output,
+                cache_read_tokens = message.usage.cache_read,
+                cache_write_tokens = message.usage.cache_write,
+                total_tokens = message.usage.total_tokens,
             );
             request_seq += 1;
             if signal.is_some_and(AbortSignal::is_aborted) {
