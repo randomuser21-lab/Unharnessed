@@ -1884,7 +1884,7 @@ fn reader(tell: mpsc::Sender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinH
                 // The timeout only bounds how often the `left` flag is
                 // checked: input wakes `poll` at once, so a longer wait costs
                 // nothing but a slower shutdown.
-                None => match event::poll(Duration::from_millis(200)) {
+                None => match event::poll(Duration::from_millis(1000)) {
                     Ok(false) => continue,
                     Ok(true) => event::read(),
                     Err(error) => Err(error),
