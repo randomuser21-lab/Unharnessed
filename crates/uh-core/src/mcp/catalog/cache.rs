@@ -129,6 +129,9 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
         fetcher: Arc<CatalogFetcher>,
         parse: CatalogParse<T>,
     ) -> Self {
+        if let Some(path) = cache_path.as_ref() {
+            sweep_orphan_temps(path);
+        }
         Self {
             url: Arc::from(url),
             cache_path,
@@ -604,6 +607,35 @@ struct TempGuard(PathBuf);
 impl Drop for TempGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Remove orphaned `…-<pid>-<n>.tmp` snapshots left behind by a writer that
+/// died before its rename. `TempGuard` only covers the current process, so a
+/// crashed worker's temp survives; sweep temps older than a day on cache open.
+/// A day is far longer than any live write, so a concurrent writer's temp is
+/// never mistaken for debris.
+fn sweep_orphan_temps(path: &Path) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified < cutoff);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
