@@ -12,6 +12,7 @@
 //! does this path.
 
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use uh_agent::types::ImageContent;
@@ -76,14 +77,32 @@ pub fn process_file_arguments(
             // utf-8 read decodes invalid sequences lossily (U+FFFD), so
             // binary non-image files embed instead of failing the run.
             Ok(None) => {
-                let bytes = std::fs::read(&absolute_path).map_err(|error| FileProcessingError {
-                    message: format!("Error: Could not read file {resolved}: {error}"),
+                // Bounded read: a multi-GB non-image `@file` must not be
+                // pulled whole into RAM (the old `std::fs::read` OOMed).
+                // Read at most `DEFAULT_MAX_BYTES` and note the truncation,
+                // keeping this expansion O(cap) instead of O(file size).
+                let file = std::fs::File::open(&absolute_path).map_err(|error| {
+                    FileProcessingError {
+                        message: format!("Error: Could not read file {resolved}: {error}"),
+                    }
                 })?;
+                let mut bytes = Vec::new();
+                file.take(DEFAULT_MAX_BYTES as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| FileProcessingError {
+                        message: format!("Error: Could not read file {resolved}: {error}"),
+                    })?;
                 let content = String::from_utf8_lossy(&bytes);
                 let _ = writeln!(
                     processed.text,
                     "<file name=\"{resolved}\">\n{content}\n</file>"
                 );
+                if metadata.len() > DEFAULT_MAX_BYTES as u64 {
+                    let _ = writeln!(
+                        processed.text,
+                        "[File truncated: {resolved} exceeds {DEFAULT_MAX_BYTES} bytes; showing the first {DEFAULT_MAX_BYTES} bytes.]"
+                    );
+                }
             }
             Err(error) => {
                 return Err(FileProcessingError {
