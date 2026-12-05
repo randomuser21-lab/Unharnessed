@@ -34,15 +34,15 @@ use std::os::unix::fs::MetadataExt;
 use serde::Deserialize;
 
 use super::catalog_schema::{parse_plugins_catalog, PluginsCatalog};
-use uh_models::cache::PUBLIC_SCOPE;
-use uh_models::fetch::MCP_SERVICE_CATALOG_URL;
+use crate::mcp::catalog::cache::PUBLIC_SCOPE;
+use crate::mcp::catalog::fetch::MCP_SERVICE_CATALOG_URL;
 
-/// The validated last-good disk cache the fetch lane (uh-models) writes;
+/// The validated last-good disk cache the fetch lane (`super::catalog`) writes;
 /// the plugins side only reads it — fetching, cadence, and the cache write
 /// live with the fetch layer.
 pub const PLUGINS_CACHE_FILE: &str = "mcp-service-catalog.v2.json";
 
-/// The snapshot envelope the fetch lane writes atomically (uh-models
+/// The snapshot envelope the fetch lane writes atomically (`super::catalog
 /// `SnapshotFile`, the TS `CatalogCache` disk `Snapshot<T>`): `url`,
 /// `scope`, `fetchedAt`, and the catalog document as `payload`. Keys the
 /// reader does not need (the refresh `etag`) are tolerated, like the TS
@@ -205,7 +205,7 @@ pub fn bundled_plugins_snapshot() -> Option<Arc<PluginsCatalog>> {
     static BUNDLED: OnceLock<Option<Arc<PluginsCatalog>>> = OnceLock::new();
     BUNDLED
         .get_or_init(|| {
-            let assets = uh_models::bundled::BundledAssets::at_package_root();
+            let assets = crate::mcp::catalog::bundled::BundledAssets::at_package_root();
             let raw = assets.read_mcp_services()?;
             parse_plugins_catalog(raw.as_bytes()).ok().map(Arc::new)
         })

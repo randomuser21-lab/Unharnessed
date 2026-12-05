@@ -422,7 +422,6 @@ unharnessed prompt                                # the assembled system prompt
                                                       │ uh-core     session engine     │
                                                       │ uh-agent    turn loop          │
                                                       │ uh-ai       providers          │
-                                                      │ uh-models   model catalog      │
                                                       │ uh-types    shared types       │
                                                       └────────────────┬───────────────┘
                                                                        │  NDJSON, stdin/stdout
@@ -437,7 +436,6 @@ unharnessed prompt                                # the assembled system prompt
 | [`crates/uh-types`](crates/uh-types) | the only shared vocabulary: messages, session entries, goal state |
 | [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
 | [`crates/uh-ai`](crates/uh-ai) | provider clients (Anthropic, OpenAI Completions/Responses, Google, Bedrock, Mistral, Azure, ...), usage, overflow detection, a faux provider for tests |
-| [`crates/uh-models`](crates/uh-models) | the live model catalog: fetch, disk cache, bundled snapshot, transport pinning |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |
 | [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, goals, autonomous mode, retry/failover, wakes, sessions, skills, MCP, system prompt |
 | [`crates/uh-daemon`](crates/uh-daemon) | the ACP transport and the session leases (no daemon, despite the name) |

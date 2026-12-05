@@ -2269,7 +2269,6 @@ dependencies = [
  "tracing",
  "uh-agent",
  "uh-ai",
- "uh-models",
  "uh-types",
  "unicode-normalization",
  "url",
@@ -2304,20 +2303,6 @@ version = "0.9.10"
 dependencies = [
  "serde_json",
  "tracing",
-]
-
-[[package]]
-name = "uh-models"
-version = "0.9.10"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "uh-types",
 ]
 
 [[package]]

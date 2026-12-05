@@ -6,7 +6,7 @@ mod common;
 
 use common::{not_modified, ok_json, redirect, status};
 use std::time::Duration;
-use uh_models::fetch::{CatalogFetcher, FetchOutcome};
+use uh_core::mcp::catalog::fetch::{CatalogFetcher, FetchOutcome};
 
 #[tokio::test]
 async fn serves_200_bodies_with_etags_and_sends_catalog_headers() {

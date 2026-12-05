@@ -15,7 +15,6 @@ thiserror.workspace = true
 tracing.workspace = true
 uh-types.workspace = true
 uh-ai.workspace = true
-uh-models = { path = "../uh-models" }
 uh-agent.workspace = true
 base64 = "0.22"
 fancy-regex = "0.14"

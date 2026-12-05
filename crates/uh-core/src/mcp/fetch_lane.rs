@@ -4,12 +4,12 @@
 //! this lane writes — fetching, cadence, and the cache write live here;
 //! the reader stays read-only and fail-closed.
 //!
-//! The chain reuses the models-catalog machinery (uh-models'
+//! The chain reuses the MCP catalog machinery (`super::catalog`'s
 //! [`CatalogCache`]: scope-keyed last-good snapshots, hourly gating,
 //! in-flight coalescing, `ETag`, atomic 0600 writes, failure keeps the
 //! last-good snapshot, `UNHARNESSED_OFFLINE` skips the network) over the plugins
 //! catalog URL, with the plugins parser injected as the parse closure
-//! (uh-core depends on uh-models — never the other way).
+//! (the catalog machinery lives in `super::catalog`).
 //!
 //! TS parity note (the sanctioned divergence): the TS picker's
 //! `SERVICE_CATALOG` is compile-time baked — TS never fetches the catalog
@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use uh_models::cache::{CatalogCache, CatalogParse, RefreshOptions, PUBLIC_SCOPE};
-use uh_models::fetch::{CatalogFetcher, MCP_SERVICE_CATALOG_URL};
+use crate::mcp::catalog::cache::{CatalogCache, CatalogParse, RefreshOptions, PUBLIC_SCOPE};
+use crate::mcp::catalog::fetch::{CatalogFetcher, MCP_SERVICE_CATALOG_URL};
 
 use super::catalog_schema::{parse_plugins_catalog, PluginsCatalog};
 use super::remote_source::PLUGINS_CACHE_FILE;
@@ -67,7 +67,7 @@ impl PluginsCatalogCache {
         self.last_attempt
             .lock()
             .unwrap()
-            .is_none_or(|at| now.saturating_sub(at) >= uh_models::CATALOG_REFRESH_INTERVAL_MS)
+            .is_none_or(|at| now.saturating_sub(at) >= crate::mcp::catalog::CATALOG_REFRESH_INTERVAL_MS)
     }
 
     /// Record that this process just drove a refresh, arming the next
