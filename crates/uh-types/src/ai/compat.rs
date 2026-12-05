@@ -111,6 +111,13 @@ pub enum CompatKind {
     OpenAiCompletions(Box<OpenAiCompletionsCompat>),
 }
 
+/// Decode a compat struct from the raw map without cloning it.
+fn decode<T: serde::de::DeserializeOwned>(raw: &JsonMap) -> Result<T, serde_json::Error> {
+    T::deserialize(serde::de::value::MapDeserializer::new(
+        raw.iter().map(|(key, value)| (key.as_str(), value)),
+    ))
+}
+
 impl ModelCompat {
     /// Build a [`ModelCompat`] from a typed compat value.
     ///
@@ -147,17 +154,12 @@ impl ModelCompat {
     /// deserialize into the compat struct its keys selected.
     pub fn kind(&self) -> Result<CompatKind, serde_json::Error> {
         let has_key = |keys: &[&str]| keys.iter().any(|k| self.raw.contains_key(*k));
-        let value = Value::Object(self.raw.clone());
         if has_key(ANTHROPIC_COMPAT_KEYS) {
-            Ok(CompatKind::AnthropicMessages(serde_json::from_value(
-                value,
-            )?))
+            Ok(CompatKind::AnthropicMessages(decode(&self.raw)?))
         } else if has_key(RESPONSES_COMPAT_KEYS) {
-            Ok(CompatKind::OpenAiResponses(serde_json::from_value(value)?))
+            Ok(CompatKind::OpenAiResponses(decode(&self.raw)?))
         } else {
-            Ok(CompatKind::OpenAiCompletions(Box::new(
-                serde_json::from_value(value)?,
-            )))
+            Ok(CompatKind::OpenAiCompletions(Box::new(decode(&self.raw)?)))
         }
     }
 }

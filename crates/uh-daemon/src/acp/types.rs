@@ -122,8 +122,6 @@ pub enum AcpStopReason {
     MaxTokens,
     #[serde(rename = "max_turn_requests")]
     MaxTurnRequests,
-    #[serde(rename = "refusal")]
-    Refusal,
     #[serde(rename = "cancelled")]
     Cancelled,
 }
@@ -553,17 +551,33 @@ mod tests {
     #[test]
     fn content_bearing_blocks_that_cannot_be_shown_are_rejected() {
         let cases = [
-            json!([{ "type": "unknown", "text": "hello" }]),
-            json!([{ "nonsense": true, "text": "hello" }]),
-            json!([{ "type": "resource", "resource": { "uri": "file:///x", "blob": "AAA" } }]),
-            json!([{ "type": "resource", "resource": {} }]),
-            json!([{ "type": "resource_link" }]),
-            json!([{ "type": "text" }]),
-            json!(["not an object"]),
+            (
+                json!([{ "type": "unknown", "text": "hello" }]),
+                PromptBlockError::UnsupportedBlock("unknown".to_string()),
+            ),
+            (
+                json!([{ "nonsense": true, "text": "hello" }]),
+                PromptBlockError::UnsupportedBlock("(missing)".to_string()),
+            ),
+            (
+                json!([{ "type": "resource", "resource": { "uri": "file:///x", "blob": "AAA" } }]),
+                PromptBlockError::UnsupportedBlob,
+            ),
+            (
+                json!([{ "type": "resource", "resource": {} }]),
+                PromptBlockError::EmptyResource,
+            ),
+            (
+                json!([{ "type": "resource_link" }]),
+                PromptBlockError::InvalidResourceLink,
+            ),
+            (json!([{ "type": "text" }]), PromptBlockError::InvalidText),
+            (json!(["not an object"]), PromptBlockError::InvalidBlock),
         ];
-        for prompt in cases {
-            assert!(
-                parse_prompt_blocks(prompt.as_array().unwrap()).is_err(),
+        for (prompt, expected) in cases {
+            assert_eq!(
+                parse_prompt_blocks(prompt.as_array().unwrap()),
+                Err(expected),
                 "{prompt}"
             );
         }

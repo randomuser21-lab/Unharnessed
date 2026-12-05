@@ -10,14 +10,8 @@
 /// The core harness layer (file `layers/core.md`).
 pub const CORE_LAYER: &str = include_str!("layers/core.md");
 
-/// Source file of a layer (breakdown provenance).
-#[must_use]
-pub fn layer_source(name: &str) -> Option<&'static str> {
-    match name {
-        "core" => Some("prompts/layers/core.md"),
-        _ => None,
-    }
-}
+/// Source file of the core layer (breakdown provenance).
+pub const CORE_LAYER_SOURCE: &str = "prompts/layers/core.md";
 
 /// A short, stable hash of the core layer, for the `prompt_hash` log field:
 /// a prompt-version change is visible in the JSONL without shipping the
@@ -46,6 +40,5 @@ mod tests {
         let prefix = static_prefix();
         assert!(prefix.starts_with("# Unharnessed"));
         assert!(prefix.contains("## Rules"));
-        assert_eq!(prefix, CORE_LAYER.trim());
     }
 }

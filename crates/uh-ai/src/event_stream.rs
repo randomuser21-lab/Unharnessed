@@ -15,9 +15,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
+pub use crate::types::{AssistantMessage, AssistantMessageEvent};
+#[cfg(test)]
+use crate::types::StopReason;
+#[cfg(test)]
 use serde_json::Map;
-
-pub use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
 
 /// Provider-side helpers over the shared [`AssistantMessageEvent`] wire enum.
 pub trait AssistantMessageEventExt {
@@ -99,10 +101,11 @@ impl Shared {
     fn push(&self, event: AssistantMessageEvent) {
         // Captured before the lock: the log must never run under it. The
         // terminal event's message is the request's final state.
-        let end = event.terminal_message().map(|message| {
+        let terminal = event.terminal_message();
+        let end = terminal.as_ref().map(|message| {
             (
-                message.provider,
-                message.model,
+                message.provider.clone(),
+                message.model.clone(),
                 message.stop_reason,
                 message.usage,
             )
@@ -115,7 +118,7 @@ impl Shared {
             }
             if event.is_terminal() {
                 state.done = true;
-                if let Some(message) = event.terminal_message() {
+                if let Some(message) = terminal {
                     state.resolve(message);
                 }
             }
@@ -285,7 +288,7 @@ pub fn create_assistant_message_event_stream(
 
 /// Initial assistant message shape shared by every provider (the stream
 /// bench builds its parity fixture with it).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn initial_assistant_message(api: &str, provider: &str, model_id: &str) -> AssistantMessage {
     // Epoch millis fit u64 for ~584 million years; the u128 duration's millis are the wire's u64 convention.
     #[allow(clippy::cast_possible_truncation)]

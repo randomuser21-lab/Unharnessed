@@ -261,7 +261,7 @@ pub(crate) async fn sync_python_skills(
 
 pub(crate) fn kernel_base_ready(python: &str, venv: &Path, runtime_identity: &str) -> bool {
     let (version, raw) = read_bootstrap_version_raw(venv);
-    bootstrap_base_version_current(version, runtime_identity)
+    bootstrap_base_version_current(version.as_ref(), runtime_identity)
         && has_unharnessed_runtime_memoized(
             python,
             runtime_identity,

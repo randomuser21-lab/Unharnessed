@@ -30,17 +30,17 @@ pub async fn run_agent_loop(
     signal: Option<&AbortSignal>,
     stream_fn: Option<&StreamFn>,
 ) -> anyhow::Result<Vec<AgentMessage>> {
-    let mut new_messages: Vec<AgentMessage> = prompts.clone();
+    let mut new_messages: Vec<AgentMessage> = prompts;
     let mut current_context = AgentContext {
         system_prompt: context.system_prompt.clone(),
         tools: context.tools.clone(),
         messages: context.messages.clone(),
     };
-    current_context.messages.extend(prompts.iter().cloned());
+    current_context.messages.extend(new_messages.iter().cloned());
 
     emit(AgentEvent::AgentStart).await?;
     emit(AgentEvent::TurnStart).await?;
-    for prompt in &prompts {
+    for prompt in &new_messages {
         emit(AgentEvent::MessageStart {
             message: prompt.clone(),
         })

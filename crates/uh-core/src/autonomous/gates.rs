@@ -92,7 +92,11 @@ pub async fn should_autonomously_continue(
     state: &mut AutonomousRuntimeState,
     gates: &dyn GateCommandRunner,
 ) -> AutonomousDecision {
-    let gate_result = refresh_autonomous_quality_gates(state, gates).await;
+    let gate_result = if state.gates.commands.is_empty() {
+        None
+    } else {
+        Some(run_autonomous_quality_gates(state, gates).await)
+    };
     let limit_reason = super::autonomous_limit_reason(state, now_millis());
     match gate_result {
         Some(AutonomousGateResult::Passed) => AutonomousDecision {
@@ -125,17 +129,6 @@ pub async fn should_autonomously_continue(
             reason: AutonomousDecisionReason::MissingTerminalEvidence,
         },
     }
-}
-
-/// Run the configured gates when enabled; `None` when no gates apply.
-async fn refresh_autonomous_quality_gates(
-    state: &mut AutonomousRuntimeState,
-    gates: &dyn GateCommandRunner,
-) -> Option<AutonomousGateResult> {
-    if state.gates.commands.is_empty() {
-        return None;
-    }
-    Some(run_autonomous_quality_gates(state, gates).await)
 }
 
 /// Evaluate every configured gate in order; the first failure wins.

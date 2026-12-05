@@ -259,7 +259,18 @@ impl SessionEngine {
                 async move {
                     let level = agent.thinking_level().await;
                     if !captured {
-                        *primary.borrow_mut() = Some((primary_target.clone(), level));
+                        // Capture the LIVE primary target, not the copy taken
+                        // before the loop: `resend_with_stored_credentials`
+                        // refreshes the key in the provider-target slot, and
+                        // restoring the pre-refresh copy would reinstall a
+                        // revoked credential (401 cascade after the failover).
+                        let live = host
+                            .provider_target
+                            .read()
+                            .expect("provider target lock")
+                            .clone();
+                        *primary.borrow_mut() =
+                            Some((live.unwrap_or_else(|| primary_target.clone()), level));
                     }
                     // Auth resolution can trigger an OAuth refresh (a thread
                     // join plus the cross-process refresh lock): keep it off

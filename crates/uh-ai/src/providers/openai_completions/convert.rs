@@ -10,7 +10,6 @@ use crate::types::{
     AssistantContent, Context, MessageExt, Model, ModelInput, StopReason, TextContent,
     ThinkingContent, Tool, ToolCall, Usage, UsageCost, UserMessageContent, UserOrToolContent,
 };
-use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
 
 /// Convert a conversation into Chat Completions `messages` params.
 /// Port of `convertMessages` including tool-result bridging and image replay.
@@ -34,7 +33,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
         };
         params.push(json!({
             "role": role,
-            "content": sanitize_surrogates(system_prompt),
+            "content": String::from(system_prompt),
         }));
     }
 
@@ -57,7 +56,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
             Message::User(user) => match &user.content {
                 UserMessageContent::Text(text) => params.push(json!({
                     "role": "user",
-                    "content": sanitize_surrogates(text),
+                    "content": String::from(text),
                 })),
                 UserMessageContent::Blocks(blocks) => {
                     let content_blocks: Vec<Value> = blocks
@@ -65,7 +64,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                         .map(|item| match crate::types::user_block_payload(item) {
                             crate::types::UserBlockPayload::Text(text) => json!({
                                 "type": "text",
-                                "text": sanitize_surrogates(text),
+                                "text": String::from(text),
                             }),
                             crate::types::UserBlockPayload::Image { data, mime_type } => json!({
                                 "type": "image_url",
@@ -73,7 +72,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                             }),
                             crate::types::UserBlockPayload::Opaque(json) => json!({
                                 "type": "text",
-                                "text": sanitize_surrogates(&json),
+                                "text": String::from(&json),
                             }),
                         })
                         .collect();
@@ -110,7 +109,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                     .collect();
                 let assistant_text = text_blocks
                     .iter()
-                    .map(|block| sanitize_surrogates(&block.text))
+                    .map(|block| String::from(&block.text))
                     .collect::<String>();
 
                 let replay_reasoning_details: Vec<Value> = assistant
@@ -148,7 +147,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                     if compat.requires_thinking_as_text {
                         let thinking_text = non_empty_thinking_blocks
                             .iter()
-                            .map(|block| sanitize_surrogates(&block.thinking))
+                            .map(|block| String::from(&block.thinking))
                             .collect::<Vec<_>>()
                             .join("\n\n");
                         assistant_msg.insert(
@@ -164,7 +163,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                                 .expect("content is an array")
                                 .push(json!({
                                     "type": "text",
-                                    "text": sanitize_surrogates(&block.text),
+                                    "text": String::from(&block.text),
                                 }));
                         }
                     } else {
@@ -175,7 +174,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
 
                         let reasoning_text = non_empty_thinking_blocks
                             .iter()
-                            .map(|block| sanitize_surrogates(&block.thinking))
+                            .map(|block| String::from(&block.thinking))
                             .collect::<Vec<_>>()
                             .join("\n");
                         let reasoning_field =
@@ -296,7 +295,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                     tool_result_msg.insert("role".into(), json!("tool"));
                     tool_result_msg.insert(
                         "content".into(),
-                        json!(sanitize_surrogates(if has_text {
+                        json!(String::from(if has_text {
                             text_result.as_str()
                         } else if has_images {
                             "(see attached image)"

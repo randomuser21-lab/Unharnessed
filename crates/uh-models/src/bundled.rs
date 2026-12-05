@@ -83,13 +83,12 @@ pub fn load_bundled_models(asset: &str, templates: &PinnedTemplates) -> Option<V
     // The compiled offline catalog entries are joined so onboarding works
     // before the first live fetch (the packaged aggregate need not carry
     // them).
-    let offline = transports::offline_catalog_entries();
-    for model in offline {
+    for model in transports::compiled_models() {
         if !models
             .iter()
             .any(|existing| existing.id == model.id && existing.provider == model.provider)
         {
-            models.push(model);
+            models.push(model.clone());
         }
     }
     Some(models)

@@ -12,10 +12,6 @@
 //! one assistant response in [`response`], and tool execution in [`tools`]
 //! and [`tool_call`].
 
-//! LLM-bound [`types::Message`] values only at the model call boundary.
-//! Model streaming goes through the minimal local [`crate::stream::ModelStream`]
-//! trait.
-
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
@@ -185,11 +181,11 @@ impl AgentLoopConfig {
 
 mod abort;
 mod entry;
+mod lazy_tools;
 mod response;
 mod run;
 mod tool_call;
 mod tools;
-mod lazy_tools;
 mod verify;
 
 pub use entry::{run_agent_loop, run_agent_loop_continue};

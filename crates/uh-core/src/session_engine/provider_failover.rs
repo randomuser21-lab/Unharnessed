@@ -43,7 +43,7 @@ use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
     has_emitted_model_output, has_provider_stream_failure, is_agent_lifecycle_failure,
     is_context_overflow_failure, is_faux_provider_queue_exhausted,
-    is_permanent_provider_failure_kind, is_unsupported_tool_failure, provider_retry_delay,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure,
     provider_retry_delay_jittered, provider_stream_failure_kind,
     provider_stream_failure_retry_after_ms, provider_stream_failure_status, retry_jitter_rand01,
     ProviderRetryDelay, ProviderRetryPolicy,
@@ -90,72 +90,42 @@ pub const DEFAULT_PROVIDER_FAILOVER_POLICY: ProviderFailoverPolicy = ProviderFai
 /// retries no matter how many candidates it could walk.
 pub const MAX_TOTAL_PROVIDER_RETRIES: u32 = 8;
 
-/// The per-provider retry policy the failover loop derives from the
-/// failover schedule plus the TS server-requested-wait cap.
+/// The per-provider retry policy the failover loop derives from the failover
+/// schedule plus the TS server-requested-wait cap. The `enabled` flag and the
+/// wall-clock budget come from the quick-retry policy: a turn with retries
+/// turned off never walks the failover chain either.
 fn per_provider_policy(
     failover: &ProviderFailoverPolicy,
-    server_wait_cap_ms: u64,
+    quick_policy: &ProviderRetryPolicy,
 ) -> ProviderRetryPolicy {
     ProviderRetryPolicy {
-        enabled: true,
+        enabled: quick_policy.enabled,
         max_retries: failover.max_retries,
         base_delay_ms: failover.base_delay_ms,
-        max_retry_delay_ms: server_wait_cap_ms,
+        max_retry_delay_ms: quick_policy.max_retry_delay_ms,
         max_delay_ms: failover.max_delay_ms,
-        max_total_retry_ms: 60000,
+        max_total_retry_ms: quick_policy.max_total_retry_ms,
     }
 }
 
-/// Backoff delay before retry `attempt` (1-based) on one provider:
-/// `base_delay_ms` doubling each retry, capped at `max_delay_ms`, honoring
-/// a server-requested wait (`Retry-After`) the same way the TS quick-retry
-/// delay does.
-#[must_use]
-pub fn failover_retry_delay(
-    attempt: u32,
-    retry_after_ms: Option<u64>,
-    failover: &ProviderFailoverPolicy,
-    server_wait_cap_ms: u64,
-) -> ProviderRetryDelay {
-    provider_retry_delay_maybe_jittered(
-        attempt,
-        retry_after_ms,
-        &per_provider_policy(failover, server_wait_cap_ms),
-        None,
-    )
-}
-
-/// Jittered form of [`failover_retry_delay`]: jitter the exponential backoff
-/// only, then re-apply the server's `Retry-After` as a floor so a retry never
-/// lands before the server's deadline.
+/// Jittered backoff delay before retry `attempt` (1-based) on one provider:
+/// `base_delay_ms` doubling each retry, capped at `max_delay_ms`, jittered by
+/// `rand01` (the exponential only), then floored by a server-requested wait
+/// (`Retry-After`) so a retry never lands before the server's deadline.
 #[must_use]
 pub fn failover_retry_delay_jittered(
     attempt: u32,
     retry_after_ms: Option<u64>,
     failover: &ProviderFailoverPolicy,
-    server_wait_cap_ms: u64,
+    quick_policy: &ProviderRetryPolicy,
     rand01: f64,
 ) -> ProviderRetryDelay {
-    provider_retry_delay_maybe_jittered(
+    provider_retry_delay_jittered(
         attempt,
         retry_after_ms,
-        &per_provider_policy(failover, server_wait_cap_ms),
-        Some(rand01),
+        &per_provider_policy(failover, quick_policy),
+        rand01,
     )
-}
-
-/// Shared implementation: `rand01 = None` keeps the plain (un-jittered)
-/// schedule, `Some` jitters only the exponential before the floor is applied.
-fn provider_retry_delay_maybe_jittered(
-    attempt: u32,
-    retry_after_ms: Option<u64>,
-    policy: &ProviderRetryPolicy,
-    rand01: Option<f64>,
-) -> ProviderRetryDelay {
-    match rand01 {
-        None => provider_retry_delay(attempt, retry_after_ms, policy),
-        Some(rand) => provider_retry_delay_jittered(attempt, retry_after_ms, policy, rand),
-    }
 }
 
 /// Drive one turn through the provider-failover chain.
@@ -214,7 +184,7 @@ where
     R: FnMut() -> RF,
     RF: Future<Output = anyhow::Result<Option<String>>>,
 {
-    if !failover.enabled || candidates.is_empty() {
+    if !quick_policy.enabled || !failover.enabled || candidates.is_empty() {
         // The pass-through moves the park seam: the branch returns, so
         // the loop below cannot reach (and must not reborrow) it.
         return run_turn_with_auto_retry(
@@ -233,6 +203,7 @@ where
     // the switch, which never waits and so never hits the wait-cancel guard).
     let aborted = || signal.is_some_and(AbortSignal::is_aborted) || cancelled();
     let mut total_retries = 0u32;
+    let mut total_waited_ms = 0u64;
     let mut retries_on_provider = 0u32;
     let mut candidate_index = 0usize;
     let mut switched = false;
@@ -446,7 +417,7 @@ where
             retries_on_provider,
             provider_stream_failure_retry_after_ms(&message),
             failover,
-            quick_policy.max_retry_delay_ms,
+            quick_policy,
             retry_jitter_rand01(),
         );
         let delay_ms = match delay {
@@ -493,6 +464,25 @@ where
                 return Ok(message);
             }
         };
+        // The wall-clock budget is the quick-retry policy's (P0): the
+        // failover chain must not burn more total wait than a single
+        // provider's loop would. 0 disables the budget.
+        if quick_policy.max_total_retry_ms > 0
+            && total_waited_ms.saturating_add(delay_ms) > quick_policy.max_total_retry_ms
+        {
+            if switched {
+                let _ = restore().await?;
+            }
+            emit(AutoRetryEvent::End {
+                success: false,
+                attempt: total_retries - 1,
+                final_error: Some(final_error_of(&message)),
+                restored_model: None,
+            })
+            .await?;
+            return Ok(message);
+        }
+        total_waited_ms = total_waited_ms.saturating_add(delay_ms);
         emit(AutoRetryEvent::Start {
             attempt: retries_on_provider,
             max_attempts: failover.max_retries,
@@ -767,23 +757,29 @@ mod tests {
             max_delay_ms: 30000,
         };
         let schedule: Vec<u64> = (1..=7)
-            .map(
-                |attempt| match failover_retry_delay(attempt, None, &failover, 60000) {
+            .map(|attempt| {
+                match failover_retry_delay_jittered(
+                    attempt,
+                    None,
+                    &failover,
+                    &quick_policy(),
+                    0.5,
+                ) {
                     ProviderRetryDelay::Wait { delay_ms } => delay_ms,
                     ProviderRetryDelay::ExceedsCap { .. } => panic!("no cap rejection"),
-                },
-            )
+                }
+            })
             .collect();
         // 1s doubling: 1, 2, 4, 8, 16, then the 30s ceiling.
         assert_eq!(schedule, vec![1000, 2000, 4000, 8000, 16000, 30000, 30000]);
         // A larger server-requested wait wins over the exponential value.
         assert_eq!(
-            failover_retry_delay(1, Some(5000), &failover, 60000),
+            failover_retry_delay_jittered(1, Some(5000), &failover, &quick_policy(), 0.5),
             ProviderRetryDelay::Wait { delay_ms: 5000 }
         );
         // The TS server-wait cap still refuses absurd waits.
         assert_eq!(
-            failover_retry_delay(1, Some(60001), &failover, 60000),
+            failover_retry_delay_jittered(1, Some(60001), &failover, &quick_policy(), 0.5),
             ProviderRetryDelay::ExceedsCap {
                 retry_after_ms: 60001
             }

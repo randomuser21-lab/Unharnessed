@@ -101,11 +101,9 @@ impl ScriptedProvider {
             partial: empty_partial(&self.model),
         }))];
         if !partial_text.is_empty() {
-            prelude.extend(text_delta_steps(
-                &empty_partial(&self.model),
-                0,
-                partial_text,
-            ));
+            let (delta_steps, _) =
+                text_delta_steps(&empty_partial(&self.model), 0, partial_text);
+            prelude.extend(delta_steps);
         }
         self.push_turn(ScriptedTurn::Stalled { prelude });
     }
@@ -136,16 +134,12 @@ impl ScriptedProvider {
                     anyhow::bail!("ScriptedProvider exhausted: no scripted turn available");
                 };
                 match turn {
-                    ScriptedTurn::Events(steps) => Ok(Box::new(ScriptedStream::events(
-                        provider.model.clone(),
-                        steps,
-                    ))
-                        as Box<dyn ModelStream>),
-                    ScriptedTurn::Stalled { prelude } => Ok(Box::new(ScriptedStream::stalled(
-                        provider.model.clone(),
-                        prelude,
-                    ))
-                        as Box<dyn ModelStream>),
+                    ScriptedTurn::Events(steps) => {
+                        Ok(Box::new(ScriptedStream::events(steps)) as Box<dyn ModelStream>)
+                    }
+                    ScriptedTurn::Stalled { prelude } => {
+                        Ok(Box::new(ScriptedStream::stalled(prelude)) as Box<dyn ModelStream>)
+                    }
                 }
             })
         })
@@ -174,7 +168,7 @@ struct ScriptedStream {
 }
 
 impl ScriptedStream {
-    fn events(_model: Model, steps: Vec<ScriptStep>) -> Self {
+    fn events(steps: Vec<ScriptStep>) -> Self {
         ScriptedStream {
             steps: steps.into(),
             stall_on_exhaust: false,
@@ -186,7 +180,7 @@ impl ScriptedStream {
         }
     }
 
-    fn stalled(_model: Model, prelude: Vec<ScriptStep>) -> Self {
+    fn stalled(prelude: Vec<ScriptStep>) -> Self {
         ScriptedStream {
             steps: prelude.into(),
             stall_on_exhaust: true,
@@ -284,7 +278,11 @@ fn empty_partial(model: &Model) -> AssistantMessage {
 
 /// Build `text_start` / `text_delta` / `text_end` steps appending `text` at
 /// `content_index` onto the given base partial.
-fn text_delta_steps(base: &AssistantMessage, content_index: usize, text: &str) -> Vec<ScriptStep> {
+fn text_delta_steps(
+    base: &AssistantMessage,
+    content_index: usize,
+    text: &str,
+) -> (Vec<ScriptStep>, AssistantMessage) {
     let mut steps = Vec::new();
     let mut partial = base.clone();
     partial.content.push(AssistantContent::Text(TextContent {
@@ -323,7 +321,7 @@ fn text_delta_steps(base: &AssistantMessage, content_index: usize, text: &str) -
             partial: partial.clone(),
         },
     )));
-    steps
+    (steps, partial)
 }
 
 /// A complete text response turn (`stopReason: stop`).
@@ -333,27 +331,8 @@ pub fn text_turn_steps(model: &Model, text: &str) -> Vec<ScriptStep> {
     let mut steps = vec![ScriptStep::Event(Box::new(AssistantMessageEvent::Start {
         partial: base.clone(),
     }))];
-    steps.extend(text_delta_steps(&base, 0, text));
-    // The final message carries the accumulated text content from the last
-    // delta partial (the base partial is empty by construction).
-    let final_message = steps
-        .iter()
-        .rev()
-        .find_map(|step| match step {
-            ScriptStep::Event(event) => match &**event {
-                AssistantMessageEvent::TextEnd { partial, .. } => Some(partial.clone()),
-                _ => None,
-            },
-            ScriptStep::SleepMs(_) => None,
-        })
-        .unwrap_or_else(|| {
-            let mut partial = base.clone();
-            partial.content.push(AssistantContent::Text(TextContent {
-                text: text.to_string(),
-                text_signature: None,
-            }));
-            partial
-        });
+    let (delta_steps, final_message) = text_delta_steps(&base, 0, text);
+    steps.extend(delta_steps);
     steps.push(ScriptStep::Event(Box::new(AssistantMessageEvent::Done {
         reason: StopReason::Stop,
         message: final_message,
@@ -375,7 +354,8 @@ pub fn tool_call_turn_steps(
     let mut partial = base;
     let mut content_index = 0usize;
     if let Some(text) = text {
-        steps.extend(text_delta_steps(&partial, 0, text));
+        let (delta_steps, _) = text_delta_steps(&partial, 0, text);
+        steps.extend(delta_steps);
         if let Some(AssistantContent::Text(text_content)) = partial.content.get_mut(0) {
             text_content.text = text.to_string();
         }
@@ -433,7 +413,8 @@ pub fn stream_failure_steps(
     let mut steps = vec![ScriptStep::Event(Box::new(AssistantMessageEvent::Start {
         partial: base.clone(),
     }))];
-    steps.extend(text_delta_steps(&base, 0, partial_text));
+    let (delta_steps, _) = text_delta_steps(&base, 0, partial_text);
+    steps.extend(delta_steps);
     let mut error_message_partial = base;
     error_message_partial
         .content

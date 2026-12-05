@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::meta::UnharnessedSessionMeta;
 use super::types::{AcpSessionUpdate, TextBlock, ToolCallContent};
-pub use super::types::{AcpToolKind, AcpToolStatus};
+use super::types::{AcpToolKind, AcpToolStatus};
 
 /// The model-facing Python REPL tool.
 pub const IPYTHON_TOOL_NAME: &str = "ipython";
@@ -475,8 +475,6 @@ mod tests {
 
     #[test]
     fn second_turn_allocates_a_new_message_id() {
-        let values = full_turn();
-        let _ = values;
         let mut state = MappingState::default();
         for event in [
             AcpEngineEvent::MessageStart {

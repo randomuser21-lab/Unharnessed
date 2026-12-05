@@ -43,10 +43,6 @@ pub const ATTACHMENT_DISPLAY_MIME: &str = "application/vnd.unharnessed.attachmen
 /// Internal lifetime notices, consumed before user display rendering.
 pub const BASH_ACTIVITY_DISPLAY_MIME: &str = "application/vnd.unharnessed.bash-activity+json";
 
-pub const EXECUTE_STATUS_OK: &str = "ok";
-pub const EXECUTE_STATUS_ERROR: &str = "error";
-pub const EXECUTE_STATUS_ABORTED: &str = "aborted";
-
 /// Execution status of one cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecuteStatus {
@@ -54,17 +50,6 @@ pub enum ExecuteStatus {
     Ok,
     Error,
     Aborted,
-}
-
-impl ExecuteStatus {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ExecuteStatus::Ok => EXECUTE_STATUS_OK,
-            ExecuteStatus::Error => EXECUTE_STATUS_ERROR,
-            ExecuteStatus::Aborted => EXECUTE_STATUS_ABORTED,
-        }
-    }
 }
 
 /// Stream a streamed chunk belongs to.
@@ -160,8 +145,6 @@ pub struct ExecuteOptions {
     pub protocol_repair: bool,
 }
 
-/// The error raised when a new cell cannot start because the previously
-/// interrupted cell is still running.
 /// A typed request from Python code running in the kernel to the host.
 #[derive(Debug, Clone)]
 pub struct HostRequestPayload {
@@ -217,16 +200,6 @@ impl HostRequestHandlers {
     #[must_use]
     pub fn get(&self, request_type: &str) -> Option<&HostHandlerFn> {
         self.handlers.get(request_type)
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.handlers.is_empty()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.handlers.len()
     }
 }
 
@@ -296,7 +269,7 @@ pub fn parse_diff_display(payload: &Value) -> Option<KernelDiffDisplay> {
 
 /// Parse an [`ATTACHMENT_DISPLAY_MIME`] payload. Malformed payloads are
 /// tolerantly ignored (`None`); a well-formed payload exceeding
-/// [`MAX_ATTACHMENT_DATA_CHARS`] is reported as [`AttachmentParse::Oversized`]
+/// [`MAX_ATTACHMENT_DATA_CHARS`] is reported as [`AttachmentOversized`]
 /// so the caller can fail the cell loudly rather than silently dropping the image.
 pub fn parse_attachment_display(
     payload: &Value,

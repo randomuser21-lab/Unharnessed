@@ -33,7 +33,8 @@ const FAILURE_TAIL_LINES: usize = 40;
 /// the budget therefore caps repeated verification over the instance's life,
 /// which is the per-run horizon the loop uses in practice.
 pub struct VerifyTool {
-    /// Number of calls admitted so far (saturating at `max_calls + 1`).
+    /// Calls admitted so far: monotone and unbounded (`execute` counts every
+    /// call, the budget is only checked against it).
     calls: AtomicUsize,
     /// Maximum number of calls that actually run a command.
     max_calls: usize,
@@ -355,9 +356,24 @@ mod tests {
     }
 
     #[test]
-    fn budget_is_capped_per_instance() {
-        let tool = VerifyTool::new().with_budget(1);
-        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(tool.max_calls, 1);
+    fn exhausted_budget_skips_without_running() {
+        let tool = Arc::new(VerifyTool::new().with_budget(0));
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(tool.clone().execute(
+                "call-1".to_string(),
+                serde_json::json!({}),
+                AbortSignal::default(),
+                Arc::new(|_| {}),
+            ))
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.details["status"], "budget_exhausted");
+        assert!(matches!(
+            &result.content[0],
+            crate::types::ToolResultContent::Text(text) if text.text.contains("SKIPPED")
+        ));
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -113,7 +113,9 @@ pub fn word_at(text: &str, caret: usize) -> Option<Word> {
     };
     let query = head[start..].strip_prefix('@')?;
     let tail = &text[caret..];
-    let rest = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let rest = tail
+        .find(|ch: char| ch.is_whitespace() || ch == '"')
+        .unwrap_or(tail.len());
     Some(Word {
         start,
         end: caret + rest,
@@ -225,7 +227,7 @@ pub fn links(folder: &Path, text: &str) -> Vec<(String, String)> {
     let here = resolved(folder, "");
     let exists = |path: &str| {
         let full = resolved(folder, path);
-        full != here && full.exists()
+        full.starts_with(&here) && full != here && full.exists()
     };
     let mut out: Vec<(String, String)> = Vec::new();
     for mention in mentions(text, exists) {

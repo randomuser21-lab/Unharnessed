@@ -5,7 +5,7 @@ use crate::theme::{Rgb, ACCENT, WHITE};
 
 /// The soft curve (`--uh-soft`): fast, then settling.
 #[must_use]
-pub fn soft(p: f64) -> f64 {
+fn soft(p: f64) -> f64 {
     1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(4)
 }
 

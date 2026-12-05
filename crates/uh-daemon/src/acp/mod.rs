@@ -132,9 +132,10 @@ struct AcpModeState {
     /// the trigger-consuming arms observe one another through it, so an
     /// arm never reads the pre-switch model mid-switch.
     config_queue: Arc<tokio::sync::Mutex<()>>,
-    /// Count of agent-end config refreshes still running. The turn's
-    /// terminal framing waits on this (not just the queue mutex): a refresh
-    /// task can be spawned but not yet have taken the mutex when the turn
+    /// Count of config refreshes still running (agent-end, auth change,
+    /// login/logout, `session/set_config_option`). The turn's terminal
+    /// framing waits on this (not just the queue mutex): a refresh task
+    /// can be spawned but not yet have taken the mutex when the turn
     /// settles, and waiting on the mutex alone would let its
     /// `config_option_update` land after terminal quiescence.
     config_refresh_pending: Arc<tokio::sync::watch::Sender<u64>>,
@@ -1161,12 +1162,6 @@ fn truncate(text: &str) -> &str {
     text.char_indices()
         .nth(200)
         .map_or(text, |(at, _)| &text[..at])
-}
-
-/// The internal-error response with a null id, for handlers that apply the
-/// request id after an async admission decision.
-pub(super) fn internal_error_value(details: &str) -> Value {
-    internal_error(&Value::Null, details)
 }
 
 /// Two paths are the same cwd when their canonical forms match, or when they

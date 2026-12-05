@@ -535,15 +535,21 @@ impl<T: Clone + Send + Sync + 'static> Drop for SettleOnDrop<'_, T> {
 
 /// Await an in-flight refresh's shared result.
 async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> Option<T> {
+    // `Notified` registers only on its first poll and `notify_waiters`
+    // stores no permit: `enable()` before the result test closes the window
+    // where the driver settles between the test and the first poll, which
+    // would otherwise strand a coalesced waiter forever.
+    let mut notified = Box::pin(inflight.notify.notified());
     loop {
-        let notified = inflight.notify.notified();
+        notified.as_mut().enable();
         if let Some(result) = inflight.result.get() {
             return result.clone();
         }
-        notified.await;
+        notified.as_mut().await;
         if let Some(result) = inflight.result.get() {
             return result.clone();
         }
+        notified.set(inflight.notify.notified());
     }
 }
 
@@ -583,11 +589,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .truncate(true)
             .open(&temp)
     };
+    // A failed write/rename must not leave `…-<pid>-<n>.tmp` debris beside
+    // the snapshot.
+    let _temp_guard = TempGuard(temp.clone());
     let mut file = write()?;
     file.write_all(bytes)?;
     file.flush()?;
     file.sync_all()?;
     std::fs::rename(&temp, path)
+}
+
+/// Removes the snapshot temp file on drop. After a successful rename the
+/// path is already gone, so the removal is a no-op.
+struct TempGuard(PathBuf);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(test)]

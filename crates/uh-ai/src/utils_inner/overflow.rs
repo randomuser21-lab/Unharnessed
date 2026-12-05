@@ -102,17 +102,6 @@ pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u6
     false
 }
 
-/// Convenience used by providers when assembling error messages from a raw body.
-#[must_use]
-pub fn error_message_has_overflow(error_message: &str) -> bool {
-    let is_non_overflow = non_overflow_patterns()
-        .iter()
-        .any(|p| p.is_match(error_message));
-    !is_non_overflow
-        && overflow_patterns()
-            .iter()
-            .any(|p| p.is_match(error_message))
-}
 
 #[cfg(test)]
 mod tests {
@@ -198,9 +187,6 @@ mod tests {
             usage(1_017_457, 0, 0),
         );
         assert!(is_context_overflow(&m, Some(1_048_576)));
-        assert!(error_message_has_overflow(
-            m.error_message.as_deref().unwrap()
-        ));
     }
 
     #[test]

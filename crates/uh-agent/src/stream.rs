@@ -263,7 +263,6 @@ pub struct AssistantMessageEventStreamHandle {
 pub struct AssistantMessageEventStream {
     rx: mpsc::UnboundedReceiver<AssistantMessageEvent>,
     shared: Arc<SharedStreamState>,
-    closed: bool,
 }
 
 /// Create a connected event stream pair.
@@ -286,7 +285,6 @@ pub fn event_stream() -> (
         AssistantMessageEventStream {
             rx,
             shared,
-            closed: false,
         },
     )
 }
@@ -343,40 +341,33 @@ impl AssistantMessageEventStreamHandle {
     }
 }
 
-impl AssistantMessageEventStream {
-    /// Drain any already-queued events, returning `None` once the queue is
-    /// empty and the stream was ended/closed.
-    fn try_next(&mut self) -> Option<AssistantMessageEvent> {
-        if *self.shared.closed.lock().unwrap() {
-            return self.rx.try_recv().ok();
-        }
-        None
-    }
-}
-
 impl ModelStream for AssistantMessageEventStream {
     fn next_event(&mut self) -> crate::BoxFut<'_, Option<AssistantMessageEvent>> {
         Box::pin(async {
-            if self.closed {
-                return self.try_next();
-            }
             loop {
-                if *self.shared.closed.lock().unwrap() {
-                    self.closed = true;
-                    return self.try_next();
-                }
-                let notified = self.shared.notify.notified();
-                tokio::select! {
-                    event = self.rx.recv() => return event,
-                    () = notified => {
-                        if *self.shared.closed.lock().unwrap() {
-                            self.closed = true;
-                            return self.try_next();
+                // Register interest *before* testing `closed`: `end()` uses
+                // `notify_waiters`, which stores no permit, so a notification
+                // landing between the test and the wait would be lost and
+                // `next_event` would never return.
+                let closed = {
+                    let notified = self.shared.notify.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    if *self.shared.closed.lock().unwrap() {
+                        true
+                    } else {
+                        tokio::select! {
+                            event = self.rx.recv() => return event,
+                            () = notified => *self.shared.closed.lock().unwrap(),
                         }
-                        // A terminal event resolved `result()` early (its push
-                        // notifies waiters); keep waiting for channel events.
                     }
+                };
+                if closed {
+                    // Already-queued events still drain before iteration ends.
+                    return self.rx.try_recv().ok();
                 }
+                // A terminal event resolved `result()` early (its push notifies
+                // waiters); keep waiting for channel events.
             }
         })
     }
@@ -404,7 +395,6 @@ impl ModelStream for AssistantMessageEventStream {
     }
 
     fn close(&mut self) {
-        self.closed = true;
         self.rx.close();
         *self.shared.closed.lock().unwrap() = true;
         self.shared.notify.notify_waiters();

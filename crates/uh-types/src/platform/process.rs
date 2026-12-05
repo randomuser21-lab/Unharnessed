@@ -24,8 +24,14 @@ pub fn process_start_id(pid: u32) -> Option<String> {
         return None;
     }
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        let command_end = stat.rfind(')')?;
-        let start_time = stat[command_end + 2..].split(' ').nth(19)?;
+        // An unparsable `/proc/<pid>/stat` falls through to the documented
+        // `ps` fallback instead of short-circuiting the function to `None`.
+        let Some(command_end) = stat.rfind(')') else {
+            return ps_process_start_id(pid);
+        };
+        let Some(start_time) = stat[command_end + 2..].split(' ').nth(19) else {
+            return ps_process_start_id(pid);
+        };
         if !start_time.is_empty() {
             return Some(format!("proc:{start_time}"));
         }

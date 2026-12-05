@@ -17,7 +17,7 @@ use crate::theme::INK;
 use crate::view::{Area, Ui};
 
 /// The most commands the menu shows at once.
-pub const ROWS: usize = 12;
+const ROWS: usize = 12;
 /// The widest the menu runs, and the narrowest.
 const WIDE_MAX: usize = 88;
 const WIDE_MIN: usize = 34;

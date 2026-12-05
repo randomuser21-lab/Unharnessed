@@ -83,13 +83,13 @@ pub fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached, Strin
     let Some(mime) = kind(bytes) else {
         return Err(format!("{name} is not a PNG, JPEG, GIF or WebP image."));
     };
-    let data = base64(bytes);
-    if shrinks && data.len() > LARGEST {
+    if shrinks && bytes.len().div_ceil(3) * 4 > LARGEST {
         let mega = bytes.len() as f64 / 1e6;
         return Err(format!(
             "{name} is too large to send ({mega:.1} MB): shrink it first."
         ));
     }
+    let data = base64(bytes);
     Ok(Attached {
         name: name.to_string(),
         mime: mime.to_string(),
@@ -298,7 +298,7 @@ mod tests {
     // - `.PNG`, `.jpeg` are not known; `.txt`, `.png.txt`, no extension are;
     // - a `file://` address keeps its `%20`, or one of another machine is
     //   read as a path of this one; `~/` is not put in the home folder;
-    // - a quote left open, or a backslash at the end, panics;
+    // - a quote left open, or a backslash at the end, refuses the paste (`None`);
     // - nothing but spaces is "images", and empties the paste.
     #[test]
     fn a_paste_is_images_when_it_names_nothing_else() {

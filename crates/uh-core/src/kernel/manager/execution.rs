@@ -72,11 +72,17 @@ impl Inner {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             // Wait for the next execution to become active (the request being
-            // admitted right after this call).
+            // admitted right after this call). Bounded: a request that fails
+            // before installing its execution must not leave this watchdog
+            // armed for the next, legitimate cell.
+            let deadline = Instant::now() + Duration::from_millis(2 * KERNEL_BUSY_REUSE_WAIT_MS);
             let execution = loop {
                 let active = lock(&inner.guarded).active_execution.clone();
                 if let Some(execution) = active {
                     break execution;
+                }
+                if Instant::now() >= deadline {
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             };

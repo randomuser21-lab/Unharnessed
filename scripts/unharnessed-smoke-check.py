@@ -35,6 +35,8 @@ def check_json(path: str, args: list) -> str | None:
             continue
         if event.get("type") == "tool_execution_start" and forbid:
             code = (event.get("args") or {}).get("code", "")
+            if isinstance(code, list):
+                code = "\n".join(str(part) for part in code)
             if forbid.search(code):
                 return f"an ipython call recomputes the value: {code!r}"
         if event.get("type") == "tool_execution_end":

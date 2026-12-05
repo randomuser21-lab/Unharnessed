@@ -266,7 +266,7 @@ pub struct Chat {
     pub maker: Option<String>,
     asked: HashMap<i64, Asked>,
     /// Our prompt, sent and not answered yet.
-    sent: Option<usize>,
+    sent_turn: Option<usize>,
     /// The messages sent into the running turn that it has not taken yet,
     /// each with its request, in the order they went.
     steering: Vec<(i64, Message)>,
@@ -291,7 +291,7 @@ impl Chat {
         let Some(id) = frame.get("id").and_then(Value::as_i64) else {
             // A turn the agent started answers no request: stopped, it ends here.
             if let (Some("session/cancel"), Some(live)) = (method, self.live) {
-                if Some(live) != self.sent {
+                if Some(live) != self.sent_turn {
                     self.end(now, live, TurnState::Cancelled);
                 }
             }
@@ -392,7 +392,7 @@ impl Chat {
             replayed: false,
         });
         let turn = self.turns.len() - 1;
-        self.sent = Some(turn);
+        self.sent_turn = Some(turn);
         self.asked.insert(id, Asked::Prompt(turn));
     }
 
@@ -513,7 +513,7 @@ impl Chat {
             Asked::Session => self.opened(now, frame),
             Asked::Prompt(turn) => {
                 // The answer ends the last turn of the request.
-                let turn = self.sent.unwrap_or(turn);
+                let turn = self.sent_turn.unwrap_or(turn);
                 let state = match frame.get("error") {
                     Some(_) => TurnState::Failed(why(frame, "The turn failed.")),
                     None => match result
@@ -701,7 +701,7 @@ impl Chat {
     /// The agent works: on our prompt, or on a turn it started.
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.sent.is_some() || self.live.is_some()
+        self.sent_turn.is_some() || self.live.is_some()
     }
 
     /// The agent's id for the turn running, once it said it started: a
@@ -746,7 +746,7 @@ impl Chat {
     /// what ran did not finish, and nothing more comes.
     pub fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
         self.loading = false;
-        for turn in [self.sent, self.live].into_iter().flatten() {
+        for turn in [self.sent_turn, self.live].into_iter().flatten() {
             self.end(
                 now,
                 turn,
@@ -774,8 +774,8 @@ impl Chat {
         self.turns.truncate(turn);
         self.ids.retain(|_, kept| *kept < turn);
         let gone = |kept: &usize| *kept >= turn;
-        if self.sent.as_ref().is_some_and(gone) {
-            self.sent = None;
+        if self.sent_turn.as_ref().is_some_and(gone) {
+            self.sent_turn = None;
         }
         if self.live.as_ref().is_some_and(gone) {
             self.live = None;
@@ -917,7 +917,7 @@ impl Chat {
         let origin = start.get("origin").and_then(Value::as_str);
         let rewind = (start.get("rewindTo").and_then(Value::as_str)).map(str::to_string);
         // A turn of the conversation the agent replays: its prompt follows.
-        let ours = if self.loading { None } else { self.sent };
+        let ours = if self.loading { None } else { self.sent_turn };
         if origin == Some("steer") && !self.loading {
             return self.joined(now, agent_turn, rewind);
         }
@@ -989,8 +989,8 @@ impl Chat {
         });
         let turn = self.turns.len() - 1;
         // The request's answer ends the turn that took it on.
-        if self.sent.is_some() && self.sent == before {
-            self.sent = Some(turn);
+        if self.sent_turn.is_some() && self.sent_turn == before {
+            self.sent_turn = Some(turn);
         }
         self.ids.insert(agent_turn, turn);
         self.live = Some(turn);
@@ -1153,7 +1153,7 @@ impl Chat {
         }
         // Our prompt ends with its answer; a turn the agent started, here.
         if meta.get("phase").and_then(Value::as_str) == Some("responseBoundary")
-            && Some(turn) != self.sent
+            && Some(turn) != self.sent_turn
         {
             let failed = meta.get("outcome").and_then(Value::as_str) == Some("error");
             let state = if failed {
@@ -1167,7 +1167,7 @@ impl Chat {
 
     /// A compaction starts: it shows in the running turn, at its end.
     fn mark(&mut self, now: f64) {
-        let Some(turn) = self.live.or(self.sent) else {
+        let Some(turn) = self.live.or(self.sent_turn) else {
             return;
         };
         if self.compacting.is_some() {
@@ -1267,8 +1267,8 @@ impl Chat {
             ending.state = state;
             ending.ended = Some(now);
         }
-        if self.sent == Some(turn) {
-            self.sent = None;
+        if self.sent_turn == Some(turn) {
+            self.sent_turn = None;
         }
         if self.live == Some(turn) {
             self.live = None;
@@ -1367,4 +1367,82 @@ fn why(frame: &Value, otherwise: &str) -> String {
             .and_then(Value::as_str)
             .unwrap_or(otherwise),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn turn(prompt: &str) -> Turn {
+        Turn {
+            prompt: Some(prompt.to_string()),
+            images: Vec::new(),
+            rewind: None,
+            wake: None,
+            state: TurnState::Running,
+            items: Vec::new(),
+            at: 0.0,
+            began: 0.0,
+            ended: None,
+            replayed: false,
+        }
+    }
+
+    // How a prompt could be read wrong: its blocks taken for one text, an
+    // image without a name shifting the names of the ones after it, a block
+    // that is neither text nor image adding a word of its own.
+    #[test]
+    fn a_prompt_is_read_as_its_blocks() {
+        let asked = json!({ "prompt": [
+            { "type": "text", "text": "one" },
+            { "type": "image", "mimeType": "image/png", "data": "AA==" },
+            { "type": "tool", "name": "shell" },
+            { "type": "text", "text": "two" },
+            { "type": "image", "mimeType": "image/png", "data": "BB==" },
+        ], "_meta": { "unharnessedTui": { "images": ["first.png"] } } });
+        let read = message(Some(&asked));
+        assert_eq!(read.text, "one\ntwo");
+        assert_eq!(
+            (read.images.iter())
+                .map(|image| image.name.as_str())
+                .collect::<Vec<_>>(),
+            ["first.png", UNNAMED]
+        );
+        assert_eq!(message(None).text, "");
+    }
+
+    // A compaction is the user's only when the turn is `/compact`: a word
+    // that starts with it, or a line under it, is one; a word that merely
+    // begins with those letters is not.
+    #[test]
+    fn a_turn_is_a_compaction_when_it_is_compact() {
+        for said in ["/compact", "/compact now", "/compact\nnow"] {
+            assert!(compacts(&turn(said)), "{said:?} is a compaction");
+        }
+        for said in ["/compactx", "/compacts", " /compact", ""] {
+            assert!(!compacts(&turn(said)), "{said:?} is not one");
+        }
+    }
+
+    // Why the agent refused: its own words first, in the order it puts them,
+    // else the error's message, else what the caller falls back on.
+    #[test]
+    fn a_refusal_is_read_from_its_details() {
+        let refused = |error: Value| json!({ "error": error });
+        assert_eq!(
+            why(&refused(json!({ "data": { "details": "no key", "reason": "why" } })), "gone"),
+            "no key"
+        );
+        assert_eq!(
+            why(&refused(json!({ "data": { "reason": "why" } })), "gone"),
+            "why"
+        );
+        assert_eq!(
+            why(&refused(json!({ "message": "Invalid params" })), "gone"),
+            "Invalid params"
+        );
+        assert_eq!(why(&json!({}), "gone"), "gone");
+    }
 }

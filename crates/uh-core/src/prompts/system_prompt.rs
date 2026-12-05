@@ -115,7 +115,7 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         _ => {
             segments.push(PromptSegment::static_segment(
                 "core",
-                layers::layer_source("core").unwrap_or_default(),
+                layers::CORE_LAYER_SOURCE,
                 layers::CORE_LAYER.trim().to_string(),
             ));
         }

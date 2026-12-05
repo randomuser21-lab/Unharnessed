@@ -613,8 +613,7 @@ mod tests {
 
     #[test]
     fn unlimited_sentinel() {
-        assert!(UNLIMITED_AUTONOMOUS_LIMIT >= UNLIMITED_AUTONOMOUS_LIMIT);
-        assert!(!(80_000 >= UNLIMITED_AUTONOMOUS_LIMIT));
+        const { assert!(80_000 < UNLIMITED_AUTONOMOUS_LIMIT) };
     }
 
     #[test]

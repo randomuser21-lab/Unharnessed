@@ -266,7 +266,7 @@ impl Inner {
         }
         self.wire_child(child, generation);
 
-        let protocol = match self.wait_for_ready(ready_rx, generation).await {
+        let protocol = match self.wait_for_ready(ready_rx).await {
             Ok(protocol) => protocol,
             Err(error) => {
                 if self.start_stale(generation) {
@@ -344,7 +344,6 @@ impl Inner {
             // a dropped session leaked its live kernel until the runtime's
             // owner watchdog reaped it, if ever).
             let inner = Arc::downgrade(self);
-            let stdin_for_error = stdin;
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 // A poisoned child's residue must not grow the buffer again
@@ -419,7 +418,6 @@ impl Inner {
                                 match parse_event(trimmed) {
                                     Ok(event) => inner.handle_event(event),
                                     Err(reason) => {
-                                        let _ = stdin_for_error;
                                         inner.fail_protocol_frame(generation, &reason);
                                     }
                                 }
@@ -558,7 +556,6 @@ impl Inner {
     async fn wait_for_ready(
         &self,
         ready_rx: oneshot::Receiver<anyhow::Result<i64>>,
-        generation: u64,
     ) -> anyhow::Result<i64> {
         let mut ready_rx = ready_rx;
         let mut exit_rx = lock(&self.child)
@@ -604,7 +601,6 @@ impl Inner {
                 }
             }
         }
-        let _ = generation;
         Ok(protocol.expect("loop only exits with a protocol value"))
     }
 }

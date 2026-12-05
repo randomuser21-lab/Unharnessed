@@ -25,8 +25,7 @@ pub fn calculate_cost(model: &Model, usage: &mut Usage, overrides: Option<&CostO
     usage.cost = calculate_cost_values(model, usage, overrides);
 }
 
-#[must_use]
-pub fn calculate_cost_values(
+fn calculate_cost_values(
     model: &Model,
     usage: &Usage,
     overrides: Option<&CostOverrides>,

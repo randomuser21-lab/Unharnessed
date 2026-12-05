@@ -29,10 +29,6 @@ pub const PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE: &str = "provider_retry_outcome";
 pub const ASYNC_BASH_COMPLETION_CUSTOM_TYPE: &str = "async_bash_completion";
 /// Durable row for a finished detached `ipython` cell.
 pub const IPYTHON_DONE_CUSTOM_TYPE: &str = "ipython_done";
-/// TS `ASYNC_BASH_COMPLETION_PREVIEW_LABEL`: the queue-strip label the
-/// notice's queued row carries (the TUI renders it with its own label,
-/// no lane prefix).
-pub const ASYNC_BASH_COMPLETION_PREVIEW_LABEL: &str = "Background command finished";
 /// The row the agent loop adds when the provider cut a response at the
 /// output limit: the model reads it as the user's turn and goes on.
 pub const OUTPUT_LIMIT_CUSTOM_TYPE: &str = "output_limit";
@@ -291,7 +287,7 @@ fn bash_output_to_text(
                 }
                 run.max(longest)
             });
-        let fence = "`".repeat(longest.max(3).max(longest + 1));
+        let fence = "`".repeat(longest.max(2) + 1);
         text.push_str(&fence);
         text.push('\n');
         text.push_str(output);
@@ -459,34 +455,6 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     out
 }
 
-/// The loop-boundary LLM conversion wired into the agent's `convert_to_llm`
-/// seam (TS `convertToLlm` at the agent prompt/request boundary): standard
-/// rows pass through; custom rows cross through the session wire shape so
-/// the session conversion rules apply — bookkeeping custom types and
-/// unknown roles drop, everything else becomes a user turn.
-#[must_use]
-pub fn loop_convert_to_llm(
-    messages: Vec<uh_agent::types::AgentMessage>,
-) -> Vec<uh_agent::types::Message> {
-    let mut out = Vec::new();
-    for message in messages {
-        match message {
-            uh_agent::types::AgentMessage::Standard(message) => out.push(message),
-            uh_agent::types::AgentMessage::Custom(custom) => {
-                let Some(session_message) = custom_message_to_session(&custom) else {
-                    continue;
-                };
-                for converted in convert_to_llm(std::slice::from_ref(&session_message)) {
-                    if let Some(message) = session_llm_row_to_loop(&converted) {
-                        out.push(message);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 /// One loop custom row as its session wire shape, when the row matches a
 /// known session role (`custom`, `bashExecution`, `compactionSummary`). Unknown shapes read as unconvertible (TS drops
 /// them via the exhaustive-switch default).
@@ -513,7 +481,7 @@ fn session_llm_row_to_loop(message: &AgentMessage) -> Option<uh_agent::types::Me
 /// The loop-boundary conversion that produces the shared AI wire messages
 /// directly, so the provider can move them into the request without a second
 /// per-message pass. Standard rows convert by reference; custom rows keep the
-/// exact session-wire rules of [`loop_convert_to_llm`] and are converted only
+/// exact session-wire rules of [`loop_convert_to_llm_ai`] and are converted
 /// after those rules have produced a loop message.
 #[must_use]
 pub fn loop_convert_to_llm_ai(
@@ -689,18 +657,18 @@ state
             serde_json::from_value(serde_json::json!({ "role": "arbitrary", "payload": "x" }))
                 .unwrap();
         let user = uh_agent::types::AgentMessage::user("keep");
-        let converted = loop_convert_to_llm(vec![digest_row, user, outcome_row, unknown_row]);
+        let converted = loop_convert_to_llm_ai(vec![digest_row, user, outcome_row, unknown_row]);
         // The digest row converts to a user turn; bookkeeping custom rows
         // and unknown roles drop; standard rows pass through.
         assert_eq!(converted.len(), 2);
         match &converted[0] {
-            uh_agent::types::Message::User(user) => {
-                // The digest row converts to a text-part array (TS wraps
+            uh_types::ai::Message::User(user) => {
+                // The digest row converts to a text-block array (TS wraps
                 // string custom content), not a bare string.
                 assert!(
-                    matches!(&user.content, uh_agent::types::UserContent::Parts(parts)
-                        if parts.iter().any(|part| matches!(part,
-                            uh_agent::types::UserPart::Text(text)
+                    matches!(&user.content, uh_types::ai::UserContent::Blocks(blocks)
+                        if blocks.iter().any(|block| matches!(block,
+                            uh_types::ai::UserContentBlock::Text(text)
                                 if text.text.contains("[harness-digest]"))))
                 );
                 assert_eq!(user.timestamp, 5);
@@ -708,9 +676,9 @@ state
             _ => panic!("expected user message"),
         }
         match &converted[1] {
-            uh_agent::types::Message::User(user) => {
+            uh_types::ai::Message::User(user) => {
                 assert!(
-                    matches!(&user.content, uh_agent::types::UserContent::Text(text)
+                    matches!(&user.content, uh_types::ai::UserContent::Text(text)
                         if text == "keep")
                 );
             }

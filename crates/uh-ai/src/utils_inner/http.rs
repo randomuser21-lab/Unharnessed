@@ -81,31 +81,39 @@ impl HttpResponse {
     /// `from_utf8_lossy` would (one U+FFFD per invalid sequence, using the
     /// decoder's `error_len`); only an unexpected end of input is buffered.
     fn decode_text_chunk(&mut self, bytes: &[u8]) -> String {
-        let mut combined = std::mem::take(&mut self.utf8_pending);
-        combined.extend_from_slice(bytes);
+        // Only a carried partial character forces a join: the common case
+        // decodes the chunk as-is, with no allocation.
+        let pending = std::mem::take(&mut self.utf8_pending);
+        let joined;
+        let bytes = if pending.is_empty() {
+            bytes
+        } else {
+            joined = [pending, bytes.to_vec()].concat();
+            &joined
+        };
         let mut out = String::new();
         let mut offset = 0;
         loop {
-            match std::str::from_utf8(&combined[offset..]) {
+            match std::str::from_utf8(&bytes[offset..]) {
                 Ok(valid) => {
                     out.push_str(valid);
                     break;
                 }
                 Err(error) => {
                     let valid_end = offset + error.valid_up_to();
-                    out.push_str(&String::from_utf8_lossy(&combined[offset..valid_end]));
+                    out.push_str(&String::from_utf8_lossy(&bytes[offset..valid_end]));
                     if let Some(len) = error.error_len() {
                         // Invalid sequence: same replacement as the old
                         // per-chunk lossy decode, then continue with its tail.
                         out.push('\u{FFFD}');
                         offset = valid_end + len;
-                        if offset == combined.len() {
+                        if offset == bytes.len() {
                             break;
                         }
                     } else {
                         // Incomplete sequence at the end of this chunk: hold
                         // it for the next read instead of replacing it.
-                        self.utf8_pending = combined[valid_end..].to_vec();
+                        self.utf8_pending = bytes[valid_end..].to_vec();
                         break;
                     }
                 }

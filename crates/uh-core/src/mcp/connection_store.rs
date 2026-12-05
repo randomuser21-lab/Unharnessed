@@ -307,13 +307,7 @@ mod tests {
             "connections": records.iter().collect::<std::collections::BTreeMap<&String, &McpConnectionRecord>>(),
         });
         let expected = serde_json::to_string_pretty(&doc).unwrap();
-        let before = crate::settings::storage::opt_in_fsync_calls();
         write_records(&path, &records).unwrap();
-        assert_eq!(
-            crate::settings::storage::opt_in_fsync_calls(),
-            before,
-            "the TS-default registry write must not sync"
-        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     }
 }

@@ -20,8 +20,8 @@ pub fn refused(frame: &Value) -> Option<String> {
     let error = frame.get("error")?;
     let why = error
         .pointer("/data/details")
-        .or_else(|| error.get("message"))
         .and_then(Value::as_str)
+        .or_else(|| error.get("message").and_then(Value::as_str))
         .unwrap_or("The agent refused, and did not say why.");
     Some(clean(why))
 }

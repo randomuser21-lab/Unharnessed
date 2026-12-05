@@ -33,55 +33,53 @@ fn escape_control_character(ch: char) -> String {
 pub fn repair_json(json: &str) -> String {
     let mut repaired = String::with_capacity(json.len());
     let mut in_string = false;
-    let chars: Vec<char> = json.chars().collect();
-    let mut index = 0usize;
+    let mut chars = json.chars().peekable();
 
-    while index < chars.len() {
-        let ch = chars[index];
-
+    while let Some(ch) = chars.next() {
         if !in_string {
             repaired.push(ch);
             if ch == '"' {
                 in_string = true;
             }
-            index += 1;
             continue;
         }
 
         if ch == '"' {
             repaired.push(ch);
             in_string = false;
-            index += 1;
             continue;
         }
 
         if ch == '\\' {
-            let next_char = chars.get(index + 1).copied();
-            match next_char {
+            match chars.peek().copied() {
                 Some('u') => {
-                    let digits: String = chars[index + 2..(index + 6).min(chars.len())]
-                        .iter()
-                        .collect();
-                    let digits_ok = chars.len() >= index + 6
-                        && digits.len() == 4
-                        && digits.chars().all(|c| c.is_ascii_hexdigit());
-                    if digits_ok {
+                    // `\uXXXX` is only kept when all four hex digits are
+                    // present; otherwise the backslash is doubled and the
+                    // `u` is re-read as a plain character.
+                    let mut lookahead = chars.clone();
+                    let mut digits = String::with_capacity(4);
+                    for _ in 0..4 {
+                        match lookahead.next() {
+                            Some(c) if c.is_ascii_hexdigit() => digits.push(c),
+                            _ => break,
+                        }
+                    }
+                    if digits.len() == 4 {
                         let _ = write!(repaired, "\\u{digits}");
-                        index += 5;
+                        chars = lookahead;
                         continue;
                     }
                     repaired.push_str("\\\\");
                 }
                 Some(next) if VALID_JSON_ESCAPES.contains(&next) => {
+                    chars.next();
                     repaired.push('\\');
                     repaired.push(next);
-                    index += 1;
                 }
                 None | Some(_) => {
                     repaired.push_str("\\\\");
                 }
             }
-            index += 1;
             continue;
         }
 
@@ -90,7 +88,6 @@ pub fn repair_json(json: &str) -> String {
         } else {
             repaired.push(ch);
         }
-        index += 1;
     }
 
     repaired
@@ -136,10 +133,7 @@ pub enum ParseError {
 /// truncation tolerance: a truncated top-level literal, malformed input, or
 /// trailing non-whitespace after the recovered value.
 pub fn parse_partial_json(input: &str) -> Result<Value, ParseError> {
-    let mut parser = PartialParser {
-        chars: input.chars().collect(),
-        pos: 0,
-    };
+    let mut parser = PartialParser { text: input, pos: 0 };
     parser.skip_whitespace();
     let value = match parser.parse_value() {
         Ok(value) => value,
@@ -148,26 +142,26 @@ pub fn parse_partial_json(input: &str) -> Result<Value, ParseError> {
     };
     parser.skip_whitespace();
     // Trailing non-whitespace input is invalid, matching strict JSON.
-    if parser.pos < parser.chars.len() {
+    if parser.pos < parser.text.len() {
         return Err(ParseError::Invalid);
     }
     Ok(value)
 }
 
-struct PartialParser {
-    chars: Vec<char>,
+struct PartialParser<'a> {
+    text: &'a str,
     pos: usize,
 }
 
-impl PartialParser {
+impl PartialParser<'_> {
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.text[self.pos..].chars().next()
     }
 
     fn bump(&mut self) -> Option<char> {
         let ch = self.peek();
-        if ch.is_some() {
-            self.pos += 1;
+        if let Some(ch) = ch {
+            self.pos += ch.len_utf8();
         }
         ch
     }
@@ -192,8 +186,7 @@ impl PartialParser {
     }
 
     fn parse_literal(&mut self, text: &str, value: Value) -> Result<Value, ParseError> {
-        let literal_chars: Vec<char> = text.chars().collect();
-        for expected in literal_chars {
+        for expected in text.chars() {
             match self.bump() {
                 Some(actual) if actual == expected => {}
                 // Truncated literal at EOF: the value is dropped, but the
@@ -210,8 +203,8 @@ impl PartialParser {
         while matches!(self.peek(), Some('0'..='9' | '-' | '+' | '.' | 'e' | 'E')) {
             self.pos += 1;
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
-        let mut candidate = text.as_str();
+        let text = &self.text[start..self.pos];
+        let mut candidate = text;
         // Take the longest prefix that is a valid JSON number.
         while !candidate.is_empty() {
             if serde_json::from_str::<f64>(candidate).is_ok() {
@@ -234,11 +227,7 @@ impl PartialParser {
         // When the number was truncated mid-literal ("12.", "1e"), consume the
         // whole fragment so the trailing remainder is treated as truncation
         // rather than invalid trailing input.
-        self.pos = if candidate.len() == text.len() {
-            start + candidate.len()
-        } else {
-            start + text.len()
-        };
+        self.pos = start + text.len();
         // Keep integers as integers so partial parses compare equal to the
         // strict-JSON representation (the npm partial-json package produces
         // JS numbers, which are indistinguishable between 12 and 12.0).
@@ -287,9 +276,8 @@ impl PartialParser {
                                 u16::from_str_radix(&code, 16).map_err(|_| ParseError::Invalid)?;
                             if (0xD800..0xDC00).contains(&value) {
                                 // High surrogate: expect a following low surrogate escape.
-                                let lookahead = self.pos + 1 < self.chars.len()
-                                    && self.chars[self.pos] == '\\'
-                                    && self.chars.get(self.pos + 1) == Some(&'u');
+                                let lookahead = self.text.as_bytes().get(self.pos) == Some(&b'\\')
+                                    && self.text.as_bytes().get(self.pos + 1) == Some(&b'u');
                                 if lookahead {
                                     let save = self.pos;
                                     self.pos += 2;
@@ -371,7 +359,7 @@ impl PartialParser {
                 Ok(value) => items.push(value),
                 // Truncated member at EOF: drop it and close the array.
                 Err(ParseError::Truncated) => {
-                    self.pos = self.chars.len();
+                    self.pos = self.text.len();
                     return Ok(Value::Array(items));
                 }
                 Err(ParseError::Invalid) => return Err(ParseError::Invalid),
@@ -427,21 +415,21 @@ impl PartialParser {
             self.skip_whitespace();
             if !key_closed || self.peek() != Some(':') {
                 // Truncated before a value: drop the pair, close the object.
-                self.pos = self.chars.len();
+                self.pos = self.text.len();
                 return Ok(Value::Object(object));
             }
             self.bump(); // ':'
             self.skip_whitespace();
             // Special case: EOF right after the colon drops the pair.
             if self.peek().is_none() {
-                self.pos = self.chars.len();
+                self.pos = self.text.len();
                 return Ok(Value::Object(object));
             }
             let value = match self.parse_value() {
                 Ok(value) => value,
                 // Truncated value at EOF: drop the pair and close the object.
                 Err(ParseError::Truncated) => {
-                    self.pos = self.chars.len();
+                    self.pos = self.text.len();
                     return Ok(Value::Object(object));
                 }
                 Err(ParseError::Invalid) => return Err(ParseError::Invalid),
@@ -492,10 +480,12 @@ pub fn repair_tool_call_arguments(raw: &str) -> ToolArgsRepair {
     if raw.trim().is_empty() {
         return ToolArgsRepair::Ok(Value::Object(Map::new()));
     }
-    // 1. Strict parse of the original.
-    if let Ok(value) = serde_json::from_str::<Value>(raw) {
-        return ToolArgsRepair::Ok(value);
-    }
+    // 1. Strict parse of the original. Its error is the one step 4 reports,
+    //    so it is kept rather than re-parsed there.
+    let strict_error = match serde_json::from_str::<Value>(raw) {
+        Ok(value) => return ToolArgsRepair::Ok(value),
+        Err(error) => error,
+    };
     // 2. Repair once; reuse the repaired text for every later attempt so the
     //    repair pass runs at most once.
     let repaired = repair_json(raw);
@@ -515,10 +505,9 @@ pub fn repair_tool_call_arguments(raw: &str) -> ToolArgsRepair {
         }
     }
     // 4. Unrecoverable: report the strict error explicitly.
-    let error = serde_json::from_str::<Value>(raw)
-        .err()
-        .map_or_else(|| "malformed tool-call arguments".to_string(), |e| e.to_string());
-    ToolArgsRepair::Failed { error }
+    ToolArgsRepair::Failed {
+        error: strict_error.to_string(),
+    }
 }
 
 /// Attempts to parse potentially incomplete JSON during streaming.

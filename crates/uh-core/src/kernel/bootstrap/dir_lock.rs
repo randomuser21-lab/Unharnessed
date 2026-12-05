@@ -103,6 +103,10 @@ fn lock_missing_pid_is_stale(lock_path: &Path) -> bool {
         .is_ok_and(|age| age.as_millis() as u64 > BOOTSTRAP_LOCK_STALE_WITHOUT_PID_MS)
 }
 
+/// Ceiling on the cross-process wait: a live-but-wedged owner, or a recycled
+/// pid that keeps the lock looking fresh, must not block the bootstrap forever.
+const BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+
 /// Serialize concurrent bootstraps across processes on the same venv.
 pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl Drop> {
     let lock_dir = venv.with_file_name(format!(
@@ -111,6 +115,8 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
         BOOTSTRAP_LOCK_NAME
     ));
     std::fs::create_dir_all(lock_dir.parent().unwrap_or(Path::new("/")))?;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS);
     loop {
         match try_acquire_dir_lock(&lock_dir)? {
             DirLockAttempt::Acquired => {
@@ -123,6 +129,12 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
                 return Ok(Guard(lock_dir));
             }
             DirLockAttempt::Busy => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow::anyhow!(
+                        "kernel bootstrap lock at {} stayed busy for {BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS}ms",
+                        lock_dir.display()
+                    ));
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(BOOTSTRAP_LOCK_RETRY_MS)).await;
             }
         }

@@ -37,8 +37,8 @@ pub use stream::{complete, complete_simple, stream, stream_simple};
 pub mod utils {
     //! Overflow detection, stream-failure classification, JSON repair parsing,
     //! and structured diagnostics — the parts of the TS `utils/` the agent
-    //! layer calls. SSE decoding, HTTP plumbing, hashing, and logging are
-    //! crate-internal.
+    //! layer calls. SSE decoding is re-exported for consumers; HTTP plumbing
+    //! and the hash helpers stay crate-internal.
     pub use crate::utils_inner::diagnostics;
     pub use crate::utils_inner::json_parse;
     pub use crate::utils_inner::overflow;
@@ -47,12 +47,4 @@ pub mod utils {
 }
 mod utils_inner;
 
-pub use utils::json_parse::{
-    parse_json_with_repair, parse_partial_json, parse_streaming_json, repair_tool_call_arguments,
-    StreamingJsonAccumulator, ToolArgsRepair,
-};
 pub use utils::overflow::is_context_overflow;
-pub use utils::stream_failure::{
-    classify_stream_failure, format_stream_failure_message, stream_failure_from_stop_reason,
-    ProviderError, StreamFailureError, StreamFailureInfo, StreamFailureKind,
-};

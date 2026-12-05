@@ -85,7 +85,7 @@ fn catalog_entry(item: &Value) -> Option<Value> {
     entry.insert("id".into(), json!(id));
     entry.insert(
         "name".into(),
-        item.get("name").cloned().unwrap_or(Value::Null),
+        json!(item.get("name").and_then(Value::as_str).unwrap_or(id)),
     );
     entry.insert("api".into(), json!("openai-completions"));
     entry.insert("provider".into(), json!(OPENROUTER_PROVIDER));

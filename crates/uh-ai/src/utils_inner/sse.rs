@@ -8,14 +8,12 @@
 pub struct ServerSentEvent {
     pub event: Option<String>,
     pub data: String,
-    pub raw: Vec<String>,
 }
 
 #[derive(Debug, Default)]
 struct DecoderState {
     event: Option<String>,
     data: Vec<String>,
-    raw: Vec<String>,
 }
 
 impl DecoderState {
@@ -26,7 +24,6 @@ impl DecoderState {
         let event = ServerSentEvent {
             event: self.event.take(),
             data: std::mem::take(&mut self.data).join("\n"),
-            raw: std::mem::take(&mut self.raw),
         };
         Some(event)
     }
@@ -35,7 +32,6 @@ impl DecoderState {
         if line.is_empty() {
             return self.flush();
         }
-        self.raw.push(line.to_string());
         if line.starts_with(':') {
             return None;
         }
@@ -195,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_fragmented_line_breaks_and_raw_lines() {
+    fn preserves_fragmented_line_breaks() {
         let mut decoder = SseDecoder::new();
         assert!(decoder.push_text("data: first\r").is_empty());
         assert_eq!(
@@ -203,7 +199,6 @@ mod tests {
             vec![ServerSentEvent {
                 event: None,
                 data: "first".into(),
-                raw: vec!["data: first".into()],
             }]
         );
         assert_eq!(
@@ -211,7 +206,6 @@ mod tests {
             vec![ServerSentEvent {
                 event: Some("update".into()),
                 data: "next".into(),
-                raw: vec!["event: update".into(), "data: next".into()],
             }]
         );
         assert!(decoder.push_text("data: final").is_empty());
@@ -220,11 +214,9 @@ mod tests {
             vec![ServerSentEvent {
                 event: None,
                 data: "final".into(),
-                raw: vec!["data: final".into()],
             }]
         );
     }
-
     #[test]
     fn flushes_trailing_event_at_eof() {
         let mut decoder = SseDecoder::new();

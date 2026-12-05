@@ -7,7 +7,9 @@
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap, Serializer as _};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 /// Protocol version the manager speaks; the runtime announces its own in the
 /// `ready` event and the handshake must match exactly.
@@ -62,6 +64,7 @@ impl Request {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn to_json(&self) -> Value {
         match self {

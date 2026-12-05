@@ -227,30 +227,24 @@ async fn execute_tool_calls_parallel(
                 .iter()
                 .map(|(_, prepared)| (prepared.tool_call.id.clone(), prepared.args.clone()))
                 .collect::<Vec<_>>();
-            let indexes = group
-                .iter()
-                .map(|(index, prepared)| (prepared.tool_call.id.clone(), *index))
-                .collect::<HashMap<_, _>>();
             let prepared_map = group
                 .iter()
-                .map(|(_, prepared)| (prepared.tool_call.id.clone(), prepared.clone()))
+                .map(|(index, prepared)| {
+                    (prepared.tool_call.id.clone(), (*index, prepared.clone()))
+                })
                 .collect::<HashMap<_, _>>();
             let handle = tokio::spawn(async move {
                 let no_updates: AgentToolUpdateCallback = Arc::new(|_| {});
                 let results = tool.execute_batch(calls, signal, no_updates).await?;
                 let mut finalizeds = Vec::new();
                 for (id, result) in results {
-                    let prepared = prepared_map
+                    let (index, prepared) = prepared_map
                         .get(&id)
                         .ok_or_else(|| anyhow::anyhow!("batch result for unknown call {id}"))?;
                     let finalized =
                         finalize_executed_tool_call(prepared, outcome_from_result(result));
                     emit_tool_execution_end(&finalized, &sink).await?;
-                    let index = indexes
-                        .get(&id)
-                        .copied()
-                        .ok_or_else(|| anyhow::anyhow!("batch index for unknown call {id}"))?;
-                    finalizeds.push((index, finalized));
+                    finalizeds.push((*index, finalized));
                 }
                 Ok(finalizeds)
             });
@@ -284,9 +278,10 @@ async fn execute_tool_calls_parallel(
                 ordered_finalized_calls.push(finalized);
             }
             TaskOrOutcome::Batch(handle) => {
-                let batch = handle
+                let mut batch = handle
                     .await
                     .map_err(|error| anyhow::anyhow!("Parallel tool batch failed: {error}"))??;
+                batch.sort_by_key(|(index, _)| *index);
                 for (_, finalized) in batch {
                     ordered_finalized_calls.push(finalized);
                 }

@@ -47,8 +47,7 @@ const MAX_PROTOCOL_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// misbehaving runtime from growing the dedup set forever.
 const MAX_HANDLED_HOST_REQUEST_IDS: usize = 1024;
 
-/// Progress callback for kernel bootstrap (`ensure_kernel_python`).
-pub type KernelBootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
+use crate::kernel::bootstrap::KernelBootstrapProgressHandler;
 
 #[derive(Default)]
 pub struct KernelStartOptions {
@@ -101,7 +100,6 @@ struct ExecBuffers {
     result: Option<String>,
     diffs: Vec<KernelDiffDisplay>,
     attachments: Vec<KernelAttachment>,
-    attachment_oversized: bool,
     background_output: String,
     background_output_chars: usize,
     background_output_truncated: bool,
@@ -463,7 +461,7 @@ impl Drop for Inner {
         // Synchronous best-effort cleanup, mirroring disposeSync().
         self.supersede_protocol_repair();
         lock(&self.guarded).state = KernelState::Shutdown;
-        live_kernels::remove_inner(self);
+        live_kernels::remove(self);
         self.cleanup_resources(Signal::Kill);
     }
 }
@@ -1002,7 +1000,7 @@ impl ReplKernelManager {
             let mut g = lock(&self.inner.guarded);
             g.state = KernelState::Shutdown;
         }
-        live_kernels::remove_inner(&self.inner);
+        live_kernels::remove(&self.inner);
         self.inner.cleanup_resources(Signal::Kill);
     }
 }

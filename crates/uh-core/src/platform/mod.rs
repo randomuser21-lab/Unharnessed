@@ -1,9 +1,11 @@
-//! uh-core platform wall: every OS-specific behavior behind small traits in
-//! cfg-gated modules (MISSION.md, Windows-readiness).
+//! uh-core platform wall: every OS-specific behavior behind cfg-gated
+//! modules sharing one signature per platform (MISSION.md,
+//! Windows-readiness).
 //!
 //! Unix and Windows implementations live behind the same signatures.
 //! Call sites in the session engine never branch on `cfg` themselves.
 
+mod atomic;
 pub mod browser;
 pub mod lock_dir;
 pub mod perms;
@@ -22,6 +24,7 @@ pub use process::{
 // The rename-onto-destination primitive (bounded win32 destination-busy
 // retry, TS `renameOntoSync`).
 pub use rename::rename_onto;
+pub use atomic::{atomic_write, Durability};
 pub use shell::{get_shell_config, resolve_kernel_bash_shell, KernelShells, ShellConfig};
 
 /// Short, log-safe rendering of an error or path: bounded to `max` bytes so a

@@ -5,7 +5,6 @@ pub mod diagnostics;
 pub mod http;
 pub mod json_parse;
 pub mod overflow;
-pub mod sanitize_unicode;
 pub mod sse;
 pub mod stream_failure;
 

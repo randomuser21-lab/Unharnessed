@@ -1,11 +1,9 @@
 //! Compiled fallback catalog ported from the TS `packages/ai/src/models.generated.ts`.
 //!
 //! The TS catalog is the tiny built-in fallback + transport trust table
-//! (32 providers, 152 models: one-plus transport-template model per
-//! `(provider, api, baseUrl)` tuple the client implements, plus the 110
-//! offline Prime Inference onboarding entries), plus the Google
-//! Antigravity subscription's model, which only this table lists; the full model catalog is
-//! fetched from the `PrimeIntellect-ai/prime-agent-catalog` repo at
+//! (23 providers, 29 models: one-plus transport-template model per
+//! `(provider, api, baseUrl)` tuple the client implements; the full model
+//! catalog is fetched from the `PrimeIntellect-ai/prime-agent-catalog` repo at
 //! runtime (no-cold-start chain: validated disk cache -> packaged
 //! bundled snapshot -> this compiled fallback). The data lives here as
 //! hand-maintained Rust source mirroring the TS object literal — there is
@@ -742,17 +740,27 @@ pub fn get_providers() -> Vec<&'static str> {
     providers
 }
 
-/// All models for one provider, in catalog order (`getModels` in the TS).
+/// All models for one provider, id-sorted (`getModels` in the TS).
+///
+/// The table is immutable, so the per-provider sorted list is built once and
+/// the call sites (registry scans) clone a `Vec` of `&'static Model` instead
+/// of re-sorting the `HashMap` values on every call.
 #[must_use]
 pub fn get_models(provider: &str) -> Vec<&'static Model> {
-    let Some(models) = catalog().get(provider) else {
-        return Vec::new();
-    };
-    // The table is provider/id-sorted, but keep the explicit id sort so the
-    // ordering never depends on the HashMap iteration order.
-    let mut models: Vec<&'static Model> = models.values().collect();
-    models.sort_by(|a, b| a.id.cmp(&b.id));
-    models
+    fn sorted() -> &'static HashMap<&'static str, Vec<&'static Model>> {
+        static SORTED: LazyLock<HashMap<&'static str, Vec<&'static Model>>> = LazyLock::new(|| {
+            catalog()
+                .iter()
+                .map(|(provider, models)| {
+                    let mut models: Vec<&'static Model> = models.values().collect();
+                    models.sort_by(|a, b| a.id.cmp(&b.id));
+                    (provider.as_str(), models)
+                })
+                .collect()
+        });
+        &SORTED
+    }
+    sorted().get(provider).cloned().unwrap_or_default()
 }
 
 #[cfg(test)]

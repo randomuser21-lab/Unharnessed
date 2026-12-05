@@ -81,7 +81,7 @@ pub fn release_journal() {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveOrphanProcess {
+pub(crate) struct ActiveOrphanProcess {
     pub pid: i32,
     pub kernel_pid: Option<i32>,
     /// Missing on identity-free records: old journals or host writes whose
@@ -172,7 +172,7 @@ fn iso8601_now() -> String {
 /// The `pid` field of a record is unwrapped, but only after the validity
 /// filter guarantees it is a positive integer, so the unwraps are
 /// unreachable.
-pub fn read_active_orphan_processes(path: &Path) -> anyhow::Result<Vec<ActiveOrphanProcess>> {
+pub(crate) fn read_active_orphan_processes(path: &Path) -> anyhow::Result<Vec<ActiveOrphanProcess>> {
     let owner_pid = i64::from(std::process::id());
     let contents = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -213,7 +213,7 @@ pub fn read_active_orphan_processes(path: &Path) -> anyhow::Result<Vec<ActiveOrp
 /// True when the record's pid identity still matches the live process, so
 /// killing it cannot hit a reused pid.
 #[must_use]
-pub fn is_orphan_process_identity_current(orphan: &ActiveOrphanProcess) -> bool {
+pub(crate) fn is_orphan_process_identity_current(orphan: &ActiveOrphanProcess) -> bool {
     match &orphan.process_start_id {
         None => false,
         Some(recorded) => get_process_start_id(orphan.pid).as_deref() == Some(recorded.as_str()),
@@ -231,7 +231,7 @@ fn should_reap(orphan: &ActiveOrphanProcess) -> bool {
 /// Kill a journaled orphan: its process group first (`bash()` children are
 /// group-contained), then the bare pid.
 #[must_use]
-pub fn kill_orphan_process(pid: i32) -> bool {
+pub(crate) fn kill_orphan_process(pid: i32) -> bool {
     crate::platform::process::kill_process_group_or_pid(pid)
 }
 

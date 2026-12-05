@@ -76,13 +76,15 @@ impl SettingsManager {
         let storage: Arc<dyn SettingsStorage> =
             Arc::new(super::storage::InMemorySettingsStorage::default());
         let content = serde_json::to_string_pretty(&initial).unwrap_or_default();
-        storage
-            .with_lock(SettingsScope::Global, &mut |current| {
-                let _ = current;
-                Some(content.clone())
-            })
-            .ok();
-        Self::from_storage(storage)
+        let write = storage.with_lock(SettingsScope::Global, &mut |_| Some(content.clone()));
+        let mut manager = Self::from_storage(storage);
+        if let Err(error) = write {
+            manager.errors.push(SettingsError {
+                scope: SettingsScope::Global,
+                message: error.to_string(),
+            });
+        }
+        manager
     }
 
     /// Effective (global + project) settings.

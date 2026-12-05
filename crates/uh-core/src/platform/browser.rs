@@ -55,9 +55,18 @@ mod tests {
     #[test]
     fn opener_selection() {
         // The command table per platform; the program matches the TS dialog.
-        let (program, args) = opener("https://example.com/login");
-        assert!(!program.is_empty());
-        assert!(!args.is_empty());
-        assert!(args.iter().any(|arg| arg.contains("example.com")));
+        let url = "https://example.com/login";
+        let (program, args) = opener(url);
+        #[cfg(target_os = "macos")]
+        assert_eq!((program, args), ("open", vec![url.to_string()]));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!((program, args), ("xdg-open", vec![url.to_string()]));
+        #[cfg(windows)]
+        {
+            assert_eq!(program, "rundll32");
+            assert!(args[0].ends_with("rundll32.exe"));
+            assert_eq!(args[1], "url.dll,FileProtocolHandler");
+            assert_eq!(args[2], url);
+        }
     }
 }

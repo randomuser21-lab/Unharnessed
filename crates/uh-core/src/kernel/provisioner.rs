@@ -78,8 +78,6 @@ where
     boot().await
 }
 
-/// Options for the provisioner's kernel, mirroring the TS `IpythonToolOptions`
-/// subset the provisioner consumes.
 /// Publishes the restore outcome once the kernel is usable.
 pub type RestoreCallback = Arc<dyn Fn(&RestoreResult) + Send + Sync>;
 
