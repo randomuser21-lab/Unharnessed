@@ -135,12 +135,9 @@ impl Wave {
         self.updates.push((end, start, to));
     }
 
-    /// Drop updates the front has fully left behind. `alpha`/`since` only
-    /// read the first update past a character's byte and the one just before
-    /// it, so an update older than `fade` can go — but the predecessor of the
-    /// first still-live update must stay, or that update would lose its true
-    /// `start` and the frame would jump. The last update stays too: it
-    /// carries `settled`/`last`.
+    /// Drop updates the front has fully left behind. Nothing reads a character's
+    /// timing any more, so this only keeps the history bounded; the last update
+    /// stays, carrying `last`.
     pub(crate) fn prune(&mut self, now: f64, fade: f64) {
         // `to` grows with every update, so the front of this partition is the
         // first update whose fade has not finished.
@@ -159,30 +156,4 @@ impl Wave {
         self.last
     }
 
-    /// How much of the character at byte `src` is in at `now`, 0 to 1, when
-    /// a character takes `fade` seconds to come in.
-    #[must_use]
-    pub(crate) fn alpha(&self, src: u32, now: f64, fade: f64) -> f32 {
-        self.since(src, now)
-            .map_or(1.0, |since| (since / fade).clamp(0.0, 1.0) as f32)
-    }
-
-    /// How long ago the front reached the character at byte `src`; negative
-    /// while it is still to come. `None` once the wave has nothing on it.
-    #[must_use]
-    pub(crate) fn since(&self, src: u32, now: f64) -> Option<f64> {
-        let at = self.updates.partition_point(|update| update.0 <= src);
-        let &(end, from, to) = self.updates.get(at)?;
-        let start = at.checked_sub(1).map_or(0, |before| self.updates[before].0);
-        let p = f64::from(src - start) / f64::from((end - start).max(1));
-        Some(now - (from + p * (to - from)))
-    }
-
-    /// Everything is in: nothing moves any more.
-    #[must_use]
-    pub(crate) fn settled(&self, now: f64, fade: f64) -> bool {
-        self.updates
-            .last()
-            .is_none_or(|update| now > update.2 + fade)
-    }
 }

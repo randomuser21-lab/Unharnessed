@@ -56,10 +56,9 @@ use crate::view::{Edited, Editing, Ui};
 /// agent is idle: a command left running, or an active goal.
 const IDLE: u64 = 250;
 /// How long after something happened the screen keeps the pace of what
-/// moves: a message's answer fades in over `WAVE_FADE + THOUGHT_COOL` (0.96 s)
-/// and the pace covers that and no more — a screen that only looks busy is not
-/// laid out again.
-const SETTLE: f64 = 1.0;
+/// moves: a turn's card fades in over `FADE_IN` (0.32 s) and the pace covers
+/// that and no more — a screen that only looks busy is not laid out again.
+const SETTLE: f64 = 0.4;
 /// The most frames taken between two drawings.
 const BATCH: usize = 2000;
 /// How long the agent has to save its kernel and exit once its input

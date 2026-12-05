@@ -59,10 +59,8 @@ pub(crate) fn named(images: &[Attached]) -> Value {
 /// How long before it came a saved conversation is dated: it happened
 /// before, so nothing of it moves in, and the panel opens on its variables.
 const LONG_AGO: f64 = 1.0e5;
-/// The longest a streamed wave can still change a frame: a thought cools
-/// over `WAVE_FADE + THOUGHT_COOL`. Past that, `since` is far enough along
-/// that `warmed` leaves the glyph alone and `alpha` is fully in, so an update
-/// older than this can be pruned without changing a pixel.
+/// How long a streamed update is kept before it is pruned: the wave no longer
+/// fades a frame, so this only bounds the front's history.
 const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 
 /// A text as it streams in.
