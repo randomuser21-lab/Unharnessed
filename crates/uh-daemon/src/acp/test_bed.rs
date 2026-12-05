@@ -32,6 +32,11 @@ pub(super) enum BedPersistence {
     Materialized,
 }
 
+/// The per-frame response deadline for the test beds' `next_response`:
+/// a fired prompt whose answer never arrives (the channel stays open)
+/// fails the battery instead of hanging it.
+const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// One armed ACP prompt turn over an in-process faux engine. The faux
 /// provider registry is process-global, so every test holds the shared
 /// lock like the daemon engine tests.
@@ -245,15 +250,20 @@ impl AcpBed {
         .await;
     }
 
-    /// Read frames until the pending fired prompt answers.
+    /// Read frames until the pending fired prompt answers, or fail after
+    /// `RESPONSE_TIMEOUT` so a missing frame cannot hang the battery
+    /// forever (the channel stays open, so `recv()` alone would await
+    /// indefinitely).
     pub(super) async fn next_response(&mut self) -> serde_json::Value {
         let id = self.pending_id.clone().expect("a fired prompt");
         loop {
-            let frame = self
-                .frames
-                .recv()
-                .await
-                .expect("ACP frame channel closed before the response");
+            let frame = match tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv()).await {
+                Err(_) => panic!(
+                    "no ACP response for request {id} within {RESPONSE_TIMEOUT:?}"
+                ),
+                Ok(None) => panic!("ACP frame channel closed before the response"),
+                Ok(Some(frame)) => frame,
+            };
             if frame.get("id") == Some(&id)
                 && (frame.get("result").is_some() || frame.get("error").is_some())
             {
