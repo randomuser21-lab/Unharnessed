@@ -41,7 +41,9 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -89,6 +91,8 @@ pub fn init_in(dir: &Path) -> Option<PathBuf> {
     let subscriber = Arc::new(HarnessSubscriber {
         filter,
         writer: Arc::new(Writer::new(dir.join(LOG_FILE))),
+        spans: Mutex::new(HashMap::new()),
+        next_span_id: AtomicU64::new(0),
     });
     // A second global default is impossible; keep the first sink and report
     // its path so the caller's diagnostics stay truthful.
@@ -286,10 +290,21 @@ impl Writer {
     }
 }
 
+/// A span the sink is timing: its name, its fields, and when it opened.
+struct SpanData {
+    name: String,
+    fields: Map<String, Value>,
+    start: Instant,
+}
+
 /// The process-wide subscriber: filter the event, serialize its fields.
 struct HarnessSubscriber {
     filter: Filter,
     writer: Arc<Writer>,
+    /// Open spans, keyed by the id handed to `tracing`, for the close event.
+    spans: Mutex<HashMap<u64, SpanData>>,
+    /// Source of unique span ids (the sink mints them; `tracing` echoes them).
+    next_span_id: AtomicU64,
 }
 
 impl Subscriber for HarnessSubscriber {
@@ -301,20 +316,63 @@ impl Subscriber for HarnessSubscriber {
         Some(self.filter.max_level())
     }
 
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        // Spans are accepted (the `#[tracing::instrument]` sites create them)
-        // and never recorded: the log is line-oriented, and a span's fields
-        // would duplicate the event that carries them.
-        Id::from_u64(1)
+    fn new_span(&self, span: &Attributes<'_>) -> Id {
+        // Mint a unique id and remember the span so `try_close` can emit its
+        // latency: the `#[tracing::instrument]` sites are otherwise lost.
+        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut fields = Map::new();
+        span.record(&mut Visitor(&mut fields));
+        self.spans.lock().unwrap().insert(
+            id,
+            SpanData {
+                name: span.metadata().name().to_string(),
+                fields,
+                start: Instant::now(),
+            },
+        );
+        Id::from_u64(id)
     }
 
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+    fn record(&self, span: &Id, values: &Record<'_>) {
+        // Parameter values arrive here after `new_span`; fold them in.
+        let mut spans = self.spans.lock().unwrap();
+        let Some(data) = spans.get_mut(&span.into_u64()) else {
+            return;
+        };
+        values.record(&mut Visitor(&mut data.fields));
+    }
 
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn enter(&self, _span: &Id) {}
 
     fn exit(&self, _span: &Id) {}
+
+    fn try_close(&self, id: Id) -> bool {
+        // The span's last reference is gone: emit one `span_end` line with
+        // its duration, then report the span as closed.
+        let Some(data) = self.spans.lock().unwrap().remove(&id.into_u64()) else {
+            return false;
+        };
+        let mut entry = Map::new();
+        entry.insert("ts".to_string(), Value::String(timestamp()));
+        entry.insert("event".to_string(), Value::String("span_end".to_string()));
+        entry.insert("name".to_string(), Value::String(data.name));
+        entry.insert(
+            "duration_ms".to_string(),
+            Value::from(data.start.elapsed().as_secs_f64() * 1000.0),
+        );
+        for (key, value) in data.fields {
+            if !is_reserved(&key) {
+                entry.insert(key, value);
+            }
+        }
+        if let Ok(mut line) = serde_json::to_string(&Value::Object(entry)) {
+            line.push('\n');
+            self.writer.append(&line);
+        }
+        true
+    }
 
     fn event(&self, event: &Event<'_>) {
         let metadata = event.metadata();
