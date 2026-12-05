@@ -103,6 +103,11 @@ fn lock_missing_pid_is_stale(lock_path: &Path) -> bool {
 /// pid that keeps the lock looking fresh, must not block the bootstrap forever.
 const BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 
+/// Cap on one retry pause of the adaptive backoff (2 s): the 30 min ceiling
+/// stays the only bound that matters, this just avoids hammering a wedged
+/// owner with 100 ms retries for half an hour.
+const BOOTSTRAP_LOCK_RETRY_MAX_MS: u64 = 2_000;
+
 /// Serialize concurrent bootstraps across processes on the same venv.
 pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl Drop> {
     let lock_dir = venv.with_file_name(format!(
@@ -111,8 +116,10 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
         BOOTSTRAP_LOCK_NAME
     ));
     std::fs::create_dir_all(lock_dir.parent().unwrap_or(Path::new("/")))?;
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_millis(BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS);
+    // 0 for the first retry, then 1, 2, ... (capped below).
+    let mut retry_shift = 0u32;
     loop {
         match try_acquire_dir_lock(&lock_dir)? {
             DirLockAttempt::Acquired => {
@@ -131,7 +138,17 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
                         lock_dir.display()
                     ));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(BOOTSTRAP_LOCK_RETRY_MS)).await;
+                // Adaptive backoff, capped: the lock is a cross-process
+                // `link(2)` publish, so there is no event to wait on — only a
+                // retry. A contended bootstrap wakes once per attempt instead
+                // of every 100 ms, while the first attempts stay fast (contention
+                // is normally a single concurrent bootstrap that releases in
+                // well under a second). Same timeout, same exit conditions.
+                let retry_ms = (BOOTSTRAP_LOCK_RETRY_MS << retry_shift.min(4))
+                    .min(BOOTSTRAP_LOCK_RETRY_MAX_MS)
+                    .max(BOOTSTRAP_LOCK_RETRY_MS);
+                retry_shift += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(retry_ms)).await;
             }
         }
     }
