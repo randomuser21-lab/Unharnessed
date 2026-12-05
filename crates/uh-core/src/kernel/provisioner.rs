@@ -863,9 +863,15 @@ async fn start_kernel(
             // its own) before killing it — a child spawned *after* the kill
             // could otherwise reach Running and outlive dispose.
             tokio::select! {
+                // Event-driven: `wire_child` installs the child (and its pid)
+                // before the ready handshake can settle, so the child is
+                // visible by the time `boot_future` resolves. If it somehow
+                // has not landed yet, yield once to let the spawn path run —
+                // the boot future is already being polled in this select, so a
+                // zero-timeout yield cannot spin.
                 () = async {
-                    while manager.process_id().is_none() {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    if manager.process_id().is_none() {
+                        tokio::task::yield_now().await;
                     }
                 } => {}
                 _ = &mut boot_future => {}

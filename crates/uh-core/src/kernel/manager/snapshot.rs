@@ -3,7 +3,7 @@
 
 use super::{
     describe_failure, lock, Arc, CaptureFreshness, Duration, ExecuteOptions, ExecuteStatus, Inner,
-    Instant, KernelState, ManifestStat, MemoSlot, Request, RestoreResult, RestoredNamespaceSkip,
+    KernelState, ManifestStat, MemoSlot, Request, RestoreResult, RestoredNamespaceSkip,
     SnapshotResult, SnapshotSkip, Value, DEFAULT_SNAPSHOT_DEBOUNCE_MS, DEFAULT_SNAPSHOT_MAX_BYTES,
     DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES, REPAIR_STEP_TIMEOUT_MS, RESTORE_EXECUTION_TIMEOUT_MS,
     SNAPSHOT_EXECUTION_TIMEOUT_MS,
@@ -617,17 +617,26 @@ impl Inner {
             }
             // Wait for the execution queue to drain, bounded by the snapshot
             // execution timeout.
-            let deadline = Instant::now() + Duration::from_millis(SNAPSHOT_EXECUTION_TIMEOUT_MS);
+            // Event-driven: `enqueue_request` holds `execution_queue` across the
+            // whole request and drops it on settle, which wakes this waiter —
+            // no polling. The deadline stays the same bound.
+            let deadline =
+                tokio::time::sleep(Duration::from_millis(SNAPSHOT_EXECUTION_TIMEOUT_MS));
+            tokio::pin!(deadline);
             let drained = loop {
-                if let Ok(guard) = self.execution_queue.try_lock() {
-                    // Release immediately: the snapshot's own request takes the slot next.
-                    drop(guard);
-                    break true;
+                match self.execution_queue.try_lock() {
+                    Ok(guard) => {
+                        // Release immediately: the snapshot's own request takes the slot next.
+                        drop(guard);
+                        break true;
+                    }
+                    Err(_) => tokio::select! {
+                        () = &mut deadline => break false,
+                        // A cancelled `lock()` yields no guard, so the loop
+                        // re-checks `try_lock` and the deadline.
+                        _ = self.execution_queue.lock() => {}
+                    },
                 }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             };
             if !drained {
                 // Reset before leaving: the flag outlives the drain loop, and a
