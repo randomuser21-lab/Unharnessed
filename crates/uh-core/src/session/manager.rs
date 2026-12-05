@@ -134,4 +134,11 @@ pub struct SessionManager {
     /// rebuilds; a read that follows a read is served from here.
     context_cache:
         std::sync::OnceLock<(u64, Option<String>, std::sync::Arc<super::SessionContext>)>,
+    /// The served branch's rows, root-first, and the entry state it was
+    /// built from (`file_entries` length + served leaf): every branch
+    /// getter (cost, cache, settings scans) re-read it, and walking the
+    /// parent chain per getter is O(n) each time. The append/reindex/
+    /// replace/leaf arms drop it through `invalidate_context_cache`, so a
+    /// memo can only be served when no write happened since it was built.
+    branch_cache: std::sync::OnceLock<(u64, Option<String>, std::sync::Arc<[usize]>)>,
 }
