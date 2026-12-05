@@ -28,7 +28,6 @@ pub mod cache;
 pub mod compat;
 pub mod fetch;
 pub mod offline;
-pub mod openrouter;
 pub mod pinning;
 pub mod schema;
 pub mod transports;

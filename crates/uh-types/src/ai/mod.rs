@@ -667,15 +667,11 @@ pub use compat::{
     OpenAiCompletionsCompat, OpenAiResponsesCompat, ThinkingFormat,
 };
 
-// The routing family (the OpenRouter routing block with its sort/max-
-// price/threshold types and the Vercel gateway routing) lives in the
-// child module; every member keeps its pub level and the pub use
-// re-exports keep every external ai:: path stable. ZERO bumps.
+// The routing family (the Vercel gateway routing) lives in the child
+// module; every member keeps its pub level and the pub use re-exports keep
+// every external ai:: path stable. ZERO bumps.
 mod routing;
-pub use routing::{
-    DataCollection, NumOrString, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
-    OpenRouterThreshold, VercelGatewayRouting,
-};
+pub use routing::VercelGatewayRouting;
 /// Unified model descriptor for the model registry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -720,24 +716,6 @@ fn supports_service_tier_fields(
 ) -> bool {
     if tier == ServiceTier::Default {
         return true;
-    }
-    // OpenRouter accepts top-level service_tier (flex|priority) for every
-    // model, routes to matching tier endpoints where they exist, and bills
-    // by the tier that actually served the request:
-    // https://openrouter.ai/docs/guides/features/service-tiers
-    // Only OpenAI, Anthropic, Google and xAI models have priority endpoints
-    // there; elsewhere the fast mode would be a toggle that does nothing.
-    if provider == "openrouter" && api == "openai-completions" {
-        let vendor = model_id
-            .trim_start_matches('~')
-            .split('/')
-            .next()
-            .unwrap_or("");
-        return match tier {
-            ServiceTier::Flex => true,
-            ServiceTier::Priority => matches!(vendor, "openai" | "anthropic" | "google" | "x-ai"),
-            _ => false,
-        };
     }
     let openai_responses = provider == "openai" && api == "openai-responses";
     if !openai_responses {

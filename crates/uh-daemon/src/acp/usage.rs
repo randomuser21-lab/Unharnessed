@@ -61,7 +61,6 @@ impl UsageReporter {
             window: usage.context_window,
             compact_at: usage.compact_at,
             cost: usage.cost,
-            billed: model.provider == "openrouter",
             cache_reusable: usage.cache_reusable,
             cache_reused: usage.cache_reused,
             cache_saved: usage.cache_saved,

@@ -190,29 +190,15 @@ pub(crate) fn build_params(
         }
     }
 
-    // OpenAI and OpenRouter accept a top-level service_tier (OpenRouter:
-    // flex and priority for every model,
-    // https://openrouter.ai/docs/guides/features/service-tiers). Prime
-    // Inference tolerates but ignores the field (probed 2026-09-01), so it
-    // is not forwarded; other OpenAI-compatible gateways may reject
-    // unknown fields (TS #2144).
+    // OpenAI accepts a top-level service_tier. Prime Inference tolerates but
+    // ignores the field (probed 2026-09-01), so it is not forwarded; other
+    // OpenAI-compatible gateways may reject unknown fields (TS #2144).
     if let Some(service_tier) = options.base.service_tier {
-        if model.provider == "openai" || model.provider == "openrouter" {
+        if model.provider == "openai" {
             params.insert(
                 "service_tier".into(),
                 serde_json::to_value(service_tier).unwrap_or(Value::Null),
             );
-        }
-    }
-
-    if model.base_url.contains("openrouter.ai") {
-        if let Some(crate::types::CompatKind::OpenAiCompletions(compat)) = model.compat_kind() {
-            if let Some(routing) = &compat.as_ref().open_router_routing {
-                params.insert(
-                    "provider".into(),
-                    serde_json::to_value(routing).unwrap_or(Value::Null),
-                );
-            }
         }
     }
 

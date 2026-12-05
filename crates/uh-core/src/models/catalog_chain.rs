@@ -45,10 +45,3 @@ pub fn catalog_for(models_json_path: Option<&Path>) -> Arc<ModelCatalog> {
             .or_insert_with(move || Arc::new(ModelCatalog::new(key))),
     )
 }
-
-/// Whether the auth stored under `agent_dir` (or the environment) signs in
-/// to `OpenRouter`: only then does the catalog fetch `OpenRouter`'s live list.
-#[must_use]
-pub fn openrouter_signed_in(agent_dir: &Path) -> bool {
-    crate::auth::AuthStorage::create(agent_dir).has_auth(uh_models::openrouter::OPENROUTER_PROVIDER)
-}

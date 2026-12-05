@@ -18,7 +18,7 @@ pub const IPYTHON_TOOL_NAME: &str = "ipython";
 pub struct MappingState {
     next_assistant_message_sequence: u64,
     active_assistant_message_id: Option<String>,
-    /// Reasoning blocks open in the streaming message. `OpenRouter` streams
+    /// Reasoning blocks open in the streaming message. A provider may stream
     /// its reasoning text and its `reasoning_details` as two overlapping
     /// blocks; the client sees one reasoning while any is open.
     open_thinking_blocks: u32,
