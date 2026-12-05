@@ -464,7 +464,13 @@ async fn run_prompt_turn(
                 tokio::select! {
                     _ = &mut done_rx => return,
                     changed = cancelled.changed() => {
-                        if changed.is_err() || !session.cancel_requested() {
+                        if changed.is_err() {
+                            // Sender parti : la session est fermée, on arrête
+                            // de tourner (sinon `changed()` rend `Err` sans
+                            // suspension et la boucle spin à 100 % CPU).
+                            return;
+                        }
+                        if !session.cancel_requested() {
                             continue;
                         }
                         // The run may still be registering; wait for it
