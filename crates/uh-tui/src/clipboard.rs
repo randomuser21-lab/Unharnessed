@@ -18,7 +18,7 @@ const CLIP_STEP: Duration = Duration::from_millis(20);
 
 /// What the clipboard holds of an image.
 #[derive(Debug)]
-pub enum Clip {
+pub(crate) enum Clip {
     /// A file copied in Finder: its path.
     File(PathBuf),
     /// An image itself (a screenshot, one copied in a browser): its bytes.
@@ -91,7 +91,6 @@ fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, Failed>> {
             }
         }
     };
-    let _ = child.wait();
     let bytes = reader.join().unwrap_or_default();
     Some(if status.success() {
         Ok(bytes)
@@ -105,7 +104,7 @@ fn said(program: &str, args: &[&str]) -> Option<Result<Vec<u8>, Failed>> {
 /// # Errors
 ///
 /// A sentence to show: the clipboard holds no image, or nothing here can read it.
-pub fn image() -> Result<Clip, String> {
+pub(crate) fn image() -> Result<Clip, String> {
     let none = || "The clipboard holds no image.".to_string();
     let slow = || "The clipboard did not answer in time; nothing was pasted.".to_string();
     if cfg!(target_os = "macos") {

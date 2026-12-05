@@ -30,21 +30,21 @@ from typing import Any, TypeVar
 
 from . import host_request
 from .mcp_base import (
-    McpToolError,
-    _agent_dir,
+    _EXPIRY_SKEW_MS,
     _bearer_headers,
+    _open_http_transport,
     _parse_result,
     _read_auth,
     _require_secure_url,
     _resolve_config_value,
     _resolve_streamable_http,
+    _tool_row,
 )
 
 __all__ = [
     "McpCredentialsUnavailable",
     "McpDiscoveryError",
     "McpStartupError",
-    "McpToolError",
     "call_tool",
     "close",
     "describe_tool",
@@ -126,7 +126,10 @@ class _StderrTail(io.TextIOBase):
 
     def write(self, value: str) -> int:
         data = value.encode("utf-8", errors="replace")
-        os.write(self._write_fd, data)
+        written = os.write(self._write_fd, data)
+        if written < len(data):
+            # A short pipe write is a partial diagnostic: never claim more.
+            return len(data[:written].decode("utf-8", errors="ignore"))
         return len(value)
 
     def flush(self) -> None:
@@ -280,31 +283,18 @@ class _Generation:
         raise ValueError(f"MCP server '{self.server}' has unsupported transport {kind!r}")
 
     async def _open_http(self):
-        import inspect
-
         url = self.config.get("url")
         if not isinstance(url, str) or not url:
             raise ValueError(f"MCP server '{self.server}' requires a URL")
         _require_secure_url(url)
         headers = await _headers(self.server, self.config)
-        transport = _resolve_streamable_http()
-        # SDK signatures vary: some take headers=, others only http_client=.
-        if "headers" in inspect.signature(transport).parameters:
-            streams = await self.stack.enter_async_context(transport(url, headers=headers))
-        else:
-            # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
-            import httpx2
-
-            # SDK-factory timeouts (30s ops / 300s SSE reads); reads must also outlast the session-enforced call timeout.
-            # No redirects: a redirecting endpoint must not receive configured secret headers.
-            client = await self.stack.enter_async_context(
-                httpx2.AsyncClient(
-                    headers=headers,
-                    timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
-                    follow_redirects=False,
-                )
-            )
-            streams = await self.stack.enter_async_context(transport(url, http_client=client))
+        streams = await _open_http_transport(
+            self.stack,
+            _resolve_streamable_http(),
+            url,
+            headers,
+            max(300.0, self.call_timeout + 30.0),
+        )
         return streams[0], streams[1]
 
     async def _open_stdio(self):
@@ -347,14 +337,7 @@ class _Generation:
                 name = getattr(tool, "name", None)
                 if not isinstance(name, str):
                     continue
-                schema = getattr(tool, "input_schema", None)
-                if schema is None:
-                    schema = getattr(tool, "inputSchema", None)
-                tools[name] = {
-                    "name": name,
-                    "description": getattr(tool, "description", "") or "",
-                    "inputSchema": schema if isinstance(schema, dict) else {},
-                }
+                tools[name] = _tool_row(tool)
             cursor = getattr(response, "next_cursor", None)
             if cursor is None:
                 cursor = getattr(response, "nextCursor", None)
@@ -639,11 +622,11 @@ async def list_tools(server: str) -> list[dict[str, Any]]:
 async def status(servers: list[str], timeout_ms: float) -> list[dict[str, Any]]:
     """Per-server tool listing for the host's MCP connections view.
 
-    Servers are listed with bounded concurrency (and a bounded per-server and
-    overall deadline); a server that fails or times out reports a redacted,
-    fixed error instead of failing the whole request. Opening a
-    not-yet-connected server is intended: the view exists to show what each
-    connection offers.
+    At most ``_MAX_STATUS_SERVERS`` servers are listed, with bounded concurrency
+    (and a bounded per-server and overall deadline); a server that fails or
+    times out reports a redacted, fixed error instead of failing the whole
+    request. Opening a not-yet-connected server is intended: the view exists to
+    show what each connection offers.
     """
     timeout = min(max(timeout_ms, 1.0), _STATUS_TIMEOUT_CAP_SECONDS * 1000) / 1000.0
     loop = asyncio.get_running_loop()
@@ -676,8 +659,7 @@ async def status(servers: list[str], timeout_ms: float) -> list[dict[str, Any]]:
                 "error": None,
             }
 
-    results = await asyncio.gather(*(_one(server) for server in servers))
-    return list(results)
+    return list(await asyncio.gather(*(_one(server) for server in servers[:_MAX_STATUS_SERVERS])))
 
 
 async def call_tool(server: str, tool: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -928,7 +910,7 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
         provider = f"mcp:{server}"
         cred = _bound_auth(provider, config)
         expires = (cred or {}).get("expires")
-        if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + 30_000:
+        if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_MS:
             try:
                 await host_request("mcp.refresh", {"server": server})
             except Exception as exc:

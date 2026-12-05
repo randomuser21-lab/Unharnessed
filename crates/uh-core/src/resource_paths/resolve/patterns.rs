@@ -98,7 +98,10 @@ impl CompiledGlob {
 /// The patterns of a list, each compiled once (posix-normalized, invalid
 /// patterns kept as never-matching entries so order is preserved).
 fn compile_patterns(patterns: &[String]) -> Vec<CompiledGlob> {
-    patterns.iter().map(|pattern| CompiledGlob::new(pattern)).collect()
+    patterns
+        .iter()
+        .map(|pattern| CompiledGlob::new(pattern))
+        .collect()
 }
 
 /// The relative-path, basename, and full-path match candidates for a file,
@@ -231,9 +234,7 @@ impl CompiledOverrides {
     }
 
     fn is_empty(&self) -> bool {
-        self.excludes.is_empty()
-            && self.force_includes.is_empty()
-            && self.force_excludes.is_empty()
+        self.excludes.is_empty() && self.force_includes.is_empty() && self.force_excludes.is_empty()
     }
 }
 
@@ -250,9 +251,7 @@ pub(crate) fn is_enabled_by_overrides(
     }
     let candidates = match_candidates(file_path, base_dir);
     let mut enabled = true;
-    if !overrides.excludes.is_empty()
-        && matches_any_compiled(&candidates, &overrides.excludes)
-    {
+    if !overrides.excludes.is_empty() && matches_any_compiled(&candidates, &overrides.excludes) {
         enabled = false;
     }
     if !overrides.force_includes.is_empty()
@@ -301,16 +300,12 @@ pub(crate) fn apply_patterns(
     } else {
         all_paths
             .iter()
-            .filter(|path| {
-                matches_any_compiled(&match_candidates(path, base_dir), &includes)
-            })
+            .filter(|path| matches_any_compiled(&match_candidates(path, base_dir), &includes))
             .cloned()
             .collect()
     };
     if !excludes.is_empty() {
-        result.retain(|path| {
-            !matches_any_compiled(&match_candidates(path, base_dir), &excludes)
-        });
+        result.retain(|path| !matches_any_compiled(&match_candidates(path, base_dir), &excludes));
     }
     if !force_includes.is_empty() {
         for path in all_paths {

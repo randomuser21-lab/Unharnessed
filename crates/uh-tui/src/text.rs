@@ -2,6 +2,8 @@
 //! cells it fills, cleaned of what would drive the terminal, and broken into
 //! rows.
 
+use std::sync::Arc;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -9,7 +11,7 @@ use crate::theme::{Rgb, ACCENT, DANGER, FAINT, INK, MUTED};
 
 /// How a glyph is drawn. Its colour lies over what is under it at `alpha`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Ink {
+pub(crate) struct Ink {
     pub rgb: Rgb,
     pub alpha: f32,
     pub bold: bool,
@@ -21,7 +23,7 @@ pub struct Ink {
 
 impl Ink {
     #[must_use]
-    pub const fn of(rgb: Rgb, alpha: f32) -> Ink {
+    pub(crate) const fn of(rgb: Rgb, alpha: f32) -> Ink {
         Ink {
             rgb,
             alpha,
@@ -33,50 +35,50 @@ impl Ink {
     }
 
     #[must_use]
-    pub const fn text() -> Ink {
+    pub(crate) const fn text() -> Ink {
         Ink::of(INK, 1.0)
     }
 
     #[must_use]
-    pub const fn muted() -> Ink {
+    pub(crate) const fn muted() -> Ink {
         Ink::of(INK, MUTED)
     }
 
     #[must_use]
-    pub const fn faint() -> Ink {
+    pub(crate) const fn faint() -> Ink {
         Ink::of(INK, FAINT)
     }
 
     #[must_use]
-    pub const fn accent() -> Ink {
+    pub(crate) const fn accent() -> Ink {
         Ink::of(ACCENT, 1.0)
     }
 
     #[must_use]
-    pub const fn danger() -> Ink {
+    pub(crate) const fn danger() -> Ink {
         Ink::of(DANGER, 1.0)
     }
 
     #[must_use]
-    pub const fn bold(mut self) -> Ink {
+    pub(crate) const fn bold(mut self) -> Ink {
         self.bold = true;
         self
     }
 
     #[must_use]
-    pub const fn italic(mut self) -> Ink {
+    pub(crate) const fn italic(mut self) -> Ink {
         self.italic = true;
         self
     }
 
     #[must_use]
-    pub const fn alpha(mut self, alpha: f32) -> Ink {
+    pub(crate) const fn alpha(mut self, alpha: f32) -> Ink {
         self.alpha = alpha;
         self
     }
 
     #[must_use]
-    pub const fn on(mut self, rgb: Rgb, alpha: f32) -> Ink {
+    pub(crate) const fn on(mut self, rgb: Rgb, alpha: f32) -> Ink {
         self.bg = Some((rgb, alpha));
         self
     }
@@ -84,10 +86,10 @@ impl Ink {
 
 /// One grapheme cluster on the screen.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Glyph {
+pub(crate) struct Glyph {
     pub ch: char,
     /// The rest of its cluster: combining marks, joiners.
-    pub more: Option<Box<str>>,
+    pub more: Option<Arc<str>>,
     /// The cells it fills, 1 or 2; 0 for a line break.
     pub width: u8,
     pub ink: Ink,
@@ -97,18 +99,18 @@ pub struct Glyph {
 
 impl Glyph {
     #[must_use]
-    pub fn is_break(&self) -> bool {
+    pub(crate) fn is_break(&self) -> bool {
         self.ch == '\n'
     }
 
     #[must_use]
-    pub fn is_space(&self) -> bool {
+    pub(crate) fn is_space(&self) -> bool {
         self.ch == ' '
     }
 
     /// The bytes of the text it renders.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.ch.len_utf8() + self.more.as_ref().map_or(0, |more| more.len())
     }
 }
@@ -116,7 +118,7 @@ impl Glyph {
 /// `text`'s glyphs, their `src` counted from `src`. A cluster that fills no
 /// cell is left out; `text` is expected clean ([`clean`]).
 #[must_use]
-pub fn glyphs(text: &str, ink: Ink, src: u32) -> Vec<Glyph> {
+pub(crate) fn glyphs(text: &str, ink: Ink, src: u32) -> Vec<Glyph> {
     let mut out = Vec::with_capacity(text.len());
     for (at, cluster) in text.grapheme_indices(true) {
         let at = src.saturating_add(u32::try_from(at).unwrap_or(u32::MAX));
@@ -150,8 +152,21 @@ pub fn glyphs(text: &str, ink: Ink, src: u32) -> Vec<Glyph> {
 
 /// The cells `glyphs` fill.
 #[must_use]
-pub fn width(glyphs: &[Glyph]) -> usize {
+pub(crate) fn width(glyphs: &[Glyph]) -> usize {
     glyphs.iter().map(|glyph| usize::from(glyph.width)).sum()
+}
+
+/// `text`'s words on one line, the runs of space between them gone.
+#[must_use]
+pub(crate) fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (at, word) in text.split_whitespace().enumerate() {
+        if at > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Text that came from outside (a command's output, the model's words) made
@@ -159,11 +174,15 @@ pub fn width(glyphs: &[Glyph]) -> usize {
 /// reaches the terminal, a carriage return restarts its line as a terminal
 /// would, a tab becomes spaces.
 #[must_use]
-pub fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     // A carriage return seen, not followed by a line feed so far.
     let mut returned = false;
+    // The line being written: where it starts in `out`, and how many
+    // characters it holds so far.
+    let mut line = 0;
+    let mut column = 0;
     while let Some(ch) = chars.next() {
         if ch == '\r' {
             returned = true;
@@ -172,17 +191,20 @@ pub fn clean(text: &str) -> String {
         if returned {
             returned = false;
             if ch != '\n' {
-                let line = out.rfind('\n').map_or(0, |at| at + 1);
                 out.truncate(line);
+                column = out[line..].chars().count();
             }
         }
         match ch {
-            '\n' => out.push('\n'),
+            '\n' => {
+                out.push('\n');
+                line = out.len();
+                column = 0;
+            }
             '\t' => {
-                let line = out.rfind('\n').map_or(0, |at| at + 1);
-                let column = out[line..].chars().count();
                 for _ in 0..4 - column % 4 {
                     out.push(' ');
+                    column += 1;
                 }
             }
             '\u{1b}' => skip_escape(&mut chars),
@@ -192,7 +214,10 @@ pub fn clean(text: &str) -> String {
             | '\u{202a}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}'
             | '\u{feff}' => {}
-            _ => out.push(ch),
+            _ => {
+                out.push(ch);
+                column += 1;
+            }
         }
     }
     out
@@ -234,7 +259,7 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// than a row, and at each line break. The spaces a row breaks at are left
 /// out; those that start a line stay (an indent).
 #[must_use]
-pub fn wrap(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
+pub(crate) fn wrap(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
     if width == 0 {
         return Vec::new();
     }
@@ -324,7 +349,7 @@ impl Rows {
 /// Rows of at most `width` cells, broken wherever a row is full and at each
 /// line break: code keeps its columns.
 #[must_use]
-pub fn wrap_hard(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
+pub(crate) fn wrap_hard(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
     if width == 0 {
         return Vec::new();
     }
@@ -355,7 +380,7 @@ pub fn wrap_hard(glyphs: Vec<Glyph>, width: usize) -> Vec<Vec<Glyph>> {
 /// `glyphs` on one row of at most `width` cells: cut, with an ellipsis, when
 /// they do not fit. A line break ends them.
 #[must_use]
-pub fn fit(mut glyphs: Vec<Glyph>, width: usize) -> Vec<Glyph> {
+pub(crate) fn fit(mut glyphs: Vec<Glyph>, width: usize) -> Vec<Glyph> {
     if let Some(at) = glyphs.iter().position(Glyph::is_break) {
         glyphs.truncate(at);
     }

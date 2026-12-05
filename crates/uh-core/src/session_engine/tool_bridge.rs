@@ -75,9 +75,7 @@ fn convert_content_blocks(
             crate::tools::tool_definition::ToolContentBlock::Text { text } => {
                 let total = text.len() as u64;
                 ToolResultContent::text(crate::session_engine::ipython_jobs::truncate_tool_output(
-                    &text,
-                    None,
-                    total,
+                    &text, None, total,
                 ))
             }
             crate::tools::tool_definition::ToolContentBlock::Image { data, mime_type } => {
@@ -295,7 +293,14 @@ impl AgentTool for ToolDefinitionBridge {
         let request_seq = self.request_seq.current();
         let model = self.model.clone();
         Box::pin(batch::run_batch(
-            execute_fn, tool_name, log, session_id, request_seq, model, calls, signal,
+            execute_fn,
+            tool_name,
+            log,
+            session_id,
+            request_seq,
+            model,
+            calls,
+            signal,
         ))
     }
     fn execution_mode(&self) -> Option<LoopToolExecutionMode> {

@@ -337,10 +337,17 @@ impl Inner {
         if !protocol_repair {
             // Off the executor: a stalled (network/FUSE) artifacts filesystem
             // must not wedge the async worker during startup or recovery.
+            // Bounded like `stats_after_commit`: the blocking probe cannot be
+            // interrupted, so an unbounded await would keep start()/recovery
+            // open forever on a wedged mount.
             let manifest_path = cfg.manifest_path.clone();
-            let stat = tokio::task::spawn_blocking(move || manifest_stat_of(&manifest_path))
-                .await
-                .ok();
+            let stat = tokio::time::timeout(
+                STAT_TIMEOUT,
+                tokio::task::spawn_blocking(move || manifest_stat_of(&manifest_path)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
             lock(&self.guarded).restored_manifest_stat = stat;
         }
         let request = Request::Restore {
@@ -458,22 +465,47 @@ impl Inner {
         let Some(skip) = skip else {
             return false;
         };
-        if lock(&self.guarded).completed_executions != skip.completed_executions {
+        // The one-shot arm is spent either way. A settle in between (a real
+        // user cell) also ends the restore boot hold; the diagnostic records
+        // why the skip did not fire.
+        let settled = {
+            let mut g = lock(&self.guarded);
+            let settled = g.completed_executions != skip.completed_executions;
+            if settled {
+                g.restore_boot_hold = None;
+            }
+            settled
+        };
+        if settled {
+            self.append_diagnostic("post-restore snapshot skip not taken: an execution settled");
             return false;
         }
         let Some(cfg) = self.options.snapshot.clone() else {
             return false;
         };
-        // Off the executor, like the arming stat in perform_restore.
-        let stat = tokio::task::spawn_blocking(move || manifest_stat_of(&cfg.manifest_path))
-            .await
-            .ok()
-            .flatten();
-        match (stat, skip.manifest_stat) {
+        // Off the executor and bounded, like the arming stat in
+        // perform_restore: a wedged mount must not wedge the debounce.
+        let stat = tokio::time::timeout(
+            STAT_TIMEOUT,
+            tokio::task::spawn_blocking(move || manifest_stat_of(&cfg.manifest_path)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+        let taken = match (stat, skip.manifest_stat) {
             (Some(current), Some(armed)) => current == armed,
             (None, None) => true,
             _ => false,
+        };
+        if !taken {
+            // The manifest moved (or could not be read): the namespace on
+            // disk is no longer the one the arm described, so the boot hold
+            // has nothing left to protect.
+            lock(&self.guarded).restore_boot_hold = None;
+            self.append_diagnostic("post-restore snapshot skip not taken: manifest stat changed");
         }
+        taken
     }
 
     /// Debounced auto-snapshot after a successful execution: a later resume
@@ -512,8 +544,17 @@ impl Inner {
                 // order). The +1 is the bootstrap's own settle; any user cell
                 // is the +2 that ends the hold.
                 let (held, completed) = {
-                    let g = lock(&inner.guarded);
-                    (g.restore_boot_hold, g.completed_executions)
+                    let mut g = lock(&inner.guarded);
+                    let held = g.restore_boot_hold;
+                    let completed = g.completed_executions;
+                    // The hold covers the restore's own bootstrap settle
+                    // only: once a later execution has settled, disarm it so
+                    // a late debounce is judged on its own merits instead of
+                    // being silently dropped for the manager's lifetime.
+                    if held.is_some_and(|held| completed > held + 1) {
+                        g.restore_boot_hold = None;
+                    }
+                    (held, completed)
                 };
                 if held.is_some_and(|held| completed <= held + 1) {
                     return;
@@ -529,19 +570,20 @@ impl Inner {
     /// flush: a second flusher would clear the execution guard while the first
     /// is still snapshotting and enqueue a duplicate final snapshot behind it.
     pub(crate) async fn flush_snapshot_for_dispose(self: &Arc<Self>) {
-        let slot = {
+        // One acquisition: the slot is only ever removed by its owner, so
+        // "created it" and "still owns it" are the same fact — reading them
+        // under two locks would leave a window where a joiner waits on a
+        // slot that is already gone.
+        let (slot, owns) = {
             let mut memo = lock(&self.flush_memo);
-            if let Some(existing) = memo.as_ref() {
-                existing.clone()
-            } else {
-                let slot = MemoSlot::new();
-                *memo = Some(slot.clone());
-                slot
+            match memo.as_ref() {
+                Some(existing) => (existing.clone(), false),
+                None => {
+                    let slot = MemoSlot::new();
+                    *memo = Some(slot.clone());
+                    (slot, true)
+                }
             }
-        };
-        let owns = {
-            let memo = lock(&self.flush_memo);
-            matches!(memo.as_ref(), Some(current) if Arc::ptr_eq(current, &slot))
         };
         if owns {
             self.run_snapshot_flush_for_dispose().await;

@@ -119,7 +119,6 @@ impl DeferredStdinRead {
 /// (TS `readPipedStdin`): start the background reader, then collect it.
 /// The one-shot form of [`spawn_piped_stdin`] + [`DeferredStdinRead::finish`].
 #[cfg(test)]
-#[allow(dead_code)] // the unit seam keeps the one-shot form exercised
 #[must_use]
 pub fn read_piped_stdin(idle_timeout_ms: u64) -> Option<String> {
     spawn_piped_stdin(idle_timeout_ms)

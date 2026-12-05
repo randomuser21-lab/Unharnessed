@@ -5,8 +5,8 @@
 // targets - the narrowing sits at OS/protocol boundaries where the values
 // are bounded (pid syscalls, epoch/elapsed milliseconds, calendar math,
 // guarded parses), and checked conversions would add panic paths where
-// silent wrap was deliberate (the per-site triage found NO genuinely
-// suspect family in this crate - the lane dossier records the read).
+// silent wrap was deliberate. `too_many_lines`/`large_futures` belong to
+// the same ruling: the length signal is traded for the linear-fns shape.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -24,9 +24,12 @@
 //! manager, session manager, settings.
 //!
 //! Public API (crate facade): the tool-definition contract for the
-//! model-facing surface. All subsystem internals are `pub(crate)`;
-//! `SessionEngine` (message in -> events out) is the future facade per the
-//! crate README. This lane ports the tools subsystem; its only public
+//! model-facing surface, plus the subsystem modules (`auth`, `mcp`,
+//! `platform`, `prompts`, `session`, `settings`, `autonomous`, ...) which
+//! are public facades in their own right - their items are consumed by the
+//! CLI/daemon layers, not only inside this crate. `SessionEngine`
+//! (message in -> events out) is the future single facade per the crate
+//! README. The tools subsystem itself stays `pub(crate)`; its only public
 //! surface is what other layers legitimately consume: the tool definitions
 //! (name, schema, executor) and the pluggable operation seams.
 

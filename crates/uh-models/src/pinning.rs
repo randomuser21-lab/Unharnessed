@@ -4,8 +4,7 @@
 //! `provider-model-catalog.ts`: every remote model must match a compiled
 //! `(provider, api, baseUrl)` tuple. Non-matching entries drop silently;
 //! request headers come from the compiled transport templates
-//! (`template?.headers ?? transport.headers`), never from catalog data;
-//! prime-inference entries are skipped (that domain is fetched live).
+//! (`template?.headers ?? transport.headers`), never from catalog data.
 
 use std::collections::HashMap;
 
@@ -13,36 +12,47 @@ use crate::schema::{parse_model_catalog, InvalidEntries};
 use crate::Model;
 
 /// The compiled `(provider, api, baseUrl)` template tables for pinning.
+///
+/// The templates are stored once; both lookup tables hold indices into that
+/// one `Vec`, so a model (and its `compat` map) exists once per template.
 #[derive(Clone, Default)]
 pub struct PinnedTemplates {
-    /// `(provider, api, baseUrl)` -> transport template.
-    transports: HashMap<(String, String, String), Model>,
-    /// `(provider, id)` -> exact model template.
-    exact: HashMap<(String, String), Model>,
+    /// The indexed templates.
+    models: Vec<Model>,
+    /// `(provider, api, baseUrl)` -> index into [`Self::models`].
+    transports: HashMap<(String, String, String), usize>,
+    /// `(provider, id)` -> index into [`Self::models`].
+    exact: HashMap<(String, String), usize>,
 }
 
 impl PinnedTemplates {
     /// Index the compiled catalog (production use).
     #[must_use]
     pub fn from_compiled() -> Self {
-        Self::from_models(crate::transports::compiled_models().iter().cloned())
+        Self::from_models(
+            crate::transports::compiled_models()
+                .iter()
+                .map(|model| (*model).clone()),
+        )
     }
 
     /// Index an arbitrary template list (tests).
     pub fn from_models<I: IntoIterator<Item = Model>>(models: I) -> Self {
         let mut pinned = PinnedTemplates::default();
         for model in models {
+            let index = pinned.models.len();
             pinned
                 .exact
-                .insert((model.provider.clone(), model.id.clone()), model.clone());
+                .insert((model.provider.clone(), model.id.clone()), index);
             pinned.transports.insert(
                 (
                     model.provider.clone(),
                     model.api.clone(),
                     model.base_url.clone(),
                 ),
-                model,
+                index,
             );
+            pinned.models.push(model);
         }
         pinned
     }
@@ -78,23 +88,18 @@ pub fn pin_catalog_models(
 ) -> Result<Vec<Model>, String> {
     let mut models = Vec::with_capacity(catalog_models.len());
     for model in catalog_models {
-        let key = (
-            model.provider.clone(),
-            model.api.clone(),
-            model.base_url.clone(),
-        );
-        let Some(transport) = templates.transports.get(&key) else {
+        let provider = model.provider.clone();
+        let key = (provider.clone(), model.api.clone(), model.base_url.clone());
+        let Some(&transport) = templates.transports.get(&key) else {
             // Non-matching tuples drop silently: the catalog can never
             // introduce a transport.
             continue;
         };
-        let exact = templates
-            .exact
-            .get(&(model.provider.clone(), model.id.clone()));
+        let exact = templates.exact.get(&(provider, model.id.clone())).copied();
         let mut pinned = model;
         pinned.headers = exact
-            .and_then(|template| template.headers.clone())
-            .or_else(|| transport.headers.clone());
+            .and_then(|index| templates.models[index].headers.clone())
+            .or_else(|| templates.models[transport].headers.clone());
         models.push(pinned);
     }
     if models.is_empty() {

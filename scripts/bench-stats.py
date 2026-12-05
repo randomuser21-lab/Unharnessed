@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Summarize one worker agent directory for benchmarking.
 
+Manual tool: no other script or CI job calls it. Run it by hand on a worker
+agent directory to read its benchmark numbers.
+
 Reads the two JSONL logs a worker agent writes:
 
   - tool-usage.jsonl  (one line per executed tool call; see
@@ -92,8 +95,6 @@ def percentile(sorted_values, pct):
     n = len(sorted_values)
     if n == 0:
         return 0.0
-    if n == 1:
-        return float(sorted_values[0])
     rank = math.ceil(pct / 100.0 * n)
     rank = max(1, min(rank, n))
     return float(sorted_values[rank - 1])

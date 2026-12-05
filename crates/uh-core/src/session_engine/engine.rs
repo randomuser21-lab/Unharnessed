@@ -426,7 +426,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         )),
     );
 
-
     // The TS prewarm (agent-session.ts `_buildRuntime`, behind
     // `createDefaultRuntimeFactory`'s `prewarmIpythonKernel: true`): the
     // session boots its kernel in the background once the tool registry

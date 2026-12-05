@@ -16,8 +16,6 @@ Wire and domain types + serde only:
   its pure parse/suggestion helpers.
 - `skill_blocks`: the `<skill ...>` block parse shared by expansion and
   admission.
-- `themes`: the bundled theme files (`unharnessed`/`dark`/`light`) as pure data,
-  read by the terminal renderer.
 - `usage`, `memory_release`: small shared data helpers.
 - `platform`: process identity and home-dir helpers (`platform::dirs::home_dir`:
   `HOME`, then `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` on Windows), and the
@@ -33,9 +31,11 @@ owning crate.
 ## Public API
 
 Everything in this crate is deliberately `pub`: it is the cross-crate contract.
-Unknown fields survive round-trips via catch-all maps so schema revisions stay
-compatible.
+Entry and message types carry a catch-all map, so unknown fields at that level
+survive round-trips and schema revisions stay compatible; nested payload structs
+(`Tool`, `Model`, `Usage`, ...) do not, and drop fields they do not model.
 
 ## Depends on
 
-serde, serde_json, thiserror, anyhow, libc (memory release). No workspace crates.
+serde, serde_json, anyhow, libc (memory release), strsim (slash-command
+suggestions). No workspace crates.

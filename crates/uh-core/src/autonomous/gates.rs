@@ -2,6 +2,7 @@
 //! with workspace snapshots that suppress re-running a failing gate over an
 //! unchanged workspace (the retry valve).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
@@ -406,10 +407,20 @@ fn hash_untracked_path(path: &Path) -> String {
                 .map_or(0, |duration| duration.as_millis())
         );
     }
-    match std::fs::read(path) {
-        Ok(bytes) => {
+    match std::fs::File::open(path) {
+        Ok(mut file) => {
+            // Stream the file through the hasher: an untracked path can be
+            // large and only its digest is kept.
             let mut hasher = Sha256::new();
-            hasher.update(&bytes);
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) => return format!("error:{error}"),
+                };
+                hasher.update(&buffer[..read]);
+            }
             format!("file:{:x}", hasher.finalize())
         }
         Err(error) => format!("error:{error}"),
@@ -582,8 +593,7 @@ mod tests {
         // place that decides whether autonomous mode applies); here the turn
         // is active and settled, so no gates means missing terminal evidence.
         let mut state = create_autonomous_runtime_state(Some(&config(true)), None);
-        let decision =
-            should_autonomously_continue(&mut state, &ok_gates()).await;
+        let decision = should_autonomously_continue(&mut state, &ok_gates()).await;
         assert!(decision.should_continue);
         assert_eq!(
             decision.reason,
@@ -606,9 +616,7 @@ mod tests {
             None,
         );
         // Failing gate -> continue with gate_failed.
-        let failed =
-            should_autonomously_continue(&mut state, &failing_gates())
-                .await;
+        let failed = should_autonomously_continue(&mut state, &failing_gates()).await;
         assert!(failed.should_continue);
         assert_eq!(failed.reason, AutonomousDecisionReason::GateFailed);
         let failure = state.last_gate_failure.clone().unwrap();
@@ -617,21 +625,16 @@ mod tests {
         assert_eq!(failure.exit_text, "exited with code 1");
         assert_eq!(failure.output, "boom");
         // Passing gate -> stop with not_needed.
-        let passed =
-            should_autonomously_continue(&mut state, &ok_gates()).await;
+        let passed = should_autonomously_continue(&mut state, &ok_gates()).await;
         assert!(!passed.should_continue);
         assert_eq!(passed.reason, AutonomousDecisionReason::NotNeeded);
         // The pass reset the retry counter, so this failure starts a fresh
         // retry window.
-        let failed_again =
-            should_autonomously_continue(&mut state, &failing_gates())
-                .await;
+        let failed_again = should_autonomously_continue(&mut state, &failing_gates()).await;
         assert!(failed_again.should_continue);
         assert_eq!(failed_again.reason, AutonomousDecisionReason::GateFailed);
         // Without a pass in between, the next failure exhausts the window.
-        let exhausted =
-            should_autonomously_continue(&mut state, &failing_gates())
-                .await;
+        let exhausted = should_autonomously_continue(&mut state, &failing_gates()).await;
         assert!(!exhausted.should_continue);
         assert_eq!(exhausted.reason, AutonomousDecisionReason::LimitReached);
     }
@@ -653,8 +656,7 @@ mod tests {
         // Same snapshot on every consult: the first failure records it, the
         // next consult must not re-run the gate.
         let runner = failing_gates();
-        let failed =
-            should_autonomously_continue(&mut state, &runner).await;
+        let failed = should_autonomously_continue(&mut state, &runner).await;
         assert!(failed.should_continue);
         assert_eq!(state.last_gate_failure.as_ref().unwrap().attempt, 1);
         let mut runner = failing_gates();
@@ -671,8 +673,7 @@ mod tests {
             .output
             .starts_with("The autonomous gate was not rerun"));
         // Past the retry window the held failure exhausts the run.
-        let exhausted =
-            should_autonomously_continue(&mut state, &runner).await;
+        let exhausted = should_autonomously_continue(&mut state, &runner).await;
         assert!(!exhausted.should_continue);
         assert_eq!(exhausted.reason, AutonomousDecisionReason::LimitReached);
     }

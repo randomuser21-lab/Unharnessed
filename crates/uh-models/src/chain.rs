@@ -32,7 +32,6 @@
 //! registry that owns models.json merges custom models over this list, and
 //! a refresh here can never clobber user config.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -102,7 +101,12 @@ impl ModelCatalog {
         model_catalog_url: &str,
     ) -> Self {
         let templates = PinnedTemplates::from_compiled();
-        let compiled = Arc::new(transports::compiled_models().to_vec());
+        let compiled = Arc::new(
+            transports::compiled_models()
+                .iter()
+                .map(|model| (*model).clone())
+                .collect::<Vec<_>>(),
+        );
         let pin_templates = templates.clone();
         let parse: crate::cache::CatalogParse<Vec<Model>> =
             Arc::new(move |payload, _scope| parse_provider_model_catalog(payload, &pin_templates));
@@ -158,7 +162,7 @@ impl ModelCatalog {
     /// [`ModelCatalog::refresh_openrouter`], which callers run only while
     /// signed in to `OpenRouter`.
     #[must_use]
-    pub fn openrouter_overlay_enabled(&self) -> bool {
+    pub(crate) fn openrouter_overlay_enabled(&self) -> bool {
         self.openrouter_enabled.load(Ordering::SeqCst)
     }
 
@@ -180,29 +184,22 @@ impl ModelCatalog {
     /// overlay actually applies, reusing the base allocation when it is
     /// uniquely held.
     pub fn resolve(&self) -> Arc<Vec<Model>> {
-        let base: Arc<Vec<Model>> = match self.provider_cache.get(PUBLIC_SCOPE) {
+        let base: Arc<Vec<Model>> = match self.provider_cache.get_shared(PUBLIC_SCOPE) {
             Some(remote) => {
                 // Step 1: validated last-good cache + the compiled offline
                 // catalog entries it does not already list: every compiled
                 // tuple is in the real payload, so adding them
                 // unconditionally shows those models twice in the picker.
                 // The cached copy stays authoritative (pinned headers/cost).
-                let mut models = remote;
-                let additions: Vec<Model> = {
-                    let listed: HashSet<(&str, &str)> = models
-                        .iter()
-                        .map(|model| (model.provider.as_str(), model.id.as_str()))
-                        .collect();
-                    transports::compiled_models()
-                        .iter()
-                        .filter(|model| {
-                            !listed.contains(&(model.provider.as_str(), model.id.as_str()))
-                        })
-                        .cloned()
-                        .collect()
-                };
-                models.extend(additions);
-                Arc::new(models)
+                let missing = transports::missing_compiled_models(&remote);
+                if missing.is_empty() {
+                    // The common path: the cached list is served as-is.
+                    remote
+                } else {
+                    let mut models = Arc::try_unwrap(remote).unwrap_or_else(|arc| (*arc).clone());
+                    models.extend(missing.into_iter().map(|model| (*model).clone()));
+                    Arc::new(models)
+                }
             }
             // Step 2: packaged bundled snapshot (damaged assets are None).
             None => match self
@@ -265,14 +262,9 @@ impl ModelCatalog {
     /// caller skips that refresh, so `resolve` serves base models only.
     pub async fn refresh(&self, force: bool) -> Option<Vec<Model>> {
         self.set_openrouter_enabled(false);
-        let provider = self.provider_cache.refresh(
-            PUBLIC_SCOPE,
-            RefreshOptions {
-                force,
-                headers: Vec::new(),
-                is_current: None,
-            },
-        );
+        let provider = self
+            .provider_cache
+            .refresh(PUBLIC_SCOPE, RefreshOptions { force });
         // The additions ride every catalog refresh, on the same gating.
         let additions = async {
             if let Some(additions) = &self.additions {

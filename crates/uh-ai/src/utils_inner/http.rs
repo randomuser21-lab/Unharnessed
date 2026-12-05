@@ -11,8 +11,7 @@ use std::sync::OnceLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::utils::stream_failure::{
-    ConnectionErrorKind, ConnectionErrorProfile, ProviderConnectionError, ProviderError,
-    ProviderHttpError,
+    ConnectionErrorKind, ProviderConnectionError, ProviderError, ProviderHttpError,
 };
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -156,10 +155,6 @@ pub struct RequestOptions {
     pub body: Option<String>,
     pub signal: Option<CancellationToken>,
     pub timeout_ms: Option<u64>,
-    /// The provider family's connection-error shape (fixed texts, names,
-    /// and error codes the TS binary surfaces per SDK); the openai/anthropic
-    /// `Sdk` default covers the Stainless-generated SDK family.
-    pub connection: ConnectionErrorProfile,
 }
 
 /// Issue a request and return the response with a streaming body. No retries:
@@ -198,7 +193,6 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
                 Err(_) => {
                     return Err(ProviderError::Connection(ProviderConnectionError {
                         kind: ConnectionErrorKind::Timeout,
-                        profile: request.connection.clone(),
                         cause: format!("request exceeded the {timeout_ms}ms timeout"),
                     }))
                 }
@@ -210,9 +204,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     // The TS SDKs surface request-send failures as their fixed connection
     // error texts: the openai/anthropic SDK family throws
     // `APIConnectionError` ("Connection error.") / `APIConnectionTimeoutError`
-    // ("Request timed out.") for every fetch failure; providers whose SDK
-    // appends the raw cause (mistral) or surfaces undici's raw text (codex,
-    // bedrock, google: "fetch failed") rewrite it at their catch site.
+    // ("Request timed out.") for every fetch failure.
     let response = response.map_err(|error| {
         let kind = if error.is_timeout() {
             ConnectionErrorKind::Timeout
@@ -220,13 +212,11 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
             ConnectionErrorKind::Connect
         } else {
             // The peer closed or reset after the connection was established
-            // but before the response arrived (only distinguishable from
-            // refused connects on the AWS handler surfaces).
+            // but before the response arrived.
             ConnectionErrorKind::Reset
         };
         ProviderError::Connection(ProviderConnectionError {
             kind,
-            profile: request.connection.clone(),
             cause: error.to_string(),
         })
     })?;

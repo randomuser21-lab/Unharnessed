@@ -14,7 +14,7 @@
 //! - remote refresh parses with skip-invalid semantics: bad entries drop,
 //!   the rest of the refresh survives.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use serde::Deserialize;
 
@@ -105,7 +105,7 @@ pub fn parse_model_catalog(
         return Err("Invalid model catalog model count".into());
     }
     let mut parsed: Vec<Model> = Vec::with_capacity(models.len());
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     for candidate in models {
         let model = match parse_entry(candidate) {
             Ok(model) => model,

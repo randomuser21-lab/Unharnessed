@@ -733,11 +733,17 @@ pub fn get_model(provider: &str, model_id: &str) -> Option<&'static Model> {
     catalog().get(provider)?.get(model_id)
 }
 
-/// All providers in the catalog (`getProviders` in the TS).
+#[must_use]
 pub fn get_providers() -> Vec<&'static str> {
-    let mut providers: Vec<&'static str> = catalog().keys().map(String::as_str).collect();
-    providers.sort_unstable();
-    providers
+    fn sorted() -> &'static Vec<&'static str> {
+        static PROVIDERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+            let mut providers: Vec<&'static str> = catalog().keys().map(String::as_str).collect();
+            providers.sort_unstable();
+            providers
+        });
+        &PROVIDERS
+    }
+    sorted().clone()
 }
 
 /// All models for one provider, id-sorted (`getModels` in the TS).

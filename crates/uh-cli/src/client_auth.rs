@@ -92,9 +92,7 @@ pub async fn run_mcp_auth_command(
         (Some("paste"), _, false) => {
             "Usage: /mcp paste <name> (a requires-setup token service)".to_string()
         }
-        (Some("logout"), _, false) => {
-            "Usage: /mcp logout <name>".to_string()
-        }
+        (Some("logout"), _, false) => "Usage: /mcp logout <name>".to_string(),
         _ => "Usage: /mcp login <name> | /mcp paste <name> | /mcp logout <name>".to_string(),
     }
 }

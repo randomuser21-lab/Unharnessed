@@ -172,7 +172,9 @@ fn iso8601_now() -> String {
 /// The `pid` field of a record is unwrapped, but only after the validity
 /// filter guarantees it is a positive integer, so the unwraps are
 /// unreachable.
-pub(crate) fn read_active_orphan_processes(path: &Path) -> anyhow::Result<Vec<ActiveOrphanProcess>> {
+pub(crate) fn read_active_orphan_processes(
+    path: &Path,
+) -> anyhow::Result<Vec<ActiveOrphanProcess>> {
     let owner_pid = i64::from(std::process::id());
     let contents = match std::fs::read_to_string(path) {
         Ok(c) => c,

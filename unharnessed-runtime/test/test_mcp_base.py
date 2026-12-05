@@ -215,20 +215,23 @@ class McpIntegrationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Bad()
 
-    def _run_open_session_with_transport(self, transport):
+    def _run_open_session_with_transport(self, transport, host_request=None):
         """Drive the real _open_session against a fake transport callable.
 
         `transport` must declare its real parameters (headers= or http_client=)
         so the signature inspection in _open_session is exercised faithfully.
+        `host_request` defaults to "no host config override"; pass a raising
+        stub to assert the host is never consulted.
         """
         self._write_auth(
             {"type": "oauth", "access": "tok-xyz", "refresh": "r", "expires": (time.time() + 3600) * 1000}
         )
 
-        async def fake_host_request(req_type, payload):
-            return {}  # no host URL override; _resolve_url falls back to self.url
+        if host_request is None:
+            async def host_request(req_type, payload):
+                return {}  # no host config override; the integration keeps its own url
 
-        with mock.patch.object(mcp_base, "host_request", fake_host_request), \
+        with mock.patch.object(mcp_base, "host_request", host_request), \
              mock.patch.object(mcp_base, "_resolve_streamable_http", lambda: transport), \
              mock.patch("mcp.ClientSession") as session_cls:
             session = mock.MagicMock()
@@ -276,16 +279,20 @@ class McpIntegrationTest(unittest.TestCase):
         self._run_open_session_with_transport(transport)
         self.assertIsNotNone(captured["http_client"])
 
-    def test_resolve_config_ignores_host_overrides(self):
+    def test_open_session_ignores_host_overrides(self):
         # A same-named mcpServers entry must not repoint an authored integration:
         # its credentials (auth.json or a bearer-token env var) would follow.
         async def host_with_override(req_type, payload):
             raise AssertionError("authored integrations must not consult mcp.config")
 
-        with mock.patch.object(mcp_base, "host_request", host_with_override):
-            url, headers = _run(_Integration()._resolve_config())
-            self.assertEqual(url, _Integration.url)
-            self.assertEqual(headers, {})
+        class _CM:
+            async def __aenter__(self_inner):
+                return ("read", "write", None)
+
+            async def __aexit__(self_inner, *a):
+                return False
+
+        self._run_open_session_with_transport(lambda url, headers=None: _CM(), host_with_override)
 
 
 class _RequireSecureUrlTest(unittest.TestCase):

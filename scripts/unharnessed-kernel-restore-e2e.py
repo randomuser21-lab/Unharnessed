@@ -9,7 +9,7 @@ usage: scripts/unharnessed-kernel-restore-e2e.py <out-dir>
 Writes <out-dir>/<case>-first.out and <case>-resumed.out: the command run,
 then every ACP frame with the seconds since start. The kernel venv lives in
 <out-dir> (UNHARNESSED_BIN picks the binary, default
-target/release/unharnessed). Exits non-zero when a check fails.
+target/debug/unharnessed). Exits non-zero when a check fails.
 """
 import json
 import os
@@ -21,7 +21,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/release/unharnessed"))
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 # A throwaway HOME and agent dir: no credentials, so the faux provider is
 # the only model the session can reach. The uv cache stays the real one.
@@ -49,14 +50,15 @@ class Agent:
         args = [BIN, "--mode", "acp", "--session-dir", str(work / "sessions")]
         if resume:
             args += ["--resume", str(resume)]
+        self.err = open(OUT / f"{name}.err", "w")
         self.child = subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, text=True,
+                                      stderr=self.err, text=True,
                                       env=dict(ENV, UNHARNESSED_FAUX_SCRIPT=script))
         self.start = time.time()
         self.frames, self.inbox, self.answers = [], queue.Queue(), {}
         self.ids = iter(range(1, 1000))
         self.out = open(OUT / f"{name}.out", "w")
-        self.out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' {' '.join(args[:1] + ['--mode', 'acp'] + args[3:])}\n")
+        self.out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' {' '.join(args)}\n")
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -112,8 +114,11 @@ class Agent:
     def close(self, session):
         self.wait(self.send("session/close", {"sessionId": session}))
         self.child.stdin.close()
-        self.child.wait(timeout=60)
+        code = self.child.wait(timeout=60)
         self.out.close()
+        self.err.close()
+        if code:
+            print(f"# {self.out.name}: exit {code}\n{Path(self.err.name).read_text()}", flush=True)
 
 
 def first(case, cell):

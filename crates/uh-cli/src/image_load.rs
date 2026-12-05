@@ -41,27 +41,6 @@ pub fn detect_supported_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static s
     None
 }
 
-/// Detect the supported image mime type of a file, reading only the sniff
-/// prefix. `Ok(None)` for a non-image or empty file (TS
-/// `detectSupportedImageMimeTypeFromFile`).
-///
-/// # Errors
-///
-/// Returns `Err` when the file cannot be opened or its sniff prefix
-/// cannot be read (an i/o error, e.g. a missing file or missing
-/// permission).
-pub fn detect_supported_image_mime_from_path(path: &Path) -> std::io::Result<Option<&'static str>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut buffer = vec![0u8; SNIFF_BYTES];
-    let read = file.read(&mut buffer)?;
-    buffer.truncate(read);
-    if buffer.is_empty() {
-        return Ok(None);
-    }
-    Ok(detect_supported_image_mime_from_bytes(&buffer))
-}
-
 /// Load an image file as an attachment payload. `Ok(None)` when the file
 /// is empty or not a supported image (TS `processFileArguments`' image
 /// branch treats those as plain text instead; the caller decides).
@@ -71,15 +50,19 @@ pub fn detect_supported_image_mime_from_path(path: &Path) -> std::io::Result<Opt
 /// Returns `Err` when the file cannot be opened, its prefix read, or its
 /// full bytes re-read (an i/o error).
 pub fn load_image_from_path(path: &Path) -> std::io::Result<Option<LoadedImage>> {
-    let Some(mime_type) = detect_supported_image_mime_from_path(path)? else {
+    use std::io::Read;
+    // One open: the sniff prefix is read once, and an image's payload is the
+    // rest of the same handle (the non-image path never reads the whole file).
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; SNIFF_BYTES];
+    let read = file.read(&mut buffer)?;
+    buffer.truncate(read);
+    let Some(mime_type) = detect_supported_image_mime_from_bytes(&buffer) else {
         return Ok(None);
     };
-    let bytes = std::fs::read(path)?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
+    file.read_to_end(&mut buffer)?;
     Ok(Some(LoadedImage {
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        data: base64::engine::general_purpose::STANDARD.encode(buffer),
         mime_type: mime_type.to_string(),
     }))
 }
@@ -129,14 +112,16 @@ mod tests {
     fn sniff_ignores_extensions_and_reads_only_the_prefix() {
         let png = temp_image("notes.png", b"this is not an image at all");
         assert_eq!(
-            detect_supported_image_mime_from_path(&png).unwrap(),
+            load_image_from_path(&png).unwrap(),
             None,
             "content, not the name, decides"
         );
         let jpeg = temp_image("photo.txt", &[0xff, 0xd8, 0xff, 0xe0, 0, 0]);
         assert_eq!(
-            detect_supported_image_mime_from_path(&jpeg).unwrap(),
-            Some("image/jpeg")
+            load_image_from_path(&jpeg)
+                .unwrap()
+                .map(|image| image.mime_type),
+            Some("image/jpeg".to_string())
         );
     }
 
@@ -157,6 +142,6 @@ mod tests {
 
     #[test]
     fn missing_file_is_an_error_not_none() {
-        assert!(detect_supported_image_mime_from_path(Path::new("/nonexistent/x.png")).is_err());
+        assert!(load_image_from_path(Path::new("/nonexistent/x.png")).is_err());
     }
 }

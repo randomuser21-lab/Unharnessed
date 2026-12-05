@@ -15,18 +15,18 @@ use crate::draft::Draft;
 use crate::line::Line;
 use crate::mention::without_links;
 use crate::motion::spinner;
-use crate::text::{clean, fit, glyphs, width, Glyph, Ink};
+use crate::text::{clean, fit, glyphs, one_line, width, Glyph, Ink};
 use crate::theme::{DANGER, INK, RAISED};
 use crate::view::{Screen, Ui};
 
 /// Deletes a saved conversation.
-pub const DELETE: &str = "_unharnessed/sessions/delete";
+pub(crate) const DELETE: &str = "_unharnessed/sessions/delete";
 /// From this many conversations on, a field filters them.
 const SEARCH_FROM: usize = 8;
 
 /// One saved conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Saved {
+pub(crate) struct Saved {
     pub id: String,
     /// The start of its first message.
     pub title: Option<String>,
@@ -40,15 +40,14 @@ pub struct Saved {
 
 /// The conversations a `session/list` answered, in its order.
 #[must_use]
-pub fn listed(result: &Value) -> Vec<Saved> {
+pub(crate) fn listed(result: &Value) -> Vec<Saved> {
     let rows = result.get("sessions").and_then(Value::as_array);
     (rows.into_iter().flatten())
         .filter_map(|row| {
             let said = |key: &str| row.get(key).and_then(Value::as_str);
             // As it was written, on one line: the links of its mentions are the agent's.
             let title = said("title")
-                .map(|title| clean(without_links(title)))
-                .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+                .map(|title| clean(&one_line(without_links(title))))
                 .filter(|title| !title.is_empty());
             Some(Saved {
                 id: said("sessionId")?.to_string(),
@@ -99,7 +98,7 @@ fn seconds(moment: &str) -> Option<i64> {
 /// How long ago something `seconds` old happened, in words: no clock of
 /// the user's is needed to read it.
 #[must_use]
-pub fn ago(seconds: i64) -> String {
+pub(crate) fn ago(seconds: i64) -> String {
     let (minutes, hours, days) = (seconds / 60, seconds / 3_600, seconds / 86_400);
     match () {
         () if minutes < 1 => "just now".to_string(),
@@ -115,7 +114,7 @@ pub fn ago(seconds: i64) -> String {
 
 /// The conversations' screen as the user left it.
 #[derive(Clone, Default)]
-pub struct History {
+pub(crate) struct History {
     /// What the rows are filtered by.
     pub query: Draft,
     /// The row the arrows chose, by its id.
@@ -130,7 +129,7 @@ pub struct History {
 impl History {
     /// The conversations whose title holds what is typed.
     #[must_use]
-    pub fn shown<'a>(&self, saved: &'a [Saved]) -> Vec<&'a Saved> {
+    pub(crate) fn shown<'a>(&self, saved: &'a [Saved]) -> Vec<&'a Saved> {
         let words = self.query.text().trim().to_lowercase();
         (saved.iter())
             .filter(|chat| words.is_empty() || title(chat).to_lowercase().contains(&words))
@@ -140,7 +139,7 @@ impl History {
     /// The row Enter opens: the one the arrows chose, while it shows; else
     /// the first that is not open already.
     #[must_use]
-    pub fn on<'a>(&self, saved: &'a [Saved]) -> Option<&'a Saved> {
+    pub(crate) fn on<'a>(&self, saved: &'a [Saved]) -> Option<&'a Saved> {
         let shown = self.shown(saved);
         let chosen = |chat: &&&Saved| Some(&chat.id) == self.chosen.as_ref();
         (shown.iter().find(chosen))
@@ -150,13 +149,17 @@ impl History {
     }
 
     /// The arrows: the chosen row moves `by` rows through those shown.
-    pub fn step(&mut self, by: isize, saved: &[Saved]) {
+    pub(crate) fn step(&mut self, by: isize, saved: &[Saved]) {
         let shown = self.shown(saved);
         let on = self.on(saved).map(|chat| &chat.id);
         let at = shown.iter().position(|chat| Some(&chat.id) == on);
-        let next = at.map_or(0, |at| {
-            (at.saturating_add_signed(by)).min(shown.len().saturating_sub(1))
-        });
+        let next = match at {
+            Some(at) => at
+                .saturating_add_signed(by)
+                .min(shown.len().saturating_sub(1)),
+            None if by > 0 => 0,
+            None => shown.len().saturating_sub(1),
+        };
         self.chosen = shown.get(next).map(|chat| chat.id.clone());
         self.asking = None;
         self.reveal.set(true);
@@ -164,21 +167,21 @@ impl History {
 
     /// The filter changed: the rows did, none of them is chosen, and they
     /// show from the first.
-    pub fn searched(&mut self) {
+    pub(crate) fn searched(&mut self) {
         self.top.set(0);
         self.chosen = None;
         self.asking = None;
     }
 
     /// The row `id` asks once more before it is deleted.
-    pub fn ask(&mut self, id: &str) {
+    pub(crate) fn ask(&mut self, id: &str) {
         self.chosen = Some(id.to_string());
         self.asking = Some(id.to_string());
         self.reveal.set(true);
     }
 
     /// The screen's first row in view moves to `to`.
-    pub fn show(&mut self, to: usize) {
+    pub(crate) fn show(&mut self, to: usize) {
         self.top.set(to);
     }
 }
@@ -217,11 +220,13 @@ fn row(chat: &Saved, history: &History, ui: &Ui, lit: bool, inner: usize) -> Row
     } else {
         Vec::new()
     };
-    let right = match (delete.is_empty(), when.is_empty() || asking) {
+    let empty = delete.is_empty();
+    let wide = width(&delete);
+    let right = match (empty, when.is_empty() || asking) {
         (true, _) => when,
-        (false, true) => delete.clone(),
+        (false, true) => delete,
         (false, false) => {
-            let mut right = delete.clone();
+            let mut right = delete;
             right.extend(glyphs("   ", Ink::faint(), 0));
             right.extend(when);
             right
@@ -246,10 +251,10 @@ fn row(chat: &Saved, history: &History, ui: &Ui, lit: bool, inner: usize) -> Row
         line = line.on(RAISED, 0, inner);
     }
     let open = Spot::Chat(chat.id.clone());
-    if delete.is_empty() {
+    if empty {
         return Row::of(line).on(0, inner, open);
     }
-    let to = at + width(&delete) + 1;
+    let to = at + wide + 1;
     Row::of(line)
         .on(0, at.saturating_sub(1), open.clone())
         .on(at.saturating_sub(1), to, forget)
@@ -258,7 +263,13 @@ fn row(chat: &Saved, history: &History, ui: &Ui, lit: bool, inner: usize) -> Row
 
 /// Draws the conversations' screen under the wordmark: its title, a click
 /// on which leaves it, the filter once they are many, then a row each.
-pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, history: &History, now: f64) -> Screen {
+pub(crate) fn draw(
+    canvas: &mut Canvas,
+    chat: &Chat,
+    ui: &Ui,
+    history: &History,
+    now: f64,
+) -> Screen {
     let inner = usize::from(connect::column(canvas));
     let mut rows = Vec::new();
     let mut seen = None;

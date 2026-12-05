@@ -39,6 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
@@ -803,12 +804,7 @@ def scenario_mcp_list_memo():
     row = next((server for server in servers if server.get("id") == "local"), None)
     check("mcp list: the next list carries the server the settings added",
           row is not None and row.get("source") == "user", servers)
-    code = agent.close()
-    # This build panics in its tokio shutdown ("JoinHandle polled after
-    # completion") on every exit; the scenario's own checks are above, so a
-    # non-zero code is only reported, never a failure of its own. Drop this
-    # once the shutdown is fixed.
-    print(f"# mcp list: the agent exit code is {code}")
+    check("mcp list: the agent exits cleanly", agent.close() == 0)
 
 
 for scenario in (scenario_turn, scenario_thinking, scenario_openrouter_thinking, scenario_cancel, scenario_wake, scenario_commands,

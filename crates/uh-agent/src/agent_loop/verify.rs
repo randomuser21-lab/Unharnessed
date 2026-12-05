@@ -12,6 +12,7 @@
 //! compact `PASS`/`FAIL` line. A per-instance call budget caps repeated calls
 //! so a model cannot spin on verification forever within a run.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use crate::abort::AbortSignal;
 use crate::types::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 
 /// Registry name of the tool.
-pub const VERIFY_TOOL_NAME: &str = "verify";
+const VERIFY_TOOL_NAME: &str = "verify";
 
 /// Default cap on how many times the tool actually runs per instance (per run).
 const DEFAULT_CALL_BUDGET: usize = 3;
@@ -105,12 +106,12 @@ fn render_summary(steps: &[StepResult], remaining: usize) -> String {
         .map(|step| step.name)
         .collect::<Vec<_>>()
         .join(", ");
-    let mut out = format!("verify: FAIL \u{2014} {} failed ({budget})", names);
+    let mut out = format!("verify: FAIL \u{2014} {names} failed ({budget})");
     for step in failed {
         if step.tail.is_empty() {
             continue;
         }
-        out.push_str(&format!("\n--- {} (tail) ---\n{}", step.name, step.tail));
+        let _ = write!(out, "\n--- {} (tail) ---\n{}", step.name, step.tail);
     }
     out
 }
@@ -186,7 +187,7 @@ impl AgentTool for VerifyTool {
         VERIFY_TOOL_NAME
     }
 
-    fn description(&self) -> &str {
+    fn description(&self) -> &'static str {
         "Run the project's type-check and tests, then return a compact PASS/FAIL. \
          Use this to verify a change before reporting done. Optional args: \
          `crate` (scope to one package, e.g. \"uh-agent\") and `scope` \
@@ -298,12 +299,6 @@ fn default_parameters() -> serde_json::Value {
     })
 }
 
-/// Construct the default `verify` tool for the registry.
-#[must_use]
-pub fn verify_tool() -> Arc<dyn AgentTool> {
-    Arc::new(VerifyTool::new())
-}
-
 /// Construct a `verify` tool with an explicit budget and working directory.
 #[must_use]
 pub fn verify_tool_with_budget(max_calls: usize, directory: Option<String>) -> Arc<dyn AgentTool> {
@@ -329,13 +324,19 @@ mod tests {
     #[test]
     fn all_pass_renders_compact_ok() {
         let steps = vec![step("check", true, ""), step("test", true, "")];
-        assert_eq!(render_summary(&steps, 2), "verify: PASS \u{2014} check ok, test ok (2 calls left)");
+        assert_eq!(
+            render_summary(&steps, 2),
+            "verify: PASS \u{2014} check ok, test ok (2 calls left)"
+        );
     }
 
     #[test]
     fn singular_budget_is_singular() {
         let steps = vec![step("check", true, "")];
-        assert_eq!(render_summary(&steps, 1), "verify: PASS \u{2014} check ok (1 call left)");
+        assert_eq!(
+            render_summary(&steps, 1),
+            "verify: PASS \u{2014} check ok (1 call left)"
+        );
     }
 
     #[test]
@@ -348,7 +349,10 @@ mod tests {
 
     #[test]
     fn output_tail_keeps_only_the_last_lines() {
-        let stdout = (1..=100).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let stdout = (1..=100)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let tail = output_tail(stdout.as_bytes(), b"");
         assert!(tail.contains("line 100"));
         assert!(!tail.contains("line 1\n"));

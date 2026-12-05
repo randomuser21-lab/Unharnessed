@@ -18,8 +18,7 @@ use super::catalog_schema::{AuthStrategy, SetupStatus};
 use super::catalog_status_views::SnapshotCredentials;
 use super::catalog_views::{is_pasteable_token_service, mcp_login_eligibility};
 use super::connection_store::{
-    new_pending_record, McpConnectionRecord, McpRecordStatus as RecordStatus,
-    McpConnectionStore,
+    new_pending_record, McpConnectionRecord, McpConnectionStore, McpRecordStatus as RecordStatus,
 };
 use super::probe::{McpEndpointProbe, PROBE_ERROR_UNAUTHORIZED};
 use super::service_catalog::{
@@ -265,7 +264,9 @@ impl McpManager {
                 AuthStrategy::Oauth | AuthStrategy::Unknown
             );
             let record = records.get(&service.service_id);
-            let credential = credentials.get(&super::catalog_views::mcp_credential_key(&service.service_id));
+            let credential = credentials.get(&super::catalog_views::mcp_credential_key(
+                &service.service_id,
+            ));
             let eligibility = mcp_login_eligibility(
                 &service.service_id,
                 Some(service),
@@ -326,7 +327,9 @@ impl McpManager {
                 service.auth_strategy,
                 AuthStrategy::Oauth | AuthStrategy::Unknown
             );
-            let credential = credentials.get(&super::catalog_views::mcp_credential_key(&record.connection_id));
+            let credential = credentials.get(&super::catalog_views::mcp_credential_key(
+                &record.connection_id,
+            ));
             let eligibility = mcp_login_eligibility(
                 &record.connection_id,
                 Some(service),

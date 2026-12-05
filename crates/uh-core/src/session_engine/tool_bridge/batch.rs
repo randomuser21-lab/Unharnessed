@@ -12,8 +12,8 @@ use std::time::Instant;
 use uh_agent::abort::AbortSignal;
 use uh_agent::types::{AgentToolResult, ToolResultContent};
 
-use crate::tools::tool_definition::ExecuteFn;
 use crate::session_engine::tool_usage_log::{Entry, ToolUsageLog};
+use crate::tools::tool_definition::ExecuteFn;
 
 fn code_from_params(params: &serde_json::Value) -> String {
     match params.get("code") {
@@ -194,88 +194,53 @@ pub(super) async fn run_batch(
     calls: Vec<(String, serde_json::Value)>,
     signal: AbortSignal,
 ) -> anyhow::Result<Vec<(String, AgentToolResult)>> {
-            let total = calls.len();
-            // Calls with different execution modes cannot share one request:
-            // `background`/`wait_for` used to be dropped by the merge, so a
-            // detached call silently ran in the foreground. Group by mode and
-            // pass each group's own options to the engine.
-            let mut groups: Vec<BatchGroup> = Vec::new();
-            for (index, (id, params)) in calls.into_iter().enumerate() {
-                let mode = batch_mode(&params);
-                if let Some(group) = groups.iter_mut().find(|(candidate, _)| *candidate == mode) {
-                    group.1.push((index, id, params));
-                } else {
-                    groups.push((mode, vec![(index, id, params)]));
-                }
+    let total = calls.len();
+    // Calls with different execution modes cannot share one request:
+    // `background`/`wait_for` used to be dropped by the merge, so a
+    // detached call silently ran in the foreground. Group by mode and
+    // pass each group's own options to the engine.
+    let mut groups: Vec<BatchGroup> = Vec::new();
+    for (index, (id, params)) in calls.into_iter().enumerate() {
+        let mode = batch_mode(&params);
+        if let Some(group) = groups.iter_mut().find(|(candidate, _)| *candidate == mode) {
+            group.1.push((index, id, params));
+        } else {
+            groups.push((mode, vec![(index, id, params)]));
+        }
+    }
+    let mut results: Vec<Option<(String, AgentToolResult)>> = (0..total).map(|_| None).collect();
+    for ((background, wait_for), group) in groups {
+        let codes = group
+            .iter()
+            .map(|(_, _, params)| code_from_params(params))
+            .collect::<Vec<_>>();
+        let params = serde_json::json!({
+            "code": codes,
+            "background": background,
+            "wait_for": wait_for,
+        });
+        tracing::info!(
+            event = "tool_start",
+            tool = %tool_name,
+            session_id = %session_id,
+            request_seq,
+            model = %model,
+        );
+        let batch_started = Instant::now();
+        let abort = crate::tools::tool_definition::AbortSignal::new();
+        let settled = crate::tools::tool_definition::AbortSignal::new();
+        let _settled_guard = settled.clone().drop_guard();
+        let relay_abort = abort.clone();
+        let signal = signal.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = signal.aborted() => relay_abort.cancel(),
+                () = settled.cancelled() => {}
             }
-            let mut results: Vec<Option<(String, AgentToolResult)>> =
-                (0..total).map(|_| None).collect();
-            for ((background, wait_for), group) in groups {
-                let codes = group
-                    .iter()
-                    .map(|(_, _, params)| code_from_params(params))
-                    .collect::<Vec<_>>();
-                let params = serde_json::json!({
-                    "code": codes,
-                    "background": background,
-                    "wait_for": wait_for,
-                });
-                tracing::info!(
-                    event = "tool_start",
-                    tool = %tool_name,
-                    session_id = %session_id,
-                    request_seq,
-                    model = %model,
-                );
-                let batch_started = Instant::now();
-                let abort = crate::tools::tool_definition::AbortSignal::new();
-                let settled = crate::tools::tool_definition::AbortSignal::new();
-                let _settled_guard = settled.clone().drop_guard();
-                let relay_abort = abort.clone();
-                let signal = signal.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = signal.aborted() => relay_abort.cancel(),
-                        () = settled.cancelled() => {}
-                    }
-                });
-                let combined = match execute_fn("batch", params, Some(abort), None).await {
-                    Ok(combined) => combined,
-                    Err(error) => {
-                        tracing::info!(
-                            event = "tool_end",
-                            tool = %tool_name,
-                            session_id = %session_id,
-                            request_seq,
-                            model = %model,
-                            duration_ms = batch_started.elapsed().as_millis() as u64,
-                            ok = false,
-                        );
-                        // A merged request still stands for every call in it:
-                        // log each one as failed with its own id/params.
-                        if let Some(log) = &log {
-                            let message = format!("{error:#}");
-                            for (_, id, params) in group {
-                                // No per-cell timing survives a failed merged
-                                // request; never present the batch wall time
-                                // as if it belonged to each call.
-                                log.record(&ToolUsageLog::entry(
-                                    Entry {
-                                        tool: &tool_name,
-                                        session_id: &session_id,
-                                        tool_call_id: &id,
-                                        params: &params,
-                                        duration_ms: 0,
-                                        ok: false,
-                                        error: Some(&message),
-                                        output_excerpt: "",
-                                    },
-                                ));
-                            }
-                        }
-                        return Err(error);
-                    }
-                };
+        });
+        let combined = match execute_fn("batch", params, Some(abort), None).await {
+            Ok(combined) => combined,
+            Err(error) => {
                 tracing::info!(
                     event = "tool_end",
                     tool = %tool_name,
@@ -283,99 +248,123 @@ pub(super) async fn run_batch(
                     request_seq,
                     model = %model,
                     duration_ms = batch_started.elapsed().as_millis() as u64,
-                    ok = !combined.is_error,
+                    ok = false,
                 );
-                let text = combined
-                    .content
-                    .iter()
-                    .filter_map(crate::tools::tool_definition::ToolContentBlock::as_text)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let blocks = split_result_blocks(&text);
-                let skipped = blocks
-                    .iter()
-                    .filter(|(_, body)| body.contains("status=skipped"))
-                    .map(|(number, _)| *number)
-                    .collect::<Vec<_>>();
-                let mut acks = background_ack_lines(&text).into_iter();
-                let group_len = group.len();
-                for (local_index, (global_index, id, params)) in group.into_iter().enumerate() {
-                    let local = local_index + 1;
-                    let body = blocks
-                        .iter()
-                        .find(|(number, _)| *number == local)
-                        .map(|(_, body)| body.clone())
-                        .or_else(|| {
-                            if background && !skipped.contains(&local) {
-                                acks.next()
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            // A single foreground cell is executed directly by
-                            // the engine and emits no `[n] status=` block: its
-                            // whole output belongs to that one call.
-                            if group_len == 1 && blocks.is_empty() {
-                                text.trim().to_string()
-                            } else {
-                                "parallel cell produced no output".to_string()
-                            }
-                        });
-                    // A failed cell must not mark every other call in the
-                    // batch as failed: consult this call's own cell status.
-                    let status = cell_status(combined.details.as_ref(), local);
-                    let is_error = match status.as_deref() {
-                        Some("error" | "aborted" | "lost") => true,
-                        Some(_) => false,
-                        None => combined.is_error || body.contains("status=error"),
-                    };
-                    let details =
-                        per_call_details(combined.details.as_ref(), status.as_deref(), local);
-                    if let Some(log) = &log {
-                        let error = is_error
-                            .then(|| body.lines().next().unwrap_or("tool error").to_string());
-                        // The merged request's wall time is not each cell's
-                        // duration: use the engine's per-cell timing when it
-                        // provides one, and leave it unset otherwise.
-                        let duration_ms =
-                            cell_duration_ms(combined.details.as_ref(), local).unwrap_or(0);
-                        log.record(&ToolUsageLog::entry(
-                            Entry {
-                                tool: &tool_name,
-                                session_id: &session_id,
-                                tool_call_id: &id,
-                                params: &params,
-                                duration_ms,
-                                ok: !is_error,
-                                error: error.as_deref(),
-                                output_excerpt: &body,
-                            },
-                        ));
+                // A merged request still stands for every call in it:
+                // log each one as failed with its own id/params.
+                if let Some(log) = &log {
+                    let message = format!("{error:#}");
+                    for (_, id, params) in group {
+                        // No per-cell timing survives a failed merged
+                        // request; never present the batch wall time
+                        // as if it belonged to each call.
+                        log.record(&ToolUsageLog::entry(Entry {
+                            tool: &tool_name,
+                            session_id: &session_id,
+                            tool_call_id: &id,
+                            params: &params,
+                            duration_ms: 0,
+                            ok: false,
+                            error: Some(&message),
+                            output_excerpt: "",
+                        }));
                     }
-                    let total = body.len() as u64;
-                    let body = crate::session_engine::ipython_jobs::truncate_tool_output(
-                        &body,
-                        None,
-                        total,
-                    );
-                    results[global_index] = Some((
-                        id,
-                        AgentToolResult {
-                            content: vec![ToolResultContent::text(body)],
-                            details,
-                            terminate: None,
-                            is_error,
-                        },
-                    ));
                 }
+                return Err(error);
             }
-            Ok(results
-                .into_iter()
-                .flatten()
-                .collect::<Vec<(String, AgentToolResult)>>())
+        };
+        tracing::info!(
+            event = "tool_end",
+            tool = %tool_name,
+            session_id = %session_id,
+            request_seq,
+            model = %model,
+            duration_ms = batch_started.elapsed().as_millis() as u64,
+            ok = !combined.is_error,
+        );
+        let text = combined
+            .content
+            .iter()
+            .filter_map(crate::tools::tool_definition::ToolContentBlock::as_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocks = split_result_blocks(&text);
+        let skipped = blocks
+            .iter()
+            .filter(|(_, body)| body.contains("status=skipped"))
+            .map(|(number, _)| *number)
+            .collect::<Vec<_>>();
+        let mut acks = background_ack_lines(&text).into_iter();
+        let group_len = group.len();
+        for (local_index, (global_index, id, params)) in group.into_iter().enumerate() {
+            let local = local_index + 1;
+            let body = blocks
+                .iter()
+                .find(|(number, _)| *number == local)
+                .map(|(_, body)| body.clone())
+                .or_else(|| {
+                    if background && !skipped.contains(&local) {
+                        acks.next()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    // A single foreground cell is executed directly by
+                    // the engine and emits no `[n] status=` block: its
+                    // whole output belongs to that one call.
+                    if group_len == 1 && blocks.is_empty() {
+                        text.trim().to_string()
+                    } else {
+                        "parallel cell produced no output".to_string()
+                    }
+                });
+            // A failed cell must not mark every other call in the
+            // batch as failed: consult this call's own cell status.
+            let status = cell_status(combined.details.as_ref(), local);
+            let is_error = match status.as_deref() {
+                Some("error" | "aborted" | "lost") => true,
+                Some(_) => false,
+                None => combined.is_error || body.contains("status=error"),
+            };
+            let details = per_call_details(combined.details.as_ref(), status.as_deref(), local);
+            if let Some(log) = &log {
+                let error =
+                    is_error.then(|| body.lines().next().unwrap_or("tool error").to_string());
+                // The merged request's wall time is not each cell's
+                // duration: use the engine's per-cell timing when it
+                // provides one, and leave it unset otherwise.
+                let duration_ms = cell_duration_ms(combined.details.as_ref(), local).unwrap_or(0);
+                log.record(&ToolUsageLog::entry(Entry {
+                    tool: &tool_name,
+                    session_id: &session_id,
+                    tool_call_id: &id,
+                    params: &params,
+                    duration_ms,
+                    ok: !is_error,
+                    error: error.as_deref(),
+                    output_excerpt: &body,
+                }));
+            }
+            let total = body.len() as u64;
+            let body =
+                crate::session_engine::ipython_jobs::truncate_tool_output(&body, None, total);
+            results[global_index] = Some((
+                id,
+                AgentToolResult {
+                    content: vec![ToolResultContent::text(body)],
+                    details,
+                    terminate: None,
+                    is_error,
+                },
+            ));
+        }
+    }
+    Ok(results
+        .into_iter()
+        .flatten()
+        .collect::<Vec<(String, AgentToolResult)>>())
 }
-
 
 #[cfg(test)]
 mod tests {

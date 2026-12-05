@@ -20,6 +20,7 @@
 //! earlier message's place goes once the agent went back to before that
 //! one.
 
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +39,7 @@ use crate::chat::{self, Chat, KILL, REWIND, STEER};
 use crate::clipboard::{self, Clip};
 use crate::connect::{self, Act, Connect, Mode, Spot};
 use crate::desk::{self, Click, Desk, FRAME, FRAME_LEAST};
+use crate::draft::Draft;
 use crate::files;
 use crate::goal::{Goal, Status};
 use crate::history::{self, History};
@@ -122,7 +124,7 @@ enum Came {
     /// The clipboard was read: its image, or why there is none; and the
     /// paste that asked, a file's name, written when the clipboard does
     /// not hold that file.
-    Clip(Result<Clip, String>, Option<String>),
+    Clip(Result<Clip, String>, Option<String>, Instant),
     /// The terminal can no longer be read.
     Gone,
 }
@@ -155,13 +157,13 @@ struct Edit {
     asked: bool,
 }
 
-/// An agent the session let go of: it saves its kernel and exits.
 struct Leaving {
     /// It was started `n`th.
     run: u64,
     /// The saved conversation it holds until it has exited.
     held: Option<String>,
-    thread: JoinHandle<()>,
+    /// Waits for it to exit; answers whether it did by itself.
+    thread: JoinHandle<bool>,
 }
 
 struct Session {
@@ -273,9 +275,9 @@ impl Session {
     }
 
     /// The open session's id.
-    fn open(&self) -> Option<String> {
+    fn open(&self) -> Option<&str> {
         (self.stage == Stage::Open)
-            .then(|| self.chat.session.clone())
+            .then(|| self.chat.session.as_deref())
             .flatten()
     }
 
@@ -354,12 +356,11 @@ impl Session {
                 self.chat.received(now, frame);
                 self.offer();
                 self.rewound(now);
-                if matches!(self.stage, Stage::Opening(_)) && self.chat.session.is_some() {
-                    self.stage = Stage::Open;
-                    tracing::info!(
-                        event = "tui_attach",
-                        acp_session_id = self.chat.session.as_deref().unwrap_or("")
-                    );
+                if matches!(self.stage, Stage::Opening(_)) {
+                    if let Some(session) = self.chat.session.as_deref() {
+                        self.stage = Stage::Open;
+                        tracing::info!(event = "tui_attach", acp_session_id = session);
+                    }
                     if std::mem::take(&mut self.owed) {
                         self.relist();
                     }
@@ -388,7 +389,7 @@ impl Session {
         let Some(edit) = self.edit.take() else {
             return;
         };
-        match (rewound, self.open()) {
+        match (rewound, self.open().map(ToOwned::to_owned)) {
             (Ok(turn), Some(session)) => {
                 self.desk.forget_from(turn);
                 self.prompt(&session, &edit.message);
@@ -416,7 +417,7 @@ impl Session {
             return;
         }
         self.commands = Arc::clone(&self.chat.commands);
-        self.desk.ui.commands = Some(Arc::new(slash::with_own(&self.commands)));
+        self.desk.ui.commands = Arc::new(slash::with_own(&self.commands));
         self.desk.suggest();
     }
 
@@ -484,7 +485,7 @@ impl Session {
         }
         let idle = self.open().is_some() && !self.chat.busy() && self.edit.is_none();
         self.desk.ui.editable = idle;
-        let Some(session) = self.open() else {
+        let Some(session) = self.open().map(ToOwned::to_owned) else {
             return;
         };
         if !self.offered && self.chat.providers.list.is_some() {
@@ -574,9 +575,7 @@ impl Session {
     /// by; a link for each of its `@` mentions that names something in the
     /// folder; its images) and, beside them, its images' names.
     fn blocks(&self, message: &Message) -> Value {
-        let commands = self.desk.ui.commands.as_deref();
-        let text = &message.text;
-        let text = &commands.map_or_else(|| text.clone(), |known| slash::sent(text, known));
+        let text = &slash::sent(&message.text, &self.desk.ui.commands);
         let mut blocks = vec![json!({ "type": "text", "text": text })];
         let links = mention::links(Path::new(&self.start.cwd), text);
         blocks.extend(
@@ -609,9 +608,8 @@ impl Session {
     /// the screen's own does that instead. Answers whether the session
     /// goes on.
     fn submit(&mut self, now: bool) -> bool {
-        let command = self.desk.ui.draft.text().trim().to_string();
         let own = matches!(
-            command.as_str(),
+            self.desk.ui.draft.text().trim(),
             "/quit" | "/exit" | "/login" | "/new" | "/resume" | "/history" | "/model" | "/effort"
         );
         // Without an agent there is no one to send a message to: it stays written.
@@ -962,7 +960,7 @@ impl Session {
                         said = Some(format!("A message carries {MOST} images at most."));
                     }
                     Ok(image) => ui.images.push(image),
-                    Err(why) => said = Some(why),
+                    Err(why) => said = said.or(Some(why)),
                 }
             }
         }
@@ -995,15 +993,21 @@ impl Session {
                 "The clipboard read took too long; try pasting again.".to_string(),
             ));
         }
-        self.reading.clip_at = Some(Instant::now());
+        let at = Instant::now();
+        self.reading.clip_at = Some(at);
         let tell = self.tell.clone();
         std::thread::spawn(move || {
-            let _ = tell.send(Came::Clip(clipboard::image(), asked));
+            let _ = tell.send(Came::Clip(clipboard::image(), asked, at));
         });
     }
 
-    /// The clipboard was read.
-    fn clipped(&mut self, read: Result<Clip, String>, asked: Option<String>) {
+    /// The clipboard was read; `at` is when the read that asked for it began.
+    fn clipped(&mut self, read: Result<Clip, String>, asked: Option<String>, at: Instant) {
+        // A late answer from a read that was forgotten must not clear the flag
+        // of the one that replaced it.
+        if self.reading.clip_at != Some(at) {
+            return;
+        }
         self.reading.clipboard = false;
         self.reading.clip_at = None;
         let shrinks = self.shrinks();
@@ -1063,8 +1067,9 @@ impl Session {
         let held = (self.chat.saved.as_ref()).map(|(id, _)| id.clone());
         let (run, tell) = (self.run, self.tell.clone());
         let thread = std::thread::spawn(move || {
-            let _ = agent.stop(EXIT_WAIT);
+            let saved = agent.stop(EXIT_WAIT).is_some();
             let _ = tell.send(Came::Left(run));
+            saved
         });
         self.leaving.push(Leaving { run, held, thread });
     }
@@ -1074,9 +1079,20 @@ impl Session {
         let Some(at) = self.leaving.iter().position(|leaving| leaving.run == run) else {
             return;
         };
-        let _ = self.leaving.remove(at).thread.join();
+        let leaving = self.leaving.remove(at);
+        let saved = leaving.thread.join().unwrap_or(false);
         let held =
             |id: &String| (self.leaving.iter()).any(|leaving| leaving.held.as_ref() == Some(id));
+        if !saved {
+            // Killed before it saved its kernel: the conversation that waited
+            // for it must not open on a kernel that was never written.
+            let now = self.now();
+            self.chat.told(
+                now,
+                "The conversation that was waiting was not opened: the agent did not save its kernel.",
+            );
+            return;
+        }
         if self.next.as_ref().is_some_and(|(id, _)| !held(id)) {
             if let Some((_, args)) = self.next.take() {
                 self.launch(args);
@@ -1096,6 +1112,7 @@ impl Session {
         self.chat = Chat::default();
         self.said.clear();
         (self.next, self.owed) = (None, false);
+        self.offered = false;
         (self.control, self.pressed) = (None, None);
         self.edit = None;
         self.start.first = None;
@@ -1231,9 +1248,7 @@ impl Session {
             KeyCode::PageUp => self.desk.scroll(-page),
             KeyCode::PageDown => self.desk.scroll(page),
             _ => {
-                let was = history.query.text().to_string();
-                desk::edit(&mut history.query, key, false);
-                if history.query.text() != was {
+                if typed_query(&mut history.query, key) {
                     history.searched();
                 }
             }
@@ -1330,9 +1345,7 @@ impl Session {
                         models.step(page.min(left), count);
                     }
                     _ => {
-                        let was = models.query.text().to_string();
-                        desk::edit(&mut models.query, key, false);
-                        if models.query.text() != was {
+                        if typed_query(&mut models.query, key) {
                             models.searched();
                         }
                     }
@@ -1706,7 +1719,7 @@ impl Session {
             Came::Agent(_, Told::Closed) => return self.closed(),
             Came::Left(run) => self.left(run),
             Came::Files(files) => self.listed(files),
-            Came::Clip(read, asked) => self.clipped(read, asked),
+            Came::Clip(read, asked, at) => self.clipped(read, asked, at),
             Came::Gone => return false,
         }
         if content {
@@ -1743,7 +1756,12 @@ impl Session {
     /// What was pasted goes where what is typed does. A field is one
     /// line: a key copied with its line's end comes without it.
     fn paste(&mut self, text: &str) {
-        let line = text.replace(['\r', '\n'], "");
+        let line = Cow::from(text);
+        let line = if line.contains(['\r', '\n']) {
+            Cow::Owned(line.replace(['\r', '\n'], ""))
+        } else {
+            line
+        };
         let ui = &mut self.desk.ui;
         if let Some(connect) = &mut ui.connect {
             if let Some(field) = connect.field(&self.chat.providers) {
@@ -1867,10 +1885,14 @@ fn reader(tell: mpsc::Sender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinH
                 break;
             };
             // A path starts so: what follows at once may be a dropped file's path.
-            let mut events = vec![event];
-            if typed(&events[0]).is_some_and(|first| matches!(first, '\'' | '"' | '/')) {
-                next = at_once(&mut events, home.as_deref());
+            if !typed(&event).is_some_and(|first| matches!(first, '\'' | '"' | '/')) {
+                if tell.send(Came::Screen(event)).is_err() {
+                    return;
+                }
+                continue;
             }
+            let mut events = vec![event];
+            next = at_once(&mut events, home.as_deref());
             for event in events {
                 if tell.send(Came::Screen(event)).is_err() {
                     return;
@@ -1878,6 +1900,13 @@ fn reader(tell: mpsc::Sender<Came>, left: Arc<AtomicBool>) -> std::thread::JoinH
             }
         }
     })
+}
+
+/// A key that edits `query`; answers whether it changed what is written.
+fn typed_query(query: &mut Draft, key: KeyEvent) -> bool {
+    let was = query.text().to_string();
+    desk::edit(query, key, false);
+    query.text() != was
 }
 
 /// The character a key types: one pressed alone or with Shift.
@@ -1985,7 +2014,7 @@ pub fn run(start: Start) -> i32 {
     let left = Arc::new(AtomicBool::new(false));
     let reader = reader(tell.clone(), Arc::clone(&left));
     let mut ui = Ui {
-        commands: Some(Arc::new(slash::with_own(&[]))),
+        commands: Arc::new(slash::with_own(&[])),
         live: true,
         // `--resume` alone: the saved conversations, to choose from.
         history: start.choose.then(History::default),
@@ -2029,7 +2058,7 @@ pub fn run(start: Start) -> i32 {
 /// and exit: the session waits for them. A wait that lasts is told. An
 /// interrupt meanwhile ends this process only: the agents, each in its own
 /// process group, save all the same.
-fn farewell(going: impl Iterator<Item = JoinHandle<()>>) {
+fn farewell(going: impl Iterator<Item = JoinHandle<bool>>) {
     let (done, waits) = mpsc::channel::<()>();
     let teller = std::thread::spawn(move || {
         if waits.recv_timeout(EXIT_QUIET) == Err(RecvTimeoutError::Timeout) {

@@ -114,14 +114,7 @@ pub async fn refresh_plugins_catalog_for(agent_dir: &Path) {
     }
     let fresh = cache
         .cache
-        .refresh(
-            PUBLIC_SCOPE,
-            RefreshOptions {
-                force: false,
-                headers: Vec::new(),
-                is_current: None,
-            },
-        )
+        .refresh(PUBLIC_SCOPE, RefreshOptions { force: false })
         .await;
     cache.mark_attempted();
     tracing::debug!(

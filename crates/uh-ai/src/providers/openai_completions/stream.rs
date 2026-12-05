@@ -9,8 +9,7 @@ use serde_json::{json, Map, Value};
 
 use crate::env_api_keys::get_env_api_key;
 use crate::event_stream::{
-    create_assistant_message_event_stream, AssistantMessageEvent, AssistantMessageEventStream,
-    AssistantMessageEventWriter,
+    create_assistant_message_event_stream, AssistantMessageEventStream, AssistantMessageEventWriter,
 };
 use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk_usage};
 use crate::providers::openai_completions::errors::{openai_http_error, openrouter_raw_metadata};
@@ -21,6 +20,7 @@ use crate::providers::openai_completions::{
     encode_reasoning_details, get_compat, resolve_cache_retention, OpenAICompletionsOptions,
     REASONING_FIELDS,
 };
+use crate::types::AssistantMessageEvent;
 use crate::types::{
     done_reason, error_reason, AssistantContent, AssistantMessage, CacheRetention, Context, Model,
     StopReason, TextContent, ThinkingContent, ToolCall, Usage,
@@ -426,9 +426,10 @@ fn encode_reasoning_details_signature(state: &mut StreamingState) {
     let Some(block_index) = state.reasoning_details_block else {
         return;
     };
-    let mut sorted = state.reasoning_details_by_index.clone();
-    sorted.sort_by_key(|(index, _)| *index);
-    let details: Vec<Value> = sorted
+    state
+        .reasoning_details_by_index
+        .sort_by_key(|(index, _)| *index);
+    let details: Vec<Value> = std::mem::take(&mut state.reasoning_details_by_index)
         .into_iter()
         .map(|(_, detail)| Value::Object(detail))
         .collect();
@@ -481,7 +482,7 @@ fn error_to_message(error: &ProviderError) -> String {
 }
 
 /// Port of `streamOpenAICompletions`.
-pub fn stream_openai_completions(
+pub(crate) fn stream_openai_completions(
     model: &Model,
     context: &Context,
     options: Option<&OpenAICompletionsOptions>,
@@ -588,7 +589,6 @@ async fn run_stream(
         base_options.headers.as_ref(),
         cache_session_id.as_deref(),
         &compat,
-        base_options.session_id.as_deref(),
     );
 
     let mut response: HttpResponse = send(RequestOptions {
@@ -598,7 +598,6 @@ async fn run_stream(
         body: Some(params.to_string()),
         signal: base_options.signal.clone(),
         timeout_ms: base_options.timeout_ms,
-        connection: crate::utils_inner::stream_failure::ConnectionErrorProfile::Sdk,
     })
     .await?;
 

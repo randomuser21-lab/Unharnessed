@@ -84,7 +84,7 @@ impl CatalogFetcher {
         Self::with_limits(FETCH_TIMEOUT, MAX_RESPONSE_BYTES)
     }
 
-    /// A client with explicit bounds (tests; the Prime Inference 2 MiB cap).
+    /// A client with explicit bounds (tests, bounded waits).
     ///
     /// # Panics
     ///
@@ -112,26 +112,8 @@ impl CatalogFetcher {
     /// `FetchError::Status` on any other non-2xx status (304 returns
     /// `Ok(FetchOutcome::NotModified)`).
     pub async fn fetch(&self, url: &str, etag: Option<&str>) -> Result<FetchOutcome, FetchError> {
-        self.fetch_with(url, etag, &[]).await
-    }
-
-    /// [`CatalogFetcher::fetch`] plus extra request headers (credentials for
-    /// the credentialed Prime Inference fetch).
-    ///
-    /// # Errors
-    ///
-    /// Returns `FetchError::Transport` on request failure, refused
-    /// redirects (any 3xx besides 304), or a body over the byte cap;
-    /// `FetchError::Status` on any other non-2xx status (304 returns
-    /// `Ok(FetchOutcome::NotModified)`).
-    pub async fn fetch_with(
-        &self,
-        url: &str,
-        etag: Option<&str>,
-        extra_headers: &[(String, String)],
-    ) -> Result<FetchOutcome, FetchError> {
         let started = std::time::Instant::now();
-        let result = self.fetch_with_inner(url, etag, extra_headers).await;
+        let result = self.fetch_inner(url, etag).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &result {
             Ok(FetchOutcome::Fresh { body, .. }) => tracing::info!(
@@ -158,21 +140,13 @@ impl CatalogFetcher {
         result
     }
 
-    async fn fetch_with_inner(
-        &self,
-        url: &str,
-        etag: Option<&str>,
-        extra_headers: &[(String, String)],
-    ) -> Result<FetchOutcome, FetchError> {
+    async fn fetch_inner(&self, url: &str, etag: Option<&str>) -> Result<FetchOutcome, FetchError> {
         let mut request = self
             .client
             .get(url)
             .timeout(self.timeout)
             .header("accept", "application/json")
             .header("cache-control", "no-cache");
-        for (name, value) in extra_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
         if let Some(etag) = etag {
             request = request.header("if-none-match", etag);
         }

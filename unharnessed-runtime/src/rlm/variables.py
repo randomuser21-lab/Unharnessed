@@ -107,7 +107,7 @@ def _describe(name: str, value: Any) -> dict[str, Any]:
 def describe(ns: dict[str, Any], skip: set[str]) -> list[dict[str, Any]]:
     """One line per variable the agent made, in the order it made them."""
     rows: list[dict[str, Any]] = []
-    for name, value in list(ns.items()):
+    for name, value in ns.items():
         if len(rows) >= _LIST_CAP:
             break
         if not _listed(name, value, skip):

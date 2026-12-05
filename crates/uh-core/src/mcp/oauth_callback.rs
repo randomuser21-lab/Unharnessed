@@ -473,5 +473,4 @@ mod tests {
         server.cancel().await;
         assert!(server.wait_for_code().await.is_none());
     }
-
 }

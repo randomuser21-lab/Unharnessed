@@ -9,42 +9,26 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::json::{flag, text};
+use crate::json::text;
 use crate::text::clean;
 
-pub const GET: &str = "_unharnessed/settings/get";
-pub const MCP_LIST: &str = "_unharnessed/mcp/list";
+pub(crate) const GET: &str = "_unharnessed/settings/get";
+pub(crate) const MCP_LIST: &str = "_unharnessed/mcp/list";
 
 /// The effective settings (`settings/get`): keys are the file's dotted
 /// paths, values what the agent uses after the project overrides.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct View {
+pub(crate) struct View {
     /// Each key's value in the file; `null` when unset.
     pub values: Map<String, Value>,
     /// What the agent uses for an unset key; `null`: nothing.
     pub defaults: Map<String, Value>,
 }
 
-/// One MCP server (`mcp/list`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Server {
+pub(crate) struct Server {
     pub id: String,
     pub label: String,
-    /// One of the `mcpServers` setting; else a service of the catalog.
-    pub user: bool,
-    /// `connected`, `pending`, `not_connected`, `setup_required`, `disabled`, `error`.
-    pub status: String,
-    /// An OAuth sign-in can run now.
-    pub sign_in: bool,
-    /// A sign-in or a token is stored.
-    pub signed_in: bool,
-    pub description: Option<String>,
-    /// What it needs, or why it fails.
-    pub hint: Option<String>,
-    /// What else it is found by: its category, its publisher, its other names.
-    pub found_by: Vec<String>,
-    /// A catalog service connected by a pasted token: what to paste.
-    pub token: Option<String>,
 }
 
 /// What a request was for, until its answer comes.
@@ -56,7 +40,7 @@ enum Asked {
 }
 
 #[derive(Default)]
-pub struct Settings {
+pub(crate) struct Settings {
     /// `None` until the agent has answered.
     pub view: Option<View>,
     pub servers: Option<Vec<Server>>,
@@ -79,28 +63,9 @@ fn servers(result: &Value) -> Option<Vec<Server>> {
         rows.iter()
             .filter_map(|row| {
                 let id = row.get("id")?.as_str()?.to_string();
-                let mut found_by: Vec<String> = ["category", "publisher"]
-                    .into_iter()
-                    .filter_map(|key| text(row, key))
-                    .collect();
-                found_by.extend(
-                    (row.get("aliases").and_then(Value::as_array))
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(clean),
-                );
                 Some(Server {
                     label: text(row, "label").unwrap_or_else(|| clean(&id)),
                     id,
-                    user: row.get("source").and_then(Value::as_str) == Some("user"),
-                    status: text(row, "status").unwrap_or_default(),
-                    sign_in: flag(row, "signIn"),
-                    signed_in: flag(row, "signedIn"),
-                    description: text(row, "description"),
-                    hint: text(row, "hint"),
-                    found_by,
-                    token: text(row, "token"),
                 })
             })
             .collect(),
@@ -111,7 +76,7 @@ impl Settings {
     /// What the screen shows for `key`: the file's value, else what the
     /// agent uses without one.
     #[must_use]
-    pub fn value(&self, key: &str) -> &Value {
+    pub(crate) fn value(&self, key: &str) -> &Value {
         let Some(view) = &self.view else {
             return &Value::Null;
         };
@@ -122,28 +87,28 @@ impl Settings {
 
     /// `key` is `true`, in the file or by default.
     #[must_use]
-    pub fn on(&self, key: &str) -> bool {
+    pub(crate) fn on(&self, key: &str) -> bool {
         self.value(key) == &Value::Bool(true)
     }
 
     /// The server of that id.
     #[must_use]
-    pub fn server(&self, id: &str) -> Option<&Server> {
+    pub(crate) fn server(&self, id: &str) -> Option<&Server> {
         self.servers.iter().flatten().find(|server| server.id == id)
     }
 
     /// A sign-in to an MCP server went through: its list shows it, a restart applies it.
-    pub fn signed_in(&mut self) {
+    pub(crate) fn signed_in(&mut self) {
         self.stale = true;
     }
 
     /// The servers are to be listed again: asked once.
-    pub fn stale(&mut self) -> bool {
+    pub(crate) fn stale(&mut self) -> bool {
         std::mem::take(&mut self.stale)
     }
 
     /// A request the client sent; answers whether it was one of these.
-    pub fn sent(&mut self, id: i64, method: &str, _params: &Value) -> bool {
+    pub(crate) fn sent(&mut self, id: i64, method: &str, _params: &Value) -> bool {
         let asked = match method {
             GET => Asked::View,
             MCP_LIST => Asked::Servers,
@@ -153,25 +118,16 @@ impl Settings {
         true
     }
 
-    /// The answer to request `id`; answers whether it was one of these.
-    pub fn answered(&mut self, id: i64, frame: &Value) -> bool {
-        let Some(asked) = self.asked.remove(&id) else {
-            return false;
-        };
+    /// The answer to request `id`: `None` when it was not one of these,
+    /// `Some(false)` when it was and could not be read.
+    pub(crate) fn answered(&mut self, id: i64, frame: &Value) -> Option<bool> {
+        let asked = self.asked.remove(&id)?;
         let result = frame.get("result").unwrap_or(&Value::Null);
-        match asked {
-            Asked::View => {
-                if let Some(view) = view(result) {
-                    self.view = Some(view);
-                }
-            }
-            Asked::Servers => {
-                if let Some(servers) = servers(result) {
-                    self.servers = Some(servers);
-                }
-            }
-        }
-        true
+        let read = match asked {
+            Asked::View => view(result).map(|view| self.view = Some(view)),
+            Asked::Servers => servers(result).map(|servers| self.servers = Some(servers)),
+        };
+        Some(read.is_some())
     }
 }
 
@@ -198,7 +154,7 @@ mod tests {
         let unset =
             json!({ "compaction.enabled": null, "retry.maxRetries": null, "mcpServers": null });
         assert!(settings.sent(1, GET, &json!({})));
-        assert!(settings.answered(1, &told(&unset)));
+        assert_eq!(settings.answered(1, &told(&unset)), Some(true));
         assert!(settings.on("compaction.enabled"));
         assert_eq!(settings.value("retry.maxRetries"), &json!(3));
         assert_eq!(settings.value("mcpServers"), &json!({}));
@@ -213,14 +169,18 @@ mod tests {
         settings.answered(2, &listed);
         let servers = settings.servers.clone().unwrap_or_default();
         assert_eq!(servers.len(), 2);
-        assert!(servers[0].user && servers[0].sign_in && !servers[0].signed_in);
-        assert!(!servers[1].user && servers[1].signed_in);
-        assert_eq!(servers[1].found_by, ["Project management", "issues"]);
-        assert_eq!(settings.server("linear").map(|server| server.label.as_str()), Some("Linear"));
+        assert_eq!(servers[0].label, "docs");
+        assert_eq!(servers[1].label, "Linear");
+        assert_eq!(
+            settings
+                .server("linear")
+                .map(|server| server.label.as_str()),
+            Some("Linear")
+        );
 
         settings.signed_in();
         assert!(settings.stale() && !settings.stale());
-        assert!(!settings.sent(3, "session/prompt", &json!({})) && !settings.answered(9, &listed));
+        assert_eq!(settings.answered(9, &listed), None);
     }
 
     // A corrupt settings file must not read as a fresh install: the load
@@ -233,7 +193,7 @@ mod tests {
         } });
         let mut settings = Settings::default();
         assert!(settings.sent(1, GET, &json!({})));
-        assert!(settings.answered(1, &answer));
+        assert_eq!(settings.answered(1, &answer), Some(true));
         let view = settings.view.expect("the view is still read");
         assert!(
             view.values.is_empty(),

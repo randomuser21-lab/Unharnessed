@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Sample the RSS and CPU of a command and its whole process tree.
 
+Manual tool: no other script or CI job calls it. Run it by hand to profile a
+real run.
+
 Standard library only; nothing is installed in the agent or the kernel venv.
 The command's stdout/stderr are saved under <out-dir>; samples.csv has one row
 per process per interval, with a role of agent / kernel / child.
@@ -11,7 +14,7 @@ usage:
 example:
   TMPDIR=/home/lancelot/.cache/uh-tmp \\
     scripts/unharnessed-resource-probe.py /tmp/uh-resource 0.2 -- \\
-    target/release/unharnessed --mode json -p "hello"
+    target/debug/unharnessed --mode json -p "hello"
 """
 from __future__ import annotations
 
@@ -71,7 +74,6 @@ def main() -> int:
     started = time.perf_counter()
     process = subprocess.Popen(command, stdout=stdout, stderr=stderr)
     root = process.pid
-    seen_cpu: dict[int, float] = {}
     peaks: dict[str, int] = defaultdict(int)
     cpu_totals: dict[int, float] = {}
     samples = 0
@@ -94,7 +96,6 @@ def main() -> int:
                 which = role(cmd)
                 current[which] += rss_kib
                 cpu_totals[pid] = max(cpu_totals.get(pid, 0.0), cpu_s)
-                seen_cpu[pid] = cpu_s
                 csv_writer.writerow([f"{now:.3f}", pid, parent, which, rss_kib,
                                      f"{cpu_s:.3f}", cmd[:160]])
             for which, rss in current.items():

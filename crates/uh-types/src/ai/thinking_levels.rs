@@ -19,7 +19,7 @@ pub const EXTENDED_THINKING_LEVELS: [ModelThinkingLevel; 7] = [
     ModelThinkingLevel::Max,
 ];
 
-pub const SUPPORTED_THINKING_LEVELS: [ModelThinkingLevel; 7] = EXTENDED_THINKING_LEVELS;
+pub use self::EXTENDED_THINKING_LEVELS as SUPPORTED_THINKING_LEVELS;
 
 /// Ordinal position of a level within [`EXTENDED_THINKING_LEVELS`].
 #[must_use]

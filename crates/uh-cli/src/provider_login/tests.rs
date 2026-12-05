@@ -123,11 +123,20 @@ async fn login_options_list_providers_only() {
     let dir = tempfile::tempdir().expect("temp dir");
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(&agent).expect("agent dir");
+    // A registry row: an agent dir with no models.json yields an empty
+    // catalog, and the assertions below could not fail (the tautology this
+    // fixture removes).
+    std::fs::write(
+        agent.join("models.json"),
+        r#"{"providers":{"openai":{"baseUrl":"http://localhost:9","apiKey":"k","api":"openai-completions","models":[{"id":"m","name":"M","contextWindow":128000}]}}}"#,
+    )
+    .expect("write models.json");
     let auth = ProviderAuth::new(dir.path(), agent.clone());
     let rows = auth.login_options().await;
     // The operator's 2026-09-24 directive: /login is providers only —
     // the service rows (MCP OAuth integrations, the web search
     // credential) never appear; the /mcp view owns MCP logins.
+    assert!(!rows.is_empty(), "the fixture must produce provider rows");
     assert!(!rows.iter().any(|row| row.id == "serper"));
     assert!(!rows.iter().any(|row| row.id.starts_with("mcp:")));
 }

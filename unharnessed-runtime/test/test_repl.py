@@ -3013,7 +3013,9 @@ class OwnerWatchdogTest(unittest.TestCase):
                 self.CloseHandle = FakeFunction("CloseHandle", 1)
 
         k32 = FakeKernel32()
-        with mock.patch.object(repl_module.ctypes, "WinDLL", create=True, return_value=k32):
+        import ctypes
+
+        with mock.patch.object(ctypes, "WinDLL", create=True, return_value=k32):
             repl_module._wait_owner_windows(777)
         self.assertEqual(
             calls,
@@ -3031,8 +3033,10 @@ class OwnerWatchdogTest(unittest.TestCase):
         self.assertIs(k32.CloseHandle.restype, wintypes.BOOL)
 
         calls.clear()
+        import ctypes
+
         with mock.patch.object(
-            repl_module.ctypes, "WinDLL", create=True, return_value=FakeKernel32(open_result=0)
+            ctypes, "WinDLL", create=True, return_value=FakeKernel32(open_result=0)
         ):
             repl_module._wait_owner_windows(778)
         self.assertEqual(calls, [("OpenProcess", 0x00100000, False, 778)])

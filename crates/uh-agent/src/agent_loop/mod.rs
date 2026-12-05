@@ -189,11 +189,11 @@ mod tools;
 mod verify;
 
 pub use entry::{run_agent_loop, run_agent_loop_continue};
-pub use verify::{verify_tool, verify_tool_with_budget, VerifyTool, VERIFY_TOOL_NAME};
 pub use lazy_tools::{
-    estimate_tokens, truncate_description, LazyToolRegistry, LoadedTool, SearchHit,
-    SearchToolsTool, DESCRIPTION_PREVIEW_CHARS, SEARCH_TOOLS_TOOL_NAME,
+    LazyToolRegistry, LoadedTool, SearchHit, SearchToolsTool, DESCRIPTION_PREVIEW_CHARS,
+    SEARCH_TOOLS_TOOL_NAME,
 };
+pub use verify::{verify_tool_with_budget, VerifyTool};
 
 /// Short, char-boundary-safe error text for the JSONL log (never a body).
 pub(crate) fn log_message(message: &str) -> &str {

@@ -31,16 +31,11 @@ pub type Provider = String;
 // ---------------------------------------------------------------------------
 
 /// Reasoning effort levels accepted by the model-facing surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
+///
+/// Alias of [`ModelThinkingLevel`]: the model-facing surface accepts the
+/// same ladder (`minimal` ... `max`), so one type single-sources the wire
+/// vocabulary instead of a near-copy that silently drifts from it.
+pub type ThinkingLevel = ModelThinkingLevel;
 
 /// `ThinkingLevel` plus the explicit `off` value used by agent state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -98,7 +93,6 @@ pub enum CacheRetention {
 pub enum Transport {
     Sse,
     Websocket,
-    #[serde(rename = "websocket-cached")]
     WebsocketCached,
     Auto,
 }
@@ -238,22 +232,27 @@ impl Serialize for UserContentBlock {
     }
 }
 
-/// Serialize a known block as its flat wire object: the content fields plus
-/// the `type` tag (same output as the derived `#[serde(tag = "type")]` form).
+/// Serialize a known block as its flat wire object: the `type` tag first,
+/// then the content fields - the order the derived `#[serde(tag = "type")]`
+/// form produces and the order the TS product writes.
 fn serialize_tagged_block<T: Serialize, S: serde::Serializer>(
     tag: &str,
     content: &T,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let mut value = serde_json::to_value(content)
+    let value = serde_json::to_value(content)
         .map_err(|e| <S::Error as serde::ser::Error>::custom(e.to_string()))?;
-    let Some(map) = value.as_object_mut() else {
+    let Value::Object(entries) = value else {
         return Err(<S::Error as serde::ser::Error>::custom(
             "content block must serialize to an object",
         ));
     };
+    // The tag goes first; the entries move into the new map, so an image
+    // block's base64 payload is never copied a second time.
+    let mut map = serde_json::Map::with_capacity(entries.len() + 1);
     map.insert("type".to_string(), Value::String(tag.to_string()));
-    value.serialize(serializer)
+    map.extend(entries);
+    Value::Object(map).serialize(serializer)
 }
 
 impl<'de> Deserialize<'de> for UserContentBlock {
@@ -262,33 +261,36 @@ impl<'de> Deserialize<'de> for UserContentBlock {
         let Some(kind) = value.get("type").and_then(Value::as_str) else {
             return Ok(Self::Raw(value));
         };
-        let payload = strip_block_tag(&value);
         // A known tag whose payload does not decode degrades to `Raw` (the
         // verbatim block, tag included), never to an error: a corrupt block
         // must not fail the session load.
-        Ok(match kind {
-            "text" => match serde_json::from_value::<TextContent>(payload) {
-                Ok(content) => Self::Text(content),
-                Err(_) => Self::Raw(value),
-            },
-            "image" => match serde_json::from_value::<ImageContent>(payload) {
-                Ok(content) => Self::Image(content),
-                Err(_) => Self::Raw(value),
-            },
-            _ => Self::Raw(value),
-        })
+        let decoded = match kind {
+            "text" => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<TextContent>(raw).ok())
+                .map(Self::Text),
+            "image" => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<ImageContent>(raw).ok())
+                .map(Self::Image),
+            _ => None,
+        };
+        Ok(decoded.unwrap_or(Self::Raw(value)))
     }
 }
 
-/// Copy of the block without its `type` tag, so the tag is not captured
-/// into the content catch-all map (the derived tagged form consumed it the
-/// same way and never exposed it in `rest`).
-fn strip_block_tag(value: &Value) -> Value {
-    let mut payload = value.clone();
-    if let Some(map) = payload.as_object_mut() {
-        map.remove("type");
-    }
-    payload
+/// Decode a known block's content from its raw object without its `type`
+/// tag, copying nothing: the tag is filtered out of the map deserializer
+/// (the derived tagged form consumed it the same way and never exposed it
+/// in `rest`), so a multi-megabyte base64 image is not duplicated.
+fn decode_block_content<T: serde::de::DeserializeOwned>(
+    raw: &JsonMap,
+) -> Result<T, serde_json::Error> {
+    T::deserialize(serde::de::value::MapDeserializer::new(
+        raw.iter()
+            .filter(|(key, _)| key.as_str() != "type")
+            .map(|(key, value)| (key.as_str(), value)),
+    ))
 }
 
 impl UserContentBlock {
@@ -349,14 +351,21 @@ impl UserContent {
     pub fn text(&self) -> String {
         match self {
             UserContent::Text(text) => text.clone(),
-            UserContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|b| match b {
-                    UserContentBlock::Text(t) => Some(t.text.clone()),
-                    UserContentBlock::Image(_) | UserContentBlock::Raw(_) => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
+            UserContent::Blocks(blocks) => {
+                // One buffer filled in place: the old
+                // `filter_map(..).collect::<Vec<_>>().join(" ")` allocated
+                // the whole text twice (plus one `String` per text block).
+                let mut out = String::new();
+                for block in blocks {
+                    if let UserContentBlock::Text(text) = block {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
+                        out.push_str(&text.text);
+                    }
+                }
+                out
+            }
         }
     }
 }
@@ -382,7 +391,6 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    #[serde(rename = "totalTokens")]
     pub total_tokens: u64,
     pub cost: UsageCost,
 }
@@ -751,15 +759,19 @@ fn supports_service_tier_fields(
     }
     // Flex processing is an API-key feature; the ChatGPT (Codex OAuth)
     // backend has no flex tier.
-    tier == ServiceTier::Flex && eligible_id && openai_responses
+    tier == ServiceTier::Flex && eligible_id
 }
 
 /// TS `supportsServiceTier`: whether a model's provider accepts (and
-/// honors) a requested service tier. The single eligibility predicate
-/// behind the `/tier` command, the settings row, and the `/fast` toggle
-/// (the TS product keeps the same function in the shared AI package).
+/// honors) a requested tier. The single eligibility predicate behind the
+/// `/tier` command, the settings row, and the `/fast` toggle (the TS
+/// product keeps the same function in the shared AI package).
+///
+/// Crate-internal: the public surface is [`clamp_service_tier`] (the
+/// `/tier` clamp) and [`supports_fast_mode`] (the `/fast` gate), which is
+/// what the surfaces outside this crate call.
 #[must_use]
-pub fn supports_service_tier(model: &Model, tier: ServiceTier) -> bool {
+pub(crate) fn supports_service_tier(model: &Model, tier: ServiceTier) -> bool {
     supports_service_tier_fields(&model.provider, &model.api, &model.id, tier)
 }
 

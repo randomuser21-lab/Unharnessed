@@ -7,9 +7,7 @@
 /// Whether the catalog subsystem must avoid every network request.
 #[must_use]
 pub fn is_catalog_offline() -> bool {
-    std::env::var("UNHARNESSED_OFFLINE")
-        .ok()
-        .is_some_and(|raw| parse_offline(&raw))
+    std::env::var("UNHARNESSED_OFFLINE").is_ok_and(|raw| parse_offline(&raw))
 }
 
 /// The flag's value rule: `^(1|true|yes)$` case-insensitively, surrounding

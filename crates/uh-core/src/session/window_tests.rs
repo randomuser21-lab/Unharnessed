@@ -541,6 +541,7 @@ fn reverse_reader_preserves_long_lines_and_unterminated_tail() {
     let body = format!("first\n{long}\nlast");
     std::fs::write(&path, &body).unwrap();
     let mut reader = ReverseLines {
+        pool: Vec::new(),
         file: std::fs::File::open(path).unwrap(),
         position: body.len() as u64,
         pending: Vec::new(),

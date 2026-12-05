@@ -61,12 +61,11 @@ impl MockServer {
 
 type ResponseQueue = Arc<Mutex<VecDeque<Scripted>>>;
 
-/// One scripted server behavior: raw bytes, raw bytes after a delay (a
-/// slow fetch), or a held connection that never answers.
+/// One scripted server behavior: raw bytes, or raw bytes after a delay (a
+/// slow fetch).
 pub enum Scripted {
     Response(Vec<u8>),
     Delayed(Vec<u8>, std::time::Duration),
-    Hang,
 }
 
 async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQueue) {
@@ -109,12 +108,6 @@ async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQue
                     tokio::time::sleep(delay).await;
                     let _ = socket.write_all(&response).await;
                     let _ = socket.flush().await;
-                }
-                // A held connection: the request records, the fetch never
-                // settles (a caller's bounded wait must return first).
-                Scripted::Hang => {
-                    tokio::time::sleep(std::time::Duration::from_hours(1)).await;
-                    let _ = socket.write_all(&[]).await;
                 }
             }
         });

@@ -11,17 +11,14 @@ use tokio_util::sync::CancellationToken;
 pub use uh_types::JsNumber;
 
 pub use uh_types::ai::{
-    AnthropicMessagesCompat, Api, AssistantContentBlock as AssistantContent, AssistantMessage,
-    AssistantMessageDiagnostic, AssistantMessageEvent, CacheControlFormat, CacheRetention,
-    CompatKind, Context, DataCollection, DiagnosticCode, DiagnosticErrorInfo, DoneStopReason,
-    ErrorStopReason, ImageContent, MaxTokensField, Message, Model,
-    ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, NumOrString, OpenAiCompletionsCompat,
-    OpenAiResponsesCompat, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
-    OpenRouterThreshold, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
-    TextSignaturePhase, TextSignatureV1, ThinkingContent, ThinkingFormat,
-    ThinkingLevel, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage, Transport, Usage,
-    UsageCost, UserContent as UserMessageContent, UserContentBlock as UserOrToolContent,
-    UserMessage, SESSION_TAIL_PREFIX,
+    AssistantContentBlock as AssistantContent, AssistantMessage, AssistantMessageDiagnostic,
+    AssistantMessageEvent, CacheControlFormat, CacheRetention, CompatKind, Context, DiagnosticCode,
+    DiagnosticErrorInfo, DoneStopReason, ErrorStopReason, ImageContent, MaxTokensField, Message,
+    Model, ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, OpenAiCompletionsCompat,
+    OpenRouterRouting, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
+    ThinkingContent, ThinkingFormat, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage,
+    Transport, Usage, UsageCost, UserContent as UserMessageContent,
+    UserContentBlock as UserOrToolContent, UserMessage,
 };
 
 // ---------------------------------------------------------------------------

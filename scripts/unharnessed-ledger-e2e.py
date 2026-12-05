@@ -279,9 +279,8 @@ def scenario_main():
     path = unharnessed(saved).get("path", "")
     session_id = saved["sessionId"]
     check("the session file is on disk", Path(path).is_file(), path)
-    # Exit-code assertions are omitted: the pre-existing todo E2E shows the
-    # same teardown panic on this binary, unrelated to the ledger.
-    agent.close()
+    code = agent.close()
+    check("the agent exits 0", code == 0, f"exit {code}")
     return path, session_id
 
 

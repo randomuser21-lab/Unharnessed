@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{anyhow, Result};
 
@@ -37,16 +37,17 @@ pub trait SettingsStorage: Send + Sync {
     /// all, while this port rebuilds the manager per call and would
     /// otherwise pay the full lock cycle each time). Writers must still go
     /// through [`Self::with_lock`], whose read-modify-write file protocol is
-    /// untouched.
+    /// untouched. The document is shared (`Arc`), so a cache hit costs a
+    /// refcount bump instead of a copy of the whole file.
     ///
     /// # Errors
     ///
     /// Returns an error when the storage fails to lock or read the scope's
     /// settings file. An absent file is `Ok(None)`, not an error.
-    fn read(&self, scope: SettingsScope) -> Result<Option<String>> {
+    fn read(&self, scope: SettingsScope) -> Result<Option<Arc<str>>> {
         let mut content = None;
         self.with_lock(scope, &mut |current| {
-            content = current;
+            content = current.map(Arc::from);
             None
         })?;
         Ok(content)
@@ -267,7 +268,7 @@ fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
 /// One validated document read held in the process-wide read-through cache.
 struct CachedRead {
     identity: FileIdentity,
-    content: String,
+    content: Arc<str>,
 }
 
 /// Validated content per settings document, process-wide: the read-through
@@ -298,7 +299,7 @@ impl SettingsStorage for FileSettingsStorage {
     /// against in-process writers (see [`process_lock`]), and an external
     /// write changes the stat identity, so the next read misses and
     /// re-reads fresh.
-    fn read(&self, scope: SettingsScope) -> Result<Option<String>> {
+    fn read(&self, scope: SettingsScope) -> Result<Option<Arc<str>>> {
         let path = self.path(scope);
         // Declared before `_process_guard` so the marker outlives the process
         // mutex it guards (reverse declaration order at drop).
@@ -318,13 +319,13 @@ impl SettingsStorage for FileSettingsStorage {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get(path) {
                 if entry.identity == identity {
-                    return Ok(Some(entry.content.clone()));
+                    return Ok(Some(Arc::clone(&entry.content)));
                 }
             }
         }
         // Miss: the full protocol read — the lock protocol is unchanged.
         let guard = Self::acquire_lock(path)?;
-        let content = fs::read_to_string(path)?;
+        let content: Arc<str> = Arc::from(fs::read_to_string(path)?);
         drop(guard);
         read_cache()
             .lock()
@@ -333,7 +334,7 @@ impl SettingsStorage for FileSettingsStorage {
                 path.to_path_buf(),
                 CachedRead {
                     identity,
-                    content: content.clone(),
+                    content: Arc::clone(&content),
                 },
             );
         Ok(Some(content))

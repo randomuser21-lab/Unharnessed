@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Refresh the catalog parity fixture (tests/fixtures/catalog.v1.json).
+Manual tool: run it by hand when the catalog fixture must be refreshed; no
+script or CI job calls it.
 
 The fixture is a byte-faithful snapshot of the real catalog repo
 (PrimeIntellect-ai/prime-agent-catalog, models/catalog.v1.json). The

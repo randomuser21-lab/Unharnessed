@@ -13,11 +13,11 @@ use url::Url;
 use crate::r#match::{contains, prefix, subsequence};
 
 /// The files the `@` menu offers at most.
-pub const SHOWN: usize = 50;
+pub(crate) const SHOWN: usize = 50;
 
 /// A mention in a text: from its `@` to its end, and the path it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mention {
+pub(crate) struct Mention {
     pub start: usize,
     pub end: usize,
     pub path: String,
@@ -27,7 +27,7 @@ pub struct Mention {
 const TRAILING: [char; 8] = ['.', ',', ';', ':', '!', '?', ')', ']'];
 
 /// The mentions in `text` whose path `known` says names something.
-pub fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention> {
+pub(crate) fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention> {
     let mut found = Vec::new();
     // Whether an `@` here would start a word.
     let mut opens = true;
@@ -83,7 +83,7 @@ pub fn mentions(text: &str, known: impl Fn(&str) -> bool) -> Vec<Mention> {
 
 /// How `path` is written after its `@`.
 #[must_use]
-pub fn written(path: &str) -> String {
+pub(crate) fn written(path: &str) -> String {
     if path.contains(char::is_whitespace) {
         format!("@\"{path}\"")
     } else {
@@ -94,7 +94,7 @@ pub fn written(path: &str) -> String {
 /// The `@` word the caret is in: from its `@` to its end, and what is
 /// typed of it up to the caret.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Word {
+pub(crate) struct Word {
     pub start: usize,
     pub end: usize,
     pub query: String,
@@ -102,7 +102,7 @@ pub struct Word {
 
 /// The `@` word of `text` the caret (its byte) is in, if it is in one.
 #[must_use]
-pub fn word_at(text: &str, caret: usize) -> Option<Word> {
+pub(crate) fn word_at(text: &str, caret: usize) -> Option<Word> {
     let head = text.get(..caret)?;
     // The word runs back to a space, which opens it, or to a quote, which does not.
     let edge = |ch: char| ch.is_whitespace() || ch == '"';
@@ -126,7 +126,7 @@ pub fn word_at(text: &str, caret: usize) -> Option<Word> {
 /// The folder's files as the `@` menu has them, and its subfolders: a
 /// mention may also name a folder (ending with `/`).
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Paths {
+pub(crate) struct Paths {
     files: Vec<String>,
     known: HashSet<String>,
 }
@@ -134,7 +134,7 @@ pub struct Paths {
 impl Paths {
     /// `files`, relative to the folder and `/`-separated.
     #[must_use]
-    pub fn of(files: Vec<String>) -> Paths {
+    pub(crate) fn of(files: Vec<String>) -> Paths {
         let mut known: HashSet<String> = HashSet::new();
         for file in &files {
             for (at, _) in file.match_indices('/') {
@@ -148,13 +148,13 @@ impl Paths {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
     /// Whether `path` names a file or a folder; a folder without its `/` too.
     #[must_use]
-    pub fn knows(&self, path: &str) -> bool {
+    pub(crate) fn knows(&self, path: &str) -> bool {
         self.known.contains(path) || self.known.contains(&format!("{path}/"))
     }
 
@@ -162,7 +162,7 @@ impl Paths {
     /// name, then anywhere in the path, then by its letters in order.
     /// Nothing typed: the least deep first.
     #[must_use]
-    pub fn find(&self, query: &str) -> Vec<String> {
+    pub(crate) fn find(&self, query: &str) -> Vec<String> {
         let query = query.to_lowercase();
         if query.is_empty() {
             let mut all: Vec<&String> = self.files.iter().collect();
@@ -199,7 +199,7 @@ fn rank(path: &str, query: &str) -> Option<u8> {
 
 /// A path's last part: a folder keeps its `/`.
 #[must_use]
-pub fn name_of(path: &str) -> &str {
+pub(crate) fn name_of(path: &str) -> &str {
     let inner = path.strip_suffix('/').unwrap_or(path);
     inner.rfind('/').map_or(path, |at| &path[at + 1..])
 }
@@ -223,7 +223,7 @@ fn resolved(folder: &Path, path: &str) -> PathBuf {
 /// prompt carries: each one's address and its path as written, each path
 /// once. The agent gets the path, not the content.
 #[must_use]
-pub fn links(folder: &Path, text: &str) -> Vec<(String, String)> {
+pub(crate) fn links(folder: &Path, text: &str) -> Vec<(String, String)> {
     let here = resolved(folder, "");
     let exists = |path: &str| {
         let full = resolved(folder, path);
@@ -246,7 +246,7 @@ pub fn links(folder: &Path, text: &str) -> Vec<(String, String)> {
 /// links as its last lines (`file:///…`); the ones its mentions account for
 /// go, or none of them does.
 #[must_use]
-pub fn without_links(text: &str) -> &str {
+pub(crate) fn without_links(text: &str) -> &str {
     let mut body = text;
     let mut linked: Vec<Option<String>> = Vec::new();
     while let Some((before, line)) = body.rsplit_once('\n') {

@@ -50,9 +50,8 @@ pub fn find_env_keys(provider: &str) -> Option<Vec<String>> {
 /// Get an API key for a provider from known environment variables.
 #[must_use]
 pub fn get_env_api_key(provider: &str) -> Option<String> {
-    let keys = find_env_keys(provider)?;
-    let first = keys.first()?;
-    let value = std::env::var(first).ok()?;
+    let env_var = get_api_key_env_vars(provider)?.into_iter().next()?;
+    let value = std::env::var(env_var).ok()?;
     (!value.is_empty()).then_some(value)
 }
 

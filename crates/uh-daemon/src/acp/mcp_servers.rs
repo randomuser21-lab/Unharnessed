@@ -64,7 +64,10 @@ pub(super) async fn handle_request(
         SET_TOKEN | LOGOUT => {
             let Some(server) = super::mcp::string_param(params, "id").ok() else {
                 let _ = tx
-                    .send(super::mcp::invalid_params(id, "id must be a non-empty string"))
+                    .send(super::mcp::invalid_params(
+                        id,
+                        "id must be a non-empty string",
+                    ))
                     .await;
                 return true;
             };
@@ -74,7 +77,10 @@ pub(super) async fn handle_request(
                 Some(Change::SetToken { server, token })
             } else {
                 let _ = tx
-                    .send(super::mcp::invalid_params(id, "token must be a non-empty string"))
+                    .send(super::mcp::invalid_params(
+                        id,
+                        "token must be a non-empty string",
+                    ))
                     .await;
                 return true;
             }

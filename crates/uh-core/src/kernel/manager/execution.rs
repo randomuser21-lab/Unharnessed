@@ -4,9 +4,8 @@
 use super::{
     anyhow, json, lock, AbortSignal, ActiveExecution, Arc, AsyncWriteExt, Duration, ExecuteResult,
     ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState, Value,
-    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
-    KERNEL_BUSY_INTERRUPT_INTERVAL_MS, KERNEL_BUSY_REUSE_WAIT_MS,
-    MAX_BACKGROUND_OUTPUT_CHARS,
+    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
+    KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
 };
 use crate::platform::process::{kill_pid, Signal};
 use std::fmt::Write as _;
@@ -97,7 +96,8 @@ impl Inner {
                 () = inner.busy_notify.notified() => return,
                 () = grace.cancelled() => {}
             }
-            if !matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution)) {
+            if !matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution))
+            {
                 return;
             }
             // The cell ignored the interrupt: kill the process. Teardown
@@ -112,7 +112,8 @@ impl Inner {
                 () = inner.busy_notify.notified() => {}
                 () = settle.cancelled() => {}
             }
-            if matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution)) {
+            if matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution))
+            {
                 inner.force_abort(&execution);
             }
         });

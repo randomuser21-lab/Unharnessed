@@ -10,7 +10,7 @@ usage: scripts/unharnessed-harness-e2e.py <out-dir>
 Writes <out-dir>/<case>.out (the command run, then its json-mode stdout) and
 <case>.err for every run, plus <case>-requests.json (the provider requests).
 The kernel venv lives in <out-dir> (UNHARNESSED_BIN picks the binary, default
-target/release/unharnessed). Exits non-zero when a check fails.
+target/debug/unharnessed). Exits non-zero when a check fails.
 """
 import json
 import os
@@ -22,7 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/release/unharnessed")).resolve())
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/debug/unharnessed")).resolve())
 OUT = Path(sys.argv[1]).resolve()
 HOME = OUT / "home"
 HOME.mkdir(parents=True, exist_ok=True)

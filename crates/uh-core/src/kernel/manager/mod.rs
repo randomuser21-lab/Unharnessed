@@ -576,7 +576,7 @@ impl ReplKernelManager {
 
     /// Diagnostics tail (kernel stderr, at most the last 8 KiB).
     #[must_use]
-    pub fn kernel_stderr(&self) -> String {
+    pub(crate) fn kernel_stderr(&self) -> String {
         lock(&self.inner.guarded).kernel_stderr.clone()
     }
 
@@ -956,9 +956,10 @@ impl ReplKernelManager {
 
     // ----------------------------------------------------- lifecycle (rest)
 
-    /// Resolves `true` when this call performed the cleanup (false: a
-    /// concurrent teardown won; a joiner\'s options are ignored — the first
-    /// caller\'s policy wins).
+    /// Resolves `true` when this call performed the cleanup, `false` when a
+    /// concurrent teardown won: a joiner waits for that teardown to finish
+    /// and its own `opts` are ignored — the first caller's snapshot/drain
+    /// policy is the one that runs.
     ///
     /// # Errors
     ///

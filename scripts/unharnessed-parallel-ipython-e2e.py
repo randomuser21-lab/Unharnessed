@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 WORK = OUT / "work"
@@ -44,13 +45,16 @@ def run_print(name, responses, args=None):
     """Run -p on a faux script; return (exit code, seconds, json events)."""
     script = json.dumps({"responses": responses})
     argv = args or ["--mode", "json", "--no-session", "go"]
-    with open(OUT / f"{name}.out", "w") as out:
+    err_path = OUT / f"{name}.err"
+    with open(OUT / f"{name}.out", "w") as out, open(err_path, "w") as err:
         out.write(f"$ UNHARNESSED_FAUX_SCRIPT='{script}' unharnessed {' '.join(argv)}\n")
         out.flush()
         start = time.time()
-        code = subprocess.run([BIN, *argv], cwd=WORK, stdout=out, stderr=subprocess.DEVNULL,
+        code = subprocess.run([BIN, *argv], cwd=WORK, stdout=out, stderr=err,
                               env=dict(ENV, UNHARNESSED_FAUX_SCRIPT=script), timeout=600).returncode
     seconds = time.time() - start
+    if code != 0:
+        print(f"# {name}: exit {code}\n{err_path.read_text()}", flush=True)
     lines = (OUT / f"{name}.out").read_text().splitlines()[1:]
     return code, seconds, [json.loads(line) for line in lines if line.startswith("{")]
 
@@ -101,21 +105,8 @@ def overlap(values):
     return max(0.0, min(end for _, end in values) - max(start for start, _ in values))
 
 
-CASES = {
-    "warmup": lambda: None,
-    "parallel": lambda: None,
-    "shared": lambda: None,
-    "dedup": lambda: None,
-    "error-cell": lambda: None,
-    "batch-details": lambda: None,
-    "cap": lambda: None,
-    "background": lambda: None,
-    "barrier": lambda: None,
-    "big-output": lambda: None,
-    "capture-fail": lambda: None,
-    "wake-during-turn": lambda: None,
-    "abort": lambda: None,
-}
+CASES = ("warmup", "parallel", "shared", "dedup", "error-cell", "batch-details", "cap",
+         "background", "barrier", "big-output", "capture-fail", "wake-during-turn", "abort")
 
 selected = sys.argv[2:] or list(CASES)
 

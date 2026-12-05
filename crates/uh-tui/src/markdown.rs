@@ -18,7 +18,7 @@ use crate::view::LEAVES;
 /// without the lone asterisk it may end on (half of a `**` to come). Code is
 /// left alone: a fenced block, an inline span.
 #[must_use]
-pub fn healed(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn healed(text: &str) -> std::borrow::Cow<'_, str> {
     let fences = text
         .lines()
         .filter(|line| line.trim_start().starts_with("```"))
@@ -114,14 +114,28 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
             widths[at] = widths[at].max(width(cell));
         }
     }
-    while widths.iter().sum::<usize>() > budget {
+    let mut used: usize = widths.iter().sum();
+    while used > budget {
         let widest = (0..columns).max_by_key(|at| widths[*at])?;
         if widths[widest] <= COLUMN_LEAST {
             return None;
         }
         widths[widest] -= 1;
+        used -= 1;
     }
-    let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
+    // One row of spaces, as wide as the table: the gaps and the padding are
+    // cut from it.
+    let spaces = vec![
+        Glyph {
+            ch: ' ',
+            more: None,
+            width: 1,
+            ink: Ink::faint(),
+            src: 0,
+        };
+        room + 1
+    ];
+    let space = |cells: usize| &spaces[..cells];
     let mut out = Vec::new();
     for (at, row) in table.rows.iter().enumerate() {
         let cells: Vec<Vec<Vec<Glyph>>> = (0..columns)
@@ -135,7 +149,7 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
             let mut glyphs = Vec::new();
             for (column, cell) in cells.iter().enumerate() {
                 if column > 0 {
-                    glyphs.extend(space(TABLE_GAP));
+                    glyphs.extend_from_slice(space(TABLE_GAP));
                 }
                 let text = cell.get(line).cloned().unwrap_or_default();
                 let pad = widths[column].saturating_sub(width(&text));
@@ -144,9 +158,9 @@ fn table_rows(table: &Table, room: usize) -> Option<Vec<Vec<Glyph>>> {
                     Some(Alignment::Center) => pad / 2,
                     _ => 0,
                 };
-                glyphs.extend(space(before));
+                glyphs.extend_from_slice(space(before));
                 glyphs.extend(text);
-                glyphs.extend(space(pad - before));
+                glyphs.extend_from_slice(space(pad - before));
             }
             out.push(glyphs);
         }
@@ -183,12 +197,13 @@ struct Page {
 const KEPT_PAGES: usize = 32;
 const KEPT_BYTES: usize = 1 << 20;
 
-/// A page kept as it was rendered, with the text it came from.
 struct KeptPage {
     text: String,
     width: usize,
     base: Ink,
     lines: Vec<Line>,
+    /// Each row's alpha before the leaves dimmed it.
+    plain: Vec<f32>,
 }
 
 /// The pages rendered lately. A turn's answer is laid out again at every frame
@@ -196,7 +211,7 @@ struct KeptPage {
 /// width: those pages are kept, and the ones the newest pushes out are the
 /// oldest.
 #[derive(Default)]
-pub struct Pages {
+pub(crate) struct Pages {
     kept: VecDeque<KeptPage>,
     bytes: usize,
     /// What the last page kept was drawn with, beside its own ink: the rows
@@ -208,18 +223,16 @@ pub struct Pages {
 impl Pages {
     /// The pages kept are to be drawn with their last `leaves` rows dimmed, as
     /// the turn they belong to draws them.
-    pub fn leave(&mut self, leaves: usize) {
+    pub(crate) fn leave(&mut self, leaves: usize) {
         if self.leaves == leaves {
             return;
         }
         self.leaves = leaves;
-        // No leaves to dim is no row dimmed, and not the whole page.
-        let from = leaves;
         for page in &mut self.kept {
-            let from = from.min(page.lines.len());
-            for line in &mut page.lines[from..] {
-                line.alpha *= LEAVES;
+            for (line, plain) in page.lines.iter_mut().zip(&page.plain) {
+                line.alpha = *plain;
             }
+            dim(&mut page.lines, leaves);
         }
     }
 
@@ -238,7 +251,7 @@ impl Pages {
 
 /// `text` as rows of at most `width` cells, in `base` ink.
 #[must_use]
-pub fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
+pub(crate) fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
     render_kept(text, width, base, None, true)
 }
 
@@ -249,7 +262,13 @@ pub fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
 /// in the same ink, so what comes back is what `render` would have given, to
 /// the glyph.
 #[must_use]
-pub fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink, keep: bool) -> Vec<Line> {
+pub(crate) fn kept(
+    pages: &mut Pages,
+    text: &str,
+    width: usize,
+    base: Ink,
+    keep: bool,
+) -> Vec<Line> {
     render_kept(text, width, base, Some(pages), keep)
 }
 
@@ -261,33 +280,29 @@ fn render_kept(
     keep: bool,
 ) -> Vec<Line> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
-    let taken = pages.as_deref_mut().and_then(|pages| {
-        let at = pages
-            .kept
-            .iter()
-            .position(|page| page.text == text && page.width == width && page.base == base)?;
-        pages.kept.remove(at)
-    });
+    // A text still streaming is never looked up: the doc of `kept` says so.
+    let taken = keep
+        .then(|| {
+            pages.as_deref_mut().and_then(|pages| {
+                let at = pages.kept.iter().position(|page| {
+                    page.text == text && page.width == width && page.base == base
+                })?;
+                pages.kept.remove(at)
+            })
+        })
+        .flatten();
     // The page is let go of, so the one that comes back is held alone: the wave
     // and the rest draw on it.
     if let Some(page) = taken {
         return page.lines;
     }
     let mut lines = laid_out(text, width, base);
-    // No leaves to dim is no row dimmed, and not the whole page.
-    if leaves > 0 {
-        let from = leaves.min(lines.len());
-        for line in &mut lines[from..] {
-            line.alpha *= LEAVES;
-        }
-    }
+    let plain: Vec<f32> = lines.iter().map(|line| line.alpha).collect();
+    dim(&mut lines, leaves);
     let Some(pages) = pages else {
         return lines;
     };
-    if !keep {
-        return lines;
-    }
-    if text.len() > KEPT_BYTES {
+    if !keep || text.len() > KEPT_BYTES {
         return lines;
     }
     while pages.kept.len() >= KEPT_PAGES || pages.bytes + text.len() > KEPT_BYTES {
@@ -297,14 +312,26 @@ fn render_kept(
         pages.bytes -= dropped.text.len();
     }
     pages.bytes += text.len();
-    pages.leaves = 0;
+    pages.leaves = leaves;
     pages.kept.push_back(KeptPage {
         text: text.to_string(),
         width,
         base,
         lines: lines.clone(),
+        plain,
     });
     lines
+}
+
+/// The last `leaves` rows of `lines` dimmed; none when there are none.
+fn dim(lines: &mut [Line], leaves: usize) {
+    if leaves == 0 {
+        return;
+    }
+    let from = leaves.min(lines.len());
+    for line in lines.iter_mut().skip(from) {
+        line.alpha *= LEAVES;
+    }
 }
 
 fn laid_out(text: &str, width: usize, base: Ink) -> Vec<Line> {

@@ -4,13 +4,13 @@
 
 use serde_json::Value;
 
-use crate::r#match::contains;
 use crate::providers::Provider;
+use crate::r#match::contains;
 use crate::text::clean;
 
 /// One model of the session's `model` option.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Model {
+pub(crate) struct Model {
     /// What the option takes to select it.
     pub value: String,
     pub id: String,
@@ -29,7 +29,7 @@ pub struct Model {
 /// comes without its details (the one in use, when the agent only knows
 /// it by its session) stays as `known` had it.
 #[must_use]
-pub fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
+pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
     let entries = option.get("options").and_then(Value::as_array);
     let flat = entries.into_iter().flatten().flat_map(|entry| {
         match entry.get("options").and_then(Value::as_array) {
@@ -79,13 +79,13 @@ fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
 
 /// A provider's name, as its row gives it; its id while there is none.
 #[must_use]
-pub fn maker(providers: &[Provider], id: &str) -> String {
+pub(crate) fn maker(providers: &[Provider], id: &str) -> String {
     row(providers, id).map_or_else(|| clean(id), |row| row.name.clone())
 }
 
 /// A subscription pays for the provider's models: they have no price per token.
 #[must_use]
-pub fn subscribed(providers: &[Provider], id: &str) -> bool {
+pub(crate) fn subscribed(providers: &[Provider], id: &str) -> bool {
     row(providers, id).is_some_and(|row| row.connected && row.key.subscription)
 }
 
@@ -93,7 +93,7 @@ pub fn subscribed(providers: &[Provider], id: &str) -> bool {
 /// `query`; those of provider `first` first, then by provider's name, each
 /// provider's in the order the agent gave them.
 #[must_use]
-pub fn matching<'a>(
+pub(crate) fn matching<'a>(
     models: &'a [Model],
     query: &str,
     providers: &[Provider],
@@ -104,12 +104,12 @@ pub fn matching<'a>(
     let mut found: Vec<(String, &Model)> = models
         .iter()
         .filter_map(|model| {
-            let maker = maker(providers, &model.provider);
-            let all = format!("{} {} {maker}", model.name, model.id).to_lowercase();
+            let maker = maker(providers, &model.provider).to_lowercase();
+            let all = format!("{} {} {}", model.name, model.id, maker).to_lowercase();
             words
                 .iter()
                 .all(|word| contains(&all, word))
-                .then_some((maker.to_lowercase(), model))
+                .then_some((maker, model))
         })
         .collect();
     // Stable: a provider's models stay as they came.
@@ -122,7 +122,7 @@ pub fn matching<'a>(
 
 /// `1M`, `400K`, `128K`: a count of tokens.
 #[must_use]
-pub fn tokens(count: u64) -> String {
+pub(crate) fn tokens(count: u64) -> String {
     match count {
         1_000_000.. => format!("{}M", trimmed(count as f64 / 1e6, 1)),
         1_000.. => format!("{}K", (count as f64 / 1e3).round()),
@@ -132,7 +132,7 @@ pub fn tokens(count: u64) -> String {
 
 /// `$4`, `$1.25`, `$0.075`: a price.
 #[must_use]
-pub fn dollars(amount: f64) -> String {
+pub(crate) fn dollars(amount: f64) -> String {
     format!("${}", trimmed(amount, if amount < 1.0 { 3 } else { 2 }))
 }
 
@@ -150,7 +150,7 @@ fn trimmed(value: f64, digits: usize) -> String {
 /// context window, then what a million tokens cost, in and out, unless a
 /// subscription pays (`priced`) or the price is unknown.
 #[must_use]
-pub fn specs(model: &Model, priced: bool) -> [Option<String>; 3] {
+pub(crate) fn specs(model: &Model, priced: bool) -> [Option<String>; 3] {
     let window = (model.window > 0).then(|| tokens(model.window));
     let cost = (model.cost).filter(|(input, output)| priced && (*input > 0.0 || *output > 0.0));
     let input = cost.map(|(input, _)| format!("{}/M in", dollars(input)));

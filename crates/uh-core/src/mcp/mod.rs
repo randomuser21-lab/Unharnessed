@@ -2,6 +2,12 @@
 //! kernel; the host only gates integration skills by auth and serves `mcp.*`
 //! host requests. Port of core/mcp/mcp-manager.ts plus the TS MCP catalog
 //! (the OAuth flow lives in the `oauth*` submodules).
+//!
+//! This module is a public facade: the catalog schema, the connection
+//! status views and the OAuth callback types are part of the host-facing
+//! surface (the CLI/daemon layers and the `/mcp` picker consume them), not
+//! crate-internal helpers. Only the modules that are not re-exported stay
+//! private.
 
 mod catalog_plugin_views;
 mod catalog_schema;
@@ -435,9 +441,9 @@ impl McpManager {
         let mut acp_servers = self.acp_servers.lock().unwrap();
         let unchanged = next.len() == acp_servers.len()
             && next.iter().all(|(name, config)| {
-                acp_servers.get(name).is_some_and(|current| {
-                    serde_json::to_value(current).ok() == serde_json::to_value(config).ok()
-                })
+                acp_servers
+                    .get(name)
+                    .is_some_and(|current| current == config)
             });
         if unchanged {
             return Ok(false);
@@ -462,7 +468,9 @@ impl McpManager {
             ..
         } = &integration.config
         else {
-            unreachable!("stdio handled above");
+            // Stdio returned above; a non-HTTP config cannot reach here, and
+            // the fail-closed answer is the safe one if it ever does.
+            return false;
         };
         let all = self.auth_storage_blocking_snapshot();
         let credential = all
@@ -721,7 +729,6 @@ impl McpManager {
         servers.sort();
         servers
     }
-
 }
 
 fn is_generic_server_name(name: &str) -> bool {

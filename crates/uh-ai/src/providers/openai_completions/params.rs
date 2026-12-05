@@ -23,7 +23,8 @@ pub(crate) fn build_params(
     cache_retention: CacheRetention,
     cache_control: Option<&OpenAICompatCacheControl>,
 ) -> Value {
-    let options = options.cloned().unwrap_or_default();
+    let default_options = OpenAICompletionsOptions::default();
+    let options = options.unwrap_or(&default_options);
     let messages = convert_messages(model, context, compat);
     let mut params = Map::new();
     params.insert("model".into(), json!(model.id));
@@ -327,7 +328,6 @@ pub(crate) fn build_headers(
     options_headers: Option<&HashMap<String, String>>,
     cache_session_id: Option<&str>,
     compat: &ResolvedCompat,
-    conversation_id: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::new();
     for (name, value) in model.headers.iter().flatten() {
@@ -350,7 +350,6 @@ pub(crate) fn build_headers(
     }
 
     headers.insert(0, ("Authorization".into(), format!("Bearer {api_key}")));
-    let _ = conversation_id;
     headers
 }
 
@@ -371,7 +370,7 @@ mod tests {
         let model = models_generated::get_model("openai", "gpt-4")
             .expect("the catalog carries an openai model");
         let compat = crate::providers::openai_completions::get_compat(model);
-        let headers = build_headers(model, "k", None, None, &compat, None);
+        let headers = build_headers(model, "k", None, None, &compat);
         std::env::remove_var("PRIME_TEAM_ID");
         assert!(
             headers
@@ -385,7 +384,7 @@ mod tests {
             "X-Prime-Team-ID".to_string(),
             "auth-owner-team".to_string(),
         )]);
-        let headers = build_headers(model, "k", Some(&caller), None, &compat, None);
+        let headers = build_headers(model, "k", Some(&caller), None, &compat);
         assert!(
             headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("X-Prime-Team-ID") && value == "auth-owner-team"

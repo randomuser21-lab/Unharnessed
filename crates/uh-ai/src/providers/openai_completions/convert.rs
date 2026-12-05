@@ -15,7 +15,11 @@ use crate::types::{
 /// Port of `convertMessages` including tool-result bridging and image replay.
 // Long by design (a 1:1 port of the upstream provider shape); refactoring is out of scope for the zero-behavior pedantic sweep.
 #[allow(clippy::too_many_lines)]
-pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompat) -> Vec<Value> {
+pub(crate) fn convert_messages(
+    model: &Model,
+    context: &Context,
+    compat: &ResolvedCompat,
+) -> Vec<Value> {
     use crate::types::Message;
     let mut params: Vec<Value> = Vec::new();
 
@@ -360,7 +364,7 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
 }
 
 /// Normalize a tool call ID for providers that reject long/pipe-separated IDs.
-pub fn normalize_tool_call_id(id: &str, model: &Model) -> String {
+pub(crate) fn normalize_tool_call_id(id: &str, model: &Model) -> String {
     if id.contains('|') {
         let call_id = id.split('|').next().unwrap_or("");
         call_id
@@ -381,7 +385,7 @@ pub fn normalize_tool_call_id(id: &str, model: &Model) -> String {
     }
 }
 
-pub fn convert_tools(tools: &[Tool], compat: &ResolvedCompat) -> Vec<Value> {
+pub(crate) fn convert_tools(tools: &[Tool], compat: &ResolvedCompat) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
@@ -440,7 +444,7 @@ pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
         total_tokens: input + output_tokens + cache_read_tokens + cache_write_tokens,
         cost: UsageCost::default(),
     };
-    calculate_cost(model, &mut usage, None);
+    calculate_cost(model, &mut usage);
     // OpenRouter reports billing truth in usage, already priced by the endpoint
     // and service tier that served the request
     // (https://openrouter.ai/docs/api-reference/overview). Trust it over the

@@ -5,9 +5,7 @@
 // the narrowing sits at OS/protocol boundaries where the values are
 // bounded (pid syscalls, epoch/elapsed milliseconds, calendar math,
 // guarded parses), and checked conversions would add panic paths where
-// silent wrap was deliberate (the one genuinely-suspect family, args.rs's
-// parse_positive_u32 lacking its u32::MAX bound, is flagged in the lane
-// dossier for the conductor).
+// silent wrap was deliberate.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -27,135 +25,15 @@
 //! The in-process mode runs the faux provider with a models.json fixture
 //! model, so a switch is observable end to end.
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
+mod common;
+
+use common::AcpChild;
+
 const TIMEOUT: Duration = Duration::from_mins(1);
-
-struct AcpChild {
-    child: Child,
-    stdin: std::process::ChildStdin,
-    lines: Receiver<String>,
-    next_id: u64,
-    /// Held so the child's cwd outlives the process.
-    home: tempfile::TempDir,
-}
-
-impl AcpChild {
-    /// Spawn the ACP binary with a models.json fixture in place before the
-    /// process starts (discovery reads it through the registry).
-    fn spawn_with_models(
-        args: &[&str],
-        script: &serde_json::Value,
-        models_json: Option<serde_json::Value>,
-        extra_env: &[(String, String)],
-    ) -> AcpChild {
-        let home = tempfile::TempDir::new().unwrap();
-        let agent_dir = home.path().join("agent");
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        if let Some(models) = models_json {
-            std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
-        }
-        let bin = env!("CARGO_BIN_EXE_unharnessed");
-        let mut command = Command::new(bin);
-        command
-            .args(args)
-            .env("HOME", home.path())
-            // The CLI's agent dir (`UNHARNESSED_CODING_AGENT_DIR`) is where
-            // the registry reads models.json from; the runtime env name
-            // rides along for the kernel-side paths.
-            .env("UNHARNESSED_CODING_AGENT_DIR", &agent_dir)
-            .env("UNHARNESSED_AGENT_DIR", &agent_dir)
-            .env("UNHARNESSED_FAUX_SCRIPT", script.to_string());
-        for (key, value) in extra_env {
-            command.env(key, value);
-        }
-        let mut child = command
-            .current_dir(home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("binary present");
-        let stdin = child.stdin.take().expect("stdin piped");
-        let stdout = child.stdout.take().expect("stdout piped");
-        let (tx, lines) = channel();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(line) => {
-                        if tx.send(line).is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => return,
-                }
-            }
-        });
-        AcpChild {
-            child,
-            stdin,
-            lines,
-            next_id: 0,
-            home,
-        }
-    }
-
-    fn send(&mut self, frame: &Value) {
-        let mut line = serde_json::to_string(&frame).unwrap();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn request(&mut self, method: &str, params: &Value) -> u64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        id
-    }
-
-    fn wait_response(&mut self, id: u64, timeout: Duration) -> (Value, Vec<Value>) {
-        let deadline = Instant::now() + timeout;
-        let mut notifications = Vec::new();
-        loop {
-            let timeout_left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !timeout_left.is_zero(),
-                "timed out waiting for response {id}"
-            );
-            match self.lines.recv_timeout(timeout_left) {
-                Ok(line) => {
-                    let frame: Value = serde_json::from_str(&line).expect("valid JSON line");
-                    if frame.get("id").and_then(Value::as_u64) == Some(id)
-                        && (frame.get("result").is_some() || frame.get("error").is_some())
-                    {
-                        return (frame, notifications);
-                    }
-                    notifications.push(frame);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("timed out waiting for response {id}")
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("ACP server closed stdout")
-                }
-            }
-        }
-    }
-}
-
-impl Drop for AcpChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 fn initialize_params() -> Value {
     json!({
@@ -520,7 +398,7 @@ fn acp_in_process_failed_settings_persist_keeps_the_session_coherent() {
     );
     // The global settings file as a directory: every settings write
     // fails at its read step, deterministically.
-    std::fs::create_dir_all(client.home.path().join("agent").join("settings.json")).unwrap();
+    std::fs::create_dir_all(client.home().path().join("agent").join("settings.json")).unwrap();
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
     let new = client.request("session/new", &json!({ "mcpServers": [] }));

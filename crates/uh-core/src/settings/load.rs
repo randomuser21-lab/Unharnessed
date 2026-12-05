@@ -163,4 +163,22 @@ mod tests {
             Some(vec!["~/catalog.json".to_string()])
         );
     }
+
+    /// The known-field registry must match the serde shape: a field added to
+    /// `Settings` without a registry entry would keep a wrong-typed value in
+    /// `extra` instead of loading as unset.
+    #[test]
+    fn known_fields_match_the_settings_serde_shape() {
+        let value = serde_json::to_value(Settings::default()).expect("serialize defaults");
+        let mut wire: Vec<&str> = value
+            .as_object()
+            .expect("settings object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        wire.sort_unstable();
+        let mut known = KNOWN_FIELDS.to_vec();
+        known.sort_unstable();
+        assert_eq!(known, wire);
+    }
 }

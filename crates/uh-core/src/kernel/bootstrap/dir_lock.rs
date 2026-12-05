@@ -9,10 +9,6 @@ use super::venv::{
     BOOTSTRAP_LOCK_NAME, BOOTSTRAP_LOCK_RETRY_MS, BOOTSTRAP_LOCK_STALE_WITHOUT_PID_MS,
 };
 
-fn is_process_alive(pid: u32) -> bool {
-    crate::platform::process::pid_exists(pid)
-}
-
 /// A `link(2)`-published lock file: born with owner content, EEXIST the only
 /// collision signal; stale locks are renamed aside, verified, then reclaimed.
 /// Ported from `utils/dir-lock.ts`.
@@ -69,7 +65,7 @@ fn try_acquire_dir_lock(lock_path: &Path) -> anyhow::Result<DirLockAttempt> {
     };
     let stale = match judge {
         None => lock_missing_pid_is_stale(lock_path),
-        Some(pid) => !is_process_alive(pid),
+        Some(pid) => !crate::platform::process::pid_exists(pid),
     };
     let result = if stale {
         let aside_path = lock_path.with_file_name(format!(
@@ -115,8 +111,8 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
         BOOTSTRAP_LOCK_NAME
     ));
     std::fs::create_dir_all(lock_dir.parent().unwrap_or(Path::new("/")))?;
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS);
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS);
     loop {
         match try_acquire_dir_lock(&lock_dir)? {
             DirLockAttempt::Acquired => {

@@ -184,6 +184,8 @@ pub struct McpServiceSetup {
     pub fields: Option<Vec<McpSetupField>>,
     /// INFORMATIONAL readiness; never a connect gate.
     pub readiness: Option<Readiness>,
+    /// Parsed for wire fidelity under `deny_unknown_fields` (an upstream
+    /// catalog that carries it must still load); no host surface reads it.
     pub requirement: Option<SetupRequirement>,
 }
 

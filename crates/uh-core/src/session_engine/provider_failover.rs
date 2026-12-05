@@ -43,10 +43,9 @@ use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
     has_emitted_model_output, has_provider_stream_failure, is_agent_lifecycle_failure,
     is_context_overflow_failure, is_faux_provider_queue_exhausted,
-    is_permanent_provider_failure_kind, is_unsupported_tool_failure,
-    provider_retry_delay_jittered, provider_stream_failure_kind,
-    provider_stream_failure_retry_after_ms, provider_stream_failure_status, retry_jitter_rand01,
-    ProviderRetryDelay, ProviderRetryPolicy,
+    is_permanent_provider_failure_kind, is_unsupported_tool_failure, provider_retry_delay_jittered,
+    provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
+    provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
 };
 
 /// The provider-failover policy: per-provider retry budget and backoff
@@ -379,9 +378,7 @@ where
                         from = %previous,
                         to = %next.id,
                     );
-                    substitutions.push(
-                        format!("model substituted: {previous} -> {}", next.id),
-                    );
+                    substitutions.push(format!("model substituted: {previous} -> {}", next.id));
                 }
             }
             current_model_id = Some(next.id.clone());
@@ -758,13 +755,8 @@ mod tests {
         };
         let schedule: Vec<u64> = (1..=7)
             .map(|attempt| {
-                match failover_retry_delay_jittered(
-                    attempt,
-                    None,
-                    &failover,
-                    &quick_policy(),
-                    0.5,
-                ) {
+                match failover_retry_delay_jittered(attempt, None, &failover, &quick_policy(), 0.5)
+                {
                     ProviderRetryDelay::Wait { delay_ms } => delay_ms,
                     ProviderRetryDelay::ExceedsCap { .. } => panic!("no cap rejection"),
                 }

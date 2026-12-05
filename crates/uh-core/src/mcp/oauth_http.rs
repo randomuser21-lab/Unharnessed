@@ -6,9 +6,9 @@
 //! that never follows redirects (the TS flow passes `redirect: "error"`,
 //! so a redirected request must fail instead of silently following).
 
-use anyhow::{Context, Result};
 #[cfg(test)]
 use anyhow::anyhow;
+use anyhow::{Context, Result};
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
@@ -174,10 +174,7 @@ impl ScriptedHttp {
                     url.to_string(),
                     OAuthHttpResponse {
                         status,
-                        headers: vec![(
-                            "content-type".to_string(),
-                            "application/json".to_string(),
-                        )],
+                        headers: vec![("content-type".to_string(), "application/json".to_string())],
                         body: body.to_string(),
                     },
                 )

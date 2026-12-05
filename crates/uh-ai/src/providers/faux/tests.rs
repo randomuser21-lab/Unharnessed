@@ -38,6 +38,36 @@ async fn event_types(model: &Model, context: &Context) -> Vec<&'static str> {
 }
 
 #[tokio::test]
+async fn token_size_max_zero_still_streams() {
+    // `token_size_max: 0` used to panic in the min-token clamp.
+    let registration = register_faux_provider(RegisterFauxProviderOptions {
+        token_size_max: Some(0),
+        ..Default::default()
+    });
+    registration.set_responses(vec![text_msg("hello")]);
+    let context = Context {
+        system_prompt: None,
+        messages: vec![user_text("hi")],
+        tools: None,
+    };
+    let response = complete(&registration.get_model(), &context, None)
+        .await
+        .unwrap();
+    assert_eq!(response.content, vec![faux_text("hello")]);
+    registration.unregister();
+}
+
+#[test]
+#[should_panic(expected = "at least one model")]
+fn get_model_panics_on_an_empty_model_list() {
+    let registration = register_faux_provider(RegisterFauxProviderOptions {
+        models: Some(Vec::new()),
+        ..Default::default()
+    });
+    let _ = registration.get_model();
+}
+
+#[tokio::test]
 async fn registers_a_custom_provider_and_estimates_usage() {
     let registration = register();
     registration.set_responses(vec![text_msg("hello world")]);

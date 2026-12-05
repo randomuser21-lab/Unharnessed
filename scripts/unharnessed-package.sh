@@ -16,7 +16,7 @@
 # Cargo.toml), whose release the archive is attached to.
 #   UNHARNESSED_BIN=<file>           archive this binary, build nothing
 #   UNHARNESSED_PACKAGE_VERSION=<v>  the version to say, instead
-set -eu
+set -euo pipefail
 
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 

@@ -19,9 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::session::manager::SessionManager;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use crate::session::manager::SessionManager;
 
 /// Directory name, under the session directory, that holds the side store.
 pub const CONTEXT_STORE_DIR: &str = "context-store";

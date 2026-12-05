@@ -145,19 +145,17 @@ fn parses_retry_after_headers() {
     assert_eq!(parse_retry_after_ms(&headers), Some(3000));
 }
 
-/// Connection-level failures carry the per-family texts the TS binary
-/// surfaces (verified by the provider-error probe), never classify, and
-/// record the family's `error.name` / `err.code`.
+/// Connection-level failures carry the openai/anthropic SDK family's fixed
+/// texts the TS binary surfaces, never classify, and record the plain
+/// `Error` name with no error code.
 #[test]
 fn connection_error_texts() {
     let connect = ProviderError::Connection(ProviderConnectionError {
         kind: ConnectionErrorKind::Connect,
-        profile: ConnectionErrorProfile::Sdk,
         cause: "tcp connect error".to_string(),
     });
     let timeout = ProviderError::Connection(ProviderConnectionError {
         kind: ConnectionErrorKind::Timeout,
-        profile: ConnectionErrorProfile::Sdk,
         cause: "request exceeded the 10000ms timeout".to_string(),
     });
     assert_eq!(connect.to_string(), "Connection error.");
@@ -176,192 +174,6 @@ fn connection_error_texts() {
         diagnostic_error_info(&connect).name.as_deref(),
         Some("Error")
     );
-
-    let raw_connect = ProviderError::Connection(ProviderConnectionError {
-        kind: ConnectionErrorKind::Connect,
-        profile: ConnectionErrorProfile::RawFetch,
-        cause: "tcp connect error".to_string(),
-    });
-    assert_eq!(
-        raw_connect.to_string(),
-        "Unable to connect. Is the computer able to access the url?"
-    );
-    let raw_info = extract_stream_failure_info(&raw_connect);
-    assert_eq!(
-        raw_info.provider_error_type.as_deref(),
-        Some("ConnectionRefused")
-    );
-    assert_eq!(raw_info.kind, StreamFailureKind::Unknown);
-    assert_eq!(
-        diagnostic_error_info(&raw_connect).name.as_deref(),
-        Some("TypeError")
-    );
-
-    let mistral_connect = ProviderError::Connection(ProviderConnectionError {
-        kind: ConnectionErrorKind::Connect,
-        profile: ConnectionErrorProfile::MistralSdk,
-        cause: "tcp connect error".to_string(),
-    });
-    assert_eq!(
-        mistral_connect.to_string(),
-        "Unexpected HTTP client error: TypeError: Unable to connect. Is the computer able to access the url?"
-    );
-    assert_eq!(
-        diagnostic_error_info(&mistral_connect).name.as_deref(),
-        Some("UnexpectedClientError")
-    );
-    assert_eq!(
-        extract_stream_failure_info(&mistral_connect)
-            .provider_error_type
-            .as_deref(),
-        Some("UnexpectedClientError")
-    );
-
-    let aws_connect = ProviderError::Connection(ProviderConnectionError {
-        kind: ConnectionErrorKind::Connect,
-        profile: ConnectionErrorProfile::AwsHttp1 {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-        },
-        cause: "tcp connect error".to_string(),
-    });
-    assert_eq!(aws_connect.to_string(), "connect ECONNREFUSED 127.0.0.1:1");
-    assert_eq!(
-        diagnostic_error_info(&aws_connect).name.as_deref(),
-        Some("Error")
-    );
-    assert_eq!(
-        extract_stream_failure_info(&aws_connect)
-            .provider_error_type
-            .as_deref(),
-        Some("ECONNREFUSED")
-    );
-}
-
-/// The AWS http2 transport failure texts (TS-binary verified, bedrock
-/// http2 mode): connect-refused stream cancel, pre-response protocol
-/// error, and the mid-stream classes carrying the AWS SDK deserialization
-/// hint.
-#[test]
-fn aws_http2_transport_texts() {
-    let profile = || ConnectionErrorProfile::AwsHttp2 {
-        host: "127.0.0.1".to_string(),
-        port: 1,
-    };
-    let error = |kind| {
-        ProviderError::Connection(ProviderConnectionError {
-            kind,
-            profile: profile(),
-            cause: "transport".to_string(),
-        })
-    };
-
-    // Refused connect: the canceled pending stream embeds the node-style
-    // connect cause.
-    let connect = error(ConnectionErrorKind::Connect);
-    assert_eq!(
-        connect.to_string(),
-        "The pending stream has been canceled (caused by: connect ECONNREFUSED 127.0.0.1:1)"
-    );
-    let info = extract_stream_failure_info(&connect);
-    assert_eq!(info.kind, StreamFailureKind::Unknown);
-    assert_eq!(
-        info.provider_error_type.as_deref(),
-        Some("ERR_HTTP2_STREAM_CANCEL")
-    );
-    assert_eq!(
-        diagnostic_error_info(&connect).name.as_deref(),
-        Some("Error")
-    );
-
-    // An HTTP/1.1 answer at a prior-knowledge h2 peer.
-    let protocol = error(ConnectionErrorKind::H2Request(H2Failure::Protocol));
-    assert_eq!(protocol.to_string(), "Protocol error");
-    let info = extract_stream_failure_info(&protocol);
-    assert_eq!(info.provider_error_type.as_deref(), Some("ERR_HTTP2_ERROR"));
-    assert_eq!(
-        diagnostic_error_info(&protocol).name.as_deref(),
-        Some("Error")
-    );
-
-    // RST_STREAM mid-body: the nghttp2 code name plus the AWS SDK's
-    // deserialization hint.
-    let reset = error(ConnectionErrorKind::H2MidStream(H2Failure::StreamReset {
-        nghttp2_code: "NGHTTP2_INTERNAL_ERROR".to_string(),
-    }));
-    assert_eq!(
-        reset.to_string(),
-        "Stream closed with error code NGHTTP2_INTERNAL_ERROR\n  Deserialization error: to see the raw response, inspect the hidden field {error}.$response on this object."
-    );
-    let info = extract_stream_failure_info(&reset);
-    assert_eq!(
-        info.provider_error_type.as_deref(),
-        Some("ERR_HTTP2_STREAM_ERROR")
-    );
-
-    // GOAWAY mid-body: the numeric session code plus the hint.
-    let session = error(ConnectionErrorKind::H2MidStream(H2Failure::SessionClosed {
-        code: 1,
-    }));
-    assert_eq!(
-        session.to_string(),
-        "Session closed with error code 1\n  Deserialization error: to see the raw response, inspect the hidden field {error}.$response on this object."
-    );
-    let info = extract_stream_failure_info(&session);
-    assert_eq!(
-        info.provider_error_type.as_deref(),
-        Some("ERR_HTTP2_SESSION_ERROR")
-    );
-
-    // Socket reset/close mid-body: the canceled pending stream plus the
-    // hint (no connect cause — the request had already gone out).
-    let canceled = error(ConnectionErrorKind::H2MidStream(H2Failure::Canceled));
-    assert_eq!(
-        canceled.to_string(),
-        "The pending stream has been canceled\n  Deserialization error: to see the raw response, inspect the hidden field {error}.$response on this object."
-    );
-    let info = extract_stream_failure_info(&canceled);
-    assert_eq!(
-        info.provider_error_type.as_deref(),
-        Some("ERR_HTTP2_STREAM_CANCEL")
-    );
-}
-
-/// The AWS http1 handler's pre-response reset text (TS-binary verified):
-/// node's `read ECONNRESET` recorded under a `TimeoutError` name with the
-/// `ECONNRESET` code.
-#[test]
-fn aws_http1_reset_text() {
-    let reset = ProviderError::Connection(ProviderConnectionError {
-        kind: ConnectionErrorKind::Reset,
-        profile: ConnectionErrorProfile::AwsHttp1 {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-        },
-        cause: "connection closed".to_string(),
-    });
-    assert_eq!(reset.to_string(), "read ECONNRESET");
-    let info = extract_stream_failure_info(&reset);
-    assert_eq!(info.provider_error_type.as_deref(), Some("ECONNRESET"));
-    assert_eq!(info.kind, StreamFailureKind::Unknown);
-    assert_eq!(
-        diagnostic_error_info(&reset).name.as_deref(),
-        Some("TimeoutError")
-    );
-}
-
-/// Mid-stream protocol failures (h2 framing errors inside the body)
-/// surface the deserialization hint too, like every failure the AWS
-/// SDK's event-stream reader can hit.
-#[test]
-fn h2_mid_stream_protocol_hint() {
-    let failure = H2Failure::Protocol;
-    assert_eq!(
-        h2_failure_message(&failure, true),
-        "Protocol error\n  Deserialization error: to see the raw response, inspect the hidden field {error}.$response on this object."
-    );
-    // Pre-response failures carry no hint (no response to deserialize).
-    assert_eq!(h2_failure_message(&failure, false), "Protocol error");
 }
 
 /// The TS `extractStreamFailureParts` fallback chain: a body without an

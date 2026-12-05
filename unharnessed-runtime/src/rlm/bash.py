@@ -312,13 +312,16 @@ class _BoundedBuffer:
             return len(self._head) + self._tail_size
 
     def _render(self) -> str:
-        head = bytes(self._head)
-        tail = b"".join(self._tail)
+        head = self._head
         dropped = self._dropped
         if not dropped:
-            return (head + tail).decode("utf-8", errors="replace")
+            if not self._tail:
+                return bytes(head).decode("utf-8", errors="replace")
+            return b"".join((bytes(head), *self._tail)).decode("utf-8", errors="replace")
         marker = f"\n... [{dropped} bytes dropped] ...\n"
-        return head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
+        return bytes(head).decode("utf-8", errors="replace") + marker + b"".join(self._tail).decode(
+            "utf-8", errors="replace"
+        )
 
     def tail_text(self, n: int) -> str:
         """Join the last ``n`` lines of ``text()`` without decoding the whole buffer.
@@ -498,7 +501,6 @@ class BashHandle:
                 # Nothing spawned yet, so nothing can leak: refuse to start.
                 raise RuntimeError("bash(): Windows job containment could not be established")
         try:
-            self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
             if _IS_POSIX:
                 self._proc = subprocess.Popen(
                     [_shell(), "-c", script],
@@ -591,10 +593,14 @@ class BashHandle:
         Late output (a background child keeping the pipe open past the status)
         still accumulates in the emptied buffer and is appended here.
         """
-        late = self._buffer.text()
         result = self._result
         if result is None:
-            return late
+            return self._buffer.text()
+        # At finalize the buffer handed its bytes to the result and stayed empty,
+        # so the common path needs no buffer render at all.
+        if not self._buffer.size():
+            return result.output
+        late = self._buffer.text()
         return result.output if not late else result.output + late
 
     def _output_call(self) -> str:
@@ -1661,7 +1667,7 @@ def _record_journal(pid: int, active: bool) -> bool:
         try:
             os.close(fd)
         except OSError:
-            return False
+            pass
     return True
 
 

@@ -29,16 +29,14 @@ impl HeadlessPrimary {
     #[must_use]
     pub fn stdout_text(&self) -> String {
         match self {
-            HeadlessPrimary::Assistant(message) => {
-                message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        uh_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                        _ => None,
-                    })
-                    .collect::<String>()
-            }
+            HeadlessPrimary::Assistant(message) => message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    uh_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<String>(),
             HeadlessPrimary::SlashCommandResult { content, .. } => content.clone(),
         }
     }

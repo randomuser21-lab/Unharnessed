@@ -196,9 +196,16 @@ impl FauxSharedState {
 
 impl FauxProviderRegistration {
     /// Default (first) model.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the registration was built with an empty model list.
     #[must_use]
     pub fn get_model(&self) -> Model {
-        self.models[0].clone()
+        self.models
+            .first()
+            .cloned()
+            .expect("a faux registration always has at least one model")
     }
 
     /// Look up a model by id.
@@ -289,17 +296,25 @@ impl FauxProviderRegistration {
     }
 }
 
-fn estimate_tokens(text: &str) -> u64 {
+fn estimate_tokens_from_chars(chars: usize) -> u64 {
     // The faux token estimate is f64 math by design (chars/4, rounded up); ceil() makes it integral and non-negative.
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    let tokens = (text.chars().count() as f64 / 4.0).ceil() as u64;
+    let tokens = (chars as f64 / 4.0).ceil() as u64;
     tokens
 }
 
+fn estimate_tokens(text: &str) -> u64 {
+    estimate_tokens_from_chars(text.chars().count())
+}
+
+/// A random id for a scripted resource.
+///
+/// Not deterministic: the module's scripted *content* is, the ids (provider
+/// api, source id, tool-call ids) are not.
 #[must_use]
 pub fn random_id(prefix: &str) -> String {
     let mut rng = rand::thread_rng();
@@ -398,7 +413,8 @@ fn with_usage_estimate(
     prompt_cache: &Mutex<HashMap<String, String>>,
 ) -> AssistantMessage {
     let prompt_text = serialize_context(context);
-    let prompt_tokens = estimate_tokens(&prompt_text);
+    let prompt_chars = prompt_text.chars().count();
+    let prompt_tokens = estimate_tokens_from_chars(prompt_chars);
     let output_tokens = estimate_tokens(&assistant_content_to_text(&message.content));
     let mut input = prompt_tokens;
     let mut cache_read = 0u64;
@@ -416,9 +432,10 @@ fn with_usage_estimate(
             let mut cache = prompt_cache.lock().unwrap();
             let cached = cache.get(&session_id).map(|previous_prompt| {
                 let cached_chars = common_prefix_length(previous_prompt, &prompt_text);
-                let cached_prefix: String = previous_prompt.chars().take(cached_chars).collect();
-                let remaining: String = prompt_text.chars().skip(cached_chars).collect();
-                (estimate_tokens(&cached_prefix), estimate_tokens(&remaining))
+                (
+                    estimate_tokens_from_chars(cached_chars),
+                    estimate_tokens_from_chars(prompt_chars - cached_chars),
+                )
             });
             match cached {
                 Some((read, write)) => {
@@ -444,7 +461,7 @@ fn with_usage_estimate(
     };
     // Priced at the model's rates like a real provider's usage (a free
     // model, the default, costs nothing).
-    crate::models::calculate_cost(model, &mut message.usage, None);
+    crate::models::calculate_cost(model, &mut message.usage);
     message
 }
 
@@ -454,15 +471,18 @@ fn split_string_by_token_size(
     max_token_size: usize,
 ) -> Vec<String> {
     let mut rng = rand::thread_rng();
-    let chars: Vec<char> = text.chars().collect();
     let mut chunks: Vec<String> = Vec::new();
-    let mut index = 0usize;
-    while index < chars.len() {
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, _)) = chars.peek() {
         let token_size = rng.gen_range(min_token_size..=max_token_size);
         let char_size = (token_size * 4).max(1);
-        let end = (index + char_size).min(chars.len());
-        chunks.push(chars[index..end].iter().collect());
-        index = end;
+        for _ in 0..char_size {
+            if chars.next().is_none() {
+                break;
+            }
+        }
+        let end = chars.peek().map_or(text.len(), |&(index, _)| index);
+        chunks.push(text[start..end].to_string());
     }
     if chunks.is_empty() {
         chunks.push(String::new());
@@ -882,7 +902,10 @@ pub fn register_faux_provider(options: RegisterFauxProviderOptions) -> FauxProvi
         .provider
         .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
     let source_id = random_id("faux-provider");
-    let max = options.token_size_max.unwrap_or(DEFAULT_MAX_TOKEN_SIZE);
+    let max = options
+        .token_size_max
+        .unwrap_or(DEFAULT_MAX_TOKEN_SIZE)
+        .max(1);
     let min = options
         .token_size_min
         .unwrap_or(DEFAULT_MIN_TOKEN_SIZE)

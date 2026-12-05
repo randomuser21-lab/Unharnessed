@@ -5,9 +5,7 @@
 // the narrowing sits at OS/protocol boundaries where the values are
 // bounded (pid syscalls, epoch/elapsed milliseconds, calendar math,
 // guarded parses), and checked conversions would add panic paths where
-// silent wrap was deliberate (the one genuinely-suspect family, args.rs's
-// parse_positive_u32 lacking its u32::MAX bound, is flagged in the lane
-// dossier for the conductor).
+// silent wrap was deliberate.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,

@@ -54,9 +54,11 @@ struct ImageRouteCatalog {
     agent_dir: std::path::PathBuf,
     stamp: (AuthFileStamp, AuthFileStamp),
     available: Vec<uh_types::ai::Model>,
-    resolvable_auth: std::collections::HashSet<(String, String)>,
-    resolved_auth:
-        std::collections::HashMap<(String, String), uh_core::models::ResolvedRequestAuth>,
+    resolvable_auth: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    resolved_auth: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, uh_core::models::ResolvedRequestAuth>,
+    >,
 }
 
 static IMAGE_ROUTE_CATALOG: std::sync::OnceLock<std::sync::Mutex<Option<ImageRouteCatalog>>> =
@@ -107,16 +109,23 @@ fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
     let available: Vec<uh_types::ai::Model> =
         registry.get_available().into_iter().cloned().collect();
     let mut resolved_auth: std::collections::HashMap<
-        (String, String),
-        uh_core::models::ResolvedRequestAuth,
+        String,
+        std::collections::HashMap<String, uh_core::models::ResolvedRequestAuth>,
     > = std::collections::HashMap::with_capacity(available.len());
-    let mut resolvable_auth = std::collections::HashSet::with_capacity(available.len());
+    let mut resolvable_auth: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::with_capacity(available.len());
     for model in &available {
         let resolved = registry.get_api_key_and_headers(model, model.headers.as_ref());
         if resolved.ok {
-            resolvable_auth.insert((model.provider.clone(), model.id.clone()));
+            resolvable_auth
+                .entry(model.provider.clone())
+                .or_default()
+                .insert(model.id.clone());
         }
-        resolved_auth.insert((model.provider.clone(), model.id.clone()), resolved);
+        resolved_auth
+            .entry(model.provider.clone())
+            .or_default()
+            .insert(model.id.clone(), resolved);
     }
     // An OAuth refresh during resolution can rewrite auth.json: re-stat and
     // cache against the post-resolution identity so the next batch hits the
@@ -142,7 +151,7 @@ fn image_route_catalog(
     agent_dir: &std::path::Path,
 ) -> (
     Vec<uh_types::ai::Model>,
-    std::collections::HashSet<(String, String)>,
+    std::collections::HashMap<String, std::collections::HashSet<String>>,
 ) {
     with_image_route_catalog(agent_dir, |catalog| {
         (catalog.available.clone(), catalog.resolvable_auth.clone())
@@ -161,7 +170,8 @@ fn image_route_resolved_auth(
     with_image_route_catalog(agent_dir, |catalog| {
         catalog
             .resolved_auth
-            .get(&(model.provider.clone(), model.id.clone()))
+            .get(model.provider.as_str())
+            .and_then(|by_id| by_id.get(model.id.as_str()))
             .cloned()
     })
 }
@@ -259,7 +269,9 @@ pub(crate) fn headless_image_model_router(
                     // model (the catalog allows shared ids across
                     // providers).
                     has_configured_auth: &|model| {
-                        resolvable_auth.contains(&(model.provider.clone(), model.id.clone()))
+                        resolvable_auth
+                            .get(model.provider.as_str())
+                            .is_some_and(|ids| ids.contains(model.id.as_str()))
                     },
                     block_images,
                 },

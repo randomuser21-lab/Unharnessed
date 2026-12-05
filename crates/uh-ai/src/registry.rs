@@ -46,7 +46,7 @@ fn registry() -> &'static RwLock<HashMap<String, RegisteredProvider>> {
 ///
 /// Panics if the registry `RwLock` is poisoned (a thread panicked while
 /// holding it).
-pub fn register_api_provider(provider: Arc<dyn Provider>, source_id: Option<&str>) {
+pub(crate) fn register_api_provider(provider: Arc<dyn Provider>, source_id: Option<&str>) {
     let mut registry = registry().write().unwrap();
     registry.insert(
         provider.api().to_string(),
@@ -64,18 +64,12 @@ pub fn register_api_provider(provider: Arc<dyn Provider>, source_id: Option<&str
 /// Panics if the registry `RwLock` is poisoned (a thread panicked while
 /// holding it).
 #[must_use]
-pub fn get_api_provider(api: &str) -> Option<Arc<dyn Provider>> {
-    let resolved = registry()
+pub(crate) fn get_api_provider(api: &str) -> Option<Arc<dyn Provider>> {
+    registry()
         .read()
         .unwrap()
         .get(api)
-        .map(|entry| entry.provider.clone());
-    tracing::debug!(
-        event = "provider_resolved",
-        api,
-        resolved = resolved.is_some()
-    );
-    resolved
+        .map(|entry| entry.provider.clone())
 }
 
 /// Unregister providers installed with the given source id (extension teardown).
@@ -84,7 +78,7 @@ pub fn get_api_provider(api: &str) -> Option<Arc<dyn Provider>> {
 ///
 /// Panics if the registry `RwLock` is poisoned (a thread panicked while
 /// holding it).
-pub fn unregister_api_providers(source_id: &str) {
+pub(crate) fn unregister_api_providers(source_id: &str) {
     let mut registry = registry().write().unwrap();
     registry.retain(|_, entry| entry.source_id.as_deref() != Some(source_id));
 }
@@ -102,22 +96,17 @@ pub fn unregister_api_providers(source_id: &str) {
 /// holding it).
 fn register_builtin_api_providers() {
     let mut registry = registry().write().unwrap();
-    let builtins: Vec<Arc<dyn Provider>> = vec![Arc::new(
-        crate::providers::openai_completions::OpenAICompletionsProvider,
-    )];
-    for provider in builtins {
-        registry.insert(
-            provider.api().to_string(),
-            RegisteredProvider {
-                provider,
-                source_id: None,
-            },
-        );
-    }
+    registry.insert(
+        "openai-completions".to_string(),
+        RegisteredProvider {
+            provider: Arc::new(crate::providers::openai_completions::OpenAICompletionsProvider),
+            source_id: None,
+        },
+    );
 }
 
 /// Ensure built-ins are present (idempotent; matches the TS import side effect).
-pub fn ensure_builtins() {
+pub(crate) fn ensure_builtins() {
     static ENSURED: OnceLock<()> = OnceLock::new();
     ENSURED.get_or_init(register_builtin_api_providers);
 }

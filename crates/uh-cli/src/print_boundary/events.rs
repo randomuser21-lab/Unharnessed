@@ -7,40 +7,73 @@ use super::{
     json, CompactRun, CompactionOutcomeKind, CompactionOutcomeReason, SessionEngine, TurnBoundary,
     Value,
 };
+use uh_core::session_engine::compaction_exec::CompactionResult;
+use uh_types::session::CompactionEntry;
 
 /// The `compaction_start` event (TS `_runAutoCompaction`).
-pub(super) fn compaction_start_event(reason: &str) -> Value {
+pub(crate) fn compaction_start_event(reason: &str) -> Value {
     json!({ "type": "compaction_start", "reason": reason })
 }
 
 /// The successful `compaction_end` event (TS `_runAutoCompaction`): the TS
 /// `CompactionResult` wire shape plus `willRetry` (true only for the
 /// overflow compact-and-retry arm).
-pub(super) fn compaction_end_success_event(
+pub(crate) fn compaction_end_success_event(
     reason: &str,
-    run: &CompactRun,
+    result: &CompactionResult,
+    entry: &CompactionEntry,
     will_retry: bool,
+    custom_instructions: Option<&str>,
 ) -> Value {
     // The wire result is the TS `CompactionResult` shape: the client-facing
     // summary fields plus the persisted entry's `details` (the TS default
     // when the entry carried none).
     let result = json!({
-        "summary": run.result.summary,
-        "firstKeptEntryId": run.result.first_kept_entry_id,
-        "tokensBefore": run.result.tokens_before,
-        "details": run
-            .entry
+        "summary": result.summary,
+        "firstKeptEntryId": result.first_kept_entry_id,
+        "tokensBefore": result.tokens_before,
+        "details": entry
             .details
             .clone()
             .unwrap_or(json!({ "readFiles": [], "modifiedFiles": [] })),
     });
-    json!({
+    let mut event = json!({
         "type": "compaction_end",
         "reason": reason,
         "result": result,
         "aborted": false,
         "willRetry": will_retry,
-    })
+    });
+    if let Some(instructions) = custom_instructions {
+        event["customInstructions"] = json!(instructions);
+    }
+    event
+}
+
+/// The unsuccessful `compaction_end` event (TS `_endCompactionUnsuccessfully`):
+/// a skip carries `errorSeverity: "warning"`, a failure `"error"`, and an
+/// automatic failure passes none. `customInstructions` rides the manual
+/// (`/compact`) events only.
+pub(crate) fn compaction_end_unsuccessful_event(
+    reason: &str,
+    message: &str,
+    severity: Option<&str>,
+    custom_instructions: Option<&str>,
+) -> Value {
+    let mut event = json!({
+        "type": "compaction_end",
+        "reason": reason,
+        "aborted": false,
+        "willRetry": false,
+        "errorMessage": message,
+    });
+    if let Some(severity) = severity {
+        event["errorSeverity"] = json!(severity);
+    }
+    if let Some(instructions) = custom_instructions {
+        event["customInstructions"] = json!(instructions);
+    }
+    event
 }
 
 impl TurnBoundary {
@@ -97,17 +130,13 @@ impl TurnBoundary {
                 self.emit_json(&json!({ "type": "error", "message": error.to_string() }));
             }
         }
-        let mut event = json!({
-            "type": "compaction_end",
-            "reason": reason.wire(),
-            "aborted": false,
-            "willRetry": false,
-            "errorMessage": message,
-        });
-        if outcome == CompactionOutcomeKind::Skipped {
-            event["errorSeverity"] = json!("warning");
-        }
-        self.emit_json(&event);
+        let severity = (outcome == CompactionOutcomeKind::Skipped).then_some("warning");
+        self.emit_json(&compaction_end_unsuccessful_event(
+            reason.wire(),
+            message,
+            severity,
+            None,
+        ));
     }
 
     /// Stream one session event in json mode (text mode stays quiet here).

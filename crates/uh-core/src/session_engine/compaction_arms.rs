@@ -95,11 +95,21 @@ impl AgentSession {
         let session = self.session.lock().await;
         let spent = session.branch_cost();
         if spent >= cap {
-            tracing::warn!(event = "cost_cap_exceeded", spent, cap, "session reached its cost cap");
+            tracing::warn!(
+                event = "cost_cap_exceeded",
+                spent,
+                cap,
+                "session reached its cost cap"
+            );
             return true;
         }
         if spent >= cap * 0.8 {
-            tracing::warn!(event = "cost_cap_warning", spent, cap, "session passed 80% of its cost cap");
+            tracing::warn!(
+                event = "cost_cap_warning",
+                spent,
+                cap,
+                "session passed 80% of its cost cap"
+            );
         }
         false
     }

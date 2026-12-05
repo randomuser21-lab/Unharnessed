@@ -39,18 +39,23 @@ fn default_kernel_boot_concurrency() -> usize {
     16.min((cores * 2).max(4))
 }
 
+/// One parser for the kernel's numeric env knobs: unset, empty, non-numeric
+/// or below `min` yields `default`; anything else is clamped to `max`.
+fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|value| *value >= min)
+        .map_or(default, |value| value.min(max))
+}
+
 fn resolve_kernel_boot_concurrency() -> usize {
-    let Ok(raw) = std::env::var("UNHARNESSED_MAX_CONCURRENT_KERNEL_BOOTS") else {
-        return default_kernel_boot_concurrency();
-    };
-    if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_digit()) {
-        return default_kernel_boot_concurrency();
-    }
-    let parsed: usize = raw.parse().unwrap_or(0);
-    if parsed < 1 {
-        return default_kernel_boot_concurrency();
-    }
-    parsed.min(64)
+    env_usize(
+        "UNHARNESSED_MAX_CONCURRENT_KERNEL_BOOTS",
+        default_kernel_boot_concurrency(),
+        1,
+        64,
+    )
 }
 
 /// Semaphore bounding concurrent kernel boots. Resolved lazily on first boot so
@@ -556,7 +561,6 @@ impl IpythonKernelProvisioner {
             manager.kill();
         }
     }
-
 }
 
 fn emit_startup_progress(
@@ -592,25 +596,21 @@ const DEFAULT_STARTUP_BUDGET_MS: u64 = 90_000;
 const RETRY_BACKOFF_MS: [u64; 4] = [250, 1_000, 2_500, 5_000];
 
 fn resolve_startup_retries() -> u32 {
-    match std::env::var("UNHARNESSED_KERNEL_STARTUP_RETRIES") {
-        Ok(raw) => raw
-            .trim()
-            .parse::<u32>()
-            .map_or(DEFAULT_STARTUP_RETRIES, |n| n.min(5)),
-        Err(_) => DEFAULT_STARTUP_RETRIES,
-    }
+    env_usize(
+        "UNHARNESSED_KERNEL_STARTUP_RETRIES",
+        DEFAULT_STARTUP_RETRIES as usize,
+        0,
+        5,
+    ) as u32
 }
 
 fn resolve_startup_budget_ms() -> u64 {
-    match std::env::var("UNHARNESSED_KERNEL_STARTUP_BUDGET_MS") {
-        Ok(raw) => raw
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_STARTUP_BUDGET_MS),
-        Err(_) => DEFAULT_STARTUP_BUDGET_MS,
-    }
+    env_usize(
+        "UNHARNESSED_KERNEL_STARTUP_BUDGET_MS",
+        DEFAULT_STARTUP_BUDGET_MS as usize,
+        1,
+        usize::MAX,
+    ) as u64
 }
 
 /// A failed boot the provisioner may retry on its own: transient spawn or
@@ -731,6 +731,17 @@ async fn run_startup(
                     drain_host_requests: true,
                 })
                 .await;
+            // The boot succeeded but no manager is published (the
+            // provisioner is disposed): a joiner released by the latch must
+            // get that reason, not the bare "kernel startup failed".
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.last_startup_failure = Some(StartupFailure {
+                message: "kernel disposed during startup".to_string(),
+                duration_ms,
+            });
         } else {
             let mut state = inner
                 .state

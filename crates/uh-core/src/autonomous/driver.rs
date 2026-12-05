@@ -111,8 +111,7 @@ impl AutonomousDriver for ShellAutonomousDriver {
             {
                 return AutonomousFollowUp::Inactive;
             }
-            let decision =
-                should_autonomously_continue(state, &self.gates).await;
+            let decision = should_autonomously_continue(state, &self.gates).await;
             if decision.should_continue {
                 add_autonomous_continuation(state);
                 let text = match decision.reason {
@@ -132,28 +131,22 @@ impl AutonomousDriver for ShellAutonomousDriver {
                 };
                 return AutonomousFollowUp::Continue { text };
             }
-            match decision.reason {
-                AutonomousDecisionReason::NotNeeded => {
-                    // Gates evaluated and passed (mode/stop-reason cases were
-                    // handled above).
-                    AutonomousFollowUp::Stop {
-                        reason: AutonomousStopReason::GatePassed,
-                        status: Box::new(autonomous_status(state)),
-                    }
-                }
+            // `should_autonomously_continue` only withholds continuation
+            // for a passed gate (mode/stop-reason cases were handled above)
+            // or a reached limit, so the stop reason follows from the
+            // decision reason alone - no panic path for an excluded state.
+            let reason = match decision.reason {
                 AutonomousDecisionReason::LimitReached => {
-                    let reason = autonomous_limit_reason(state, now_millis()).map_or(
+                    autonomous_limit_reason(state, now_millis()).map_or(
                         AutonomousStopReason::GateRetryExhausted,
                         AutonomousStopReason::Limit,
-                    );
-                    AutonomousFollowUp::Stop {
-                        reason,
-                        status: Box::new(autonomous_status(state)),
-                    }
+                    )
                 }
-                reason => {
-                    unreachable!("stop decisions carry NotNeeded or LimitReached: {reason:?}")
-                }
+                _ => AutonomousStopReason::GatePassed,
+            };
+            AutonomousFollowUp::Stop {
+                reason,
+                status: Box::new(autonomous_status(state)),
             }
         })
     }
@@ -322,7 +315,10 @@ mod tests {
         let driver = driver(dir.path());
         // Disabled state is inactive.
         state.enabled = false;
-        assert_eq!(after_turn(&driver, &mut state).await, AutonomousFollowUp::Inactive);
+        assert_eq!(
+            after_turn(&driver, &mut state).await,
+            AutonomousFollowUp::Inactive
+        );
         // Error and aborted turns never trigger autonomous behavior.
         state.enabled = true;
         for stop_reason in [StopReason::Error, StopReason::Aborted] {

@@ -23,10 +23,7 @@ fn resolve_provider(api: &str) -> Result<Arc<dyn crate::registry::Provider>, Pro
 
 /// Resolve the provider for `model` and emit the two logs every entry point
 /// writes per provider call (`stream` / `stream_simple`).
-fn prepare(
-    model: &Model,
-    api: &str,
-) -> Result<Arc<dyn crate::registry::Provider>, ProviderError> {
+fn prepare(model: &Model, api: &str) -> Result<Arc<dyn crate::registry::Provider>, ProviderError> {
     let provider = resolve_provider(api)?;
     tracing::debug!(
         event = "provider_resolved",

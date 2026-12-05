@@ -101,8 +101,7 @@ impl ScriptedProvider {
             partial: empty_partial(&self.model),
         }))];
         if !partial_text.is_empty() {
-            let (delta_steps, _) =
-                text_delta_steps(&empty_partial(&self.model), 0, partial_text);
+            let (delta_steps, _) = text_delta_steps(&empty_partial(&self.model), 0, partial_text);
             prelude.extend(delta_steps);
         }
         self.push_turn(ScriptedTurn::Stalled { prelude });

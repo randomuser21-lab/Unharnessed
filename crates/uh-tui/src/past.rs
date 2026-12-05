@@ -3,7 +3,7 @@
 //! being written comes back.
 
 #[derive(Clone, Debug, Default)]
-pub struct Past {
+pub(crate) struct Past {
     sent: Vec<String>,
     /// The one the message box shows, while it goes through them.
     at: Option<usize>,
@@ -13,7 +13,7 @@ pub struct Past {
 
 impl Past {
     /// `message` was sent: it is the newest, unless the newest is the same.
-    pub fn keep(&mut self, message: &str) {
+    pub(crate) fn keep(&mut self, message: &str) {
         self.leave();
         if !message.is_empty() && self.sent.last().map(String::as_str) != Some(message) {
             self.sent.push(message.to_string());
@@ -21,19 +21,19 @@ impl Past {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.sent.is_empty()
     }
 
     /// The message box shows one of them, as it was sent.
     #[must_use]
-    pub fn browsing(&self) -> bool {
+    pub(crate) fn browsing(&self) -> bool {
         self.at.is_some()
     }
 
     /// The message before the one shown, `written` kept for the way back;
     /// `None` at the oldest.
-    pub fn older(&mut self, written: &str) -> Option<&str> {
+    pub(crate) fn older(&mut self, written: &str) -> Option<&str> {
         let to = if let Some(at) = self.at {
             at.checked_sub(1)?
         } else {
@@ -47,7 +47,7 @@ impl Past {
 
     /// The message after the one shown; past the newest, what was being
     /// written. `None` when none is shown.
-    pub fn newer(&mut self) -> Option<String> {
+    pub(crate) fn newer(&mut self) -> Option<String> {
         let to = self.at? + 1;
         if to < self.sent.len() {
             self.at = Some(to);
@@ -58,7 +58,7 @@ impl Past {
     }
 
     /// The message shown was changed: it is what is being written now.
-    pub fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         self.at = None;
         self.written.clear();
     }

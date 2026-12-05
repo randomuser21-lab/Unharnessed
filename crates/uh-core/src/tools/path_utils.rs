@@ -64,7 +64,7 @@ fn normalize_at_prefix(file_path: &str) -> &str {
 
 /// Expand a leading `~` (and, on Windows, `~\\`) to the user's home
 /// directory (TS `expandPath`).
-pub fn expand_path(file_path: &str) -> String {
+fn expand_path(file_path: &str) -> String {
     let home = uh_types::platform::home_dir().map(|home| home.to_string_lossy().into_owned());
     expand_path_platform(file_path, home.as_deref())
 }
@@ -152,7 +152,7 @@ fn win32_join(a: &str, b: &str) -> String {
 /// `path.posix.resolve` on POSIX - TS `resolveToCwd` calls the
 /// platform-picked module, so a `C:\...` input stays absolute here and
 /// a relative tail resolves against the tool's cwd on both platforms.
-pub fn node_path_resolve(base: &str, path: &str) -> String {
+fn node_path_resolve(base: &str, path: &str) -> String {
     #[cfg(windows)]
     {
         win32_node_path_resolve(base, path)
@@ -471,7 +471,7 @@ fn win32_resolve_with(base: &str, path: &str, device_cwd: &dyn Fn(&str) -> Strin
 }
 
 /// Resolve a path relative to the given cwd. Handles ~ expansion and absolute paths.
-pub fn resolve_to_cwd(file_path: &str, cwd: &str) -> String {
+fn resolve_to_cwd(file_path: &str, cwd: &str) -> String {
     let expanded = expand_path(file_path);
     if is_absolute(&expanded) {
         return expanded;

@@ -12,7 +12,6 @@ use crate::chat::Chat;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
 use crate::motion::spinner;
-use crate::prefs::{Item, Tab};
 use crate::providers::{Key, Prompt, Provider, Providers, SignIn};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{ACCENT, DANGER, INK, RAISED};
@@ -29,7 +28,7 @@ const NAME_MAX: usize = 40;
 
 /// What a row is open on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     /// Its key, to write.
     Key,
     /// The question before a sign-in that replaces a credential.
@@ -40,7 +39,7 @@ pub enum Mode {
 
 /// What a button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act {
+pub(crate) enum Act {
     /// On a row's form: the key is saved, the sign-in starts, the question
     /// before a removal comes, the credential is removed, the form closes.
     Save,
@@ -62,7 +61,7 @@ pub enum Act {
 
 /// What a click lands on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Spot {
+pub(crate) enum Spot {
     /// The screen's title: back to the conversation, or out of the sign-in.
     Back,
     /// A provider's row, and what removes its credential.
@@ -101,8 +100,6 @@ pub enum Spot {
     /// it as it was.
     Detach(usize),
     Keep,
-    /// Beside the wordmark: the settings.
-    Settings,
     /// On top of the message box, the messages that wait: their head,
     /// which folds them or opens them; a message's row, which brings it
     /// back to the box to be changed, as its pencil does; what sends it
@@ -114,23 +111,11 @@ pub enum Spot {
     Rush(u64),
     Hold(u64),
     Unqueue(u64),
-    /// On the settings' screen: a tab; a row, to act on it; the switch at
-    /// the end of a row that also opens; what removes a row. In an open
-    /// form: where the keys go, by its place among the form's stops (a
-    /// button is pressed); an option of the choice at that place; a row
-    /// of its list.
-    Tab(Tab),
-    Pref(Item),
-    Flip(Item),
-    Drop(Item),
-    Stop(usize),
-    Opt(usize, usize),
-    Entry(usize),
 }
 
 /// A row's form.
 #[derive(Clone)]
-pub struct Form {
+pub(crate) struct Form {
     pub row: Key,
     pub mode: Mode,
     /// The key being written.
@@ -143,7 +128,7 @@ pub struct Form {
 
 /// The providers' screen as the user left it.
 #[derive(Clone, Default)]
-pub struct Connect {
+pub(crate) struct Connect {
     /// What the rows are filtered by.
     pub query: Draft,
     /// The row the arrows chose.
@@ -164,14 +149,14 @@ pub struct Connect {
 }
 
 /// The rows of a group, under its name.
-pub struct Group<'a> {
+pub(crate) struct Group<'a> {
     pub label: &'static str,
     pub rows: Vec<&'a Provider>,
 }
 
 /// The providers in their groups, those whose name or id holds `query`.
 #[must_use]
-pub fn groups<'a>(list: &'a [Provider], query: &str) -> Vec<Group<'a>> {
+pub(crate) fn groups<'a>(list: &'a [Provider], query: &str) -> Vec<Group<'a>> {
     let words = query.trim().to_lowercase();
     let shown: Vec<&Provider> = list
         .iter()
@@ -203,7 +188,7 @@ pub fn groups<'a>(list: &'a [Provider], query: &str) -> Vec<Group<'a>> {
 /// The prompt whose field shows: one the sign-in cannot go on without, or
 /// its other way once the user opened it.
 #[must_use]
-pub fn asking<'a>(sign_in: &'a SignIn, connect: &Connect) -> Option<&'a Prompt> {
+pub(crate) fn asking<'a>(sign_in: &'a SignIn, connect: &Connect) -> Option<&'a Prompt> {
     let prompt = sign_in.prompt.as_ref()?;
     (!beside(sign_in) || connect.other).then_some(prompt)
 }
@@ -215,7 +200,7 @@ fn beside(sign_in: &SignIn) -> bool {
 
 /// The code a device sign-in gives to enter on its page.
 #[must_use]
-pub fn code(sign_in: &SignIn) -> Option<&str> {
+pub(crate) fn code(sign_in: &SignIn) -> Option<&str> {
     let code = (sign_in.instructions.as_deref()?)
         .strip_prefix("Enter code:")?
         .trim();
@@ -224,7 +209,7 @@ pub fn code(sign_in: &SignIn) -> Option<&str> {
 
 /// The buttons the screen shows, in the order Tab goes through them.
 #[must_use]
-pub fn acts(providers: &Providers, connect: &Connect) -> Vec<Act> {
+pub(crate) fn acts(providers: &Providers, connect: &Connect) -> Vec<Act> {
     if let Some(sign_in) = &providers.sign_in {
         if sign_in.error.is_some() {
             return vec![Act::Retry, Act::Close];
@@ -259,13 +244,15 @@ pub fn acts(providers: &Providers, connect: &Connect) -> Vec<Act> {
 
 impl Connect {
     /// A row's form opens.
-    pub fn open(&mut self, row: Key, mode: Mode, providers: &Providers) {
+    pub(crate) fn open(&mut self, row: Key, mode: Mode, providers: &Providers) {
         // A login the screen starts: the provider id, never what is typed.
-        tracing::info!(
-            event = "auth_login",
-            provider = %row.id,
-            subscription = row.subscription
-        );
+        if mode == Mode::SignIn {
+            tracing::info!(
+                event = "auth_login",
+                provider = %row.id,
+                subscription = row.subscription
+            );
+        }
         self.chosen = Some(row.clone());
         self.form = Some(Form {
             row,
@@ -279,7 +266,7 @@ impl Connect {
     }
 
     /// The form closes.
-    pub fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.form = None;
         self.focus = 0;
     }
@@ -287,7 +274,7 @@ impl Connect {
     /// The screen follows what the agent said: a form closes once what it
     /// asked for went through, what was written for a prompt goes with it,
     /// and a sign-in that is over leaves nothing set.
-    pub fn follow(&mut self, providers: &Providers) {
+    pub(crate) fn follow(&mut self, providers: &Providers) {
         if (self.form.as_ref()).is_some_and(|form| form.seen != providers.changes) {
             self.close();
             // The list is in view from its start, where what is connected is; a
@@ -312,7 +299,7 @@ impl Connect {
     /// Where what is typed goes: the open form's key, what a sign-in asks,
     /// else the filter. Reading it changes nothing: a key that does not edit
     /// must leave the chosen row and the scroll as they are.
-    pub fn target(&mut self, providers: &Providers) -> Option<&mut Draft> {
+    pub(crate) fn target(&mut self, providers: &Providers) -> Option<&mut Draft> {
         if let Some(sign_in) = &providers.sign_in {
             return (sign_in.error.is_none() && asking(sign_in, self).is_some())
                 .then_some(&mut self.answer);
@@ -326,13 +313,13 @@ impl Connect {
 
     /// The filter was edited, so the rows are about to change: none of them
     /// is chosen, and they show from the first.
-    pub fn filtered(&mut self) {
+    pub(crate) fn filtered(&mut self) {
         self.top.set(0);
         self.chosen = None;
     }
 
     /// Where what is typed goes, for an edit that actually changes it.
-    pub fn field(&mut self, providers: &Providers) -> Option<&mut Draft> {
+    pub(crate) fn field(&mut self, providers: &Providers) -> Option<&mut Draft> {
         if self.form.is_none() && providers.sign_in.is_none() {
             self.filtered();
         }
@@ -340,7 +327,7 @@ impl Connect {
     }
 
     /// The arrows: the chosen row moves `by` rows through the list.
-    pub fn step(&mut self, by: isize, providers: &Providers) {
+    pub(crate) fn step(&mut self, by: isize, providers: &Providers) {
         if providers.sign_in.is_some() {
             return;
         }
@@ -350,26 +337,42 @@ impl Connect {
         let Some(list) = &providers.list else {
             return;
         };
-        let order: Vec<&Key> = groups(list, self.query.text())
-            .into_iter()
-            .flat_map(|group| group.rows)
-            .map(|row| &row.key)
-            .collect();
-        let at =
-            (self.chosen.as_ref()).and_then(|chosen| order.iter().position(|key| *key == chosen));
-        let next = match at {
-            Some(at) => at
-                .saturating_add_signed(by)
-                .min(order.len().saturating_sub(1)),
-            None if by > 0 => 0,
-            None => order.len().saturating_sub(1),
+        // One pass for the chosen row and its neighbour: the rows are not
+        // gathered in a list of their keys.
+        let (mut first, mut last) = (None, None);
+        let (mut previous, mut neighbour) = (None, None);
+        let mut chosen = false;
+        let listed = groups(list, self.query.text());
+        for row in listed.iter().flat_map(|group| group.rows.iter()) {
+            first.get_or_insert(&row.key);
+            last = Some(&row.key);
+            if chosen {
+                if by > 0 {
+                    neighbour = Some(&row.key);
+                }
+                break;
+            }
+            if self.chosen.as_ref() == Some(&row.key) {
+                chosen = true;
+                if by < 0 {
+                    neighbour = previous;
+                }
+            }
+            previous = Some(&row.key);
+        }
+        let next = if chosen {
+            neighbour.or(self.chosen.as_ref())
+        } else if by > 0 {
+            first
+        } else {
+            last
         };
-        self.chosen = order.get(next).map(|key| (*key).clone());
+        self.chosen = next.cloned();
         self.reveal.set(true);
     }
 
     /// The button Enter presses moves `by` places, round the screen's.
-    pub fn tab(&mut self, by: isize, providers: &Providers) {
+    pub(crate) fn tab(&mut self, by: isize, providers: &Providers) {
         let count = acts(providers, self).len();
         if count > 0 {
             let at = self.focus.min(count - 1).cast_signed() + by;
@@ -378,20 +381,20 @@ impl Connect {
     }
 
     /// The screen's first row in view moves to `to`.
-    pub fn show(&mut self, to: usize) {
+    pub(crate) fn show(&mut self, to: usize) {
         self.top.set(to);
     }
 }
 
 /// A row of a page, and what a click on its cells `from..to` lands on.
-pub struct Row {
+pub(crate) struct Row {
     pub line: Line,
     pub spots: Vec<(usize, usize, Spot)>,
 }
 
 impl Row {
     #[must_use]
-    pub fn of(line: Line) -> Row {
+    pub(crate) fn of(line: Line) -> Row {
         Row {
             line,
             spots: Vec::new(),
@@ -399,27 +402,26 @@ impl Row {
     }
 
     #[must_use]
-    pub fn blank() -> Row {
+    pub(crate) fn blank() -> Row {
         Row::of(Line::blank())
     }
 
     #[must_use]
-    pub fn on(mut self, from: usize, to: usize, spot: Spot) -> Row {
+    pub(crate) fn on(mut self, from: usize, to: usize, spot: Spot) -> Row {
         self.spots.push((from, to, spot));
         self
     }
 }
 
-/// `text` in rows of `inner` cells, set in by `x`.
-pub fn words(text: &str, ink: Ink, x: usize, inner: usize) -> impl Iterator<Item = Row> {
+/// `text` in rows of at least 8 cells (the narrowest a column gets), set in by `x`.
+pub(crate) fn words(text: &str, ink: Ink, x: usize, inner: usize) -> impl Iterator<Item = Row> {
     wrap(glyphs(text, ink, 0), inner.max(8))
         .into_iter()
         .map(move |row| Row::of(Line::at(x, row)))
 }
 
-/// How a button looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Look {
+enum Look {
     /// What the form is for.
     Main,
     Danger,
@@ -449,8 +451,7 @@ impl Buttons<'_> {
 
 /// A button's glyphs, a cell of its surface each side of its word: `lit`
 /// when it is Enter's or under the pointer, dim while it cannot be pressed.
-#[must_use]
-pub fn pill(label: &str, look: Look, lit: bool, ready: bool) -> Vec<Glyph> {
+fn pill(label: &str, look: Look, lit: bool, ready: bool) -> Vec<Glyph> {
     let ink = match look {
         Look::Main => Ink::of(ACCENT, 0.95).on(ACCENT, if lit { 0.26 } else { 0.13 }),
         Look::Danger => Ink::danger().on(DANGER, if lit { 0.24 } else { 0.12 }),
@@ -477,7 +478,7 @@ pub fn pill(label: &str, look: Look, lit: bool, ready: bool) -> Vec<Glyph> {
 
 /// Buttons side by side from cell `x`, a cell of the page between them.
 #[must_use]
-pub fn side_by_side(buttons: Vec<(Vec<Glyph>, Spot)>, x: usize) -> Row {
+pub(crate) fn side_by_side(buttons: Vec<(Vec<Glyph>, Spot)>, x: usize) -> Row {
     let mut row = Row::of(Line::at(x, Vec::new()));
     let mut at = x;
     for (button, spot) in buttons {
@@ -497,7 +498,7 @@ pub fn side_by_side(buttons: Vec<(Vec<Glyph>, Spot)>, x: usize) -> Row {
 /// what is written on its middle row (what it asks for, while nothing is),
 /// each character of a secret as a dot. The caret shows while what is
 /// typed goes to it.
-pub fn field(
+pub(crate) fn field(
     draft: &Draft,
     asks: &str,
     secret: bool,
@@ -509,10 +510,20 @@ pub fn field(
     let laid = draft.lay(inner.saturating_sub(4), 1, Ink::text());
     let mut row = laid.rows.into_iter().next().unwrap_or_default();
     if secret {
-        row = row
-            .iter()
-            .flat_map(|glyph| glyphs(&"•".repeat(usize::from(glyph.width)), glyph.ink, glyph.src))
-            .collect();
+        // One bullet per cell, in a row of their own: the widths are few.
+        let mut dots = Vec::with_capacity(row.len());
+        for glyph in &row {
+            for _ in 0..usize::from(glyph.width) {
+                dots.push(Glyph {
+                    ch: '•',
+                    more: None,
+                    width: 1,
+                    ink: glyph.ink,
+                    src: glyph.src,
+                });
+            }
+        }
+        row = dots;
     }
     let row = if draft.is_empty() {
         let mut ask = fit(glyphs(asks, Ink::faint(), 0), inner.saturating_sub(4));
@@ -693,27 +704,35 @@ fn list_rows(
         rows.extend(words(&none, Ink::muted(), 0, inner));
     }
     // What is said of the rows starts at the same cell, after the longest of their names.
-    let names = (groups.iter().flat_map(|group| &group.rows))
-        .filter(|row| !status(row).is_empty())
-        .map(|row| width(&glyphs(&row.name, Ink::text(), 0)))
+    let said: Vec<(&Provider, Vec<Glyph>)> =
+        (groups.iter().flat_map(|group| group.rows.iter().copied()))
+            .map(|row| (row, status(row)))
+            .collect();
+    let names = (said.iter())
+        .filter(|(_, said)| !said.is_empty())
+        .map(|(row, _)| width(&glyphs(&row.name, Ink::text(), 0)))
         .max()
         .unwrap_or(0)
         .min(NAME_MAX);
     let mut chosen = None;
-    for group in groups {
+    for group in &groups {
         rows.push(Row::of(Line::of(glyphs(group.label, Ink::faint(), 0))));
         rows.push(Row::blank());
-        for provider in group.rows {
+        for provider in &group.rows {
             let from = rows.len();
             let open = (connect.form.as_ref()).filter(|form| form.row == provider.key);
             let is_chosen = connect.chosen.as_ref() == Some(&provider.key);
             let over = buttons.over == Some(&Spot::Row(provider.key.clone()));
+            let said = (said.iter())
+                .find(|(row, _)| row.key == provider.key)
+                .map_or(&[][..], |(_, said)| said.as_slice());
             rows.push(provider_row(
                 provider,
                 buttons,
                 names,
                 inner,
                 is_chosen || over,
+                said,
             ));
             if let Some(warning) = &provider.warning {
                 rows.push(Row::blank());
@@ -747,6 +766,7 @@ fn provider_row(
     names: usize,
     inner: usize,
     lit: bool,
+    said: &[Glyph],
 ) -> Row {
     let key = &provider.key;
     let leave = if provider.removable || provider.local.is_some() {
@@ -769,13 +789,12 @@ fn provider_row(
     );
     let ink = if lit { Ink::text() } else { Ink::of(INK, 0.78) };
     let mut text = fit(glyphs(&provider.name, ink, 0), room.min(NAME_MAX));
-    let said = status(provider);
     if !said.is_empty() {
         // At the cell the others start at, or nearer its name where it would not fit.
         let fits = room.saturating_sub(width(&text) + width(&said));
         let gap = (names + 3).saturating_sub(width(&text)).min(fits).max(2);
         text.extend(glyphs(&" ".repeat(gap), Ink::faint(), 0));
-        text.extend(said);
+        text.extend_from_slice(said);
         text = fit(text, room);
     }
     let body = 2 + width(&text);
@@ -951,7 +970,13 @@ fn sign_in_rows(
 /// Draws the providers' screen under the wordmark: its title, a click on
 /// which leaves it, then its rows, as many as the screen holds from the
 /// first in view.
-pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, connect: &Connect, now: f64) -> Screen {
+pub(crate) fn draw(
+    canvas: &mut Canvas,
+    chat: &Chat,
+    ui: &Ui,
+    connect: &Connect,
+    now: f64,
+) -> Screen {
     let inner = usize::from(column(canvas));
     let providers = &chat.providers;
     let buttons = Buttons {
@@ -982,7 +1007,7 @@ pub fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, connect: &Connect, now: f
 
 /// How wide a page's column runs on `canvas`.
 #[must_use]
-pub fn column(canvas: &Canvas) -> u16 {
+pub(crate) fn column(canvas: &Canvas) -> u16 {
     (canvas.width - 2 * MARGIN).min(PAGE_MAX)
 }
 
@@ -990,7 +1015,7 @@ pub fn column(canvas: &Canvas) -> u16 {
 /// `name`, a click on which leaves it, then its `rows`, as many as the
 /// screen holds from the first in view (`place`: that row, and whether the
 /// rows `seen`, just chosen, are to be brought into view).
-pub fn page(
+pub(crate) fn page(
     canvas: &mut Canvas,
     ui: &Ui,
     name: &str,

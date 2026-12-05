@@ -411,9 +411,11 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
             .and_then(|value| match value {
                 // clap records `--mode <text|json|acp>`; the TS product named only
                 // the flag, so keep the part before the first space.
-                clap::error::ContextValue::String(text) => {
-                    Some(text.split(' ').next().unwrap_or(text).to_string())
-                }
+                clap::error::ContextValue::String(text) => Some(
+                    text.split_once(' ')
+                        .map_or(text.as_str(), |(head, _)| head)
+                        .to_string(),
+                ),
                 _ => None,
             })
     };
@@ -442,15 +444,10 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
 /// product's `runtimeConfigFromArgs` checks.
 pub fn parse_args(args: &[String]) -> Args {
     let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
-    let raw: Vec<String> = if internal {
-        args[1..].to_vec()
-    } else {
-        args.to_vec()
-    };
     // clap treats the first iterator element as the binary name, so prepend a
     // dummy one (the real argv carries none: `main` already skipped argv[0]).
     let normalized: Vec<String> = std::iter::once("unharnessed".to_string())
-        .chain(raw.iter().cloned())
+        .chain(args.iter().skip(usize::from(internal)).cloned())
         .collect();
 
     let mut result = Args::default();

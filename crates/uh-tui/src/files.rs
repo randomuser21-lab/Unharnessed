@@ -11,7 +11,7 @@ const LIMIT: usize = 20_000;
 
 /// The files under `folder`, relative to it and `/`-separated, in order.
 #[must_use]
-pub fn list(folder: &Path) -> Vec<String> {
+pub(crate) fn list(folder: &Path) -> Vec<String> {
     let repository = folder.ancestors().any(|above| above.join(".git").exists());
     let walk = WalkBuilder::new(folder)
         .hidden(!repository)

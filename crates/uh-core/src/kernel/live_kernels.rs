@@ -82,5 +82,4 @@ mod tests {
             "weak entry must vanish with the manager"
         );
     }
-
 }

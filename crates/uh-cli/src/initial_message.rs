@@ -1,12 +1,6 @@
 //! Initial message composition for non-interactive runs, ported from
 //! `cli/initial-message.ts`.
 
-/// The combined initial prompt for a run.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InitialMessageResult {
-    pub initial_message: Option<String>,
-}
-
 /// Combine stdin content, @file text, and the first CLI message into a single
 /// initial prompt, mirroring `buildInitialMessage`. The first message is
 /// consumed from `messages` in place.
@@ -14,7 +8,7 @@ pub fn build_initial_message(
     messages: &mut Vec<String>,
     file_text: Option<&str>,
     stdin_content: Option<&str>,
-) -> InitialMessageResult {
+) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(stdin_content) = stdin_content {
         parts.push(stdin_content.to_string());
@@ -34,9 +28,7 @@ pub fn build_initial_message(
         parts = parts.len(),
         len,
     );
-    InitialMessageResult {
-        initial_message: (!parts.is_empty()).then(|| parts.join("\n\n")),
-    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 #[cfg(test)]
@@ -47,10 +39,7 @@ mod tests {
     fn combines_parts_with_blank_lines() {
         let mut messages = vec!["hello".to_string(), "world".to_string()];
         let result = build_initial_message(&mut messages, Some("file text"), Some("stdin text"));
-        assert_eq!(
-            result.initial_message.as_deref(),
-            Some("stdin text\n\nfile text\n\nhello")
-        );
+        assert_eq!(result.as_deref(), Some("stdin text\n\nfile text\n\nhello"));
         assert_eq!(messages, vec!["world"]);
     }
 
@@ -58,6 +47,6 @@ mod tests {
     fn empty_when_nothing_given() {
         let mut messages: Vec<String> = vec![];
         let result = build_initial_message(&mut messages, None, None);
-        assert_eq!(result.initial_message, None);
+        assert_eq!(result, None);
     }
 }

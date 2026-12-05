@@ -3,17 +3,17 @@
 //! asking the same three questions of a name.
 
 /// Whether `name` starts with `query`.
-pub fn prefix(name: &str, query: &str) -> bool {
+pub(crate) fn prefix(name: &str, query: &str) -> bool {
     name.starts_with(query)
 }
 
 /// Whether `name` holds `query` further in.
-pub fn contains(name: &str, query: &str) -> bool {
+pub(crate) fn contains(name: &str, query: &str) -> bool {
     name.contains(query)
 }
 
 /// Whether every character of `query` shows up in `name`, in that order.
-pub fn subsequence(name: &str, query: &str) -> bool {
+pub(crate) fn subsequence(name: &str, query: &str) -> bool {
     let mut wanted = query.chars().peekable();
     for ch in name.chars() {
         if wanted.peek() == Some(&ch) {

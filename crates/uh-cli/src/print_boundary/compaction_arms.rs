@@ -84,8 +84,10 @@ impl TurnBoundary {
                 self.emit_ipython_state_row(&run);
                 self.emit_json(&compaction_end_success_event(
                     CompactionOutcomeReason::Threshold.wire(),
-                    &run,
+                    &run.result,
+                    &run.entry,
                     false,
+                    None,
                 ));
             }
             Ok(CompactOutcome::Skipped(message)) => {
@@ -202,8 +204,10 @@ impl TurnBoundary {
                 // end event carries `willRetry: true` (the turn re-issues).
                 self.emit_json(&compaction_end_success_event(
                     CompactionOutcomeReason::Overflow.wire(),
-                    &run,
+                    &run.result,
+                    &run.entry,
                     true,
+                    None,
                 ));
                 // The compaction rebuild re-adds the error turn from the
                 // kept tail: drop it again so the retried request is free

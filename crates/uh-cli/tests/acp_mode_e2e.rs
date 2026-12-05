@@ -5,9 +5,7 @@
 // the narrowing sits at OS/protocol boundaries where the values are
 // bounded (pid syscalls, epoch/elapsed milliseconds, calendar math,
 // guarded parses), and checked conversions would add panic paths where
-// silent wrap was deliberate (the one genuinely-suspect family, args.rs's
-// parse_positive_u32 lacking its u32::MAX bound, is flagged in the lane
-// dossier for the conductor).
+// silent wrap was deliberate.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -21,139 +19,14 @@
 //! JSON-RPC surface over stdio, driven by the scripted faux provider, and
 //! the emitted frames are checked against the expected ACP shapes.
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-/// The child plus the tempdir it runs in: the tempdir must outlive the
-/// child process (its cwd), so it is held on the struct.
-struct AcpChild {
-    child: Child,
-    stdin: std::process::ChildStdin,
-    lines: Receiver<String>,
-    next_id: u64,
-    /// Held (never read) so the child's cwd directory outlives the process:
-    /// dropping the tempdir deletes it and the child's `current_dir` fails.
-    _home: tempfile::TempDir,
-    spawn_stderr: Option<std::process::ChildStderr>,
-}
+mod common;
 
-impl AcpChild {
-    /// Wire one spawned process into the reader thread and the handle:
-    /// the tempdir is held on the struct so the child's cwd directory
-    /// outlives the process.
-    fn wrap(mut child: std::process::Child, home: tempfile::TempDir) -> AcpChild {
-        let stdin = child.stdin.take().expect("stdin piped");
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
-        let (tx, lines) = channel();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(line) => {
-                        if tx.send(line).is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => return,
-                }
-            }
-        });
-        AcpChild {
-            child,
-            stdin,
-            lines,
-            next_id: 0,
-            _home: home,
-            spawn_stderr: Some(stderr),
-        }
-    }
-
-    fn spawn(args: &[&str], script: &serde_json::Value) -> AcpChild {
-        let home = tempfile::TempDir::new().unwrap();
-        let bin = env!("CARGO_BIN_EXE_unharnessed");
-        let child = Command::new(bin)
-            .args(args)
-            .env("HOME", home.path())
-            .env("UNHARNESSED_AGENT_DIR", home.path().join("agent"))
-            .env("UNHARNESSED_FAUX_SCRIPT", script.to_string())
-            .current_dir(home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("binary present");
-        Self::wrap(child, home)
-    }
-
-    fn send(&mut self, frame: &Value) {
-        let mut line = serde_json::to_string(&frame).unwrap();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn request(&mut self, method: &str, params: &Value) -> u64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        id
-    }
-
-    fn notify(&mut self, method: &str, params: &Value) {
-        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
-    }
-
-    /// Read frames until the request `id` answers; returns the answer with
-    /// the notifications seen before it, in order.
-    fn wait_response(&mut self, id: u64, timeout: Duration) -> (Value, Vec<Value>) {
-        let deadline = Instant::now() + timeout;
-        let mut notifications = Vec::new();
-        loop {
-            let timeout_left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !timeout_left.is_zero(),
-                "timed out waiting for response {id}"
-            );
-            match self.lines.recv_timeout(timeout_left) {
-                Ok(line) => {
-                    let frame: Value = serde_json::from_str(&line).expect("valid JSON line");
-                    if frame.get("id").and_then(Value::as_u64) == Some(id)
-                        && (frame.get("result").is_some() || frame.get("error").is_some())
-                    {
-                        return (frame, notifications);
-                    }
-                    notifications.push(frame);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("timed out waiting for response {id}")
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("ACP server closed stdout")
-                }
-            }
-        }
-    }
-}
-
-impl Drop for AcpChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(mut stderr) = self.spawn_stderr.take() {
-            use std::io::Read;
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            if !text.is_empty() {
-                eprintln!("ACP child stderr: {text}");
-            }
-        }
-    }
-}
+use common::AcpChild;
 
 fn initialize_params() -> Value {
     json!({

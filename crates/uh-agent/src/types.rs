@@ -433,6 +433,10 @@ pub struct Model {
 }
 
 impl Model {
+    /// Placeholder for a state that has no model yet. `api`/`provider` are
+    /// `"unknown"`, which no provider accepts: a run that reaches the model
+    /// call with this value fails with `Unsupported API: unknown`. Hosts must
+    /// set a real model before the first turn.
     #[must_use]
     pub fn unknown() -> Self {
         Model {

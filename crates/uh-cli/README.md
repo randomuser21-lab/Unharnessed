@@ -73,4 +73,6 @@ The `unharnessed` executable surface (flags, subcommands, exit codes);
 
 uh-types, uh-ai, uh-agent, uh-core, uh-daemon, uh-tui (one-way, composition root).
 Verifiers: `tests/print_runtime_e2e.rs`, `tests/acp_mode_e2e.rs`,
-`tests/acp_config_option_e2e.rs`, `tests/continue_guard_e2e.rs`.
+`tests/acp_config_option_e2e.rs`, `tests/continue_guard_e2e.rs`,
+`tests/eval_composition_e2e.rs`, `tests/lock_compat_e2e.rs`,
+`tests/packaged_layout_e2e.rs`.

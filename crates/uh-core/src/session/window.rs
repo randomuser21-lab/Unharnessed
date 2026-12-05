@@ -29,6 +29,9 @@ struct ReverseLines {
     /// One reusable line assembler, cleared on every `next`: a long backward
     /// walk allocates its line buffers once instead of once per row.
     scratch: Vec<u8>,
+    /// Spare chunk buffers recycled across lines: the 64 KiB read buffer is
+    /// reused instead of reallocated for every chunk.
+    pool: Vec<Vec<u8>>,
     reads: WindowReadStats,
     line_start: u64,
 }
@@ -38,6 +41,14 @@ impl ReverseLines {
     fn next(&mut self) -> io::Result<bool> {
         self.scratch.clear();
         let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let read = self.walk(&mut pieces);
+        // The chunk buffers go back to the pool for the next line.
+        self.pool.extend(pieces);
+        read
+    }
+
+    /// The backward walk; `pieces` collects the line's chunks, oldest last.
+    fn walk(&mut self, pieces: &mut Vec<Vec<u8>>) -> io::Result<bool> {
         loop {
             if let Some(index) = self.pending.iter().rposition(|byte| *byte == b'\n') {
                 self.scratch.extend_from_slice(&self.pending[index + 1..]);
@@ -49,10 +60,14 @@ impl ReverseLines {
                 if !self.scratch.is_empty() {
                     return Ok(true);
                 }
-                pieces.clear();
+                self.pool.append(pieces);
                 continue;
             }
-            pieces.push(std::mem::take(&mut self.pending));
+            // Reuse a pooled buffer: the read allocates only when the line
+            // is longer than any buffer the pool holds.
+            let mut buffer = self.pool.pop().unwrap_or_default();
+            buffer.clear();
+            pieces.push(std::mem::replace(&mut self.pending, buffer));
             if self.position == 0 {
                 self.line_start = 0;
                 for piece in pieces.iter().rev() {
@@ -221,6 +236,7 @@ impl WindowedSessionStore {
             position: size,
             pending: Vec::new(),
             scratch: Vec::new(),
+            pool: Vec::new(),
             line_start: 0,
             reads,
         };
@@ -250,11 +266,6 @@ impl WindowedSessionStore {
         let mut thinking = None;
         let mut tier = None;
         let mut model = None;
-        // The model in effect at the retained-window boundary (the newest
-        // `model_change` in the discarded prefix): the per-model usage fold
-        // seeds its timeline with this — not `model`, which ends up as the
-        // leaf's model.
-        let mut boundary_model = None;
         let mut header = None;
         while reader.next()? {
             let line = &reader.scratch;
@@ -413,15 +424,6 @@ impl WindowedSessionStore {
                         if model.is_none() {
                             model = Some((payload.provider.clone(), payload.model_id.clone()));
                         }
-                        // The retained-window boundary's timeline: the newest
-                        // `model_change` in the discarded prefix (the first the
-                        // backward walk meets past the boundary) is the model the
-                        // window's early summarizer rows billed on — `model`
-                        // tracks the leaf's model, not the boundary's.
-                        if window_done && boundary_model.is_none() {
-                            boundary_model =
-                                Some((payload.provider.clone(), payload.model_id.clone()));
-                        }
                     }
                     FileEntry::Compaction { payload, .. } if first_kept.is_none() => {
                         first_kept = Some(payload.first_kept_entry_id.clone());
@@ -530,7 +532,6 @@ impl WindowedSessionStore {
             tier: tier.flatten(),
             tier_present,
             model: model.clone(),
-            boundary_model,
             metadata: metadata_entries.clone(),
             message_count,
             compaction_count,

@@ -7,9 +7,9 @@
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap, Serializer as _};
 use serde::Deserialize;
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use serde_json::Value;
 
 /// Protocol version the manager speaks; the runtime announces its own in the
 /// `ready` event and the handshake must match exactly.
@@ -199,22 +199,6 @@ pub enum Event {
         id: String,
         fields: Value,
     },
-}
-
-impl Event {
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Event::Ready { .. } => "ready",
-            Event::Stdout { .. } => "stdout",
-            Event::Stderr { .. } => "stderr",
-            Event::Result { .. } => "result",
-            Event::Display { .. } => "display",
-            Event::HostRequest { .. } => "host_request",
-            Event::Error { .. } => "error",
-            Event::Done { .. } => "done",
-        }
-    }
 }
 
 /// A lenient scalar: every JSON value is accepted, but only a string carries
@@ -845,10 +829,6 @@ mod tests {
                 ("display", display.as_str()),
                 ("host_request", host.as_str()),
             ] {
-                assert_eq!(
-                    parse_event(frame).expect("valid fixture frame").kind(),
-                    kind
-                );
                 for _ in 0..(iters / 20).max(1) {
                     let _ = black_box(parse_event(black_box(frame)));
                 }

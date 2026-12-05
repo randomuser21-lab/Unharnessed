@@ -12,15 +12,17 @@
 # results, scripts/unharnessed-smoke-check.py): never the prompt, which
 # names the expected functions, nor the model's prose.
 set -u
+export TMPDIR=${TMPDIR:-/home/lancelot/.cache/uh-tmp}
 OUT=${1:?usage: unharnessed-smoke.sh <out-dir> [model]}
 MODEL=${2:-openai/gpt-5.4}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${UNHARNESSED_BIN:-$ROOT/target/release/unharnessed}
+BIN=${UNHARNESSED_BIN:-$ROOT/target/debug/unharnessed}
 mkdir -p "$OUT/sessions" "$OUT/work"
 OUT=$(cd "$OUT" && pwd)
+WORK=$(mktemp -d "$TMPDIR/uh-smoke.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
 export UNHARNESSED_KERNEL_VENV="$OUT/kernel-venv"
 export DO_NOT_TRACK=1
-WORK="$OUT/work"
 CHECK="$ROOT/scripts/unharnessed-smoke-check.py"
 FAILED=0
 
@@ -47,6 +49,7 @@ run() { # run <name> <args...>: stdout in $OUT/<name>.out (after the command lin
     name=$1; shift
     echo "\$ unharnessed $*" > "$OUT/$name.out"
     (cd "$WORK" && perl -e 'alarm shift; exec @ARGV' 600 "$BIN" "$@") >> "$OUT/$name.out" 2> "$OUT/$name.err"
+    return $?
 }
 
 # 1. The model computes in the kernel through the ipython tool.
@@ -96,7 +99,8 @@ kernel_check "kernel variable survives a print resume" $? json "$OUT/print_get.o
 echo '$ unharnessed --mode acp  <<< initialize' > "$OUT/acp.out"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' \
     | (cd "$WORK" && perl -e 'alarm shift; exec @ARGV' 60 "$BIN" --mode acp --session-dir "$OUT/sessions") >> "$OUT/acp.out" 2> "$OUT/acp.err"
-check "acp initialize" 0 '"protocolVersion"' "$OUT/acp.out"
+acp_code=$?
+check "acp initialize" "$acp_code" '"protocolVersion"' "$OUT/acp.out"
 
 # 6. An AGENTS.md in the working directory reaches the system prompt.
 printf '# Project rules\nsmoke-agents-md-marker\n' > "$WORK/AGENTS.md"

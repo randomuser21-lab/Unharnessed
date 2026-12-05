@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The most images a message carries.
-pub const MOST: usize = 10;
+pub(crate) const MOST: usize = 10;
 /// The base64 payload the agent takes of an image while `images.autoResize`
 /// is on (`crates/uh-daemon/src/acp/prompt.rs`).
 const LARGEST: usize = 4_500_000;
 /// The largest file read as an image, in bytes.
 const READ_MOST: u64 = 64 * 1024 * 1024;
 /// What an image the conversation gives back without its name is called.
-pub const UNNAMED: &str = "image";
+pub(crate) const UNNAMED: &str = "image";
 /// What an image without a name (the clipboard's) is called, numbered.
 const NUMBERED: &str = "Image ";
 /// The folder macOS keeps a screenshot in while its thumbnail shows: one
@@ -26,7 +26,7 @@ const STAGED: &str = "NSIRD_screencaptureui_";
 
 /// An image a message carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Attached {
+pub(crate) struct Attached {
     pub name: String,
     pub mime: String,
     /// Its bytes, in base64.
@@ -35,14 +35,14 @@ pub struct Attached {
 
 /// A message: what is written, and its images.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Message {
+pub(crate) struct Message {
     pub text: String,
     pub images: Vec<Attached>,
 }
 
 impl Message {
     #[must_use]
-    pub fn of(text: &str) -> Message {
+    pub(crate) fn of(text: &str) -> Message {
         Message {
             text: text.to_string(),
             images: Vec::new(),
@@ -53,7 +53,7 @@ impl Message {
 /// What kind of image `bytes` start as, of those the providers read: its
 /// media type. `None` for anything else, whatever its file is called.
 #[must_use]
-pub fn kind(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn kind(bytes: &[u8]) -> Option<&'static str> {
     let riff = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
     match bytes {
         [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => Some("image/png"),
@@ -66,7 +66,7 @@ pub fn kind(bytes: &[u8]) -> Option<&'static str> {
 
 /// `bytes` in base64, padded.
 #[must_use]
-pub fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -79,7 +79,7 @@ pub fn base64(bytes: &[u8]) -> String {
 ///
 /// A sentence to show: the bytes are no image the providers read, or the
 /// image is too large.
-pub fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached, String> {
+pub(crate) fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached, String> {
     let Some(mime) = kind(bytes) else {
         return Err(format!("{name} is not a PNG, JPEG, GIF or WebP image."));
     };
@@ -102,7 +102,7 @@ pub fn attach(name: &str, bytes: &[u8], shrinks: bool) -> Result<Attached, Strin
 /// # Errors
 ///
 /// A sentence to show: the file cannot be read, or [`attach`] refused it.
-pub fn read(path: &Path, shrinks: bool) -> Result<Attached, String> {
+pub(crate) fn read(path: &Path, shrinks: bool) -> Result<Attached, String> {
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -127,7 +127,7 @@ pub fn read(path: &Path, shrinks: bool) -> Result<Attached, String> {
 /// What an image without a name of its own is called: `Image 1`, or the
 /// number after the highest of those `taken`.
 #[must_use]
-pub fn unnamed(taken: &[Attached]) -> String {
+pub(crate) fn unnamed(taken: &[Attached]) -> String {
     let highest = (taken.iter())
         .filter_map(|image| image.name.strip_prefix(NUMBERED)?.parse::<usize>().ok())
         .max()
@@ -138,14 +138,14 @@ pub fn unnamed(taken: &[Attached]) -> String {
 /// Whether `path` is a screenshot macOS still holds: the file its
 /// thumbnail stands for, which goes once dropped.
 #[must_use]
-pub fn staged(path: &Path) -> bool {
+pub(crate) fn staged(path: &Path) -> bool {
     (path.components()).any(|part| part.as_os_str().to_string_lossy().starts_with(STAGED))
 }
 
 /// The image files a paste names, when it names nothing else, and each is
 /// there (or a screenshot macOS still holds: it is read to say why not).
 #[must_use]
-pub fn images(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
+pub(crate) fn images(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
     dropped(text, home).filter(|paths| (paths.iter()).all(|path| path.is_file() || staged(path)))
 }
 
@@ -153,7 +153,7 @@ pub fn images(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
 /// of a file copied in Finder, the file being on the
 /// clipboard.
 #[must_use]
-pub fn named(text: &str) -> bool {
+pub(crate) fn named(text: &str) -> bool {
     let image = Path::new(text)
         .extension()
         .and_then(|ends| ends.to_str())
@@ -174,7 +174,7 @@ pub fn named(text: &str) -> bool {
 /// macOS writes in names, before `PM`, is not one that parts them). `None`
 /// for any other text: it is written in the message.
 #[must_use]
-pub fn dropped(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
+pub(crate) fn dropped(text: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
     let words = words(text)?;
     if words.is_empty() {
         return None;
@@ -273,7 +273,7 @@ fn words(text: &str) -> Option<Vec<String>> {
 /// The image a `«data PNGf…»` of `AppleScript` holds: its bytes, from the
 /// hexadecimal after the four letters of its class.
 #[must_use]
-pub fn from_hex(said: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(said: &str) -> Option<Vec<u8>> {
     let hex = said.trim().strip_prefix("«data ")?.strip_suffix('»')?;
     let hex = hex.get(4..)?.as_bytes();
     if hex.is_empty() || hex.len() % 2 != 0 {
