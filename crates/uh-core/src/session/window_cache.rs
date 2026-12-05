@@ -103,9 +103,61 @@ fn cache_path(path: &Path) -> PathBuf {
     path.with_extension("window-cache.json")
 }
 
-fn live_snapshots() -> &'static Mutex<HashMap<PathBuf, Snapshot>> {
-    static SNAPSHOTS: OnceLock<Mutex<HashMap<PathBuf, Snapshot>>> = OnceLock::new();
-    SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// How many certified snapshots are kept in memory before the least recently
+/// used is evicted: each holds a session window's strings, so a long-lived
+/// process that walks many sessions must not keep them all. A session still
+/// being appended to is touched on every row, so it stays hot; the sidecar
+/// on disk is the fallback for anything evicted.
+const LIVE_LIMIT: usize = 32;
+
+fn live_snapshots() -> &'static Mutex<LiveSnapshots> {
+    static SNAPSHOTS: OnceLock<Mutex<LiveSnapshots>> = OnceLock::new();
+    SNAPSHOTS.get_or_init(|| Mutex::new(LiveSnapshots::default()))
+}
+
+/// The certified snapshots held in memory, in least-recently-used order: the
+/// front is the oldest, the back the newest.
+#[derive(Default)]
+struct LiveSnapshots {
+    order: std::collections::VecDeque<PathBuf>,
+    map: HashMap<PathBuf, Snapshot>,
+}
+
+impl LiveSnapshots {
+    fn get(&self, path: &Path) -> Option<&Snapshot> {
+        self.map.get(path)
+    }
+
+    fn insert(&mut self, path: &Path, snapshot: Snapshot) {
+        self.map.insert(path.to_owned(), snapshot);
+        self.touch(path);
+        while self.map.len() > LIVE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.map.remove(path);
+        if let Some(at) = self.order.iter().position(|seen| seen == path) {
+            self.order.remove(at);
+        }
+    }
+
+    fn get_mut(&mut self, path: &Path) -> Option<&mut Snapshot> {
+        self.touch(path);
+        self.map.get_mut(path)
+    }
+
+    /// Mark `path` the newest, dropping the place it had.
+    fn touch(&mut self, path: &Path) {
+        if let Some(at) = self.order.iter().position(|seen| seen == path) {
+            self.order.remove(at);
+        }
+        self.order.push_back(path.to_owned());
+    }
 }
 
 pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Option<Snapshot> {
@@ -126,10 +178,7 @@ pub(super) fn load(path: &Path, file: &File, stats: &mut WindowReadStats) -> Opt
     if snapshot.version != SNAPSHOT_VERSION || !snapshot.generation.valid(file, path).ok()? {
         return None;
     }
-    live_snapshots()
-        .lock()
-        .ok()?
-        .insert(path.to_owned(), snapshot.clone());
+    live_snapshots().lock().ok()?.insert(path, snapshot.clone());
     Some(snapshot)
 }
 /// Drop the in-process snapshot so a test exercises the on-disk sidecar.
@@ -154,7 +203,7 @@ pub(super) fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
     } else if let Ok(mut snapshots) = live_snapshots().lock() {
-        snapshots.insert(path.to_owned(), snapshot.clone());
+        snapshots.insert(path, snapshot.clone());
     }
     result
 }
@@ -167,10 +216,11 @@ pub(super) fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
 /// it fails; a path without a live snapshot succeeds without touching the
 /// disk.
 pub fn flush(path: &Path) -> io::Result<()> {
-    let snapshot = live_snapshots()
-        .lock()
-        .ok()
-        .and_then(|snapshots| snapshots.get(path).cloned());
+    let snapshot = live_snapshots().lock().ok().and_then(|mut snapshots| {
+        let snapshot = snapshots.get(path).cloned();
+        snapshots.touch(path);
+        snapshot
+    });
     match snapshot {
         Some(snapshot) => save(path, &snapshot),
         None => Ok(()),
