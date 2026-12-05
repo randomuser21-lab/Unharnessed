@@ -255,13 +255,13 @@ struct SharedStreamState {
 /// `EventStream<AssistantMessageEvent, AssistantMessage>` shape).
 #[derive(Clone)]
 pub struct AssistantMessageEventStreamHandle {
-    tx: mpsc::UnboundedSender<AssistantMessageEvent>,
+    tx: mpsc::Sender<AssistantMessageEvent>,
     shared: Arc<SharedStreamState>,
 }
 
 /// Consumer side of the event stream; implements [`ModelStream`].
 pub struct AssistantMessageEventStream {
-    rx: mpsc::UnboundedReceiver<AssistantMessageEvent>,
+    rx: mpsc::Receiver<AssistantMessageEvent>,
     shared: Arc<SharedStreamState>,
 }
 
@@ -271,7 +271,9 @@ pub fn event_stream() -> (
     AssistantMessageEventStreamHandle,
     AssistantMessageEventStream,
 ) {
-    let (tx, rx) = mpsc::unbounded_channel();
+    // Bounded: a producer that outruns the consumer blocks instead of growing
+    // memory without limit (see `crate::bounded`).
+    let (tx, rx) = mpsc::channel(crate::bounded::CHANNEL_CAPACITY);
     let shared = Arc::new(SharedStreamState {
         result: std::sync::Mutex::new(None),
         notify: Notify::new(),
@@ -313,7 +315,7 @@ impl AssistantMessageEventStreamHandle {
                 output_tokens = message.usage.output,
             );
         }
-        let _ = self.tx.send(event);
+        crate::bounded::block_send(&self.tx, event);
     }
 
     /// End the stream, optionally resolving `result()`.
