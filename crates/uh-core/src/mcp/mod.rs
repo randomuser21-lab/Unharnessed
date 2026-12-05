@@ -9,6 +9,7 @@
 //! crate-internal helpers. Only the modules that are not re-exported stay
 //! private.
 
+pub(crate) mod catalog;
 mod catalog_plugin_views;
 mod catalog_schema;
 mod catalog_status_views;

@@ -4,7 +4,7 @@
 //! beside the executable. The model snapshot loader was removed with the model
 //! catalog; only the MCP services asset remains, parsed by the plugins lane.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The packaged MCP services asset file name (parsed by the plugins lane).
 pub const PACKAGED_MCP_CATALOG_FILE: &str = "mcp-services.bundled.json";
@@ -36,13 +36,15 @@ impl BundledAssets {
     }
 
     /// Assets at an explicit directory (tests, staged installs).
-    pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_dir(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
     /// The directory the assets are read from.
+    #[cfg(test)]
     #[must_use]
-    pub fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &std::path::Path {
         &self.dir
     }
 
@@ -50,9 +52,9 @@ impl BundledAssets {
     /// parsing it).
     #[must_use]
     pub fn read_mcp_services(&self) -> Option<String> {
-        crate::fetch::read_capped(
+        crate::mcp::catalog::fetch::read_capped(
             &self.dir.join(PACKAGED_MCP_CATALOG_FILE),
-            crate::fetch::MAX_CACHE_FILE_BYTES,
+            crate::mcp::catalog::fetch::MAX_CACHE_FILE_BYTES,
         )
         .and_then(|bytes| String::from_utf8(bytes).ok())
     }

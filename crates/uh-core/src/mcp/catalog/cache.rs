@@ -19,9 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fetch::{CatalogFetcher, FetchOutcome};
-use crate::offline::is_catalog_offline;
-use crate::CATALOG_REFRESH_INTERVAL_MS;
+use crate::mcp::catalog::fetch::{CatalogFetcher, FetchOutcome};
+use crate::mcp::catalog::offline::is_catalog_offline;
+use crate::mcp::catalog::CATALOG_REFRESH_INTERVAL_MS;
 
 /// The unauthenticated scope shared by both remote catalog URLs.
 pub const PUBLIC_SCOPE: &str = "public";
@@ -145,12 +145,14 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     }
 
     /// The source URL this cache fetches.
-    pub fn url(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &str {
         &self.url
     }
 
     /// The disk cache path, when persistence is enabled.
-    pub fn cache_path(&self) -> Option<&Path> {
+    #[cfg(test)]
+    pub(crate) fn cache_path(&self) -> Option<&Path> {
         self.cache_path.as_deref()
     }
 
@@ -162,7 +164,8 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     ///
     /// Panics if the cache mutex is poisoned (another thread panicked while
     /// holding the lock).
-    pub fn get(&self, scope: &str) -> Option<T> {
+    #[allow(dead_code)] // kept for the cache API parity; only the test module drives it
+    pub(crate) fn get(&self, scope: &str) -> Option<T> {
         self.get_shared(scope).map(|models| models.as_ref().clone())
     }
 
@@ -172,7 +175,8 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     ///
     /// Panics if the cache mutex is poisoned (another thread panicked while
     /// holding the lock).
-    pub fn get_shared(&self, scope: &str) -> Option<Arc<T>> {
+    #[allow(dead_code)] // kept for the cache API parity; only `get` drives it
+    pub(crate) fn get_shared(&self, scope: &str) -> Option<Arc<T>> {
         let mut state = self.state.lock().unwrap();
         self.prepare_scope(&mut state, scope);
         let snapshot = state
@@ -363,7 +367,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 let stored_payload = self
                     .cache_path
                     .as_ref()
-                    .and_then(|path| crate::fetch::read_capped(path, crate::fetch::MAX_CACHE_FILE_BYTES))
+                    .and_then(|path| crate::mcp::catalog::fetch::read_capped(path, crate::mcp::catalog::fetch::MAX_CACHE_FILE_BYTES))
                     .and_then(|bytes| serde_json::from_slice::<StoredSnapshot>(&bytes).ok())
                     .map(|stored| stored.payload);
                 self.store_snapshot(scope, generation, snapshot, stored_payload.as_ref());
@@ -376,7 +380,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                         tracing::warn!(
                             event = "model_catalog_error",
                             source = &*self.url,
-                            message = crate::fetch::log_message(&error.to_string()),
+                            message = crate::mcp::catalog::fetch::log_message(&error.to_string()),
                         );
                         return self.keep_last_good(scope, generation);
                     }
@@ -478,7 +482,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     /// Load + validate a disk snapshot through the parse function; only fully
     /// validated payloads are ever served.
     fn read_snapshot(&self, path: &Path, scope: &str) -> Result<Snapshot<T>, String> {
-        let bytes = crate::fetch::read_capped(path, crate::fetch::MAX_CACHE_FILE_BYTES)
+        let bytes = crate::mcp::catalog::fetch::read_capped(path, crate::mcp::catalog::fetch::MAX_CACHE_FILE_BYTES)
             .ok_or_else(|| "catalog cache missing or exceeds the size cap".to_string())?;
         let stored: StoredSnapshot =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
