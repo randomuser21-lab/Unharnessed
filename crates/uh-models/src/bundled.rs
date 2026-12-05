@@ -61,14 +61,22 @@ impl BundledAssets {
     /// Raw bytes of the bundled models snapshot, when the install has one.
     #[must_use]
     pub fn read_models(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join(PACKAGED_MODEL_CATALOG_FILE)).ok()
+        crate::fetch::read_capped(
+            &self.dir.join(PACKAGED_MODEL_CATALOG_FILE),
+            crate::fetch::MAX_CACHE_FILE_BYTES,
+        )
+        .and_then(|bytes| String::from_utf8(bytes).ok())
     }
 
     /// Raw bytes of the bundled MCP services snapshot (the plugins lane owns
     /// parsing it).
     #[must_use]
     pub fn read_mcp_services(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join(PACKAGED_MCP_CATALOG_FILE)).ok()
+        crate::fetch::read_capped(
+            &self.dir.join(PACKAGED_MCP_CATALOG_FILE),
+            crate::fetch::MAX_CACHE_FILE_BYTES,
+        )
+        .and_then(|bytes| String::from_utf8(bytes).ok())
     }
 }
 

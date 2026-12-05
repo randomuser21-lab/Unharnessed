@@ -363,7 +363,7 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
                 let stored_payload = self
                     .cache_path
                     .as_ref()
-                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|path| crate::fetch::read_capped(path, crate::fetch::MAX_CACHE_FILE_BYTES))
                     .and_then(|bytes| serde_json::from_slice::<StoredSnapshot>(&bytes).ok())
                     .map(|stored| stored.payload);
                 self.store_snapshot(scope, generation, snapshot, stored_payload.as_ref());
@@ -478,7 +478,8 @@ impl<T: Clone + Send + Sync + 'static> CatalogCache<T> {
     /// Load + validate a disk snapshot through the parse function; only fully
     /// validated payloads are ever served.
     fn read_snapshot(&self, path: &Path, scope: &str) -> Result<Snapshot<T>, String> {
-        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let bytes = crate::fetch::read_capped(path, crate::fetch::MAX_CACHE_FILE_BYTES)
+            .ok_or_else(|| "catalog cache missing or exceeds the size cap".to_string())?;
         let stored: StoredSnapshot =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if stored.url.as_str() != self.url.as_ref() || stored.scope != scope {
