@@ -504,7 +504,18 @@ async fn run_prompt_turn(
                             }
                             tokio::select! {
                                 _ = &mut done_rx => return,
-                                _ = idle.changed() => {}
+                                changed = idle.changed() => {
+                                    if changed.is_err() {
+                                        // Watch fermée : aucun run n'est enregistré et
+                                        // plus aucun événement ne viendra. Ne pas
+                                        // reboucler (sinon `changed()` rend Err sans
+                                        // suspension et la boucle spin à 100 % sur un
+                                        // worker runtime pendant toute la fenêtre
+                                        // d'admission) : parker sur `done_rx` seul.
+                                        let _ = &mut done_rx.await;
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
