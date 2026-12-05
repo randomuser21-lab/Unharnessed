@@ -2317,7 +2317,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "uh-ai",
  "uh-types",
 ]
 

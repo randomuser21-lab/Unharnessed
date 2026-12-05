@@ -3,10 +3,9 @@ name = "uh-models"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Live model catalog: fetch, no-cold-start chain, transport pinning."
+description = "Shared catalog fetch/cache machinery (MCP service catalog transport)."
 
 [dependencies]
-uh-ai = { path = "../uh-ai" }
 uh-types = { path = "../uh-types" }
 serde = { workspace = true }
 serde_json = { workspace = true }

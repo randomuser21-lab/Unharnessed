@@ -3,40 +3,11 @@
 use uh_agent::types::ThinkingLevel;
 use uh_types::ai::Model;
 
-/// Default model ids per provider (TS `defaultModelPerProvider`).
-pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
-    Some(match provider {
-        "openai" => "gpt-5.4",
-        "vercel-ai-gateway" => "zai/glm-5.1",
-        "xai" => "grok-4.20-0309-reasoning",
-        "groq" => "openai/gpt-oss-120b",
-        "cerebras" => "gpt-oss-120b",
-        "zai" => "glm-5.3",
-        "minimax" | "minimax-cn" => "MiniMax-M2.7",
-        "moonshotai" | "moonshotai-cn" | "opencode" | "opencode-go" => "kimi-k2.6",
-        "huggingface" => "moonshotai/Kimi-K2.6",
-        "fireworks" => "accounts/fireworks/models/kimi-k2p6",
-        "kimi-coding" => "kimi-for-coding",
-        "cloudflare-workers-ai" => "@cf/moonshotai/kimi-k2.6",
-        "cloudflare-ai-gateway" => "claude-sonnet-4.5",
-        "xiaomi" | "xiaomi-token-plan-cn" | "xiaomi-token-plan-ams" | "xiaomi-token-plan-sgp" => {
-            "mimo-v2.5-pro"
-        }
-        _ => return None,
-    })
-}
-
-/// The provider's default model *as carried by the resolved catalog*.
-///
-/// The compiled table above is only a hint: a catalog can rename, drop or
-/// overlay its id. Pick the first featured catalog entry for the provider,
-/// then the compiled id when the catalog actually carries it, then the
-/// first catalog entry for that provider. Every result comes from the
-/// catalog, so no default names a model the user cannot select.
+/// The provider's default model: the first featured entry for the provider,
+/// else the first entry it carries. Every result comes from the resolved
+/// (custom) model list, so no default names a model the user cannot select.
 fn catalog_default_model<'a>(provider: &str, available_models: &'a [Model]) -> Option<&'a Model> {
-    let compiled_id = default_model_per_provider(provider);
     let mut first = None;
-    let mut compiled_match = None;
     for model in available_models
         .iter()
         .filter(|model| model.provider == provider)
@@ -44,14 +15,11 @@ fn catalog_default_model<'a>(provider: &str, available_models: &'a [Model]) -> O
         if first.is_none() {
             first = Some(model);
         }
-        if compiled_match.is_none() && compiled_id.is_some_and(|id| model.id == id) {
-            compiled_match = Some(model);
-        }
         if model.featured == Some(true) {
             return Some(model);
         }
     }
-    compiled_match.or(first)
+    first
 }
 
 /// A resolved model plus an explicit thinking level from the pattern.

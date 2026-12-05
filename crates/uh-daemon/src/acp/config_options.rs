@@ -423,9 +423,9 @@ pub(crate) fn discover_available_models(agent_dir: &Path) -> anyhow::Result<Vec<
 /// the registry reads changed. The available list is cached against the
 /// auth document's identity (device/inode/mtime/length — a login, logout
 /// or key edit rewrites it) and the `models.json` identity; only a change
-/// re-runs discovery. `refresh_after_auth_change` passes `force` so a
-/// catalog refresh (the hourly/startup `ModelCatalog` reload) is always
-/// observed even when the auth document is untouched.
+/// re-runs discovery. `refresh_after_auth_change` passes `force` so the
+/// hourly/startup rediscovery is always observed even when the auth
+/// document is untouched.
 pub(crate) struct ModelCatalogCache {
     auth: Option<FileIdentity>,
     models_json: Option<FileIdentity>,

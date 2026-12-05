@@ -10,13 +10,6 @@ fn auth_with(data: &serde_json::Value) -> AuthStorage {
     AuthStorage::in_memory(&data, Arc::new(NoOAuth))
 }
 
-/// Like [`auth_with`] but with ambient credentials ignored: hermetic
-/// against environment variables on the test host.
-fn auth_without_env(data: &serde_json::Value) -> AuthStorage {
-    let data = AuthStorageData(data.as_object().cloned().unwrap_or_default());
-    AuthStorage::in_memory_without_env(&data, Arc::new(NoOAuth))
-}
-
 fn model(id: &str, provider: &str) -> Model {
     serde_json::from_value(serde_json::json!({
         "id": id, "name": id, "api": "openai-completions", "provider": provider,
@@ -25,13 +18,6 @@ fn model(id: &str, provider: &str) -> Model {
         "contextWindow": 1000, "maxTokens": 100
     }))
     .unwrap()
-}
-
-#[test]
-fn in_memory_loads_built_in_catalog() {
-    let registry = ModelRegistry::in_memory(auth_with(&serde_json::json!({})));
-    assert!(registry.get_error().is_none());
-    assert!(!registry.get_all().is_empty());
 }
 
 #[test]
@@ -54,32 +40,6 @@ fn available_filters_by_configured_auth() {
             model.id == available_model.id && model.provider == available_model.provider
         })
     }));
-}
-
-#[test]
-fn rlm_searchable_models_gate_one_stale_provider_across_its_models() {
-    // The per-provider status memo must answer every model of a
-    // provider with the same probe result: a stale provider's whole
-    // model list stays gated while a second authed provider keeps its
-    // models searchable.
-    let mut auth = auth_without_env(&serde_json::json!({
-        "anthropic": { "type": "api_key", "key": "sk-ant" },
-        "openai": { "type": "api_key", "key": "sk-oai" }
-    }));
-    assert!(auth.mark_auth_stale("anthropic"));
-    let registry = ModelRegistry::in_memory(auth);
-    let searchable = registry.get_rlm_searchable_models();
-    assert!(searchable.iter().all(|model| model.provider != "anthropic"));
-    assert!(searchable.iter().any(|model| model.provider == "openai"));
-    // `has_auth` is stale-aware (a marked credential is not
-    // "configured"), so the available set gates the stale provider's
-    // models too - the same semantics at the tip and with the memo.
-    let available = registry.get_available();
-    assert!(!available.iter().any(|model| model.provider == "anthropic"));
-    assert!(available.iter().any(|model| model.provider == "openai"));
-    assert!(available
-        .iter()
-        .all(|model| model.provider != "zz-no-provider"));
 }
 
 #[test]
@@ -114,16 +74,6 @@ fn models_json_custom_models_and_auth_header() {
         auth_result.headers.as_ref().unwrap().get("Authorization"),
         Some(&"Bearer custom-key".to_string())
     );
-}
-
-#[test]
-fn models_json_error_keeps_built_ins() {
-    let dir = tempfile::tempdir().unwrap();
-    let models_path = dir.path().join("models.json");
-    std::fs::write(&models_path, "{ not json").unwrap();
-    let registry = ModelRegistry::create(auth_with(&serde_json::json!({})), &models_path);
-    assert!(registry.get_error().is_some());
-    assert!(!registry.get_all().is_empty());
 }
 
 #[test]
