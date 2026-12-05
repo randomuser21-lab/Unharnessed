@@ -123,7 +123,7 @@ impl FileAuthStorageBackend {
                 }
                 Err(error) => return Err(error.into()),
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            crate::platform::retry_sleep(std::time::Duration::from_millis(20));
         }
         Err(anyhow::anyhow!(
             "Failed to acquire auth storage lock: {}",
@@ -335,7 +335,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
             match file.try_lock() {
                 Ok(()) => return Ok(Some(file)),
                 Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    crate::platform::retry_sleep(std::time::Duration::from_millis(50));
                 }
                 Err(fs::TryLockError::WouldBlock) => {
                     anyhow::bail!("{} still held after {REFRESH_WAIT:?}", path.display())
