@@ -15,8 +15,8 @@ use crate::registry::{register_api_provider, unregister_api_providers, Provider}
 use crate::types::{
     done_reason, error_reason, zero_model_cost, AssistantContent, AssistantMessage,
     AssistantMessageEvent, Context, ErrorStopReason, Message, MessageExt, Model, ModelCost,
-    ModelInput, SimpleStreamOptions, StopReason, StreamOptions, TextContent, ThinkingContent,
-    ToolCall, ToolResultMessage, Usage, UsageCost, UserMessageContent,
+    ModelInput, PartialAssistantMessage, SimpleStreamOptions, StopReason, StreamOptions, TextContent,
+    ThinkingContent, ToolCall, ToolResultMessage, Usage, UsageCost, UserMessageContent,
 };
 use crate::utils_inner::diagnostics::now_ms;
 use rand::Rng;
@@ -581,7 +581,7 @@ async fn stream_with_deltas(
     }
 
     writer.push(AssistantMessageEvent::Start {
-        partial: partial.clone(),
+        partial: PartialAssistantMessage::new(partial.clone()),
     });
 
     for index in 0..message.content.len() {
@@ -604,7 +604,7 @@ async fn stream_with_deltas(
                     }));
                 writer.push(AssistantMessageEvent::ThinkingStart {
                     content_index: index as u64,
-                    partial: partial.clone(),
+                    partial: PartialAssistantMessage::new(partial.clone()),
                 });
                 for chunk in split_string_by_token_size(
                     &thinking_block.thinking,
@@ -624,13 +624,13 @@ async fn stream_with_deltas(
                     writer.push(AssistantMessageEvent::ThinkingDelta {
                         content_index: index as u64,
                         delta: chunk,
-                        partial: partial.clone(),
+                        partial: PartialAssistantMessage::new(partial.clone()),
                     });
                 }
                 writer.push(AssistantMessageEvent::ThinkingEnd {
                     content_index: index as u64,
                     content: thinking_block.thinking,
-                    partial: partial.clone(),
+                    partial: PartialAssistantMessage::new(partial.clone()),
                 });
             }
             AssistantContent::Text(text_block) => {
@@ -641,7 +641,7 @@ async fn stream_with_deltas(
                 }));
                 writer.push(AssistantMessageEvent::TextStart {
                     content_index: index as u64,
-                    partial: partial.clone(),
+                    partial: PartialAssistantMessage::new(partial.clone()),
                 });
                 for chunk in
                     split_string_by_token_size(&text_block.text, min_token_size, max_token_size)
@@ -657,13 +657,13 @@ async fn stream_with_deltas(
                     writer.push(AssistantMessageEvent::TextDelta {
                         content_index: index as u64,
                         delta: chunk,
-                        partial: partial.clone(),
+                        partial: PartialAssistantMessage::new(partial.clone()),
                     });
                 }
                 writer.push(AssistantMessageEvent::TextEnd {
                     content_index: index as u64,
                     content: text_block.text,
-                    partial: partial.clone(),
+                    partial: PartialAssistantMessage::new(partial.clone()),
                 });
             }
             AssistantContent::ToolCall(tool_call_block) => {
@@ -676,7 +676,7 @@ async fn stream_with_deltas(
                 }));
                 writer.push(AssistantMessageEvent::ToolcallStart {
                     content_index: index as u64,
-                    partial: partial.clone(),
+                    partial: PartialAssistantMessage::new(partial.clone()),
                 });
                 let arguments_text =
                     serde_json::Value::Object(tool_call_block.arguments.clone()).to_string();
@@ -691,7 +691,7 @@ async fn stream_with_deltas(
                     writer.push(AssistantMessageEvent::ToolcallDelta {
                         content_index: index as u64,
                         delta: chunk,
-                        partial: partial.clone(),
+                        partial: PartialAssistantMessage::new(partial.clone()),
                     });
                 }
                 if let Some(AssistantContent::ToolCall(content)) = partial.content.get_mut(index) {
@@ -700,7 +700,7 @@ async fn stream_with_deltas(
                 writer.push(AssistantMessageEvent::ToolcallEnd {
                     content_index: index as u64,
                     tool_call: tool_call_block.clone(),
-                    partial: partial.clone(),
+                    partial: PartialAssistantMessage::new(partial.clone()),
                 });
             }
         }

@@ -627,14 +627,14 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
     use ai::AssistantMessageEvent as In;
     Some(match event {
         In::Start { partial } => Out::Start {
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::TextStart {
             content_index,
             partial,
         } => Out::TextStart {
             content_index: idx(content_index),
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::TextDelta {
             content_index,
@@ -643,7 +643,7 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
         } => Out::TextDelta {
             content_index: idx(content_index),
             delta,
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::TextEnd {
             content_index,
@@ -652,14 +652,14 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
         } => Out::TextEnd {
             content_index: idx(content_index),
             content,
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::ThinkingStart {
             content_index,
             partial,
         } => Out::ThinkingStart {
             content_index: idx(content_index),
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::ThinkingDelta {
             content_index,
@@ -668,7 +668,7 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
         } => Out::ThinkingDelta {
             content_index: idx(content_index),
             delta,
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::ThinkingEnd {
             content_index,
@@ -676,14 +676,14 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
             ..
         } => Out::ThinkingEnd {
             content_index: idx(content_index),
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::ToolcallStart {
             content_index,
             partial,
         } => Out::ToolCallStart {
             content_index: idx(content_index),
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::ToolcallDelta {
             content_index,
@@ -692,7 +692,7 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
         } => Out::ToolCallDelta {
             content_index: idx(content_index),
             delta,
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::ToolcallEnd {
             content_index,
@@ -701,7 +701,7 @@ pub fn stream_event_from_ai(event: ai::AssistantMessageEvent) -> Option<Assistan
         } => Out::ToolCallEnd {
             content_index: idx(content_index),
             tool_call: tool_call.into(),
-            partial: AssistantMessage::from(partial),
+            partial: AssistantMessage::from(ai::AssistantMessage::from(partial)),
         },
         In::Done { reason, message } => Out::Done {
             reason: reason.into(),

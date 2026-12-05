@@ -20,7 +20,7 @@ use crate::providers::openai_completions::{
     encode_reasoning_details, get_compat, resolve_cache_retention, OpenAICompletionsOptions,
     REASONING_FIELDS,
 };
-use crate::types::AssistantMessageEvent;
+use crate::types::{AssistantMessageEvent, PartialAssistantMessage};
 use crate::types::{
     done_reason, error_reason, AssistantContent, AssistantMessage, CacheRetention, Context, Model,
     StopReason, TextContent, ThinkingContent, ToolCall, Usage,
@@ -77,7 +77,7 @@ impl StreamingState {
         self.text_block = Some(index);
         writer.push(AssistantMessageEvent::TextStart {
             content_index: index as u64,
-            partial: self.output.clone(),
+            partial: PartialAssistantMessage::new(self.output.clone()),
         });
         index
     }
@@ -102,7 +102,7 @@ impl StreamingState {
         self.thinking_block = Some(index);
         writer.push(AssistantMessageEvent::ThinkingStart {
             content_index: index as u64,
-            partial: self.output.clone(),
+            partial: PartialAssistantMessage::new(self.output.clone()),
         });
         index
     }
@@ -147,7 +147,7 @@ impl StreamingState {
         }
         writer.push(AssistantMessageEvent::ToolcallStart {
             content_index: index as u64,
-            partial: self.output.clone(),
+            partial: PartialAssistantMessage::new(self.output.clone()),
         });
         index
     }
@@ -160,13 +160,13 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
             AssistantContent::Text(text) => writer.push(AssistantMessageEvent::TextEnd {
                 content_index: index as u64,
                 content: text.text.clone(),
-                partial: state.output.clone(),
+                partial: PartialAssistantMessage::new(state.output.clone()),
             }),
             AssistantContent::Thinking(thinking) => {
                 writer.push(AssistantMessageEvent::ThinkingEnd {
                     content_index: index as u64,
                     content: thinking.thinking.clone(),
-                    partial: state.output.clone(),
+                    partial: PartialAssistantMessage::new(state.output.clone()),
                 });
             }
             AssistantContent::ToolCall(_) => {
@@ -186,7 +186,7 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
                 writer.push(AssistantMessageEvent::ToolcallEnd {
                     content_index: index as u64,
                     tool_call,
-                    partial: state.output.clone(),
+                    partial: PartialAssistantMessage::new(state.output.clone()),
                 });
             }
         }
@@ -266,7 +266,7 @@ fn handle_chunk(
             writer.push(AssistantMessageEvent::TextDelta {
                 content_index: index as u64,
                 delta: content.to_string(),
-                partial: state.output.clone(),
+                partial: PartialAssistantMessage::new(state.output.clone()),
             });
         }
     }
@@ -291,7 +291,7 @@ fn handle_chunk(
         writer.push(AssistantMessageEvent::ThinkingDelta {
             content_index: index as u64,
             delta: reasoning_delta.to_string(),
-            partial: state.output.clone(),
+            partial: PartialAssistantMessage::new(state.output.clone()),
         });
     }
 
@@ -341,7 +341,7 @@ fn handle_chunk(
             writer.push(AssistantMessageEvent::ToolcallDelta {
                 content_index: index as u64,
                 delta: delta_text,
-                partial: state.output.clone(),
+                partial: PartialAssistantMessage::new(state.output.clone()),
             });
         }
     }
@@ -413,7 +413,7 @@ fn handle_chunk(
             state.reasoning_details_block = Some(index);
             writer.push(AssistantMessageEvent::ThinkingStart {
                 content_index: index as u64,
-                partial: state.output.clone(),
+                partial: PartialAssistantMessage::new(state.output.clone()),
             });
         }
     }
@@ -639,7 +639,7 @@ async fn run_stream(
     }
 
     writer.push(AssistantMessageEvent::Start {
-        partial: output.clone(),
+        partial: PartialAssistantMessage::new(output.clone()),
     });
 
     let mut state = StreamingState::new(output.clone());
