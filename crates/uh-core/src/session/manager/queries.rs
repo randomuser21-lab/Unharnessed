@@ -242,18 +242,24 @@ impl SessionManager {
         // Same served tip as `active_context`: a retained-but-unpersisted
         // row is part of the active branch for cost/cache/settings scans
         // even though it is deliberately absent from the durable id index.
+        //
+        // That tip is always the last pushed row, so the `by_id` miss is
+        // resolved in O(1) from the tail instead of a linear `.position()`
+        // rescan per level — the rescan turned a long corrupt chain into
+        // O(n²). `bound` is a hard ceiling on top of the `visited` cycle
+        // guard so a pathological file cannot heat the CPU.
+        let bound = self.file_entries.len();
         let mut id = leaf_id;
         while let Some(current_id) = id {
             let index = self.by_id.get(current_id).copied().or_else(|| {
-                self.file_entries
-                    .iter()
-                    .position(|entry| entry.id() == Some(current_id))
+                (self.unpersisted_leaf_id.as_deref() == Some(current_id))
+                    .then(|| self.file_entries.len() - 1)
             });
             let Some(index) = index else {
                 break;
             };
             // A corrupt file can hold a parent cycle; opening must not hang.
-            if !visited.insert(index) {
+            if !visited.insert(index) || visited.len() > bound {
                 break;
             }
             branch.push(index);
