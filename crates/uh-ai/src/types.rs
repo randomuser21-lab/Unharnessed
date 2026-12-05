@@ -15,7 +15,7 @@ pub use uh_types::ai::{
     AssistantMessageEvent, CacheControlFormat, CacheRetention, CompatKind, Context, DiagnosticCode,
     DiagnosticErrorInfo, DoneStopReason, ErrorStopReason, ImageContent, MaxTokensField, Message,
     Model, ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, OpenAiCompletionsCompat,
-    OpenRouterRouting, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
+    Provider, ProviderResponse, ServiceTier, StopReason, TextContent,
     ThinkingContent, ThinkingFormat, ThinkingLevelMap, Tool, ToolCall, ToolResultMessage,
     Transport, Usage, UsageCost, UserContent as UserMessageContent,
     UserContentBlock as UserOrToolContent, UserMessage,

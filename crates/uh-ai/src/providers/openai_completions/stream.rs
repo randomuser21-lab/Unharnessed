@@ -12,7 +12,7 @@ use crate::event_stream::{
     create_assistant_message_event_stream, AssistantMessageEventStream, AssistantMessageEventWriter,
 };
 use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk_usage};
-use crate::providers::openai_completions::errors::{openai_http_error, openrouter_raw_metadata};
+use crate::providers::openai_completions::errors::openai_http_error;
 use crate::providers::openai_completions::get_compat_cache_control;
 use crate::providers::openai_completions::params::{build_headers, build_params};
 use crate::providers::openai_completions::service_tier::apply_service_tier_pricing;
@@ -469,15 +469,10 @@ fn settle_partial_tool_calls(state: &mut StreamingState) {
 }
 
 fn error_to_message(error: &ProviderError) -> String {
-    let mut message = match error {
+    let message = match error {
         ProviderError::StreamFailure(failure) => failure.message.clone(),
         other => other.to_string(),
     };
-    // Some providers via OpenRouter give additional information in this field.
-    if let Some(raw_metadata) = openrouter_raw_metadata(error) {
-        message.push('\n');
-        message.push_str(&raw_metadata);
-    }
     message
 }
 
@@ -670,8 +665,7 @@ async fn run_stream(
             handle_chunk(&chunk, model, &mut state, writer);
         }
     }
-    // The multiplier table is OpenAI's own; gateways price tiers per endpoint
-    // (OpenRouter reports its cost in usage instead, see parse_chunk_usage).
+    // The multiplier table is OpenAI's own; gateways price tiers per endpoint.
     if model.provider == "openai" {
         apply_service_tier_pricing(
             &mut state.output.usage,
@@ -807,14 +801,6 @@ mod tests {
         format!("{content}{usage}{DONE}")
     }
 
-    // Captured OpenRouter chunk shapes: the gateway echoes the upstream
-    // model and tier, and reports billing in the final usage chunk.
-    fn openrouter_sse(usage_fields: &str) -> String {
-        let content = "data: {\"id\":\"gen-01\",\"object\":\"chat.completion.chunk\",\"model\":\"anthropic/claude-fable-5\",\"service_tier\":\"priority\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\n";
-        let usage = format!("data: {{\"id\":\"gen-01\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":50000,\"completion_tokens\":50000,\"total_tokens\":100000,\"prompt_tokens_details\":{{\"cached_tokens\":0}}{usage_fields}}}}}\n\n");
-        format!("{content}{usage}{DONE}")
-    }
-
     #[tokio::test]
     async fn openai_priority_tier_captured_from_earlier_chunk() {
         let model = completions_model("gpt-5.5", "openai", 1.25, 10.0);
@@ -854,38 +840,4 @@ mod tests {
         assert!((message.usage.cost.total.as_f64() - 11.25).abs() < 1e-9);
     }
 
-    #[tokio::test]
-    async fn gateway_service_tier_not_applied_to_openrouter() {
-        let model = completions_model("anthropic/claude-fable-5", "openrouter", 0.5, 0.5);
-        let message = stream_final_message(model, openrouter_sse("")).await;
-        // The tier multiplier table is OpenAI's own; gateways price their
-        // tiers per endpoint, so the catalog estimate stands.
-        assert!((message.usage.cost.input.as_f64() - 0.025).abs() < 1e-9);
-        assert!((message.usage.cost.output.as_f64() - 0.025).abs() < 1e-9);
-        assert!((message.usage.cost.total.as_f64() - 0.05).abs() < 1e-9);
-    }
-
-    #[tokio::test]
-    async fn openrouter_reported_cost_scales_catalog_estimate() {
-        let model = completions_model("anthropic/claude-fable-5", "openrouter", 0.5, 0.5);
-        let message =
-            stream_final_message(model, openrouter_sse(",\"cost\":0.07,\"is_byok\":false")).await;
-        assert!((message.usage.cost.input.as_f64() - 0.035).abs() < 1e-9);
-        assert!((message.usage.cost.output.as_f64() - 0.035).abs() < 1e-9);
-        assert!((message.usage.cost.total.as_f64() - 0.07).abs() < 1e-9);
-    }
-
-    #[tokio::test]
-    async fn openrouter_byok_cost_adds_upstream_bill() {
-        let model = completions_model("anthropic/claude-fable-5", "openrouter", 0.5, 0.5);
-        let message = stream_final_message(
-            model,
-            openrouter_sse(",\"cost\":0.003,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.2}"),
-        )
-        .await;
-        // Credits charged by OpenRouter plus the upstream provider's bill.
-        assert!((message.usage.cost.total.as_f64() - 0.203).abs() < 1e-9);
-        assert!((message.usage.cost.input.as_f64() - 0.1015).abs() < 1e-9);
-        assert!((message.usage.cost.output.as_f64() - 0.1015).abs() < 1e-9);
-    }
 }

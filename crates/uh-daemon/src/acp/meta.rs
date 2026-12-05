@@ -135,9 +135,6 @@ pub struct UnharnessedUsageMeta {
     /// What the conversation has cost so far, in dollars: the replies and
     /// the compaction summaries, at the catalog's prices.
     pub cost: f64,
-    /// The provider reports what it billed (`OpenRouter`), so `cost` is
-    /// not an estimate.
-    pub billed: bool,
     /// Prompt tokens each reply could reuse from the provider's cache (the
     /// request before it), and those it did.
     pub cache_reusable: u64,
