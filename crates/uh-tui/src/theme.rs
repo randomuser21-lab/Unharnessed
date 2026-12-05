@@ -4,7 +4,7 @@
 
 use ratatui::style::Color;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Rgb(pub u8, pub u8, pub u8);
 
 /// `--uh-bg`: the page.
@@ -93,8 +93,24 @@ impl Depth {
 /// The 6 levels of the palette's colour cube.
 const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
-/// The palette entry nearest to `rgb`: of the cube (16..=231) or the grey ramp (232..=255).
+/// The palette entry nearest to `rgb`, memoized: a frame asks for the same
+/// few colours once per cell, twice over.
 fn indexed(rgb: Rgb) -> u8 {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<Rgb, u8>> = RefCell::new(HashMap::new());
+    }
+    if let Some(at) = CACHE.with(|cache| cache.borrow().get(&rgb).copied()) {
+        return at;
+    }
+    let at = nearest(rgb);
+    CACHE.with(|cache| cache.borrow_mut().insert(rgb, at));
+    at
+}
+
+/// The palette entry nearest to `rgb`: of the cube (16..=231) or the grey ramp (232..=255).
+fn nearest(rgb: Rgb) -> u8 {
     let level = |value: u8| {
         (0..6u8)
             .min_by_key(|&at| (i32::from(CUBE[usize::from(at)]) - i32::from(value)).abs())
