@@ -173,26 +173,13 @@ pub fn stream_once(
     };
     let stream = uh_ai::stream_simple(model, &ai_context, Some(stream_options))
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    // Pump uh-ai events into a uh-agent event stream (the loop's
-    // ModelStream): each provider event is forwarded verbatim.
-    let (handle, consumer) = uh_agent::stream::event_stream();
-    let forwarder = tokio::spawn(async move {
-        let mut stream = stream;
-        while let Some(event) = stream.next_event().await {
-            // The provider produced `event` by value: move it into the loop
-            // conversion so the accumulating partial is never cloned here.
-            if let Some(converted) = convert_stream_event_owned(event) {
-                handle.push(converted);
-            }
-        }
-        let result = stream.result().await;
-        handle.end(Some(uh_agent::types::AssistantMessage::from(result)));
-    });
-    // Keep the pump task alive as long as the stream lives.
-    let (forwarder, consumer) = (forwarder, consumer);
+    // Pull provider events lazily instead of pumping them through an unbounded
+    // channel: the loop's `next_event` drives the provider stream, so a slow
+    // consumer applies backpressure end-to-end and memory stays bounded by the
+    // uh-ai stream's own queue capacity rather than growing with every event
+    // the provider produces.
     Ok(Box::new(PumpedStream {
-        _forwarder: forwarder,
-        stream: consumer,
+        stream: Some(stream),
         cancel,
     }))
 }
@@ -266,8 +253,9 @@ pub fn convert_stream_event_owned(
 /// the token cancels the in-flight request exactly where TS's fetch
 /// `AbortSignal` fires).
 struct PumpedStream {
-    _forwarder: tokio::task::JoinHandle<()>,
-    stream: uh_agent::stream::AssistantMessageEventStream,
+    /// The provider stream, pulled on demand. `None` after [`ModelStream::result`]
+    /// consumes it.
+    stream: Option<uh_ai::AssistantMessageEventStream>,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -284,13 +272,31 @@ impl ModelStream for PumpedStream {
     fn next_event(
         &mut self,
     ) -> uh_agent::BoxFut<'_, Option<uh_agent::stream::AssistantMessageEvent>> {
-        self.stream.next_event()
+        Box::pin(async move {
+            let Some(stream) = self.stream.as_mut() else {
+                return None;
+            };
+            while let Some(event) = stream.next_event().await {
+                // The provider produced `event` by value: move it into the loop
+                // conversion so the accumulating partial is never cloned here.
+                if let Some(converted) = convert_stream_event_owned(event) {
+                    return Some(converted);
+                }
+            }
+            None
+        })
     }
 
     fn result(
         &mut self,
     ) -> uh_agent::BoxFut<'_, anyhow::Result<uh_agent::types::AssistantMessage>> {
-        self.stream.result()
+        Box::pin(async move {
+            let mut stream = self.stream.take().expect("result polled twice");
+            // Drain events the consumer did not read so the terminal result
+            // (and the request_end log) settles.
+            while stream.next_event().await.is_some() {}
+            Ok(uh_agent::types::AssistantMessage::from(stream.result().await))
+        })
     }
 
     /// Close/cancel the underlying stream (TS `iterator.return()` passed as

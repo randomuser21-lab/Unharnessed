@@ -64,6 +64,12 @@ impl AssistantMessageEventExt for AssistantMessageEvent {
 
 // -- Shared state ------------------------------------------------------------
 
+/// Maximum number of events buffered between the producer and the consumer.
+/// A full queue drops the oldest non-terminal event (see [`Shared::push`]) so
+/// memory stays O(capacity) instead of O(events produced); terminal events
+/// always pass, preserving termination.
+const MAX_QUEUED_EVENTS: usize = 10_000;
+
 #[derive(Default)]
 struct SharedState {
     done: bool,
@@ -107,7 +113,7 @@ impl Shared {
             )
         });
         let started_at = self.started_at;
-        {
+        let dropped_type = {
             let mut state = self.state.lock().unwrap();
             if state.done {
                 return;
@@ -118,10 +124,32 @@ impl Shared {
                     state.resolve(message);
                 }
             }
+            // Bound the queue so a producer that outruns its consumer cannot
+            // grow memory without limit (O(events produced) -> O(capacity)).
+            // When full, drop the oldest queued event; it is always
+            // non-terminal because a terminal event sets `done` above and no
+            // later event is admitted. The incoming event is still enqueued,
+            // so a terminal (Done/Error) always passes and the stream still
+            // terminates -- only the oldest non-terminal delta is lost.
+            let mut dropped = None;
+            if state.queue.len() >= MAX_QUEUED_EVENTS {
+                if let Some(front) = state.queue.pop_front() {
+                    dropped = Some(front.event_type());
+                }
+            }
             state.queue.push_back(event);
             if let Some(waker) = state.waker.take() {
                 waker.wake();
             }
+            dropped
+        };
+        if let Some(dropped) = dropped_type {
+            tracing::warn!(
+                event = "event_stream_drop",
+                dropped = dropped,
+                capacity = MAX_QUEUED_EVENTS,
+                "event queue full; dropped oldest non-terminal event to bound memory"
+            );
         }
         if let Some((provider, model, stop_reason, usage)) = end {
             tracing::info!(
