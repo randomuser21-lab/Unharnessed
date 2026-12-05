@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::cache::{CatalogCache, RefreshOptions, PUBLIC_SCOPE};
 use crate::fetch::CatalogFetcher;
 use crate::pinning::{parse_provider_model_catalog, PinnedTemplates};
+use crate::schema::MAX_MODEL_CATALOG_MODELS;
 use crate::Model;
 
 /// The `OpenRouter` provider id.
@@ -51,6 +52,8 @@ pub fn parse_openrouter_models(
     let mut seen = HashSet::new();
     let models: Vec<Value> = items
         .iter()
+        // Cap before mapping: entries past the schema limit are never built.
+        .take(MAX_MODEL_CATALOG_MODELS)
         .filter_map(catalog_entry)
         // The exporter keeps the first entry of a duplicated id.
         .filter(|entry| seen.insert(entry["id"].as_str().unwrap_or_default().to_string()))

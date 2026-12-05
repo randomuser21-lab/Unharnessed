@@ -23,7 +23,7 @@ use uh_types::JsNumber;
 
 use crate::compat::is_model_compat;
 
-const MAX_MODEL_CATALOG_MODELS: usize = 20_000;
+pub(crate) const MAX_MODEL_CATALOG_MODELS: usize = 20_000;
 
 /// Parsed model catalog (`ModelCatalogV1` in the TS reference).
 #[derive(Debug, Clone)]
