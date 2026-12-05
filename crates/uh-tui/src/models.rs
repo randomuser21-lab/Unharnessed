@@ -2,6 +2,8 @@
 //! (`crates/uh-daemon/src/acp/config_options.rs`), and how the menu that
 //! picks one orders and describes them.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use crate::providers::Provider;
@@ -100,15 +102,33 @@ pub(crate) fn matching<'a>(
 ) -> Vec<&'a Model> {
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
+    // Each provider's name, lower-cased once, not once per model per frame.
+    let makers: HashMap<&str, String> = (models.iter().map(|model| model.provider.as_str()))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .map(|id| (id, maker(providers, id).to_lowercase()))
+        .collect();
+    // Each model's haystack, lower-cased once per frame.
+    let haystacks: Vec<String> = models
+        .iter()
+        .map(|model| {
+            format!(
+                "{} {} {}",
+                model.name,
+                model.id,
+                makers[model.provider.as_str()]
+            )
+            .to_lowercase()
+        })
+        .collect();
     let mut found: Vec<(String, &Model)> = models
         .iter()
-        .filter_map(|model| {
-            let maker = maker(providers, &model.provider).to_lowercase();
-            let all = format!("{} {} {}", model.name, model.id, maker).to_lowercase();
+        .zip(&haystacks)
+        .filter_map(|(model, all)| {
             words
                 .iter()
-                .all(|word| all.contains(word))
-                .then_some((maker, model))
+                .all(|word| all.contains(*word))
+                .then_some((makers[model.provider.as_str()].clone(), model))
         })
         .collect();
     // Stable: a provider's models stay as they came.
