@@ -52,4 +52,4 @@ Subsystem internals are `pub(crate)`.
 
 ## Depends on
 
-uh-types, uh-ai, uh-models, uh-agent (one-way).
+uh-types, uh-ai, uh-agent (one-way).
