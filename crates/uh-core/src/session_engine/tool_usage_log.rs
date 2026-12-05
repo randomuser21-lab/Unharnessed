@@ -2,8 +2,10 @@
 //!
 //! One line per executed tool call: tool, session, timing, arguments, status,
 //! error and a short excerpt of the output. The file lives in the agent dir
-//! and grows without rotation (the operator can prune it). A failure to write
-//! the log is deliberately ignored: logging must never break a tool call.
+//! and is rotated once at [`MAX_BYTES`] (the previous file is kept as
+//! `tool-usage.jsonl.1`, overwritten by the next rotation), so it cannot grow
+//! without bound. A failure to write the log is deliberately ignored:
+//! logging must never break a tool call.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -11,6 +13,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+
+/// Rotation cap: past this size `new` moves the log to `tool-usage.jsonl.1`.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct ToolUsageLog {
     path: PathBuf,
@@ -45,6 +50,7 @@ impl ToolUsageLog {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        rotate_if_needed(&path);
         Self {
             path,
             file: Mutex::new(None),
@@ -107,6 +113,30 @@ impl ToolUsageLog {
             "arguments": entry.params,
         })
     }
+}
+
+/// Move the log aside when it has outgrown [`MAX_BYTES`], keeping one previous
+/// file as `tool-usage.jsonl.1`.
+///
+/// Called from `new`, i.e. once per process, so the size check costs one
+/// `metadata` per process start. Two processes starting together can both
+/// rotate (the second rename then fails, harmlessly) or interleave a rename
+/// with an append: the worst case is one line landing in the previous file
+/// instead of the current one, which is the documented cost of keeping this
+/// lock-free. Every error is swallowed: logging must never break a tool call.
+fn rotate_if_needed(path: &std::path::Path) {
+    let size = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(_) => return,
+    };
+    if size <= MAX_BYTES {
+        return;
+    }
+    // The rename fails when the destination exists on Windows, so drop the
+    // previous `.1` first (only one generation is kept).
+    let rotated = path.with_extension("jsonl.1");
+    let _ = std::fs::remove_file(&rotated);
+    let _ = std::fs::rename(path, &rotated);
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
