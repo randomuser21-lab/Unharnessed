@@ -3,7 +3,8 @@
 //! grapheme clusters; a row keeps every character of the text (a space a row
 //! breaks at stays on it), so the caret has a place wherever it stands.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -21,9 +22,18 @@ pub(crate) struct Draft {
     aim: Option<usize>,
     /// The first row the box shows, as the last layout left it.
     first: Cell<usize>,
+    /// The rows the last layout made, and what it made them from; `take`
+    /// empties it, so the text that comes next is laid out anew.
+    lain: RefCell<Option<(Lain, Laid)>>,
 }
 
+/// What a layout was made from: the text, the caret's byte in it, the box's
+/// width, and the rows it shows. While all four are as they were, the rows
+/// are the same ones.
+type Lain = (Rc<str>, usize, usize, usize);
+
 /// The message as the box shows it.
+#[derive(Clone)]
 pub(crate) struct Laid {
     /// The rows in view.
     pub rows: Vec<Vec<Glyph>>,
@@ -113,6 +123,7 @@ impl Draft {
 
     /// The message as written, the box left empty.
     pub(crate) fn take(&mut self) -> String {
+        self.lain = RefCell::new(None);
         std::mem::take(self).text
     }
 
@@ -302,9 +313,23 @@ impl Draft {
     /// kept at each row's end for the caret.
     #[must_use]
     pub(crate) fn lay(&self, width: usize, most: usize, ink: Ink) -> Laid {
+        let most = most.max(1);
+        if let Some(laid) = self
+            .lain
+            .borrow()
+            .as_ref()
+            .filter(|(lain, _)| {
+                lain.0.as_ref() == self.text
+                    && lain.1 == self.caret
+                    && lain.2 == width
+                    && lain.3 == most
+            })
+            .map(|(_, laid)| laid)
+        {
+            return laid.clone();
+        }
         let rows = rows(glyphs(&self.text, ink, 0), width.max(2) - 1);
         let (row, cell) = self.place(&rows);
-        let most = most.max(1);
         let last = rows.len().saturating_sub(most);
         let first = self
             .first
@@ -313,7 +338,7 @@ impl Draft {
             .min(row)
             .max((row + 1).saturating_sub(most));
         self.first.set(first);
-        Laid {
+        let laid = Laid {
             rows: rows
                 .into_iter()
                 .skip(first)
@@ -324,7 +349,12 @@ impl Draft {
                 })
                 .collect(),
             caret: (row - first, cell),
-        }
+        };
+        *self.lain.borrow_mut() = Some((
+            (self.text.as_str().into(), self.caret, width, most),
+            laid.clone(),
+        ));
+        laid
     }
 }
 
