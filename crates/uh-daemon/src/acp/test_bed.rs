@@ -136,6 +136,7 @@ impl AcpBed {
             session: Some(SessionEntry {
                 session,
                 prompt_task: None,
+                prompt_task_signal: std::sync::Arc::new(tokio::sync::Notify::new()),
                 prompt_is_wake: false,
                 config: std::sync::Arc::new(super::InProcessConfig {
                     published: tokio::sync::Mutex::new(Vec::new()),

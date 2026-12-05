@@ -293,6 +293,11 @@ impl AcpSessionLease {
 struct SessionEntry {
     session: Arc<AcpSession>,
     prompt_task: Option<tokio::task::JoinHandle<()>>,
+    /// Woken whenever `prompt_task` is set or cleared. A client prompt that
+    /// found a wake turn holding the session parks on this instead of polling
+    /// the slot, so an idle session parked behind a wake wakes zero times a
+    /// second (the previous 50 ms poll woke ~20 times a second).
+    prompt_task_signal: Arc<tokio::sync::Notify>,
     /// The running turn is a wake the agent started (a client prompt
     /// waits for it instead of being refused).
     prompt_is_wake: bool,
@@ -455,6 +460,10 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
 /// How long the exit waits for the session to settle before the kernel
 /// snapshot, which has its own bounds.
 const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a timed-out `session/close` waits for the aborted turn task and
+/// the agent run to actually stop before keeping the session lease.
+const TURN_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// SIGTERM: the client stops the agent like it closes its input, the kernel
 /// saved (a signal must not lose the namespace).
@@ -1028,6 +1037,7 @@ async fn session_new(
         SessionEntry {
             session,
             prompt_task: None,
+            prompt_task_signal: std::sync::Arc::new(tokio::sync::Notify::new()),
             prompt_is_wake: false,
             config,
             config_refresh: Some(config_refresh),
@@ -1119,26 +1129,52 @@ async fn handle_session_close(
     })
     .await
     .is_ok();
+    let mut writer_gone = settled;
     if !settled {
-        // The turn never settled: stop the detached task so it cannot keep
-        // writing the session file, then fence its producer. Do both before
-        // the lease is given up so a replacement can only start after the
-        // old writer is gone.
+        // The turn never settled: stop the detached task, then fence the
+        // producer. `abort()` is asynchronous and the agent run is
+        // independent of the turn task, so the lease is given up only once
+        // both are provably gone (bounded): a replacement must not start
+        // while the old writer can still touch the file.
         if let Some(task) = prompt_task {
             task.abort();
+            let _ = tokio::time::timeout(TURN_ABORT_TIMEOUT, task).await;
         }
         producer.close().await;
+        writer_gone = tokio::time::timeout(
+            TURN_ABORT_TIMEOUT,
+            entry.session.agent().wait_for_idle(),
+        )
+        .await
+        .is_ok();
     }
     // The session is fenced on both paths. Give up the file while this
     // connection is still open, so another process can resume it and a
     // replacement session here can take the lease back with a fresh,
-    // checked acquisition instead of inheriting a stale hold.
-    mode.release_session_lease().await;
+    // checked acquisition instead of inheriting a stale hold. A writer that
+    // is still alive keeps the lease until this process exits (the mode's
+    // drop releases it), so no second writer can be admitted.
+    if writer_gone {
+        mode.release_session_lease().await;
+    }
     // Always answer: a stalled turn must not leave the client (or the
     // read loop waiting on this handler) hanging on `session/close`.
     let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;
-    let mut state = state.lock().await;
-    state.session_close_in_flight = false;
+    if writer_gone {
+        let mut state = state.lock().await;
+        state.session_close_in_flight = false;
+    } else {
+        // The old writer is still alive: keep the session slot reserved so a
+        // replacement cannot be admitted over it. A watcher releases the
+        // lease and the slot as soon as the run stops.
+        let state = Arc::clone(&state);
+        let mode = mode.clone();
+        tokio::spawn(async move {
+            let _ = entry.session.agent().wait_for_idle().await;
+            mode.release_session_lease().await;
+            state.lock().await.session_close_in_flight = false;
+        });
+    }
 }
 
 /// The `session/prompt` success response: the terminal stop reason.

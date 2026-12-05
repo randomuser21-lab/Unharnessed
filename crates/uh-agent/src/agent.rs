@@ -285,6 +285,10 @@ struct Shared {
 struct ActiveRun {
     controller: AbortController,
     idle_tx: watch::Sender<bool>,
+    /// Set true the moment the run registers (`is_streaming` flips true).
+    /// The ACP cancel guard parks on this instead of polling `is_streaming`
+    /// every millisecond while it waits for the run to appear.
+    started_tx: watch::Sender<bool>,
     /// Model serving the run when it started; failures stay attributed to
     /// it (TS `ActiveRun.model`).
     model: Model,
@@ -574,6 +578,7 @@ impl AgentInner {
     {
         let controller = AbortController::new();
         let (idle_tx, _idle_rx) = watch::channel(false);
+        let (started_tx, _started_rx) = watch::channel(false);
         // The run's model-override snapshot, read ONCE (TS `ActiveRun.model`
         // + `createLoopConfig`'s `modelOverride` read the same value in the
         // same synchronous block): every LLM request of the run, and its
@@ -597,6 +602,7 @@ impl AgentInner {
             *run = Some(ActiveRun {
                 controller: controller.clone(),
                 idle_tx,
+                started_tx: started_tx.clone(),
                 model: run_model,
             });
         }
@@ -608,6 +614,8 @@ impl AgentInner {
             shared.state.streaming_message = None;
             shared.state.error_message = None;
         }
+        // The run is now streaming: wake any waiter parked on the start.
+        let _ = started_tx.send(true);
 
         let result = executor(run_signal, run_override).await;
         if let Err(error) = &result {
@@ -857,6 +865,27 @@ impl Agent {
     /// Whether a run is streaming, without cloning the transcript.
     pub async fn is_streaming(&self) -> bool {
         self.inner.shared.lock().await.state.is_streaming
+    }
+
+    /// A receiver that fires when the active run starts streaming, or at once
+    /// when no run is registered yet. The ACP cancel guard waits on it while
+    /// the admission call registers the run, so it never polls `is_streaming`.
+    /// The guard re-checks `is_streaming` after every wake and gives up when
+    /// the admission call returns (its `done_rx`), so a receiver that never
+    /// fires again (the run settled without streaming) cannot park it.
+    pub fn run_started_watcher(&self) -> tokio::sync::watch::Receiver<bool> {
+        let run = self.inner.run.lock().unwrap();
+        run.as_ref().map_or_else(
+            || {
+                // No run yet: an already-closed channel, so the guard's
+                // `changed()` returns at once and it re-checks `is_streaming`
+                // (the run registers within the admission call's await).
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                drop(tx);
+                rx
+            },
+            |run| run.started_tx.subscribe(),
+        )
     }
 
     /// Current model, without cloning the transcript.
