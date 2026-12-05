@@ -8,7 +8,9 @@
 ## Spécificités de ce fork (terminal-only)
 
 - Profils Cargo : `[profile.release]` est le profil du binaire livré — LTO complète, un codegen unit, **zéro debug data** — et ne doit pas être modifié. `[profile.dev]` sert à l'itération rapide. Ne lancer `cargo build --release` ou `--profile dist` que sur demande explicite.
-- Itérer avec `scripts/fast-cargo.sh {check|test|build-dev|release-fast|release-full}` (sccache + mold + nextest) ou `cargo check -p <crate>`. Tester avec `cargo test -p <crate> --lib`. La CI utilise `--workspace`, ce n'est pas la commande de travail locale. `release-full` est le seul build à distribuer.
+- Itérer avec `scripts/fast-cargo.sh {check|test|build-dev}` (sccache + mold + nextest) ou `cargo check -p <crate>`. Tester avec `cargo test -p <crate> --lib`. La CI utilise `--workspace`, ce n'est pas la commande de travail locale.
+- Travail d'agent : **debug uniquement**. `scripts/cargo-mw.sh` refuse `--release`, `--profile release*` et `--profile dist` (contournement explicite : `UH_ALLOW_RELEASE=1`), et `make check` ne construit plus le release (`make check-release` pour l'avant-merge, `release-full` est le seul build à distribuer).
+- Avant de lancer plusieurs agents, pré-chauffer une fois, seul : `scripts/fast-cargo.sh warm`. Sans ça, N agents compilent la même vague froide en même temps (sccache ne déduplique pas les miss simultanés).
 - Pour les tests et E2E, exporter `TMPDIR=/home/lancelot/.cache/uh-tmp` : le zram `/tmp` se sature vite avec les venv du kernel.
 - Une seule branche `main`, un seul worktree. Supprimer chaque worktree après intégration de ses commits.
 - Ne pas committer de fichiers de rapport `.md` : les traces rejouables (commande + sortie) vont dans la conversation et l'historique git.
