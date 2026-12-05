@@ -169,36 +169,38 @@ impl SessionManager {
         // durable leaf is None even though the served context still ends at
         // that row, so without this fallback the branch view would be empty
         // and `rewind_to` could never find a target.
+        //
+        // The walk borrows ids (`&str`) straight from the entries instead of
+        // cloning a `String` per level, and resolves each step through the
+        // memoized `by_id` index (O(1)) rather than a rescan. A corrupt file
+        // can hold a parent cycle or an absurdly long chain; the `visited` set
+        // already caps the walk at the distinct-id count, and `bound` is a
+        // hard ceiling so a pathological file cannot heat the CPU.
         let start = from_id
             .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.get_leaf_id()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
-            })
+            .or_else(|| self.get_leaf_id().filter(|id| !id.is_empty()))
             .or_else(|| {
                 self.retained_entries()
                     .iter()
                     .rev()
-                    .find_map(|entry| entry.id().map(str::to_string))
+                    .find_map(FileEntry::id)
             });
+        let bound = self.retained_entries().len();
         let mut path = Vec::new();
         let mut visited = HashSet::new();
         let mut current = start;
         while let Some(id) = current {
-            // A corrupt file can hold a parent cycle; the walk must
-            // terminate anyway. Match `build_session_context` and
-            // `active_branch_entries`: stop at the first repeated id and
-            // keep the partial path collected so far.
-            if !visited.insert(id.clone()) {
+            // Stop at the first repeated id (cycle) or past the hard bound,
+            // keeping the partial path collected so far. Match
+            // `build_session_context` and `active_branch_entries`.
+            if !visited.insert(id) || visited.len() > bound {
                 break;
             }
-            let Some(entry) = self.get_entry_by_id(&id) else {
+            let Some(entry) = self.get_entry_by_id(id) else {
                 break;
             };
             path.push(entry);
-            current = entry.parent_id().map(str::to_string);
+            current = entry.parent_id();
         }
         path.reverse();
         path
