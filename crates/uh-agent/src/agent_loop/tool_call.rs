@@ -133,7 +133,11 @@ pub(crate) async fn execute_prepared_tool_call(
     emit: &AgentEventSink,
 ) -> ExecutedToolCallOutcome {
     let accepting_updates = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToolResult>();
+    // Bounded so a tool that emits updates faster than the emitter drains them
+    // cannot grow memory without limit; a full channel makes the (synchronous)
+    // `on_update` producer wait (backpressure), preserving order and termination.
+    let (update_tx, mut update_rx) =
+        tokio::sync::mpsc::channel::<AgentToolResult>(crate::bounded::CHANNEL_CAPACITY);
     let update_tx_for_callback = update_tx.clone();
 
     // A tool may clone `on_update` into a detached task that outlives its
@@ -191,7 +195,7 @@ pub(crate) async fn execute_prepared_tool_call(
             {
                 return;
             }
-            let _ = update_tx_for_callback.send(partial_result);
+            crate::bounded::block_send(&update_tx_for_callback, partial_result);
         })
     };
 
