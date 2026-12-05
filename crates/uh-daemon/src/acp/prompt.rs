@@ -48,8 +48,23 @@ pub(super) async fn handle_session_prompt(
     // for it on its own task (the reader keeps serving session/cancel),
     // then is admitted again.
     tokio::spawn(async move {
+        // A wake turn holds the session. Wait for its task to end instead of
+        // polling: the slot clear below wakes this waiter once per turn, so an
+        // idle session parked here does zero wake-ups per second (the previous
+        // 50 ms sleep polled ~20 times a second for as long as the wake ran).
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let signal = {
+                let guard = state.lock().await;
+                guard
+                    .session
+                    .as_ref()
+                    .map(|entry| Arc::clone(&entry.prompt_task_signal))
+            };
+            let Some(signal) = signal else {
+                // The session closed while we waited: nothing to admit into.
+                return;
+            };
+            signal.notified().await;
             if !wake_turn_running(&state).await
                 && admit_session_prompt(&id, &raw_params, &state, &mode, &tx).await
             {
@@ -168,6 +183,7 @@ async fn admit_session_prompt(
 
     // The turn runs as its own task so the reader loop can keep serving
     // session/cancel and session/close while it settles.
+    entry.prompt_task_signal.notify_waiters();
     entry.prompt_task = Some(tokio::spawn(run_prompt_turn(
         TurnStart::Prompt {
             id: id.clone(),
@@ -280,6 +296,7 @@ pub(super) async fn start_wake_turn(
     }
     // The slot is set under the same lock the turn's settlement takes to
     // clear it, so a quick turn can never leave a finished task behind.
+    entry.prompt_task_signal.notify_waiters();
     entry.prompt_task = Some(tokio::spawn(run_prompt_turn(
         TurnStart::Wake(wake),
         entry.session.id.clone(),
@@ -474,7 +491,12 @@ async fn run_prompt_turn(
                             continue;
                         }
                         // The run may still be registering; wait for it
-                        // (bounded by the admission call's completion).
+                        // (bounded by the admission call's completion). The
+                        // agent's idle watch flips the moment the run
+                        // registers or settles, so this parks instead of
+                        // polling: the previous 1 ms sleep woke ~1000 times a
+                        // second for the whole admission window.
+                        let mut idle = session.agent().run_started_watcher();
                         loop {
                             if session.agent().is_streaming().await {
                                 session.abort_turn();
@@ -482,7 +504,7 @@ async fn run_prompt_turn(
                             }
                             tokio::select! {
                                 _ = &mut done_rx => return,
-                                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                                _ = idle.changed() => {}
                             }
                         }
                     }
@@ -1207,6 +1229,7 @@ async fn clear_prompt_slot(
     }
     entry.prompt_task = None;
     entry.prompt_is_wake = false;
+    entry.prompt_task_signal.notify_waiters();
     entry.session.drop_steers();
     // A cancel stops the turn it was sent during, not the next.
     entry.session.clear_cancel();
