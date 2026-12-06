@@ -148,7 +148,6 @@ impl FrameSink {
     }
 }
 
-
 /// Build the connection's bounded write queue. The writer task and every
 /// response handler share the returned [`FrameSink`]; only the writer owns
 /// the returned [`FrameStream`].
