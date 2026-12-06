@@ -62,6 +62,29 @@ pub fn manifest_path_in(artifact_dir: impl AsRef<Path>) -> PathBuf {
         .join(format!("{KERNEL_STATE_BASENAME}.json"))
 }
 
+/// Directory holding the per-message namespace snapshots a rewind/fork restores
+/// from: one sub-directory per turn-start entry id, each a `snapshot_path_in`/
+/// `manifest_path_in` pair. `None` when the session has no artifact directory
+/// (ephemeral sessions never rewind a kernel namespace).
+pub fn rewind_snapshot_dir_in(artifact_dir: impl AsRef<Path>, entry_id: &str) -> Option<PathBuf> {
+    // Entry ids are filesystem-safe (uuid simple / v7); reject anything that
+    // could escape the rewind root rather than sanitizing silently.
+    if entry_id.is_empty()
+        || entry_id == "."
+        || entry_id == ".."
+        || entry_id.contains('/')
+        || entry_id.contains('\\')
+    {
+        return None;
+    }
+    Some(
+        artifact_dir
+            .as_ref()
+            .join("rewind-snapshots")
+            .join(entry_id),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +98,22 @@ mod tests {
         assert_eq!(
             manifest_path_in("/tmp/art"),
             PathBuf::from("/tmp/art/kernel-state.json")
+        );
+    }
+
+    #[test]
+    fn rewind_snapshot_dir_rejects_escape_ids() {
+        // A rewind target id keys a directory: anything that could climb out of
+        // the rewind root must be refused, not sanitized into a surprise path.
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(
+                rewind_snapshot_dir_in("/tmp/art", bad).is_none(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            rewind_snapshot_dir_in("/tmp/art", "e4"),
+            Some(PathBuf::from("/tmp/art/rewind-snapshots/e4"))
         );
     }
 }

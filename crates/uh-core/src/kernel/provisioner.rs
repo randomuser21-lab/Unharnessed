@@ -339,6 +339,49 @@ impl IpythonKernelProvisioner {
             .and_then(|r| r.pruned)
     }
 
+    /// Capture the current namespace into `dir` for a rewind/fork point, so a
+    /// later rewind to that point can revive it. Best-effort: a stopped kernel
+    /// or a failed capture is a no-op (the rewind then leaves the namespace as
+    /// it is, exactly as before this wiring).
+    pub async fn capture_rewind_snapshot(&self, dir: &std::path::Path, timeout_ms: u64) {
+        let Some(manager) = self.manager() else {
+            return;
+        };
+        let path = crate::kernel::state_snapshot::snapshot_path_in(dir);
+        let manifest = crate::kernel::state_snapshot::manifest_path_in(dir);
+        if let Err(error) = manager
+            .force_capture_snapshot(&path, &manifest, timeout_ms)
+            .await
+        {
+            tracing::debug!(event = "rewind_snapshot_capture_failed", error = %error);
+        }
+    }
+
+    /// Restore the namespace captured for a rewind/fork point, replacing the
+    /// user namespace wholesale (names created after the snapshot are dropped).
+    /// `Ok(false)` when no snapshot exists for the point (nothing to restore);
+    /// the caller then leaves the namespace untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the kernel is not running or the restore request
+    /// fails or times out.
+    pub async fn restore_rewind_snapshot(
+        &self,
+        dir: &std::path::Path,
+        timeout_ms: u64,
+    ) -> anyhow::Result<bool> {
+        let path = crate::kernel::state_snapshot::snapshot_path_in(dir);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let Some(manager) = self.manager() else {
+            return Ok(false);
+        };
+        manager.force_restore_snapshot(&path, timeout_ms).await?;
+        Ok(true)
+    }
+
     /// Live user-defined names in the kernel namespace, or `None` if listing
     /// failed or no kernel is running.
     pub async fn list_namespace_names(&self, signal: Option<AbortSignal>) -> Option<Vec<String>> {

@@ -1535,12 +1535,32 @@ def _revive_with_live_globals(
     return rebound
 
 
+def _clear_user_namespace(ns: dict[str, Any]) -> None:
+    """Drop every user-defined top-level name, keeping the injected surface.
+
+    A restore replaces the namespace wholesale (the Rust manager's
+    ``restores_namespace`` contract): names a prior session left behind but
+    the snapshot never saved must not survive into this one (#12 phantom
+    namespace variables). The filter mirrors the snapshot's own skip rule so
+    the injected surface (``_ALWAYS_SKIP``) and ``_``-prefixed names
+    (``__builtins__``, dunders, bootstrap stand-ins) are preserved.
+    """
+    stale = [
+        name
+        for name in ns
+        if isinstance(name, str) and not name.startswith("_") and name not in _ALWAYS_SKIP
+    ]
+    for name in stale:
+        del ns[name]
+
+
 def _restore_state(
     ns: dict[str, Any],
     path: str,
     committed: list[dict[str, Any]] | None = None,
     max_bytes: int | None = None,
     max_variable_bytes: int | None = None,
+    replace: bool = False,
 ) -> dict[str, Any]:
     if not os.path.exists(path):
         return {"restored": [], "failed": [], "reason": "snapshot not found"}
@@ -1552,7 +1572,8 @@ def _restore_state(
     unhook = _hook_restore_unpickling(dill, ns, saved_globals)
     try:
         return _restore_loaded(
-            ns, path, committed, max_bytes, max_variable_bytes, dill, saved_globals, cloudpickle
+            ns, path, committed, max_bytes, max_variable_bytes, dill, saved_globals, cloudpickle,
+            replace,
         )
     finally:
         unhook()
@@ -1603,6 +1624,7 @@ def _restore_loaded(
     dill: Any,
     saved_globals: list[dict[str, Any]],
     cloudpickle: Any | None = None,
+    replace: bool = False,
 ) -> dict[str, Any]:
     try:
         with open(path, "rb") as fh:
@@ -1685,6 +1707,10 @@ def _restore_loaded(
     # Park SIGINT across the whole apply so it is all-or-nothing; the parked interrupt is consumed by the commit (as in snapshot).
     previous = signal.signal(signal.SIGINT, lambda signum, frame: None)
     try:
+        # Wholesale replace: drop user vars the snapshot does not carry so a
+        # new session starts clean (#12) AND a rewind/fork (replace=true) matches
+        # the target exactly; then apply the revived snapshot.
+        _clear_user_namespace(ns)
         for name, value in prepared.items():
             ns[name] = value
         for name, value in backfill:
@@ -1780,12 +1806,16 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if "error" not in result:
                 result["background"] = background or _user_background_work()
             return result
+        replace = req.get("replace", False)
+        if not isinstance(replace, bool):
+            return {"error": "replace must be a boolean"}
         return _restore_state(
             ns,
             req["path"],
             committed,
             req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
             req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+            replace,
         )
 
     assert _loop is not None

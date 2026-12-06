@@ -372,6 +372,23 @@ impl ReplKernelManager {
         self.inner.perform_restore(false).await
     }
 
+    /// Strictly restore a namespace from `path`, replacing the user namespace
+    /// wholesale: names created after the snapshot was taken are dropped, so a
+    /// rewind/fork lands the namespace exactly as of the target message. The
+    /// injected surface and `_`-prefixed names always stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the kernel is not running, the restore request
+    /// fails or times out, or the runtime reports no `done` payload.
+    pub async fn force_restore_snapshot(
+        &self,
+        path: &std::path::Path,
+        timeout_ms: u64,
+    ) -> anyhow::Result<RestoreResult> {
+        self.inner.force_restore_snapshot(path, timeout_ms).await
+    }
+
     /// Arm the one-shot post-restore snapshot skip: the debounced auto-snapshot
     /// the bootstrap scheduled would rewrite identical content — or, after a
     /// failed restore, clobber the healthy on-disk payload with a skills-only

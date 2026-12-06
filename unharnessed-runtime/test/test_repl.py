@@ -700,6 +700,48 @@ class ReplTest(unittest.TestCase):
             events = fresh.execute("r2", "x")
             self.assertEqual(one(events, "result")["text"], "7")
 
+    def test_restore_clears_phantom_vars_not_in_snapshot(self):
+        # #12: a new session's restore replaces the namespace wholesale, so
+        # user vars a previous session left in the kernel but the snapshot
+        # never saved must not survive, while the injected surface stays.
+        import dill
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kernel-state.dill")
+            with open(path, "wb") as fh:
+                dill.dump({"kept": dill.dumps(7)}, fh)
+            self.repl.execute(
+                "pv1",
+                "import asyncio\nrlm = mcp = bash = bg = None\n"
+                "In = Out = get_ipython = exit = quit = open = None\n"
+                "r = srv = status = info = probe = 'phantom'",
+            )
+            self.repl.send({"type": "restore", "id": "pv2", "path": path})
+            done = one(self.repl.until_done("pv2"), "done")
+            self.assertEqual(done["status"], "ok")
+            self.assertEqual(done["restored"], ["kept"])
+            surface = (
+                "('rlm', 'mcp', 'bash', 'bg', 'asyncio', 'In', 'Out', "
+                "'get_ipython', 'exit', 'quit', 'open')"
+            )
+            self.assertEqual(
+                one(self.repl.execute("pv3", f"[n for n in {surface} if n in globals()]"), "result")["text"],
+                repr(list(eval(surface))),
+            )
+            self.assertEqual(
+                one(
+                    self.repl.execute(
+                        "pv4",
+                        "[n for n in ('r', 'srv', 'status', 'info', 'probe', 'kept') if n in globals()]",
+                    ),
+                    "result",
+                )["text"],
+                "['kept']",
+            )
+            # Within-session persistence is untouched by the clear.
+            self.repl.execute("pv5", "after = 1")
+            self.assertEqual(one(self.repl.execute("pv6", "after"), "result")["text"], "1")
+
     def test_restore_skips_ipython_injected_names(self):
         import dill
 

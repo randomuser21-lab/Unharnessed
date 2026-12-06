@@ -55,6 +55,13 @@ pub(super) async fn run_prompt_turn(
             session.get_leaf_id().map(str::to_string)
         }
     };
+    // Snapshot the kernel namespace as of this point (the turn-start leaf), so
+    // a rewind back to before this prompt restores the REPL to match the
+    // rewound context. Best-effort: a stopped kernel or ephemeral session is a
+    // no-op. Only a real prompt is a rewind point (not a side question / wake).
+    if let Some(entry_id) = rewind_to.as_deref() {
+        mode.engine.capture_rewind_point(entry_id).await;
+    }
     // What started the turn comes first in it: a client tells its own
     // prompt from a wake by it.
     let turn_start = meta::UnharnessedTurnStartMeta {

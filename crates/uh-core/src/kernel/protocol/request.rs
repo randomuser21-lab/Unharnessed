@@ -31,6 +31,11 @@ pub enum Request {
         /// reader enforces the same limits before every blob read).
         max_bytes: u64,
         max_variable_bytes: u64,
+        /// Replace the user namespace wholesale instead of merging into it:
+        /// names created after the snapshot was taken are dropped, so a
+        /// rewind/fork restores the namespace as it stood at the target
+        /// message. The injected surface and `_`-prefixed names always stay.
+        replace: bool,
     },
     ListNames,
     McpStatus {
@@ -80,11 +85,13 @@ impl Request {
                 path,
                 max_bytes,
                 max_variable_bytes,
+                replace,
             } => json!({
                 "type": "restore",
                 "path": path,
                 "max_bytes": max_bytes,
                 "max_variable_bytes": max_variable_bytes,
+                "replace": replace,
             }),
             Request::ListNames => json!({ "type": "list_names" }),
             Request::McpStatus {
@@ -134,10 +141,12 @@ impl Request {
                     path,
                     max_bytes,
                     max_variable_bytes,
+                    replace,
                 } => {
                     map.serialize_entry("path", path)?;
                     map.serialize_entry("max_bytes", max_bytes)?;
                     map.serialize_entry("max_variable_bytes", max_variable_bytes)?;
+                    map.serialize_entry("replace", replace)?;
                 }
                 Request::McpStatus {
                     servers,
