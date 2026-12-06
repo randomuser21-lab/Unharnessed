@@ -40,7 +40,7 @@ pub(super) async fn handle_rewind(
         .filter(|entry| entry.session.id == session_id)
     else {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 &id,
                 &format!("Unknown ACP session: {session_id}"),
             ))
@@ -49,7 +49,7 @@ pub(super) async fn handle_rewind(
     };
     if state.session_close_in_flight || entry.prompt_task.is_some() {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 &id,
                 "The agent is working: stop it before going back.",
             ))
@@ -58,7 +58,7 @@ pub(super) async fn handle_rewind(
     }
     if let Err(error) = mode.engine.rewind_to(&to).await {
         let _ = tx
-            .send(jsonrpc::error_response(
+            .send_response(jsonrpc::error_response(
                 &id,
                 jsonrpc::INVALID_PARAMS,
                 "Invalid params",
@@ -69,5 +69,5 @@ pub(super) async fn handle_rewind(
     }
     entry.session.publish_goal_update().await;
     entry.session.usage.changed().await;
-    let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;
+    let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
 }

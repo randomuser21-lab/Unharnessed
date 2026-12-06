@@ -1,16 +1,13 @@
-//! Line-delimited JSON-RPC 2.0 framing for the ACP stdio transport.
+//! The JSON-RPC frame shapes the ACP surface answers with.
 //!
-//! One JSON object per line. Requests carry `method` + `params` + `id`;
-//! responses carry exactly one of `result` / `error`; notifications omit
-//! `id`. Parse failures answer with the JSON-RPC error codes so a client
-//! never sees a dropped line.
+//! Framing, parsing and dispatch come from the official
+//! `agent-client-protocol` SDK (see `transport.rs`); this module only
+//! builds the response and notification values the handlers queue, plus the
+//! JSON-RPC error codes they carry. One frame per line, as the SDK writes
+//! them.
 
 use serde_json::{json, Value};
 
-/// The request could not be parsed as JSON.
-pub const PARSE_ERROR: i64 = -32700;
-/// The JSON is valid but not a JSON-RPC message.
-pub const INVALID_REQUEST: i64 = -32600;
 /// The method is not part of the served ACP surface.
 pub const METHOD_NOT_FOUND: i64 = -32601;
 /// The method exists but a parameter failed validation.
@@ -18,77 +15,15 @@ pub const INVALID_PARAMS: i64 = -32602;
 /// A handler failed while processing the request.
 pub const INTERNAL_ERROR: i64 = -32603;
 
-/// One incoming frame off the stdio stream.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Incoming {
-    Request {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-    Notification {
-        method: String,
-        params: Value,
-    },
-    /// A client's response to a server-initiated request (`result` or
-    /// `error`, no `method`). No reply is due.
-    Response,
+/// The wire form of an SDK request id (a string or a number).
+pub fn id_value(id: &agent_client_protocol::RawJsonRpcId) -> Value {
+    serde_json::to_value(id).unwrap_or(Value::Null)
 }
 
-/// Parse one line into an incoming message. `Err` carries the error
-/// response value to write back (JSON-RPC requires an answer even for
-/// malformed input, with `id: null` when the id is unknowable).
-pub fn parse_line(line: &str) -> Result<Incoming, Value> {
-    let trimmed = line.trim();
-    let bad_request = || error_response(&Value::Null, INVALID_REQUEST, "Invalid Request", None);
-    let value: Value = match serde_json::from_str(trimmed) {
-        Ok(value) => value,
-        Err(_) => {
-            return Err(error_response(
-                &Value::Null,
-                PARSE_ERROR,
-                "Parse error",
-                None,
-            ))
-        }
-    };
-    let Value::Object(object) = value else {
-        return Err(bad_request());
-    };
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(bad_request());
-    }
-    let Some(method) = object.get("method").and_then(Value::as_str) else {
-        // A bare response (no method) is client traffic, not an error: it
-        // answers a request the server sent. Ignore it silently; a frame
-        // with neither `method` nor `result`/`error` is malformed.
-        if object.contains_key("result") || object.contains_key("error") {
-            return Ok(Incoming::Response);
-        }
-        return Err(bad_request());
-    };
-    let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
-    match object.get("id") {
-        // An absent id is a notification. A *present* null id is a request
-        // that must be answered with `id: null`.
-        None => Ok(Incoming::Notification {
-            method: method.to_string(),
-            params,
-        }),
-        Some(Value::Null) => Ok(Incoming::Request {
-            id: Value::Null,
-            method: method.to_string(),
-            params,
-        }),
-        // JSON-RPC 2.0 allows only string and number ids; echoing an
-        // object/array/bool id would produce an uncorrelatable frame.
-        Some(id) if id.is_string() || id.is_number() => Ok(Incoming::Request {
-            id: id.clone(),
-            method: method.to_string(),
-            params,
-        }),
-        Some(_) => Err(bad_request()),
-    }
+/// The key a response frame is parked under: the id's serialized form, so a
+/// string id and its JSON spelling never collide.
+pub fn id_key(id: &Value) -> String {
+    id.to_string()
 }
 
 /// A successful response frame.
@@ -108,101 +43,4 @@ pub fn error_response(id: &Value, code: i64, message: &str, data: Option<&Value>
 /// A notification frame (no id, no response expected).
 pub fn notification(method: &str, params: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "method": method, "params": params })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_request_notification_and_errors() {
-        let request =
-            parse_line(r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"a":1}}"#)
-                .unwrap();
-        assert_eq!(
-            request,
-            Incoming::Request {
-                id: json!(7),
-                method: "initialize".to_string(),
-                params: json!({"a":1})
-            }
-        );
-        let notification =
-            parse_line(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#)
-                .unwrap();
-        assert_eq!(
-            notification,
-            Incoming::Notification {
-                method: "session/cancel".to_string(),
-                params: json!({"sessionId":"s"})
-            }
-        );
-        let parse_error = parse_line("not json").unwrap_err();
-        assert_eq!(parse_error["error"]["code"], PARSE_ERROR);
-        let invalid = parse_line(r#"{"id":3,"result":null}"#).unwrap_err();
-        assert_eq!(invalid["error"]["code"], INVALID_REQUEST);
-    }
-
-    #[test]
-    fn null_id_is_a_request_that_must_be_answered() {
-        let incoming = parse_line(
-            r#"{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":1}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            incoming,
-            Incoming::Request {
-                id: Value::Null,
-                method: "initialize".to_string(),
-                params: json!({"protocolVersion":1})
-            }
-        );
-    }
-
-    #[test]
-    fn non_scalar_ids_are_invalid_requests() {
-        for line in [
-            r#"{"jsonrpc":"2.0","id":{"a":1},"method":"initialize"}"#,
-            r#"{"jsonrpc":"2.0","id":[1],"method":"initialize"}"#,
-            r#"{"jsonrpc":"2.0","id":true,"method":"initialize"}"#,
-        ] {
-            let error = parse_line(line).unwrap_err();
-            assert_eq!(error["error"]["code"], INVALID_REQUEST);
-            assert_eq!(error["id"], Value::Null);
-        }
-    }
-
-    #[test]
-    fn client_responses_are_ignored_without_an_error_frame() {
-        assert_eq!(
-            parse_line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).unwrap(),
-            Incoming::Response
-        );
-        assert_eq!(
-            parse_line(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"x"}}"#)
-                .unwrap(),
-            Incoming::Response
-        );
-    }
-
-    #[test]
-    fn response_shapes() {
-        assert_eq!(
-            response(&json!(1), &json!({"stopReason": "end_turn"})),
-            json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}})
-        );
-        assert_eq!(
-            error_response(
-                &json!(2),
-                INVALID_PARAMS,
-                "Invalid params",
-                Some(&json!({"details": "x"}))
-            ),
-            json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params","data":{"details":"x"}}})
-        );
-        assert_eq!(
-            notification("session/update", &json!({"sessionId": "s"})),
-            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s"}})
-        );
-    }
 }
