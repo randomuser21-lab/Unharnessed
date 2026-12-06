@@ -165,10 +165,7 @@ mod tests {
         let cache = PluginsCatalogCache::at_url(server.uri(), agent_dir.join(PLUGINS_CACHE_FILE));
         let fresh = cache
             .cache
-            .refresh(
-                PUBLIC_SCOPE,
-                RefreshOptions { force: true },
-            )
+            .refresh(PUBLIC_SCOPE, RefreshOptions { force: true })
             .await
             .expect("the fixture fetch parses");
         assert_eq!(fresh.version, 2);
