@@ -201,7 +201,6 @@ pub(super) async fn run_prompt_turn(
                     PromptOptions {
                         streaming_behavior: Some(StreamingBehavior::FollowUp),
                         queue_if_busy: true,
-                        ..Default::default()
                     },
                 )
                 .await;
@@ -525,7 +524,6 @@ pub(super) async fn run_prompt_turn(
                                 PromptOptions {
                                     streaming_behavior: Some(StreamingBehavior::FollowUp),
                                     queue_if_busy: true,
-                                    ..Default::default()
                                 },
                             )
                             .await

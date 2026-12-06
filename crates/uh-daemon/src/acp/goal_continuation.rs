@@ -427,6 +427,7 @@ mod tests {
         /// `RESPONSE_TIMEOUT` so a missing frame cannot hang the battery
         /// forever (the channel stays open, so `recv()` alone would await
         /// indefinitely).
+        #[allow(clippy::match_wild_err_arm)]
         async fn next_response(&mut self) -> serde_json::Value {
             let id = self.pending_id.clone().expect("a fired prompt");
             loop {
