@@ -112,6 +112,19 @@ fn resolve_dropped_ancestor(
     None
 }
 
+/// Quarantine a session file whose only copy is about to be truncated.
+///
+/// The copy sits next to the original as `<name>.bak`; an existing backup is
+/// never overwritten, so a second truncation keeps the oldest transcription.
+fn backup_session_file(path: &Path) -> std::io::Result<()> {
+    let backup = path.with_extension("bak");
+    match std::fs::hard_link(path, &backup) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => std::fs::copy(path, &backup).map(|_| ()),
+    }
+}
+
 impl SessionManager {
     fn new_with(
         cwd: PathBuf,
@@ -373,6 +386,15 @@ impl SessionManager {
             // Empty or corrupted (no valid header): truncate and start fresh.
             if entries.is_empty() {
                 let explicit_path = path;
+                // The transcription about to be dropped is the only copy:
+                // quarantine it beside the file before the rewrite lands.
+                if let Err(error) = backup_session_file(&explicit_path) {
+                    tracing::warn!(
+                        event = "session_backup_failed",
+                        path = %explicit_path.display(),
+                        "session backup failed: {error}"
+                    );
+                }
                 self.new_session(&NewSessionOptions::default());
                 self.session_file = Some(explicit_path);
                 self.rewrite_file();
