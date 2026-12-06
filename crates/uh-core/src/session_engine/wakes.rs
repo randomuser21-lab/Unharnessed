@@ -28,6 +28,15 @@ use crate::kernel::shared::{host_handler, HostRequestHandlers};
 /// running beside it: the notices then go together, in one turn.
 const NOTICE_BATCH_MS: u64 = 2 * 60 * 1000;
 
+/// Cap on the completion notices queued per kind. A goal that stays blocked
+/// for a long time keeps producing `bash.completed`/`ipython` notices that
+/// nothing drains (`take_due_wake_inner` returns early while blocked); without
+/// a cap they pile up without bound and then deliver in one huge turn at
+/// unblock. Past the cap the oldest notices drop and a single coalescing
+/// marker row reports how many went (added at delivery, so markers cannot
+/// accumulate either).
+const MAX_PENDING_NOTICES: usize = 256;
+
 /// What wakes an idle session.
 #[derive(Debug, Clone)]
 pub enum Wake {
@@ -76,6 +85,11 @@ struct WakeState {
     notices: Vec<(u32, String, uh_types::session::CustomMessage)>,
     /// Finished detached ipython cells, oldest first.
     ipython_notices: Vec<uh_types::session::CustomMessage>,
+    /// Completion notices dropped because the queues were full while the
+    /// session could not drain them (a blocked goal); reported once as a
+    /// coalescing marker at the next delivery.
+    notices_dropped: usize,
+    ipython_notices_dropped: usize,
     /// Set by the engine from the session's job registry so `-p` keeps waiting
     /// while a detached cell is alive.
     ipython_running: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -124,7 +138,16 @@ impl SessionWakes {
         if notices.is_empty() {
             return;
         }
-        self.state().ipython_notices.extend(notices);
+        let mut state = self.state();
+        state.ipython_notices.extend(notices);
+        // Past the cap the oldest drop: a blocked goal must not let the queue
+        // grow without bound. The dropped count becomes one marker at delivery.
+        if state.ipython_notices.len() > MAX_PENDING_NOTICES {
+            let excess = state.ipython_notices.len() - MAX_PENDING_NOTICES;
+            state.ipython_notices.drain(..excess);
+            state.ipython_notices_dropped += excess;
+        }
+        drop(state);
         self.poke();
     }
 
@@ -184,7 +207,16 @@ impl SessionWakes {
                     if let Some(seconds) = timeout_seconds {
                         mark_async_bash_timeout(&mut message, seconds);
                     }
-                    wakes.state().notices.push((pid, command, message));
+                    {
+                        let mut state = wakes.state();
+                        state.notices.push((pid, command, message));
+                        // Past the cap the oldest drop (see push_ipython_notices).
+                        if state.notices.len() > MAX_PENDING_NOTICES {
+                            let excess = state.notices.len() - MAX_PENDING_NOTICES;
+                            state.notices.drain(..excess);
+                            state.notices_dropped += excess;
+                        }
+                    }
                     wakes.poke();
                     Ok(serde_json::json!({}))
                 }
@@ -239,7 +271,9 @@ impl SessionWakes {
 
     /// Drop the queued completion notices (the work they report is over).
     pub(crate) fn drop_notices(&self) {
-        self.state().notices.clear();
+        let mut state = self.state();
+        state.notices.clear();
+        state.notices_dropped = 0;
     }
 }
 
@@ -273,6 +307,26 @@ fn bash_notice_identity(data: &Value) -> anyhow::Result<(u32, String)> {
         .ok_or_else(|| anyhow::anyhow!("bash.completed command must be a non-empty string"))?
         .to_string();
     Ok((pid, command))
+}
+
+/// One coalescing row that stands in for the completion notices dropped while
+/// the session was blocked and could not drain them. It carries no pid/handle,
+/// so `bash.consumed`/`withdraw_ipython_notice` never match it.
+fn create_dropped_notices_marker(kind: &str, dropped: usize, timestamp: u64) -> uh_types::session::CustomMessage {
+    uh_types::session::CustomMessage {
+        custom_type: if kind == "ipython" {
+            super::messages::IPYTHON_DONE_CUSTOM_TYPE.to_string()
+        } else {
+            super::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE.to_string()
+        },
+        content: uh_types::ai::UserContent::Text(format!(
+            "[{kind}-done] {dropped} earlier completion notice(s) were dropped while the session was blocked"
+        )),
+        display: true,
+        details: None,
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -391,15 +445,22 @@ impl SessionEngine {
             .first()
             .is_some_and(|oldest| !jobs_running || now >= oldest.timestamp + NOTICE_BATCH_MS)
         {
-            return Some(Wake::IpythonDone(std::mem::take(
-                &mut state.ipython_notices,
-            )));
+            let dropped = std::mem::take(&mut state.ipython_notices_dropped);
+            let mut rows = std::mem::take(&mut state.ipython_notices);
+            if dropped > 0 {
+                rows.insert(0, create_dropped_notices_marker("ipython", dropped, now));
+            }
+            return Some(Wake::IpythonDone(rows));
         }
         if state.notices.first().is_some_and(|(_, _, oldest)| {
             !command_running || now >= oldest.timestamp + NOTICE_BATCH_MS
         }) {
-            let notices = state.notices.drain(..).map(|(_, _, notice)| notice);
-            return Some(Wake::BashDone(notices.collect()));
+            let dropped = std::mem::take(&mut state.notices_dropped);
+            let mut rows: Vec<_> = state.notices.drain(..).map(|(_, _, notice)| notice).collect();
+            if dropped > 0 {
+                rows.insert(0, create_dropped_notices_marker("bash", dropped, now));
+            }
+            return Some(Wake::BashDone(rows));
         }
         if state.quota_resume_at_ms.is_some_and(|at| at <= now) {
             state.quota_resume_at_ms = None;
