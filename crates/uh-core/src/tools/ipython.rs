@@ -193,7 +193,7 @@ fn ipython_tool_schema() -> serde_json::Value {
 }
 
 pub fn ipython_tool_description() -> &'static str {
-    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run concurrently as asyncio tasks in the SAME persistent REPL, so they share variables and bash handles; unrelated reads, searches, builds or checks finish together. NEVER read a variable another cell creates in the same batch: tasks start concurrently, so the write may not have happened yet. For dependent work use ONE cell with `await asyncio.gather(...)` on the bash handles, or a separate follow-up call. A single cell runs normally in the REPL. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches cells into isolated kernels and returns [bg:n] handles immediately; their output arrives later in [ipython-done] notices. `wait_for: [\"bg:n\"]` waits for such handles first, prepends their output, then runs `code`. After `await handle`, `result.output` works with or without parentheses and `result.ok` says if it succeeded. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
+    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run concurrently as asyncio tasks in the SAME persistent REPL, so they share variables and bash handles; unrelated reads, searches, builds or checks finish together. NEVER read a variable another cell creates in the same batch: tasks start concurrently, so the write may not have happened yet. For dependent work use ONE cell with `await asyncio.gather(...)` on the bash handles, or a separate follow-up call. A single cell runs normally in the REPL. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches cells into isolated kernels and returns [bg:n] handles immediately; their output arrives later in [ipython-done] notices. `wait_for: [\"bg:n\"]` waits for such handles first, prepends their output, then runs `code`. After `await handle`, `result.output` works with or without parentheses and `result.ok` says if it succeeded. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read()). A synchronous cell has NO per-cell timeout: an infinite loop hangs the turn until the busy-watchdog SIGKILLs the kernel, and only if another cell is queued to trigger the reuse wait."
 }
 
 /// Normalize legacy `{"code": "..."}` calls to the array form before validation.
@@ -431,6 +431,10 @@ pub async fn execute_ipython(
 // the host sees it, so a larger advertised file cap could never be reached:
 // the output file was already truncated upstream and the "full output"
 // message lied. Align the advertised caps with what the runtime delivers.
+// Caveat: `append_final` bypasses this cap to flush a cell's trailing result
+// and traceback, so a file can end up at ~64 KiB plus that one final flush.
+// The advertised cap is therefore the streamed-output cap, not a hard file
+// size; the flush is bounded upstream (kernel stream + result caps).
 /// One session can hold at most `MAX_PARALLEL_CELLS` such files.
 const MAX_OUTPUT_FILE_BYTES: u64 = crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS as u64;
 const MAX_OUTPUT_SESSION_BYTES: u64 =
