@@ -1,6 +1,5 @@
 use super::{
-    clean, slash, Arc, Chat, Item, Kind, Stream, ToolStatus, Turn, TurnState, Usage,
-    Value,
+    clean, slash, Arc, Chat, Item, Kind, Stream, ToolStatus, Turn, TurnState, Usage, Value,
 };
 
 impl Chat {

@@ -37,7 +37,10 @@ mod tests {
     #[test]
     fn normalize_unwraps_one_element_arrays_only() {
         // A bare string is already the canonical form.
-        assert_eq!(normalize_ipython_arguments(json!({ "code": "print(1)" })) ["code"], json!("print(1)"));
+        assert_eq!(
+            normalize_ipython_arguments(json!({ "code": "print(1)" }))["code"],
+            json!("print(1)")
+        );
 
         // A one-element string array unwraps to its string.
         assert_eq!(
@@ -58,9 +61,15 @@ mod tests {
         );
 
         // An empty array stays an array (rejected downstream).
-        assert_eq!(normalize_ipython_arguments(json!({ "code": [] }))["code"], json!([]));
+        assert_eq!(
+            normalize_ipython_arguments(json!({ "code": [] }))["code"],
+            json!([])
+        );
 
         // A one-element array of a non-string stays an array (rejected).
-        assert_eq!(normalize_ipython_arguments(json!({ "code": [1] }))["code"], json!([1]));
+        assert_eq!(
+            normalize_ipython_arguments(json!({ "code": [1] }))["code"],
+            json!([1])
+        );
     }
 }

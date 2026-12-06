@@ -228,7 +228,10 @@ mod registry;
 ///   - `{"op": "output", "handle": "bg:n"}`  -> `{"handle", "state", "output", "outputPath"}`
 ///   - `{"op": "join",   "handle": "bg:n"}`  -> `{"handle", "state", "summary", "durationMs", "outputPath"}`
 ///   - `{"op": "kill",   "handle": "bg:n"}`  -> `{"handle", "killed": true}`
-pub fn register_bg_handlers(jobs: &Arc<IpythonJobRegistry>, handlers: &mut crate::kernel::shared::HostRequestHandlers) {
+pub fn register_bg_handlers(
+    jobs: &Arc<IpythonJobRegistry>,
+    handlers: &mut crate::kernel::shared::HostRequestHandlers,
+) {
     let jobs = Arc::clone(jobs);
     handlers.register(
         "ipython.bg",

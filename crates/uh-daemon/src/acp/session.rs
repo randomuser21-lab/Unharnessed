@@ -340,7 +340,9 @@ async fn subscribe_engine_events(
                         let rewind_to = {
                             let mut persistence = session.lock().await;
                             let leaf = persistence.get_leaf_id().map(str::to_string);
-                            if let Err(error) = persistence.append_custom_entry(STEER_CUSTOM_TYPE, None) {
+                            if let Err(error) =
+                                persistence.append_custom_entry(STEER_CUSTOM_TYPE, None)
+                            {
                                 eprintln!("uh-daemon: the steer mark was not saved: {error:#}");
                             }
                             leaf
@@ -362,9 +364,7 @@ async fn subscribe_engine_events(
                 }
                 let engine_events: Vec<AcpEngineEvent> = project_event(&event);
                 for engine_event in engine_events {
-                    producer
-                        .publish_engine_event(&engine_event, turn_id)
-                        .await;
+                    producer.publish_engine_event(&engine_event, turn_id).await;
                 }
                 // Each settled message grows the context; a reply also
                 // measures it and adds what it cost.

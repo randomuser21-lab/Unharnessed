@@ -1,6 +1,4 @@
-use super::{
-    json, merge_images, Edit, Edited, Editing, Message, Session, Stage,
-};
+use super::{json, merge_images, Edit, Edited, Editing, Message, Session, Stage};
 
 impl Session {
     /// Enter: the message goes, or waits its turn while the agent works;
@@ -19,7 +17,15 @@ impl Session {
         self.chat.dismiss_side();
         let own = matches!(
             self.desk.ui.draft.text().trim(),
-            "/quit" | "/exit" | "/login" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
+            "/quit"
+                | "/exit"
+                | "/login"
+                | "/new"
+                | "/resume"
+                | "/history"
+                | "/model"
+                | "/effort"
+                | "/todo"
         );
         // Without an agent there is no one to send a message to: it stays written.
         if self.stage == Stage::Over && !own {
@@ -160,7 +166,6 @@ impl Session {
     pub(super) fn halt(&mut self) {
         self.stop();
     }
-
 
     /// Send a side question (`/btw`): the agent answers it off to the side,
     /// leaving the session untouched. The answer shows as a transient follow-up;

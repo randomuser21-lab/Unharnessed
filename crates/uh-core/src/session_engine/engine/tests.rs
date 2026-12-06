@@ -164,7 +164,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             extra_builtin_skill_overrides: vec![],
             model_info: None,
             prewarm_ipython_kernel: None,
-            }
+        }
     }
 
     let tmp = tempfile::tempdir().unwrap();

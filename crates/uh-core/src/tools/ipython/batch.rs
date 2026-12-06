@@ -251,8 +251,8 @@ pub(super) async fn execute_background_cell(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
-                let full = std::fs::read_to_string(&output_path_for_task)
-                    .unwrap_or_else(|_| text.clone());
+                let full =
+                    std::fs::read_to_string(&output_path_for_task).unwrap_or_else(|_| text.clone());
                 let summary = crate::session_engine::ipython_jobs::truncate_tool_output(
                     &full,
                     Some(&output_path_for_task),

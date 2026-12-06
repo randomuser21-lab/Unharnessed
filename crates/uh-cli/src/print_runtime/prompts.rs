@@ -280,14 +280,7 @@ pub(super) async fn run_prompts_and_emit(
             .await
             .map_err(|error| format!("{error:#}"))?;
         engine.session.agent().wait_for_idle().await;
-        settle_turn(
-            engine,
-            &mut boundary,
-            &autonomous,
-            model,
-            api_key.clone(),
-        )
-        .await?;
+        settle_turn(engine, &mut boundary, &autonomous, model, api_key.clone()).await?;
     }
     // The idle wakes, each run as one more turn until none is left or a
     // wait runs out (UNHARNESSED_PLAN.md Q7). When the wait limit expires
@@ -330,14 +323,7 @@ pub(super) async fn run_prompts_and_emit(
             }
             .map_err(|error| format!("{error:#}"))?;
             engine.session.agent().wait_for_idle().await;
-            settle_turn(
-                engine,
-                &mut boundary,
-                &autonomous,
-                model,
-                api_key.clone(),
-            )
-            .await?;
+            settle_turn(engine, &mut boundary, &autonomous, model, api_key.clone()).await?;
         }
     }
     if wait_expired_with_background {

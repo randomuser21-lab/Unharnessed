@@ -37,12 +37,7 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
         dir.path(),
     ));
     let _accounting = run.wire_accounting(engine.session.agent()).await;
-    crate::print_autonomous::wire_continuation_hook(
-        &engine,
-        engine.session.agent(),
-        &model,
-        &run,
-    );
+    crate::print_autonomous::wire_continuation_hook(&engine, engine.session.agent(), &model, &run);
     admit(
         &mut boundary,
         &engine,

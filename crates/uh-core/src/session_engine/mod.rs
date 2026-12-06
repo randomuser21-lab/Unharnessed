@@ -48,8 +48,8 @@ mod admission;
 mod compaction_arms;
 mod wiring;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use uh_agent::agent::Agent;
 use uh_agent::types::{AgentEvent, AgentMessage, ThinkingLevel};
