@@ -466,4 +466,3 @@ pub(crate) fn map_stop_reason(reason: &str) -> (StopReason, Option<String>) {
         ),
     }
 }
-

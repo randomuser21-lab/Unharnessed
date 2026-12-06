@@ -340,7 +340,8 @@ async fn run_ipython(
     let stream_update: StreamFn = Some(Arc::new(move |chunk: &str, _stream: &'static str| {
         let Some(on_update) = &on_update else { return };
         let cap = MAX_OUTPUT_FILE_BYTES;
-        let total = streamed_bytes.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
+        let total = streamed_bytes
+            .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
             + chunk.len() as u64;
         if total <= cap {
             on_update(ToolUpdate {

@@ -90,7 +90,10 @@ fn agent_driven_compaction_tags_and_collapses_a_range() {
         .expect("an echoContext turn with <acp> tags");
     let echoed_text = echoed["message"]["content"][0]["text"].as_str().unwrap();
     assert!(echoed_text.contains("m00001"), "first tag: {echoed_text}");
-    assert!(echoed_text.contains("m00007"), "tags in order: {echoed_text}");
+    assert!(
+        echoed_text.contains("m00007"),
+        "tags in order: {echoed_text}"
+    );
 
     // The compressed summary is present in the post-compaction context ...
     assert!(
@@ -117,7 +120,6 @@ fn agent_driven_compaction_tags_and_collapses_a_range() {
     let status_text = status["message"]["content"][0]["text"].as_str().unwrap();
     assert!(status_text.contains("window"), "{status_text}");
 }
-
 
 #[test]
 fn agent_driven_search_and_decompress_round_trip() {
@@ -167,7 +169,10 @@ fn agent_driven_search_and_decompress_round_trip() {
         })
         .expect("the search_context tool result");
     let search_text = search["message"]["content"][0]["text"].as_str().unwrap();
-    assert!(search_text.contains("b1"), "search found block b1: {search_text}");
+    assert!(
+        search_text.contains("b1"),
+        "search found block b1: {search_text}"
+    );
 
     // decompress restored the original message bytes (the consumed range).
     let decompress = events

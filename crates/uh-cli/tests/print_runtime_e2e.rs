@@ -391,8 +391,7 @@ fn print_mode_token_prune_reduces_peak_total_tokens() {
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| {
-                event["type"] == "message_end"
-                    && event["message"]["role"] == "assistant"
+                event["type"] == "message_end" && event["message"]["role"] == "assistant"
             })
             .filter_map(|event| event["message"]["usage"]["totalTokens"].as_u64())
             .max()
@@ -449,9 +448,6 @@ fn print_mode_token_prune_reduces_peak_total_tokens() {
         "pruned peak {prune_peak} stays under the context window {context_window}"
     );
 }
-
-
-
 
 /// The TS overflow error shape as a faux response entry (the `content`
 /// form carries the stop reason and error message through the print
@@ -1163,11 +1159,13 @@ fn print_mode_hierarchical_compaction_promotes_tiers() {
     let tiers: Vec<u64> = entries
         .iter()
         .filter(|entry| entry["type"] == "compaction")
-        .filter_map(|entry| {
-            entry["details"]["hierarchicalTier"].as_u64()
-        })
+        .filter_map(|entry| entry["details"]["hierarchicalTier"].as_u64())
         .collect();
     assert_eq!(tiers.len(), 3, "three tiered compactions: {tiers:?}");
-    assert_eq!(tiers.iter().filter(|tier| **tier == 1).count(), 2, "two T1 summaries: {tiers:?}");
+    assert_eq!(
+        tiers.iter().filter(|tier| **tier == 1).count(),
+        2,
+        "two T1 summaries: {tiers:?}"
+    );
     assert!(tiers.contains(&2), "a T2 promotion happened: {tiers:?}");
 }

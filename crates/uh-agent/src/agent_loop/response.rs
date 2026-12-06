@@ -44,9 +44,11 @@ pub(crate) async fn stream_assistant_response(
             });
             let final_message = create_aborted_assistant_message(config, partial);
             if added_partial {
-                *Arc::make_mut(&mut context.messages).last_mut().unwrap() = AgentMessage::from(final_message.clone());
+                *Arc::make_mut(&mut context.messages).last_mut().unwrap() =
+                    AgentMessage::from(final_message.clone());
             } else {
-                Arc::make_mut(&mut context.messages).push(AgentMessage::from(final_message.clone()));
+                Arc::make_mut(&mut context.messages)
+                    .push(AgentMessage::from(final_message.clone()));
                 emit(AgentEvent::MessageStart {
                     message: AgentMessage::from(final_message.clone()),
                 })
@@ -230,7 +232,8 @@ async fn stream_assistant_response_inner(
                     *Arc::make_mut(&mut context.messages).last_mut().unwrap() =
                         AgentMessage::from(final_message.clone());
                 } else {
-                    Arc::make_mut(&mut context.messages).push(AgentMessage::from(final_message.clone()));
+                    Arc::make_mut(&mut context.messages)
+                        .push(AgentMessage::from(final_message.clone()));
                 }
                 if !*added_partial {
                     emit(AgentEvent::MessageStart {
@@ -253,7 +256,8 @@ async fn stream_assistant_response_inner(
     // pushed done/error first).
     let final_message = race_with_abort(response.result(), signal).await?;
     if *added_partial {
-        *Arc::make_mut(&mut context.messages).last_mut().unwrap() = AgentMessage::from(final_message.clone());
+        *Arc::make_mut(&mut context.messages).last_mut().unwrap() =
+            AgentMessage::from(final_message.clone());
     } else {
         Arc::make_mut(&mut context.messages).push(AgentMessage::from(final_message.clone()));
         emit(AgentEvent::MessageStart {

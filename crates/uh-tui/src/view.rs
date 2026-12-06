@@ -1814,7 +1814,10 @@ fn turn_lines(
     section(rest);
     if running && !busy(turn, now) {
         let dot = glyphs("●", Ink::accent().alpha(0.35 + 0.65 * breathe(now)), 0);
-        section(vec![Line::of(joined([lead(dot), glyphs("Working", Ink::muted(), 0)]))]);
+        section(vec![Line::of(joined([
+            lead(dot),
+            glyphs("Working", Ink::muted(), 0),
+        ]))]);
     }
     match &turn.state {
         TurnState::Cancelled => section(vec![Line::of(glyphs("Stopped", Ink::faint(), 0))]),
@@ -2031,7 +2034,10 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
     };
     let Some(ended) = ended else {
         let words = joined([spinning(now), glyphs(" ", Ink::faint(), 0)]);
-        let words = joined([words, glyphs("Compacting the conversation", Ink::muted(), 0)]);
+        let words = joined([
+            words,
+            glyphs("Compacting the conversation", Ink::muted(), 0),
+        ]);
         let line = Line::of(centred(words, 0.0)).faded(progress(now, item.at, FADE_IN));
         return vec![line];
     };

@@ -323,7 +323,6 @@ impl AgentTool for ToolDefinitionBridge {
     }
 }
 
-
 /// A loop-visible ACP tool (`compress` / `acp_status`) backed by an
 /// [`AcpRuntime`](super::compact_session::acp::AcpRuntime). The model-facing
 /// contract (name, description, schema) comes from the uh-core
@@ -341,7 +340,10 @@ impl AcpToolDefinitionBridge {
         definition: ToolDefinition,
         runtime: Arc<super::compact_session::acp::AcpRuntime>,
     ) -> Self {
-        Self { definition, runtime }
+        Self {
+            definition,
+            runtime,
+        }
     }
 }
 
@@ -400,20 +402,13 @@ impl AgentTool for AcpToolDefinitionBridge {
                         .get("blockId")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    let to_file = params
-                        .get("toFile")
-                        .and_then(serde_json::Value::as_str);
+                    let to_file = params.get("toFile").and_then(serde_json::Value::as_str);
                     let full = params
                         .get("full")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
-                    super::compact_session::acp::acp_decompress(
-                        &runtime,
-                        block_id,
-                        to_file,
-                        full,
-                    )
-                    .await?
+                    super::compact_session::acp::acp_decompress(&runtime, block_id, to_file, full)
+                        .await?
                 }
                 other => anyhow::bail!("unknown acp tool {other}"),
             };

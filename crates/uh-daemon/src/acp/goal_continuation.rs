@@ -431,9 +431,9 @@ mod tests {
             let id = self.pending_id.clone().expect("a fired prompt");
             loop {
                 let frame = match tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv()).await {
-                    Err(_) => panic!(
-                        "no ACP response for request {id} within {RESPONSE_TIMEOUT:?}"
-                    ),
+                    Err(_) => {
+                        panic!("no ACP response for request {id} within {RESPONSE_TIMEOUT:?}")
+                    }
                     Ok(None) => panic!("ACP frame channel closed before the response"),
                     Ok(Some(frame)) => frame,
                 };

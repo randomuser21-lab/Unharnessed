@@ -252,10 +252,13 @@ impl Canvas {
                 };
             }
             if cells == 2 {
-                self.set(at + 1, Cell {
-                    tail: true,
-                    ..self.cells[at + 1].clone()
-                });
+                self.set(
+                    at + 1,
+                    Cell {
+                        tail: true,
+                        ..self.cells[at + 1].clone()
+                    },
+                );
             }
             self.hash = self
                 .hash

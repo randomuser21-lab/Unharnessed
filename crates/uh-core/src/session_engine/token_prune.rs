@@ -21,8 +21,7 @@ pub const PRUNE_KEEP_CHARS: usize = 1_200;
 /// A base64 run longer than this many chars is dropped.
 pub const BASE64_MIN_CHARS: usize = 200;
 /// The marker a huge text block is collapsed to.
-pub const TRUNCATION_MARKER: &str =
-    "\n[... pruned by token-prune: {removed} chars omitted ...]\n";
+pub const TRUNCATION_MARKER: &str = "\n[... pruned by token-prune: {removed} chars omitted ...]\n";
 /// Opaque sentinel standing in for [`TRUNCATION_MARKER`] while the base64
 /// pass runs: it carries no base64-alphabet run, so the marker survives
 /// the pass that would otherwise eat its alphanumerics.
@@ -94,8 +93,10 @@ pub fn truncate_huge(input: &str) -> String {
         .rev()
         .collect();
     let removed = char_count - head.chars().count() - tail.chars().count();
-    format!("{head}{}", TRUNCATION_MARKER.replace("{removed}", &removed.to_string()))
-        + &tail
+    format!(
+        "{head}{}",
+        TRUNCATION_MARKER.replace("{removed}", &removed.to_string())
+    ) + &tail
 }
 
 /// Collapse every run of whitespace (spaces, tabs) to one space, and
@@ -168,9 +169,9 @@ fn prune_message(message: &AgentMessage) -> AgentMessage {
             let mut pruned = user.clone();
             pruned.content = match &user.content {
                 UserContent::Text(text) => UserContent::Text(prune_text(text)),
-                UserContent::Parts(blocks) => UserContent::Parts(
-                    blocks.iter().map(prune_block).collect::<Vec<_>>(),
-                ),
+                UserContent::Parts(blocks) => {
+                    UserContent::Parts(blocks.iter().map(prune_block).collect::<Vec<_>>())
+                }
             };
             AgentMessage::Standard(Message::User(pruned))
         }
@@ -180,12 +181,12 @@ fn prune_message(message: &AgentMessage) -> AgentMessage {
                 .content
                 .iter()
                 .map(|block| match block {
-                    ToolResultContent::Text(text) => ToolResultContent::Text(
-                        uh_agent::types::TextContent {
+                    ToolResultContent::Text(text) => {
+                        ToolResultContent::Text(uh_agent::types::TextContent {
                             text: prune_text(&text.text),
                             text_signature: text.text_signature.clone(),
-                        },
-                    ),
+                        })
+                    }
                     ToolResultContent::Image(image) => ToolResultContent::Image(image.clone()),
                 })
                 .collect();

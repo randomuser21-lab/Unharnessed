@@ -312,7 +312,11 @@ fn bash_notice_identity(data: &Value) -> anyhow::Result<(u32, String)> {
 /// One coalescing row that stands in for the completion notices dropped while
 /// the session was blocked and could not drain them. It carries no pid/handle,
 /// so `bash.consumed`/`withdraw_ipython_notice` never match it.
-fn create_dropped_notices_marker(kind: &str, dropped: usize, timestamp: u64) -> uh_types::session::CustomMessage {
+fn create_dropped_notices_marker(
+    kind: &str,
+    dropped: usize,
+    timestamp: u64,
+) -> uh_types::session::CustomMessage {
     uh_types::session::CustomMessage {
         custom_type: if kind == "ipython" {
             super::messages::IPYTHON_DONE_CUSTOM_TYPE.to_string()
@@ -456,7 +460,11 @@ impl SessionEngine {
             !command_running || now >= oldest.timestamp + NOTICE_BATCH_MS
         }) {
             let dropped = std::mem::take(&mut state.notices_dropped);
-            let mut rows: Vec<_> = state.notices.drain(..).map(|(_, _, notice)| notice).collect();
+            let mut rows: Vec<_> = state
+                .notices
+                .drain(..)
+                .map(|(_, _, notice)| notice)
+                .collect();
             if dropped > 0 {
                 rows.insert(0, create_dropped_notices_marker("bash", dropped, now));
             }

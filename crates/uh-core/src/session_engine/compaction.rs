@@ -744,7 +744,8 @@ mod tests {
         let settings = CompactionSettings {
             enabled: true,
             reserve_tokens: 127_500,
-            keep_recent_tokens: 10, hierarchical: false,
+            keep_recent_tokens: 10,
+            hierarchical: false,
         };
         let messages = vec![
             user_message("f14 auto seed turn", 1),
@@ -763,7 +764,8 @@ mod tests {
         let disabled = CompactionSettings {
             enabled: false,
             reserve_tokens: 127_500,
-            keep_recent_tokens: 10, hierarchical: false,
+            keep_recent_tokens: 10,
+            hierarchical: false,
         };
         assert!(!threshold_compaction_due(&messages, 128_000, 0, &disabled));
         assert!(!threshold_compaction_due(&messages, 0, 0, &settings));
@@ -835,7 +837,8 @@ mod tests {
         let settings = CompactionSettings {
             enabled: true,
             reserve_tokens: 1,
-            keep_recent_tokens: 10, hierarchical: false,
+            keep_recent_tokens: 10,
+            hierarchical: false,
         };
         assert_eq!(compaction_threshold(131_072, 32_768, &settings), 94_208);
         // A window that cannot fit the requested output plus headroom
@@ -865,10 +868,7 @@ mod tests {
         // An unknown window (0) uses DEFAULT_CONTEXT_WINDOW, not a 0
         // threshold: 131_072 * 0.95 = 124_518 (the combined ceiling is
         // 131_072 - 32_768 - 16_384 = 81_920, which comes first).
-        assert_eq!(
-            compaction_threshold(0, 32_768, &settings),
-            81_920
-        );
+        assert_eq!(compaction_threshold(0, 32_768, &settings), 81_920);
         assert!(should_compact(82_000, 0, 32_768, &settings));
         assert!(!should_compact(81_000, 0, 32_768, &settings));
     }
@@ -880,7 +880,8 @@ mod tests {
         let settings = CompactionSettings {
             enabled: true,
             reserve_tokens: 127_500,
-            keep_recent_tokens: 10, hierarchical: false,
+            keep_recent_tokens: 10,
+            hierarchical: false,
         };
         let messages = vec![
             compaction_summary(10),
@@ -1091,7 +1092,11 @@ mod tests {
         assert_eq!(usage.total_tokens, 150);
     }
 
-    fn summary_with_retained(tokens_before: u64, retained: Option<u64>, timestamp: u64) -> AgentMessage {
+    fn summary_with_retained(
+        tokens_before: u64,
+        retained: Option<u64>,
+        timestamp: u64,
+    ) -> AgentMessage {
         AgentMessage::CompactionSummary(uh_types::session::CompactionSummaryMessage {
             summary: "the story so far".to_string(),
             tokens_before,
@@ -1128,9 +1133,8 @@ mod tests {
         let kept_b = user_message("kept b", 3);
         let later = assistant_message(60_000, 4);
         let messages = vec![summary.clone(), kept_a.clone(), kept_b.clone(), later];
-        let expected = estimate_tokens(&summary)
-            + estimate_tokens(&kept_a)
-            + estimate_tokens(&kept_b);
+        let expected =
+            estimate_tokens(&summary) + estimate_tokens(&kept_a) + estimate_tokens(&kept_b);
         assert_eq!(post_compaction_tokens(&messages), Some(expected));
         // The pre-compaction peak (tokens_before = 90k) is NOT the baseline.
         assert!(expected < 90_000);
@@ -1148,7 +1152,10 @@ mod tests {
         // the summary message alone.
         let summary = summary_with_retained(90_000, None, 1);
         let messages = vec![summary.clone(), user_message("kept", 2)];
-        assert_eq!(post_compaction_tokens(&messages), Some(estimate_tokens(&summary)));
+        assert_eq!(
+            post_compaction_tokens(&messages),
+            Some(estimate_tokens(&summary))
+        );
     }
     /// An empty cut-point list (only tool results between the boundary and
     /// the tip) flags `is_empty_cut`, so the caller skips instead of
@@ -1181,5 +1188,4 @@ mod tests {
         let cut = find_cut_point(&normal, 0, 2, 1);
         assert!(!cut.is_empty_cut);
     }
-
 }

@@ -14,7 +14,7 @@ use uh_types::session::{AgentMessage, CompactionEntry, FileEntry};
 use super::compact_session::{prepare_compaction, CompactOptions, CompactOutcome, CompactRun};
 use super::compaction::{self, find_cut_point};
 use super::compaction_exec::{
-    build_summarization_request, complete_summary_call, compaction_entry_for, details_for,
+    build_summarization_request, compaction_entry_for, complete_summary_call, details_for,
     CompactionDetails, CompactionResult,
 };
 use crate::session::manager::SessionManager;
@@ -440,8 +440,14 @@ mod tests {
             decide_tier_action(6_000, 10_000, &config, &records),
             TierAction::SummarizeRaw
         );
-        assert_eq!(decide_tier_action(1_000, 10_000, &config, &records), TierAction::Idle);
-        assert_eq!(decide_tier_action(9_000, 0, &config, &records), TierAction::Idle);
+        assert_eq!(
+            decide_tier_action(1_000, 10_000, &config, &records),
+            TierAction::Idle
+        );
+        assert_eq!(
+            decide_tier_action(9_000, 0, &config, &records),
+            TierAction::Idle
+        );
     }
 
     #[test]

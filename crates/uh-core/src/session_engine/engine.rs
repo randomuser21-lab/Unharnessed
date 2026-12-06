@@ -498,12 +498,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // The ACP agent-driven tools ride their runtime bridge.
     if let Some(runtime) = acp_runtime.clone() {
         for definition in crate::tools::acp::create_acp_tool_definitions() {
-            tools.push(Arc::new(
-                super::tool_bridge::AcpToolDefinitionBridge::new(
-                    definition,
-                    Arc::clone(&runtime),
-                ),
-            ));
+            tools.push(Arc::new(super::tool_bridge::AcpToolDefinitionBridge::new(
+                definition,
+                Arc::clone(&runtime),
+            )));
         }
     }
     let active_tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();

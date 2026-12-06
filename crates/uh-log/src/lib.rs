@@ -39,12 +39,12 @@
 //! is the module path. Per-token and per-frame events are forbidden: the log
 //! is for the harness's lifecycle, not for the stream's contents.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 

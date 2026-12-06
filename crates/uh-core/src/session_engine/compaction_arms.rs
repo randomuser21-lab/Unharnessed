@@ -421,7 +421,8 @@ impl AgentSession {
                 )
                 .await?
             } else {
-                crate::session_engine::compact_session::execute_compaction(&mut session, options).await?
+                crate::session_engine::compact_session::execute_compaction(&mut session, options)
+                    .await?
             }
         };
         if matches!(outcome, CompactOutcome::Skipped(_)) {
@@ -790,7 +791,6 @@ mod typed_conversion_tests {
         }
     }
 }
-
 
 #[cfg(test)]
 mod early_growth_tests {
