@@ -36,10 +36,12 @@
 //! `eventSequence` and `promptTurnId` strictly increasing for the whole
 //! connection (see [`UpdateProducer::with_counters`]).
 
+use std::collections::HashMap;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 use super::events::{acp_updates_for_event, AcpEngineEvent, MappingState};
 use super::jsonrpc;
@@ -62,20 +64,97 @@ pub const HELD_FRAME_LIMIT: usize = 64;
 
 /// How updates leave the producer: a **bounded**, ordered write queue
 /// shared with the response writer, so responses and notifications
-/// interleave in publication order. A full queue blocks the sender.
-///
-/// Call sites send with `let _ = tx.send(frame).await;` — a closed
-/// receiver is reported by `Err`, a successful enqueue by `Ok`.
-pub type FrameSink = tokio::sync::mpsc::Sender<Value>;
+/// interleave in publication order. A full queue blocks the sender. See
+/// [`FrameSink`].
 
 /// The reading half of the shared write queue.
 pub type FrameStream = tokio::sync::mpsc::Receiver<Value>;
 
+/// The write half of the shared queue, as every handler sees it.
+///
+/// A plain `Value` frame is a notification (or any other server-initiated
+/// frame); a response frame built by `jsonrpc::response` /
+/// `jsonrpc::error_response` also carries the response value the SDK
+/// connection needs to answer the request. [`FrameSink::send_response`]
+/// parks that value so the connection's writer can hand it to the SDK's
+/// responder when the frame reaches the head of the queue, keeping
+/// responses and `session/update` notifications in publication order.
+#[derive(Clone)]
+pub struct FrameSink {
+    inner: tokio::sync::mpsc::Sender<Value>,
+    pending: Option<Arc<tokio::sync::Mutex<HashMap<String, Value>>>>,
+}
+
+impl FrameSink {
+    /// A sink that only queues frames (tests and beds that answer nothing).
+    pub fn new(inner: tokio::sync::mpsc::Sender<Value>) -> Self {
+        Self {
+            inner,
+            pending: None,
+        }
+    }
+
+    /// The sink the SDK connection serves: response values are parked here.
+    pub fn with_pending(
+        inner: FrameSink,
+        pending: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
+    ) -> Self {
+        Self {
+            inner: inner.inner,
+            pending: Some(pending),
+        }
+    }
+
+    /// The underlying bounded sender, for the SDK's writer to reserve slots.
+    pub fn sender(&self) -> &mpsc::Sender<Value> {
+        &self.inner
+    }
+
+    /// Queue a server-initiated frame (a notification).
+    pub async fn send(
+        &self,
+        frame: Value,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Value>> {
+        self.inner.send(frame).await
+    }
+
+    /// Queue a response frame and park its value for the SDK responder.
+    /// A sink without a pending registry (tests) just queues the frame.
+    ///
+    /// A response is parked *before* the frame is queued, so the writer that
+    /// drains the frame always finds the value. A frame the writer already
+    /// drained (a handler that answered after the queue moved on) is
+    /// delivered immediately instead of being queued twice.
+    pub async fn send_response(
+        &self,
+        frame: Value,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Value>> {
+        let Some(pending) = &self.pending else {
+            return self.inner.send(frame).await;
+        };
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let value = frame
+            .get("result")
+            .or_else(|| frame.get("error"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let key = super::jsonrpc::id_key(&id);
+        // A response is queued once: the frame carries the value, and the
+        // parked entry is what tells the writer to answer the SDK request.
+        if pending.lock().await.insert(key, value).is_some() {
+            return Ok(());
+        }
+        self.inner.send(frame).await
+    }
+}
+
+
 /// Build the connection's bounded write queue. The writer task and every
-/// response handler share `FrameSink` clones; only the writer owns the
-/// returned `FrameStream`.
+/// response handler share the returned [`FrameSink`]; only the writer owns
+/// the returned [`FrameStream`].
 pub fn frame_channel() -> (FrameSink, FrameStream) {
-    tokio::sync::mpsc::channel(FRAME_QUEUE_CAPACITY)
+    let (inner, rx) = tokio::sync::mpsc::channel(FRAME_QUEUE_CAPACITY);
+    (FrameSink::new(inner), rx)
 }
 
 /// The connection's publication counters, shared by every session on the
@@ -371,7 +450,7 @@ impl UpdateProducer {
     /// frame fails the prompt (callers bail), which is preferable to an
     /// unbounded freeze.
     fn send(&self, frame: Value) -> bool {
-        match self.sink.try_send(frame) {
+        match self.sink.inner.try_send(frame) {
             Ok(()) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(

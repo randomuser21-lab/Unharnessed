@@ -381,7 +381,7 @@ pub(super) async fn handle_request(
     };
     if !open {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 id,
                 &format!("Unknown ACP session: {session_id}"),
             ))
@@ -443,7 +443,7 @@ pub(super) async fn handle_request(
                 }),
         };
         let _ = tx
-            .send(match answer {
+            .send_response(match answer {
                 Ok(result) => jsonrpc::response(&id, &result),
                 Err(error) => internal_error(&id, &format!("{error:#}")),
             })

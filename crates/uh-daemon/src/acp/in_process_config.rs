@@ -104,7 +104,7 @@ pub(super) async fn handle_set_config_option(
     };
     let Some((session, config)) = resolved else {
         let _ = tx
-            .send(jsonrpc::error_response(
+            .send_response(jsonrpc::error_response(
                 &id,
                 jsonrpc::INVALID_PARAMS,
                 "Invalid params",
@@ -142,7 +142,7 @@ pub(super) async fn handle_set_config_option(
         }
     };
     let _ = tx
-        .send(jsonrpc::response(&id, &config_options_value(&options)))
+        .send_response(jsonrpc::response(&id, &config_options_value(&options)))
         .await;
     // A model brings its own window; a reasoning level moves the threshold.
     // Count the publication before it goes out: the terminal framing waits
