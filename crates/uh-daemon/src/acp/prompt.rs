@@ -98,7 +98,7 @@ async fn admit_session_prompt(
     let closing = guard.session_close_in_flight;
     let Some(entry) = guard.session.as_mut() else {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 id,
                 &format!("Unknown ACP session: {}", params.session_id),
             ))
@@ -111,7 +111,7 @@ async fn admit_session_prompt(
     // `session/close` and `session/cancel` apply the same admission rule.
     if entry.session.id != params.session_id {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 id,
                 &format!("Unknown ACP session: {}", params.session_id),
             ))
@@ -120,7 +120,7 @@ async fn admit_session_prompt(
     }
     if closing {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 id,
                 &format!("ACP session is closing: {}", params.session_id),
             ))
@@ -132,7 +132,7 @@ async fn admit_session_prompt(
             return false;
         }
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 id,
                 "A prompt turn is already running for this ACP session",
             ))
@@ -160,7 +160,7 @@ async fn admit_session_prompt(
         session.clear_cancel();
         session.poke_wakes();
         let _ = tx
-            .send(jsonrpc::response(
+            .send_response(jsonrpc::response(
                 id,
                 &stop_reason_response(AcpStopReason::Cancelled),
             ))
@@ -179,7 +179,7 @@ async fn admit_session_prompt(
     if let Some(refusal) = image_refusal(mode, &admitted_prompt.images) {
         session.producer().finish_prompt(turn_id).await;
         let _ = tx
-            .send(jsonrpc::error_response(
+            .send_response(jsonrpc::error_response(
                 id,
                 jsonrpc::INVALID_PARAMS,
                 "Invalid params",
@@ -627,7 +627,7 @@ async fn run_prompt_turn(
                     .await;
                     session.producer().finish_prompt(turn_id).await;
                     if let Some(id) = &id {
-                        let _ = tx.send(internal_error(id, &format!("{error:#}"))).await;
+                        let _ = tx.send_response(internal_error(id, &format!("{error:#}"))).await;
                     }
                     clear_prompt_slot(&state, &session, &session_id, generation).await;
                     return;
@@ -663,7 +663,7 @@ async fn run_prompt_turn(
             .await;
             session.producer().finish_prompt(turn_id).await;
             if let Some(id) = &id {
-                let _ = tx.send(internal_error(id, &format!("{error:#}"))).await;
+                let _ = tx.send_response(internal_error(id, &format!("{error:#}"))).await;
             }
             clear_prompt_slot(&state, &session, &session_id, generation).await;
             return;
@@ -1137,7 +1137,7 @@ async fn settle_turn(
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
             let _ = tx
-                .send(jsonrpc::response(
+                .send_response(jsonrpc::response(
                     id,
                     &stop_reason_response(AcpStopReason::Cancelled),
                 ))
@@ -1168,7 +1168,7 @@ async fn settle_turn(
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
             let _ = tx
-                .send(internal_error(
+                .send_response(internal_error(
                     id,
                     "Failed to publish ACP response boundary",
                 ))
@@ -1211,7 +1211,7 @@ async fn settle_turn(
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
             let _ = tx
-                .send(internal_error(
+                .send_response(internal_error(
                     id,
                     "Failed to publish ACP completion update",
                 ))
@@ -1238,7 +1238,7 @@ async fn settle_turn(
             Some(failure) => internal_error(id, &format!("unharnessed turn failed: {failure}")),
             None => jsonrpc::response(id, &stop_reason_response(stop_reason)),
         };
-        let _ = tx.send(response).await;
+        let _ = tx.send_response(response).await;
     }
     drop(gate);
     clear_prompt_slot(state, session, session_id, generation).await;
