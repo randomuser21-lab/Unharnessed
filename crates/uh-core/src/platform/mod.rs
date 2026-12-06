@@ -52,10 +52,7 @@ pub(crate) fn brief(text: &str, max: usize) -> &str {
 /// `thread::sleep`. The retry counts and the deadline are unchanged.
 pub(crate) fn retry_sleep(delay: std::time::Duration) {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle)
-            if handle.runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::MultiThread =>
-        {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)))
         }
         _ => std::thread::sleep(delay),
