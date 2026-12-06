@@ -40,7 +40,7 @@ pub fn wire_session_runtime(session: SessionManager) -> SessionKernelWiring {
     let runtime = Arc::new(runtime);
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
-    runtime.register_host_handlers(session.clone(), &mut handlers);
+    runtime.register_host_handlers(&session, &mut handlers);
     SessionKernelWiring {
         session,
         handlers,

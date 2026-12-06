@@ -63,8 +63,6 @@ pub use connection::run_acp_mode;
 // The connection state and its session slot are crate-visible: the ACP
 // unit-test beds build them directly, exactly as `session/new` does.
 #[cfg(test)]
-pub(crate) use handler::handle_notification;
-#[cfg(test)]
 pub(crate) use in_process_config::InProcessConfig;
 pub(crate) use state::{AcpModeState, AcpSessionLease, ConnectionState, SessionEntry};
 

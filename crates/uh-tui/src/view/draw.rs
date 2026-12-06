@@ -39,6 +39,7 @@ use self::panel::{panel, rail};
 
 /// Draws the screen. `kept` holds what the frame before it laid out and
 /// that has not moved since.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept) -> Screen {
     let (w, h) = (canvas.width, canvas.height);
     if w < 44 || h < 12 {
@@ -110,7 +111,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
     }
     // The read-only plan panel, over the conversation's last rows.
     if ui.todo {
-        let state = crate::todo::read(&chat.saved).unwrap_or_default();
+        let state = crate::todo::read(chat.saved.as_ref()).unwrap_or_default();
         if let Some(covered) = crate::todo::draw(canvas, &state, area) {
             hits.retain(|hit| hit.y < covered);
         }

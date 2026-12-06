@@ -53,7 +53,7 @@ pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPoli
     base_delay_ms: 15000,
     max_retry_delay_ms: 60000,
     max_delay_ms: 30000,
-    max_total_retry_ms: 120000,
+    max_total_retry_ms: 120_000,
 };
 
 /// Resolution of one retry-delay decision.
