@@ -223,6 +223,31 @@ impl ReplKernelManager {
         .await
     }
 
+    /// The kernel's current working directory, as the kernel itself sees it.
+    ///
+    /// A cell may `os.chdir()`; host-side tools that shell out (e.g.
+    /// `verify`) read this so they run where the kernel actually is, not the
+    /// directory the session started in. Out-of-band, so it answers even while
+    /// a cell runs. Does not boot an idle kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the kernel is not running or the request fails.
+    pub async fn cwd(&self) -> anyhow::Result<std::path::PathBuf> {
+        if !self.is_running() {
+            return Err(anyhow!("Kernel is not running"));
+        }
+        let fields = self
+            .side_request(json!({"type": "cwd"}), "cwd", Duration::from_secs(3))
+            .await?;
+        let cwd = fields
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.is_empty())
+            .ok_or_else(|| anyhow!("Kernel cwd response missing a cwd"))?;
+        Ok(std::path::PathBuf::from(cwd))
+    }
+
     /// The variables the cells made, as the host's panel lists them: name,
     /// type, and a size or a short value. Read off the cell queue; does not
     /// boot an idle kernel.

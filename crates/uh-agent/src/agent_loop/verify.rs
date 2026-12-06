@@ -13,6 +13,8 @@
 //! so a model cannot spin on verification forever within a run.
 
 use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -41,9 +43,22 @@ pub struct VerifyTool {
     max_calls: usize,
     /// Optional working directory the commands run in (the project root).
     directory: Option<String>,
+    /// Resolves the kernel's *current* working directory at call time, so a
+    /// cell's `os.chdir()` is honoured. Takes precedence over `directory`
+    /// when set (the kernel's cwd is the more up-to-date answer); falls back
+    /// to `directory` when the kernel is not running or errors.
+    cwd_provider: Option<CwdProvider>,
     /// JSON schema for the tool parameters.
     parameters: serde_json::Value,
 }
+
+/// A callback resolving the directory `verify` should run `cargo` in, called
+/// afresh on every invocation so it tracks the kernel's current cwd.
+pub type CwdProvider = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<std::path::PathBuf>> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl VerifyTool {
     /// A tool with the default budget, run in the process's current directory.
@@ -53,6 +68,7 @@ impl VerifyTool {
             calls: AtomicUsize::new(0),
             max_calls: DEFAULT_CALL_BUDGET,
             directory: None,
+            cwd_provider: None,
             parameters: default_parameters(),
         }
     }
@@ -68,6 +84,16 @@ impl VerifyTool {
     #[must_use]
     pub fn in_directory(mut self, directory: impl Into<String>) -> Self {
         self.directory = Some(directory.into());
+        self
+    }
+
+    /// Resolve the run directory afresh on every call (the kernel's current
+    /// cwd), so a cell's `os.chdir()` is honoured. Takes precedence over
+    /// [`in_directory`](Self::in_directory); when it errors the fixed
+    /// `directory` is used as a fallback.
+    #[must_use]
+    pub fn with_cwd_provider(mut self, provider: CwdProvider) -> Self {
+        self.cwd_provider = Some(provider);
         self
     }
 }
@@ -232,7 +258,16 @@ impl AgentTool for VerifyTool {
                 .get("scope")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("both");
-            let directory = self.directory.clone();
+            // The kernel's current cwd wins (tracks `os.chdir()`); the fixed
+            // session directory is the fallback when there is no provider or
+            // the kernel is not running.
+            let directory = match &self.cwd_provider {
+                Some(provider) => match provider().await {
+                    Ok(dir) => Some(dir.to_string_lossy().into_owned()),
+                    Err(_) => self.directory.clone(),
+                },
+                None => self.directory.clone(),
+            };
 
             let mut steps: Vec<StepResult> = Vec::new();
             if scope != "check" && scope != "test" && scope != "both" {
@@ -303,6 +338,24 @@ fn default_parameters() -> serde_json::Value {
 #[must_use]
 pub fn verify_tool_with_budget(max_calls: usize, directory: Option<String>) -> Arc<dyn AgentTool> {
     let mut tool = VerifyTool::new().with_budget(max_calls);
+    if let Some(dir) = directory {
+        tool = tool.in_directory(dir);
+    }
+    Arc::new(tool)
+}
+
+/// Construct a `verify` tool with an explicit budget, a fixed fallback
+/// directory, and a cwd provider that resolves the kernel's *current* working
+/// directory on every call (so `os.chdir()` is honoured).
+#[must_use]
+pub fn verify_tool_with_cwd(
+    max_calls: usize,
+    directory: Option<String>,
+    cwd_provider: CwdProvider,
+) -> Arc<dyn AgentTool> {
+    let mut tool = VerifyTool::new()
+        .with_budget(max_calls)
+        .with_cwd_provider(cwd_provider);
     if let Some(dir) = directory {
         tool = tool.in_directory(dir);
     }

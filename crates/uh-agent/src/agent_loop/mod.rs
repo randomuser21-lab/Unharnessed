@@ -193,7 +193,7 @@ pub use lazy_tools::{
     LazyToolRegistry, LoadedTool, SearchHit, SearchToolsTool, DESCRIPTION_PREVIEW_CHARS,
     SEARCH_TOOLS_TOOL_NAME,
 };
-pub use verify::{verify_tool_with_budget, VerifyTool};
+pub use verify::{verify_tool_with_budget, verify_tool_with_cwd, CwdProvider, VerifyTool};
 
 /// Short, char-boundary-safe error text for the JSONL log (never a body).
 pub(crate) fn log_message(message: &str) -> &str {

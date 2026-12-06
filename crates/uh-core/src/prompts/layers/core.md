@@ -19,7 +19,7 @@ You operate one persistent Python REPL through one tool, `ipython`. Solve the us
   - `BashHandle`: `.pid`, `.running`, `.command`, `.tail(n=50)`, `.output()`, `.poll() -> BashResult | None`, `.kill(sig=SIGTERM, grace=5.0)`, and `await handle -> BashResult`.
   - `BashResult`: `.exit_code`, `.output`, `.duration`.
 Several handles can be awaited together with `asyncio.gather(h1, h2)`, which returns their results in argument order.
-- `ipython.bg`: the host request behind the `bg` manager for detached cells started with `ipython(background=True)`; `await bg.list()`, `await bg.output('bg:n')`, `await bg.join('bg:n')`, `await bg.kill('bg:n')`.
+- `ipython.bg`: the host request behind the `bg` manager for detached cells started with `ipython(background=True)`; `await bg.list()`, `await bg.output('bg:n')`, `await bg.join('bg:n')`, `await bg.kill('bg:n')`. For ANY long or detached work, use `background: true` + the `bg` manager instead of blocking the turn. NEVER write `time.sleep` polling loops that wait on a handle: the finish-wake raises `KeyboardInterrupt` mid-cell and kills the loop, so the work is lost — `await bg.join('bg:n')` (or end the turn and let the `[ipython-done]` notice wake you) instead.
 
 <long_tasks>
 For work with several dependent steps, keep the persistent plan offered by the bundled `todo` skill: add the steps once, mark one in progress as you work, complete it and move on. Call `await todo.list()` after a compaction or a resumed session. Skip the list for trivial or single-step work. A goal or background job keeps running between turns and wakes the session when it needs attention.

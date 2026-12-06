@@ -66,10 +66,17 @@ pub struct TodoState {
 }
 
 /// Reply payload for `todo.*` host requests from the Python kernel.
+///
+/// Every reply carries the full `items` list, so one round trip shows the
+/// whole plan. `id` is the id of the item the request created or changed
+/// (set by `todo.add`), so a caller can do `new_id = (await todo.add(...))["id"]`
+/// instead of digging the last element out of `items`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TodoHostResponse {
     pub items: Vec<TodoItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
 }
 
 /// Validate and normalize item text.

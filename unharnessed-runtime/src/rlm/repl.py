@@ -1995,6 +1995,21 @@ def _handle_task_activity(req: dict[str, Any]) -> None:
         _send({"event": "done", "id": rid, "status": "error", "reason": str(exc)})
 
 
+def _handle_cwd(req: dict[str, Any]) -> None:
+    """Out-of-band: the kernel's current working directory.
+
+    A cell may ``os.chdir()``; the host-side tools that shell out (e.g.
+    ``verify``) read this to run in the directory the kernel is actually in,
+    not the directory the session started in."""
+    rid = req["id"]
+    try:
+        frame = {"event": "done", "id": rid, "status": "ok", "cwd": os.getcwd()}
+        _write_frame((_cap_bash_activity_frame(frame) + "\n").encode())
+    except Exception as exc:  # noqa: BLE001 - every failure is this request's answer
+        reason = exc.args[0] if exc.args and isinstance(exc.args[0], str) else type(exc).__name__
+        _send({"event": "done", "id": rid, "status": "error", "reason": reason[:300]})
+
+
 def _handle_variables(req: dict[str, Any]) -> None:
     """Out-of-band, on a thread of its own: the panel's list of variables
     (`variables`) or one value's preview (`variable_preview`). A list reads
@@ -2075,6 +2090,7 @@ _REQUIRED_FIELDS = {
     "task_activity": ("id", "action"),
     "variables": ("id",),
     "variable_preview": ("id", "name"),
+    "cwd": ("id",),
     "shutdown": (),
 }
 
@@ -2148,6 +2164,14 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
             return
         # Like bash_activity, this bypasses the cell FIFO.
         threading.Thread(target=_handle_variables, args=(req,), daemon=True).start()
+        return
+    if rtype == "cwd":
+        if len(req["id"]) > 256:
+            _protocol_error("cwd request ids must stay under 256 characters")
+            return
+        # Like bash_activity, this bypasses the cell FIFO: a cell may be
+        # running (and may have just chdir'd), so answer out-of-band.
+        _handle_cwd(req)
         return
     if rtype in ("execute", "snapshot", "restore"):
         with _interrupt_lock:

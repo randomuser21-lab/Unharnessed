@@ -8,13 +8,20 @@ session resume. Every call returns the whole list (`items`: `id`, `text`,
 `status` — `pending`/`in_progress`/`done`) plus `goal` (the current goal's
 objective and status, or `null`).
 
+`add` also returns the new item's `id` at the top level, so capture it
+directly instead of digging it out of `items` — `id = (await todo.add(...))["id"]`.
+Pass `status=` to `add` to create a step already `in_progress`/`done` without a
+second call.
+
 ```python
 await todo.list()
-await todo.add("inspect the failing test")           # new item, pending
-await todo.update(1, status="in_progress")           # mark work as started
-await todo.update(1, text="clearer step", status="done")
-await todo.complete(1)                               # shortcut for status="done"
-await todo.remove(1)
+plan = await todo.add("inspect the failing test")    # new item, pending
+step = plan["id"]                                    # the new item's id
+await todo.add("already started", status="in_progress")
+await todo.update(step, status="in_progress")        # mark work as started
+await todo.update(step, text="clearer step", status="done")
+await todo.complete(step)                            # shortcut for status="done"
+await todo.remove(step)
 await todo.clear()                                   # start a new plan
 ```
 

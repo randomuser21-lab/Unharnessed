@@ -388,7 +388,7 @@ Addressable messages are annotated with an <acp tokens=\"2.1K\" type=\"tool:bash
 
 /// Detached background cells: the `background` flag and the `bg` manager.
 fn ipython_background_section() -> String {
-    "# Background cells (ipython `background: true`)\n\nPass `background: true` to run the cell detached in its own kernel; the call returns a `[bg:n]` handle at once, with no inline output. Manage it from the REPL through the `bg` object (all methods are async): `await bg.list()` shows every handle and its state; `await bg.output('bg:n')` returns the output captured so far; `await bg.join('bg:n')` waits for it to finish and returns the result; `await bg.kill('bg:n')` stops it. A finished job also posts an `[ipython-done]` notice. Use this for long or parallel work so the turn is not blocked.\n"
+    "# Background cells (ipython `background: true`)\n\nPass `background: true` to run the cell detached in its own kernel; the call returns a `[bg:n]` handle at once, with no inline output. Manage it from the REPL through the `bg` object (all methods are async): `await bg.list()` shows every handle and its state; `await bg.output('bg:n')` returns the output captured so far; `await bg.join('bg:n')` waits for it to finish and returns the result; `await bg.kill('bg:n')` stops it. A finished job also posts an `[ipython-done]` notice. Use this for ANY long or detached work so the turn is not blocked. Do NOT write `time.sleep` polling loops that wait on a handle: the finish-wake raises `KeyboardInterrupt` mid-cell and kills the loop, losing the work — `await bg.join('bg:n')` (or end the turn and let the `[ipython-done]` notice wake you) instead.\n"
         .to_string()
 }
 
