@@ -18,6 +18,13 @@ use serde_json::{json, Value};
 /// Rotation cap: past this size `new` moves the log to `tool-usage.jsonl.1`.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// fsync cadence: `sync_data` runs at most once every this many records, not
+/// on every call. A per-call fsync blocks the async runtime thread on disk for
+/// a debug log whose durability across a crash is not worth that cost; a crash
+/// can lose at most `SYNC_EVERY` trailing lines. `flush` still runs per record
+/// (cheap, pushes bytes to the kernel), so the OS sees every line promptly.
+const SYNC_EVERY: u64 = 32;
+
 pub struct ToolUsageLog {
     path: PathBuf,
     /// The append handle, opened once on first use and reused for every record
@@ -33,6 +40,10 @@ pub struct ToolUsageLog {
     /// [`ToolUsageLog::lost_lines`] so a degraded log is observable instead of
     /// silently dropping lines.
     lost: AtomicU64,
+    /// Records appended since the last `sync_data`. Reset to 0 after each
+    /// successful fsync, so the durable sync happens once every [`SYNC_EVERY`]
+    /// records instead of on every call.
+    since_sync: AtomicU64,
 }
 
 /// One tool call's log fields (the [`ToolUsageLog::entry`] builder's input).
@@ -61,6 +72,7 @@ impl ToolUsageLog {
             path,
             file: Mutex::new(None),
             lost: AtomicU64::new(0),
+            since_sync: AtomicU64::new(0),
         }
     }
 
@@ -103,12 +115,24 @@ impl ToolUsageLog {
             return;
         }
         let mut handle = &**file;
-        // `write_all` only pushes bytes to the kernel; flush + sync_data force
-        // them to disk so a crash right after the call can't lose the line.
+        // `write_all` + `flush` push the bytes to the kernel on every record
+        // (cheap). `sync_data` (fsync) is the expensive part that used to block
+        // the async runtime thread on disk for every call; it now runs at most
+        // once every `SYNC_EVERY` records, so a crash can lose at most
+        // `SYNC_EVERY` trailing lines of a debug log.
         let written = handle
             .write_all(buf.as_bytes())
-            .and_then(|()| handle.flush())
-            .and_then(|()| handle.sync_data());
+            .and_then(|()| handle.flush());
+        if written.is_ok() {
+            let since = self.since_sync.fetch_add(1, Ordering::Relaxed) + 1;
+            if since >= SYNC_EVERY {
+                self.since_sync.store(0, Ordering::Relaxed);
+                if let Err(error) = handle.sync_data() {
+                    lost();
+                    tracing::debug!(event = "tool_usage_write", outcome = "sync_error", error = %error);
+                }
+            }
+        }
         let _ = file.unlock();
         if let Err(error) = written {
             // The file keeps its own record; the shared log only notes the
