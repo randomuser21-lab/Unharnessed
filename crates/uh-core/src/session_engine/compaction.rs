@@ -28,6 +28,11 @@ pub const COMPACT_GROWTH_FLOOR_TOKENS: u64 = 50_000;
 /// chars/4 estimate error); `reserve_tokens` raises it when larger.
 pub const COMBINED_LIMIT_HEADROOM_FLOOR: u64 = 4_096;
 
+/// The window assumed when a model declares none (`context_window == 0`):
+/// a conservative default so an unknown window compacts instead of
+/// disabling the trigger. 128k matches the smallest common modern window.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 131_072;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompactionSettings {
     pub enabled: bool,
@@ -160,21 +165,39 @@ fn div4(chars: u64) -> u64 {
 /// The TS `shouldCompact` checks only `contextWindow - reserveTokens`
 /// (compaction.ts:223); reserving the output budget is a deliberate
 /// Rust-side fix — without it a request can overflow while the trigger
-/// says "not due". A non-positive threshold disables the trigger (the TS
-/// degenerate-config semantics: compaction cannot fix it; overflow
-/// recovery remains the backstop).
+/// says "not due". A window of 0 (unknown) falls back to
+/// [`DEFAULT_CONTEXT_WINDOW`], and a combined ceiling that saturates to 0
+/// (window <= max_output + headroom) falls back to the percentage ceiling:
+/// returning 0 there disabled the trigger, but compaction is the only thing
+/// that frees room, so it must stay able to fire.
 #[must_use]
 pub fn compaction_threshold(
     context_window: u64,
     max_output_tokens: u64,
     settings: &CompactionSettings,
 ) -> u64 {
-    let percentage = (context_window as f64 * COMPACT_THRESHOLD_RATIO) as u64;
+    // An unknown window (0) falls back to a sane default rather than
+    // disabling compaction: the trigger still has a ceiling to fire on.
+    let window = if context_window == 0 {
+        DEFAULT_CONTEXT_WINDOW
+    } else {
+        context_window
+    };
+    let percentage = (window as f64 * COMPACT_THRESHOLD_RATIO) as u64;
     let headroom = settings.reserve_tokens.max(COMBINED_LIMIT_HEADROOM_FLOOR);
-    let combined = context_window
+    let combined = window
         .saturating_sub(max_output_tokens)
         .saturating_sub(headroom);
-    percentage.min(combined)
+    // A non-positive combined ceiling means the window cannot fit the
+    // requested output plus headroom at all (window <= max_output +
+    // headroom). Returning 0 there disabled the trigger entirely: the
+    // percentage ceiling is the conservative fallback (compaction is the
+    // only thing that frees room, so it must stay able to fire).
+    if combined == 0 {
+        percentage
+    } else {
+        percentage.min(combined)
+    }
 }
 
 /// Whether compaction should trigger.
@@ -188,9 +211,8 @@ pub fn should_compact(
     if !settings.enabled {
         return false;
     }
-    if context_window == 0 {
-        return false;
-    }
+    // `compaction_threshold` substitutes a sane default window for 0, so an
+    // unknown window still compacts (a disabled trigger can never recover).
     let threshold = compaction_threshold(context_window, max_output_tokens, settings);
     threshold > 0 && context_tokens > threshold
 }
@@ -288,7 +310,7 @@ pub fn threshold_compaction_due(
     max_output_tokens: u64,
     settings: &CompactionSettings,
 ) -> bool {
-    if !settings.enabled || context_window == 0 {
+    if !settings.enabled {
         return false;
     }
     let compaction_timestamp = latest_compaction_timestamp(messages);
@@ -761,19 +783,39 @@ mod tests {
             keep_recent_tokens: 10,
         };
         assert_eq!(compaction_threshold(131_072, 32_768, &settings), 94_208);
-        // An output budget that cannot fit any context disables the
-        // trigger (the TS degenerate-config semantics: compaction cannot
-        // fix it; overflow recovery remains the backstop).
+        // A window that cannot fit the requested output plus headroom
+        // (128_000 - 124_000 - 16_384 saturates to 0) falls back to the
+        // percentage ceiling (121_600) instead of disabling the trigger.
         assert_eq!(
             compaction_threshold(128_000, 124_000, &CompactionSettings::default()),
-            0
+            121_600
         );
-        assert!(!should_compact(
+        assert!(should_compact(
             126_000,
             128_000,
             124_000,
             &CompactionSettings::default()
         ));
+    }
+
+    #[test]
+    fn threshold_degenerate_window_keeps_a_positive_ceiling() {
+        // The bug: window <= max_output + headroom saturated the combined
+        // ceiling to 0, so the threshold was 0 and `should_compact` could
+        // never fire. The percentage ceiling must carry it instead.
+        let settings = CompactionSettings::default();
+        assert_eq!(compaction_threshold(32_768, 32_768, &settings), 31_129);
+        assert!(should_compact(32_000, 32_768, 32_768, &settings));
+        assert!(!should_compact(31_000, 32_768, 32_768, &settings));
+        // An unknown window (0) uses DEFAULT_CONTEXT_WINDOW, not a 0
+        // threshold: 131_072 * 0.95 = 124_518 (the combined ceiling is
+        // 131_072 - 32_768 - 16_384 = 81_920, which comes first).
+        assert_eq!(
+            compaction_threshold(0, 32_768, &settings),
+            81_920
+        );
+        assert!(should_compact(82_000, 0, 32_768, &settings));
+        assert!(!should_compact(81_000, 0, 32_768, &settings));
     }
 
     #[test]
