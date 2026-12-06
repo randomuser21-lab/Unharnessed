@@ -28,6 +28,11 @@ mod summarization;
 // (`compress` / `decompress` / `search_context`). Host-side logic lives in the
 // child; the REPL surface reaches it through the `context.*` host handlers.
 pub mod context_store;
+// Agent-driven dynamic compaction (billion-context style): `<acp>` history tags
+// and the `compress` / `acp_status` tools the model drives itself.
+pub mod acp;
+#[cfg(test)]
+mod acp_tests;
 use summarization::{history_summary_completion_budget, turn_prefix_summary_completion_budget};
 // Re-exported for the test seam (`compact_session::tests` reaches it via
 // `use super::*`); production builds the request bodies once and estimates

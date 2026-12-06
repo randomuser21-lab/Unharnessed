@@ -40,6 +40,57 @@ pub(crate) async fn build_faux_engine_with(
                         ),
                     )),
                     serde_json::Value::Object(map)
+                        if map.get("echoContext").and_then(serde_json::Value::as_bool)
+                            == Some(true) =>
+                    {
+                        // Verification harness only: answer with the request's
+                        // model-visible messages (one line per message) so a
+                        // binary-level test can assert on the `<acp>` history tags
+                        // and the post-compaction collapse. Never used by the product.
+                        Ok(uh_ai::faux::FauxResponseStep::Factory(std::sync::Arc::new(
+                            |context, _options, _call, _model| {
+                                let mut lines: Vec<String> = Vec::new();
+                                for message in &context.messages {
+                                    let text = match message {
+                                        uh_types::ai::Message::User(user) => user.content.text(),
+                                        uh_types::ai::Message::Assistant(assistant) => assistant
+                                            .content
+                                            .iter()
+                                            .filter_map(|block| match block {
+                                                uh_types::ai::AssistantContentBlock::Text(text) => {
+                                                    Some(text.text.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                        uh_types::ai::Message::ToolResult(result) => result
+                                            .content
+                                            .iter()
+                                            .filter_map(|block| match block {
+                                                uh_types::ai::UserContentBlock::Text(text) => {
+                                                    Some(text.text.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    };
+                                    let role = match message {
+                                        uh_types::ai::Message::User(_) => "user",
+                                        uh_types::ai::Message::Assistant(_) => "assistant",
+                                        uh_types::ai::Message::ToolResult(_) => "toolResult",
+                                    };
+                                    lines.push(format!("{role}:{text}"));
+                                }
+                                Ok(uh_ai::faux::faux_assistant_text_message(
+                                    &lines.join("\n"),
+                                    uh_ai::faux::FauxAssistantMessageOptions::default(),
+                                ))
+                            },
+                        )))
+                    }
+                    serde_json::Value::Object(map)
                         if map.get("systemPrompt").and_then(serde_json::Value::as_bool)
                             == Some(true) =>
                     {
