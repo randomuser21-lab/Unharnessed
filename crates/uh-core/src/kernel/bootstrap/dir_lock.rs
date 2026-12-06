@@ -6,7 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::venv::{
-    BOOTSTRAP_LOCK_NAME, BOOTSTRAP_LOCK_RETRY_MS, BOOTSTRAP_LOCK_STALE_WITHOUT_PID_MS,
+    BOOTSTRAP_LOCK_NAME, BOOTSTRAP_LOCK_RETRY_MAX_MS, BOOTSTRAP_LOCK_RETRY_MS,
+    BOOTSTRAP_LOCK_STALE_WITHOUT_PID_MS,
 };
 
 /// A `link(2)`-published lock file: born with owner content, EEXIST the only
@@ -113,6 +114,10 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
     std::fs::create_dir_all(lock_dir.parent().unwrap_or(Path::new("/")))?;
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(BOOTSTRAP_LOCK_WAIT_TIMEOUT_MS);
+    // Exponential backoff: start tight (10ms) so a lock freed moments ago is
+    // taken quickly, then double up to a 1s cap so a long wait costs ~1800
+    // wakeups instead of 18000, while the overall timeout is unchanged.
+    let mut backoff_ms = BOOTSTRAP_LOCK_RETRY_MS;
     loop {
         match try_acquire_dir_lock(&lock_dir)? {
             DirLockAttempt::Acquired => {
@@ -131,7 +136,8 @@ pub(crate) async fn acquire_bootstrap_lock(venv: &Path) -> anyhow::Result<impl D
                         lock_dir.display()
                     ));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(BOOTSTRAP_LOCK_RETRY_MS)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(BOOTSTRAP_LOCK_RETRY_MAX_MS);
             }
         }
     }
