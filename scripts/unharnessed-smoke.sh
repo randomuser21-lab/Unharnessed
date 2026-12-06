@@ -1,5 +1,5 @@
 #!/bin/sh
-# Unharnessed smoke tests (UNHARNESSED_PLAN.md, "Tests de fumée"): drive the
+# Unharnessed smoke tests (UNHARNESSED_PLAN.md, "smoke tests"): drive the
 # real binary end to end and print each command with its checked outcome.
 #
 # usage: scripts/unharnessed-smoke.sh <out-dir> [model]
@@ -12,7 +12,7 @@
 # results, scripts/unharnessed-smoke-check.py): never the prompt, which
 # names the expected functions, nor the model's prose.
 set -u
-export TMPDIR=${TMPDIR:-/home/lancelot/.cache/uh-tmp}
+export TMPDIR=${TMPDIR:-/tmp}
 OUT=${1:?usage: unharnessed-smoke.sh <out-dir> [model]}
 MODEL=${2:-openai/gpt-5.4}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

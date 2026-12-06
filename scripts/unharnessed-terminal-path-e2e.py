@@ -21,10 +21,11 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
@@ -66,7 +67,7 @@ SCRIPT = {
     "repeatLastResponse": True,
     "modelName": "Faux Model",
 }
-FLAGS = ["--session-dir", None, "--model", "faux-1", "--append-system-prompt", "mx brief"]
+FLAGS = ["--session-dir", None, "--model", "faux-1", "--append-system-prompt", "brief"]
 
 
 class Acp:
@@ -119,7 +120,7 @@ def acp_part():
     log = open(OUT / "acp.out", "w")
     client = Acp(env, work, sessions, log)
     init = client.request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
-                                         "clientInfo": {"name": "mx-path-e2e", "title": "mx path", "version": "0"}})
+                                         "clientInfo": {"name": "path-e2e", "title": "path", "version": "0"}})
     check("acp: the real binary initializes over stdio", init["result"]["protocolVersion"] == 1, init)
     new = client.request("session/new", {"cwd": str(work), "mcpServers": []})
     session = new["result"]["sessionId"]

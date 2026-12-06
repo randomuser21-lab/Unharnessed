@@ -12,7 +12,7 @@ usage:
   scripts/unharnessed-resource-probe.py <out-dir> [interval] -- <command> [args...]
 
 example:
-  TMPDIR=/home/lancelot/.cache/uh-tmp \\
+  TMPDIR=${TMPDIR:-/tmp} \\
     scripts/unharnessed-resource-probe.py /tmp/uh-resource 0.2 -- \\
     target/debug/unharnessed --mode json -p "hello"
 """
