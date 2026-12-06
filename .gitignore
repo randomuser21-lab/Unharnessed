@@ -20,3 +20,6 @@ test-compile-*.log
 # Worker scratch (per-worker OUTBOX/logs) and local harness config
 sandbox/
 .opencode/
+
+# Isolated proptest scratch crate (local dev tool, not committed)
+uh-scratch/
