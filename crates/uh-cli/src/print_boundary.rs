@@ -325,7 +325,6 @@ impl TurnBoundary {
                 uh_core::session_engine::PromptOptions {
                     streaming_behavior: Some(uh_core::session_engine::StreamingBehavior::FollowUp),
                     queue_if_busy: true,
-                    ..Default::default()
                 },
             )
             .await

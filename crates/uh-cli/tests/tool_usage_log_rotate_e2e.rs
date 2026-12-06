@@ -47,7 +47,7 @@ fn tool_usage_log_rotates_past_the_cap() {
     std::fs::create_dir_all(&agent_dir).unwrap();
     let log = agent_dir.join(LOG);
     let rotated = agent_dir.join(ROTATED);
-    std::fs::write(&log, vec![b'x'; CAP as usize + 1]).unwrap();
+    std::fs::write(&log, vec![b'x'; usize::try_from(CAP).unwrap() + 1]).unwrap();
     std::fs::write(&rotated, b"stale generation\n").unwrap();
 
     let (stdout, stderr, code) = run(&agent_dir);
