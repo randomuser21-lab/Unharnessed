@@ -38,7 +38,7 @@
 //! through the headless terminal result (stderr plus the exit code).
 
 use serde_json::{json, Value};
-use uh_core::session_engine::compact_session::{CompactOutcome, CompactRun};
+use uh_core::session_engine::compact_session::{CompactOutcome, CompactRun, CompactSkip};
 use uh_core::session_engine::engine::SessionEngine;
 use uh_core::session_engine::messages::{CompactionOutcomeKind, CompactionOutcomeReason};
 use uh_core::session_engine::provider_retry::is_context_overflow_failure;
