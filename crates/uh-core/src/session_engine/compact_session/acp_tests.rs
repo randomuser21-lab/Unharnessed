@@ -71,6 +71,19 @@ mod tests {
         assert_eq!(blocks[0].summary, "body");
     }
 
+    // BUG4 failure list: a summary that quotes a message ref must NOT split a
+    // block. A ref glued to a token (m00132:) or embedded mid-line ((m00132))
+    // is body, not a header; only a standalone mNNNNN at line start is a header.
+    #[test]
+    fn summary_with_internal_ref_does_not_split() {
+        let content = "m00001-m00002 first\nUser said (m00132): \"do X\"\nm00132: a glued ref line\nstill body";
+        let blocks = parse_compress_content(content);
+        assert_eq!(blocks.len(), 1, "no false split: {blocks:?}");
+        assert_eq!((blocks[0].start, blocks[0].end), (1, 2));
+        assert!(blocks[0].summary.contains("(m00132)"), "{blocks:?}");
+        assert!(blocks[0].summary.contains("m00132: a glued ref line"), "{blocks:?}");
+    }
+
     #[test]
     fn malformed_line_is_body_not_header() {
         let blocks = parse_compress_content("m00001-m00002 x\nnot a ref line\nmore");

@@ -83,16 +83,22 @@ pub(crate) struct PrintRetry {
     pub(crate) max_park: std::time::Duration,
 }
 
-/// Consecutive threshold compactions that failed or skipped at one settled
-/// boundary. Like the overflow arm's one attempt: when a compaction fails
-/// the context stays over the threshold, so re-issuing only re-arms the stop
-/// and retries the same failing compaction forever.
-const MAX_THRESHOLD_COMPACTION_FAILURES: u32 = 1;
-
-/// Backstop for the settled boundary's re-issue loop, including the case
-/// where a compaction "succeeds" but leaves the context still over the
-/// threshold. Generous enough that a long tool chain may compact many times
-/// across its turns; it only stops a cycle that cannot settle.
+/// Backstop for the settled boundary's re-issue loop: the case where a
+/// compaction leaves the context still over the threshold (a success that
+/// barely helps, or a skip that does not move the context at all). Generous
+/// enough that a long tool chain may compact many times across its turns; it
+/// only stops a cycle that cannot settle.
+///
+/// A threshold-arm failure or skip is NOT its own stop. When the loop stopped
+/// mid tool chain the unanswered tool results are ours to answer: TS keeps
+/// `_continueAfterThresholdCompaction` even when the compaction skipped or
+/// failed (the stop was ours), and the ACP boundary re-issues on
+/// `take_threshold_stop()` alone. Halting on a failed/skipped compaction left
+/// the run ending on an unanswered tool call — a benign skip (a too-short
+/// session) used to end the run without ever asking for the final answer.
+/// This counter is the only runaway guard: it bounds a cycle that keeps
+/// stopping without ever settling, not a cycle whose compaction was
+/// unsuccessful.
 const MAX_SETTLED_BOUNDARY_CONTINUES: u32 = 32;
 
 /// The print loop's turn-boundary state: the one-attempt overflow machine
@@ -230,18 +236,27 @@ impl TurnBoundary {
             if !arm_finished {
                 self.threshold_arm(engine, model, api_key.clone()).await?;
             }
-            // The threshold stopped the run mid tool chain: the model
-            // answers the tool results on the compacted context (TS
+            // The threshold stopped the run mid tool chain: the model must
+            // answer the tool results on the compacted context (TS
             // post-compaction `agent.continue()`), and that run settles
-            // through the same checks. A compaction that failed or skipped
-            // left the context over the threshold, so re-issuing would only
-            // re-arm the stop and retry the same failure forever — stop here
-            // once, like the overflow arm's one attempt. The continue count
-            // is a backstop for a compaction that succeeds but stays due.
-            if !engine.session.take_threshold_stop().await
-                || self.threshold_failures >= MAX_THRESHOLD_COMPACTION_FAILURES
-                || continues >= MAX_SETTLED_BOUNDARY_CONTINUES
-            {
+            // through the same checks. The stop is ours, so it is always
+            // continued — whether the compaction ran, skipped or failed (TS
+            // keeps the continue for all three, and the ACP boundary gates on
+            // `take_threshold_stop()` alone). The continue count alone bounds
+            // a cycle that keeps re-stopping without ever settling.
+            if !engine.session.take_threshold_stop().await {
+                return Ok(());
+            }
+            if continues >= MAX_SETTLED_BOUNDARY_CONTINUES {
+                // Only the runaway backstop ends a owed continue, and it says
+                // so: the count of re-issued turns plus how many of those
+                // boundary compactions were unsuccessful.
+                tracing::warn!(
+                    event = "settled_boundary_continue_backstop",
+                    continues,
+                    threshold_failures = self.threshold_failures,
+                    "the settled boundary reached its continue backstop with the threshold stop still owed"
+                );
                 return Ok(());
             }
             continues += 1;

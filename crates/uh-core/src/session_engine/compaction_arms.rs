@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use super::compact_session::nudge::{self, NudgeVoice};
 use super::compact_session::CompactOutcome;
 use super::{
     compaction, compaction_trace, ipython_state, provider_adapter, rebuilt_loop_messages,
@@ -31,6 +32,10 @@ impl AgentSession {
     /// combined input+output ceiling, whichever comes first). Usage
     /// from before the latest compaction never re-triggers.
     pub async fn auto_compaction_due(&self, model: &uh_types::ai::Model) -> bool {
+        // Agent-driven adoption nudge (billion-context style): at this turn
+        // boundary, inject the gentle / emergency nudge into the live loop
+        // context when agent-driven compaction is on (a no-op otherwise).
+        self.maybe_inject_agent_nudge().await;
         // Read the live loop context under its own state lock instead of the
         // `state()` snapshot, which deep-clones the whole transcript (and the
         // tools, prompt and streaming row) for a read-only threshold check.
@@ -112,6 +117,90 @@ impl AgentSession {
             );
         }
         false
+    }
+
+    /// Install the agent-driven compaction runtime (billion-context style): the
+    /// turn boundary reads its window / keep-recent budget and compressible spans
+    /// to build the adoption nudge. `None` (hierarchical path) leaves the nudge
+    /// dormant.
+    pub fn set_acp_runtime(&mut self, runtime: Option<Arc<super::compact_session::acp::AcpRuntime>>) {
+        self.acp = runtime;
+    }
+
+    /// The agent-driven adoption nudge (billion-context style): at a turn
+    /// boundary, when agent-driven compaction is on, decide whether the context
+    /// is due for a gentle efficiency reminder (well before the limit) or an
+    /// emergency alert (at the limit), and — when it fires — inject the rendered
+    /// text as a `display:false` custom message into the live loop context so the
+    /// model sees it and humans do not. Gated to at most once per
+    /// [`nudge::NUDGE_MIN_TURNS`] turns and per growth floor (the emergency voice
+    /// bypasses the turn gate). A no-op on the hierarchical path.
+    pub async fn maybe_inject_agent_nudge(&self) {
+        let Some(runtime) = self.acp.as_ref() else {
+            return;
+        };
+        let (estimate, spans) = {
+            let session = self.session.lock().await;
+            super::compact_session::acp::nudge_inputs(runtime, &session)
+        };
+        let window = runtime.window;
+        let mut state = self.nudge.lock().await;
+        let growth = estimate.saturating_sub(state.last_nudge_tokens);
+        let last_ratio = if window > 0 {
+            state.last_nudge_tokens as f64 / window as f64
+        } else {
+            0.0
+        };
+        // The turn gate: a gentle nudge waits at least NUDGE_MIN_TURNS turns;
+        // the emergency voice is never gated (the limit is here).
+        let decision = match nudge::decide_nudge(estimate, window, growth, last_ratio) {
+            Some(NudgeVoice::Gentle) if state.turns_since_nudge < nudge::NUDGE_MIN_TURNS => None,
+            other => other,
+        };
+        state.turns_since_nudge = state.turns_since_nudge.saturating_add(1);
+        let Some(voice) = decision else {
+            return;
+        };
+        let ranges = spans
+            .iter()
+            .map(|span| {
+                (
+                    format!("m{:05}", span.start),
+                    format!("m{:05}", span.end),
+                    span.msgs,
+                    span.tokens,
+                )
+            })
+            .collect();
+        let breakdown = format!(
+            "Context breakdown: ~{} tokens / window {}{}",
+            estimate,
+            window,
+            if growth > 0 {
+                format!(" (+{} since last nudge)", growth)
+            } else {
+                String::new()
+            }
+        );
+        let text = nudge::render_nudge(voice, &breakdown, ranges, "");
+        state.last_nudge_tokens = estimate;
+        state.turns_since_nudge = 0;
+        drop(state);
+        let custom = uh_types::session::CustomMessage {
+            custom_type: "agent_nudge".to_string(),
+            content: uh_types::ai::UserContent::Text(text),
+            display: false,
+            details: None,
+            timestamp: super::messages::now_millis(),
+            rest: serde_json::Map::default(),
+        };
+        if let Some(loop_message) =
+            super::session_message_to_loop(&SessionAgentMessage::Custom(custom))
+        {
+            self.agent
+                .mutate_messages(|messages| messages.push(loop_message))
+                .await;
+        }
     }
 
     /// Install the loop's after-turn stop (TS `_shouldStopAfterTurn`): a
@@ -396,7 +485,6 @@ impl AgentSession {
             }),
         );
         let settings = self.compaction_settings();
-        let hierarchical = settings.hierarchical;
         let mut outcome = {
             let mut session = self.session.lock().await;
             let summary_delta = self
@@ -413,17 +501,12 @@ impl AgentSession {
                 auxiliary: self.auxiliary_model.as_ref(),
                 summary_delta,
             };
-            if hierarchical {
-                crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
-                    &mut session,
-                    options,
-                    crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
-                )
-                .await?
-            } else {
-                crate::session_engine::compact_session::execute_compaction(&mut session, options)
-                    .await?
-            }
+            crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
+                &mut session,
+                options,
+                crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
+            )
+            .await?
         };
         if matches!(outcome, CompactOutcome::Skipped(_)) {
             compaction_trace::trace("compact.skipped", &serde_json::Value::Null);

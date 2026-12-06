@@ -56,13 +56,6 @@ pub struct CompactionSettings {
     /// before the requested output budget no longer fits.
     pub reserve_tokens: u64,
     pub keep_recent_tokens: u64,
-    /// Hierarchical rolling summarization variant (settings
-    /// `compaction.hierarchical`): when true the automatic threshold arm folds
-    /// the oldest tier into a summary and re-summarizes accumulated summaries
-    /// into higher tiers (T1 raw -> T2 summary-of-summaries -> T3 ultra-condense)
-    /// instead of the default single flat summary. Default false (the default
-    /// single-summary compaction).
-    pub hierarchical: bool,
 }
 
 impl Default for CompactionSettings {
@@ -71,7 +64,6 @@ impl Default for CompactionSettings {
             enabled: true,
             reserve_tokens: DEFAULT_RESERVE_TOKENS,
             keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
-            hierarchical: false,
         }
     }
 }
@@ -745,7 +737,6 @@ mod tests {
             enabled: true,
             reserve_tokens: 127_500,
             keep_recent_tokens: 10,
-            hierarchical: false,
         };
         let messages = vec![
             user_message("f14 auto seed turn", 1),
@@ -765,7 +756,6 @@ mod tests {
             enabled: false,
             reserve_tokens: 127_500,
             keep_recent_tokens: 10,
-            hierarchical: false,
         };
         assert!(!threshold_compaction_due(&messages, 128_000, 0, &disabled));
         assert!(!threshold_compaction_due(&messages, 0, 0, &settings));
@@ -838,7 +828,6 @@ mod tests {
             enabled: true,
             reserve_tokens: 1,
             keep_recent_tokens: 10,
-            hierarchical: false,
         };
         assert_eq!(compaction_threshold(131_072, 32_768, &settings), 94_208);
         // A window that cannot fit the requested output plus headroom
@@ -881,7 +870,6 @@ mod tests {
             enabled: true,
             reserve_tokens: 127_500,
             keep_recent_tokens: 10,
-            hierarchical: false,
         };
         let messages = vec![
             compaction_summary(10),
