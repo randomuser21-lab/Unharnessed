@@ -961,6 +961,12 @@ async fn execute_isolated_batch(
         // chunk (~14 us each). `append_final` re-opens by path afterwards to
         // tighten perms and flush the trailing bytes.
         let stream_file = Arc::new(std::sync::Mutex::new(private_file(&output_path).ok()));
+        // Keep an independent clone of the stream file handle outside the
+        // stream closure: the closure's clone may outlive the cell (held by
+        // the job registry for later progress updates), which would keep the
+        // bg .out fd open until the TempDir drops. The spawned task clears
+        // this clone right after `append_final` so the fd closes promptly.
+        let stream_file_task = Arc::clone(&stream_file);
         let stream = Arc::new(move |update: ToolUpdate| {
             // Startup/progress notes are not cell output: only `ok`
             // updates carry stdout/stderr chunks worth persisting.
@@ -1082,6 +1088,15 @@ async fn execute_isolated_batch(
                         final_text.as_bytes(),
                         &session_used_task,
                     );
+                    // The stream closure's clone of the file handle can be
+                    // kept alive by the job registry after this cell ends;
+                    // drop ours (and the shared `File`) now so the bg .out
+                    // descriptor is released at completion, not at TempDir
+                    // drop. `append_final` already re-tightened by path.
+                    stream_file_task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
                     let full = std::fs::read_to_string(&output_path_for_task)
                         .unwrap_or_else(|_| text.clone());
                     let summary = crate::session_engine::ipython_jobs::truncate_tool_output(
