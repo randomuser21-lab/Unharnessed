@@ -199,7 +199,7 @@ impl Providers {
             _ => return false,
         };
         let _ = tx
-            .send(match reply {
+            .send_response(match reply {
                 Ok(result) => jsonrpc::response(id, &result),
                 Err(details) => super::mcp::invalid_params(id, &details),
             })
@@ -304,7 +304,7 @@ impl Providers {
             let (outcome, ()) = tokio::join!(flow, relay);
             providers.logins.lock().expect("logins lock").running = None;
             let result = providers.settled(outcome).await;
-            let _ = tx.send(jsonrpc::response(&id, &result)).await;
+            let _ = tx.send_response(jsonrpc::response(&id, &result)).await;
         });
         Ok(())
     }

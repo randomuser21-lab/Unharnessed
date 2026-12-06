@@ -40,7 +40,7 @@ pub(super) async fn handle_steer(
         .filter(|entry| entry.session.id == params.session_id)
     else {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 &id,
                 &format!("Unknown ACP session: {}", params.session_id),
             ))
@@ -53,7 +53,7 @@ pub(super) async fn handle_steer(
         || turn != Some(entry.session.producer().active_prompt_turn().await)
     {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 &id,
                 "The turn is over: send it as a prompt.",
             ))
@@ -101,7 +101,7 @@ pub(super) async fn handle_steer(
                 entry.session.steered(user.timestamp);
             }
             entry.session.agent().steer(message);
-            let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;
+            let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
         }
         Err(error) => {
             let _ = tx.send(refused(format!("{error:#}"))).await;
