@@ -238,7 +238,7 @@ pub fn build_promotion_request(from: Tier, to: Tier, summaries: &[String]) -> Ve
 fn tag_tier(entry: &mut CompactionEntry, tier: Tier) {
     let details = entry
         .details
-        .get_or_insert_with(|| serde_json::Value::Object(Default::default()));
+        .get_or_insert_with(|| serde_json::Value::Object(serde_json::Map::default()));
     if let Some(object) = details.as_object_mut() {
         object.insert(
             "hierarchicalTier".to_string(),

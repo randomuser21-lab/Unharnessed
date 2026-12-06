@@ -73,7 +73,6 @@ impl HeadlessPrimary {
 
 fn stop_reason_name(reason: uh_types::ai::StopReason) -> &'static str {
     match reason {
-        uh_types::ai::StopReason::Error => "error",
         uh_types::ai::StopReason::Aborted => "aborted",
         _ => "error",
     }

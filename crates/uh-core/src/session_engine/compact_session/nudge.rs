@@ -3,7 +3,7 @@
 //! adopt agent-driven (range-based) compaction on its own.
 //!
 //! Agent-driven compaction + nudge adapted from billion-context
-//! (https://github.com/ranxianglei/billion-context, MIT).
+//! (<https://github.com/ranxianglei/billion-context>, MIT).
 //!
 //! The nudge is pure text: [`decide_nudge`] turns the live context estimate /
 //! window / growth since the last nudge into an optional [`NudgeVoice`], and
@@ -125,6 +125,7 @@ fn format_k(n: u64) -> String {
 /// are the `(startRef, endRef, msgs, tokens)` spans the `acp_status` logic
 /// found (oldest first); `block_map` is the active-block line (may be empty).
 #[must_use]
+#[allow(clippy::needless_pass_by_value)]
 pub fn render_nudge(
     voice: NudgeVoice,
     breakdown: &str,

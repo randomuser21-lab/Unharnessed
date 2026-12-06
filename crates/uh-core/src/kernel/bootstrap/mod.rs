@@ -82,12 +82,13 @@ pub struct EnsureKernelPythonOptions {
 
 impl EnsureKernelPythonOptions {
     pub(crate) fn report(&self, message: &str) {
-        match &self.on_progress {
-            Some(handler) => handler(message),
+        if let Some(handler) = &self.on_progress {
+            handler(message);
+        } else {
             // No handler (a library embedder, the TUI): log it. Writing to
             // the process stderr here would corrupt a TUI frame or a
             // structured stdout stream.
-            None => tracing::info!(target: "kernel::bootstrap", "{message}"),
+            tracing::info!(target: "kernel::bootstrap", "{message}");
         }
     }
 }

@@ -42,7 +42,7 @@ use crate::mcp::catalog::fetch::MCP_SERVICE_CATALOG_URL;
 /// live with the fetch layer.
 pub const PLUGINS_CACHE_FILE: &str = "mcp-service-catalog.v2.json";
 
-/// The snapshot envelope the fetch lane writes atomically (`super::catalog
+/// The snapshot envelope the fetch lane writes atomically (`super::catalog`
 /// `SnapshotFile`, the TS `CatalogCache` disk `Snapshot<T>`): `url`,
 /// `scope`, `fetchedAt`, and the catalog document as `payload`. Keys the
 /// reader does not need (the refresh `etag`) are tolerated, like the TS

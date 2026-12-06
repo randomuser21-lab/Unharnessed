@@ -182,6 +182,7 @@ fn windows_git_bash_search_paths() -> Vec<String> {
 /// POSIX uses `/bin/bash` else `/bin/sh`. `None` when no shell resolves
 /// (kernel startup must not fail; `bash()` raises its teaching error).
 #[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
 fn resolve_kernel_bash_shell(custom_shell_path: Option<&str>) -> Option<String> {
     if let Some(explicit) = custom_shell_path.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(explicit.to_string());

@@ -1,6 +1,7 @@
 //! diagnostic: how does a busy time.sleep cell respond to interrupt, and how
 //! long does the next execute wait?
 #![allow(clippy::large_futures)]
+#![allow(clippy::many_single_char_names)]
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;

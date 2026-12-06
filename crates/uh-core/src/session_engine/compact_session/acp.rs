@@ -12,7 +12,7 @@
 //! prefix-cache friendly (tags are stable per request).
 //!
 //! Agent-driven compaction + nudge adapted from billion-context
-//! (https://github.com/ranxianglei/billion-context, MIT).
+//! (<https://github.com/ranxianglei/billion-context>, MIT).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,6 +23,7 @@ use uh_types::session::AgentMessage as SessionAgentMessage;
 use super::super::compaction::{compaction_threshold, estimate_context_tokens, CompactionSettings};
 use super::context_store::ContextSideStore;
 use crate::session::manager::SessionManager;
+use std::fmt::Write as _;
 
 /// Build one addressable-message tag: `<acp tokens=".." type="..">mNNNNN</acp>`.
 /// `index` is 1-based (m00001 is the first message); `tokens` is the
@@ -112,6 +113,7 @@ pub fn parse_compress_content(content: &str) -> Vec<CompressBlock> {
     blocks
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn finish_block(start: usize, end: usize, topic: Option<String>, body: Vec<&str>) -> CompressBlock {
     CompressBlock {
         start,
@@ -192,14 +194,14 @@ fn message_text(message: &SessionAgentMessage) -> String {
         SessionAgentMessage::Assistant(assistant) => assistant
             .content
             .iter()
-            .filter_map(|block| match block {
-                AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                AssistantContentBlock::Thinking(thinking) => Some(thinking.thinking.clone()),
-                AssistantContentBlock::ToolCall(call) => Some(format!(
+            .map(|block| match block {
+                AssistantContentBlock::Text(text) => text.text.clone(),
+                AssistantContentBlock::Thinking(thinking) => thinking.thinking.clone(),
+                AssistantContentBlock::ToolCall(call) => format!(
                     "{}({})",
                     call.name,
                     serde_json::to_string(&call.arguments).unwrap_or_default()
-                )),
+                ),
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -328,10 +330,7 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
     for &(start, end) in &ordered {
         if start != next || end < start {
             anyhow::bail!(
-                "compress: ranges must cover the full prefix 1..={last_end} with no gaps or overlaps (got m{:05}-m{:05}, expected m{:05} next)",
-                start,
-                end,
-                next
+                "compress: ranges must cover the full prefix 1..={last_end} with no gaps or overlaps (got m{start:05}-m{end:05}, expected m{next:05} next)",
             );
         }
         next = end + 1;
@@ -455,7 +454,6 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
         enabled: true,
         reserve_tokens: super::super::compaction::DEFAULT_RESERVE_TOKENS,
         keep_recent_tokens: rt.keep_recent,
-        ..Default::default()
     };
     let threshold = compaction_threshold(rt.window, 0, &settings);
     let range = match compressible_spans(rt, session).first() {
@@ -634,10 +632,7 @@ pub fn acp_search(rt: &AcpRuntime, query: &str, limit: Option<usize>) -> String 
         shown.len()
     );
     for hit in shown {
-        out.push_str(&format!(
-            "\n- {} ({} chars): {}",
-            hit.key, hit.chars, hit.snippet
-        ));
+        let _ = write!(out, "\n- {} ({} chars): {}", hit.key, hit.chars, hit.snippet);
     }
     out
 }
@@ -652,6 +647,7 @@ pub fn acp_search(rt: &AcpRuntime, query: &str, limit: Option<usize>) -> String 
 /// # Errors
 ///
 /// Returns an error when the store read fails or the `toFile` write fails.
+#[allow(clippy::unused_async)]
 pub async fn acp_decompress(
     rt: &AcpRuntime,
     block_id: &str,

@@ -17,6 +17,7 @@
 //! `ContextSideStore` methods here. The logic is host-side and disk-backed so a
 //! fresh handler call (a new cell, a restored kernel) reads the same store.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::session::manager::SessionManager;
@@ -82,7 +83,7 @@ impl ContextSideStore {
         let digest = sha2::Sha256::digest(key.as_bytes());
         let mut name = String::with_capacity(digest.len() * 2);
         for byte in digest {
-            name.push_str(&format!("{byte:02x}"));
+            let _ = write!(name, "{byte:02x}");
         }
         self.dir.join(format!("{name}.json"))
     }

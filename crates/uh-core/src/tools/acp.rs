@@ -5,7 +5,7 @@
 //! by the session engine's `AcpToolDefinitionBridge` over an `AcpRuntime`.
 //!
 //! Agent-driven compaction + nudge adapted from billion-context
-//! (https://github.com/ranxianglei/billion-context, MIT).
+//! (<https://github.com/ranxianglei/billion-context>, MIT).
 
 use std::sync::Arc;
 

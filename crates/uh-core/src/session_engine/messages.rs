@@ -358,7 +358,7 @@ fn tool_call_path(call: &uh_types::ai::ToolCall) -> String {
 /// Whether `message` survives the LLM-boundary conversion as model context.
 /// This is the SINGLE source of truth for the drop rules: `convert_to_llm`
 /// applies them, and the agent-driven compaction's addressable index space
-/// mirrors them so the `mNNNNN` tags annotate() assigns stay aligned with the
+/// mirrors them so the `mNNNNN` tags `annotate()` assigns stay aligned with the
 /// entries `acp_compress` slices (see `compact_session::acp::addressable`).
 #[must_use]
 pub fn is_context_message(message: &AgentMessage) -> bool {

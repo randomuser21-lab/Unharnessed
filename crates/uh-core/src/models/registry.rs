@@ -240,6 +240,7 @@ impl ModelRegistry {
     }
 
     /// Reload local state and re-resolve the available models.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
         self.refresh();
         self.load_models();
