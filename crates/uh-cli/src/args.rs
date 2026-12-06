@@ -414,7 +414,7 @@ pub fn parse_args(args: &[String]) -> Args {
     finish(result)
 }
 
-fn finish(mut result: Args) -> Args {
+fn finish(result: Args) -> Args {
     tracing::debug!(
         target: "harness.cli",
         event = "cli_args",

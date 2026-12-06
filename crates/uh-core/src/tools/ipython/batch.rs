@@ -157,7 +157,7 @@ pub(super) async fn execute_background_cell(
     let temp = Arc::clone(&temp);
     let semaphore = Arc::clone(&options.jobs.semaphore);
     let on_update = on_update.clone();
-    let output_path_for_task = output_path.clone();
+    let output_path_for_task = output_path;
     let code = code.to_string();
     let task = tokio::spawn(async move {
         let Ok(permit) = semaphore.acquire_owned().await else {

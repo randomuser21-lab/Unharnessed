@@ -48,13 +48,12 @@ pub(super) async fn run_prompt_turn(
     // sends it again, changed.
     let rewind_to = match &start {
         // A side question (`/btw`) is not a rewind point: it leaves no turn.
-        TurnStart::Prompt { side: true, .. } => None,
+        TurnStart::Prompt { side: true, .. } | TurnStart::Wake(_) => None,
         TurnStart::Prompt { .. } => {
             let persistence = mode.engine.session.shared_persistence();
             let session = persistence.lock().await;
             session.get_leaf_id().map(str::to_string)
         }
-        TurnStart::Wake(_) => None,
     };
     // What started the turn comes first in it: a client tells its own
     // prompt from a wake by it.

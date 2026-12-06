@@ -91,6 +91,7 @@ pub(crate) struct Waiting {
 
 /// What the user set on the screen.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Ui {
     /// The messages written while the agent works, in the order they go,
     /// and how they show.

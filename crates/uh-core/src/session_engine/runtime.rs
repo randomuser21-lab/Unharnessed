@@ -48,7 +48,7 @@ impl SessionRuntime {
     /// Register the host handlers onto a handler map.
     pub fn register_host_handlers(
         &self,
-        session: Arc<Mutex<SessionManager>>,
+        session: &Arc<Mutex<SessionManager>>,
         handlers: &mut HostRequestHandlers,
     ) {
         // The todo bridge shares one driver and one session lock, so a

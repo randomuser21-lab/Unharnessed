@@ -31,8 +31,8 @@ fn plan_path(id: &str, file: &str) -> Option<PathBuf> {
 /// The current plan, read back from the session's `plan.md` mirror; `None`
 /// when nothing is saved yet, the file is absent, or it does not parse.
 #[must_use]
-pub(crate) fn read(saved: &Option<(String, String)>) -> Option<TodoState> {
-    let (id, file) = saved.as_ref()?;
+pub(crate) fn read(saved: Option<&(String, String)>) -> Option<TodoState> {
+    let (id, file) = saved?;
     let text = std::fs::read_to_string(plan_path(id, file)?).ok()?;
     parse_plan_md(&text)
 }

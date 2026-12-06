@@ -284,7 +284,7 @@ pub fn register_bg_handlers(
                         let handle = handle()?;
                         let mut outcomes = jobs
                             .wait_for(
-                                &[handle.clone()],
+                                std::slice::from_ref(&handle),
                                 None,
                                 Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                             )

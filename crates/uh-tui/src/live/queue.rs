@@ -11,7 +11,7 @@ impl Session {
         // without adding it to the session.
         let raw = self.desk.ui.draft.text().trim().to_string();
         if let Some(question) = side_question(&raw) {
-            return self.ask_side(question);
+            return self.ask_side(&question);
         }
         // A normal message replaces any side question on screen.
         self.chat.dismiss_side();
@@ -170,7 +170,7 @@ impl Session {
     /// Send a side question (`/btw`): the agent answers it off to the side,
     /// leaving the session untouched. The answer shows as a transient follow-up;
     /// Esc returns. Answers whether the session goes on.
-    fn ask_side(&mut self, question: String) -> bool {
+    fn ask_side(&mut self, question: &str) -> bool {
         self.desk.ui.draft.take();
         if question.is_empty() {
             let ui = &mut self.desk.ui;
@@ -189,7 +189,7 @@ impl Session {
             return true;
         };
         self.chat.dismiss_side();
-        self.side(&session, &question);
+        self.side(&session, question);
         true
     }
 }
