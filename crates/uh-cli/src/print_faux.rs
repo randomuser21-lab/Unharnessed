@@ -82,6 +82,17 @@ pub(crate) async fn build_faux_engine_with(
         .get("reasoning")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    // The `repeatLastResponse` script key (shared with the daemon worker
+    // seam): once the queued responses run out, the provider re-serves the
+    // last response on every further call instead of erroring with "No more
+    // faux responses queued". Opt-in for harnesses whose flow keeps calling
+    // the model past the script's depth (an active goal's continuation churn,
+    // or a summarizer arm that would otherwise starve the turn responses);
+    // the default stays the finite response budget.
+    let repeat_last_response = script
+        .get("repeatLastResponse")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     // The script pins the context window (the harness contract):
     // threshold/overflow verifiers size it to the probe they run.
     let context_window = script
@@ -123,6 +134,7 @@ pub(crate) async fn build_faux_engine_with(
             ..Default::default()
         });
     registration.set_responses(response_steps);
+    registration.set_repeat_last_response(repeat_last_response);
     let model = registration.get_model();
     let agent_model = uh_agent::types::Model::from(model.clone());
     let provider_target: ProviderTargetSlot =
