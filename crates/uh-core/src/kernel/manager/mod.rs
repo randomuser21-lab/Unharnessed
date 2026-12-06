@@ -397,6 +397,9 @@ pub(crate) struct Inner {
     resolved_python: Mutex<Option<std::path::PathBuf>>,
     guarded: Mutex<Guarded>,
     child: Mutex<Option<ChildHandle>>,
+    /// Signalled (permit-storing) whenever a child is wired, so a dispose that
+    /// races startup can await the child becoming visible instead of polling.
+    child_visible: Notify,
     busy_notify: Notify,
     /// Serializes `execute()` calls — the runtime runs one request at a time.
     execution_queue: tokio::sync::Mutex<()>,
@@ -524,6 +527,7 @@ impl ReplKernelManager {
                 ready_tx: None,
             }),
             child: Mutex::new(None),
+            child_visible: Notify::new(),
             busy_notify: Notify::new(),
             execution_queue: tokio::sync::Mutex::new(()),
             start_memo: Mutex::new(None),
@@ -561,6 +565,19 @@ impl ReplKernelManager {
     #[must_use]
     pub fn process_id(&self) -> Option<i32> {
         lock(&self.inner.child).as_ref().map(|c| c.pid)
+    }
+
+    /// Resolve once the spawned child is wired and visible via [`process_id`].
+    /// Event-driven (a permit-storing `Notify` signalled in `wire_child`), so a
+    /// dispose racing startup waits without polling; a stale permit only costs
+    /// one extra re-check of `process_id`.
+    pub(crate) async fn wait_for_child(&self) {
+        loop {
+            if self.process_id().is_some() {
+                return;
+            }
+            self.inner.child_visible.notified().await;
+        }
     }
 
     #[must_use]
