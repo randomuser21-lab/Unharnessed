@@ -108,7 +108,8 @@ impl Chat {
         {
             let failed = meta.get("outcome").and_then(Value::as_str) == Some("error");
             let state = if failed {
-                TurnState::Failed("The turn failed.".to_string())
+                let error = meta.get("error").and_then(Value::as_str);
+                TurnState::Failed(clean(error.unwrap_or("The turn failed.")))
             } else {
                 TurnState::Done
             };

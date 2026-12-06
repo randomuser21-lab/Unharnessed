@@ -108,6 +108,13 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         hits.retain(|hit| hit.y < covered);
         spots.extend(picks);
     }
+    // The read-only plan panel, over the conversation's last rows.
+    if ui.todo {
+        let state = crate::todo::read(&chat.saved).unwrap_or_default();
+        if let Some(covered) = crate::todo::draw(canvas, &state, area) {
+            hits.retain(|hit| hit.y < covered);
+        }
+    }
     let area = (MARGIN, composer, column, box_rows);
     let (stop, links) = self::composer(
         canvas,

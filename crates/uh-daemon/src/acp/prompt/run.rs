@@ -269,17 +269,19 @@ pub(super) async fn run_prompt_turn(
                     // Command execution could not start (no resolved model):
                     // an admission-style error boundary, never an invented
                     // terminal-quiescence update.
+                    let failure = format!("{error:#}");
                     let _ = session::publish_response_boundary(
                         &session,
                         turn_id,
                         false,
                         UnharnessedOutcome::Error,
+                        Some(&failure),
                     )
                     .await;
                     session.producer().finish_prompt(turn_id).await;
                     if let Some(id) = &id {
                         let _ = tx
-                            .send_response(internal_error(id, &format!("{error:#}")))
+                            .send_response(internal_error(id, &failure))
                             .await;
                     }
                     clear_prompt_slot(&state, &session, &session_id, generation).await;
@@ -307,17 +309,19 @@ pub(super) async fn run_prompt_turn(
         Err(error) => {
             // Failed prompt admission gets one correlated error boundary; it
             // never gets an invented terminal-quiescence update.
+            let failure = format!("{error:#}");
             let _ = session::publish_response_boundary(
                 &session,
                 turn_id,
                 false,
                 UnharnessedOutcome::Error,
+                Some(&failure),
             )
             .await;
             session.producer().finish_prompt(turn_id).await;
             if let Some(id) = &id {
                 let _ = tx
-                    .send_response(internal_error(id, &format!("{error:#}")))
+                    .send_response(internal_error(id, &failure))
                     .await;
             }
             clear_prompt_slot(&state, &session, &session_id, generation).await;

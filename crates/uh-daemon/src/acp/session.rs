@@ -708,10 +708,12 @@ pub async fn publish_response_boundary(
     turn_id: u64,
     expected: bool,
     outcome: UnharnessedOutcome,
+    error: Option<&str>,
 ) -> anyhow::Result<()> {
     let boundary = AcpSessionUpdate::SessionInfoUpdate {
         meta: super::meta::unharnessed_meta(&UnharnessedSessionMeta {
             terminal_quiescence_expected: Some(expected),
+            error: error.map(str::to_string),
             ..Default::default()
         }),
     };

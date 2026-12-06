@@ -2720,6 +2720,7 @@ dependencies = [
  "ratatui",
  "serde_json",
  "tracing",
+ "uh-core",
  "unicode-segmentation",
  "unicode-width",
  "url",

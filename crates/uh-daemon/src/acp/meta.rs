@@ -68,6 +68,10 @@ pub struct UnharnessedSessionMeta {
     pub phase: Option<UnharnessedEventPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<UnharnessedOutcome>,
+    /// The failure text of an error outcome, so a client that only sees the
+    /// boundary (an agent-started turn with no request to error) can show why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_quiescence_expected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -123,7 +123,7 @@ pub(super) async fn settle_turn(
     };
     // The response boundary precedes the correlated response; the completion
     // event and terminal quiescence envelope follow it in publication order.
-    if session::publish_response_boundary(session, turn_id, true, outcome)
+    if session::publish_response_boundary(session, turn_id, true, outcome, turn_failure.as_deref())
         .await
         .is_err()
     {

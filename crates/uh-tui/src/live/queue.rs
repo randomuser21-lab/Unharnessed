@@ -11,7 +11,7 @@ impl Session {
     pub(super) fn submit(&mut self, now: bool) -> bool {
         let own = matches!(
             self.desk.ui.draft.text().trim(),
-            "/quit" | "/exit" | "/login" | "/new" | "/resume" | "/history" | "/model" | "/effort"
+            "/quit" | "/exit" | "/login" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
         );
         // Without an agent there is no one to send a message to: it stays written.
         if self.stage == Stage::Over && !own {
@@ -26,6 +26,7 @@ impl Session {
             "/resume" | "/history" => self.history(),
             "/model" => self.models(),
             "/effort" => self.effort(),
+            "/todo" => self.toggle_todo(),
             _ => {}
         }
         if own {

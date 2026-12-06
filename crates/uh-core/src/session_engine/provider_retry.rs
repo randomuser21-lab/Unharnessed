@@ -36,15 +36,24 @@ pub struct ProviderRetryPolicy {
 pub const UNBOUNDED_BACKOFF_MS: u64 = u64::MAX;
 
 /// Default policy (TS `DEFAULT_PROVIDER_RETRY_POLICY`; also the settings
-/// defaults: `retry.enabled` true, `maxRetries` 3, `baseDelayMs` 2000,
+/// defaults: `retry.enabled` true, `maxRetries` 4, `baseDelayMs` 15000,
 /// `provider.maxRetryDelayMs` 60000).
+///
+/// The schedule is 15s, 15s, 30s, 30s and then the turn gives up: a rate
+/// limit that answers `429 retry in 15s` must not be re-hit after the old
+/// 1-2s backoff, and three tries were not enough to outlast it. The ladder
+/// is `base_delay_ms` (15000) for the first two attempts, then
+/// `max_delay_ms` (30000) for the last two, because `exponential_delay`
+/// doubles and caps. `max_total_retry_ms` is the budget for those waits
+/// (15+15+30+30 = 90s) plus a server-requested `Retry-After`, which is a
+/// floor on top of the schedule.
 pub const DEFAULT_PROVIDER_RETRY_POLICY: ProviderRetryPolicy = ProviderRetryPolicy {
     enabled: true,
-    max_retries: 3,
-    base_delay_ms: 2000,
+    max_retries: 4,
+    base_delay_ms: 15000,
     max_retry_delay_ms: 60000,
-    max_delay_ms: 20000,
-    max_total_retry_ms: 60000,
+    max_delay_ms: 30000,
+    max_total_retry_ms: 120000,
 };
 
 /// Resolution of one retry-delay decision.

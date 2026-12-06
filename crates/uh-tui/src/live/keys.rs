@@ -31,6 +31,11 @@ impl Session {
 
     /// A key for the message box and the conversation.
     pub(super) fn box_key(&mut self, key: KeyEvent) -> bool {
+        // Esc closes the plan panel before anything else it might do.
+        if key.code == KeyCode::Esc && self.desk.ui.todo {
+            self.desk.ui.todo = false;
+            return true;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let plain = !key
             .modifiers
@@ -78,6 +83,7 @@ impl Session {
             KeyCode::Char('r') if ctrl => self.history(),
             KeyCode::Char('p') if ctrl => self.models(),
             KeyCode::Char('t') if ctrl => self.effort(),
+            KeyCode::Char('y') if ctrl => self.toggle_todo(),
             _ => {
                 self.desk.write(key);
             }

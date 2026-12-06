@@ -44,4 +44,5 @@ mod settings;
 mod slash;
 mod text;
 mod theme;
+mod todo;
 mod view;
