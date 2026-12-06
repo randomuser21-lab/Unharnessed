@@ -21,7 +21,7 @@ pub struct AcpChild {
     next_id: u64,
     /// Held (never read) so the child's cwd directory outlives the process:
     /// dropping the tempdir deletes it and the child's `current_dir` fails.
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     spawn_stderr: Option<std::process::ChildStderr>,
 }
 
@@ -52,14 +52,14 @@ impl AcpChild {
             stdin,
             lines,
             next_id: 0,
-            _home: home,
+            home,
             spawn_stderr: Some(stderr),
         }
     }
 
     /// The tempdir the child runs in (its HOME and cwd).
     pub fn home(&self) -> &tempfile::TempDir {
-        &self._home
+        &self.home
     }
 
     /// Spawn against a fresh HOME (the agent dir is the HOME default: the
@@ -134,7 +134,7 @@ impl AcpChild {
             stdin,
             lines,
             next_id: 0,
-            _home: home,
+            home,
             spawn_stderr: None,
         }
     }

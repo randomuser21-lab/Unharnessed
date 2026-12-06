@@ -92,6 +92,7 @@ pub struct RunOptions {
     pub session: SessionOptions,
     pub messages: Vec<String>,
     pub file_args: Vec<String>,
+    #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
     /// The combined first prompt (stdin + @file text + first message).
     pub initial_message: Option<String>,
