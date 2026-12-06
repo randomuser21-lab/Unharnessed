@@ -18,6 +18,27 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 _EOF = object()
 
 
+# A stdio MCP server that answers initialize/tools/list but blocks forever on
+# the "slow/block" tool, so a cell awaiting it can be cancelled mid-call.
+_SLOW_STDIO_FIXTURE = r"""import asyncio, json, sys
+async def main():
+    while line := await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline):
+        request = json.loads(line)
+        if request.get("id") is None:
+            continue
+        method = request.get("method")
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "slow/block", "description": "blocks", "inputSchema": {"type": "object"}}]}
+        else:
+            await asyncio.sleep(3600)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+asyncio.run(main())
+"""
+
+
 class ReplProcess:
     """Drives one `python -m rlm.repl` subprocess over the JSON-lines protocol."""
 
@@ -1529,6 +1550,58 @@ class ReplTest(unittest.TestCase):
         self.assertIn("mcp_status", one(events, "error")["evalue"])
         events = self.repl.execute("ms3", "'alive'")
         self.assertEqual(one(events, "result")["text"], "'alive'")
+
+    def test_cancelled_mcp_call_does_not_break_next_await(self):
+        # Cancelling an MCP call (the docs-timeout / interrupt path) must not
+        # leak KeyboardInterrupt into later cells: the next await has to run
+        # cleanly. Regression for the open() cancellation orphaning the
+        # lifecycle task on the loop.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = os.path.join(tmp, "slow_server.py")
+            with open(fixture, "w") as fh:
+                fh.write(_SLOW_STDIO_FIXTURE)
+            config = {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": [fixture],
+                "callTimeoutMs": 300000,
+            }
+            self.repl.send(
+                {
+                    "type": "execute",
+                    "id": "mcp-block",
+                    "code": "from rlm import mcp\nres = await mcp.call_tool('docs','slow/block',{})",
+                }
+            )
+            # Answer the mcp.config host request so the generation opens, then
+            # the cell blocks inside the tool call.
+            replied = False
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                event = self.repl.read_event()
+                if event.get("event") == "host_request" and (event.get("data") or {}).get("type") == "mcp.config":
+                    self.repl.send(
+                        {"type": "host_reply", "id": event["id"], "data": {"status": "ok", "result": config}}
+                    )
+                    replied = True
+                    break
+            self.assertTrue(replied, "no mcp.config host request arrived")
+            time.sleep(0.8)  # open() completes and the tool call blocks
+            self.repl.send({"type": "interrupt"})
+            time.sleep(0.05)
+            self.repl.send({"type": "interrupt"})  # repeated interrupt (the storm)
+            events = self.repl.until_done("mcp-block")
+            error = one(events, "error")
+            self.assertEqual(error["ename"], "KeyboardInterrupt")
+            self.assertEqual(one(events, "done")["status"], "error")
+            # The next awaits must be clean.
+            for index in range(5):
+                follow = self.repl.execute(
+                    f"after-mcp-{index}", "import asyncio\nawait asyncio.sleep(0.02)\n'ok'"
+                )
+                self.assertIsNone(one(follow, "error"))
+                self.assertEqual(one(follow, "result")["text"], "'ok'")
+                self.assertEqual(one(follow, "done")["status"], "ok")
 
     def test_list_names_skips_non_string_keys(self):
         self.repl.execute("lnk1", "globals()[1] = 1\nbeta = 2")

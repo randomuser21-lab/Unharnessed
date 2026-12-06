@@ -197,19 +197,33 @@ class _Generation:
         if self._lifecycle is not None:
             raise RuntimeError("MCP generation has already started")
         ready = asyncio.get_running_loop().create_future()
-        self._lifecycle = asyncio.create_task(self._run_lifecycle(ready))
+        lifecycle = self._lifecycle = asyncio.create_task(self._run_lifecycle(ready))
         try:
             await asyncio.shield(ready)
-        except BaseException:
+        except BaseException as exc:
             if ready.done():
                 self._close_requested.set()
             else:
-                self._lifecycle.cancel()
-            try:
-                await asyncio.shield(self._lifecycle)
-            except BaseException:
-                pass
-            raise
+                lifecycle.cancel()
+            # Reap the lifecycle before propagating, across *repeated*
+            # cancellation. A single `await asyncio.shield(lifecycle)` is not
+            # enough: a second interrupt (the KeyboardInterrupt storm) lands
+            # during this cleanup, is swallowed below, and the bare `raise`
+            # would leave the lifecycle task orphaned — still running its
+            # `finally` (anyio `aclose`, a blocking `_stderr.close()` join) on
+            # the only loop thread and contaminating every later cell. The
+            # lifecycle is bounded by its startup/shutdown deadlines, so this
+            # wait always terminates.
+            while not lifecycle.done():
+                try:
+                    await asyncio.shield(lifecycle)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if lifecycle.done() and not lifecycle.cancelled():
+                lifecycle.exception()  # mark retrieved; never "never retrieved"
+            raise exc
 
     async def _run_lifecycle(self, ready: asyncio.Future[None]) -> None:
         startup_failure: Exception | None = None
