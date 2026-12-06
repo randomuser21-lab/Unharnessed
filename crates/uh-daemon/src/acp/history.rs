@@ -527,6 +527,8 @@ async fn delete(
         let path = saved_file(&session_dir, &session_id)?;
         let _lease = hold(&path, &agent_dir)?;
         std::fs::remove_file(&path).map_err(|error| format!("It was not deleted: {error}"))?;
+        // The window-cache sidecar beside it, or it would be orphaned.
+        let _ = std::fs::remove_file(path.with_extension("window-cache.json"));
         // The kernel's saved state, beside the sessions folder.
         if let Some(root) = session_dir.parent() {
             let artifacts = root.join("session-artifacts").join(&session_id);
