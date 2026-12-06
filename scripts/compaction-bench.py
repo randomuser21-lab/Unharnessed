@@ -23,7 +23,7 @@ failure-mode families plus comparison:
   F2  final-answer non-empty + (with `--grader`) an expected-substring check
       against the suite prompt's `expect` value (the REAL correctness signal)
   F3  (agent-driven runs) count of search_context / decompress / acp_status
-      tool calls
+      tool calls (assistant `toolCall` blocks seen on `message_end` only)
   +   cost (sum usage.cost.total), latency p50/p90/wall, exit code
 
 Outputs: one JSON per binary AND a markdown comparison table across binaries
@@ -54,6 +54,8 @@ real HOME models.json (real provider auth is preserved).
 import argparse
 import json
 import os
+import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -278,6 +280,56 @@ def build_real_models_json(real_home, override_path):
     return _bake_model_overrides(merged)
 
 
+def expect_matches(expect, text):
+    """Word-boundary / integer compare of `expect` against `text`.
+
+    A bare `expect in text` substring test yields false positives (e.g. the
+    expected integer 129 matches inside 1129, or a short word inside a longer
+    one). When `expect` is an integer we compare numerically against the integer
+    tokens in `text`; otherwise we require non-word boundaries on both sides so
+    the expected value stands on its own.
+    """
+    if not isinstance(expect, str) or not expect:
+        return False
+    if expect.strip().lstrip("-").isdigit():
+        want = int(expect.strip())
+        return any(tok == want for tok in _int_tokens(text))
+    pattern = r"(?<!\w)" + re.escape(expect) + r"(?!\w)"
+    return re.search(pattern, text) is not None
+
+
+def _int_tokens(text):
+    """Yield every standalone integer token (optional leading -) in `text`.
+
+    A token must not be glued to surrounding word characters, so `129` is not
+    read out of `x129y` or `1129`.
+    """
+    for m in re.finditer(r"(?<!\w)-?\d+(?!\w)", text):
+        yield int(m.group(0))
+
+
+def copy_real_auth(real_home, home):
+    """Copy the real `~/.unharnessed/auth.json` into an isolated `home`.
+
+    With `--real` plus `--settings`, the run uses a fresh temp HOME so the
+    variant settings never leak into the caller's real HOME. That temp HOME has
+    no `auth.json`, so the real provider auth would be lost and the run would
+    fail to authenticate. Copy the real auth file across (no-op when it does
+    not exist). The faux path never calls this, so it is unchanged.
+    """
+    if not real_home or not home or os.path.abspath(real_home) == os.path.abspath(home):
+        return None
+    src_auth = os.path.join(real_home, ".unharnessed", "auth.json")
+    if not os.path.exists(src_auth):
+        return None
+    dst_dir = os.path.join(home, ".unharnessed")
+    os.makedirs(dst_dir, exist_ok=True)
+    dst_auth = os.path.join(dst_dir, "auth.json")
+    with open(src_auth, "rb") as fsrc, open(dst_auth, "wb") as fdst:
+        fdst.write(fsrc.read())
+    return dst_auth
+
+
 def run_once(binary, home, prompt, agent_driven, real_mode=False,
              model=None, grader=False, pad_tokens=REAL_PAD_TOKENS,
              real_home=None, models_json=None, context_window=CONTEXT_WINDOW):
@@ -303,6 +355,21 @@ def run_once(binary, home, prompt, agent_driven, real_mode=False,
         with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as fh:
             json.dump(merged_models, fh, indent=2, sort_keys=True)
             fh.write("\n")
+        # The runtime resolves settings.json + auth.json from the AGENT dir
+        # (uh-cli config::get_agent_dir: UNHARNESSED_CODING_AGENT_DIR wins over
+        # HOME/.unharnessed), so carrying `--settings` only to HOME makes it a
+        # no-op and drops a provider whose credentials live in
+        # ~/.unharnessed/auth.json. Mirror the bench-built settings into the
+        # agent dir and carry the real auth.json across.
+        src_settings = os.path.join(home, ".unharnessed", "settings.json")
+        if home != real_home and os.path.exists(src_settings):
+            # `home != real_home` is exactly the `--settings` case: the bench
+            # built a fresh HOME for the variant. Without `--settings` the run
+            # keeps the built-in compaction defaults, as before.
+            shutil.copyfile(src_settings, os.path.join(agent_dir, "settings.json"))
+        src_auth = os.path.join(real_home, ".unharnessed", "auth.json")
+        if os.path.exists(src_auth):
+            shutil.copyfile(src_auth, os.path.join(agent_dir, "auth.json"))
         # Report the lied window actually in effect for the selected model.
         for _p in (merged_models.get("providers") or {}).values():
             for _m in (_p.get("models") or []):
@@ -359,28 +426,30 @@ def run_once(binary, home, prompt, agent_driven, real_mode=False,
                     if isinstance(ct, (int, float)):
                         cost_total += ct
             # Count agent-driven tool calls from assistant toolCall blocks.
-            if etype in ("message_end", "turn_end") and msg.get("role") == "assistant":
+            # `message_end` only: the JSON stream also emits a `turn_end`
+            # carrying the same role=assistant message with the same toolCall
+            # blocks, so counting both event types double-counts F3.
+            if etype == "message_end" and msg.get("role") == "assistant":
                 for block in msg.get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "toolCall":
                         name = block.get("name")
                         if name in agent_calls:
                             agent_calls[name] += 1
-                if etype == "message_end":
-                    texts = [
-                        b.get("text", "")
-                        for b in (msg.get("content") or [])
-                        if isinstance(b, dict) and b.get("type") == "text"
-                    ]
-                    joined = "".join(texts).strip()
-                    if joined:
-                        final_text = joined
-                        saw_final = True
+                texts = [
+                    b.get("text", "")
+                    for b in (msg.get("content") or [])
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                joined = "".join(texts).strip()
+                if joined:
+                    final_text = joined
+                    saw_final = True
 
     expect = prompt.get("expect")
     nonempty = bool(saw_final and final_text)
     if isinstance(expect, str) and expect:
-        correct = expect in final_text
-        basis = "expect-substring"
+        correct = expect_matches(expect, final_text)
+        basis = "expect-word-boundary"
     else:
         correct = nonempty
         basis = "nonempty-only"
@@ -391,7 +460,7 @@ def run_once(binary, home, prompt, agent_driven, real_mode=False,
     grader_result = None
     if grader:
         if isinstance(expect, str) and expect:
-            grader_result = {"expected": expect, "passed": expect in final_text}
+            grader_result = {"expected": expect, "passed": expect_matches(expect, final_text)}
         else:
             grader_result = {"expected": None, "passed": nonempty,
                              "note": "no-expect-nonempty"}
@@ -568,6 +637,10 @@ def main(argv=None):
         settings, home, settings_path = write_settings(None, settings_layers)
         print("settings ->", settings_path, json.dumps(settings, sort_keys=True),
               flush=True)
+        if args.real:
+            copied = copy_real_auth(real_home, home)
+            if copied:
+                print("auth ->", copied, flush=True)
     else:
         home = real_home
     if args.real:
