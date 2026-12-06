@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Budget CPU machine-wide pour les compilations Rust.
+# Machine-wide CPU budget for Rust compilations.
 #
-# Probleme : `cargo` prend `nproc` jobs par defaut (build.jobs). N agents
-# lances en parallele demarrent donc N x nproc processus rustc sur nproc
-# coeurs. Aucune option `--jobs` ne plafonne la machine : elle ne plafonne
-# qu'un seul build. Et sccache ne deduplique pas les miss simultanes d'une
-# meme vague froide : il ne partage que le passe (le 2e build reutilise le
-# 1er), pas le present (le 2e build refait le travail du 1er en meme temps).
+# Problem: `cargo` takes `nproc` jobs by default (build.jobs). N agents
+# started in parallel therefore start N x nproc rustc processes on nproc
+# cores. No `--jobs` option caps the machine: it caps a single build. And
+# sccache does not deduplicate simultaneous misses of one cold wave: it only
+# shares the past (the 2nd build reuses the 1st), not the present (the 2nd
+# build redoes the 1st's work at the same time).
 #
-# Ce wrapper prend des jetons dans un pool partage par tous les process du
-# compte, puis lance cargo avec un `-j` egal au nombre de jetons obtenus.
+# This wrapper takes tokens from a pool shared by every process of the
+# account, then runs cargo with a `-j` equal to the number of tokens taken.
 #
-# Usage : scripts/cargo-mw.sh <arguments cargo...>
-#   UH_BUILD_CPUS    taille du pool (defaut : nproc)
-#   UH_BUILD_JOBS    jetons par build (defaut : pool / 2, min 1)
-#   UH_BUILD_TIMEOUT attente max en secondes (defaut : 900)
-#   UH_BUILD_SLOTS   racine du pool (defaut : $XDG_CACHE_HOME/uh-build-slots)
+# Usage: scripts/cargo-mw.sh <cargo arguments...>
+#   UH_BUILD_CPUS    pool size (default: nproc)
+#   UH_BUILD_JOBS    tokens per build (default: pool / 2, min 1)
+#   UH_BUILD_TIMEOUT max wait in seconds (default: 900)
+#   UH_BUILD_SLOTS   pool root (default: $XDG_CACHE_HOME/uh-build-slots)
 set -euo pipefail
 
 cores=$(nproc)
@@ -27,9 +27,9 @@ if [ "$jobs" -gt "$budget" ]; then
   jobs=$budget
 fi
 
-# Debug uniquement pendant le travail : le profil release (LTO fat, 1 codegen
-# unit) coute des minutes et ne sert a rien en iteration. Les modes release de
-# fast-cargo.sh passent par ici, ils sont donc refuses sauf demande explicite.
+# Debug only while agents work: the release profile (fat LTO, one codegen
+# unit) costs minutes and is useless for iteration. fast-cargo.sh's release
+# modes go through here, so they are refused unless explicitly requested.
 if [ "${UH_ALLOW_RELEASE:-0}" != "1" ]; then
   blocked=""
   prev=""
@@ -46,7 +46,7 @@ if [ "${UH_ALLOW_RELEASE:-0}" != "1" ]; then
     prev=$arg
   done
   if [ -n "$blocked" ]; then
-    echo "cargo-mw: '$blocked' refuse : le travail se fait en debug (UH_ALLOW_RELEASE=1 pour forcer)." >&2
+    echo "cargo-mw: '$blocked' refused: work happens in debug (UH_ALLOW_RELEASE=1 to force)." >&2
     exit 78
   fi
 fi
@@ -55,22 +55,22 @@ base=${UH_BUILD_SLOTS:-${XDG_CACHE_HOME:-$HOME/.cache}/uh-build-slots}
 mkdir -p "$base"
 dir="$base/pool-$budget"
 
-# Le pool n'est rempli qu'une seule fois, par le process qui gagne ce mkdir :
-# refaire le plein dans chaque process recreerait les jetons deja loues et
-# doublerait le budget (4 jetons pris pour un pool de 2).
+# The pool is filled only once, by the process that wins this mkdir:
+# refilling it in every process would recreate already-leased tokens and
+# double the budget (4 tokens taken for a pool of 2).
 if mkdir "$dir" 2>/dev/null; then
   for i in $(seq -w 1 "$budget"); do
     : > "$dir/slot-$i"
   done
 fi
 
-# Toutes les prises et restaurations de jetons passent par ce verrou. Sans
-# lui, un build qui veut 2 jetons sur 3 peut en prendre un et attendre le
-# second pendant que les autres font pareil : hold-and-wait, deadlock garanti.
+# Every token take and restore goes through this lock. Without it, a build
+# that wants 2 tokens out of 3 can take one and wait for the second while
+# the others do the same: hold-and-wait, guaranteed deadlock.
 exec {lockfd}>>"$dir/pool.lock"
 
-# Un process repond encore a `kill -0` quand il est zombie : son jeton est
-# pourtant libre. Lire l'etat /proc pour ne pas bloquer sur un build tue.
+# A process still answers `kill -0` when it is a zombie: its token is
+# nevertheless free. Read the /proc state so as not to block on a killed build.
 alive() {
   local pid=$1 state
   kill -0 "$pid" 2>/dev/null || return 1
@@ -81,7 +81,7 @@ alive() {
   return 0
 }
 
-# Rendre les jetons d'un build tue brutalement (SIGKILL, OOM). Sous verrou.
+# Return the tokens of a brutally killed build (SIGKILL, OOM). Under lock.
 reclaim_locked() {
   local lease lpid
   for lease in "$dir"/held.*; do
@@ -94,7 +94,7 @@ reclaim_locked() {
   done
 }
 
-# Prendre `jobs` jetons d'un coup, ou aucun. Sous verrou.
+# Take `jobs` tokens at once, or none. Under lock.
 take_locked() {
   local free slot lease
   free=$(find "$dir" -maxdepth 1 -name 'slot-*' | wc -l)
@@ -134,15 +134,15 @@ while :; do
   fi
   flock -u "$lockfd"
   if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "cargo-mw: timeout apres ${timeout}s en attendant $jobs jetons sur $budget" >&2
+    echo "cargo-mw: timeout after ${timeout}s waiting for $jobs tokens out of $budget" >&2
     exit 75
   fi
   sleep 0.2
 done
 
-# `-j` n'est accepte qu'apres la sous-commande (`cargo check -j 4`), jamais
-# avant (`cargo -j 4 check` -> "unexpected argument '-j' found"), et seules
-# les sous-commandes de compilation le connaissent (pas `metadata`, `fmt`...).
+# `-j` is accepted only after the subcommand (`cargo check -j 4`), never
+# before (`cargo -j 4 check` -> "unexpected argument '-j' found"), and only
+# compilation subcommands know it (not `metadata`, `fmt`...).
 case "${1:-}" in
   build|check|clippy|test|run|bench|doc|rustc|fix|install) need_jobs=1 ;;
   *) need_jobs=0 ;;
