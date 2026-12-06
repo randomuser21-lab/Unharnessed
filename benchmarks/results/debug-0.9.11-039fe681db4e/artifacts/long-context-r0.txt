@@ -1,0 +1,29 @@
+J'ai lu intégralement les deux fichiers (`uh-agent/src/lib.rs` : 2824 octets ; `uh-core/src/lib.rs` : 2538 octets). Tout ce qui suit provient uniquement de leur contenu réel.
+
+## (1) Tableau comparatif
+
+| Responsabilité | Types publics exposés | Dépendances aux autres crates |
+|---|---|---|
+| **uh-agent** — Boucle d'agent (portage Rust du paquet TS `packages/agent`) : structure de tour, ordre des événements (`agent_start`/`turn_start`/`turn_end`/`agent_end`), dispatch parallèle/séquentiel des outils, gestion du stream partiel, propagation d'erreurs, abort/interrupt, injection steering/follow-up/continuation. | `pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>` ; `pub fn now_ms() -> i64` ; modules publics `abort`, `agent`, `agent_loop`, `ai_convert`, `scripted`, `stream`, `types`, `validation` (module `bounded` privé). | Aucune dépendance inter-crates déclarée dans `lib.rs` : seuls des imports `std` (`std::future::Future`, `std::pin::Pin`, `std::time::{SystemTime, UNIX_EPOCH}`). |
+| **uh-core** — Moteur de session : outils, skills, prompts, compaction, gestionnaire kernel/RLM, gestionnaire de session, settings. Façade de crate ; `SessionEngine` (message in → events out) est la façade unique future ; le sous-système `tools` reste `pub(crate)`. | `pub use tools::path_utils::resolve_read_path` (seul item du sous-système outils exposé via la façade) ; modules publics `auth`, `autonomous`, `goals`, `kernel`, `ledger`, `mcp`, `models`, `platform`, `prompts`, `resource_paths`, `resources`, `session`, `session_engine`, `settings`, `skills`, `slash_command_args`, `todos` (module `tools` en `pub(crate)`). | Aucune dépendance inter-crates déclarée dans `lib.rs` : aucun `use`/`extern` externe ; uniquement des modules internes au crate. |
+
+Note : les dépendances *entre crates* de l'espace de travail ne sont pas déterminables à partir de ces seuls `lib.rs` (il faudrait les `Cargo.toml`) ; je ne les invente pas.
+
+## (2) Points d'entrée publics réels (définis/ré-exportés dans `lib.rs`)
+
+**uh-agent**
+- `pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;`
+- `pub fn now_ms() -> i64` (horodatage Unix en ms, `#[must_use]`, panic si l'époque dépasse i64 ms — au-delà de l'an 292 millions).
+- Modules publics (façades) : `pub mod abort;`, `pub mod agent;`, `pub mod agent_loop;`, `pub mod ai_convert;`, `pub mod scripted;`, `pub mod stream;`, `pub mod types;`, `pub mod validation;` — et `mod bounded;` (privé, non exposé).
+
+**uh-core**
+- `pub use tools::path_utils::resolve_read_path;` (ré-export ; signature non visible dans `lib.rs`, définie dans le module `tools`).
+- Modules publics (façades) : `pub mod auth;`, `autonomous;`, `goals;`, `kernel;`, `ledger;`, `mcp;`, `models;`, `platform;`, `prompts;`, `resource_paths;`, `resources;`, `session;`, `session_engine;`, `settings;`, `skills;`, `slash_command_args;`, `todos;` — et `pub(crate) mod tools;` (non public).
+
+## (3) Synthèse — 5 puces
+
+- **uh-agent = moteur d'exécution** (la boucle), **uh-core = moteur de session** (l'état et les sous-systèmes) : l'un fait tourner les tours/événements, l'autre fournit outils/skills/prompts/compaction/settings.
+- **Surface de uh-agent** centrée sur le flux agent : `BoxFut` et `now_ms` plus des modules `agent`/`agent_loop`/`stream`/`types` ; **surface de uh-core** centrée sur les ressources : 17 modules publics et un seul ré-export (`resolve_read_path`).
+- **Contrat outils** : uh-core garde `tools` en `pub(crate)` et n'expose que ce que les autres couches consomment légitimement (définitions + `resolve_read_path`) ; uh-agent ne montre aucun contrat outil dans son `lib.rs`, il s'appuie sur `stream::ModelStream`/`StreamFn` et `scripted::ScriptedProvider`.
+- **Dépendances** : ni l'un ni l'autre n'importe d'autre crate dans son `lib.rs` (uh-agent → `std` uniquement ; uh-core → modules internes uniquement) ; les liens inter-crates éventuels ne sont pas lisibles ici.
+- **Intention architecturale** : uh-agent se veut un portage fidèle du TS (sémantique/ordre d'événements/abort préservés, couche LLM volontairement étroite en vue d'une unification future avec `uh-ai`) ; uh-core se présente comme une façade de crate avec `SessionEngine` comme future façade unique, ses modules étant des façades consommées par les couches CLI/daemon.

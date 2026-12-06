@@ -1,0 +1,31 @@
+{
+  "binary": {
+    "path": "/home/lancelot/ai/uh-campaign/target/debug/unharnessed",
+    "sha256": "039fe681db4e2fb2dbbaadfef262cdac2aa1b9ab2dadc76f47ada75b1c245769",
+    "version": "0.9.11",
+    "profile": "debug",
+    "size_bytes": 66704056,
+    "mtime": 1796522814
+  },
+  "model": "kilo:baidu/ernie-5.5-flash-preview:free",
+  "repeats": 1,
+  "jobs": 2,
+  "timeout_s": 600,
+  "prompts": [
+    "repo-trace",
+    "fix-verify",
+    "long-context",
+    "debug-reason",
+    "algo-impl",
+    "concurrency",
+    "eiffel-tower",
+    "svg-art",
+    "codeforces",
+    "bigcode-hard",
+    "crux-output",
+    "self-repair"
+  ],
+  "platform": "Linux-6.18.65-current-rockchip64-aarch64-with-glibc2.41",
+  "python": "3.11.18",
+  "started_at": 1796527323
+}

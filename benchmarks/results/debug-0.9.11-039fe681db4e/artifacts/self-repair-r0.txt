@@ -1,0 +1,9 @@
+Bug corrigé : la condition `if c in seen` devient `if c in seen and seen[c] >= start`, ce qui empêche `start` de reculer quand le caractère répété est hors de la fenêtre courante (cas `'abba'`).
+
+Fichier écrit dans `/tmp/repair.py`, puis exécuté. Sortie RÉELLE :
+
+```
+OK 3 1 3 2
+```
+
+`exit_code: 0`, aucune AssertionError. Les 4 résultats attendus sont `3 1 3 2`.

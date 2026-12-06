@@ -1,0 +1,69 @@
+Compilation sans avertissement, exécution correcte : **somme attendue = somme calculée = 4950**.
+
+## Code complet (compilable, std uniquement)
+
+```rust
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+const PRODUCERS: usize = 3;
+const CONSUMERS: usize = 2;
+const TOTAL: i64 = 100; // entiers 0..=99
+const BOUND: usize = 4; // capacité du canal borné
+
+fn main() {
+    let (tx, rx) = sync_channel::<i64>(BOUND);
+    let rx = Arc::new(Mutex::new(rx));
+    let sum = Arc::new(Mutex::new(0i64));
+    let mut handles = Vec::new();
+
+    // --- Producteurs ---
+    for p in 0..PRODUCERS {
+        let tx = tx.clone();
+        handles.push(thread::spawn(move || {
+            let mut i = p as i64;
+            while i < TOTAL {
+                tx.send(i).unwrap(); // bloque si le canal est plein -> backpressure
+                i += PRODUCERS as i64;
+            }
+            // le clone de tx est drop ici
+        }));
+    }
+    drop(tx); // drop du sender d'origine : il ne reste que les clones des producteurs
+
+    // --- Consommateurs ---
+    for _ in 0..CONSUMERS {
+        let rx = rx.clone();
+        let sum = sum.clone();
+        handles.push(thread::spawn(move || {
+            loop {
+                let msg = { rx.lock().unwrap().recv() };
+                match msg {
+                    Ok(v) => *sum.lock().unwrap() += v,
+                    Err(_) => break, // tous les senders drop + canal vide
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let expected: i64 = (0..TOTAL).sum();
+    println!("Somme attendue: {expected}");
+    println!("Somme calculee: {}", *sum.lock().unwrap());
+}
+```
+
+**Terminaison propre :** chaque producteur possède un clone de `tx` ; le `tx` original est `drop`é après le spawn. Quand les 3 producteurs finissent, leurs clones sont droppés → il ne reste aucun sender → `recv()` renvoie `Err` et les consommateurs sortent de leur boucle. Les `join()` garantissent que tout est terminé avant l'affichage.
+
+## Comment la borne crée de la contre-pression (backpressure)
+
+- **Capacité finie** : `sync_channel(4)` ne peut stocker que 4 messages ; au-delà, le producteur ne peut plus pousser.
+- **`send` bloquant** : quand le canal est plein, `tx.send(i)` suspend le thread producteur jusqu'à ce qu'un consommateur libère une place — le producteur est *ralenti* au rythme du consommateur.
+- **Régulation du débit** : si les consommateurs sont lents, les producteurs passent leur temps bloqués sur `send`, ce qui évite qu'ils ne produisent plus vite que la consommation.
+- **Mémoire bornée** : la file ne peut jamais dépasser `BOUND` éléments en attente, donc pas de croissance mémoire incontrôlée même si la production est très rapide.
+
+*(Note : ici les consommateurs partagent un `Mutex<Receiver>` ; un seul reçoit à la fois. Pour du vrai parallélisme de consommation, on utiliserait plutôt un `crossbeam`/files d'attente partagée — mais en std pur, ce schéma reste correct et la somme est exacte.)*
