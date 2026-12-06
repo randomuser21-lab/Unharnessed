@@ -32,10 +32,11 @@ import shutil
 import struct
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 CLK = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
