@@ -97,6 +97,10 @@ fn faux_session(responses: Vec<String>) -> FauxSession {
             })
             .collect(),
     );
+    // Repeat-last keeps the scripted budget non-exhaustible: a compaction
+    // that splits the turn makes a second (turn-prefix) summarizer call, and
+    // the finite budget raced it (flaky). The assertions are unchanged.
+    registration.set_repeat_last_response(true);
     let model = registration.get_model();
     let stream_fn = real_stream_fn(None, model.clone());
     FauxSession { model, stream_fn }
