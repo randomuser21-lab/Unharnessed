@@ -21,8 +21,22 @@ pub const COMPACT_TRIGGER_RATIO: f64 = 0.45;
 
 /// The minimum context growth (tokens) since the last compaction before the
 /// [`COMPACT_TRIGGER_RATIO`] early trigger fires: small bumps under the
-/// 0.95 backstop never compact.
+/// 0.95 backstop never compact. The fixed floor is far too large for small
+/// windows (50k is >=45% of a 128k window), so the early arm scales it to
+/// the window via [`compact_growth_floor`].
 pub const COMPACT_GROWTH_FLOOR_TOKENS: u64 = 50_000;
+
+/// The growth floor the early arm uses on a window of `context_window`
+/// tokens: the fixed [`COMPACT_GROWTH_FLOOR_TOKENS`] capped at
+/// [`COMPACT_TRIGGER_RATIO`] of the window. Without the cap the fixed 50k
+/// floor is unreachable on small windows — the early trigger fires past
+/// 45% of the window, so a 50k floor on a <=128k window leaves no room to
+/// grow that far before the 0.95 backstop.
+#[must_use]
+pub fn compact_growth_floor(context_window: u64) -> u64 {
+    let scaled = (context_window as f64 * COMPACT_TRIGGER_RATIO) as u64;
+    COMPACT_GROWTH_FLOOR_TOKENS.min(scaled)
+}
 
 /// The smallest headroom kept under the combined input+output ceiling (the
 /// chars/4 estimate error); `reserve_tokens` raises it when larger.
@@ -338,6 +352,33 @@ pub fn measured_context_tokens(messages: &[AgentMessage]) -> Option<u64> {
     }
     let usage = assistant_usage(&messages[index])?;
     (calculate_context_tokens(&usage) > 0).then_some(estimate.tokens)
+}
+
+/// The live context's size immediately after the last compaction: the
+/// `CompactionSummary` message plus the kept tail that follows it
+/// (`retained_message_count` messages). `None` when the session has never
+/// compacted. This is the baseline the early-growth arm measures growth
+/// from — the POST-compaction size, never the pre-compaction `tokens_before`
+/// peak (which would require growth past the peak before re-triggering, a
+/// bar the 0.95 backstop reaches first). When `retained_message_count` is
+/// absent (older sessions) the baseline is the summary alone.
+#[must_use]
+pub fn post_compaction_tokens(messages: &[AgentMessage]) -> Option<u64> {
+    let index = messages
+        .iter()
+        .rposition(|message| matches!(message, AgentMessage::CompactionSummary(_)))?;
+    let retained = match &messages[index] {
+        AgentMessage::CompactionSummary(summary) => summary.retained_message_count,
+        _ => unreachable!("index from rposition"),
+    };
+    let mut tokens = estimate_tokens(&messages[index]);
+    if let Some(count) = retained {
+        let end = (index + 1 + count as usize).min(messages.len());
+        for message in &messages[index + 1..end] {
+            tokens = tokens.saturating_add(estimate_tokens(message));
+        }
+    }
+    Some(tokens)
 }
 
 /// What a session has used: its context against the model's window and
@@ -992,5 +1033,65 @@ mod tests {
         ];
         let usage = get_last_assistant_usage(&entries).unwrap();
         assert_eq!(usage.total_tokens, 150);
+    }
+
+    fn summary_with_retained(tokens_before: u64, retained: Option<u64>, timestamp: u64) -> AgentMessage {
+        AgentMessage::CompactionSummary(uh_types::session::CompactionSummaryMessage {
+            summary: "the story so far".to_string(),
+            tokens_before,
+            retained_message_count: retained,
+            custom_instructions: None,
+            harness_digest: None,
+            harness_state_fingerprint: None,
+            timestamp,
+        })
+    }
+
+    #[test]
+    fn compact_growth_floor_scales_down_on_small_windows() {
+        // Large window: the fixed 50k floor stands (0.45 * 1M = 450k).
+        assert_eq!(compact_growth_floor(1_000_000), COMPACT_GROWTH_FLOOR_TOKENS);
+        // 128k window: 0.45 * 128k = 57.6k > 50k, so the fixed floor still fits.
+        assert_eq!(compact_growth_floor(128_000), COMPACT_GROWTH_FLOOR_TOKENS);
+        // 100k window: 0.45 * 100k = 45k < 50k -> scaled down to 45k.
+        assert_eq!(compact_growth_floor(100_000), 45_000);
+        // 64k window: 0.45 * 64k = 28.8k -> 28_800.
+        assert_eq!(compact_growth_floor(64_000), 28_800);
+        // The floor never exceeds the trigger-ratio ceiling of the window.
+        for window in [64_000, 100_000, 128_000, 200_000, 1_000_000] {
+            assert!(compact_growth_floor(window) <= (window as f64 * COMPACT_TRIGGER_RATIO) as u64);
+        }
+    }
+
+    #[test]
+    fn post_compaction_tokens_baselines_on_summary_plus_kept_tail() {
+        // The kept tail is the `retained_message_count` messages right after
+        // the summary; later messages (new turns) are excluded.
+        let summary = summary_with_retained(90_000, Some(2), 1);
+        let kept_a = user_message("kept a", 2);
+        let kept_b = user_message("kept b", 3);
+        let later = assistant_message(60_000, 4);
+        let messages = vec![summary.clone(), kept_a.clone(), kept_b.clone(), later];
+        let expected = estimate_tokens(&summary)
+            + estimate_tokens(&kept_a)
+            + estimate_tokens(&kept_b);
+        assert_eq!(post_compaction_tokens(&messages), Some(expected));
+        // The pre-compaction peak (tokens_before = 90k) is NOT the baseline.
+        assert!(expected < 90_000);
+    }
+
+    #[test]
+    fn post_compaction_tokens_none_without_a_summary() {
+        let messages = vec![user_message("hi", 1), assistant_message(1_000, 2)];
+        assert_eq!(post_compaction_tokens(&messages), None);
+    }
+
+    #[test]
+    fn post_compaction_tokens_without_retained_count_is_the_summary_alone() {
+        // Older sessions carry no `retained_message_count`: the baseline is
+        // the summary message alone.
+        let summary = summary_with_retained(90_000, None, 1);
+        let messages = vec![summary.clone(), user_message("kept", 2)];
+        assert_eq!(post_compaction_tokens(&messages), Some(estimate_tokens(&summary)));
     }
 }
