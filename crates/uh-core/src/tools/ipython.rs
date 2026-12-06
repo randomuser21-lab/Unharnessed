@@ -193,7 +193,7 @@ fn ipython_tool_schema() -> serde_json::Value {
 }
 
 pub fn ipython_tool_description() -> &'static str {
-    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run concurrently as asyncio tasks in the SAME persistent REPL, so they share variables and bash handles; unrelated reads, searches, builds or checks finish together. NEVER read a variable another cell creates in the same batch: tasks start concurrently, so the write may not have happened yet. For dependent work use ONE cell with `await asyncio.gather(...)` on the bash handles, or a separate follow-up call. A single cell runs normally in the REPL. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches cells into isolated kernels and returns [bg:n] handles immediately; their output arrives later in [ipython-done] notices. `wait_for: [\"bg:n\"]` waits for such handles first, prepends their output, then runs `code`. After `await handle`, `result.output` works with or without parentheses and `result.ok` says if it succeeded. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read())."
+    "Run Python cells. `code` is an array; order is preserved. PREFER PARALLEL for independent cells: two or more cells run concurrently as asyncio tasks in the SAME persistent REPL, so they share variables and bash handles; unrelated reads, searches, builds or checks finish together. NEVER read a variable another cell creates in the same batch: tasks start concurrently, so the write may not have happened yet. For dependent work use ONE cell with `await asyncio.gather(...)` on the bash handles, or a separate follow-up call. A single cell runs normally in the REPL. Exact duplicate sources run once (their side effects are not replayed). `background: true` detaches cells into isolated kernels and returns [bg:n] handles immediately; their output arrives later in [ipython-done] notices. `wait_for: [\"bg:n\"]` waits for such handles first, prepends their output, then runs `code`. After `await handle`, `result.output` works with or without parentheses and `result.ok` says if it succeeded. Filesystem and network side effects are not sandboxed; read a truncated full output with your ipython tool: print(open('<path>', encoding='utf-8').read()). A synchronous cell has NO per-cell timeout: an infinite loop hangs the turn until the busy-watchdog SIGKILLs the kernel, and only if another cell is queued to trigger the reuse wait."
 }
 
 /// Normalize legacy `{"code": "..."}` calls to the array form before validation.
@@ -329,10 +329,29 @@ async fn run_ipython(
     // so the callback reaches the kernel's `'static` execute future and
     // live output is forwarded/persisted during execution, not only at the
     // end.
+    // The kernel caps each stream at `DEFAULT_MAX_OUTPUT_CHARS`, but that cap
+    // is only applied once the cell finishes: a cell that streams a lot before
+    // the cap would make the host allocate without bound (one `chunk.to_string()`
+    // + `json!` per chunk). Track a running byte budget here and stop
+    // forwarding/persisting once the cap is exceeded, emitting a single
+    // truncation note instead.
+    let streamed_bytes = Arc::new(AtomicU64::new(0));
+    let truncation_noted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stream_update: StreamFn = Some(Arc::new(move |chunk: &str, _stream: &'static str| {
-        if let Some(on_update) = &on_update {
+        let Some(on_update) = &on_update else { return };
+        let cap = MAX_OUTPUT_FILE_BYTES;
+        let total = streamed_bytes.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
+            + chunk.len() as u64;
+        if total <= cap {
             on_update(ToolUpdate {
                 content: vec![ToolContentBlock::text(chunk.to_string())],
+                details: Some(json!({ "status": "ok" })),
+            });
+        } else if !truncation_noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            on_update(ToolUpdate {
+                content: vec![ToolContentBlock::text(
+                    "\n[output truncated — stream exceeded the output cap]",
+                )],
                 details: Some(json!({ "status": "ok" })),
             });
         }
@@ -412,6 +431,10 @@ pub async fn execute_ipython(
 // the host sees it, so a larger advertised file cap could never be reached:
 // the output file was already truncated upstream and the "full output"
 // message lied. Align the advertised caps with what the runtime delivers.
+// Caveat: `append_final` bypasses this cap to flush a cell's trailing result
+// and traceback, so a file can end up at ~64 KiB plus that one final flush.
+// The advertised cap is therefore the streamed-output cap, not a hard file
+// size; the flush is bounded upstream (kernel stream + result caps).
 /// One session can hold at most `MAX_PARALLEL_CELLS` such files.
 const MAX_OUTPUT_FILE_BYTES: u64 = crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS as u64;
 const MAX_OUTPUT_SESSION_BYTES: u64 =
@@ -695,7 +718,7 @@ await _uh_main()
 "
     );
 
-    let result = run_ipython(options, &wrapper, signal, on_update).await?;
+    let mut result = run_ipython(options, &wrapper, signal, on_update).await?;
     let prefix = format!("{token} ");
     let mut outcomes: HashMap<usize, (String, String, u64)> = HashMap::new();
     // Raw fd writes (os.write, C extensions, inherited subprocess handles)
@@ -731,6 +754,9 @@ await _uh_main()
         let duration_ms = value.get("ms").and_then(Value::as_u64).unwrap_or(0);
         outcomes.insert(index as usize, (status, body, duration_ms));
     }
+    // The whole batch stdout has been split into per-cell bodies above;
+    // release it now so it is not held alongside the assembled text.
+    drop(std::mem::take(&mut result.stdout));
     if !result.stderr.is_empty() {
         unattributed.push_str(&result.stderr);
         if !result.stderr.ends_with('\n') {
@@ -746,73 +772,66 @@ await _uh_main()
 
     let total_sources = unique_cells.len() + duplicates.len();
     let mut duplicate_of: HashMap<usize, usize> = duplicates.into_iter().collect();
-    let mut prefix_text = wait_for_prefix(&waited);
+    let prefix_text = wait_for_prefix(&waited);
 
-    let mut blocks: Vec<ToolContentBlock> = Vec::new();
     let mut cells_details = Vec::new();
     let mut any_error = false;
     // The Python wrapper enumerates unique cells only, so `outcomes` is keyed
     // 0..unique_cells.len(); duplicates must not consume an index.
     let mut unique_index = 0usize;
+    // Assemble the final text in one buffer: each piece (the wait prefix, one
+    // block per cell, the unattributed tail) is appended once and separated by
+    // a blank line. This avoids keeping a `blocks` Vec plus a joined `body_text`
+    // alive at the same time as the per-cell bodies and the final string.
+    let mut text = prefix_text;
     for index in 0..total_sources {
         let source_index = index + 1;
-        if let Some(first) = duplicate_of.remove(&source_index) {
+        let block = if let Some(first) = duplicate_of.remove(&source_index) {
             cells_details.push(json!({
                 "sourceIndex": source_index,
                 "status": "skipped",
                 "duplicateOf": first,
             }));
-            blocks.push(ToolContentBlock::text(format!(
+            format!(
                 "[{source_index}] status=skipped (doublon de [{first}], ignoré — effets de bord non rejoués)"
-            )));
-            continue;
-        }
-        let (status, body, duration_ms) = outcomes.remove(&unique_index).unwrap_or_else(|| {
-            (
-                "error".to_string(),
-                "cell produced no result".to_string(),
-                0,
             )
-        });
-        any_error |= status == "error";
-        let fence = fence_for(&body);
-        let block = if body.is_empty() {
-            format!("[{source_index}] status={status}")
         } else {
-            format!("[{source_index}] status={status}\n{fence}\n{body}\n{fence}")
+            let (status, body, duration_ms) = outcomes.remove(&unique_index).unwrap_or_else(|| {
+                (
+                    "error".to_string(),
+                    "cell produced no result".to_string(),
+                    0,
+                )
+            });
+            any_error |= status == "error";
+            let fence = fence_for(&body);
+            let block = if body.is_empty() {
+                format!("[{source_index}] status={status}")
+            } else {
+                format!("[{source_index}] status={status}\n{fence}\n{body}\n{fence}")
+            };
+            cells_details.push(json!({
+                "sourceIndex": source_index,
+                "executionIndex": unique_index,
+                "status": status,
+                "durationMs": duration_ms,
+            }));
+            unique_index += 1;
+            block
         };
-        blocks.push(ToolContentBlock::text(block));
-        cells_details.push(json!({
-            "sourceIndex": source_index,
-            "executionIndex": unique_index,
-            "status": status,
-            "durationMs": duration_ms,
-        }));
-        unique_index += 1;
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&block);
     }
     any_error |= result.status == ExecuteStatus::Error || result.status == ExecuteStatus::Aborted;
 
-    let body_text = blocks
-        .into_iter()
-        .filter_map(|block| match block {
-            ToolContentBlock::Text { text } => Some(text),
-            ToolContentBlock::Image { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let mut text = if prefix_text.is_empty() {
-        body_text
-    } else {
-        prefix_text.push_str("\n\n");
-        prefix_text.push_str(&body_text);
-        prefix_text
-    };
     if !unattributed.is_empty() {
-        let _ = write!(
-            text,
-            "{}[background output (unattributed)]\n{unattributed}",
-            if text.is_empty() { "" } else { "\n\n" }
-        );
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("[background output (unattributed)]\n");
+        text.push_str(&unattributed);
     }
     let mut content = vec![ToolContentBlock::text(text)];
     content.extend(image_blocks_from_attachments(&result.attachments));
@@ -946,6 +965,12 @@ async fn execute_isolated_batch(
         // chunk (~14 us each). `append_final` re-opens by path afterwards to
         // tighten perms and flush the trailing bytes.
         let stream_file = Arc::new(std::sync::Mutex::new(private_file(&output_path).ok()));
+        // Keep an independent clone of the stream file handle outside the
+        // stream closure: the closure's clone may outlive the cell (held by
+        // the job registry for later progress updates), which would keep the
+        // bg .out fd open until the TempDir drops. The spawned task clears
+        // this clone right after `append_final` so the fd closes promptly.
+        let stream_file_task = Arc::clone(&stream_file);
         let stream = Arc::new(move |update: ToolUpdate| {
             // Startup/progress notes are not cell output: only `ok`
             // updates carry stdout/stderr chunks worth persisting.
@@ -1067,6 +1092,15 @@ async fn execute_isolated_batch(
                         final_text.as_bytes(),
                         &session_used_task,
                     );
+                    // The stream closure's clone of the file handle can be
+                    // kept alive by the job registry after this cell ends;
+                    // drop ours (and the shared `File`) now so the bg .out
+                    // descriptor is released at completion, not at TempDir
+                    // drop. `append_final` already re-tightened by path.
+                    stream_file_task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
                     let full = std::fs::read_to_string(&output_path_for_task)
                         .unwrap_or_else(|_| text.clone());
                     let summary = crate::session_engine::ipython_jobs::truncate_tool_output(

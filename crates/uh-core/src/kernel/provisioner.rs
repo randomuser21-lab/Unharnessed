@@ -863,11 +863,7 @@ async fn start_kernel(
             // its own) before killing it — a child spawned *after* the kill
             // could otherwise reach Running and outlive dispose.
             tokio::select! {
-                () = async {
-                    while manager.process_id().is_none() {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                } => {}
+                () = manager.wait_for_child() => {}
                 _ = &mut boot_future => {}
             }
             manager.kill();

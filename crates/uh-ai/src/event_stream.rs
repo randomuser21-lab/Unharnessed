@@ -13,6 +13,8 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwapOption;
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
@@ -75,28 +77,31 @@ struct SharedState {
     done: bool,
     queue: VecDeque<AssistantMessageEvent>,
     waker: Option<Waker>,
-    resolved: Option<AssistantMessage>,
     waiters: Vec<tokio::sync::oneshot::Sender<AssistantMessage>>,
 }
 
-impl SharedState {
+struct Shared {
+    state: Mutex<SharedState>,
+    /// Lock-free final-result slot: readers `load()` without taking the state
+    /// mutex; the first writer `store()`s once (serialized by the state lock).
+    resolved: ArcSwapOption<AssistantMessage>,
+    started_at: std::time::Instant,
+}
+
+impl Shared {
     /// Push a terminal event's message as the final result. First writer wins.
-    fn resolve(&mut self, message: AssistantMessage) {
-        if self.resolved.is_none() {
-            self.resolved = Some(message);
-            let waiters = std::mem::take(&mut self.waiters);
+    /// The caller holds the state lock, which serializes writers.
+    fn resolve(&self, state: &mut SharedState, message: AssistantMessage) {
+        if self.resolved.load().is_none() {
+            self.resolved.store(Some(Arc::new(message)));
+            let waiters = std::mem::take(&mut state.waiters);
             for sender in waiters {
-                if let Some(message) = &self.resolved {
+                if let Some(message) = self.resolved.load().as_deref() {
                     let _ = sender.send(message.clone());
                 }
             }
         }
     }
-}
-
-struct Shared {
-    state: Mutex<SharedState>,
-    started_at: std::time::Instant,
 }
 
 impl Shared {
@@ -121,7 +126,7 @@ impl Shared {
             if event.is_terminal() {
                 state.done = true;
                 if let Some(message) = terminal {
-                    state.resolve(message);
+                    self.resolve(&mut state, message);
                 }
             }
             // Bound the queue so a producer that outruns its consumer cannot
@@ -171,7 +176,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         state.done = true;
         if let Some(result) = result {
-            state.resolve(result);
+            self.resolve(&mut state, result);
         }
         if let Some(waker) = state.waker.take() {
             waker.wake();
@@ -217,6 +222,7 @@ impl AssistantMessageEventStream {
     pub fn new() -> (AssistantMessageEventWriter, Self) {
         let shared = Arc::new(Shared {
             state: Mutex::new(SharedState::default()),
+            resolved: ArcSwapOption::empty(),
             started_at: std::time::Instant::now(),
         });
         (
@@ -282,12 +288,12 @@ impl AssistantMessageEventStream {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut state = self.shared.state.lock().unwrap();
-            if let Some(message) = &state.resolved {
+            if let Some(message) = self.shared.resolved.load().as_deref() {
                 return message.clone();
             }
             if state.done {
                 let message = unresolved_terminal_message();
-                state.resolve(message.clone());
+                self.shared.resolve(&mut state, message.clone());
                 return message;
             }
             state.waiters.push(tx);
@@ -303,7 +309,7 @@ impl AssistantMessageEventStream {
     }
 
     fn try_result(&self) -> Option<AssistantMessage> {
-        self.shared.state.lock().unwrap().resolved.clone()
+        self.shared.resolved.load().as_deref().cloned()
     }
 }
 

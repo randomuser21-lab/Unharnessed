@@ -3,7 +3,7 @@
 
 use super::{
     anyhow, json, lock, AbortSignal, ActiveExecution, Arc, AsyncWriteExt, Duration, ExecuteResult,
-    ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState, Value,
+    ExecuteStatus, Inner, Instant, InternalExecuteResult, KernelState, Ordering, Value,
     KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
     KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
 };
@@ -61,60 +61,77 @@ impl Inner {
     ///
     /// The kernel runs one request at a time, so a cell that runs past the
     /// reuse window (the p90/max evidence: 11.3s / 102s behind one busy cell)
-    /// holds the single REPL for as long as it runs. Called from the reuse
-    /// wait just before the request that will become the active execution is
-    /// admitted: the watchdog waits for that execution to appear, gives it the
-    /// reuse window to finish, interrupts it cooperatively first, and SIGKILLs
-    /// the kernel child if it is still active after the abort grace (the
-    /// child's teardown rejects the execution and resolves its result).
+    /// holds the single REPL for as long as it runs. A single long-lived task
+    /// is spawned once for this manager's lifetime (guarded by
+    /// `busy_watchdog_armed`); every later call is a no-op. The task re-arms
+    /// itself off the same `busy_notify` that fires on each settle, so a fast
+    /// REPL with many tiny cells pays one task spawn total instead of one per
+    /// cell. For each active execution it gives the reuse window to finish,
+    /// interrupts it cooperatively first, and SIGKILLs the kernel child if it
+    /// is still active after the abort grace (the child's teardown rejects the
+    /// execution and resolves its result).
     pub(crate) fn arm_busy_cell_watchdog(self: &Arc<Self>) {
+        // Spawn exactly one watchdog for the manager's lifetime. `swap` makes
+        // the first caller the spawner and every subsequent caller a no-op.
+        if self.busy_watchdog_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            // Wait for the next execution to become active (the request being
-            // admitted right after this call). Bounded: a request that fails
-            // before installing its execution must not leave this watchdog
-            // armed for the next, legitimate cell.
-            let deadline = Instant::now() + Duration::from_millis(2 * KERNEL_BUSY_REUSE_WAIT_MS);
-            let execution = loop {
-                let active = lock(&inner.guarded).active_execution.clone();
-                if let Some(execution) = active {
-                    break execution;
+            loop {
+                // Wait for the next execution to become active. Event-driven:
+                // the waiter is registered before the state read
+                // (enable-before-check, like
+                // `wait_for_active_execution_to_clear_for_reuse`), so a cell
+                // that becomes active between the check and the wait is caught
+                // on the next loop turn instead of costing a 5 ms poll — one
+                // notify now detects the active cell. No deadline: a persistent
+                // task simply parks until the next real cell, so a request that
+                // fails before installing its execution cannot leave a stale
+                // arm behind.
+                let execution = loop {
+                    let notified = inner.busy_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let active = lock(&inner.guarded).active_execution.clone();
+                    if let Some(execution) = active {
+                        break execution;
+                    }
+                    tokio::select! {
+                        () = notified => {}
+                    }
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS)) => {}
+                    () = inner.busy_notify.notified() => continue,
                 }
-                if Instant::now() >= deadline {
-                    return;
+                // Still running past the window: cooperative interrupt first.
+                let _ = inner.interrupt(Some(&execution.request_id)).await;
+                let grace = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
+                tokio::select! {
+                    () = inner.busy_notify.notified() => continue,
+                    () = grace.cancelled() => {}
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            };
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS)) => {}
-                () = inner.busy_notify.notified() => return,
-            }
-            // Still running past the window: cooperative interrupt first.
-            let _ = inner.interrupt(Some(&execution.request_id)).await;
-            let grace = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
-            tokio::select! {
-                () = inner.busy_notify.notified() => return,
-                () = grace.cancelled() => {}
-            }
-            if !matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution))
-            {
-                return;
-            }
-            // The cell ignored the interrupt: kill the process. Teardown
-            // rejects the execution and wakes the caller; if the process was
-            // already gone, force the settle here.
-            let pid = lock(&inner.child).as_ref().map_or(0, |c| c.pid);
-            if pid > 0 {
-                let _ = kill_pid(pid, Signal::Kill);
-            }
-            let settle = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
-            tokio::select! {
-                () = inner.busy_notify.notified() => {}
-                () = settle.cancelled() => {}
-            }
-            if matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution))
-            {
-                inner.force_abort(&execution);
+                if !matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution))
+                {
+                    continue;
+                }
+                // The cell ignored the interrupt: kill the process. Teardown
+                // rejects the execution and wakes the caller; if the process
+                // was already gone, force the settle here.
+                let pid = lock(&inner.child).as_ref().map_or(0, |c| c.pid);
+                if pid > 0 {
+                    let _ = kill_pid(pid, Signal::Kill);
+                }
+                let settle = AbortSignal::after(Duration::from_millis(KERNEL_ABORT_GRACE_MS));
+                tokio::select! {
+                    () = inner.busy_notify.notified() => {}
+                    () = settle.cancelled() => {}
+                }
+                if matches!(lock(&inner.guarded).active_execution.as_ref(), Some(active) if Arc::ptr_eq(active, &execution))
+                {
+                    inner.force_abort(&execution);
+                }
             }
         });
     }

@@ -335,6 +335,10 @@ impl Inner {
             stdin: stdin.clone(),
             exit_rx,
         });
+        // Wake any dispose racing startup that is waiting for the child to
+        // become visible (permit-storing: safe against a not-yet-registered
+        // waiter).
+        self.child_visible.notify_one();
 
         if let Some(stdout) = stdout {
             // Weak, upgraded per event: the readers stay blocked on the
