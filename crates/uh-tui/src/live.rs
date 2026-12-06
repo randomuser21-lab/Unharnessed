@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -234,8 +234,8 @@ impl Session {
     /// How long until the wall clock's second turns over: what the screen
     /// shows of the time while nothing else moves. Waking then keeps the
     /// clock right without rebuilding four times for one visible change.
-    fn next_tick() -> Duration {
-        let frac = SystemTime::now()
+    fn next_tick(wall: SystemTime) -> Duration {
+        let frac = wall
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0.0, |since| since.as_secs_f64().fract());
         Duration::from_secs_f64((1.0 - frac).max(0.001))
@@ -1803,7 +1803,11 @@ impl Session {
             self.tick();
             let now = self.now();
             self.desk.ui.wall = now;
-            let clock = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
+            // One reading of the wall clock feeds both the clock's second and
+            // the wait until it turns: two `now` calls per idle loop is one
+            // syscall too many.
+            let wall = SystemTime::now();
+            let clock = (wall.duration_since(SystemTime::UNIX_EPOCH))
                 .map_or(0, |since| since.as_secs().cast_signed());
             // A second that turned since the last draw is the only thing
             // that can change the screen while nothing is lively.
@@ -1844,7 +1848,7 @@ impl Session {
             } else if animated {
                 Duration::from_millis(FRAME)
             } else {
-                Self::next_tick()
+                Self::next_tick(wall)
             };
             match comes.recv_timeout(wait) {
                 Ok(came) => {
@@ -1858,10 +1862,24 @@ impl Session {
             // Everything that waits is taken before the next frame, and
             // what comes in the moment after the last one: a pointer on its
             // way sends many moves, a streaming answer many frames.
+            // The deadline is fixed once: a non-blocking take needs no clock,
+            // and the budget is read only when the queue runs dry, so a flood
+            // drains without a syscall per frame.
+            let deadline = drawn + Duration::from_millis(FRAME_LEAST);
             for _ in 0..BATCH {
-                let left = Duration::from_millis(FRAME_LEAST).saturating_sub(drawn.elapsed());
-                let Ok(came) = comes.recv_timeout(left) else {
-                    break;
+                let came = match comes.try_recv() {
+                    Ok(came) => came,
+                    Err(TryRecvError::Empty) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        match comes.recv_timeout(left) {
+                            Ok(came) => came,
+                            Err(_) => break,
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => break,
                 };
                 if !self.take(came) {
                     return Ok(());
