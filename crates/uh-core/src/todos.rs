@@ -2,7 +2,7 @@
 //!
 //! The kernel sees only the `snake_case` response of the `todo.*` host
 //! requests; the state itself lives in `thread_todo_state` custom rows of
-//! the session, like `thread_goal_state` does for goals. Every mutation is
+//! the session. Every mutation is
 //! appended and flushed before the in-memory state adopts it, so a failed
 //! write leaves the previous list intact.
 
@@ -18,7 +18,7 @@ pub use plan::{
     PLAN_FILE_NAME, TODO_RESTORED_CUSTOM_TYPE,
 };
 pub use types::{
-    is_persisted_todo_state, normalize_todo_state, validate_todo_text, TodoGoal, TodoHostResponse,
+    is_persisted_todo_state, normalize_todo_state, validate_todo_text, TodoHostResponse,
     TodoItem, TodoState, TodoStatus, MAX_TODO_ITEMS, MAX_TODO_TEXT_CHARS, TODO_STATE_CUSTOM_TYPE,
 };
 

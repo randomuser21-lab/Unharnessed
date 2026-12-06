@@ -80,8 +80,8 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         marked(row, &found);
     }
     let noted = noted(chat, ui);
-    let goal_rows = tops(chat, ui, roomy, noted.as_ref());
-    let box_rows = cells(laid.rows.len().max(1)) + if roomy { 4 } else { 3 } + goal_rows;
+    let top_rows = tops(ui, roomy, noted.as_ref());
+    let box_rows = cells(laid.rows.len().max(1)) + if roomy { 4 } else { 3 } + top_rows;
     // On top of it all, the messages that wait: in what the screen has
     // left once the conversation has a few rows.
     let left = h.saturating_sub(box_rows + u16::from(roomy) + top + 5);
@@ -115,6 +115,14 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
             hits.retain(|hit| hit.y < covered);
         }
     }
+    // The side question (`/btw`) as a transient follow-up over the last rows.
+    if !ui.todo {
+        if let Some(index) = chat.side_turn() {
+            if let Some(covered) = side(canvas, &chat.turns[index], area) {
+                hits.retain(|hit| hit.y < covered);
+            }
+        }
+    }
     let area = (MARGIN, composer, column, box_rows);
     let (stop, links) = self::composer(
         canvas,
@@ -123,12 +131,12 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         area,
         ui,
         noted.as_ref(),
-        (&tray, goal_rows, now),
+        &tray,
     );
     spots.extend(links);
     let field = (!ui.draft.is_empty()).then(|| {
         let wide = column.saturating_sub(4);
-        let first = composer + 1 + tray_rows + goal_rows;
+        let first = composer + 1 + tray_rows + top_rows;
         (MARGIN + 2, first, wide, cells(laid.rows.len()))
     });
     let mut scrolls = None;
@@ -156,13 +164,11 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
     }
 }
 
-/// What stands over the message in its box, a row each: the goal, the
-/// message being changed, the images, what is said of them; and a row
-/// before the message where there is room (`roomy`). Answers how many
-/// rows they take.
-fn tops(chat: &Chat, ui: &Ui, roomy: bool, noted: Option<&(String, bool)>) -> u16 {
+/// What stands over the message in its box, a row each: the message being
+/// changed, the images, what is said of them; and a row before the message
+/// where there is room (`roomy`). Answers how many rows they take.
+fn tops(ui: &Ui, roomy: bool, noted: Option<&(String, bool)>) -> u16 {
     let tops = [
-        chat.goal.is_some(),
         ui.editing.is_some(),
         !ui.images.is_empty(),
         noted.is_some(),
@@ -391,11 +397,10 @@ fn header(canvas: &mut Canvas, ui: &Ui, links: bool) -> Vec<Area> {
 }
 
 /// The message box, a surface `rows` high: the messages that wait on top,
-/// while some do; the conversation's goal, while it has one; the message
-/// being written (what the box asks for, while there is none) with its
-/// caret; and under it the box's bar. Answers where the mark that stops
-/// the agent is, while it works (or makes its goal wait), and where a
-/// click lands on what the box leads to.
+/// while some do; the message being written (what the box asks for, while
+/// there is none) with its caret; and under it the box's bar. Answers where
+/// the mark that stops the agent is, while it works, and where a click
+/// lands on what the box leads to.
 fn short(n: u64) -> String {
     let (value, unit) = match n {
         0..1_000 => return n.to_string(),
@@ -473,6 +478,61 @@ fn lifted(mut glyphs: Vec<Glyph>, hover: bool) -> Vec<Glyph> {
 }
 
 /// A stretch of the conversation's rows: a turn.
+/// The side question (`/btw`) as a transient follow-up, over the last rows of
+/// the column `area` gives (its left, its first row, the row it ends before,
+/// its width): the question, then the agent's answer as it streams. Answers
+/// the first row it covers. It is never part of the transcript.
+fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<u16> {
+    let (x, top, bottom, column) = area;
+    let wide = usize::from(column);
+    let inner = wide.saturating_sub(4);
+    let room = usize::from(bottom.saturating_sub(top)).saturating_sub(3);
+    if inner == 0 || room == 0 {
+        return None;
+    }
+    let mut rows: Vec<Vec<Glyph>> = Vec::new();
+    rows.push(fit(
+        glyphs("side question  (esc to return)", Ink::muted(), 0),
+        inner,
+    ));
+    if let Some(question) = turn.prompt.as_deref().filter(|q| !q.is_empty()) {
+        rows.extend(wrap(glyphs(question, Ink::text(), 0), inner));
+    }
+    let mut answer = String::new();
+    let mut thought = false;
+    for item in &turn.items {
+        match &item.kind {
+            Kind::Text(stream) => answer.push_str(&stream.text),
+            Kind::Thought { .. } => thought = true,
+            _ => {}
+        }
+    }
+    let answer = answer.trim();
+    if !answer.is_empty() {
+        rows.push(Vec::new());
+        rows.extend(wrap(glyphs(answer, Ink::text(), 0), inner));
+    } else if turn.running() {
+        let _ = thought;
+        rows.push(fit(glyphs("thinking…", Ink::faint(), 0), inner));
+    }
+    let shown = rows.len().min(room);
+    if shown == 0 {
+        return None;
+    }
+    let first = bottom - cells(shown) - 2;
+    canvas.wipe(first - 1, x, x + column);
+    for y in first..bottom {
+        canvas.wipe(y, x, x + column);
+        canvas.line(x, y, column, &Line::surface(RAISED_2, 0, wide));
+    }
+    let end = x + cells(wide);
+    for (at, row) in rows.into_iter().take(shown).enumerate() {
+        let y = first + 1 + cells(at);
+        canvas.put(x + 2, y, end, &row, 1.0);
+    }
+    Some(first - 1)
+}
+
 struct Part {
     /// Its first row in the conversation, and how many it takes.
     from: usize,
@@ -515,6 +575,11 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
     // that is still then costs no search of the fold set.
     let folds_moving = ui.folds.moving(ui.wall);
     for (index, turn) in chat.turns.iter().enumerate() {
+        // A side question (`/btw`) is shown as a transient follow-up, not in
+        // the transcript.
+        if turn.side {
+            continue;
+        }
         if !still(turn, index, ui, now, folds_moving) {
             kept.turns.remove(&index);
             let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);

@@ -60,20 +60,13 @@ pub struct AcpSession {
     pub autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
     /// The autonomous continuation policy (shell gates in the session cwd).
     autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
-    /// The engine handle for goal usage recording on settled messages.
+    /// The engine handle (wakes poke, shared persistence).
     engine: Arc<uh_core::session_engine::engine::SessionEngine>,
-    /// The last goal state published as `_meta.goal`, to detect changes.
-    /// Shared with the event subscription so mid-turn changes publish too.
-    last_published_goal: Arc<Mutex<uh_core::goals::GoalState>>,
     /// The automatic compaction arm state (the overflow recovery machine
     /// and the in-flight compaction abort slot), TS session-lifetime
     /// state. Shared with the arm implementation
     /// (`compaction_arms.rs`).
     pub(super) arms: Arc<CompactionArms>,
-    /// Whether the latest turn's usage crossed the goal's token budget
-    /// (the usage listener arms it on `BudgetReached`, the settle loop's
-    /// goal boundary consumes it): TS `_shouldStopAfterTurn`'s budget arm.
-    goal_budget_crossed: Arc<AtomicBool>,
     /// The context gauge's reports (`_meta.unharnessed.usage`).
     pub(super) usage: Arc<UsageReporter>,
     /// The messages steered into the running turn and not taken yet, by
@@ -83,8 +76,8 @@ pub struct AcpSession {
 
 impl AcpSession {
     /// Admit a session: subscribe the engine event feed (with the
-    /// autonomous accounting and goal usage hooks) before anything can
-    /// publish, so no update is lost between admission and the response.
+    /// autonomous accounting hook) before anything can publish, so no
+    /// update is lost between admission and the response.
     pub async fn new(
         id: String,
         engine: Arc<uh_core::session_engine::engine::SessionEngine>,
@@ -93,13 +86,10 @@ impl AcpSession {
         autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
         autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
     ) -> AcpSession {
-        let last_published_goal =
-            Arc::new(Mutex::new(engine.goal_driver.lock().await.state().clone()));
         // The compaction arm state is shared with the event subscription:
         // a user row that starts an agent run resets the overflow
         // recovery machine at its `message_start` (TS `startsAgentRun`).
         let arms = Arc::new(CompactionArms::new());
-        let goal_budget_crossed = Arc::new(AtomicBool::new(false));
         let usage = UsageReporter::new(engine.clone(), model, producer.clone());
         let steers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let publish_gate = Arc::new(Mutex::new(()));
@@ -110,9 +100,7 @@ impl AcpSession {
             producer.clone(),
             autonomous.clone(),
             autonomous_driver.clone(),
-            last_published_goal.clone(),
             arms.clone(),
-            goal_budget_crossed.clone(),
             usage.clone(),
             steers.clone(),
             publish_gate.clone(),
@@ -134,9 +122,7 @@ impl AcpSession {
             autonomous,
             autonomous_driver,
             engine,
-            last_published_goal,
             arms,
-            goal_budget_crossed,
             usage,
             steers,
         }
@@ -247,13 +233,6 @@ impl AcpSession {
         self.agent.clear_all_queues();
     }
 
-    /// Consume the goal-budget crossing the latest turn's usage armed
-    /// (the settle loop's budget-steer read; TS `_shouldStopAfterTurn`'s
-    /// budget arm).
-    pub fn take_goal_budget_crossed(&self) -> bool {
-        self.goal_budget_crossed.swap(false, Ordering::SeqCst)
-    }
-
     pub fn producer(&self) -> &Arc<UpdateProducer> {
         &self.producer
     }
@@ -279,43 +258,6 @@ impl AcpSession {
         uh_core::autonomous::autonomous_status(&state)
     }
 
-    /// Publish the current goal state as a `_meta.goal` update when it
-    /// differs from the last one published on this connection.
-    pub async fn publish_goal_update(&self) {
-        let goal = self.engine.goal_driver.lock().await.state().clone();
-        let mut last = self.last_published_goal.lock().await;
-        if *last == goal {
-            return;
-        }
-        *last = goal.clone();
-        // Hold the guard across the publication: the compare-and-set and
-        // the publish are one critical section, so a stale `_meta.goal`
-        // can never be emitted after a newer one.
-        self.publish_goal(&goal).await;
-    }
-
-    /// A loaded conversation's goal, published once it is back (nothing
-    /// changed, so the update above stays quiet): the panel shows it.
-    pub async fn publish_loaded_goal(&self) {
-        let goal = self.engine.goal_driver.lock().await.state().clone();
-        if goal.status != uh_core::goals::GoalStatus::Idle {
-            self.publish_goal(&goal).await;
-        }
-    }
-
-    async fn publish_goal(&self, goal: &uh_core::goals::GoalState) {
-        self.publish_engine_event(&AcpEngineEvent::GoalUpdate {
-            status: goal.status.slug().to_string(),
-            objective: goal.objective.clone(),
-            token_budget: goal.token_budget,
-            tokens_used: Some(goal.tokens_used),
-            created_at: goal.created_at,
-            updated_at: goal.updated_at,
-            last_reason: goal.last_reason.clone(),
-        })
-        .await;
-    }
-
     /// Publish one adapter event at the active turn (namespaced metas).
     pub async fn publish_engine_event(&self, event: &AcpEngineEvent) {
         let turn_id = self.producer.active_prompt_turn().await;
@@ -330,17 +272,14 @@ impl AcpSession {
 /// Map the engine loop events onto ACP updates for the session lifetime.
 ///
 /// Message-end hooks mirror the TS session's `message_end` listeners:
-/// per-message autonomous usage accounting, and goal usage recording with a
-/// `_meta.goal` update whenever the goal state changes mid-turn.
+/// per-message autonomous usage accounting.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_engine_events(
     engine: &Arc<uh_core::session_engine::engine::SessionEngine>,
     producer: Arc<UpdateProducer>,
     autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
     autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
-    last_published_goal: Arc<Mutex<uh_core::goals::GoalState>>,
     arms: Arc<CompactionArms>,
-    goal_budget_crossed: Arc<AtomicBool>,
     usage: Arc<UsageReporter>,
     steers: Arc<std::sync::Mutex<Vec<i64>>>,
     publish_gate: Arc<Mutex<()>>,
@@ -348,18 +287,14 @@ async fn subscribe_engine_events(
     turn_sealed: Arc<AtomicBool>,
 ) -> Subscription {
     let agent = engine.session.agent().clone();
-    let goal_driver = engine.goal_driver.clone();
     let session = engine.session.shared_persistence();
     agent
         .subscribe(move |event, _signal| {
             let producer = producer.clone();
             let autonomous = autonomous.clone();
             let autonomous_driver = autonomous_driver.clone();
-            let goal_driver = goal_driver.clone();
             let session = session.clone();
-            let last_published_goal = last_published_goal.clone();
             let arms = arms.clone();
-            let goal_budget_crossed = goal_budget_crossed.clone();
             let usage = usage.clone();
             let steers = steers.clone();
             let publish_gate = publish_gate.clone();
@@ -451,67 +386,7 @@ async fn subscribe_engine_events(
                             let mut state = autonomous.lock().await;
                             autonomous_driver.account_message(&mut state, &wire);
                         }
-                        // Goal usage recording mirrors the TS guard
-                        // (`_accountGoalUsageForAssistantMessage`): only
-                        // turns that were neither errors nor aborted spend
-                        // the goal's budget, and only while the goal is
-                        // active; a budget crossing moves the goal to
-                        // `budget_limited` (the state change publishes
-                        // below) and arms the settle loop's wrap-up steer.
-                        if !matches!(
-                            wire.stop_reason,
-                            uh_types::ai::StopReason::Error | uh_types::ai::StopReason::Aborted
-                        ) {
-                            let mut driver = goal_driver.lock().await;
-                            let mut persistence = session.lock().await;
-                            // Timestamp is the message identity for the
-                            // double-counting guard: the loop does not
-                            // assign message ids in-process.
-                            let message_id = format!("a-{}", wire.timestamp);
-                            // TS `_shouldStopAfterTurn`'s catch: goal
-                            // accounting must not interrupt the loop; a
-                            // failed persist only warns.
-                            match driver
-                                .record_assistant_usage(&mut persistence, &message_id, &wire.usage)
-                            {
-                                Ok(
-                                    uh_core::session_engine::goal_driver::UsageOutcome::BudgetReached,
-                                ) => {
-                                    goal_budget_crossed.store(true, Ordering::SeqCst);
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    eprintln!(
-                                        "uh-daemon: goal usage accounting persist failed: {error:#}"
-                                    );
-                                }
-                            }
-                        }
                     }
-                }
-                // A goal state change (usage recorded, budget reached, or a
-                // kernel-side complete) publishes a `_meta.goal` update.
-                let goal_now = goal_driver.lock().await.state().clone();
-                // Keep the compare-and-set and the publication in one
-                // critical section: holding `last` until the frames are
-                // stamped and queued stops a stale `_meta.goal` from
-                // following a newer one.
-                let mut last = last_published_goal.lock().await;
-                if *last != goal_now {
-                    *last = goal_now.clone();
-                    let event = AcpEngineEvent::GoalUpdate {
-                        status: goal_now.status.slug().to_string(),
-                        objective: goal_now.objective.clone(),
-                        token_budget: goal_now.token_budget,
-                        tokens_used: Some(goal_now.tokens_used),
-                        created_at: goal_now.created_at,
-                        updated_at: goal_now.updated_at,
-                        last_reason: goal_now.last_reason.clone(),
-                    };
-                    let updates = producer.map_event(&event).await;
-                    producer
-                        .publish_many(&updates, turn_id, UnharnessedEventPhase::Event, None)
-                        .await;
                 }
                 Ok(())
             })
@@ -519,9 +394,6 @@ async fn subscribe_engine_events(
         .await
 }
 
-/// Project one loop event onto the ACP adapter's input vocabulary. Streaming
-/// deltas carry a plain string; the discriminator (reasoning vs visible
-/// text) lives in the stream event variant.
 fn project_event(event: &AgentEvent) -> Vec<AcpEngineEvent> {
     match event {
         AgentEvent::MessageStart {

@@ -170,21 +170,6 @@ pub(super) fn valid_warning_shown(entry: &FileEntry) -> bool {
             .unwrap_or(false)
 }
 
-pub(super) fn valid_goal(entry: &FileEntry) -> Option<crate::goals::GoalState> {
-    let FileEntry::Custom { payload, .. } = entry else {
-        return None;
-    };
-    let data = payload.data.as_ref()?;
-    if payload.custom_type != crate::goals::GOAL_STATE_CUSTOM_TYPE
-        || !crate::goals::is_persisted_goal_state(data)
-    {
-        return None;
-    }
-    serde_json::from_value(data.clone())
-        .ok()
-        .map(crate::goals::normalize_goal_state)
-}
-
 /// Fold `child_usage_attributed` aggregates into their target assistant rows.
 /// An id -> row index is built once, so the fold is O(m + e) instead of
 /// O(m * e): every attribution used to rescan every entry. Later rows win,

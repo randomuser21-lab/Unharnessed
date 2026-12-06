@@ -207,7 +207,6 @@ async fn build_headless_engine_with(
             // true), so the kernel boots in the background at creation;
             // the engine's depth-0 gate matches the TS session's.
             prewarm_ipython_kernel: Some(true),
-            queued_goal_context_purge: None,
             queued_steering_probe: None,
             image_model_router: Some(image_model_router),
         },

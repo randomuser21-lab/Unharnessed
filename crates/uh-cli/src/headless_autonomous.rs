@@ -202,22 +202,19 @@ impl HeadlessAutonomous {
     /// The TS print-mode exit contract: stderr text when the run must exit
     /// non-zero — a configured gate still failing (after its retry window,
     /// or with an autonomous limit reached), or an autonomous run without
-    /// gates that stopped before terminal evidence. A blocked goal is that
-    /// evidence: the run ended on its verdict, even when the same turn met a
-    /// limit.
-    pub async fn exit_stderr(&self, goal_blocked: bool) -> Option<String> {
-        let result = self.exit_stderr_inner(goal_blocked).await;
+    /// gates that stopped before terminal evidence.
+    pub async fn exit_stderr(&self) -> Option<String> {
+        let result = self.exit_stderr_inner().await;
         tracing::info!(
             target: "harness.cli",
             event = "autonomous_end",
-            goal_blocked,
             exit_code = i32::from(result.is_some()),
             error = result.as_deref().unwrap_or("-"),
         );
         result
     }
 
-    async fn exit_stderr_inner(&self, goal_blocked: bool) -> Option<String> {
+    async fn exit_stderr_inner(&self) -> Option<String> {
         let state = self.state.lock().await;
         let status = autonomous_status(&state);
         let now = now_millis();
@@ -243,7 +240,7 @@ impl HeadlessAutonomous {
                 limit_text
             ));
         }
-        if status.enabled && status.gates.commands.is_empty() && !goal_blocked {
+        if status.enabled && status.gates.commands.is_empty() {
             if let Some(reason) = limit {
                 return Some(format!(
                     "Autonomous run stopped before terminal evidence; {}",
@@ -270,23 +267,6 @@ pub(crate) async fn latest_assistant_row(
             )) => Some(assistant.clone()),
             _ => None,
         })
-}
-
-/// The latest settled assistant message of the loop state, if any.
-async fn latest_assistant(engine: &SessionEngine) -> Option<uh_types::ai::AssistantMessage> {
-    latest_assistant_row(engine)
-        .await
-        .map(|assistant| uh_types::ai::AssistantMessage::from(&assistant))
-}
-
-/// The latest settled assistant message's error text, when the loop's
-/// terminal state is a failed model request (the goal's terminal-error
-/// surface: a failed turn fails an active goal, an abort keeps it).
-pub(crate) async fn latest_assistant_error(engine: &SessionEngine) -> Option<Option<String>> {
-    latest_assistant(engine).await.and_then(|message| {
-        (message.stop_reason == uh_types::ai::StopReason::Error)
-            .then(|| message.error_message.clone())
-    })
 }
 
 /// The wire shape of one durable custom row for the json event stream: the

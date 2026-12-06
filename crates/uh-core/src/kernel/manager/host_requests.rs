@@ -1,5 +1,5 @@
 //! Host request handling: execute-side requests answered by the host
-//! (harness/goal/etc.) and their settle/exit waits.
+//! (harness/etc.) and their settle/exit waits.
 
 use serde::ser::{SerializeMap, Serializer as _};
 use serde::Serialize;

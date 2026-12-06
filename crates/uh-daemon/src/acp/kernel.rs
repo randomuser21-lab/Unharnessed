@@ -262,8 +262,8 @@ pub(super) async fn report_restore(
     let Some(restore) = engine.take_kernel_restore() else {
         return;
     };
-    // The runtime's own handles (`goal`) are saved and revived too: only
-    // the variables the panel lists count.
+    // The runtime's own handles are saved and revived too: only the
+    // variables the panel lists count.
     let Ok(variables) = engine.kernel_variables().await else {
         return;
     };

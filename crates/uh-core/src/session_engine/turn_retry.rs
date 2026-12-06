@@ -341,8 +341,8 @@ impl SessionEngine {
         if message.stop_reason != StopReason::Error {
             self.wakes.end_quota_episode();
         } else if parked {
-            // The parked turn is a pause, not a failure: the goal and the
-            // terminal result read the turn before it until the resume.
+            // The parked turn is a pause, not a failure: the terminal
+            // result reads the turn before it until the resume.
             self.session
                 .drop_trailing_assistant(TrailingAssistantFilter::ErrorOnly)
                 .await;

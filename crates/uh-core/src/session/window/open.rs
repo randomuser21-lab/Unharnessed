@@ -10,7 +10,7 @@ use uh_types::session::{FileEntry, SessionHeader};
 use super::{
     entries::{
         apply_attributions, entry_assistant_model, entry_custom_type, entry_kind,
-        entry_message_is_user, fold_older_message, valid_goal, valid_warning_shown,
+        entry_message_is_user, fold_older_message, valid_warning_shown,
     },
     older_path::{OlderPathUsage, WindowStats},
     read_stats::WindowReadStats,
@@ -94,12 +94,11 @@ impl WindowedSessionStore {
         let mut retained_start = 0;
         let mut compaction_count = 0;
         let mut non_bootstrap = false;
-        let mut goal = None;
         let mut todo = None;
         let mut ledger = None;
         // The Anthropic subscription warning's once-per-session-lifecycle
         // gate: set when the walk meets the marked-shown custom row (any
-        // position on the active branch hydrates it, exactly like `goal`).
+        // position on the active branch hydrates it).
         let mut anthropic_warning_shown = false;
         let mut window_done = false;
         let mut seen = HashSet::new();
@@ -237,13 +236,10 @@ impl WindowedSessionStore {
                 }
             }
             // The retained typed row is already parsed; the sparse setting /
-            // goal / todo / ledger / warning records on the active path fold
+            // todo / ledger / warning records on the active path fold
             // from it directly (each extractor is variant-checked and guarded
             // by its own `is_none`, so a non-matching row is a no-op).
             if on_path {
-                if goal.is_none() {
-                    goal = valid_goal(&entry);
-                }
                 if todo.is_none() {
                     todo = crate::todos::persisted_todo_state(&entry);
                 }
@@ -377,7 +373,6 @@ impl WindowedSessionStore {
             compaction_count,
             stats: older_path_stats.clone(),
             first_user: first_user_message.clone(),
-            goal,
             todo,
             ledger,
             anthropic_warning_shown,

@@ -101,10 +101,6 @@ impl WindowedSessionStore {
     pub fn compaction_count(&self) -> usize {
         self.snapshot.compaction_count
     }
-    #[must_use]
-    pub fn goal_state(&self) -> Option<&crate::goals::GoalState> {
-        self.snapshot.goal.as_ref()
-    }
     /// The compacted branch's hydrated todo list (latest older-path row).
     #[must_use]
     pub fn todo_state(&self) -> Option<&crate::todos::TodoState> {

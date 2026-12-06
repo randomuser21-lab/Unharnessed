@@ -41,19 +41,6 @@ use super::events::AcpEngineEvent;
 use super::session::AcpSession;
 use super::AcpModeState;
 
-/// Whether the threshold arm queues the goal continuation before it
-/// compacts (TS `_checkCompaction`'s `queueAutonomousContinuation`
-/// parameter): the settled-turn boundary queues (the minted turn drives
-/// the post-compaction continue), the pre-turn check does not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ThresholdGoalQueue {
-    /// The settled-turn policy (TS default `true`): mint the goal
-    /// continuation before the threshold compaction runs.
-    Queue,
-    /// The pre-turn policy (TS `_runPreTurnCompaction` passes `false`).
-    Skip,
-}
-
 /// What the settled-turn check decided for the turn loop (the TS
 /// `_checkCompaction` outcome plus the stop semantics the TS loop derives
 /// from it).
@@ -161,16 +148,12 @@ impl AcpSession {
     /// TS `_checkCompaction` at the settled-turn boundary (`agent_end`):
     /// the overflow Case 1 first, then the threshold arm. `assistant` is
     /// the turn's settled message; an aborted message never reaches here
-    /// (the turn loop classifies aborts first). The return carries the
-    /// threshold arm's held goal continuation (the goal-queue mint before
-    /// the compaction; the settle loop runs it as the post-compaction
-    /// turn).
+    /// (the turn loop classifies aborts first).
     pub(super) async fn check_compaction(
         &self,
         mode: &AcpModeState,
         assistant: &AssistantMessage,
-        goal_queue: ThresholdGoalQueue,
-    ) -> (CompactionCheckRun, Option<uh_types::session::CustomMessage>) {
+    ) -> CompactionCheckRun {
         // The boundary reads the model and its request key as ONE pair
         // through the config queue: a concurrent picker switch holds the
         // same queue while it swaps the slots, so no arm can pair the
@@ -179,22 +162,20 @@ impl AcpSession {
         let Some(model) = model else {
             // TS reads `this.model?.contextWindow ?? 0`: a session
             // without a resolvable model never crosses a threshold.
-            return (CompactionCheckRun::Proceed, None);
+            return CompactionCheckRun::Proceed;
         };
         match self
             .overflow_attempt(mode, assistant, &model, api_key.clone())
             .await
         {
-            OverflowAttempt::Retry => return (CompactionCheckRun::OverflowRetry, None),
+            OverflowAttempt::Retry => return CompactionCheckRun::OverflowRetry,
             // A matched case is done (TS `return false`): the threshold
             // arm never fires after it.
-            OverflowAttempt::Done => return (CompactionCheckRun::Proceed, None),
+            OverflowAttempt::Done => return CompactionCheckRun::Proceed,
             OverflowAttempt::Continue => {}
         }
-        let held = self
-            .threshold_arm(mode, &model, api_key, assistant, goal_queue)
-            .await;
-        (CompactionCheckRun::Proceed, held)
+        self.threshold_arm(mode, &model, api_key, assistant).await;
+        CompactionCheckRun::Proceed
     }
 
     /// TS `_runPreTurnCompaction` before an admitted prompt: the same
@@ -208,14 +189,7 @@ impl AcpSession {
         else {
             return;
         };
-        // A pre-turn threshold compaction never queues the goal
-        // continuation (TS `_runPreTurnCompaction` passes
-        // `queueAutonomousContinuation = false`), so the check holds
-        // nothing.
-        let (_, held) = self
-            .check_compaction(mode, &assistant, ThresholdGoalQueue::Skip)
-            .await;
-        drop(held);
+        self.check_compaction(mode, &assistant).await;
     }
 
     /// Reset the overflow recovery state (the turn loop calls it at
@@ -232,55 +206,21 @@ impl AcpSession {
 
     /// The TS `_checkCompaction` threshold arm: the live context over
     /// the reserve headroom (the uh-core decision), one compaction when
-    /// it crossed, the `compaction_end` mapping either way. Under the
-    /// settled boundary's queue policy (TS
-    /// `_queueGoalContinuationForThresholdCompaction`), an active goal's
-    /// continuation is minted BEFORE the compaction runs — the minted
-    /// turn is what drives the post-compaction continue, and the mint's
-    /// `goal_update` publishes ahead of the compaction frames like the
-    /// TS event order. A cancelled compaction withdraws the mint (the
-    /// slot rolls back); skip and failure keep it (TS
-    /// `resumeAfterFailure`).
+    /// it crossed, the `compaction_end` mapping either way.
     async fn threshold_arm(
         &self,
         mode: &AcpModeState,
         model: &Model,
         api_key: Option<String>,
         assistant: &AssistantMessage,
-        goal_queue: ThresholdGoalQueue,
-    ) -> Option<uh_types::session::CustomMessage> {
+    ) {
         let engine = &mode.engine;
         if !engine.session.auto_compaction_due(model).await {
-            return None;
+            return;
         }
-        // TS's queue-site guard: error and aborted turns never queue the
-        // goal continuation. Nor does a tool turn the threshold stopped:
-        // that run resumes after the compaction and ends naturally.
-        let settled_turn = !matches!(
-            assistant.stop_reason,
-            uh_types::ai::StopReason::Error
-                | uh_types::ai::StopReason::Aborted
-                | uh_types::ai::StopReason::ToolUse
-        );
-        let held = match goal_queue {
-            ThresholdGoalQueue::Queue if settled_turn => {
-                super::goal_continuation::mint_goal_continuation(mode, self).await
-            }
-            _ => None,
-        };
+        let _ = assistant;
         let outcome = run_compaction(self, engine, model, api_key).await;
-        let cancelled = outcome
-            .as_ref()
-            .err()
-            .is_some_and(uh_agent::abort::is_abort_error);
         self.finish_compaction(engine, outcome).await;
-        if cancelled && held.is_some() {
-            // TS `_clearQueuedGoalContinuationAfterCancelledThresholdCompaction`:
-            // withdraw the queued continuation and roll the slot back.
-            super::goal_continuation::rollback_goal_mint(mode).await;
-            return None;
-        }
-        held
     }
 
     /// The threshold arm's outcome→event mapping (TS `_runAutoCompaction`'s

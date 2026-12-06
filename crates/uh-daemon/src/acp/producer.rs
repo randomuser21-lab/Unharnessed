@@ -320,7 +320,7 @@ impl UpdateProducer {
 
     /// Publish a whole batch under a single lock hold. Used when a caller
     /// must make a compare-and-set and its publication one critical
-    /// section (e.g. `_meta.goal` dedupe) and when an adapter event fans
+    /// section and when an adapter event fans
     /// out to several updates: no other publisher can interleave frames
     /// between them. Returns `false` only if the producer is fenced or
     /// the sink is gone; `true` with all frames held pre-admission.

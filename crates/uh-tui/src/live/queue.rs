@@ -1,5 +1,5 @@
 use super::{
-    json, merge_images, Edit, Edited, Editing, Goal, Message, Session, Stage, Status, GOAL_WAIT,
+    json, merge_images, Edit, Edited, Editing, Message, Session, Stage,
 };
 
 impl Session {
@@ -9,6 +9,14 @@ impl Session {
     /// the screen's own does that instead. Answers whether the session
     /// goes on.
     pub(super) fn submit(&mut self, now: bool) -> bool {
+        // `/btw <question>` (alias `/side`): a side question the agent answers
+        // without adding it to the session.
+        let raw = self.desk.ui.draft.text().trim().to_string();
+        if let Some(question) = side_question(&raw) {
+            return self.ask_side(question);
+        }
+        // A normal message replaces any side question on screen.
+        self.chat.dismiss_side();
         let own = matches!(
             self.desk.ui.draft.text().trim(),
             "/quit" | "/exit" | "/login" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
@@ -148,52 +156,45 @@ impl Session {
         }
     }
 
-    /// Esc, or the mark at the box's right: the running turn stops. While
-    /// a goal is active the agent would go on by itself: the goal waits
-    /// too (`/goal pause`, once the turn has stopped).
+    /// Esc, or the mark at the box's right: the running turn stops.
     pub(super) fn halt(&mut self) {
-        if !self.chat.goal.as_ref().is_some_and(Goal::going) {
-            return self.stop();
-        }
-        if self.goal_acts("/goal pause") {
-            self.stop();
-        }
+        self.stop();
     }
 
-    /// A goal that waits goes on (`/goal resume`), once nothing runs.
-    pub(super) fn resume_goal(&mut self) {
-        if self.chat.goal.as_ref().is_some_and(Goal::waits) {
-            self.goal_acts("/goal resume");
-        }
-    }
 
-    /// The goal goes: the running turn stops, then `/goal clear`. One
-    /// reached or failed just leaves the box.
-    pub(super) fn end_goal(&mut self) {
-        if self.chat.goal.as_ref().is_some_and(Goal::over) {
-            self.chat.read_goal();
-        } else if self.goal_acts("/goal clear") {
-            self.stop();
+    /// Send a side question (`/btw`): the agent answers it off to the side,
+    /// leaving the session untouched. The answer shows as a transient follow-up;
+    /// Esc returns. Answers whether the session goes on.
+    fn ask_side(&mut self, question: String) -> bool {
+        self.desk.ui.draft.take();
+        if question.is_empty() {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((ui.wall, "Ask a side question: /btw <question>".to_string()));
+            return true;
         }
-    }
-
-    /// A button of the goal's sends `command`, first in line; pressed
-    /// again before the goal moved, it does not act twice. Answers
-    /// whether it acted.
-    pub(super) fn goal_acts(&mut self, command: &'static str) -> bool {
-        let Some(status) = self.chat.goal.as_ref().map(|goal| goal.status) else {
-            return false;
+        if self.chat.busy() {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((
+                ui.wall,
+                "Let the agent finish, then ask a side question.".to_string(),
+            ));
+            return true;
+        }
+        let Some(session) = self.open().map(ToOwned::to_owned) else {
+            return true;
         };
-        let now = self.now();
-        let pressed = (now, status, command);
-        let again = |(at, stood, sent): (f64, Status, &str)| {
-            sent == command && stood == status && now - at < GOAL_WAIT
-        };
-        if self.open().is_none() || self.pressed.is_some_and(again) {
-            return false;
-        }
-        self.pressed = Some(pressed);
-        self.control = Some(command);
+        self.chat.dismiss_side();
+        self.side(&session, &question);
         true
     }
+}
+
+/// The question of a `/btw` (alias `/side`) line, when it is one.
+fn side_question(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim()),
+        None => (rest, ""),
+    };
+    (name == "btw" || name == "side").then(|| args.to_string())
 }

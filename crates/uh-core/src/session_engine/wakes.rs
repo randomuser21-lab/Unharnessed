@@ -1,7 +1,6 @@
 //! Deferred wake-ups of an idle in-process session (`-p` and ACP): a
-//! detached `bash()` completion, a quota park's reset, the goal's no-progress
-//! backoff, and the goal continuation owed behind a running `bash()`. The daemon worker owned them before
-//! (`bash_notices`, the quota-resume and goal-backoff cron jobs); the
+//! detached `bash()` completion and a quota park's reset. The daemon worker
+//! owned them before (`bash_notices`, the quota-resume cron jobs); the
 //! in-process hosts now drive them through [`SessionEngine::next_wake`].
 //!
 //! The kernel sends `bash.completed` when a background `bash()` outlives
@@ -19,7 +18,6 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::engine::SessionEngine;
-use super::goal_driver::GOAL_BACKOFF_WAKE_MARKER_TEXT;
 use super::messages::{create_async_bash_completion_message, mark_async_bash_timeout};
 use super::provider_park::QUOTA_RESUME_MARKER_TEXT;
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
@@ -28,13 +26,12 @@ use crate::kernel::shared::{host_handler, HostRequestHandlers};
 /// running beside it: the notices then go together, in one turn.
 const NOTICE_BATCH_MS: u64 = 2 * 60 * 1000;
 
-/// Cap on the completion notices queued per kind. A goal that stays blocked
-/// for a long time keeps producing `bash.completed`/`ipython` notices that
-/// nothing drains (`take_due_wake_inner` returns early while blocked); without
-/// a cap they pile up without bound and then deliver in one huge turn at
-/// unblock. Past the cap the oldest notices drop and a single coalescing
-/// marker row reports how many went (added at delivery, so markers cannot
-/// accumulate either).
+/// Cap on the completion notices queued per kind. A session that cannot
+/// drain them for a long time keeps producing `bash.completed`/`ipython`
+/// notices; without a cap they pile up without bound and then deliver in
+/// one huge turn. Past the cap the oldest notices drop and a single
+/// coalescing marker row reports how many went (added at delivery, so
+/// markers cannot accumulate either).
 const MAX_PENDING_NOTICES: usize = 256;
 
 /// What wakes an idle session.
@@ -45,24 +42,20 @@ pub enum Wake {
     BashDone(Vec<uh_types::session::CustomMessage>),
     /// Detached `ipython` cells finished: injected as `[ipython-done]` rows.
     IpythonDone(Vec<uh_types::session::CustomMessage>),
-    /// A timed wake (quota reset, goal backoff): the turn runs on this
+    /// A timed wake (a quota reset): the turn runs on this
     /// marker prompt.
     Marker(&'static str),
-    /// The goal's wait on a command is over: the turn runs on the continuation
-    /// the host takes at admission
-    /// ([`SessionEngine::take_owed_goal_continuation`]).
-    GoalContinuation,
 }
 
 impl Wake {
-    /// What woke the session: `bash`, `quota` or `goal`.
+    /// What woke the session: `bash`, `ipython`, `quota` or `marker`.
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
             Wake::BashDone(_) => "bash",
             Wake::IpythonDone(_) => "ipython",
             Wake::Marker(text) if *text == QUOTA_RESUME_MARKER_TEXT => "quota",
-            Wake::Marker(_) | Wake::GoalContinuation => "goal",
+            Wake::Marker(_) => "marker",
         }
     }
 }
@@ -86,8 +79,8 @@ struct WakeState {
     /// Finished detached ipython cells, oldest first.
     ipython_notices: Vec<uh_types::session::CustomMessage>,
     /// Completion notices dropped because the queues were full while the
-    /// session could not drain them (a blocked goal); reported once as a
-    /// coalescing marker at the next delivery.
+    /// session could not drain them; reported once as a coalescing marker
+    /// at the next delivery.
     notices_dropped: usize,
     ipython_notices_dropped: usize,
     /// Set by the engine from the session's job registry so `-p` keeps waiting
@@ -97,8 +90,6 @@ struct WakeState {
     quota_resume_at_ms: Option<u64>,
     /// Parks of the current quota episode; a turn that succeeds ends it.
     quota_parks_used: u32,
-    /// The goal backoff deadline last seen open; due once it passes.
-    goal_wake_at_ms: Option<u64>,
 }
 
 impl SessionWakes {
@@ -140,7 +131,7 @@ impl SessionWakes {
         }
         let mut state = self.state();
         state.ipython_notices.extend(notices);
-        // Past the cap the oldest drop: a blocked goal must not let the queue
+        // Past the cap the oldest drop: a session that cannot drain must not let the queue
         // grow without bound. The dropped count becomes one marker at delivery.
         if state.ipython_notices.len() > MAX_PENDING_NOTICES {
             let excess = state.ipython_notices.len() - MAX_PENDING_NOTICES;
@@ -161,9 +152,7 @@ impl SessionWakes {
     /// needs no keeping: it stays owed until a boundary delivers it, and is
     /// judged due again.
     pub fn requeue(&self, wake: Wake) {
-        if !matches!(wake, Wake::GoalContinuation) {
-            self.state().requeued.push_front(wake);
-        }
+        self.state().requeued.push_front(wake);
     }
 
     fn state(&self) -> MutexGuard<'_, WakeState> {
@@ -269,12 +258,6 @@ impl SessionWakes {
         self.state().quota_parks_used = 0;
     }
 
-    /// Drop the queued completion notices (the work they report is over).
-    pub(crate) fn drop_notices(&self) {
-        let mut state = self.state();
-        state.notices.clear();
-        state.notices_dropped = 0;
-    }
 }
 
 fn ipython_notice_matches(row: &uh_types::session::CustomMessage, handle: &str) -> bool {
@@ -344,28 +327,8 @@ impl SessionEngine {
         &self.wakes
     }
 
-    /// The cleanup after the goal completed (since the last call): the
-    /// commands it left running stop without a notice and the queued notices
-    /// drop, so nothing wakes a session whose work is done. Returns whether
-    /// the goal had completed.
-    pub async fn stop_after_completed_goal(&self) -> bool {
-        if !self.goal_driver.lock().await.take_completed() {
-            return false;
-        }
-        // No kernel running: no command is left either.
-        if let Err(error) = self.bash_activity("kill_all", None, 50).await {
-            tracing::debug!("no commands to stop after the goal completed: {error:#}");
-        }
-        if let Err(error) = self.task_activity("kill_all", None).await {
-            tracing::debug!("no background tasks to stop after the goal completed: {error:#}");
-        }
-        self.wakes.drop_notices();
-        true
-    }
-
     /// Whether a `bash()` command of this session still runs, as the kernel
-    /// lists them (the goal's wait reads the same list). A failed list or a
-    /// dead kernel counts as none.
+    /// lists them. A failed list or a dead kernel counts as none.
     async fn any_command_running(&self) -> bool {
         let Ok(listed) = self.bash_activity("list", None, 50).await else {
             return false;
@@ -393,13 +356,10 @@ impl SessionEngine {
     }
 
     /// The next wake due now, if any: a requeued wake first, then the queued
-    /// `bash()` completions, a quota resume, the goal backoff (dropped when
-    /// the goal is no longer active), and the continuation owed behind a
-    /// command (after the completions: they say what ended). Completions go
-    /// together once no command runs any more, or once the oldest has waited
+    /// `bash()` completions and a quota resume. Completions go together once
+    /// no command runs any more, or once the oldest has waited
     /// [`NOTICE_BATCH_MS`]: a batch of commands wakes the model once, not
-    /// once per command. A blocked goal waits for the user: nothing wakes the
-    /// session, and the completions stay queued until the goal resumes.
+    /// once per command.
     pub async fn take_due_wake(&self) -> Option<Wake> {
         let wake = self.take_due_wake_inner().await;
         if let Some(wake) = &wake {
@@ -410,35 +370,15 @@ impl SessionEngine {
     }
 
     async fn take_due_wake_inner(&self) -> Option<Wake> {
-        if self.goal_driver.lock().await.state().status == uh_types::goal::GoalStatus::Blocked {
-            return None;
-        }
-        let owed = self.goal_driver.lock().await.owes_continuation();
         let notices_queued = !self.wakes.state().notices.is_empty();
-        // One view of the running commands for the notices and the owed
-        // continuation (the kernel's list): the notices then always come
-        // before the continuation that the same command's end released.
-        let command_running = (owed || notices_queued) && self.any_command_running().await;
-        let (goal_window, goal_active, owed_due) = {
-            let driver = self.goal_driver.lock().await;
-            (
-                driver.backoff_wake_at(),
-                driver.owns_continuation_wakeup(),
-                driver.owed_continuation_due(command_running),
-            )
-        };
+        // One view of the running commands for the notices (the kernel's
+        // list): the notices then come after the completions that the same
+        // command's end released.
+        let command_running = notices_queued && self.any_command_running().await;
         let now = now_ms();
         let mut state = self.wakes.state();
         if let Some(wake) = state.requeued.pop_front() {
             return Some(wake);
-        }
-        match goal_window {
-            Some(at) => state.goal_wake_at_ms = Some(at),
-            // The window closed early (a turn made progress): no wake.
-            None if state.goal_wake_at_ms.is_some_and(|at| at > now) => {
-                state.goal_wake_at_ms = None;
-            }
-            None => {}
         }
         // Delivery mode is fixed by job state: immediate when nothing else
         // runs, otherwise batched like the bash notices.
@@ -474,32 +414,22 @@ impl SessionEngine {
             state.quota_resume_at_ms = None;
             return Some(Wake::Marker(QUOTA_RESUME_MARKER_TEXT));
         }
-        if state.goal_wake_at_ms.is_some_and(|at| at <= now) {
-            state.goal_wake_at_ms = None;
-            if goal_active {
-                return Some(Wake::Marker(GOAL_BACKOFF_WAKE_MARKER_TEXT));
-            }
-        }
-        owed_due.then_some(Wake::GoalContinuation)
+        None
     }
 
     /// Wait for the next wake.
     ///
     /// With a `limit` (`-p`), the wait returns `None` once the limit passes,
     /// and at once when nothing can wake the session any more: no queued
-    /// notice, no live background `bash()`, no quota park, no open goal
-    /// backoff. A goal waiting on a command has its own window and outlasts
-    /// the limit: it would otherwise die with the command it waits for.
-    /// Without a limit (ACP) it never gives up and sleeps until something
-    /// changes.
+    /// notice, no live background `bash()`, no quota park. Without a limit
+    /// (ACP) it never gives up and sleeps until something changes.
     pub async fn next_wake(&self, limit: Option<Duration>) -> Option<Wake> {
         let limit_at = limit.map(|limit| Instant::now() + limit);
         loop {
             if let Some(wake) = self.take_due_wake().await {
                 return Some(wake);
             }
-            let owed_wake_at = self.goal_driver.lock().await.owed_continuation_wake_at();
-            let give_up_at = limit_at.filter(|_| owed_wake_at.is_none());
+            let give_up_at = limit_at;
             // `background_work()` probes `wakes.state()` internally. Computing
             // it before taking the guard below avoids a re-entrant std::sync
             // Mutex lock, which deadlocked the wake loop as soon as an
@@ -517,8 +447,6 @@ impl SessionEngine {
                 [
                     ipython_deadline,
                     state.quota_resume_at_ms,
-                    state.goal_wake_at_ms,
-                    owed_wake_at,
                     state
                         .notices
                         .first()

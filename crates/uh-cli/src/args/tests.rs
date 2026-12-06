@@ -172,12 +172,6 @@ fn end_of_options_marker() {
 }
 
 #[test]
-fn goal_budget_requires_goal() {
-    let parsed = parse(&["--goal-token-budget", "5"]);
-    assert_eq!(last_error(&parsed), "--goal-token-budget requires --goal");
-}
-
-#[test]
 fn positive_int_rejects_zero_and_text() {
     let parsed = parse(&["--autonomous-max-turns", "0"]);
     assert_eq!(

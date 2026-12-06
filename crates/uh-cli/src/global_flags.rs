@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crate::args::declared_flags;
 
 /// Value flags that also accept free-form text starting with a single dash.
-const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
+const FREEFORM_VALUE_FLAGS: [&str; 1] = ["--autonomous-gate"];
 /// Prompt value flags whose text may look like a long option.
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
@@ -450,7 +450,6 @@ mod tests {
             "--model",
             "--provider",
             "--mode",
-            "--goal",
             "--system-prompt",
         ] {
             assert!(value.contains(long), "{long} should be a value flag");

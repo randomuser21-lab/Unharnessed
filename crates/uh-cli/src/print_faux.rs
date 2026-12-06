@@ -137,7 +137,7 @@ pub(crate) async fn build_faux_engine_with(
     // seam): once the queued responses run out, the provider re-serves the
     // last response on every further call instead of erroring with "No more
     // faux responses queued". Opt-in for harnesses whose flow keeps calling
-    // the model past the script's depth (an active goal's continuation churn,
+    // the model past the script's depth (an autonomous continuation churn,
     // or a summarizer arm that would otherwise starve the turn responses);
     // the default stays the finite response budget.
     let repeat_last_response = script
@@ -220,7 +220,6 @@ pub(crate) async fn build_faux_engine_with(
             // The faux engine is a Rust-only verification harness, not a
             // product surface: no background kernel boot in tests.
             prewarm_ipython_kernel: None,
-            queued_goal_context_purge: None,
             queued_steering_probe: None,
             image_model_router: None,
         },

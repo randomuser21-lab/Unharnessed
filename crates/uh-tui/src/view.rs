@@ -1,7 +1,6 @@
 //! The screen: the conversation on the left, the kernel's panel on the
 //! right, the message box under the conversation. Its look: one page,
 //! surfaces told apart by a step of lightness, the cyan for what is live.
-//! On top of the message box, the conversation's goal while it has one.
 //! Over the message box, while an `@` word is written, the
 //! folder's files it may name; while the message starts with a `/`, the
 //! commands, prompts and skills it may run (`slash`); or the menu the user
@@ -54,9 +53,6 @@ const OUTPUT_ROWS: usize = 12;
 const PLACEHOLDER: &str = "Ask Unharnessed";
 /// The mark that stops the agent: a click on it does.
 const STOP: char = '■';
-/// The mark of what lets a goal that waits go on, and of what ends a goal
-/// or stops a command.
-const PLAY: char = '▶';
 const END: &str = "×";
 /// The marks of an image a message carries, and of a message being changed.
 const IMAGE: &str = "▣";

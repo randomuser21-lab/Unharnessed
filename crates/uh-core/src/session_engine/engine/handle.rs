@@ -31,38 +31,23 @@ impl SessionEngine {
         std::sync::Arc::clone(&self.ipython_jobs)
     }
 
-    /// Withdraw the queued goal-context turns (TS `_clearQueuedGoalContexts`
-    /// at the `_pauseGoal`/`_clearGoal`/`_startGoal` command sites): a
-    /// minted continuation waiting in the embedding's queue never runs
-    /// behind a paused/cleared/replaced goal. The daemon worker owns the
-    /// queue lanes; embeddings without one (in-session engines) have no
-    /// queued goal contexts and installed no seam.
-    pub fn purge_queued_goal_contexts(&self) {
-        if let Some(purge) = &self.queued_goal_context_purge {
-            purge();
-        }
-    }
-
     /// Go back to `entry_id`, an entry on the current branch, while no
     /// turn runs: the conversation goes on from there, what came after
-    /// stays in the file on a branch of its own, and the goal and todo
-    /// state follow the branch. The kernel keeps what it holds.
+    /// stays in the file on a branch of its own, and the todo state follows
+    /// the branch. The kernel keeps what it holds.
     ///
     /// # Errors
     ///
     /// Returns an error when the full history cannot be read, or when
     /// `entry_id` is not on the current branch.
     pub async fn rewind_to(&self, entry_id: &str) -> anyhow::Result<()> {
-        // The driver-first lock order the goal arms use, with ledger and todo
-        // ahead of goal to match the host-handler lock order (ledger/todo ->
-        // goal -> session).
+        // Ledger and todo ahead of the session to match the host-handler
+        // lock order (ledger/todo -> session).
         let mut ledger = self.ledger_driver.lock().await;
         let mut todo = self.todo_driver.lock().await;
-        let mut driver = self.goal_driver.lock().await;
         self.session.rewind_to(entry_id).await?;
         let persistence = self.session.shared_persistence();
         let session = persistence.lock().await;
-        driver.reload_from_branch(&session);
         todo.reload_from_branch(&session);
         ledger.reload_from_branch(&session);
         Ok(())

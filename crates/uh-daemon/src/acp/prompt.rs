@@ -4,7 +4,7 @@
 //! the reader loop can keep serving session/cancel and session/close.
 //!
 //! The agent also starts turns on its own ([`start_wake_turn`]): a detached
-//! `bash()` completion, a goal backoff or a quota reset wakes an idle
+//! `bash()` completion or a quota reset wakes an idle
 //! session (`UNHARNESSED_PLAN.md` Q7). Such a turn streams like a prompt
 //! turn but answers no request; a client prompt waits for it to settle.
 

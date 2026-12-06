@@ -1,6 +1,6 @@
 //! The conversation as the agent tells it over ACP: what the user sent
 //! (with its images), what the agent streamed back (reasoning, text,
-//! Python cells), what it used, its kernel, its goal, the providers it can
+//! Python cells), what it used, its kernel, the providers it can
 //! use, its settings, the models and the reasoning efforts its session can
 //! be set to, and the folder's saved conversations. It can go back to
 //! before a message (`REWIND`): that message and what came after then
@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::goal::Goal;
 use crate::history::{self, Saved};
 use crate::json::why;
 use crate::kernel::{Kernel, Preview};
@@ -42,12 +41,6 @@ pub(crate) const REWIND: &str = "_unharnessed/session/rewind";
 /// Where a prompt names its images, for this screen: the agent takes their
 /// bytes only.
 const NAMES: &str = "/_meta/unharnessedTui/images";
-
-/// What a prompt the user did not write carries beside its blocks (`_meta`).
-#[must_use]
-pub(crate) fn quiet() -> Value {
-    serde_json::json!({ "unharnessedTui": { "quiet": true } })
-}
 
 /// What a prompt with images carries beside its blocks (`_meta`): their names.
 #[must_use]
@@ -191,6 +184,9 @@ pub(crate) struct Turn {
     /// A turn of a saved conversation that came back: how long it took, and
     /// its reasoning, was not kept.
     pub replayed: bool,
+    /// A side question (`/btw`): shown as a transient follow-up, never added
+    /// to the transcript or the session log.
+    pub side: bool,
 }
 
 impl Turn {
@@ -264,10 +260,6 @@ pub(crate) struct Chat {
     pub history: Option<Vec<Saved>>,
     pub history_error: Option<String>,
     pub kernel: Kernel,
-    /// The conversation's goal, while the message box shows one.
-    pub goal: Option<Goal>,
-    /// The goal's status as the agent last named it, to tell when it changes.
-    goal_named: Option<String>,
     /// The providers the agent can use, and the sign-in under way.
     pub providers: Providers,
     /// The agent's settings, its MCP servers and its skills.
@@ -312,7 +304,39 @@ mod flow;
 mod tools;
 mod update;
 
-impl Chat {}
+impl Chat {
+    /// The active side question (`/btw`): the last turn, while it is one.
+    pub(crate) fn side_turn(&self) -> Option<usize> {
+        self.turns
+            .last()
+            .filter(|turn| turn.side)
+            .map(|_| self.turns.len() - 1)
+    }
+
+    /// Drop the trailing side turn(s); the main conversation is untouched.
+    /// Answers whether one was there. A side turn is always the last row (a
+    /// normal message dismisses it first), so this truncates the tail and
+    /// forgets the ids that pointed past it.
+    pub(crate) fn dismiss_side(&mut self) -> bool {
+        let count = self.turns.iter().rev().take_while(|turn| turn.side).count();
+        if count == 0 {
+            return false;
+        }
+        let first = self.turns.len() - count;
+        self.turns.truncate(first);
+        self.ids.retain(|_, turn| *turn < first);
+        if self.sent_turn.is_some_and(|turn| turn >= first) {
+            self.sent_turn = None;
+        }
+        if self.live.is_some_and(|turn| turn >= first) {
+            self.live = None;
+        }
+        self.streaming = None;
+        self.thinking = None;
+        self.compacting = None;
+        true
+    }
+}
 
 fn compacts(turn: &Turn) -> bool {
     let text = turn.prompt.as_deref().unwrap_or_default();
@@ -375,6 +399,7 @@ mod tests {
             at: 0.0,
             began: 0.0,
             ended: None,
+            side: false,
             replayed: false,
         }
     }

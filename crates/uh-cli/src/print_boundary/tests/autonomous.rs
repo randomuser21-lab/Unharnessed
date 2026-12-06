@@ -37,12 +37,10 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
         dir.path(),
     ));
     let _accounting = run.wire_accounting(engine.session.agent()).await;
-    let goal = std::sync::Arc::new(crate::print_goal::PrintGoalSurface::new(false));
     crate::print_autonomous::wire_continuation_hook(
         &engine,
         engine.session.agent(),
         &model,
-        &goal,
         &run,
     );
     admit(
@@ -86,7 +84,7 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
                 if payload.custom_type == "autonomous_status"
         )));
     let stderr = run
-        .exit_stderr(false)
+        .exit_stderr()
         .await
         .expect("the limit stop exits non-zero");
     assert!(stderr.starts_with("Autonomous run stopped before terminal evidence;"));

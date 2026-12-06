@@ -19,7 +19,6 @@
 //! preserved across a rewrite.
 
 pub mod ai;
-pub mod goal;
 pub mod memory_release;
 pub mod platform;
 pub mod session;

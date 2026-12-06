@@ -56,10 +56,10 @@ pub(crate) mod piped_stdin;
 pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
 pub(crate) mod print_faux;
-pub(crate) mod print_goal;
 pub(crate) mod print_image_route;
 pub mod print_runtime;
 pub(crate) mod print_session_command;
+pub(crate) mod print_surface;
 pub use print_runtime::PrintRuntime;
 
 /// Install the process-wide harness diagnostic log

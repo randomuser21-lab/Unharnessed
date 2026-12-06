@@ -77,7 +77,6 @@ const DEFAULT_BACKGROUND_WAIT_MS: u64 = 10 * 60 * 1000;
 async fn settle_turn(
     engine: &uh_core::session_engine::engine::SessionEngine,
     boundary: &mut crate::print_boundary::TurnBoundary,
-    goal: &crate::print_goal::PrintGoalSurface,
     autonomous: &HeadlessAutonomous,
     model: &Model,
     api_key: Option<String>,
@@ -89,32 +88,14 @@ async fn settle_turn(
     boundary
         .run_at_settled_turn(engine, model, api_key.clone())
         .await?;
-    // The goal boundary's queue drain: the threshold-held continuation
-    // (minted ahead of the boundary's compaction) and the budget-limit
-    // steer (armed at the crossing turn's message end) run as this
-    // invocation's follow-up turns, each crossing the same boundary
-    // pair; a turn that still ends in a terminal error fails an active
-    // goal once the arms could not save it (TS
-    // `_finishGoalForTerminalAssistantMessage` at `agent_end`, after
-    // `_checkCompaction`).
-    let goal_owns_boundary = goal
-        .drive_boundary(engine, boundary, model, api_key.clone())
-        .await?;
-    // The autonomous arm runs only when the goal does not own the
-    // boundary (TS `_getContinuationMessages`: the goal arm takes
-    // exclusive priority; autonomous is never consulted while a goal
-    // is active).
-    if !goal_owns_boundary {
-        // The held threshold continuation drains as this invocation's
-        // follow-up turn (TS's queued `followUp` admission); its own
-        // natural end churns the in-run hook again. The stop surfaces
-        // only through the headless exit contract (TS: no row, no
-        // stream frame).
-        autonomous
-            .drive_boundary(engine, boundary, model, api_key)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-    }
+    // The held threshold continuation drains as this invocation's
+    // follow-up turn (TS's queued `followUp` admission); its own natural
+    // end churns the in-run hook again. The stop surfaces only through the
+    // headless exit contract (TS: no row, no stream frame).
+    autonomous
+        .drive_boundary(engine, boundary, model, api_key)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
     Ok(())
 }
 
@@ -174,12 +155,10 @@ fn select_print_terminal_result(messages: &[AgentMessage]) -> HeadlessTerminalRe
 /// stream frame).
 ///
 /// Once the prompts settle, the run waits for the session's wakes (a
-/// background `bash()` that outlived its cell, the goal's backoff, a quota
-/// park, a goal's wait on a command) and runs each as a turn through the same
-/// boundaries. Each wait is bounded by `--background-wait-ms` and by the
-/// autonomous run's deadline, except a goal's wait on a command, which has its
-/// own window; the commands still alive at exit die with the kernel. A blocked
-/// goal ends the run: nobody here can answer it.
+/// background `bash()` that outlived its cell, a quota park) and runs each as
+/// a turn through the same boundaries. Each wait is bounded by
+/// `--background-wait-ms` and by the autonomous run's deadline; the commands
+/// still alive at exit die with the kernel.
 pub(super) async fn run_prompts_and_emit(
     engine: &std::sync::Arc<uh_core::session_engine::engine::SessionEngine>,
     model: &Model,
@@ -214,16 +193,9 @@ pub(super) async fn run_prompts_and_emit(
                 .await,
         );
     }
-    // The goal continuation surface (the #252 residue): the usage
-    // accounting publishes `goal_update` frames, the in-loop hook runs an
-    // active goal's continuations inside the same agent run (the TS
-    // `getContinuationMessages` seam), and the driver drains the queued
-    // turns (the budget-limit steer, the threshold-held continuation) as
-    // this invocation's follow-up runs. Wired in every output mode — the
-    // loop runs identically in text mode, only silently.
-    let goal = std::sync::Arc::new(crate::print_goal::PrintGoalSurface::new(json_mode));
-    goal.seed_publish_baseline(engine).await;
-    let goal_accounting = goal.wire_accounting(engine, engine.session.agent()).await;
+    // The print event surface for session commands (the action-phase frames
+    // and durable-row pairs); text mode runs it silently.
+    let surface = std::sync::Arc::new(crate::print_surface::PrintSurface::new(json_mode));
     // The autonomous run (the verifier/eval composition seam): the CLI
     // flags enable it, a no-flag session starts disabled and `/autonomous`
     // rewrites it live. Per-message accounting runs against the one shared
@@ -235,15 +207,14 @@ pub(super) async fn run_prompts_and_emit(
         None => HeadlessAutonomous::disabled(&options.config.cwd),
     });
     let accounting = autonomous.wire_accounting(engine.session.agent()).await;
-    // The composed natural-turn-end hook (TS `_getContinuationMessages`):
-    // the goal arm first (exclusive priority), the autonomous arm on the
-    // fall-through, the boundary gates shared (queued input, a requested
-    // compaction, the threshold arm's held continuation).
+    // The natural-turn-end hook (TS `_getContinuationMessages`): the
+    // autonomous arm mints the continuation the loop runs as the next turn
+    // of the same run; a threshold compaction due holds it for the
+    // post-compaction admission.
     crate::print_autonomous::wire_continuation_hook(
         engine,
         engine.session.agent(),
         model,
-        &goal,
         &autonomous,
     );
     let mut boundary = crate::print_boundary::TurnBoundary::new(json_mode).with_retry(
@@ -278,7 +249,7 @@ pub(super) async fn run_prompts_and_emit(
         if let Some(command) = engine.session.classify_session_command(prompt) {
             let execution = crate::print_session_command::execute_prompt_session_command(
                 engine,
-                &goal,
+                &surface,
                 model,
                 api_key.clone(),
                 &autonomous_state,
@@ -289,23 +260,6 @@ pub(super) async fn run_prompts_and_emit(
                 command_failure = Some(error);
                 break 'prompts;
             }
-            // A `/goal` start (or resume) scheduled its continuation as
-            // queued session input: the prompt wait drains it inside the
-            // same wait, as the queued turn with its action frames.
-            if let Some(continuation) = execution.continuation_message {
-                goal.run_session_command_continuation(
-                    engine,
-                    &mut boundary,
-                    model,
-                    api_key.clone(),
-                    &continuation,
-                )
-                .await?;
-            }
-            // The same queue drain a settled turn gets: held continuations
-            // and armed steers run as this prompt's follow-up turns.
-            goal.drive_boundary(engine, &mut boundary, model, api_key.clone())
-                .await?;
             continue;
         }
         // The pre-turn boundary (TS `_runPreTurnCompaction`, the full
@@ -329,7 +283,6 @@ pub(super) async fn run_prompts_and_emit(
         settle_turn(
             engine,
             &mut boundary,
-            &goal,
             &autonomous,
             model,
             api_key.clone(),
@@ -344,13 +297,6 @@ pub(super) async fn run_prompts_and_emit(
     let mut wait_expired_with_background = false;
     if command_failure.is_none() {
         loop {
-            // A finished goal ends the run: a completed one first stops the
-            // commands it left running, so none of them wakes it again.
-            if engine.stop_after_completed_goal().await
-                || engine.goal_state().await.status == uh_types::goal::GoalStatus::Blocked
-            {
-                break;
-            }
             let limit = autonomous
                 .remaining_time()
                 .await
@@ -381,19 +327,12 @@ pub(super) async fn run_prompts_and_emit(
                         .prompt(text, uh_core::session_engine::PromptOptions::default())
                         .await
                 }
-                uh_core::session_engine::wakes::Wake::GoalContinuation => {
-                    let Some(message) = engine.take_owed_goal_continuation().await else {
-                        continue;
-                    };
-                    engine.session.prompt_injected_message(&message).await
-                }
             }
             .map_err(|error| format!("{error:#}"))?;
             engine.session.agent().wait_for_idle().await;
             settle_turn(
                 engine,
                 &mut boundary,
-                &goal,
                 &autonomous,
                 model,
                 api_key.clone(),
@@ -407,7 +346,6 @@ pub(super) async fn run_prompts_and_emit(
             wake_limit.as_millis()
         );
     }
-    goal_accounting.unsubscribe().await;
     accounting.unsubscribe().await;
     if let Some(subscription) = unsubscribe {
         subscription.unsubscribe().await;
@@ -444,8 +382,8 @@ pub(super) async fn run_prompts_and_emit(
                 // A failed slash-command result sets the exit code but
                 // carries its explanation in `stdout_text`; stdout is
                 // success-only, so without this the run exits 1 with no
-                // output on either stream (e.g. a malformed `/goal
-                // --budget`). Surface the content on stderr instead.
+                // output on either stream (e.g. a malformed command).
+                // Surface the content on stderr instead.
                 let text = primary.stdout_text();
                 eprintln!("{text}");
             }
@@ -462,8 +400,7 @@ pub(super) async fn run_prompts_and_emit(
         }
     }
     // The TS print-mode autonomous contract applies to both output modes.
-    let goal_blocked = engine.goal_state().await.status == uh_types::goal::GoalStatus::Blocked;
-    if let Some(stderr) = autonomous.exit_stderr(goal_blocked).await {
+    if let Some(stderr) = autonomous.exit_stderr().await {
         eprintln!("{stderr}");
         exit_code = 1;
     }

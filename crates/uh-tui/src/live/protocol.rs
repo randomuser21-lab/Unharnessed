@@ -222,16 +222,6 @@ impl Session {
                 self.chat.rewinding(turn);
                 self.ask(REWIND, &json!({ "sessionId": session, "to": to }));
             }
-        } else if let Some(command) = self.control.take_if(|_| !self.chat.busy()) {
-            // The user did not write it: it shows no message.
-            self.ask(
-                "session/prompt",
-                &json!({
-                    "sessionId": session,
-                    "prompt": [{ "type": "text", "text": command }],
-                    "_meta": chat::quiet(),
-                }),
-            );
         } else if !self.chat.busy() {
             // Nothing runs: what was for the turn goes first, as a prompt;
             // then the first that waits, unless it is being changed.
@@ -301,6 +291,21 @@ impl Session {
             params["_meta"] = chat::named(&message.images);
         }
         params
+    }
+
+    /// Send a side question (`/btw`): the agent answers it without adding it to
+    /// the session. The request is marked so the turn leaves no row in the log.
+    pub(super) fn side(&mut self, session: &str, question: &str) {
+        self.ask(
+            "session/prompt",
+            &json!({
+                "sessionId": session,
+                "prompt": [{ "type": "text", "text": question }],
+                "_meta": { "unharnessedTui": { "side": true } },
+            }),
+        );
+        // The conversation follows what comes.
+        self.desk.ui.top = None;
     }
 
     pub(super) fn prompt(&mut self, session: &str, message: &Message) {

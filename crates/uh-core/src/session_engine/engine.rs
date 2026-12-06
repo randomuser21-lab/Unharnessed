@@ -44,11 +44,6 @@ pub struct SessionEngineConfig {
     /// The full registry model (input modalities for `model.info`); the
     /// engine derives minimal facts from `model` when absent.
     pub model_info: Option<uh_types::ai::Model>,
-    /// The embedding's queued-goal-context purge (TS
-    /// `_clearQueuedGoalContexts`, invoked at the pause/clear/start command
-    /// sites and after a kernel `goal.complete` settles the goal): the
-    /// daemon worker's queue purge.
-    pub queued_goal_context_purge: Option<super::runtime::QueuedGoalContextPurge>,
     /// TS `_steeringStopPending` (the session's `shouldStopAfterTurn`/
     /// `shouldStopBeforeTurn` hooks): `true` while steering-lane session
     /// actions are queued or mid-selection, so the running turn stops at
@@ -87,22 +82,12 @@ pub struct SessionEngine {
     pub prompt_templates: Vec<PromptTemplate>,
     pub agents_files: Vec<crate::resources::ContextFile>,
     pub system_prompt: String,
-    /// The session's goal driver: the same instance the kernel `goal.*`
-    /// host handlers reach, so `/goal` and `goal.complete()` in the kernel
-    /// observe one state machine.
-    pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
     /// The same shared todo driver the kernel `todo.*` handlers reach, so
     /// rewinds can adopt the plan of the branch they switch to.
     pub todo_driver: std::sync::Arc<tokio::sync::Mutex<crate::todos::TodoDriver>>,
     /// The same shared task-ledger driver the kernel `ledger.*` handlers
     /// reach, so rewinds and compaction guidance observe one state.
     pub ledger_driver: std::sync::Arc<tokio::sync::Mutex<crate::ledger::LedgerDriver>>,
-    /// The embedding's queued-goal-context purge (TS
-    /// `_clearQueuedGoalContexts`): the session-command surfaces
-    /// (`/goal` pause/clear/start) and the kernel's `goal.complete`
-    /// withdraw queued goal-context turns through it. `None` when the
-    /// embedding owns no queue (the in-session engines).
-    pub queued_goal_context_purge: Option<super::runtime::QueuedGoalContextPurge>,
     /// The session's MCP manager: host-side auth gating and the source the
     /// `mcp.*` kernel host handlers (config/refresh) resolve against. The
     /// daemon's `replace_acp_mcp_servers` wire command reaches it through
@@ -112,14 +97,14 @@ pub struct SessionEngine {
     /// The session's kernel provisioner. The engine is the STRONG owner on
     /// purpose: the `ipython` tool on the agent and the compaction
     /// kernel-state probe on the session hold weak references, because the
-    /// kernel's host handlers reach back into the session (goal state,
-    /// turn-boundary requests) — a strong edge anywhere on that return path
+    /// kernel's host handlers reach back into the session (turn-boundary
+    /// requests) — a strong edge anywhere on that return path
     /// loops the graph and keeps a dropped session's kernel process alive
     /// until the process exits.
     pub(crate) provisioner: std::sync::Arc<crate::kernel::provisioner::IpythonKernelProvisioner>,
     /// The deferred wakes of the idle session (detached `bash()`
-    /// completions, a quota park, the goal backoff): the in-process
-    /// hosts drain them through [`SessionEngine::next_wake`].
+    /// completions, a quota park's reset): the in-process hosts drain them
+    /// through [`SessionEngine::next_wake`].
     pub(crate) wakes: std::sync::Arc<super::wakes::SessionWakes>,
     /// Session-owned registry of detached `ipython` jobs: handles, barriers,
     /// permits and finish notices. The single owner of background-job state.

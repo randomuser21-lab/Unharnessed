@@ -1,5 +1,5 @@
 //! The prompt turn's body: the engine admission, the autonomous continuation /
-//! compaction settle loop, and the session-command / goal-continuation segments
+//! compaction settle loop, and the session-command segments
 //! that run inside it.
 
 use std::sync::Arc;
@@ -12,8 +12,7 @@ use uh_core::session_engine::session_commands::execute_session_command;
 use uh_core::session_engine::session_commands::SessionCommandParams;
 use uh_core::session_engine::{PromptOptions, PromptOutcome, StreamingBehavior};
 
-use super::super::compaction_arms::{CompactionCheckRun, ThresholdGoalQueue};
-use super::super::goal_continuation;
+use super::super::compaction_arms::CompactionCheckRun;
 use super::super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
 use super::super::session::{self, AcpSession, TurnBoundary};
 use super::super::types::AcpSessionUpdate;
@@ -23,7 +22,7 @@ use super::settle::{cancelled_before_start, clear_prompt_slot, settle_turn};
 use super::turn::{admit_wake, retry_failed_turn, TurnStart};
 
 /// Hard ceiling on the settle loop's continuations: a backstop against a
-/// driver that re-mints a goal/autonomous continuation without the
+/// driver that re-mints an autonomous continuation without the
 /// transcript advancing. The non-progression guard below settles the
 /// common case (a continuation that appended nothing) on the next turn;
 /// this bound stops the pathological case where each re-mint still appends
@@ -48,6 +47,8 @@ pub(super) async fn run_prompt_turn(
     // Where the conversation stands before the prompt: going back there
     // sends it again, changed.
     let rewind_to = match &start {
+        // A side question (`/btw`) is not a rewind point: it leaves no turn.
+        TurnStart::Prompt { side: true, .. } => None,
         TurnStart::Prompt { .. } => {
             let persistence = mode.engine.session.shared_persistence();
             let session = persistence.lock().await;
@@ -59,6 +60,7 @@ pub(super) async fn run_prompt_turn(
     // prompt from a wake by it.
     let turn_start = meta::UnharnessedTurnStartMeta {
         origin: match &start {
+            TurnStart::Prompt { side: true, .. } => "side",
             TurnStart::Prompt { .. } => "prompt",
             TurnStart::Wake(_) => "wake",
         }
@@ -92,11 +94,14 @@ pub(super) async fn run_prompt_turn(
     // queues the prompt below without a session-level boundary (the
     // settled-turn check after the drain covers the turn).
     let session_command = match &start {
-        TurnStart::Prompt { prompt, .. } => mode
-            .engine
-            .session
-            .classify_session_command(&prompt.text)
-            .is_some(),
+        TurnStart::Prompt { prompt, side, .. } => {
+            // A side question never compacts or classifies as a command.
+            !*side && mode
+                .engine
+                .session
+                .classify_session_command(&prompt.text)
+                .is_some()
+        }
         TurnStart::Wake(_) => false,
     };
     if !session_command {
@@ -184,26 +189,31 @@ pub(super) async fn run_prompt_turn(
         })
     };
     let (id, admission) = match start {
-        TurnStart::Prompt { id, prompt } => {
-            let admission = mode
-                .engine
-                .session
-                .prompt_with_images(
-                    &prompt.text,
-                    prompt
-                        .images
-                        .into_iter()
-                        .map(|image| uh_agent::types::ImageContent {
-                            data: image.data,
-                            mime_type: image.mime_type,
-                        })
-                        .collect(),
-                    PromptOptions {
-                        streaming_behavior: Some(StreamingBehavior::FollowUp),
-                        queue_if_busy: true,
-                    },
-                )
-                .await;
+        TurnStart::Prompt { id, prompt, side } => {
+            let images = prompt
+                .images
+                .into_iter()
+                .map(|image| uh_agent::types::ImageContent {
+                    data: image.data,
+                    mime_type: image.mime_type,
+                })
+                .collect();
+            let options = PromptOptions {
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+                queue_if_busy: true,
+            };
+            // A side question (`/btw`) runs without touching the session.
+            let admission = if side {
+                mode.engine
+                    .session
+                    .side_prompt(&prompt.text, images, options)
+                    .await
+            } else {
+                mode.engine
+                    .session
+                    .prompt_with_images(&prompt.text, images, options)
+                    .await
+            };
             (Some(id), admission)
         }
         TurnStart::Wake(wake) => (None, admit_wake(&mode, wake).await),
@@ -245,11 +255,11 @@ pub(super) async fn run_prompt_turn(
     let ran_model_turn;
 
     match admission {
-        // Session commands (compact/goal/autonomous) never admit a
+        // Session commands (compact/autonomous) never admit a
         // model turn: the durable echo row replaces the user row. Execute
         // them and publish their namespaced events.
         Ok(PromptOutcome::SessionCommand(command)) => {
-            match run_session_command_segment(&mode, &session, &command, &mut turn_failure).await {
+            match run_session_command_segment(&mode, &session, &command).await {
                 Ok(ran) => ran_model_turn = ran,
                 Err(_) if session.cancel_requested() => {
                     cancelled_before_start(
@@ -405,25 +415,15 @@ pub(super) async fn run_prompt_turn(
         }
         // TS `_checkCompaction` at `agent_end`: the overflow arm (Case 1,
         // with its compact-and-retry), then the threshold arm (which, under
-        // the settled boundary's queue policy, mints the goal continuation
-        // before it compacts — the held turn runs after the boundary like
-        // the TS post-compaction continue).
+        // the settled boundary's queue policy).
         tracing::info!(event = "compaction_start", acp_session_id = %session.id);
-        let (check, threshold_continuation) = session
-            .check_compaction(&mode, &final_message, ThresholdGoalQueue::Queue)
-            .await;
+        let check = session.check_compaction(&mode, &final_message).await;
         tracing::info!(
             event = "compaction_end",
             acp_session_id = %session.id,
             outcome = ?check
         );
         if session.cancel_requested() {
-            if threshold_continuation.is_some() {
-                // A cancellation between the mint and the run withdraws
-                // the queued continuation (the TS cancel clears the
-                // queue and rolls the slot back).
-                goal_continuation::rollback_goal_mint(&mode).await;
-            }
             break;
         }
         // The overflow arm compacted, or the threshold stopped the run
@@ -444,15 +444,6 @@ pub(super) async fn run_prompt_turn(
         // check could not save it (an overflow recovery that re-issued
         // handled it above).
         if final_message.stop_reason == uh_types::ai::StopReason::Error {
-            // TS `_finishGoalForTerminalAssistantMessage` at `agent_end`:
-            // the failed turn fails an active goal (the state change
-            // publishes before the response settles).
-            goal_continuation::fail_goal_for_terminal_error(
-                &mode,
-                &session,
-                final_message.error_message.as_deref(),
-            )
-            .await;
             turn_failure = Some(
                 final_message
                     .error_message
@@ -461,90 +452,50 @@ pub(super) async fn run_prompt_turn(
             );
             break;
         }
-        // The threshold arm's held goal continuation runs as the
-        // post-compaction turn (TS `_schedulePostCompactionContinue` over
-        // the queued follow-up): the pre-turn compaction arms run before
-        // it like any admitted prompt, and its own settled boundary
-        // re-enters this loop.
-        if let Some(message) = threshold_continuation {
-            session.run_pre_turn_compaction(&mode).await;
-            if let Err(error) = mode.engine.session.prompt_injected_message(&message).await {
-                turn_failure = Some(format!("{error:#}"));
-                break;
-            }
-            mode.engine.session.agent().wait_for_idle().await;
-            continue;
-        }
         if session.cancel_requested() {
             break;
         }
         // TS `_getContinuationMessages` at the agent loop's natural turn
-        // end: the goal arm runs before the autonomous arm with exclusive
-        // priority — the budget-limit wrap-up steer first (the turn that
-        // crossed the goal budget), then the natural continuation mint
-        // (an active goal mints one continuation per settled boundary).
-        // A minted turn runs as the next turn of the same prompt (the
+        // end: the run falls through to the autonomous
+        // arm. A minted turn runs as the next turn of the same prompt (the
         // pre-turn compaction arms run before it like any admitted
-        // prompt); no active goal falls through to the autonomous arm.
-        match goal_continuation::goal_follow_up(&mode, &session).await {
-            goal_continuation::GoalFollowUp::Turn(message) => {
-                let message = *message;
+        // prompt).
+        match session.autonomous_follow_up(&final_message).await {
+            // A wake that came due during the run (a detached
+            // `bash()` completion, a quota reset) waits for this turn to
+            // answer: the wake watcher then runs it as a turn of its own,
+            // as a reload shows it.
+            AutonomousFollowUp::Inactive => break,
+            AutonomousFollowUp::Continue { text } => {
+                // An injected continuation runs as the next turn
+                // of the same prompt (a fresh user row: the
+                // pre-turn compaction arms run before it, like
+                // any admitted prompt); its failure settles the
+                // prompt.
                 session.run_pre_turn_compaction(&mode).await;
-                if let Err(error) = mode.engine.session.prompt_injected_message(&message).await {
+                if let Err(error) = mode
+                    .engine
+                    .session
+                    .prompt(
+                        &text,
+                        PromptOptions {
+                            streaming_behavior: Some(StreamingBehavior::FollowUp),
+                            queue_if_busy: true,
+                        },
+                    )
+                    .await
+                {
                     turn_failure = Some(format!("{error:#}"));
                     break;
                 }
                 mode.engine.session.agent().wait_for_idle().await;
             }
-            // A blocked goal hands the session back to the user: no
-            // autonomous turn, no wake runs behind it.
-            goal_continuation::GoalFollowUp::None
-                if mode.engine.goal_state().await.status == uh_types::goal::GoalStatus::Blocked =>
-            {
+            AutonomousFollowUp::Stop { reason, status } => {
+                // The stop writes no row (the TS shape): the stop
+                // reason and status ride the completion update and
+                // the response's stop reason.
+                autonomous_stop = Some((reason, status));
                 break;
-            }
-            goal_continuation::GoalFollowUp::None => {
-                // A goal that just completed stops the commands it left
-                // running: none of them wakes a session whose work is done.
-                mode.engine.stop_after_completed_goal().await;
-                match session.autonomous_follow_up(&final_message).await {
-                    // A wake that came due during the run (a detached
-                    // `bash()` completion, a goal backoff, a quota reset)
-                    // waits for this turn to answer: the wake watcher then
-                    // runs it as a turn of its own, as a reload shows it.
-                    AutonomousFollowUp::Inactive => break,
-                    AutonomousFollowUp::Continue { text } => {
-                        // An injected continuation runs as the next turn
-                        // of the same prompt (a fresh user row: the
-                        // pre-turn compaction arms run before it, like
-                        // any admitted prompt); its failure settles the
-                        // prompt.
-                        session.run_pre_turn_compaction(&mode).await;
-                        if let Err(error) = mode
-                            .engine
-                            .session
-                            .prompt(
-                                &text,
-                                PromptOptions {
-                                    streaming_behavior: Some(StreamingBehavior::FollowUp),
-                                    queue_if_busy: true,
-                                },
-                            )
-                            .await
-                        {
-                            turn_failure = Some(format!("{error:#}"));
-                            break;
-                        }
-                        mode.engine.session.agent().wait_for_idle().await;
-                    }
-                    AutonomousFollowUp::Stop { reason, status } => {
-                        // The stop writes no row (the TS shape): the stop
-                        // reason and status ride the completion update and
-                        // the response's stop reason.
-                        autonomous_stop = Some((reason, status));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -565,14 +516,11 @@ pub(super) async fn run_prompt_turn(
 }
 
 /// Execute one session command and publish its namespaced events:
-/// compaction outcomes, plus any goal state change. A goal
-/// start/resume schedules its continuation context as the turn's model
-/// segment after the command settles.
+/// compaction outcomes.
 async fn run_session_command_segment(
     mode: &AcpModeState,
     session: &Arc<AcpSession>,
     command: &uh_core::session_engine::slash_commands::SessionSlashCommand,
-    turn_failure: &mut Option<String>,
 ) -> anyhow::Result<bool> {
     // The command executor runs on one model/key pair read through the
     // config queue: a concurrent picker switch cannot hand `/compact`
@@ -625,52 +573,11 @@ async fn run_session_command_segment(
         session.publish_engine_event(&event).await;
     }
     publish_command_output(session, command.name, &execution).await;
-    if command.name == "compact" && execution.compaction.is_some() {
-        // TS `compact()`'s `didCompact` + active-goal finally arm: a
-        // successful manual compact with an active goal mints the owed
-        // continuation (the `||= !hasQueuedMessages()` arm — the direct
-        // ACP never queues work behind a session command) and the
-        // continuation runs as the turn's model segment, the scheduled
-        // continue over the queued follow-up.
-        if let Some(message) = goal_continuation::mint_goal_continuation(mode, session).await {
-            return run_goal_continuation_segment(mode, session, message, turn_failure).await;
-        }
-    }
-
-    // Any goal state change (start/status/clear/pause/resume) publishes.
-    session.publish_goal_update().await;
-
-    // A scheduled goal continuation runs as the turn's model segment; its
-    // settled turn participates in the settle loop like any model turn.
-    if let Some(message) = execution.continuation_message {
-        return run_goal_continuation_segment(mode, session, message, turn_failure).await;
-    }
     Ok(false)
 }
 
-/// Run one goal-continuation segment (a goal-context row minted by the
-/// goal commands or the compact-with-active-goal continue) as the turn's
-/// model segment: the pre-turn compaction arms run before it like any
-/// admitted prompt (TS `_runPreTurnCompaction`), the injected custom row
-/// is the turn's one representation (TS's prepared-turn primary record),
-/// and the settled turn's boundary re-enters the settle loop.
-async fn run_goal_continuation_segment(
-    mode: &AcpModeState,
-    session: &Arc<AcpSession>,
-    message: uh_types::session::CustomMessage,
-    turn_failure: &mut Option<String>,
-) -> anyhow::Result<bool> {
-    session.run_pre_turn_compaction(mode).await;
-    if let Err(error) = mode.engine.session.prompt_injected_message(&message).await {
-        *turn_failure = Some(format!("{error:#}"));
-        return Ok(false);
-    }
-    mode.engine.session.agent().wait_for_idle().await;
-    Ok(true)
-}
-
 /// Publish what a session command answered: its shown result rows (the
-/// `/goal` status, a refusal), then a skipped compaction's reason.
+/// a refusal), then a skipped compaction's reason.
 async fn publish_command_output(
     session: &Arc<AcpSession>,
     name: &str,

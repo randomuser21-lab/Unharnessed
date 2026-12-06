@@ -54,7 +54,7 @@ use uh_types::session::AgentMessage as SessionAgentMessage;
 // through the type at pub(super).
 mod events;
 
-use crate::print_goal::EventSink;
+use crate::print_surface::EventSink;
 use crate::timed::timed_run;
 pub(crate) use events::{
     compaction_end_success_event, compaction_end_unsuccessful_event, compaction_start_event,

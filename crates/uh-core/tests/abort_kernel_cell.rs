@@ -207,7 +207,6 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
         model_info: None,
         mcp_manager: None,
         prewarm_ipython_kernel: None,
-        queued_goal_context_purge: None,
         queued_steering_probe: None,
         image_model_router: None,
     })

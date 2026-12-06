@@ -87,20 +87,6 @@ pub(super) struct Cli {
     /// Do not save the session
     #[arg(long = "no-session", help_heading = "Session options")]
     no_session: bool,
-    /// Seed a persistent goal for a new root session
-    #[arg(
-        long = "goal",
-        value_name = "objective",
-        help_heading = "Session options"
-    )]
-    goal: Option<String>,
-    /// Set a positive token budget for --goal
-    #[arg(
-        long = "goal-token-budget",
-        value_name = "n",
-        help_heading = "Session options"
-    )]
-    goal_token_budget: Option<String>,
 
     // ---- Tool and resource options ----
     /// Load a skill (repeatable)

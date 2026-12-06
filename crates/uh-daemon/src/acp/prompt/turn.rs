@@ -172,6 +172,7 @@ async fn admit_session_prompt(
         TurnStart::Prompt {
             id: id.clone(),
             prompt: admitted_prompt,
+            side: params.side,
         },
         params.session_id.clone(),
         turn_id,
@@ -200,6 +201,8 @@ pub(super) enum TurnStart {
     Prompt {
         id: Value,
         prompt: session::AdmittedPrompt,
+        /// A side question (`/btw`): answered without touching the session.
+        side: bool,
     },
     /// A wake the agent runs on its own: no request waits for it.
     Wake(Wake),
@@ -254,8 +257,7 @@ pub(crate) async fn start_wake_turn(
 }
 
 /// Admit a wake's turn: a `bash()` completion runs on its injected row, a
-/// timed wake on its marker prompt, a goal's finished wait on its continuation
-/// (a turn may have delivered it meanwhile: nothing runs then).
+/// timed wake on its marker prompt.
 pub(super) async fn admit_wake(mode: &AcpModeState, wake: Wake) -> anyhow::Result<PromptOutcome> {
     match wake {
         Wake::BashDone(messages) | Wake::IpythonDone(messages) => {
@@ -270,10 +272,6 @@ pub(super) async fn admit_wake(mode: &AcpModeState, wake: Wake) -> anyhow::Resul
                 .prompt(text, PromptOptions::default())
                 .await
         }
-        Wake::GoalContinuation => match mode.engine.take_owed_goal_continuation().await {
-            Some(message) => mode.engine.session.prompt_injected_message(&message).await,
-            None => Ok(PromptOutcome::Prompt),
-        },
     }
 }
 

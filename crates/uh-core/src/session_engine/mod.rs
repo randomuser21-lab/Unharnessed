@@ -15,11 +15,8 @@ pub mod compaction_exec;
 pub mod compaction_trace;
 pub mod compaction_utils;
 pub mod engine;
-pub mod goal_boundary;
-pub mod goal_driver;
 pub mod headless;
 pub mod hierarchical_compaction;
-pub mod host_requests;
 pub mod image_model_routing;
 pub mod ipython_jobs;
 pub mod ipython_state;
@@ -52,6 +49,7 @@ mod compaction_arms;
 mod wiring;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use uh_agent::agent::Agent;
 use uh_agent::types::{AgentEvent, AgentMessage, ThinkingLevel};
@@ -80,7 +78,7 @@ pub type SystemPromptFor = Arc<dyn Fn(&str, bool) -> String + Send + Sync>;
 pub enum PromptOutcome {
     /// Input admitted to the model loop.
     Prompt,
-    /// Input recognized as a session command (compact/goal/autonomous).
+    /// Input recognized as a session command (compact/autonomous).
     /// Execution is the session engine's job; the caller observes it here.
     SessionCommand(SessionSlashCommand),
 }
@@ -91,6 +89,19 @@ pub struct PromptOptions {
     pub streaming_behavior: Option<StreamingBehavior>,
     /// Queue instead of erroring when the session is busy (agent messages).
     pub queue_if_busy: bool,
+}
+
+/// The side-question lane (`/btw`): while a side turn runs, its rows are
+/// kept out of the session log (the persistence listener is muted) and out of
+/// the live context afterwards (the transcript is truncated back to the mark
+/// the side turn started at). The main conversation is left byte-for-byte
+/// unchanged.
+#[derive(Default)]
+struct SideLane {
+    /// Mutes the persistence listener while a side turn streams.
+    suppress: Arc<AtomicBool>,
+    /// The live-context length to truncate back to once the side turn is done.
+    mark: std::sync::Mutex<Option<usize>>,
 }
 
 /// Which trailing assistant messages [`AgentSession::drop_trailing_assistant`]
@@ -117,6 +128,9 @@ fn standard_message(message: &uh_agent::types::AgentMessage) -> Option<&uh_agent
 pub struct AgentSession {
     agent: Arc<Agent>,
     session: Arc<tokio::sync::Mutex<SessionManager>>,
+    /// The side-question lane (`/btw`): mutes persistence and restores the
+    /// live context so a side turn leaves the main session unchanged.
+    side: Arc<SideLane>,
     prompt_templates: Vec<PromptTemplate>,
     slash_commands: SlashCommandRegistry,
     /// Compaction settings from the session's settings.json (TS
@@ -145,9 +159,9 @@ pub struct AgentSession {
     /// a kernel (verification harnesses) — no notice lands.
     kernel_state: Option<std::sync::Arc<dyn ipython_state::CompactionKernelProbe>>,
     /// TS `_pendingNextTurnMessages`: custom rows the NEXT admitted turn
-    /// carries ahead of its own prompt row (the CLI `--goal` seed's
-    /// continuation context, pushed at construction; taken by the next
-    /// prompt or injected turn, exactly like the TS prepared-messages take).
+    /// carries ahead of its own prompt row (pushed at construction; taken
+    /// by the next prompt or injected turn, exactly like the TS
+    /// prepared-messages take).
     pending_next_turn_rows: std::sync::Arc<std::sync::Mutex<Vec<uh_types::session::CustomMessage>>>,
     /// The skill inventory `/skill:<name>` submissions expand against (TS
     /// reads `resourceLoader.getSkills()` at expansion time; the engine
@@ -215,18 +229,25 @@ impl AgentSession {
         session: Arc<tokio::sync::Mutex<SessionManager>>,
         prompt_templates: Vec<PromptTemplate>,
     ) -> anyhow::Result<Self> {
+        let side = Arc::new(SideLane::default());
         let persistence = session.clone();
+        let suppress = side.suppress.clone();
         agent
             .subscribe(move |event, _signal| {
                 let persistence = persistence.clone();
+                let suppress = suppress.clone();
                 Box::pin(async move {
-                    persist_event(&persistence, event).await?;
+                    // A side turn (`/btw`) leaves no row in the session log.
+                    if !suppress.load(Ordering::Relaxed) {
+                        persist_event(&persistence, event).await?;
+                    }
                     Ok(())
                 })
             })
             .await;
         let this = Self {
             agent,
+            side,
             session,
             prompt_templates,
             slash_commands: SlashCommandRegistry::builtin(),
@@ -263,8 +284,8 @@ impl AgentSession {
     }
 
     /// The shared persistence handle for host runtimes in other crates (the
-    /// daemon's ACP transport records goal usage into the same session
-    /// state as the loop).
+    /// daemon's ACP transport records usage into the same session state
+    /// as the loop).
     pub fn shared_persistence(&self) -> Arc<tokio::sync::Mutex<SessionManager>> {
         self.session.clone()
     }

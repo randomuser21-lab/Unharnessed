@@ -434,8 +434,6 @@ impl Session {
             Spot::Port(port) => (self.start.open)(&format!("http://localhost:{port}/")),
             // The desk opens and closes the panel itself.
             Spot::Panel => self.desk.toggle_panel(),
-            Spot::Play => self.resume_goal(),
-            Spot::EndGoal => self.end_goal(),
         }
         true
     }
