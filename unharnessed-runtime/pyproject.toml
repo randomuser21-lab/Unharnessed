@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
   "mcp>=2,<3",
   "tyro",
-  "dill",
+  "dill==0.4.1",
   "cloudpickle>=3,<4",
 ]
 

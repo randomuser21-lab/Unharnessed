@@ -3,6 +3,7 @@ name: todo
 description: Use this to plan and track a long, multi-step task with a persistent todo list, or to inspect the current plan.
 ---
 
+Every call is **async** — always `await` it (e.g. `await todo.add(...)`).
 The list lives in the session on the host, so it survives compaction and a
 session resume. Every call returns the whole list (`items`: `id`, `text`,
 `status` — `pending`/`in_progress`/`done`) plus `goal` (the current goal's

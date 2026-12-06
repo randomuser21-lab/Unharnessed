@@ -3,6 +3,7 @@ name: ledger
 description: Use this to record durable decisions, ruled-out approaches, invariants and exact strings for a long, multi-step task, or to inspect them after a compaction or a resume.
 ---
 
+Every call is **async** — always `await` it (e.g. `await ledger.decide(...)`).
 A compaction summarises the conversation; it cannot recover what was never
 said out loud. The ledger holds what must survive verbatim: decisions *and
 their reasons*, approaches already ruled out, invariants, exact error strings,

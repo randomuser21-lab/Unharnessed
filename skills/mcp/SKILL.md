@@ -3,7 +3,7 @@ name: mcp
 description: Use this to call tools on the user's MCP services.
 ---
 
-Use:
+Every call is **async** — always `await` it. Use:
 
 ```python
 await mcp.list_connections()        # the user's services; their connectionId is the first argument below

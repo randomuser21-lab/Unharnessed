@@ -655,6 +655,55 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "42")
             self.assertEqual(fresh.shutdown(), 0)
 
+
+    def test_first_snapshot_on_cold_kernel_with_partial_dill_captures_vars(self):
+        # Cold-start regression: if a circular import left a half-built
+        # ``dill`` in ``sys.modules`` (its ``__init__`` never bound ``_dill``,
+        # ``settings`` or ``dump``), the FIRST snapshot on a cold kernel used
+        # to skip every variable with ``AttributeError: module 'dill' has no
+        # attribute '_dill'`` (raised inside dill's own ``logger.trace_setup``),
+        # so rewind dropped nothing. The snapshot path must recover a partial
+        # dill and capture the namespace.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kernel-state.dill")
+            manifest_path = os.path.join(tmp, "kernel-state.json")
+            # First cell on the cold kernel: leave a partial dill behind (the
+            # circular-import leftover) and define the target namespace.
+            setup = "\n".join(
+                [
+                    "import sys, types, dill as _real",
+                    "_partial = types.ModuleType('dill')",
+                    "_partial.__file__ = _real.__file__",
+                    "_partial.__path__ = list(_real.__path__)",
+                    "_partial.__version__ = _real.__version__",
+                    "sys.modules['dill'] = _partial",
+                    "del sys, types, _real, _partial",
+                    "x = 41",
+                    "def bump(n):",
+                    "    return n + 1",
+                ]
+            )
+            self.assertEqual(one(self.repl.execute("c1", setup), "done")["status"], "ok")
+            # The first snapshot must capture the vars despite the partial dill.
+            self.repl.send(
+                {"type": "snapshot", "id": "s1", "path": path, "manifest_path": manifest_path}
+            )
+            done = one(self.repl.until_done("s1"), "done")
+            self.assertEqual(done["status"], "ok")
+            self.assertEqual(sorted(done["saved"]), ["bump", "x"])
+            self.assertEqual(done["skipped"], [])
+            # Rewind: a later var must be dropped by restoring the target.
+            self.assertEqual(one(self.repl.execute("c2", "post = 99"), "done")["status"], "ok")
+            self.repl.send({"type": "restore", "id": "r1", "path": path})
+            done = one(self.repl.until_done("r1"), "done")
+            self.assertEqual(done["status"], "ok")
+            self.assertEqual(sorted(done["restored"]), ["bump", "x"])
+            self.assertEqual(
+                one(self.repl.execute("c3", "[n for n in ('x', 'bump', 'post') if n in globals()]"), "result")["text"],
+                "['x', 'bump']",
+            )
+            self.assertEqual(one(self.repl.execute("c4", "bump(x)"), "result")["text"], "42")
+
     def test_stdin_eof_flushes_final_snapshot(self):
         # Host death (EOF, no shutdown request) must persist the namespace
         # tail that postdates the last explicit snapshot.

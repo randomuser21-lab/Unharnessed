@@ -1186,6 +1186,40 @@ def _read_snapshot_records(fh: Any, max_bytes: int, max_variable_bytes: int) -> 
     return records
 
 
+# Attributes a fully-initialized ``dill`` package exposes. A ``dill`` left
+# partially imported in ``sys.modules`` (a circular import that re-entered the
+# snapshot path before ``dill/__init__.py`` finished) has none of these, so the
+# first snapshot on a cold kernel would skip every variable with
+# ``AttributeError: module 'dill' has no attribute '_dill'`` (dill's own
+# ``logger.trace_setup`` reads ``dill._dill`` inside ``Pickler.dump``).
+_DILL_REQUIRED_ATTRS = ("settings", "dump", "dumps", "load", "loads", "_dill")
+
+
+def _fully_import_dill() -> Any:
+    """Return a fully-initialized ``dill``, recovering from a partial import.
+
+    ``import dill`` normally runs the whole package ``__init__`` (which binds
+    ``_dill``, ``settings`` and the dump/load functions). If a circular import
+    left a half-built ``dill`` in ``sys.modules``, the bare import returns that
+    partial module and the snapshot/restore path fails on the first attribute
+    access (``AttributeError: module 'dill' has no attribute '_dill'`` — dill's
+    own ``logger.trace_setup`` reads ``dill._dill`` inside ``Pickler.dump``), so
+    the first snapshot on a cold kernel skips every variable. Purge the partial
+    ``dill`` modules and re-import cleanly: a partial ``dill`` is never a
+    committed module (its ``__init__`` did not finish), so nothing holds a live
+    reference worth keeping, and the snapshot path is never re-entered from
+    within ``import dill`` itself.
+    """
+    import importlib
+
+    dill = importlib.import_module("dill")
+    if all(hasattr(dill, attr) for attr in _DILL_REQUIRED_ATTRS):
+        return dill
+    for name in [n for n in sys.modules if n == "dill" or n.startswith("dill.")]:
+        del sys.modules[name]
+    return importlib.import_module("dill")
+
+
 def _snapshot_serializers() -> tuple[Any, Any | None]:
     """Snapshot codecs: dill is always available, cloudpickle is opportunistic.
 
@@ -1193,7 +1227,7 @@ def _snapshot_serializers() -> tuple[Any, Any | None]:
     restoring. cloudpickle is dramatically faster on builtin containers; dill
     stays the fallback for objects cloudpickle cannot represent (notably locks).
     """
-    import dill
+    dill = _fully_import_dill()
 
     try:
         import cloudpickle
