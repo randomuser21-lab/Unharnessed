@@ -503,7 +503,7 @@ impl AgentInner {
     fn snapshot_locked(shared: &Shared) -> crate::types::AgentContext {
         crate::types::AgentContext {
             system_prompt: shared.state.system_prompt.clone(),
-            messages: shared.state.messages.as_ref().clone(),
+            messages: shared.state.messages.clone(),
             tools: shared.state.tools.clone(),
         }
     }
