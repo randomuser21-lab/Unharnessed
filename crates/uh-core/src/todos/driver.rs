@@ -62,13 +62,31 @@ impl TodoDriver {
         &self.state
     }
 
-    /// Append one step.
+    /// Append one pending step.
     ///
     /// # Errors
     ///
     /// Returns an error when the text is invalid, the list is full, or the
     /// new state cannot be persisted.
     pub fn add(&mut self, session: &mut SessionManager, text: &str) -> anyhow::Result<TodoItem> {
+        self.add_with_status(session, text, TodoStatus::Pending)
+    }
+
+    /// Append one step with an explicit initial status. This is what
+    /// `todo.add(text, status=...)` calls, so a caller can create a step
+    /// already marked `in_progress` or `done` without a follow-up
+    /// `todo.update`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is invalid, the list is full, or the
+    /// new state cannot be persisted.
+    pub fn add_with_status(
+        &mut self,
+        session: &mut SessionManager,
+        text: &str,
+        status: TodoStatus,
+    ) -> anyhow::Result<TodoItem> {
         let text = validate_todo_text(text)?;
         if self.state.items.len() >= MAX_TODO_ITEMS {
             anyhow::bail!("todo list is full (at most {MAX_TODO_ITEMS} items)");
@@ -76,7 +94,7 @@ impl TodoDriver {
         let item = TodoItem {
             id: self.state.next_id,
             text,
-            status: TodoStatus::Pending,
+            status,
             phase: None,
         };
         let mut next = self.state.clone();

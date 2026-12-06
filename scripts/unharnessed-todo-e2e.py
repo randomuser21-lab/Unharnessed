@@ -272,6 +272,33 @@ def scenario_main():
     return path, session_id
 
 
+def scenario_add_traps():
+    """Isolated checks for the two add() traps: the new id is returned at the
+    top level, and status= is accepted so a step starts in_progress."""
+    created = ("import json\n"
+               "plan = await todo.add('already started', status='in_progress')\n"
+               "print(json.dumps({'id': plan['id'], 'last': plan['items'][-1]}))\n"
+               "new_id = plan['id']\n"
+               "print(json.dumps(await todo.complete(new_id)))")
+    responses = [cell(created), "Add traps covered."]
+    agent = Agent("add-traps", responses)
+    agent.prompt("exercise the add traps")
+    replies = json_outputs(agent)
+    created_reply = next((reply for reply in replies if "id" in reply), {})
+    check("todo.add returns the new item id at the top level",
+          created_reply.get("id") == 1
+          and created_reply.get("last", {}).get("id") == 1, created_reply)
+    check("todo.add accepts status= to create an in_progress step",
+          created_reply.get("last", {}).get("status") == "in_progress",
+          created_reply.get("last"))
+    done = next((reply for reply in reversed(replies)
+                 if reply.get("items") and reply["items"][0]["status"] == "done"), {})
+    check("the captured id drives a later complete()",
+          done.get("items", [{}])[0].get("status") == "done", done)
+    check("the add-traps agent exits cleanly", agent.close() == 0)
+    print("add-traps output:", json.dumps(created_reply))
+
+
 def scenario_resume(path, session_id):
     reader = Agent("resume", [cell("import json\nprint(json.dumps(await todo.list()))"),
                               "Plan survived the resume."],
@@ -287,6 +314,7 @@ def scenario_resume(path, session_id):
 
 if __name__ == "__main__":
     baseline_probe()
+    scenario_add_traps()
     path, session_id = scenario_main()
     scenario_resume(path, session_id)
     print(("FAILED: " + ", ".join(FAILED)) if FAILED else "ALL TODO E2E CHECKS PASSED")

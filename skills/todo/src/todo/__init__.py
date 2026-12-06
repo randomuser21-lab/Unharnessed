@@ -42,10 +42,25 @@ async def list() -> dict[str, Any]:
     return await host_request("todo.list")
 
 
-async def add(text: str) -> dict[str, Any]:
-    """Append one pending step. Text is trimmed; at most 50 items of 500
-    characters each."""
-    return await host_request("todo.add", {"text": _text(text)})
+async def add(text: str, status: str | None = None) -> dict[str, Any]:
+    """Append one step and return the whole plan.
+
+    The new item starts `pending` unless `status` is given
+    (`pending`/`in_progress`/`done`). The reply's `id` is the new item's id,
+    so `new_id = (await todo.add("step"))["id"]` is the easy way to capture it
+    for a later `update`/`complete`. Text is trimmed; at most 50 items of 500
+    characters each.
+    """
+    payload: dict[str, Any] = {"text": _text(text)}
+    if status is not None:
+        if not isinstance(status, str):
+            raise TypeError(f"status must be str or None, got {type(status).__name__}")
+        if status not in STATUSES:
+            raise ValueError(
+                f"status must be one of {', '.join(STATUSES)}, got {status!r}"
+            )
+        payload["status"] = status
+    return await host_request("todo.add", payload)
 
 
 async def update(

@@ -26,8 +26,15 @@ pub fn handle_todo_host_request(
             let Some(text) = record.get("text").and_then(Value::as_str) else {
                 anyhow::bail!("todo.add text must be a string");
             };
-            driver.add(session, text)?;
-            Ok(response(driver.state()))
+            let status = match record.get("status") {
+                None | Some(Value::Null) => TodoStatus::Pending,
+                Some(Value::String(value)) => TodoStatus::parse(value).ok_or_else(|| {
+                    anyhow::anyhow!("todo.add status must be one of pending, in_progress, done")
+                })?,
+                Some(_) => anyhow::bail!("todo.add status must be a string or null"),
+            };
+            let item = driver.add_with_status(session, text, status)?;
+            Ok(response_with_id(driver.state(), Some(item.id)))
         }
         "todo.update" => {
             let id = request_id(&record, request_type)?;
@@ -76,7 +83,12 @@ fn request_id(record: &serde_json::Map<String, Value>, request_type: &str) -> an
 }
 
 fn response(state: &TodoState) -> TodoHostResponse {
+    response_with_id(state, None)
+}
+
+fn response_with_id(state: &TodoState, id: Option<u64>) -> TodoHostResponse {
     TodoHostResponse {
         items: state.items.clone(),
+        id,
     }
 }

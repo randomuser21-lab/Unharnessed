@@ -373,9 +373,24 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         ));
     }
     if !tools.iter().any(|tool| tool.name() == "verify") {
-        tools.push(uh_agent::agent_loop::verify_tool_with_budget(
+        // The verify tool runs `cargo` in the kernel's *current* working
+        // directory, resolved afresh on every call, so a cell's `os.chdir()`
+        // is honoured (it used to run in the frozen session cwd). The session
+        // cwd stays the fallback when the kernel is not running.
+        let cwd_provider: uh_agent::agent_loop::CwdProvider = {
+            let provisioner = Arc::clone(&provisioner);
+            Arc::new(move || {
+                let provisioner = Arc::clone(&provisioner);
+                Box::pin(async move {
+                    let executor = provisioner.ensure(None, None).await?;
+                    executor.cwd().await
+                })
+            })
+        };
+        tools.push(uh_agent::agent_loop::verify_tool_with_cwd(
             8,
             Some(cwd.to_string_lossy().into_owned()),
+            cwd_provider,
         ));
     }
     // The ACP agent-driven tools ride their runtime bridge.
