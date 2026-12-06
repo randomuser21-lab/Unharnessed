@@ -14,12 +14,15 @@
 //! Agent-driven compaction + nudge adapted from billion-context
 //! (https://github.com/ranxianglei/billion-context, MIT).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use uh_agent::agent::Agent;
 use uh_types::session::AgentMessage as SessionAgentMessage;
 
-use super::super::compaction::{compaction_threshold, estimate_context_tokens, CompactionSettings};
+use super::super::compaction::{
+    compaction_threshold, estimate_context_tokens, CompactionSettings,
+};
 use super::context_store::ContextSideStore;
 use crate::session::manager::SessionManager;
 
@@ -41,6 +44,10 @@ pub struct AcpRuntime {
     pub agent: OnceLock<Arc<Agent>>,
     pub window: u64,
     pub keep_recent: u64,
+    /// Monotonic block-key counter: `compress` hands out `b1, b2, ...` across
+    /// the whole session (seeded from the store) so a second call never
+    /// overwrites the first call blocks.
+    block_counter: AtomicU64,
 }
 
 impl AcpRuntime {
@@ -51,12 +58,14 @@ impl AcpRuntime {
         window: u64,
         keep_recent: u64,
     ) -> Self {
+        let block_counter = AtomicU64::new(store.max_block_index());
         Self {
             session,
             store,
             agent: OnceLock::new(),
             window,
             keep_recent,
+            block_counter,
         }
     }
 
@@ -115,25 +124,32 @@ fn finish_block(start: usize, end: usize, topic: Option<String>, body: Vec<&str>
 }
 
 /// Parse a header line `mNNNNN<sep>mNNNNN[ topic]` (or a single `mNNNNN`).
+///
+/// The first ref must be a STANDALONE token at the start of the line: after
+/// its digits the next char is end-of-line, whitespace, `-` or an en-dash. A
+/// ref glued to another token (`m00132abc`, `m00132:`) or embedded mid-line
+/// (`(m00132)`, `text m00132`) is NOT a header, so a summary that quotes a
+/// message ref never falsely splits a block.
 fn parse_header(line: &str) -> Option<(usize, usize, Option<String>)> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix('m')?;
     let (first, tail) = split_ref(rest)?;
+    let boundary = tail.is_empty()
+        || tail.starts_with(' ')
+        || tail.starts_with('\t')
+        || tail.starts_with('-')
+        || tail.starts_with('\u{2013}');
+    if !boundary {
+        return None;
+    }
     let start = first;
     // A range separator (`-` or en-dash) followed by a second ref.
-    if let Some(after) = tail
-        .strip_prefix('-')
-        .or_else(|| tail.strip_prefix('\u{2013}'))
-    {
+    if let Some(after) = tail.strip_prefix('-').or_else(|| tail.strip_prefix('\u{2013}')) {
         let after = after.trim_start();
         if let Some(after) = after.strip_prefix('m') {
             let (second, topic) = split_ref(after)?;
             let topic = topic.trim();
-            return Some((
-                start,
-                second,
-                (!topic.is_empty()).then(|| topic.to_string()),
-            ));
+            return Some((start, second, (!topic.is_empty()).then(|| topic.to_string())));
         }
     }
     // Single-ref form: the tail (if any) is the topic.
@@ -198,31 +214,74 @@ fn message_text(message: &SessionAgentMessage) -> String {
     }
 }
 
-/// The active path's addressable messages paired with their entry ids, in order
-/// (the index space the `mNNNNN` tags name). Mirrors `build_session_context`'s
-/// message production for the message/custom-message entries.
+/// The active path addressable messages paired with their entry ids, in the
+/// POST-conversion order the `mNNNNN` tags name.
+///
+/// This MUST mirror the index space `annotate` numbers: `annotate` runs on the
+/// wire messages produced by `engine_convert_to_llm`, which drops bookkeeping
+/// custom rows and excluded bash (see `messages::is_context_message`) and
+/// synthesizes the compaction summary. So we rebuild `build_session_context`
+/// message production WITH entry ids (compaction summary included) and then
+/// apply the SAME drop predicate, keeping the two index spaces aligned.
 fn addressable(session: &SessionManager) -> Vec<(String, SessionAgentMessage)> {
+    use uh_types::session::{CompactionSummaryMessage, FileEntry};
     let entries = session.retained_entries();
     let path = super::branch_entries(entries, session.get_leaf_id());
-    let mut out = Vec::new();
-    for entry in &path {
-        let id = entry.id().unwrap_or_default().to_string();
-        match entry {
-            uh_types::session::FileEntry::Message { message, .. } => {
-                out.push((id, message.clone()));
+    let id_of = |entry: &FileEntry| entry.id().unwrap_or_default().to_string();
+    let push = |entry: &FileEntry, out: &mut Vec<(String, SessionAgentMessage)>| match entry {
+        FileEntry::Message { message, .. } => out.push((id_of(entry), message.clone())),
+        FileEntry::CustomMessage { payload, .. } => out.push((
+            id_of(entry),
+            SessionAgentMessage::Custom(crate::session::create_custom_message(payload, entry)),
+        )),
+        _ => {}
+    };
+    let mut pre: Vec<(String, SessionAgentMessage)> = Vec::new();
+    // Mirror build_session_context: the LAST compaction on the path is the
+    // active boundary; its summary leads, then the retained tail, then the
+    // rows after it.
+    let compaction = path.iter().rposition(|e| matches!(e, FileEntry::Compaction { .. }));
+    if let Some(ci) = compaction {
+        let payload = match &path[ci] {
+            FileEntry::Compaction { payload, .. } => payload.clone(),
+            _ => unreachable!("compaction index checked above"),
+        };
+        let first_kept_id = payload.first_kept_entry_id.clone();
+        let mut retained: Vec<(String, SessionAgentMessage)> = Vec::new();
+        let mut found_first_kept = false;
+        for entry in &path[..ci] {
+            if id_of(entry) == first_kept_id {
+                found_first_kept = true;
             }
-            uh_types::session::FileEntry::CustomMessage { payload, .. } => {
-                out.push((
-                    id,
-                    SessionAgentMessage::Custom(crate::session::create_custom_message(
-                        payload, entry,
-                    )),
-                ));
+            if found_first_kept {
+                push(entry, &mut retained);
             }
-            _ => {}
+        }
+        pre.push((
+            id_of(&path[ci]),
+            SessionAgentMessage::CompactionSummary(CompactionSummaryMessage {
+                summary: payload.summary,
+                tokens_before: payload.tokens_before,
+                retained_message_count: Some(retained.len() as u64),
+                custom_instructions: payload.custom_instructions,
+                harness_digest: None,
+                harness_state_fingerprint: None,
+                timestamp: crate::session::timestamp_to_millis(path[ci].timestamp()),
+            }),
+        ));
+        pre.extend(retained);
+        for entry in &path[ci + 1..] {
+            push(entry, &mut pre);
+        }
+    } else {
+        for entry in &path {
+            push(entry, &mut pre);
         }
     }
-    out
+    // Apply the SAME drop rules the provider conversion applies, so the
+    // surviving (id, message) list is exactly what annotate numbers.
+    pre.retain(|(_, message)| super::super::messages::is_context_message(message));
+    pre
 }
 
 /// Run a `compress` call: fold each parsed range into the reversible store, then
@@ -244,7 +303,10 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
     let total = items.len();
     // Validate every range first, so a bad range aborts before any write.
     for block in &blocks {
-        if block.start == 0 || block.end < block.start || block.end > total {
+        if block.start == 0
+            || block.end < block.start
+            || block.end > total
+        {
             anyhow::bail!(
                 "compress: range m{:05}-m{:05} out of bounds (1..={total})",
                 block.start,
@@ -252,10 +314,31 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
             );
         }
     }
-    // Copy originals to the store, one key per block.
+    // Full-prefix coverage: the blocks must TILE 1..=last_end with no gap or
+    // overlap. The compaction collapses everything up to last_end into the
+    // summary, so an un-stored gap would be lost for good (data loss).
+    let last_end = blocks.iter().map(|block| block.end).max().unwrap_or(0);
+    let mut ordered: Vec<(usize, usize)> = blocks.iter().map(|b| (b.start, b.end)).collect();
+    ordered.sort_by_key(|&(start, _)| start);
+    let mut next = 1usize;
+    for &(start, end) in &ordered {
+        if start != next || end < start {
+            anyhow::bail!(
+                "compress: ranges must cover the full prefix 1..={last_end} with no gaps or overlaps (got m{:05}-m{:05}, expected m{:05} next)",
+                start,
+                end,
+                next
+            );
+        }
+        next = end + 1;
+    }
+    // Copy originals to the store under globally-unique monotonic keys
+    // (b1, b2, ... across the whole session) so a later call never overwrites
+    // an earlier call's blocks.
     let mut summary_parts: Vec<String> = Vec::new();
-    for (n, block) in blocks.iter().enumerate() {
-        let key = format!("b{}", n + 1);
+    for block in &blocks {
+        let n = rt.block_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = format!("b{n}");
         let originals = items[block.start - 1..block.end]
             .iter()
             .map(|(_, message)| message_text(message))
@@ -273,13 +356,14 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
     let summary = summary_parts.join("\n\n");
     // The compaction replaces up to the last range's end; the first kept entry
     // is the message right after it (empty when the range reaches the end).
-    let last_end = blocks.iter().map(|block| block.end).max().unwrap_or(0);
     let first_kept_entry_id = items
         .get(last_end)
         .map(|(id, _)| id.clone())
         .unwrap_or_default();
-    let tokens_before =
-        estimate_context_tokens(&items.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()).tokens;
+    let tokens_before = estimate_context_tokens(
+        &items.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(),
+    )
+    .tokens;
     session.append_compaction(uh_types::session::CompactionEntry {
         summary,
         first_kept_entry_id,
@@ -297,10 +381,7 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
         let loop_messages = super::super::compaction_arms::rebuilt_loop_messages_typed(rebuilt);
         agent.set_messages(loop_messages).await;
     }
-    Ok(format!(
-        "compressed {} block(s) into the reversible store",
-        blocks.len()
-    ))
+    Ok(format!("compressed {} block(s) into the reversible store", blocks.len()))
 }
 
 /// One compressible span: 1-based inclusive message range, the message count,
@@ -365,7 +446,8 @@ pub fn nudge_inputs(rt: &AcpRuntime, session: &SessionManager) -> (u64, Vec<Comp
 #[must_use]
 pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
     let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
+    let messages: Vec<SessionAgentMessage> =
+        items.iter().map(|(_, m)| m.clone()).collect();
     let estimate = estimate_context_tokens(&messages);
     let settings = CompactionSettings {
         enabled: true,
@@ -380,11 +462,7 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
     };
     format!(
         "context: ~{} tokens / window {} (threshold {})\nmessages: {} (compressible: {})",
-        estimate.tokens,
-        rt.window,
-        threshold,
-        messages.len(),
-        range
+        estimate.tokens, rt.window, threshold, messages.len(), range
     )
 }
 
@@ -396,13 +474,11 @@ pub fn annotate(messages: &[uh_types::ai::Message]) -> Vec<uh_types::ai::Message
     use uh_types::ai::{
         AssistantContentBlock, Message, TextContent, UserContent, UserContentBlock,
     };
-    let text_block = |text: String| {
-        UserContentBlock::Text(TextContent {
-            text,
-            text_signature: None,
-            rest: serde_json::Map::default(),
-        })
-    };
+    let text_block = |text: String| UserContentBlock::Text(TextContent {
+        text,
+        text_signature: None,
+        rest: serde_json::Map::default(),
+    });
     messages
         .iter()
         .enumerate()
@@ -502,7 +578,8 @@ fn wire_tokens(message: &uh_types::ai::Message) -> u64 {
                 AssistantContentBlock::Thinking(thinking) => chars(&thinking.thinking),
                 AssistantContentBlock::ToolCall(call) => {
                     chars(&call.name)
-                        + serde_json::to_string(&call.arguments).map_or(0, |json| chars(&json))
+                        + serde_json::to_string(&call.arguments)
+                            .map_or(0, |json| chars(&json))
                 }
             })
             .sum(),
@@ -518,6 +595,7 @@ fn wire_tokens(message: &uh_types::ai::Message) -> u64 {
     };
     total.div_ceil(4)
 }
+
 
 /// Run a `search_context` call: grep every stored block summary for `query`
 /// (case-insensitive) and return up to `limit` hits (default 5), each a key, a
@@ -580,7 +658,9 @@ pub async fn acp_decompress(
     }
     let record = rt.store.decompress(block_id)?;
     let Some(record) = record else {
-        return Ok(format!("decompress: no block stored under {block_id:?}"));
+        return Ok(format!(
+            "decompress: no block stored under {block_id:?}"
+        ));
     };
     if let Some(path) = to_file {
         let path = path.trim();
