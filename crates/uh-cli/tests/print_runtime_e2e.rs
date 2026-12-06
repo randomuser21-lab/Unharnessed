@@ -374,6 +374,85 @@ fn write_compaction_settings(home: &std::path::Path, settings: &serde_json::Valu
     std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
 
+/// The token/line pruning variant (`compaction.tokenPrune`): a pure,
+/// LLM-free text transform that collapses low-information content in the
+/// OLD messages before each request while the most recent
+/// `DEFAULT_KEEP_RECENT` stay byte-identical. The E2E proof: the same
+/// scripted conversation (many turns, each carrying a huge tool-output-like
+/// blob) is run twice — once with pruning OFF (the default) and once with
+/// `compaction.tokenPrune` on. The faux provider estimates usage from the
+/// serialized context (chars/4), so the pruned run's peak `totalTokens` is
+/// a fraction of the baseline's and stays under the context window.
+#[test]
+fn print_mode_token_prune_reduces_peak_total_tokens() {
+    // The peak `totalTokens` across the assistant `message_end` rows.
+    fn peak_total_tokens(stdout: &str) -> u64 {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["type"] == "message_end"
+                    && event["message"]["role"] == "assistant"
+            })
+            .filter_map(|event| event["message"]["usage"]["totalTokens"].as_u64())
+            .max()
+            .unwrap_or(0)
+    }
+
+    // A 2M window so the summarizer never fires: the only shrinker in play
+    // is the pruning transform. 20 turns, each a ~20k-char blob (past the
+    // 4k huge threshold, so each collapses to head+tail once it ages out
+    // of the keep-recent tail). The baseline peak grows with every turn;
+    // the pruned peak stays bounded by the live working set.
+    let context_window = 2_000_000u64;
+    let responses: Vec<serde_json::Value> = (0..20)
+        .map(|i| serde_json::json!({"text": format!("reply {i}")}))
+        .collect();
+    let script = serde_json::json!({
+        "contextWindow": context_window,
+        "responses": responses,
+    });
+    let prompts: Vec<String> = (0..20)
+        .map(|i| format!("turn {i} {}", "A".repeat(20_000)))
+        .collect();
+    let prompt_refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+
+    // Baseline: pruning OFF (the default).
+    let base_home = isolated_home();
+    let mut base_args: Vec<&str> = vec!["--mode", "json", "-p"];
+    base_args.extend(prompt_refs.iter().copied());
+    let (base_out, base_err, base_code) = run_in_home(base_home.path(), &base_args, &script);
+    assert_eq!(base_code, 0, "stderr: {base_err}");
+    let base_peak = peak_total_tokens(&base_out);
+
+    // Pruning ON via `compaction.tokenPrune`.
+    let prune_home = isolated_home();
+    write_compaction_settings(
+        prune_home.path(),
+        &serde_json::json!({"compaction": {"tokenPrune": true}}),
+    );
+    let mut prune_args: Vec<&str> = vec!["--mode", "json", "-p"];
+    prune_args.extend(prompt_refs.iter().copied());
+    let (prune_out, prune_err, prune_code) = run_in_home(prune_home.path(), &prune_args, &script);
+    assert_eq!(prune_code, 0, "stderr: {prune_err}");
+    let prune_peak = peak_total_tokens(&prune_out);
+
+    // The pruned peak is a small fraction of the baseline and well under
+    // the context window: the transform shrank the live context.
+    assert!(base_peak > 0, "baseline reported usage");
+    assert!(
+        prune_peak * 2 < base_peak,
+        "pruned peak {prune_peak} should be < 1/2 of baseline {base_peak}"
+    );
+    assert!(
+        prune_peak < context_window,
+        "pruned peak {prune_peak} stays under the context window {context_window}"
+    );
+}
+
+
+
+
 /// The TS overflow error shape as a faux response entry (the `content`
 /// form carries the stop reason and error message through the print
 /// harness's script parser; `delayMs` paces the retried turn's timestamp

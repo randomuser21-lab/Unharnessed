@@ -70,6 +70,10 @@ pub struct CompactionSettings {
     /// oldest tier into a summary and re-summarize accumulated summaries into
     /// higher tiers (T1 raw -> T2 -> T3) instead of the default single summary.
     pub hierarchical: Option<bool>,
+    /// The token/line pruning variant (LLMLingua-lite, no LLM call): prune
+    /// low-information content from old messages before each request. Unset
+    /// means OFF — the summarizer is the default.
+    pub token_prune: Option<bool>,
 }
 
 /// Goal-mode bounds (settings `goal`). A goal with no token budget mints a
