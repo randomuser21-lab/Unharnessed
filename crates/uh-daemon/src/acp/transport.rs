@@ -15,9 +15,9 @@
 //! <https://github.com/agentclientprotocol/rust-sdk> (MIT).
 
 use std::io;
-use tokio::sync::mpsc;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use tokio::sync::mpsc;
 
 use agent_client_protocol::{ConnectTo, Lines, Role, UntypedRole};
 use futures::{Sink, Stream};
@@ -91,19 +91,22 @@ impl Sink<String> for QueueSink {
 
 /// The client's stdin as a stream of lines, without the trailing newline.
 fn stdin_lines() -> impl Stream<Item = io::Result<String>> + Send + 'static {
-    futures::stream::unfold(BufReader::new(tokio::io::stdin()), |mut reader| async move {
-        let mut line = String::new();
-        match reader.read_line(&mut line).await {
-            Ok(0) => None,
-            Ok(_) => {
-                while line.ends_with('\n') || line.ends_with('\r') {
-                    line.pop();
+    futures::stream::unfold(
+        BufReader::new(tokio::io::stdin()),
+        |mut reader| async move {
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(0) => None,
+                Ok(_) => {
+                    while line.ends_with('\n') || line.ends_with('\r') {
+                        line.pop();
+                    }
+                    Some((Ok(line), reader))
                 }
-                Some((Ok(line), reader))
+                Err(error) => Some((Err(error), reader)),
             }
-            Err(error) => Some((Err(error), reader)),
-        }
-    })
+        },
+    )
 }
 
 /// The transport the SDK connection runs on: the mode's bounded queue
@@ -136,6 +139,5 @@ impl ConnectTo<UntypedRole> for QueueTransport {
 
 /// The SDK connection context the handlers share, so a spawned turn can
 /// still answer requests and publish notifications.
-pub(super) type ClientConnection = agent_client_protocol::ConnectionTo<
-    <UntypedRole as Role>::Counterpart,
->;
+pub(super) type ClientConnection =
+    agent_client_protocol::ConnectionTo<<UntypedRole as Role>::Counterpart>;
