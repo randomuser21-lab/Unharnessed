@@ -1,0 +1,32 @@
+{
+  "model": "kilo:baidu/ernie-5.5-flash-preview:free",
+  "repeats": 3,
+  "jobs": 1,
+  "timeout_s": 300,
+  "prompts": [
+    {
+      "id": "mutex",
+      "prompt": "Réponds en une phrase: qu'est-ce qu'un mutex ?"
+    },
+    {
+      "id": "rust-fn",
+      "prompt": "Écris une fonction Rust `fn sum(v: &[i32]) -> i32`."
+    },
+    {
+      "id": "list",
+      "prompt": "Liste 3 langages compilés."
+    },
+    {
+      "id": "arith",
+      "prompt": "Calcule 17*23 et donne juste le nombre."
+    },
+    {
+      "id": "tool-use",
+      "prompt": "Utilise l'outil bash pour afficher le nombre de fichiers du répertoire courant, puis donne ce nombre."
+    },
+    {
+      "id": "long-context",
+      "prompt": "Lis le fichier Cargo.toml du dépôt et résume en 3 puces les dépendances principales."
+    }
+  ]
+}
