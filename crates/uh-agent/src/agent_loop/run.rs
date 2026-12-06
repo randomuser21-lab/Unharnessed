@@ -105,7 +105,7 @@ pub(crate) async fn run_loop(
                         message: message.clone(),
                     })
                     .await?;
-                    current_context.messages.push(message.clone());
+                    Arc::make_mut(&mut current_context.messages).push(message.clone());
                     new_messages.push(message);
                 }
             }
@@ -163,17 +163,20 @@ pub(crate) async fn run_loop(
             let mut tool_results: Vec<ToolResultMessage> = Vec::new();
             has_more_tool_calls = false;
             if has_tool_calls {
-                // One owned snapshot for every hook in this batch: the hook
-                // contexts now share it instead of each cloning the messages.
-                let shared_context = Arc::new(current_context.clone());
-                let executed_tool_batch =
-                    execute_tool_calls(&shared_context, &message, config, signal, emit).await?;
+                // One cheap shared snapshot for every hook in this batch: the
+                // context shares the transcript buffer (Arc) instead of each
+                // hook deep-cloning the full message list. The snapshot is
+                // dropped before the tool results are appended so the append
+                // mutates the buffer in place (copy-on-write stays O(1)).
+                let executed_tool_batch = {
+                    let shared_context = clone_context(current_context);
+                    execute_tool_calls(&shared_context, &message, config, signal, emit).await?
+                };
                 tool_results.extend(executed_tool_batch.messages);
                 has_more_tool_calls = !executed_tool_batch.terminate;
 
                 for result in &tool_results {
-                    current_context
-                        .messages
+                    Arc::make_mut(&mut current_context.messages)
                         .push(AgentMessage::from(result.clone()));
                     new_messages.push(AgentMessage::from(result.clone()));
                 }
