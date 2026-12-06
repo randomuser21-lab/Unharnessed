@@ -47,6 +47,14 @@ fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) 
         if let Some(error) = &result.error {
             text.push_str(if text.is_empty() { "" } else { "\n" });
             text.push_str(&error.traceback.join("\n"));
+            if error.ename == "SyntaxError" {
+                text.push_str(
+                    "\n[hint: the cell did not parse. When embedding Rust/Markdown or shell \
+                     source inside a Python string literal, escape `\\u` as `\\\\u`, `'''` as \
+                     `\\'\\'\\'`, and `\"` inside `bash(\"...\")` as `\\\"` — unescaped, Python \
+                     raises SyntaxError and the cell does not run.]",
+                );
+            }
         }
     }
     if let Some(background) = background_output {
@@ -56,7 +64,6 @@ fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) 
             "{separator}[background output (unattributed)]\n{background}"
         );
     }
-    text
 }
 
 async fn ensure_and_execute(
