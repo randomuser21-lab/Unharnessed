@@ -613,6 +613,7 @@ mod tests {
             first_kept_entry_index: 1,
             turn_start_index: None,
             is_split_turn: false,
+            is_empty_cut: false,
         };
         let model: uh_types::ai::Model = serde_json::from_value(serde_json::json!({
             "id": "m", "name": "m", "api": "openai-completions", "provider": "test",

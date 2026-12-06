@@ -5,13 +5,21 @@
 
 use super::{
     compaction_end_success_event, compaction_start_event, is_context_overflow_failure,
-    CompactOutcome, CompactionOutcomeKind, CompactionOutcomeReason, Model, SessionAgentMessage,
-    SessionEngine, TrailingAssistantFilter, TurnBoundary,
+    CompactOutcome, CompactSkip, CompactionOutcomeKind, CompactionOutcomeReason, Model,
+    SessionAgentMessage, SessionEngine, TrailingAssistantFilter, TurnBoundary,
 };
 
 /// The TS failure text when one compact-and-retry attempt could not save
 /// the turn (`_checkCompaction`'s reported state).
 pub(super) const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
+
+/// Whether a threshold-arm skip counts toward the failure backstop. An
+/// already-compacted skip means the branch already ends in a compaction —
+/// there is nothing new to summarize, not a failed compaction — so it is not
+/// a failure; any other skip (e.g. a too-short session) is.
+pub(super) fn threshold_skip_is_failure(message: &str) -> bool {
+    message != CompactSkip::AlreadyCompacted.user_message()
+}
 
 /// One recovery attempt per overflow (TS `_overflowRecovery`): "attempted"
 /// marks a compact-and-retry in flight; "reported" dedups the failure
@@ -91,7 +99,12 @@ impl TurnBoundary {
                 ));
             }
             Ok(CompactOutcome::Skipped(message)) => {
-                self.threshold_failures += 1;
+                // An already-compacted skip is not a failed threshold
+                // compaction (the audit's already-compacted repro): it must
+                // not count toward the failure backstop.
+                if threshold_skip_is_failure(message) {
+                    self.threshold_failures += 1;
+                }
                 self.end_unsuccessfully(
                     engine,
                     CompactionOutcomeReason::Threshold,
@@ -258,5 +271,23 @@ impl TurnBoundary {
                 Ok(OverflowOutcome::Finished)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An already-compacted skip is not a threshold failure; any other skip
+    /// (a too-short session) is (the audit's already-compacted repro: the
+    /// skip must not trip the failure backstop).
+    #[test]
+    fn already_compacted_skip_is_not_a_threshold_failure() {
+        assert!(!threshold_skip_is_failure(
+            CompactSkip::AlreadyCompacted.user_message()
+        ));
+        assert!(threshold_skip_is_failure(
+            CompactSkip::TooShort.user_message()
+        ));
     }
 }

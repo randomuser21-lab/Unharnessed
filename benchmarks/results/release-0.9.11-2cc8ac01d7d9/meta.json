@@ -1,0 +1,24 @@
+{
+  "binary": {
+    "path": "/home/lancelot/ai/Unharnessed/target/release/unharnessed",
+    "sha256": "2cc8ac01d7d9ab8300089d70c39a745b75f8e587dcaf0d35d6c9d884493375d0",
+    "version": "0.9.11",
+    "profile": "release",
+    "size_bytes": 15128368,
+    "mtime": 1796517362
+  },
+  "model": "kilo:baidu/ernie-5.5-flash-preview:free",
+  "repeats": 1,
+  "jobs": 6,
+  "timeout_s": 1200,
+  "prompts": [
+    "inline-log",
+    "inline-csv",
+    "inline-json",
+    "eiffel-tower",
+    "svg-art"
+  ],
+  "platform": "Linux-6.18.65-current-rockchip64-aarch64-with-glibc2.41",
+  "python": "3.13.5",
+  "started_at": 1796520210
+}
