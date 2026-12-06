@@ -168,6 +168,37 @@ impl ContextSideStore {
         hits.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(hits)
     }
+
+    /// The highest `b<n>` block index currently stored, or 0 when none. Seeds
+    /// the agent-driven compaction monotonic block counter so a fresh runtime
+    /// (e.g. after a restart) never reuses a key the disk-backed store holds.
+    #[must_use]
+    pub fn max_block_index(&self) -> u64 {
+        let mut max = 0u64;
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<StoredContext>(&raw) else {
+                continue;
+            };
+            if let Some(rest) = record.key.strip_prefix('b') {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u64>() {
+                        max = max.max(n);
+                    }
+                }
+            }
+        }
+        max
+    }
 }
 
 /// The tombstone the agent keeps in place of a compressed result: a one-line

@@ -355,6 +355,27 @@ fn tool_call_path(call: &uh_types::ai::ToolCall) -> String {
         .to_string()
 }
 
+/// Whether `message` survives the LLM-boundary conversion as model context.
+/// This is the SINGLE source of truth for the drop rules: `convert_to_llm`
+/// applies them, and the agent-driven compaction's addressable index space
+/// mirrors them so the `mNNNNN` tags annotate() assigns stay aligned with the
+/// entries `acp_compress` slices (see `compact_session::acp::addressable`).
+#[must_use]
+pub fn is_context_message(message: &AgentMessage) -> bool {
+    match message {
+        AgentMessage::BashExecution(bash) => !bash.exclude_from_context.unwrap_or(false),
+        AgentMessage::Custom(custom) => !matches!(
+            custom.custom_type.as_str(),
+            SESSION_SLASH_COMMAND_CUSTOM_TYPE
+                | SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE
+                | COMPACTION_OUTCOME_CUSTOM_TYPE
+                | REFINEMENT_OUTCOME_CUSTOM_TYPE
+                | PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
+        ),
+        _ => true,
+    }
+}
+
 /// The LLM message view of session messages: session-only roles become user
 /// text turns; bookkeeping custom types drop out entirely. Tool results older
 /// than the last [`KEPT_TOOL_RESULT_PAIRS`] pairs collapse to a
@@ -388,11 +409,13 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     let mut tool_result_seen = 0usize;
     let mut out = Vec::new();
     for message in messages {
+        // Bookkeeping rows and excluded bash never reach the model; the same
+        // predicate defines the agent-driven compaction addressable space.
+        if !is_context_message(message) {
+            continue;
+        }
         let converted = match message {
             AgentMessage::BashExecution(bash) => {
-                if bash.exclude_from_context.unwrap_or(false) {
-                    continue;
-                }
                 AgentMessage::User(UserMessage {
                     content: UserContent::Blocks(vec![text_block(bash_execution_to_text(bash))]),
                     timestamp: bash.timestamp,
@@ -400,16 +423,6 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 })
             }
             AgentMessage::Custom(custom) => {
-                if matches!(
-                    custom.custom_type.as_str(),
-                    SESSION_SLASH_COMMAND_CUSTOM_TYPE
-                        | SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE
-                        | COMPACTION_OUTCOME_CUSTOM_TYPE
-                        | REFINEMENT_OUTCOME_CUSTOM_TYPE
-                        | PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
-                ) {
-                    continue;
-                }
                 // TS wraps a string content into a text-part array and
                 // passes block content through (the request's cacheable
                 // shape is the array either way).
