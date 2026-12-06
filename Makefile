@@ -1,18 +1,18 @@
-# Itération agent : debug uniquement. Le build release (LTO fat, 1 codegen unit)
-# est sorti du gate d'itération : il coûte des minutes pour un résultat inutile
-# en boucle de travail, et chaque agent le payait en parallèle des autres.
+# Agent iteration: debug only. The release build (fat LTO, 1 codegen unit)
+# is out of the iteration gate: it costs minutes for a useless result in a
+# work loop, and every agent was paying for it in parallel with the others.
 check:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 
-# Gate avant merge (humain) : le binaire livré est un release complet.
+# Pre-merge gate (human): the delivered binary is a full release.
 check-release:
 	cargo build --release --workspace
 
-# Pré-chauffage : à lancer seul, une fois, avant de démarrer plusieurs agents.
-# Sans lui, N agents compilent la même vague froide en même temps et sccache
-# ne peut rien pour eux (il partage le passé, pas les miss simultanés).
+# Warm-up: run it alone, once, before starting several agents.
+# Without it, N agents compile the same cold wave at the same time and sccache
+# can do nothing for them (it shares the past, not simultaneous misses).
 warm:
 	scripts/fast-cargo.sh warm
 

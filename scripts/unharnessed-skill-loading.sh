@@ -6,7 +6,7 @@
 #
 # usage: scripts/unharnessed-skill-loading.sh <out-dir>
 set -u
-export TMPDIR=${TMPDIR:-/home/lancelot/.cache/uh-tmp}
+export TMPDIR=${TMPDIR:-/tmp}
 OUT=${1:?usage: unharnessed-skill-loading.sh <out-dir>}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${UNHARNESSED_BIN:-$ROOT/target/debug/unharnessed}
