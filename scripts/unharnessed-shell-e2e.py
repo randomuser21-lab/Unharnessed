@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 EXE = ".exe" if os.name == "nt" else ""
 BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / f"target/debug/unharnessed{EXE}")).resolve())
 OUT = Path(sys.argv[1]).resolve()
@@ -44,6 +44,7 @@ REQUESTS = []
 # One cell: each command's result as a JSON line the checks read back.
 CELL = r"""
 import json
+import tempfile
 async def run(name, command, **kw):
     try:
         r = await bash(command, **kw)

@@ -12,10 +12,11 @@ import os
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 BIN = os.environ.get("UNHARNESSED_BIN", str(ROOT / "target/debug/unharnessed"))
 OUT = Path(sys.argv[1]).resolve()
 WORK = OUT / "work"

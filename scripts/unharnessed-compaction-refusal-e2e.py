@@ -24,11 +24,12 @@ import os
 import subprocess
 import sys
 import threading
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.environ.setdefault("TMPDIR", "/home/lancelot/.cache/uh-tmp")
+os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 BIN = str(Path(os.environ.get("UNHARNESSED_BIN", ROOT / "target/debug/unharnessed")).resolve())
 OUT = Path(sys.argv[1]).resolve()
 HOME = OUT / "home"
