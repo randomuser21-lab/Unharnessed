@@ -73,7 +73,7 @@ pub(super) async fn handle_request(
             };
             if method == LOGOUT {
                 Some(Change::Logout(server))
-            } else if let Some(token) = super::mcp::string_param(params, "token").ok() {
+            } else if let Ok(token) = super::mcp::string_param(params, "token") {
                 Some(Change::SetToken { server, token })
             } else {
                 let _ = tx

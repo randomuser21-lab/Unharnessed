@@ -88,7 +88,6 @@ fn js_truthy(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     /// The exact composition the TS `openai` SDK produces for an `OpenAI` error
     /// body and the TS provider surfaces verbatim (the parity harness's

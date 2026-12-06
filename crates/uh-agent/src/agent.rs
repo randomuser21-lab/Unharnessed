@@ -873,6 +873,11 @@ impl Agent {
     /// The guard re-checks `is_streaming` after every wake and gives up when
     /// the admission call returns (its `done_rx`), so a receiver that never
     /// fires again (the run settled without streaming) cannot park it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal run lock is poisoned.
+    #[must_use]
     pub fn run_started_watcher(&self) -> tokio::sync::watch::Receiver<bool> {
         let run = self.inner.run.lock().unwrap();
         run.as_ref().map_or_else(

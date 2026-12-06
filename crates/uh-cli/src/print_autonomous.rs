@@ -96,7 +96,7 @@ pub(crate) fn wire_continuation_hook(
                 }
             }) as uh_agent::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>>
         })));
-    })
+    });
 }
 
 /// The continuation user row for the agent loop (TS

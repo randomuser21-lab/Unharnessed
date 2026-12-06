@@ -233,11 +233,12 @@ pub fn jittered_delay_ms(delay_ms: u64, rand01: f64) -> u64 {
 
 /// One uniform sample in `[0, 1]` for [`jittered_delay_ms`]: a coarse
 /// `rand` draw (uniformity is not security here, only spread across
-/// concurrent processes). The sample keeps the same 1/10_000 granularity as
+/// concurrent processes). The sample keeps the same `1/10_000` granularity as
 /// the previous hand-rolled xorshift, so the jitter distribution is
 /// unchanged.
+#[must_use]
 pub fn retry_jitter_rand01() -> f64 {
-    rand::thread_rng().gen_range(0..10_000) as f64 / 10_000.0
+    f64::from(rand::thread_rng().gen_range(0..10_000)) / 10_000.0
 }
 
 /// The server-requested wait when it exceeds the policy cap (0 disables it).

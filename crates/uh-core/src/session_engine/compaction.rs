@@ -189,7 +189,7 @@ fn div4(chars: u64) -> u64 {
 /// Rust-side fix — without it a request can overflow while the trigger
 /// says "not due". A window of 0 (unknown) falls back to
 /// [`DEFAULT_CONTEXT_WINDOW`], and a combined ceiling that saturates to 0
-/// (window <= max_output + headroom) falls back to the percentage ceiling:
+/// (window <= `max_output` + headroom) falls back to the percentage ceiling:
 /// returning 0 there disabled the trigger, but compaction is the only thing
 /// that frees room, so it must stay able to fire.
 #[must_use]

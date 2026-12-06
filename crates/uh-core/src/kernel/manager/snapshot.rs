@@ -576,13 +576,12 @@ impl Inner {
         // slot that is already gone.
         let (slot, owns) = {
             let mut memo = lock(&self.flush_memo);
-            match memo.as_ref() {
-                Some(existing) => (existing.clone(), false),
-                None => {
-                    let slot = MemoSlot::new();
-                    *memo = Some(slot.clone());
-                    (slot, true)
-                }
+            if let Some(existing) = memo.as_ref() {
+                (existing.clone(), false)
+            } else {
+                let slot = MemoSlot::new();
+                *memo = Some(slot.clone());
+                (slot, true)
             }
         };
         if owns {

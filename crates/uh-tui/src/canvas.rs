@@ -53,21 +53,21 @@ fn cell_hash(at: usize, cell: &Cell) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     step(&mut h, at as u64);
     step(&mut h, cell.ch as u64);
-    step(&mut h, cell.tail as u64);
-    step(&mut h, cell.marks.bold as u64);
-    step(&mut h, cell.marks.italic as u64);
-    step(&mut h, cell.marks.underline as u64);
-    step(&mut h, cell.fg.0 as u64);
-    step(&mut h, cell.fg.1 as u64);
-    step(&mut h, cell.fg.2 as u64);
-    step(&mut h, cell.bg.0 as u64);
-    step(&mut h, cell.bg.1 as u64);
-    step(&mut h, cell.bg.2 as u64);
+    step(&mut h, u64::from(cell.tail));
+    step(&mut h, u64::from(cell.marks.bold));
+    step(&mut h, u64::from(cell.marks.italic));
+    step(&mut h, u64::from(cell.marks.underline));
+    step(&mut h, u64::from(cell.fg.0));
+    step(&mut h, u64::from(cell.fg.1));
+    step(&mut h, u64::from(cell.fg.2));
+    step(&mut h, u64::from(cell.bg.0));
+    step(&mut h, u64::from(cell.bg.1));
+    step(&mut h, u64::from(cell.bg.2));
     match &cell.more {
         Some(more) => {
             step(&mut h, 1);
             for byte in more.bytes() {
-                step(&mut h, byte as u64);
+                step(&mut h, u64::from(byte));
             }
         }
         None => step(&mut h, 0),
