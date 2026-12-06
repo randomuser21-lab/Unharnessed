@@ -501,26 +501,12 @@ impl AgentSession {
                 auxiliary: self.auxiliary_model.as_ref(),
                 summary_delta,
             };
-<<<<<<< HEAD
-            if hierarchical {
-                crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
-                    &mut session,
-                    options,
-                    crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
-                )
-                .await?
-            } else {
-                crate::session_engine::compact_session::execute_compaction(&mut session, options)
-                    .await?
-            }
-=======
             crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
                 &mut session,
                 options,
                 crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
             )
             .await?
->>>>>>> cleanup/static-dynamic
         };
         if matches!(outcome, CompactOutcome::Skipped(_)) {
             compaction_trace::trace("compact.skipped", &serde_json::Value::Null);
