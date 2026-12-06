@@ -559,7 +559,7 @@ pub trait AgentTool: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct AgentContext {
     pub system_prompt: String,
-    pub messages: Vec<AgentMessage>,
+    pub messages: Arc<Vec<AgentMessage>>,
     pub tools: Vec<Arc<dyn AgentTool>>,
 }
 

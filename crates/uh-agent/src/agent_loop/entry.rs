@@ -2,6 +2,8 @@
 //! `runAgentLoopContinue`). Section of the port of
 //! `packages/agent/src/agent-loop.ts`.
 
+use std::sync::Arc;
+
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{AgentContext, AgentEvent, AgentMessage};
@@ -36,9 +38,7 @@ pub async fn run_agent_loop(
         tools: context.tools.clone(),
         messages: context.messages.clone(),
     };
-    current_context
-        .messages
-        .extend(new_messages.iter().cloned());
+    Arc::make_mut(&mut current_context.messages).extend(new_messages.iter().cloned());
 
     emit(AgentEvent::AgentStart).await?;
     emit(AgentEvent::TurnStart).await?;
