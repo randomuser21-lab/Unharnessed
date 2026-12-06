@@ -217,13 +217,6 @@ impl KernelExecutor for KernelManagerExecutor {
             Ok(convert_execute_result(result))
         })
     }
-
-    fn current_dir(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<std::path::PathBuf>> + Send>> {
-        let manager = self.manager.clone();
-        Box::pin(async move { manager.cwd().await })
-    }
 }
 
 fn convert_status(
