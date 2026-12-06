@@ -1,44 +1,72 @@
 {
   "model": "kilo:baidu/ernie-5.5-flash-preview:free",
-  "repeats": 3,
-  "jobs": 1,
-  "timeout_s": 300,
+  "repeats": 2,
+  "jobs": 5,
+  "timeout_s": 600,
   "prompts": [
     {
-      "id": "mutex",
-      "prompt": "Réponds en une phrase: qu'est-ce qu'un mutex ?"
+      "id": "repo-trace",
+      "prompt": "Dans ce dépôt Rust (workspace multi-crates), identifie le trait qui représente un fournisseur/modèle d'IA et ses implémenteurs concrets. Produis un rapport structuré: (1) le chemin exact du fichier qui définit le trait, (2) la signature complète du trait, (3) la liste de chaque implémenteur au format `crate::Type -> chemin:fichier:ligne`, (4) le fichier et la fonction où le dispatch runtime choisit l'implémentation selon le modèle. Cite les numéros de ligne. N'invente rien: chaque affirmation doit correspondre à un grep/lu réel.",
+      "source": "traçage de code réel multi-fichiers"
     },
     {
-      "id": "rust-fn",
-      "prompt": "Écris une fonction Rust `fn sum(v: &[i32]) -> i32`."
-    },
-    {
-      "id": "list",
-      "prompt": "Liste 3 langages compilés."
-    },
-    {
-      "id": "arith",
-      "prompt": "Calcule 17*23 et donne juste le nombre."
-    },
-    {
-      "id": "tool-use",
-      "prompt": "Utilise l'outil bash pour afficher le nombre de fichiers du répertoire courant, puis donne ce nombre."
+      "id": "fix-verify",
+      "prompt": "Écris un programme Rust autonome dans /tmp/bug.rs qui implémente une fonction `fn merge_intervals(v: &[(i32,i32)]) -> Vec<(i32,i32)>` fusionnant les intervalles qui se chevauchent OU se touchent, trie par borne basse, et gère l'entrée vide. Ajoute un `main` avec au moins 4 jeux de tests dont des cas limites (intervalle unique, chevauchement total, intervalles adjacents, entrée vide). Compile avec `rustc /tmp/bug.rs -o /tmp/bug` puis exécute `/tmp/bug`, et colle la sortie réelle. Si la compilation échoue, corrige et relance jusqu'au succès.",
+      "source": "implémentation + compilation + exécution réelle"
     },
     {
       "id": "long-context",
-      "prompt": "Lis le fichier Cargo.toml du dépôt et résume en 3 puces les dépendances principales."
+      "prompt": "Lis intégralement crates/uh-agent/src/lib.rs et crates/uh-core/src/lib.rs. Produis: (1) un tableau comparatif à 3 colonnes (Responsabilité / Types publics exposés / Dépendances aux autres crates) pour chaque crate, (2) la liste des points d'entrée publics réels avec leur signature, (3) une synthèse en 5 puces des différences de rôle entre les deux crates. Appuie-toi uniquement sur le contenu réel des fichiers.",
+      "source": "lecture de gros fichiers + synthèse"
     },
     {
-      "id": "voxel-build",
-      "kind": "voxel-json",
-      "source": "inspiré de github.com/Ammaar-Alam/minebench (raisonnement spatial voxel)",
-      "prompt": "Construis un château médiéval avec quatre tours d'angle. Réponds UNIQUEMENT avec un tableau JSON de blocs, chaque bloc ayant {\"x\":int,\"y\":int,\"z\":int,\"mat\":\"stone\"|\"wood\"|\"roof\"}. Aucune explication, aucun commentaire, pas de bloc Markdown."
+      "id": "debug-reason",
+      "prompt": "On te donne ce code Rust qui ne compile pas et dont le comportement voulu est décrit. Analyse-le, explique précisément la cause racine de CHAQUE erreur (emprunt, ownership, types, traits), puis fournis une version corrigée complète. Code:\n```rust\nfn longest(a: &Vec<String>, b: &Vec<String>) -> &String {\n    let mut it = a.iter().chain(b.iter());\n    let mut best = it.next().unwrap();\n    for s in it { if s.len() > best.len() { best = s; } }\n    best\n}\nfn main() { let v = vec![String::from(\"ab\")]; let w = vec![String::from(\"abcd\")]; println!(\"{}\", longest(&v, &w)); }\n```\nExplique pourquoi `best = s` pose problème sur les durées de vie et donne la signature correcte.",
+      "source": "raisonnement ownership/emprunts"
+    },
+    {
+      "id": "algo-impl",
+      "prompt": "Implémente en Rust un cache LRU (least-recently-used) générique `struct LruCache<K, V>` avec capacité fixe, méthodes `get(&mut self, k:&K)->Option<&V>`, `put(&mut self, k:K, v:V)` et `len`. Utilise uniquement std (HashMap + liste doublement chaînée maison ou VecDeque), sans crate externe. Documente la complexité de chaque opération, gère le dépassement de capacité en évictant l'élément le moins récemment utilisé, et écris 5 tests unitaires. Fournis le code complet, prêt à compiler.",
+      "source": "structure de données + code long"
+    },
+    {
+      "id": "concurrency",
+      "prompt": "Conçois et écris en Rust (std uniquement, threads + mpsc) un pipeline producteur-consommateur: 3 threads producteurs envoient des entiers 0..=99 sur un canal borné (plusieurs messages par producteur), 2 threads consommateurs les reçoivent et calculent la somme totale. Utilise sync_channel pour la borne, gère la terminaison propre (drop du sender), puis affiche la somme attendue. Explique en 4 puces comment la borne crée de la contre-pression (backpressure). Donne le code complet compilable.",
+      "source": "concurrence réelle + raisonnement"
+    },
+    {
+      "id": "eiffel-tower",
+      "kind": "voxel-eiffel",
+      "source": "raisonnement spatial voxel (tour Eiffel)",
+      "prompt": "Construis une tour Eiffel en voxel. Convention: axe vertical z (le sol est z=0), centre de la tour en (x=0, y=0). La tour doit avoir: (1) QUATRE pieds évasés qui partent des 4 coins au sol (un par quadrant: x<0/x>0 et y<0/y>0) et se resserrent en montant; (2) UNE première plateforme horizontale pleine (dalle) à mi-hauteur environ (z≈10), large; (3) UNE deuxième plateforme plus petite plus haut (z≈18); (4) UNE flèche qui s'effile jusqu'à un sommet d'un seul bloc, hauteur totale d'au moins 40 (z=0..≥40). La largeur (emprise en x/y) doit diminuer avec la hauteur. Utilise 'stone' pour la structure et 'roof' pour les plateformes et la flèche. Réponds UNIQUEMENT avec un tableau JSON de blocs {\"x\":int,\"y\":int,\"z\":int,\"mat\":\"stone\"|\"wood\"|\"roof\"}. Aucune explication, aucun commentaire, pas de bloc Markdown."
     },
     {
       "id": "svg-art",
       "kind": "svg",
       "source": "inspiré de svgbench.ai (SVG aveugle)",
-      "prompt": "Génère une illustration SVG d'un renard roux dans une forêt. Contrainte: un seul fichier SVG autonome, viewBox 0 0 256 256, formes vectorielles uniquement (pas de bitmap, pas de texte), code seul sans bloc Markdown."
+      "prompt": "Génère une illustration SVG d'un paysage de montagne au coucher du soleil. Contraintes: un seul fichier SVG autonome, viewBox 0 0 512 512, au moins 6 éléments vectoriels distincts (ciel dégradé, soleil, 2+ montagnes, reflet/eau), formes vectorielles uniquement (pas de bitmap, pas de texte), utilise au moins un <defs> avec un dégradé. Code seul, sans bloc Markdown."
+    },
+    {
+      "id": "codeforces",
+      "source": "inspiré de LiveCodeBench (Codeforces/AtCoder)",
+      "prompt": "Problème de programmation compétitive (niveau Codeforces Div.2 B/C). Étant donné un entier n (1≤n≤2·10^5) puis n entiers a[i] (1≤a[i]≤10^9), trouve la longueur maximale d'une sous-séquence (indices croissants, pas forcément contigus) qui est strictement croissante puis strictement décroissante (une 'montagne', un seul sommet). La montagne peut être uniquement croissante ou uniquement décroissante. Contraintes: O(n log n) attendu, l'entrée peut être énorme. Écris une solution Rust dans /tmp/cf.rs qui lit l'entrée sur stdin et affiche la réponse. Compile avec `rustc -O /tmp/cf.rs -o /tmp/cf` puis teste sur au moins 3 jeux (dont n=1 et un cas à 2·10^5) en pipant l'entrée, et colle la sortie RÉELLE de chaque exécution. Si un test échoue, corrige et relance."
+    },
+    {
+      "id": "bigcode-hard",
+      "source": "inspiré de BigCodeBench (Hard set, tâches pratiques)",
+      "prompt": "Tâche pratique de type BigCodeBench Hard. Écris un programme Rust dans /tmp/bc.rs qui: (1) lit un fichier de logs au format `2024-01-01T10:00:00Z service=latence_ms=123` (une ligne par requête), (2) ignore les lignes mal formées sans planter, (3) calcule pour chaque service le nombre de requêtes et la latence p95 (percentile 95 par interpolation linéaire), (4) affiche un tableau `service count p95` trié par p95 décroissant. Gère le cas où un service a moins de 20 requêtes (affiche p95=NA). Crée un jeu de test /tmp/bc.log avec au moins 30 lignes dont 3 mal formées, compile `rustc -O /tmp/bc.rs -o /tmp/bc`, exécute `/tmp/bc /tmp/bc.log`, et colle la sortie réelle. Prouve que les lignes mal formées sont bien ignorées."
+    },
+    {
+      "id": "crux-output",
+      "kind": "crux",
+      "source": "inspiré de CRUXEval-O (prédiction de sortie, MIT/Meta)",
+      "expect": "[(1, ['a', 'c', 'e']), (2, ['b', 'd'])]",
+      "prompt": "Voici une fonction Python. SANS l'exécuter, prédis par raisonnement la valeur de retour EXACTE de l'appel indiqué. Réponds UNIQUEMENT avec la valeur Python (repr) de la sortie, sans explication, sans backticks, sans bloc Markdown.\n\n```python\ndef mystery(data):\n    out = {}\n    for k, v in data:\n        out.setdefault(v, []).append(k)\n    return sorted(out.items(), key=lambda kv: -len(kv[1]))\n\nprint(mystery([('a',1),('b',2),('c',1),('d',2),('e',1)]))\n```\nQuelle est la sortie affichée par ce print ?"
+    },
+    {
+      "id": "self-repair",
+      "source": "inspiré de LiveCodeBench (scénario self-repair)",
+      "prompt": "Ce code Python contient un bug de fenêtre glissante et échoue sur certains cas. Corrige-le, écris la version corrigée dans /tmp/repair.py, puis exécute `python3 /tmp/repair.py` qui doit afficher les 4 résultats attendus et ne produire AUCUNE AssertionError. Colle la sortie RÉELLE.\n\n```python\ndef longest_unique(s):\n    start = 0\n    best = 0\n    seen = {}\n    for i, c in enumerate(s):\n        if c in seen:\n            start = seen[c] + 1\n        seen[c] = i\n        best = max(best, i - start + 1)\n    return best\n\nassert longest_unique('abcabcbb') == 3\nassert longest_unique('bbbbb') == 1\nassert longest_unique('pwwkew') == 3\nassert longest_unique('abba') == 2\nprint('OK', longest_unique('abcabcbb'), longest_unique('bbbbb'), longest_unique('pwwkew'), longest_unique('abba'))\n```\nLe bug: quand un caractère répété est HORS de la fenêtre courante, `start` recule à tort. Il faut ne rétracter la fenêtre que si `seen[c] >= start`."
     }
   ]
 }

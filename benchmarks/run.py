@@ -66,8 +66,46 @@ def binary_identity(path: Path) -> dict:
 def key_of(identity: dict) -> str:
     return f"{identity['profile']}-{identity['version'].split()[-1]}-{identity['sha256'][:12]}"
 
-def grade(kind: str, text: str) -> dict:
-    """Objective signal for the two external-inspired events."""
+def voxel_iso_svg(text: str, size: int = 900) -> str:
+    """Render a voxel JSON array as an isometric SVG (top + 2 side faces)."""
+    body = text.strip()
+    start, end = body.find("["), body.rfind("]")
+    try:
+        blocks = json.loads(body[start : end + 1]) if start >= 0 < end else []
+    except ValueError:
+        blocks = []
+    blocks = [b for b in blocks if isinstance(b, dict)
+              and all(isinstance(b.get(k), int) for k in ("x", "y", "z"))]
+    if not blocks:
+        return "<p>(voxel invalide ou vide)</p>"
+    xs = [b["x"] for b in blocks]; ys = [b["y"] for b in blocks]; zs = [b["z"] for b in blocks]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 1)
+    s = max(2.0, (size * 0.7) / span)
+    ox, oy = size / 2, size - 60
+    def proj(x, y, z):
+        return ox + (x - y) * s, oy - z * s + (x + y) * s * 0.5
+    def shade(hexc, f):
+        hexc = hexc.lstrip("#")
+        r, g, b = (int(hexc[i:i+2], 16) for i in (0, 2, 4))
+        return f"#{int(r*f):02x}{int(g*f):02x}{int(b*f):02x}"
+    mat_col = {"stone": "#8a8f98", "wood": "#8a5a2b", "roof": "#c0392b"}
+    polys = []
+    for b in sorted(blocks, key=lambda b: (b["x"] + b["y"] + b["z"])):
+        x, y, z = b["x"], b["y"], b["z"]
+        col = mat_col.get(b.get("mat"), "#8a8f98")
+        top = [proj(x, y, z+1), proj(x+1, y, z+1), proj(x+1, y+1, z+1), proj(x, y+1, z+1)]
+        left = [proj(x, y+1, z+1), proj(x+1, y+1, z+1), proj(x+1, y+1, z), proj(x, y+1, z)]
+        right = [proj(x+1, y, z+1), proj(x+1, y+1, z+1), proj(x+1, y+1, z), proj(x+1, y, z)]
+        for pts, f in ((left, 0.7), (right, 0.55), (top, 1.0)):
+            pstr = " ".join(f"{a:.1f},{c:.1f}" for a, c in pts)
+            polys.append(f'<polygon points="{pstr}" fill="{shade(col, f)}" stroke="#000" stroke-width="0.2"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+            f'width="100%" style="max-width:{size}px;background:#0b0e14;border-radius:8px">'
+            + "".join(polys) + "</svg>")
+
+
+def grade(kind: str, text: str, expect: str = "") -> dict:
+    """Objective signal for the external-inspired events."""
     body = text.strip()
     if kind == "voxel-json":
         start, end = body.find("["), body.rfind("]")
@@ -76,27 +114,96 @@ def grade(kind: str, text: str) -> dict:
         except ValueError:
             blocks = []
         mats = {b.get("mat") for b in blocks if isinstance(b, dict)}
+        coords_ok = all(
+            isinstance(b, dict)
+            and isinstance(b.get("x"), int)
+            and isinstance(b.get("y"), int)
+            and isinstance(b.get("z"), int)
+            and b.get("mat") in ("stone", "wood", "roof")
+            for b in blocks
+        )
         return {
             "blocks": len(blocks),
             "materials": sorted(m for m in mats if isinstance(m, str)),
-            "valid": bool(blocks),
+            "coords_ok": coords_ok,
+            "valid": bool(blocks) and coords_ok,
+        }
+    if kind == "voxel-eiffel":
+        start, end = body.find("["), body.rfind("]")
+        try:
+            blocks = json.loads(body[start : end + 1]) if start >= 0 < end else []
+        except ValueError:
+            blocks = []
+        coords_ok = all(
+            isinstance(b, dict)
+            and all(isinstance(b.get(k), int) for k in ("x", "y", "z"))
+            and b.get("mat") in ("stone", "wood", "roof")
+            for b in blocks
+        )
+        if not blocks or not coords_ok:
+            return {"blocks": len(blocks), "coords_ok": coords_ok, "valid": False}
+        zs = [b["z"] for b in blocks]
+        minz, maxz = min(zs), max(zs)
+        base = [b for b in blocks if b["z"] == minz]
+        quads = {(b["x"] < 0, b["y"] < 0) for b in base}
+        four_legs = len(quads) == 4
+        xs = [b["x"] for b in base]
+        ys = [b["y"] for b in base]
+        area = (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) if base else 1
+        sparse = len(base) < 0.85 * area
+        perz = {}
+        for b in blocks:
+            perz.setdefault(b["z"], []).append(b)
+        slabs = 0
+        for layer in perz.values():
+            lx = [b["x"] for b in layer]
+            ly = [b["y"] for b in layer]
+            w = max(lx) - min(lx) + 1
+            h = max(ly) - min(ly) + 1
+            if w >= 8 and h >= 8 and len(layer) / (w * h) > 0.6:
+                slabs += 1
+        lo = [b for b in blocks if b["z"] <= minz + (maxz - minz) * 0.25]
+        hi = [b for b in blocks if b["z"] >= maxz - (maxz - minz) * 0.25]
+        rad = lambda L: max((max(abs(b["x"]), abs(b["y"])) for b in L), default=0)
+        taper = rad(hi) < rad(lo)
+        top = [b for b in blocks if b["z"] == maxz]
+        spire = len(top) <= 4
+        valid = maxz >= 35 and four_legs and sparse and slabs >= 2 and taper and spire
+        return {
+            "blocks": len(blocks), "maxz": maxz, "four_legs": four_legs,
+            "base_sparse": sparse, "slabs": slabs, "taper": taper,
+            "spire": spire, "valid": bool(valid),
         }
     if kind == "svg":
         start = body.find("<svg")
         end = body.rfind("</svg>")
-        svg = body[start : end + 6] if start >= 0 > end else ""
+        svg = body[start : end + 6] if start >= 0 and end > start else ""
+        elements = svg.count("<")
+        has_viewbox = "viewBox" in svg
+        has_defs = "<defs" in svg
+        valid = bool(svg) and has_viewbox and has_defs and elements >= 6
         return {
-            "elements": svg.count("<"),
-            "has_viewbox": "viewBox" in svg,
+            "elements": elements,
+            "has_viewbox": has_viewbox,
+            "has_defs": has_defs,
             "bytes": len(svg),
-            "valid": bool(svg),
+            "valid": valid,
+        }
+    if kind == "crux":
+        norm = lambda s: "".join(s.split())
+        got = norm(text)
+        exp = norm(expect)
+        return {
+            "expect": expect,
+            "match": bool(exp) and exp in got,
+            "valid": bool(exp) and exp in got,
         }
     return {}
 
 
 
 def run_once(
-    binary: Path, model: str, prompt: str, timeout_s: int, offline: bool, kind: str = ""
+    binary: Path, model: str, prompt: str, timeout_s: int, offline: bool, kind: str = "", expect: str = ""
 ) -> dict:
     cmd = [str(binary), "--no-session", "--mode", "json", "--model", model, "-p", prompt]
     if offline:
@@ -120,11 +227,11 @@ def run_once(
             event = json.loads(line)
         except ValueError:
             continue
-        kind = event.get("type")
-        if kind == "turn_start":
+        etype = event.get("type")
+        if etype == "turn_start":
             turns += 1
         message = event.get("message") or {}
-        if kind == "message_end" and message.get("role") == "assistant":
+        if etype == "message_end" and message.get("role") == "assistant":
             usage = message.get("usage") or usage
             text = "".join(
                 block.get("text", "")
@@ -142,8 +249,9 @@ def run_once(
         "tool_calls": tool_calls,
         "out_chars": len(text),
         "usage": usage,
-        "score": grade(kind, text) if kind else {},
+        "score": grade(kind, text, expect) if kind else {},
         "stderr_tail": err[-300:] if code else "",
+        "text": text,
     }
 
 
@@ -193,6 +301,7 @@ def main() -> int:
     key = key_of(identity)
     out_dir = args.out / key
     out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "artifacts").mkdir(exist_ok=True)
 
     (out_dir / "meta.json").write_text(
         json.dumps(
@@ -221,8 +330,13 @@ def main() -> int:
             prompt, rep = item
             result = run_once(
                 args.binary, model, prompt["prompt"], timeout_s, args.offline,
-                prompt.get("kind", ""),
+                prompt.get("kind", ""), prompt.get("expect", ""),
             )
+            art_dir = out_dir / "artifacts"
+            ext = {"svg": "svg", "voxel-json": "json", "voxel-eiffel": "json"}.get(prompt.get("kind", ""), "txt")
+            art_path = art_dir / f"{prompt['id']}-r{rep}.{ext}"
+            art_path.write_text(result.get("text", ""), encoding="utf-8")
+            result.pop("text", None)
             row = {"prompt": prompt["id"], "rep": rep, **result}
             line = (
                 f"{prompt['id']:14s} r{rep} {result['wall_s']:7.2f}s "
@@ -262,6 +376,34 @@ def main() -> int:
         },
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+
+    # ---- artefacts index (visual + code review) ----
+    cards = []
+    for r in rows:
+        pid, rep = r["prompt"], r["rep"]
+        kind = next((p.get("kind", "") for p in prompts if p["id"] == pid), "")
+        ext = {"svg": "svg", "voxel-json": "json", "voxel-eiffel": "json"}.get(kind, "txt")
+        fn = f"artifacts/{pid}-r{rep}.{ext}"
+        body = (out_dir / fn).read_text(encoding="utf-8") if (out_dir / fn).exists() else ""
+        if kind == "svg":
+            prev = body if "<svg" in body else "<p>(svg invalide)</p>"
+        elif kind in ("voxel-json", "voxel-eiffel"):
+            prev = voxel_iso_svg(body) + f"<details><summary>JSON brut</summary><pre>{body[:8000]}</pre></details>"
+        else:
+            prev = f"<pre>{body[:6000]}</pre>"
+        cards.append(
+            f"<section><h2>{pid} · run {rep} · {r['wall_s']}s · exit {r['exit']} · "
+            f"score={r.get('score', {})}</h2><a href='{fn}'>(fichier brut)</a>{prev}</section>"
+        )
+    html = (
+        "<!doctype html><meta charset='utf-8'><title>bench artefacts</title>"
+        "<style>body{font-family:sans-serif;margin:2rem;background:#111;color:#eee}"
+        "section{border:1px solid #333;margin:1rem 0;padding:1rem;border-radius:8px}"
+        "pre{background:#000;padding:1rem;overflow:auto;max-height:400px}h2{font-size:1rem}</style>"
+        + "".join(cards)
+    )
+    (out_dir / "index.html").write_text(html, encoding="utf-8")
+
     print(json.dumps({"key": key, "out_dir": str(out_dir), "summary": summary}, indent=2))
     return 0
 
