@@ -366,8 +366,14 @@ fn load_skills_from_dir_internal(
                 lines: state.lines.clone(),
             };
             ancestors.push(canonical);
-            let (sub, sub_state) =
-                load_skills_from_dir_internal(&path, source, false, depth + 1, sub_state, ancestors);
+            let (sub, sub_state) = load_skills_from_dir_internal(
+                &path,
+                source,
+                false,
+                depth + 1,
+                sub_state,
+                ancestors,
+            );
             ancestors.pop();
             state.lines = sub_state.lines;
             skills.extend(sub.skills);
