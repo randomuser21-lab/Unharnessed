@@ -53,8 +53,8 @@ use super::types::AcpSessionUpdate;
 use serde_json::{json, Value};
 
 /// Maximum number of frames waiting in the shared write queue. A full
-/// queue applies backpressure to publishers (see the module docs); it
-/// never drops a frame.
+/// queue drops the frame for a steady-state publisher (see the module
+/// docs); only [`UpdateProducer::publish_replay_many`] waits for capacity.
 pub const FRAME_QUEUE_CAPACITY: usize = 256;
 
 /// Maximum number of updates held before the `session/new` response is
@@ -331,6 +331,34 @@ impl UpdateProducer {
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> bool {
+        self.publish_many_inner(updates, turn_id, phase, outcome, false)
+            .await
+    }
+
+    /// Publish a whole batch under a single lock hold, **awaiting** capacity
+    /// instead of dropping on a full queue.
+    ///
+    /// For `session/load`'s replay only: it reconstructs a whole
+    /// conversation in one pass — thousands of frames in milliseconds,
+    /// before the client has settled — so the steady-state policy would
+    /// leave the loaded conversation truncated. The wait is safe there
+    /// because the replay runs before any turn is admitted: no other
+    /// publisher can be frozen behind it, and a client that never reads
+    /// stalls `session/load` exactly as it already stalls the response that
+    /// follows.
+    pub async fn publish_replay_many(&self, updates: &[AcpSessionUpdate], turn_id: u64) -> bool {
+        self.publish_many_inner(updates, turn_id, UnharnessedEventPhase::Event, None, true)
+            .await
+    }
+
+    async fn publish_many_inner(
+        &self,
+        updates: &[AcpSessionUpdate],
+        turn_id: u64,
+        phase: UnharnessedEventPhase,
+        outcome: Option<UnharnessedOutcome>,
+        replay: bool,
+    ) -> bool {
         let mut state = self.state.lock().await;
         if state.admission.mode == AdmissionMode::Closed {
             return false;
@@ -340,6 +368,7 @@ impl UpdateProducer {
             let frame = self.correlate(update, turn_id, phase, outcome);
             match state.admission.mode {
                 AdmissionMode::Buffering => Self::hold(&mut state, frame, phase),
+                AdmissionMode::Open if replay => delivered &= self.send_awaiting(frame).await,
                 AdmissionMode::Open => delivered &= self.send(frame),
                 AdmissionMode::Closed => unreachable!("checked above; lock is held"),
             }
@@ -461,5 +490,12 @@ impl UpdateProducer {
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// Send one frame, awaiting capacity. Only the `session/load` replay
+    /// uses this (see [`Self::publish_replay_many`]); every steady-state
+    /// publisher keeps the non-blocking [`Self::send`].
+    async fn send_awaiting(&self, frame: Value) -> bool {
+        self.sink.inner.send(frame).await.is_ok()
     }
 }
