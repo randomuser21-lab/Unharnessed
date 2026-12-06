@@ -6,7 +6,8 @@
 //! ad-hoc files (the request-timing entries in `logs/agent.jsonl` and
 //! `tool-usage.jsonl`). This crate installs a [`tracing::Subscriber`] that
 //! appends one JSON object per event to `<agentDir>/logs/harness.jsonl`,
-//! rotating to `harness.jsonl.old` at 20 MiB.
+//! rotating to `harness.jsonl.1` .. `harness.jsonl.5` at 20 MiB (the cap and
+//! the archive count are `UNHARNESSED_LOG_MAX_BYTES` / `UNHARNESSED_LOG_KEEP`).
 //!
 //! Contract:
 //!
@@ -30,6 +31,8 @@
 //!   overrides one target subtree (longest prefix wins).
 //! - `UNHARNESSED_LOG_DIR`: the log directory instead of
 //!   `<agentDir>/logs` (tests, isolated runs).
+//! - `UNHARNESSED_LOG_MAX_BYTES`: the rotation cap in bytes (default 20 MiB).
+//! - `UNHARNESSED_LOG_KEEP`: the number of numbered archives kept (default 5).
 //!
 //! Event naming: the `event` field is the stable, lowercase, snake-case
 //! handle (`session_created`, `request_end`, `tool_end`, ...); the `target`
@@ -60,8 +63,21 @@ pub const ENV_LOG_DIR: &str = "UNHARNESSED_LOG_DIR";
 /// The sink's file name inside the log directory.
 pub const LOG_FILE: &str = "harness.jsonl";
 
+/// `UNHARNESSED_LOG_MAX_BYTES`: the rotation cap, in bytes.
+pub const ENV_LOG_MAX_BYTES: &str = "UNHARNESSED_LOG_MAX_BYTES";
+
+/// `UNHARNESSED_LOG_KEEP`: how many numbered archives survive a rotation.
+pub const ENV_LOG_KEEP: &str = "UNHARNESSED_LOG_KEEP";
+
+/// `UNHARNESSED_LOG_MAX_ARCHIVES`: how many archives a rotation reads back
+/// before resuming the live file (the retention is `ENV_LOG_KEEP`).
+const ENV_LOG_MAX_ARCHIVES: &str = "UNHARNESSED_LOG_MAX_ARCHIVES";
+
 /// The rotation cap (the TS `AGENT_LOG_MAX_BYTES`).
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// How many archives a rotation keeps (`.1` .. `.keep`, oldest first).
+const KEEP: u32 = 5;
 
 /// The installed subscriber, kept so a second `init` is a no-op that still
 /// reports the path.
@@ -83,19 +99,38 @@ pub fn init_with_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
 /// or `None` when logging is off. Idempotent: the first call wins.
 #[must_use]
 pub fn init_in(dir: &Path) -> Option<PathBuf> {
-    let spec = std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string());
-    let filter = Filter::parse(&spec);
+    let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
     if filter.is_off() {
         return None;
     }
-    let subscriber = Arc::new(HarnessSubscriber {
+    install(Arc::new(HarnessSubscriber {
         filter,
         writer: Arc::new(Writer::new(dir.join(LOG_FILE))),
         spans: Mutex::new(HashMap::new()),
         next_span_id: AtomicU64::new(0),
-    });
-    // A second global default is impossible; keep the first sink and report
-    // its path so the caller's diagnostics stay truthful.
+    }))
+}
+
+/// Install the sink with an explicit rotation cap and archive count: the seam
+/// the E2E rotation check drives without writing 20 MiB.
+#[must_use]
+pub fn init_in_with(dir: &Path, max_bytes: u64, keep: u32) -> Option<PathBuf> {
+    let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
+    if filter.is_off() {
+        return None;
+    }
+    install(Arc::new(HarnessSubscriber {
+        filter,
+        writer: Arc::new(Writer::with_limits(dir.join(LOG_FILE), max_bytes, keep)),
+        spans: Mutex::new(HashMap::new()),
+        next_span_id: AtomicU64::new(0),
+    }))
+}
+
+/// Publish the subscriber, unless one is already installed. A second global
+/// default is impossible; keep the first sink and report its path so the
+/// caller's diagnostics stay truthful.
+fn install(subscriber: Arc<HarnessSubscriber>) -> Option<PathBuf> {
     if SUBSCRIBER.set(Arc::clone(&subscriber)).is_err() {
         return SUBSCRIBER
             .get()
@@ -226,14 +261,25 @@ struct Writer {
     path: PathBuf,
     file: Mutex<Option<Arc<File>>>,
     bytes: AtomicU64,
+    max_bytes: u64,
+    keep: u32,
 }
 
 impl Writer {
+    /// The sink with the env-configured cap and archive count.
     fn new(path: PathBuf) -> Self {
+        let keep = u32::try_from(env_u64(ENV_LOG_KEEP, u64::from(KEEP))).unwrap_or(u32::MAX);
+        Self::with_limits(path, env_u64(ENV_LOG_MAX_BYTES, MAX_BYTES), keep)
+    }
+
+    /// The sink with an explicit cap and archive count (tests, E2E seam).
+    fn with_limits(path: PathBuf, max_bytes: u64, keep: u32) -> Self {
         Self {
             path,
             file: Mutex::new(None),
             bytes: AtomicU64::new(0),
+            max_bytes,
+            keep,
         }
     }
 
@@ -244,7 +290,7 @@ impl Writer {
             return;
         };
         let len = line.len() as u64;
-        if self.bytes.fetch_add(len, Ordering::Relaxed) + len > MAX_BYTES {
+        if self.bytes.fetch_add(len, Ordering::Relaxed) + len > self.max_bytes {
             self.rotate(&mut guard);
         }
         if guard.is_none() && !self.open(&mut guard) {
@@ -272,22 +318,68 @@ impl Writer {
             Ok(file) => {
                 let size = file.metadata().map_or(0, |meta| meta.len());
                 *guard = Some(Arc::new(file));
-                self.bytes.store(size, Ordering::Relaxed);
+                // A restart must not re-rotate the archives it inherits: the
+                // counter resumes at the size the archives already occupy,
+                // capped so a huge history cannot delay the first rotation
+                // forever.
+                let archives = env_u64(ENV_LOG_MAX_ARCHIVES, u64::from(self.keep));
+                let mut inherited: u64 = 0;
+                for index in 1..=archives {
+                    let Some(slot) = u32::try_from(index).ok() else {
+                        break;
+                    };
+                    inherited = inherited.saturating_add(
+                        std::fs::metadata(self.archive(slot)).map_or(0, |meta| meta.len()),
+                    );
+                }
+                self.bytes.store(
+                    size.saturating_add(inherited).min(self.max_bytes),
+                    Ordering::Relaxed,
+                );
                 true
             }
             Err(_) => false,
         }
     }
 
-    /// Drop the prior `.old` (the rename fails on Windows when it exists) and
-    /// move the full log aside. A failed rotation keeps appending.
+    /// Move the full log to the next numbered archive (`.1` newest, `.keep`
+    /// oldest) and drop the one past the retention. A failed rotation keeps
+    /// appending: the log is never lost, only capped.
     fn rotate(&self, guard: &mut Option<Arc<File>>) {
         *guard = None;
-        let rotated = self.path.with_extension("jsonl.old");
-        let _ = std::fs::remove_file(&rotated);
-        let _ = std::fs::rename(&self.path, &rotated);
+        for index in (1..=self.keep).rev() {
+            let from = self.archive(index - 1);
+            let to = self.archive(index);
+            if index == self.keep {
+                // The oldest slot is dropped, not renamed onto: the rename
+                // fails on Windows when the destination exists.
+                let _ = std::fs::remove_file(&to);
+            }
+            if from.exists() && std::fs::rename(&from, &to).is_err() {
+                break;
+            }
+        }
         self.bytes.store(0, Ordering::Relaxed);
     }
+
+    /// The archive path for a generation: `harness.jsonl.1` .. `.keep`, and
+    /// `harness.jsonl.0` for the live file.
+    fn archive(&self, index: u32) -> PathBuf {
+        if index == 0 {
+            return self.path.clone();
+        }
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{index}"));
+        PathBuf::from(name)
+    }
+}
+
+/// A non-negative `u64` env override, or the default when unset or bogus.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(default)
 }
 
 /// A span the sink is timing: its name, its fields, and when it opened.
