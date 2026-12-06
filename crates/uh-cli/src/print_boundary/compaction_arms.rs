@@ -13,12 +13,18 @@ use super::{
 /// the turn (`_checkCompaction`'s reported state).
 pub(super) const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
 
-/// Whether a threshold-arm skip counts toward the failure backstop. An
-/// already-compacted skip means the branch already ends in a compaction —
-/// there is nothing new to summarize, not a failed compaction — so it is not
-/// a failure; any other skip (e.g. a too-short session) is.
+/// Whether a threshold-arm skip counts as an unsuccessful threshold
+/// compaction (the counter the boundary reports when it keeps going anyway).
+///
+/// Both known skips are benign: the branch already ends in a compaction, or
+/// it holds no summarizable history. Neither is a failed compaction, and
+/// neither may hold back the post-stop continue — the loop stopped mid tool
+/// chain for us, so the model still has to answer the tool results (TS keeps
+/// `_continueAfterThresholdCompaction` whatever the arm's outcome).
+/// An unknown skip stays conservative: it counts.
 pub(super) fn threshold_skip_is_failure(message: &str) -> bool {
     message != CompactSkip::AlreadyCompacted.user_message()
+        && message != CompactSkip::TooShort.user_message()
 }
 
 /// One recovery attempt per overflow (TS `_overflowRecovery`): "attempted"
@@ -99,9 +105,10 @@ impl TurnBoundary {
                 ));
             }
             Ok(CompactOutcome::Skipped(message)) => {
-                // An already-compacted skip is not a failed threshold
-                // compaction (the audit's already-compacted repro): it must
-                // not count toward the failure backstop.
+                // A known skip (already compacted, too short) is not an
+                // unsuccessful threshold compaction; it is counted for the
+                // boundary's diagnostic only — never as a reason to skip the
+                // continue the threshold stop owes the tool results.
                 if threshold_skip_is_failure(message) {
                     self.threshold_failures += 1;
                 }
@@ -278,16 +285,18 @@ impl TurnBoundary {
 mod tests {
     use super::*;
 
-    /// An already-compacted skip is not a threshold failure; any other skip
-    /// (a too-short session) is (the audit's already-compacted repro: the
-    /// skip must not trip the failure backstop).
+    /// The two known skips (already compacted, too short) are benign: the
+    /// audit's already-compacted repro kept one, and the F2=0 repro kept the
+    /// other — a benign skip must not hold back the post-stop continue. An
+    /// unknown skip stays conservative (it counts).
     #[test]
-    fn already_compacted_skip_is_not_a_threshold_failure() {
+    fn known_threshold_skips_are_not_failures() {
         assert!(!threshold_skip_is_failure(
             CompactSkip::AlreadyCompacted.user_message()
         ));
-        assert!(threshold_skip_is_failure(
+        assert!(!threshold_skip_is_failure(
             CompactSkip::TooShort.user_message()
         ));
+        assert!(threshold_skip_is_failure("some unknown skip"));
     }
 }
