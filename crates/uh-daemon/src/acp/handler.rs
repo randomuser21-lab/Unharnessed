@@ -419,11 +419,9 @@ async fn handle_session_load(
     };
     for turn in history::replay(&entries, leaf.as_deref()) {
         let turn_id = producer.begin_prompt().await;
-        for update in &turn {
-            producer
-                .publish(update, turn_id, meta::UnharnessedEventPhase::Event, None)
-                .await;
-        }
+        // Awaiting, not dropping: the replay is the whole conversation in one
+        // pass, and a gap would truncate what the client shows.
+        producer.publish_replay_many(&turn, turn_id).await;
         producer.finish_prompt(turn_id).await;
     }
     // A kernel that revived the saved variables before the session opened.
