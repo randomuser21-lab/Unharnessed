@@ -61,6 +61,13 @@ impl DecoderState {
 /// pending tail on every chunk.
 const COMPACT_THRESHOLD: usize = 4096;
 
+/// Upper bound on the pending buffer. A server that streams bytes with no line
+/// break would otherwise keep `start == 0` and grow `buffer` without bound
+/// (OOM risk). Past this limit the oldest pending bytes are dropped so memory
+/// stays bounded; normal newline-delimited streams never reach it because
+/// `start` advances and the compaction above keeps the buffer small.
+const MAX_BUFFER_LEN: usize = 1 << 20; // 1 MiB
+
 /// Incremental SSE decoder over text chunks.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
@@ -106,6 +113,18 @@ impl SseDecoder {
         if self.start >= COMPACT_THRESHOLD && self.start >= self.buffer.len() / 2 {
             self.buffer.drain(..self.start);
             self.start = 0;
+        }
+        // Hard cap: if a single unterminated line has grown past the limit,
+        // drop the oldest bytes (rounded down to a char boundary) so the
+        // buffer cannot grow without bound. `start` moves back by the same
+        // amount, saturating at 0, keeping later slicing on char boundaries.
+        if self.buffer.len() > MAX_BUFFER_LEN {
+            let mut excess = self.buffer.len() - MAX_BUFFER_LEN;
+            while excess > 0 && !self.buffer.is_char_boundary(excess) {
+                excess -= 1;
+            }
+            self.buffer.drain(..excess);
+            self.start = self.start.saturating_sub(excess);
         }
         events
     }
