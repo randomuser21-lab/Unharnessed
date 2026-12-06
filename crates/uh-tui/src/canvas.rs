@@ -42,6 +42,47 @@ impl Cell {
     }
 }
 
+/// Fold `v` into an FNV-style hash state.
+fn step(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+/// A cell's contribution to the page hash, from its place and its content.
+fn cell_hash(at: usize, cell: &Cell) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    step(&mut h, at as u64);
+    step(&mut h, cell.ch as u64);
+    step(&mut h, cell.tail as u64);
+    step(&mut h, cell.marks.bold as u64);
+    step(&mut h, cell.marks.italic as u64);
+    step(&mut h, cell.marks.underline as u64);
+    step(&mut h, cell.fg.0 as u64);
+    step(&mut h, cell.fg.1 as u64);
+    step(&mut h, cell.fg.2 as u64);
+    step(&mut h, cell.bg.0 as u64);
+    step(&mut h, cell.bg.1 as u64);
+    step(&mut h, cell.bg.2 as u64);
+    match &cell.more {
+        Some(more) => {
+            step(&mut h, 1);
+            for byte in more.bytes() {
+                step(&mut h, byte as u64);
+            }
+        }
+        None => step(&mut h, 0),
+    }
+    h
+}
+
+/// The content hash of a whole page of cells.
+fn hash_cells(cells: &[Cell]) -> u64 {
+    cells
+        .iter()
+        .enumerate()
+        .fold(0_u64, |h, (at, cell)| h.wrapping_add(cell_hash(at, cell)))
+}
+
 pub(crate) struct Canvas {
     pub width: u16,
     pub height: u16,
@@ -49,6 +90,10 @@ pub(crate) struct Canvas {
     /// Whether every cell is still the blank page: lets `reset` skip a
     /// redundant full-grid fill when nothing was drawn since the last one.
     blank: bool,
+    /// A content hash of every cell, kept up to date as cells are written:
+    /// two pages of the same size and hash show the same cells, so a frame
+    /// is told from the last in O(1) instead of cell by cell.
+    hash: u64,
 }
 
 impl PartialEq for Canvas {
@@ -61,18 +106,21 @@ impl Canvas {
     /// A page of `width` by `height` cells.
     #[must_use]
     pub(crate) fn new(width: u16, height: u16) -> Canvas {
+        let cells = vec![Cell::blank(BG); usize::from(width) * usize::from(height)];
+        let hash = hash_cells(&cells);
         Canvas {
             width,
             height,
-            cells: vec![Cell::blank(BG); usize::from(width) * usize::from(height)],
+            cells,
             blank: true,
+            hash,
         }
     }
 
     /// Make this an all-blank page of `width` by `height`, keeping the cells
     /// already allocated when the size has not changed.
     pub(crate) fn reset(&mut self, width: u16, height: u16) {
-        if (self.width, self.height) != (width, height) {
+        let changed = if (self.width, self.height) != (width, height) {
             self.width = width;
             self.height = height;
             let cells = usize::from(width) * usize::from(height);
@@ -82,10 +130,36 @@ impl Canvas {
             self.cells.resize(cells, Cell::blank(BG));
             self.cells[..kept].fill(Cell::blank(BG));
             self.blank = true;
+            true
         } else if !self.blank {
             self.cells.fill(Cell::blank(BG));
             self.blank = true;
+            true
+        } else {
+            false
+        };
+        // The fill above is already a full pass over the cells, so the hash
+        // is rebuilt there for free; an untouched blank page keeps its hash.
+        if changed {
+            self.hash = hash_cells(&self.cells);
         }
+    }
+
+    /// Whether `other` shows the same page: the same size and, by the content
+    /// hash kept as cells are written, the same cells. O(1), so an unchanged
+    /// frame is not compared cell by cell.
+    pub(crate) fn same_as(&self, other: &Canvas) -> bool {
+        self.width == other.width && self.height == other.height && self.hash == other.hash
+    }
+
+    /// Write `cell` at `at`, keeping the content hash in step.
+    fn set(&mut self, at: usize, cell: Cell) {
+        let before = cell_hash(at, &self.cells[at]);
+        self.cells[at] = cell;
+        self.hash = self
+            .hash
+            .wrapping_sub(before)
+            .wrapping_add(cell_hash(at, &self.cells[at]));
     }
 
     fn at(&self, x: u16, y: u16) -> Option<usize> {
@@ -99,14 +173,14 @@ impl Canvas {
         self.blank = false;
         if self.cells[at].tail && x > 0 {
             let bg = self.cells[at - 1].bg;
-            self.cells[at - 1] = Cell::blank(bg);
+            self.set(at - 1, Cell::blank(bg));
         }
         if self.at(x + 1, y).is_some_and(|next| self.cells[next].tail) {
             let bg = self.cells[at + 1].bg;
-            self.cells[at + 1] = Cell::blank(bg);
+            self.set(at + 1, Cell::blank(bg));
         }
         let bg = self.cells[at].bg;
-        self.cells[at] = Cell::blank(bg);
+        self.set(at, Cell::blank(bg));
     }
 
     /// Cells `from..to` of row `y` come back blank, the page behind them:
@@ -116,7 +190,7 @@ impl Canvas {
         for x in from..to.min(self.width) {
             self.clear(x, y);
             if let Some(at) = self.at(x, y) {
-                self.cells[at] = Cell::blank(BG);
+                self.set(at, Cell::blank(BG));
             }
         }
     }
@@ -126,7 +200,12 @@ impl Canvas {
         self.blank = false;
         for x in from..to.min(self.width) {
             if let Some(at) = self.at(x, y) {
+                let before = cell_hash(at, &self.cells[at]);
                 self.cells[at].bg = self.cells[at].bg.mix(rgb, alpha);
+                self.hash = self
+                    .hash
+                    .wrapping_sub(before)
+                    .wrapping_add(cell_hash(at, &self.cells[at]));
             }
         }
     }
@@ -151,22 +230,37 @@ impl Canvas {
             }
             let Some(at) = self.at(x, y) else { break };
             if let Some((tint, strength)) = glyph.ink.bg {
-                for cell in &mut self.cells[at..at + usize::from(cells)] {
-                    cell.bg = cell.bg.mix(tint, strength * alpha);
+                for i in at..at + usize::from(cells) {
+                    let before = cell_hash(i, &self.cells[i]);
+                    self.cells[i].bg = self.cells[i].bg.mix(tint, strength * alpha);
+                    self.hash = self
+                        .hash
+                        .wrapping_sub(before)
+                        .wrapping_add(cell_hash(i, &self.cells[i]));
                 }
             }
-            let cell = &mut self.cells[at];
-            cell.ch = glyph.ch;
-            cell.more.clone_from(&glyph.more);
-            cell.fg = cell.bg.mix(glyph.ink.rgb, glyph.ink.alpha * alpha);
-            cell.marks = Marks {
-                bold: glyph.ink.bold,
-                italic: glyph.ink.italic,
-                underline: glyph.ink.underline,
-            };
-            if cells == 2 {
-                self.cells[at + 1].tail = true;
+            let before = cell_hash(at, &self.cells[at]);
+            {
+                let cell = &mut self.cells[at];
+                cell.ch = glyph.ch;
+                cell.more.clone_from(&glyph.more);
+                cell.fg = cell.bg.mix(glyph.ink.rgb, glyph.ink.alpha * alpha);
+                cell.marks = Marks {
+                    bold: glyph.ink.bold,
+                    italic: glyph.ink.italic,
+                    underline: glyph.ink.underline,
+                };
             }
+            if cells == 2 {
+                self.set(at + 1, Cell {
+                    tail: true,
+                    ..self.cells[at + 1].clone()
+                });
+            }
+            self.hash = self
+                .hash
+                .wrapping_sub(before)
+                .wrapping_add(cell_hash(at, &self.cells[at]));
             x += cells;
         }
     }
@@ -215,8 +309,13 @@ impl Canvas {
         for y in y1..=y2.min(last_y) {
             for x in x1..=x2.min(last_x) {
                 if let Some(at) = self.at(x, y) {
+                    let before = cell_hash(at, &self.cells[at]);
                     let cell = &mut self.cells[at];
                     std::mem::swap(&mut cell.fg, &mut cell.bg);
+                    self.hash = self
+                        .hash
+                        .wrapping_sub(before)
+                        .wrapping_add(cell_hash(at, &self.cells[at]));
                 }
             }
         }
