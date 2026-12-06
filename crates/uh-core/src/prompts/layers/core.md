@@ -16,7 +16,7 @@ You operate one persistent Python REPL through one tool, `ipython`. Solve the us
 
 ## Functions in the REPL
 - `bash(command: str, timeout: float | None = 600) -> BashHandle`: start a shell command in the background and return immediately. Each call is a new process; a command still running after `timeout` seconds is killed (`None`: no limit). A notification arrives when a command finishes after its cell.
-  - `BashHandle`: `.pid`, `.running`, `.command`, `.tail(n=50)`, `.output()`, `.poll() -> BashResult | None`, `.kill(sig=SIGTERM, grace=5.0)`, and `await handle -> BashResult`.
+  - `BashHandle`: `.pid`, `.running`, `.command`, `.tail(n=50)`, `.output()`, `.poll() -> BashResult | None`, `.kill(sig=SIGTERM, grace=5.0)` (synchronous, returns `None` — do NOT write `await h.kill()`), and `await handle -> BashResult`.
   - `BashResult`: `.exit_code`, `.output`, `.duration`.
 Several handles can be awaited together with `asyncio.gather(h1, h2)`, which returns their results in argument order.
 - `ipython.bg`: the host request behind the `bg` manager for detached cells started with `ipython(background=True)`; `await bg.list()`, `await bg.output('bg:n')`, `await bg.join('bg:n')`, `await bg.kill('bg:n')`. For ANY long or detached work, use `background: true` + the `bg` manager instead of blocking the turn. NEVER write `time.sleep` polling loops that wait on a handle: the finish-wake raises `KeyboardInterrupt` mid-cell and kills the loop, so the work is lost — `await bg.join('bg:n')` (or end the turn and let the `[ipython-done]` notice wake you) instead.
