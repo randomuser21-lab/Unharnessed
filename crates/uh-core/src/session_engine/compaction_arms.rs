@@ -396,7 +396,6 @@ impl AgentSession {
             }),
         );
         let settings = self.compaction_settings();
-        let hierarchical = settings.hierarchical;
         let mut outcome = {
             let mut session = self.session.lock().await;
             let summary_delta = self
@@ -413,16 +412,12 @@ impl AgentSession {
                 auxiliary: self.auxiliary_model.as_ref(),
                 summary_delta,
             };
-            if hierarchical {
-                crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
-                    &mut session,
-                    options,
-                    crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
-                )
-                .await?
-            } else {
-                crate::session_engine::compact_session::execute_compaction(&mut session, options).await?
-            }
+            crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
+                &mut session,
+                options,
+                crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
+            )
+            .await?
         };
         if matches!(outcome, CompactOutcome::Skipped(_)) {
             compaction_trace::trace("compact.skipped", &serde_json::Value::Null);
