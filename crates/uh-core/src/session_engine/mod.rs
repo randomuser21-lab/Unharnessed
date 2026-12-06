@@ -173,6 +173,14 @@ pub struct AgentSession {
     /// the new model. `None` keeps the prompt as it is (sessions built
     /// directly, without the engine).
     system_prompt_for: Option<SystemPromptFor>,
+    /// The agent-driven compaction runtime (billion-context style): `Some` when
+    /// `compaction.agentDriven` is on. The turn boundary reads its window /
+    /// keep-recent budget and compressible spans to build the adoption nudge.
+    acp: Option<Arc<compact_session::acp::AcpRuntime>>,
+    /// The adoption-nudge throttle: the live estimate at the last nudge and the
+    /// turns since, so the gentle nudge fires at most once per
+    /// [`NUDGE_MIN_TURNS`] turns / per growth floor.
+    nudge: Arc<tokio::sync::Mutex<compact_session::nudge::NudgeState>>,
 }
 
 impl AgentSession {
@@ -235,6 +243,10 @@ impl AgentSession {
             image_model_router: None,
             compaction_summary_sink: std::sync::Mutex::new(None),
             system_prompt_for: None,
+            acp: None,
+            nudge: Arc::new(tokio::sync::Mutex::new(
+                compact_session::nudge::NudgeState::default(),
+            )),
         };
         Ok(this)
     }

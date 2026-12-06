@@ -680,6 +680,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     )
     .await?;
     session.set_live_model(config.model_info.clone());
+    // Agent-driven adoption nudge (billion-context style): the turn boundary
+    // reads this runtime to inject the gentle / emergency nudge.
+    session.set_acp_runtime(acp_runtime.clone());
     session.install_stop_after_turn(config.queued_steering_probe.take());
     // Every compaction path reads the session's resolved compaction
     // settings (TS `getCompactionSettings`).
