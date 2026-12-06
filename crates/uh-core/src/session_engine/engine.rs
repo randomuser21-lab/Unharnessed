@@ -440,6 +440,30 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Failures are swallowed there and surface on the next `ensure()`, and
     // an already-started kernel short-circuits it, so the lazy first-call
     // start stays the fallback.
+    // Agent-driven dynamic compaction (billion-context style): when
+    // `compaction.agentDriven` is on, the model gets `<acp>` history tags and
+    // the `compress` / `acp_status` tools. The runtime is built before the tool
+    // set so the bridges can carry it; the agent is installed after it is
+    // built (`set_agent` below).
+    let acp_enabled = compaction_settings.agent_driven.unwrap_or(false);
+    let acp_runtime = if acp_enabled {
+        let store = {
+            let session = wiring.session.lock().await;
+            super::compact_session::context_store::ContextSideStore::under_session(
+                session.get_session_dir(),
+            )
+        };
+        Some(Arc::new(super::compact_session::acp::AcpRuntime::new(
+            wiring.session.clone(),
+            store,
+            model.context_window,
+            compaction_settings
+                .keep_recent_tokens
+                .unwrap_or(crate::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS),
+        )))
+    } else {
+        None
+    };
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == "ipython") {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -470,6 +494,17 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             8,
             Some(cwd.to_string_lossy().into_owned()),
         ));
+    }
+    // The ACP agent-driven tools ride their runtime bridge.
+    if let Some(runtime) = acp_runtime.clone() {
+        for definition in crate::tools::acp::create_acp_tool_definitions() {
+            tools.push(Arc::new(
+                super::tool_bridge::AcpToolDefinitionBridge::new(
+                    definition,
+                    Arc::clone(&runtime),
+                ),
+            ));
+        }
     }
     let active_tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
 
@@ -572,6 +607,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // The lifecycle listener below logs the same identity.
     let log_session_id = session_id.clone();
 
+    // The LLM-boundary conversion: the session rules, then — when agent-driven
+    // compaction is on — the `<acp>` history tags, applied AFTER the cleared-
+    // tool-result collapse so the tags annotate the final model-visible messages.
+    let base_convert = super::messages::engine_convert_to_llm();
+    let convert_to_llm_fn: uh_agent::agent_loop::ConvertToLlmFn = if acp_enabled {
+        Arc::new(move |messages| {
+            let base = Arc::clone(&base_convert);
+            Box::pin(async move {
+                let converted = base(messages).await?;
+                Ok(super::compact_session::acp::annotate(&converted))
+            })
+        })
+    } else {
+        base_convert
+    };
     let agent = Agent::new(AgentOptions {
         initial_state: AgentInitialState {
             system_prompt: Some(system_prompt.clone()),
@@ -589,7 +639,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // else becomes a user turn.
         convert_to_llm: Some(super::request_timing::instrument_convert_to_llm(
             std::sync::Arc::clone(&request_timing_wiring),
-            super::messages::engine_convert_to_llm(),
+            convert_to_llm_fn,
         )),
         // TS wires the instrumented `transformContext` seam over the
         // session context transform; the Rust engine wires no transform,
@@ -635,6 +685,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     });
 
     let agent = Arc::new(agent);
+    // Install the live agent into the ACP runtime so `compress` can rebuild the
+    // loop context after it appends a compaction.
+    if let Some(runtime) = acp_runtime.as_ref() {
+        runtime.set_agent(Arc::clone(&agent));
+    }
     let mut session = AgentSession::from_session_arc(
         agent.clone(),
         wiring.session.clone(),

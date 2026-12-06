@@ -323,6 +323,110 @@ impl AgentTool for ToolDefinitionBridge {
     }
 }
 
+
+/// A loop-visible ACP tool (`compress` / `acp_status`) backed by an
+/// [`AcpRuntime`](super::compact_session::acp::AcpRuntime). The model-facing
+/// contract (name, description, schema) comes from the uh-core
+/// [`ToolDefinition`](crate::tools::tool_definition::ToolDefinition); the
+/// executor dispatches on the tool name to the runtime's `acp_compress` /
+/// `acp_status`.
+pub struct AcpToolDefinitionBridge {
+    definition: ToolDefinition,
+    runtime: Arc<super::compact_session::acp::AcpRuntime>,
+}
+
+impl AcpToolDefinitionBridge {
+    #[must_use]
+    pub fn new(
+        definition: ToolDefinition,
+        runtime: Arc<super::compact_session::acp::AcpRuntime>,
+    ) -> Self {
+        Self { definition, runtime }
+    }
+}
+
+impl AgentTool for AcpToolDefinitionBridge {
+    fn name(&self) -> &str {
+        &self.definition.name
+    }
+
+    fn description(&self) -> &str {
+        &self.definition.description
+    }
+
+    fn parameters(&self) -> &serde_json::Value {
+        &self.definition.parameters
+    }
+
+    fn label(&self) -> &str {
+        &self.definition.label
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        _tool_call_id: String,
+        params: serde_json::Value,
+        _signal: AbortSignal,
+        _on_update: AgentToolUpdateCallback,
+    ) -> uh_agent::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+        let runtime = Arc::clone(&self.runtime);
+        let name = self.definition.name.clone();
+        Box::pin(async move {
+            let text = match name.as_str() {
+                "compress" => {
+                    let content = params
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    super::compact_session::acp::acp_compress(&runtime, content).await?
+                }
+                "acp_status" => {
+                    let session = runtime.session.lock().await;
+                    super::compact_session::acp::acp_status(&runtime, &session)
+                }
+                "search_context" => {
+                    let query = params
+                        .get("query")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let limit = params
+                        .get("limit")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|value| value as usize);
+                    super::compact_session::acp::acp_search(&runtime, query, limit)
+                }
+                "decompress" => {
+                    let block_id = params
+                        .get("blockId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let to_file = params
+                        .get("toFile")
+                        .and_then(serde_json::Value::as_str);
+                    let full = params
+                        .get("full")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    super::compact_session::acp::acp_decompress(
+                        &runtime,
+                        block_id,
+                        to_file,
+                        full,
+                    )
+                    .await?
+                }
+                other => anyhow::bail!("unknown acp tool {other}"),
+            };
+            Ok(AgentToolResult {
+                content: vec![ToolResultContent::text(text)],
+                details: serde_json::Value::Null,
+                terminate: None,
+                is_error: false,
+            })
+        })
+    }
+}
+
 /// Wrap a definition in the loop's tool trait.
 #[must_use]
 pub fn bridge_tool(definition: ToolDefinition) -> Arc<dyn AgentTool> {
