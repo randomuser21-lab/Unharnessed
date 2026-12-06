@@ -453,3 +453,47 @@ async fn durable_compaction_row_carries_the_ts_record() {
         .expect("compaction entry persisted");
     assert_eq!(persisted, run.entry);
 }
+
+/// A summarizer that returns empty text must not be persisted as an empty
+/// compaction: the empty summary is a failure, no compaction entry lands
+/// (the audit's empty-summary repro).
+#[tokio::test]
+async fn execute_compaction_rejects_an_empty_summary_without_persisting() {
+    let registration = faux_registration();
+    // The scripted summarizer reply is empty text.
+    registration.set_responses(vec![uh_ai::faux::FauxResponseStep::Message(
+        uh_ai::faux::faux_assistant_text_message(
+            "",
+            uh_ai::faux::FauxAssistantMessageOptions::default(),
+        ),
+    )]);
+    let model = registration.get_model();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = session_with_turns(tmp.path(), 3);
+    let error = execute_compaction(
+        &mut session,
+        CompactOptions {
+            model,
+            api_key: None,
+            custom_instructions: None,
+            settings: super::super::compaction::CompactionSettings {
+                keep_recent_tokens: 20,
+                ..Default::default()
+            },
+            abort: None,
+            auxiliary: None,
+            summary_delta: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("empty summary"), "{error:#}");
+    assert!(
+        session
+            .get_entries()
+            .iter()
+            .all(|entry| !matches!(entry, FileEntry::Compaction { .. })),
+        "an empty summary never persists a compaction entry"
+    );
+    registration.unregister();
+}

@@ -417,6 +417,10 @@ pub struct CutPointResult {
     /// Turn start when splitting mid-turn (None otherwise).
     pub turn_start_index: Option<usize>,
     pub is_split_turn: bool,
+    /// The cut had no valid cut point: nothing can be summarized, so the
+    /// caller must skip instead of committing a no-op compaction that keeps
+    /// the whole tail (the audit's empty-cut repro).
+    pub is_empty_cut: bool,
 }
 
 /// Find the cut point keeping approximately `keep_recent_tokens`.
@@ -438,6 +442,7 @@ pub fn find_cut_point(
             first_kept_entry_index: start_index,
             turn_start_index: None,
             is_split_turn: false,
+            is_empty_cut: true,
         };
     }
     let mut accumulated = 0u64;
@@ -490,6 +495,7 @@ pub fn find_cut_point(
         first_kept_entry_index: cut_index,
         is_split_turn: !is_user_message && turn_start_index.is_some(),
         turn_start_index,
+        is_empty_cut: false,
     }
 }
 
@@ -993,4 +999,36 @@ mod tests {
         let usage = get_last_assistant_usage(&entries).unwrap();
         assert_eq!(usage.total_tokens, 150);
     }
+    /// An empty cut-point list (only tool results between the boundary and
+    /// the tip) flags `is_empty_cut`, so the caller skips instead of
+    /// committing a no-op compaction that keeps the whole tail (the audit's
+    /// empty-cut repro).
+    #[test]
+    fn cut_point_flags_an_empty_cut() {
+        let entries = vec![message_entry(
+            "tr1",
+            "root",
+            AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+                tool_call_id: "c".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            }),
+        )];
+        let cut = find_cut_point(&entries, 0, 1, 10);
+        assert!(cut.is_empty_cut);
+        assert_eq!(cut.first_kept_entry_index, 0);
+
+        // A normal session with a real cut point is not flagged.
+        let normal = vec![
+            user_entry("u1", "root", "turn one"),
+            assistant_entry("a1", "u1"),
+        ];
+        let cut = find_cut_point(&normal, 0, 2, 1);
+        assert!(!cut.is_empty_cut);
+    }
+
 }
