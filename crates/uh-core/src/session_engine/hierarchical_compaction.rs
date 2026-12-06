@@ -293,64 +293,61 @@ pub async fn execute_hierarchical_compaction(
         Tier,
         String,
         CompactionDetails,
-    ) = match action {
-        TierAction::Promote { from, to, .. } => {
-            let summaries: Vec<String> = entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    FileEntry::Compaction { payload, .. } if entry_tier(payload) == Some(from) => {
-                        Some(payload.summary.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            let request = build_promotion_request(from, to, &summaries);
-            let start = usize::from(matches!(entries.first(), Some(FileEntry::Header { .. })));
-            let cut = find_cut_point(&entries, start, entries.len(), settings.keep_recent_tokens);
-            let first_kept = entries
-                .get(cut.first_kept_entry_index)
-                .and_then(FileEntry::id)
-                .unwrap_or_default()
-                .to_string();
-            let details = CompactionDetails {
-                read_files: Vec::new(),
-                modified_files: Vec::new(),
-            };
-            (request, to, first_kept, details)
-        }
-        _ => {
-            let preparation = match prepare_compaction(&entries, settings.keep_recent_tokens) {
-                Ok(preparation) => preparation,
-                Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
-            };
-            let cut = preparation.cut;
-            let history_end = if cut.is_split_turn {
-                cut.turn_start_index.unwrap_or(cut.first_kept_entry_index)
-            } else {
-                cut.first_kept_entry_index
-            };
-            let raw: Vec<AgentMessage> = entries[preparation.boundary_start..history_end]
-                .iter()
-                .filter_map(message_from_entry)
-                .collect();
-            let request = build_summarization_request(
-                &raw,
-                options.custom_instructions,
-                preparation.previous_summary.as_deref(),
-                preparation.recent_state_anchor.as_deref(),
-                settings.reserve_tokens,
-            );
-            let first_kept = entries
-                .get(cut.first_kept_entry_index)
-                .and_then(FileEntry::id)
-                .unwrap_or_default()
-                .to_string();
-            let prev_compaction_index = entries[..cut.first_kept_entry_index]
-                .iter()
-                .rposition(|entry| matches!(entry, FileEntry::Compaction { .. }));
-            let details = details_for(&raw, &entries, prev_compaction_index);
-            (request, Tier::T1, first_kept, details)
-        }
+    ) = if let TierAction::Promote { from, to, .. } = action {
+        let summaries: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                FileEntry::Compaction { payload, .. } if entry_tier(payload) == Some(from) => {
+                    Some(payload.summary.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let request = build_promotion_request(from, to, &summaries);
+        let start = usize::from(matches!(entries.first(), Some(FileEntry::Header { .. })));
+        let cut = find_cut_point(&entries, start, entries.len(), settings.keep_recent_tokens);
+        let first_kept = entries
+            .get(cut.first_kept_entry_index)
+            .and_then(FileEntry::id)
+            .unwrap_or_default()
+            .to_string();
+        let details = CompactionDetails {
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
+        (request, to, first_kept, details)
+    } else {
+        let preparation = match prepare_compaction(&entries, settings.keep_recent_tokens) {
+            Ok(preparation) => preparation,
+            Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
+        };
+        let cut = preparation.cut;
+        let history_end = if cut.is_split_turn {
+            cut.turn_start_index.unwrap_or(cut.first_kept_entry_index)
+        } else {
+            cut.first_kept_entry_index
+        };
+        let raw: Vec<AgentMessage> = entries[preparation.boundary_start..history_end]
+            .iter()
+            .filter_map(message_from_entry)
+            .collect();
+        let request = build_summarization_request(
+            &raw,
+            options.custom_instructions,
+            preparation.previous_summary.as_deref(),
+            preparation.recent_state_anchor.as_deref(),
+            settings.reserve_tokens,
+        );
+        let first_kept = entries
+            .get(cut.first_kept_entry_index)
+            .and_then(FileEntry::id)
+            .unwrap_or_default()
+            .to_string();
+        let prev_compaction_index = entries[..cut.first_kept_entry_index]
+            .iter()
+            .rposition(|entry| matches!(entry, FileEntry::Compaction { .. }));
+        let details = details_for(&raw, &entries, prev_compaction_index);
+        (request, Tier::T1, first_kept, details)
     };
     let slice = complete_summary_call(
         &options.model,
@@ -372,7 +369,7 @@ pub async fn execute_hierarchical_compaction(
         summary: slice.summary.clone(),
         first_kept_entry_id,
         tokens_before,
-        usage: slice.usage.clone(),
+        usage: slice.usage,
     };
     let mut entry = compaction_entry_for(&result, &details, options.custom_instructions);
     tag_tier(&mut entry, tier);

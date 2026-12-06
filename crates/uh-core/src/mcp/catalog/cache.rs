@@ -643,7 +643,7 @@ fn sweep_orphan_temps(path: &Path) {
         return;
     };
     let cutoff = SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+        .checked_sub(std::time::Duration::from_hours(24))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

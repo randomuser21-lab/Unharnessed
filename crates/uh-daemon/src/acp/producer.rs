@@ -236,7 +236,7 @@ impl UpdateProducer {
         phase: UnharnessedEventPhase,
         outcome: Option<UnharnessedOutcome>,
     ) -> bool {
-        self.publish_many(&[update.clone()], turn_id, phase, outcome)
+        self.publish_many(std::slice::from_ref(update), turn_id, phase, outcome)
             .await
     }
 

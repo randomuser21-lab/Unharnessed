@@ -11,12 +11,13 @@ use uh_core::kernel::shared::{
 };
 
 fn kp() -> PathBuf {
-    std::env::var_os("UH_CORE_KERNEL_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+    std::env::var_os("UH_CORE_KERNEL_PYTHON").map_or_else(
+        || {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()))
                 .join(".unharnessed/kernel-venv/bin/python")
-        })
+        },
+        PathBuf::from,
+    )
 }
 
 #[tokio::main]

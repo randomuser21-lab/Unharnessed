@@ -989,7 +989,10 @@ mod tests {
         assert!(parsed.file_args.is_empty());
         // `--fork=<id>` is a selecting argument (dropped for New/Saved).
         let launch = ["--fork=abc", "--verbose"];
-        let args: Vec<String> = launch.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = launch
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         let out = agent_args(&args, &parse_args(&args), AgentOn::New);
         assert_eq!(out, ["--verbose", "--mode", "acp"]);
     }

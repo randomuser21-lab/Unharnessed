@@ -485,11 +485,10 @@ fn settle_partial_tool_calls(state: &mut StreamingState) {
 }
 
 fn error_to_message(error: &ProviderError) -> String {
-    let message = match error {
+    match error {
         ProviderError::StreamFailure(failure) => failure.message.clone(),
         other => other.to_string(),
-    };
-    message
+    }
 }
 
 /// Port of `streamOpenAICompletions`.

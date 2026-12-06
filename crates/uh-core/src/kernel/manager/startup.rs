@@ -332,7 +332,7 @@ impl Inner {
         let (exit_tx, exit_rx) = tokio::sync::watch::channel::<Option<ExitInfo>>(None);
         *lock(&self.child) = Some(ChildHandle {
             pid,
-            stdin: stdin.clone(),
+            stdin,
             exit_rx,
         });
         // Wake any dispose racing startup that is waiting for the child to

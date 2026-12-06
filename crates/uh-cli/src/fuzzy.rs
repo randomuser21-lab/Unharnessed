@@ -103,12 +103,11 @@ pub fn fuzzy_filter<T: Clone>(items: &[T], query: &str, get_text: impl Fn(&T) ->
         let mut all_match = true;
         for token in &tokens {
             let query_lower: Vec<char> = token.to_lowercase().chars().collect();
-            match fuzzy_match_lower(&query_lower, &text_lower) {
-                Some(score) => total += score,
-                None => {
-                    all_match = false;
-                    break;
-                }
+            if let Some(score) = fuzzy_match_lower(&query_lower, &text_lower) {
+                total += score
+            } else {
+                all_match = false;
+                break;
             }
         }
         if all_match {

@@ -39,8 +39,7 @@ pub(crate) const CHANNEL_CAPACITY: usize = 1024;
 /// caller already ignores.
 pub(crate) fn block_send<T>(tx: &mpsc::Sender<T>, value: T) {
     match tx.try_send(value) {
-        Ok(()) => {}
-        Err(TrySendError::Closed(_)) => {}
+        Ok(()) | Err(TrySendError::Closed(_)) => {}
         Err(TrySendError::Full(value)) => match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {

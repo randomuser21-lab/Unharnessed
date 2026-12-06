@@ -577,7 +577,7 @@ async fn stream_with_deltas(
     let mut partial = message.clone();
     partial.content = Vec::new();
     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-        abort_or(&writer, &partial);
+        abort_or(writer, &partial);
         return;
     }
 
@@ -587,7 +587,7 @@ async fn stream_with_deltas(
 
     for index in 0..message.content.len() {
         if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            abort_or(&writer, &partial);
+            abort_or(writer, &partial);
             return;
         }
 
@@ -614,7 +614,7 @@ async fn stream_with_deltas(
                 ) {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                        abort_or(&writer, &partial);
+                        abort_or(writer, &partial);
                         return;
                     }
                     if let Some(AssistantContent::Thinking(content)) =
@@ -649,7 +649,7 @@ async fn stream_with_deltas(
                 {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                        abort_or(&writer, &partial);
+                        abort_or(writer, &partial);
                         return;
                     }
                     if let Some(AssistantContent::Text(content)) = partial.content.get_mut(index) {
@@ -686,7 +686,7 @@ async fn stream_with_deltas(
                 {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                        abort_or(&writer, &partial);
+                        abort_or(writer, &partial);
                         return;
                     }
                     writer.push(AssistantMessageEvent::ToolcallDelta {

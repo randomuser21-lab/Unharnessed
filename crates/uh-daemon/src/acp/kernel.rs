@@ -312,48 +312,6 @@ fn activity_rows(listed: Option<&Value>, ports: &HashMap<i64, Vec<u16>>) -> Vec<
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
-
-    /// How a wait can end: a change, the idle backstop, or a closed channel.
-    /// The three are what the loop's wait must tell apart, so they are the
-    /// cases here. The backstop is shortened for the test: the loop waits
-    /// `IDLE_RECHECK` in production, and 10 ms proves the same arm without
-    /// costing a minute.
-    #[tokio::test]
-    async fn a_silent_producer_still_wakes_the_loop() {
-        let (_tx, mut rx) = unbounded_channel::<KernelChange>();
-        // The producer is alive and says nothing: the old unbounded `recv()`
-        // parked here forever.
-        let waited = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await;
-        assert!(waited.is_err(), "an idle producer must time out, not block");
-        // The backstop is what the loop waits on, so it must be a bound a
-        // human can wait for, not the 20 s heartbeat and not unbounded.
-        assert!(IDLE_RECHECK >= Duration::from_secs(20));
-        assert!(IDLE_RECHECK <= Duration::from_secs(300));
-    }
-
-    /// A closed channel is the loop's return, not a wait that never ends.
-    #[tokio::test]
-    async fn a_closed_channel_is_seen_at_once() {
-        let (tx, mut rx) = unbounded_channel::<KernelChange>();
-        drop(tx);
-        let closed = tokio::time::timeout(IDLE_RECHECK, rx.recv()).await;
-        assert_eq!(closed.ok(), Some(None));
-    }
-
-    /// A queued change still wins over the backstop.
-    #[tokio::test]
-    async fn a_queued_change_wins_over_the_backstop() {
-        let (tx, mut rx) = unbounded_channel::<KernelChange>();
-        tx.send(KernelChange::Bash).unwrap();
-        let change = tokio::time::timeout(IDLE_RECHECK, rx.recv()).await;
-        assert_eq!(change.ok(), Some(Some(KernelChange::Bash)));
-    }
-}
-
 /// The TCP ports each process group listens on (a `bash()` command leads
 /// its own group, so its pid names it). Empty where `lsof` is missing or
 /// slow.
@@ -492,4 +450,46 @@ pub(super) async fn handle_request(
             .await;
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    /// How a wait can end: a change, the idle backstop, or a closed channel.
+    /// The three are what the loop's wait must tell apart, so they are the
+    /// cases here. The backstop is shortened for the test: the loop waits
+    /// `IDLE_RECHECK` in production, and 10 ms proves the same arm without
+    /// costing a minute.
+    #[tokio::test]
+    async fn a_silent_producer_still_wakes_the_loop() {
+        let (_tx, mut rx) = unbounded_channel::<KernelChange>();
+        // The producer is alive and says nothing: the old unbounded `recv()`
+        // parked here forever.
+        let waited = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await;
+        assert!(waited.is_err(), "an idle producer must time out, not block");
+        // The backstop is what the loop waits on, so it must be a bound a
+        // human can wait for, not the 20 s heartbeat and not unbounded.
+        assert!(IDLE_RECHECK >= Duration::from_secs(20));
+        assert!(IDLE_RECHECK <= Duration::from_secs(300));
+    }
+
+    /// A closed channel is the loop's return, not a wait that never ends.
+    #[tokio::test]
+    async fn a_closed_channel_is_seen_at_once() {
+        let (tx, mut rx) = unbounded_channel::<KernelChange>();
+        drop(tx);
+        let closed = tokio::time::timeout(IDLE_RECHECK, rx.recv()).await;
+        assert_eq!(closed.ok(), Some(None));
+    }
+
+    /// A queued change still wins over the backstop.
+    #[tokio::test]
+    async fn a_queued_change_wins_over_the_backstop() {
+        let (tx, mut rx) = unbounded_channel::<KernelChange>();
+        tx.send(KernelChange::Bash).unwrap();
+        let change = tokio::time::timeout(IDLE_RECHECK, rx.recv()).await;
+        assert_eq!(change.ok(), Some(Some(KernelChange::Bash)));
+    }
 }

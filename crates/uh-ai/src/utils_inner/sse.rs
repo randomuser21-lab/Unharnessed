@@ -79,6 +79,7 @@ pub struct SseDecoder {
 }
 
 impl SseDecoder {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }

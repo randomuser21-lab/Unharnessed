@@ -1168,7 +1168,7 @@ async fn handle_session_close(
         let state = Arc::clone(&state);
         let mode = mode.clone();
         tokio::spawn(async move {
-            let _ = entry.session.agent().wait_for_idle().await;
+            let () = entry.session.agent().wait_for_idle().await;
             mode.release_session_lease().await;
             state.lock().await.session_close_in_flight = false;
         });
