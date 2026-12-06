@@ -636,6 +636,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         keep_recent_tokens: compaction_settings
             .keep_recent_tokens
             .unwrap_or(crate::session_engine::compaction::DEFAULT_KEEP_RECENT_TOKENS),
+        hierarchical: compaction_settings.hierarchical.unwrap_or(false),
     });
     session.set_cost_cap(cost_cap);
     // TS #2411: the session's summarizer passes (compaction summaries;
