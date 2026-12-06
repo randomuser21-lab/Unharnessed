@@ -331,3 +331,48 @@ fn prepare_compaction_boundary_fallback_and_prior_summary_guard() {
         Err(CompactSkip::TooShort)
     );
 }
+
+/// An empty cut (no valid cut point after the boundary — only tool results
+/// between it and the tip) must skip, not commit a no-op compaction that
+/// keeps the whole tail (the audit's empty-cut repro). This holds in update
+/// mode too, where a prior summary alone would otherwise pass the guard.
+#[test]
+fn prepare_compaction_skips_an_empty_cut() {
+    let base = |id: &str, parent: Option<&str>| EntryBase {
+        id: Some(id.to_string()),
+        parent_id: parent.map(str::to_string),
+        timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+        rest: serde_json::Map::default(),
+    };
+    // A prior compaction names the tool result as its kept boundary, so
+    // update mode has a previous summary and the boundary sits on the tool
+    // result. Only tool results follow it: no valid cut point exists.
+    let entries = vec![
+        FileEntry::Compaction {
+            payload: uh_types::session::CompactionEntry {
+                summary: "prior summary".to_string(),
+                first_kept_entry_id: "tr1".to_string(),
+                tokens_before: 10,
+                ..Default::default()
+            },
+            base: base("c1", None),
+        },
+        FileEntry::Message {
+            message: AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+                tool_call_id: "call".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![],
+                details: None,
+                is_error: false,
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            }),
+            base: base("tr1", Some("c1")),
+        },
+    ];
+    assert_eq!(
+        prepare_compaction(&entries, 1),
+        Err(CompactSkip::TooShort),
+        "an empty cut skips instead of committing a no-op compaction"
+    );
+}

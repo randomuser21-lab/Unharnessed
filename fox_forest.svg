@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2a4a"/>
+      <stop offset="0.55" stop-color="#3a5a7a"/>
+      <stop offset="1" stop-color="#7fa8b8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff6d8" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#fff6d8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8702a"/>
+      <stop offset="1" stop-color="#c14e12"/>
+    </linearGradient>
+    <linearGradient id="tail" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8702a"/>
+      <stop offset="1" stop-color="#b8460f"/>
+    </linearGradient>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f4a2a"/>
+      <stop offset="1" stop-color="#16261a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- sky -->
+  <rect x="0" y="0" width="256" height="256" fill="url(#sky)"/>
+
+  <!-- moon glow -->
+  <circle cx="196" cy="52" r="46" fill="url(#glow)"/>
+  <circle cx="196" cy="52" r="18" fill="#fdf3cf"/>
+
+  <!-- distant tree line -->
+  <g fill="#22384a" opacity="0.85">
+    <polygon points="20,150 40,90 60,150"/>
+    <polygon points="50,150 72,80 94,150"/>
+    <polygon points="150,150 172,88 194,150"/>
+    <polygon points="182,150 206,78 230,150"/>
+  </g>
+
+  <!-- mid trees -->
+  <g>
+    <rect x="34" y="120" width="6" height="60" fill="#3a2a1a"/>
+    <polygon points="37,60 12,128 62,128" fill="#2c4a30"/>
+    <polygon points="37,84 16,140 58,140" fill="#24401f"/>
+
+    <rect x="214" y="118" width="6" height="62" fill="#3a2a1a"/>
+    <polygon points="217,54 190,126 244,126" fill="#2c4a30"/>
+    <polygon points="217,80 194,140 240,140" fill="#24401f"/>
+  </g>
+
+  <!-- ground -->
+  <path d="M0,180 Q64,164 128,176 T256,178 L256,256 L0,256 Z" fill="url(#ground)"/>
+
+  <!-- fox shadow -->
+  <ellipse cx="128" cy="214" rx="52" ry="10" fill="#0d160f" opacity="0.5"/>
+
+  <!-- fox tail -->
+  <path d="M150,196 C196,190 214,150 196,120 C186,150 168,168 146,176 Z" fill="url(#tail)"/>
+  <path d="M196,120 C204,134 202,150 194,160 C190,146 190,132 196,120 Z" fill="#f4efe6"/>
+
+  <!-- fox body -->
+  <path d="M96,208 C92,176 104,150 128,150 C152,150 162,176 158,208 Z" fill="url(#fur)"/>
+
+  <!-- chest -->
+  <path d="M112,206 C110,180 118,162 128,162 C138,162 146,180 144,206 Z" fill="#f4efe6"/>
+
+  <!-- front legs -->
+  <rect x="112" y="196" width="9" height="20" rx="4" fill="#3a2a1a"/>
+  <rect x="135" y="196" width="9" height="20" rx="4" fill="#3a2a1a"/>
+
+  <!-- head -->
+  <path d="M100,150 C100,124 156,124 156,150 C156,168 100,168 100,150 Z" fill="url(#fur)"/>
+
+  <!-- ears -->
+  <polygon points="104,132 96,104 120,124" fill="#c14e12"/>
+  <polygon points="152,132 160,104 136,124" fill="#c14e12"/>
+  <polygon points="107,128 102,112 116,124" fill="#3a2a1a"/>
+  <polygon points="149,128 154,112 140,124" fill="#3a2a1a"/>
+
+  <!-- muzzle -->
+  <path d="M114,152 C120,146 136,146 142,152 C138,164 118,164 114,152 Z" fill="#f4efe6"/>
+  <circle cx="128" cy="153" r="4" fill="#2a1a12"/>
+
+  <!-- eyes -->
+  <circle cx="116" cy="142" r="4.5" fill="#2a1a12"/>
+  <circle cx="140" cy="142" r="4.5" fill="#2a1a12"/>
+  <circle cx="117.5" cy="140.5" r="1.5" fill="#ffffff"/>
+  <circle cx="141.5" cy="140.5" r="1.5" fill="#ffffff"/>
+
+  <!-- grass tufts -->
+  <g stroke="#3e5a34" stroke-width="2" stroke-linecap="round" fill="none">
+    <path d="M40,210 q4,-14 8,0"/>
+    <path d="M52,214 q5,-16 10,0"/>
+    <path d="M206,212 q5,-15 10,0"/>
+    <path d="M220,208 q4,-14 8,0"/>
+  </g>
+</svg>

@@ -471,6 +471,20 @@ pub async fn execute_compaction(
                     .map_or(0, |slice| slice.summary.len()),
         }),
     );
+    // A summarizer that produced no text must not be persisted as an empty
+    // compaction (the audit's empty-summary repro): the model reply is the
+    // summary, and an empty one is a failure, not a checkpoint. The
+    // no-history split arm stands in the literal `NO_PRIOR_HISTORY`, so it
+    // is non-empty here and never trips this guard.
+    let mut model_summary_text = history_slice.summary.clone();
+    if let Some(prefix) = turn_prefix_slice.as_ref() {
+        model_summary_text.push_str(&prefix.summary);
+    }
+    if model_summary_text.trim().is_empty() {
+        return Err(anyhow::anyhow!(
+            "Summarization failed: the model produced an empty summary"
+        ));
+    }
 
     // The summarizer resolved while the run was aborted: the compaction is
     // cancelled before it commits (TS `_performCompaction`'s

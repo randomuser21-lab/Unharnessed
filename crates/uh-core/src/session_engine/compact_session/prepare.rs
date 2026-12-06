@@ -113,6 +113,14 @@ pub fn prepare_compaction(
         None => (start, None),
     };
     let cut = find_cut_point(entries, boundary_start, entries.len(), keep_recent_tokens);
+    // An empty cut (no valid cut point between the boundary and the tip)
+    // cannot summarize anything: committing would keep the whole tail and
+    // persist a no-op compaction. Skip instead (the audit's empty-cut
+    // repro) — this also covers update mode, where a prior summary alone
+    // would otherwise pass the guard below and commit the no-op.
+    if cut.is_empty_cut {
+        return Err(CompactSkip::TooShort);
+    }
     // Messages the summarizer would see (TS prepareCompaction): the
     // conversation since the boundary, plus the prefix of a split turn.
     let history_end = if cut.is_split_turn {
