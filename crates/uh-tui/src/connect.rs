@@ -333,13 +333,13 @@ impl Connect {
         };
         // One pass for the chosen row and its neighbour: the rows are not
         // gathered in a list of their keys.
-        let (mut first, mut last) = (None, None);
+        let (mut first, mut end) = (None, None);
         let (mut previous, mut neighbour) = (None, None);
         let mut chosen = false;
         let listed = groups(list, self.query.text());
         for row in listed.iter().flat_map(|group| group.rows.iter()) {
             first.get_or_insert(&row.key);
-            last = Some(&row.key);
+            end = Some(&row.key);
             if chosen {
                 if by > 0 {
                     neighbour = Some(&row.key);
@@ -359,7 +359,7 @@ impl Connect {
         } else if by > 0 {
             first
         } else {
-            last
+            end
         };
         self.chosen = next.cloned();
         self.reveal.set(true);
@@ -783,7 +783,7 @@ fn provider_row(
     let mut text = fit(glyphs(&provider.name, ink, 0), room.min(NAME_MAX));
     if !said.is_empty() {
         // At the cell the others start at, or nearer its name where it would not fit.
-        let fits = room.saturating_sub(width(&text) + width(&said));
+        let fits = room.saturating_sub(width(&text) + width(said));
         let gap = (names + 3).saturating_sub(width(&text)).min(fits).max(2);
         text.extend(glyphs(&" ".repeat(gap), Ink::faint(), 0));
         text.extend_from_slice(said);
@@ -976,16 +976,15 @@ pub(crate) fn draw(
         focus: connect.focus,
         over: ui.over.as_ref(),
     };
-    let (name, rows, seen) = match &providers.sign_in {
-        Some(sign_in) => (
+    let (name, rows, seen) = if let Some(sign_in) = &providers.sign_in {
+        (
             sign_in.name.as_str(),
             sign_in_rows(sign_in, connect, &buttons, inner, now, ui.wall),
             None,
-        ),
-        None => {
-            let (rows, seen) = list_rows(providers, connect, &buttons, inner, now);
-            ("Providers", rows, seen)
-        }
+        )
+    } else {
+        let (rows, seen) = list_rows(providers, connect, &buttons, inner, now);
+        ("Providers", rows, seen)
     };
     page(
         canvas,

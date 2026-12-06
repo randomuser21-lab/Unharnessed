@@ -278,7 +278,7 @@ impl Session {
     /// The open session's id.
     fn open(&self) -> Option<&str> {
         (self.stage == Stage::Open)
-            .then(|| self.chat.session.as_deref())
+            .then_some(self.chat.session.as_deref())
             .flatten()
     }
 

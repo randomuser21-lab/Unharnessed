@@ -362,7 +362,6 @@ impl Desk {
                 if ui.draft.text().len() != was {
                     ui.past.leave();
                 }
-                return;
             }
         }
     }
