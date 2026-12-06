@@ -111,8 +111,6 @@ pub(crate) struct Variable {
     pub preview: Option<Result<Preview, String>>,
     /// When the panel first listed it.
     pub shown: f64,
-    /// When it was made or last changed: a light runs through its name.
-    pub lit: Option<f64>,
     /// When the kernel dropped it: the row leaves.
     pub left: Option<f64>,
     /// When its value was last asked for, and whether the answer is still to come.
@@ -289,9 +287,6 @@ impl Kernel {
             let meta = meta_of(variable);
             if let Some(&at) = index.get(&name) {
                 let row = &mut self.variables[at];
-                if row.rev != text("rev") || row.meta != meta {
-                    row.lit = Some(now);
-                }
                 row.kind = clean(text("type"));
                 row.rev = text("rev").to_string();
                 row.meta = meta;
@@ -306,7 +301,6 @@ impl Kernel {
                     meta,
                     preview: None,
                     shown: now,
-                    lit: Some(now),
                     left: None,
                     asked: None,
                     waits: false,

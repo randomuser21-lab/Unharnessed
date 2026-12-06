@@ -14,7 +14,7 @@ use crate::motion::progress;
 use crate::providers::Provider;
 use crate::text::{fit, glyphs, width, width_of, Glyph, Ink};
 use crate::theme::{ACCENT, INK, RAISED_2, WHITE};
-use crate::view::{caret, effort_name, landed, with_caret, Area, Ui};
+use crate::view::{caret, effort_name, with_caret, Area, Ui};
 
 /// The most models the menu shows at once.
 pub(crate) const ROWS: usize = 10;
@@ -418,11 +418,7 @@ fn effort_entries(chat: &Chat, ui: &Ui, column: usize) -> (usize, Vec<Entry>) {
             (false, true) => Ink::of(INK, 0.78),
             (false, false) => Ink::faint(),
         };
-        let mut label = glyphs(&format!("{name:<wide$}"), ink, 0);
-        if let Some((when, _)) = ui.slid.filter(|_| used == Some(at)) {
-            let letters = name.chars().count().min(label.len());
-            landed(&mut label[..letters], ui.wall - when);
-        }
+        let label = glyphs(&format!("{name:<wide$}"), ink, 0);
         labels.extend(label);
         // A click between two levels lands on the nearer one; the rows start two cells in.
         let start = starts[at];
