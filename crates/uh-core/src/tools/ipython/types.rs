@@ -89,14 +89,6 @@ type ExecuteCellFuture =
 pub trait KernelExecutor: Send + Sync {
     /// Execute one cell in the persistent kernel.
     fn execute(&self, code: &str, options: KernelExecuteOptions) -> ExecuteCellFuture;
-
-    /// The kernel's current working directory, tracking `os.chdir()`.
-    ///
-    /// Host-side tools that shell out (e.g. `verify`) use this to run where
-    /// the kernel actually is. Fails when the kernel is not running.
-    fn current_dir(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<std::path::PathBuf>> + Send>>;
 }
 
 /// Startup progress handler (TS: `KernelBootstrapProgressHandler`).
