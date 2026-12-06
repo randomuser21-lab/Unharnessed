@@ -5,7 +5,7 @@
 <p align="center">
   <a href="#architecture"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.98-86defc?style=for-the-badge&labelColor=1a1a1b&logo=rust&logoColor=white"></a>
   <a href="#architecture"><img alt="Python" src="https://img.shields.io/badge/Python-3.11+-86defc?style=for-the-badge&labelColor=1a1a1b&logo=python&logoColor=white"></a>
-  <a href="#providers-and-failover"><img alt="Providers" src="https://img.shields.io/badge/Providers-30+-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
+  <a href="#providers-and-failover"><img alt="API" src="https://img.shields.io/badge/API-OpenAI--compatible-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
 </p>
 
@@ -66,7 +66,7 @@ Several `ipython` tool calls emitted in the same assistant message are coalesced
 - [Providers and failover](#providers-and-failover): OpenAI-compatible endpoints, API keys, local models
 - [What we left out](#what-we-left-out): no sub-agents, no memory, no permission prompts
 - [Surfaces](#surfaces): terminal, CLI, ACP
-- [Architecture](#architecture) · [Install](#install) · [Build from source](#build-from-source) · [Development](#development)
+- [Architecture](#architecture) · [Install](#install) · [Build from source](#build-from-source) · [Development](#development) · [Benchmarks](#benchmarks)
 
 ---
 
@@ -342,9 +342,13 @@ LM Studio) with a base URL and, if needed, an API key in
 `~/.unharnessed/models.json`. There are no browser sign-ins and no
 provider-specific SDKs: the same one client speaks to every endpoint.
 
-The model catalog is fetched live (hourly, with a disk cache and a bundled
-fallback, so there is no cold start offline). A local
-`~/.unharnessed/models.json` takes precedence.
+The only models that exist are the ones you declare in
+`~/.unharnessed/models.json` (parsed by `crates/uh-core/src/models/custom.rs`):
+there is no remote model catalog, no embedded model assets and no
+`models_generated.rs`. The former `uh-models` crate was removed; its generic
+cache/fetch/bundled/offline machinery now lives in `crates/uh-core/src/mcp/catalog/`
+and serves the MCP service catalog. A local `~/.unharnessed/models.json` is the
+only source of models.
 
 ### When a provider fails
 
@@ -435,7 +439,7 @@ unharnessed prompt                                # the assembled system prompt
 |---|---|
 | [`crates/uh-types`](crates/uh-types) | the only shared vocabulary: messages, session entries, goal state |
 | [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
-| [`crates/uh-ai`](crates/uh-ai) | provider clients (Anthropic, OpenAI Completions/Responses, Google, Bedrock, Mistral, Azure, ...), usage, overflow detection, a faux provider for tests |
+| [`crates/uh-ai`](crates/uh-ai) | the OpenAI-compatible `openai-completions` client and a faux provider for tests, usage accounting, overflow detection |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |
 | [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, goals, autonomous mode, retry/failover, wakes, sessions, skills, MCP, system prompt |
 | [`crates/uh-daemon`](crates/uh-daemon) | the ACP transport and the session leases (no daemon, despite the name) |
@@ -466,19 +470,23 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ## Build from source
 
 Rust 1.98.1 (pinned in `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/).
+Iterate through `scripts/fast-cargo.sh` (sccache + mold + nextest), not `cargo` directly:
 
 ```bash
-cargo build --release -p uh-cli --bin unharnessed
+scripts/fast-cargo.sh check         # fmt + clippy + tests, debug
+scripts/fast-cargo.sh test          # nextest run
+scripts/fast-cargo.sh build-dev     # debug binary -> target/debug/unharnessed
+scripts/fast-cargo.sh release-full  # the shipping binary -> target/release/unharnessed
 ./target/release/unharnessed --unharnessed-bootstrap     # build the kernel venv
 ```
 
-The `release` profile is the shipping one: full LTO, a single codegen unit and `opt-level = 3`, with `debug = false` and `strip = "symbols"`. The binary is about 24 MiB, stripped, with no DWARF or symbol table. The default `dev`/`test` profiles are kept fast for iteration (`cargo check -p <crate>`, `cargo test -p <crate> --lib`); build release only for the shippable binary or a performance measurement.
+`release-full` is the **only** binary to distribute: the `release` profile stays intact (full LTO, a single codegen unit, `opt-level = 3`, `debug = false`, `strip = "symbols"`). `release-fast` builds the same code with LTO off for intermediate validation only — never ship it. While an agent works, everything stays in debug: `scripts/cargo-mw.sh` refuses `--release` / `--profile release*` / `--profile dist` (force with `UH_ALLOW_RELEASE=1`) and caps the machine-wide job count so parallel agents cannot oversubscribe the CPU. The `dev`/`test` profiles are kept fast for iteration (`cargo check -p <crate>`, `cargo test -p <crate> --lib`).
 
 Credentials live in `~/.unharnessed/models.json` (per provider) or in the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
 
 ## Development
 
-- `make check`: fmt, clippy (`-D warnings`), the tests and the release build. CI runs the same gates plus `cargo deny`.
+- `make check`: fmt, clippy (`-D warnings`) and the tests, in debug (no release build). `make check-release` builds the shipping release before a merge. CI runs the same gates plus `cargo deny`.
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
 - `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
@@ -487,3 +495,15 @@ Credentials live in `~/.unharnessed/models.json` (per provider) or in the provid
 - `scripts/unharnessed-terminal-path-e2e.py <dir>`: the path `mx` uses — a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.
+
+---
+
+## Benchmarks
+
+`benchmarks/` is a self-contained bench (standard library only — nothing is installed or uploaded). `run.py` drives one binary against the fixed `suite.json` and writes, per binary version (sha256 + version + profile), the per-run lines, a p50/p90/max summary and the binary identity under `benchmarks/results/`:
+
+```bash
+benchmarks/run.py --binary target/release/unharnessed --model <id>
+```
+
+The suite has eight trials, including `voxel-build` (spatial voxel reasoning, inspired by minebench) and `svg-art` (blind SVG generation, inspired by svgbench.ai).
