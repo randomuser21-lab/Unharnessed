@@ -62,10 +62,10 @@ pub const FRAME_QUEUE_CAPACITY: usize = 256;
 /// pathological pre-admission burst from growing without limit.
 pub const HELD_FRAME_LIMIT: usize = 64;
 
-/// How updates leave the producer: a **bounded**, ordered write queue
-/// shared with the response writer, so responses and notifications
-/// interleave in publication order. A full queue blocks the sender. See
-/// [`FrameSink`].
+// How updates leave the producer: a **bounded**, ordered write queue
+// shared with the response writer, so responses and notifications
+// interleave in publication order. A full queue blocks the sender. See
+// [`FrameSink`].
 
 /// The reading half of the shared write queue.
 pub type FrameStream = tokio::sync::mpsc::Receiver<Value>;

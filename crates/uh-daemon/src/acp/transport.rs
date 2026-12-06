@@ -69,7 +69,7 @@ impl Sink<String> for QueueSink {
         let permit = self
             .reserved
             .take()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "start_send before poll_ready"))?;
+            .ok_or_else(|| io::Error::other("start_send before poll_ready"))?;
         // The SDK hands us one serialized JSON-RPC frame per line. Parsing
         // it back into a `Value` keeps the queue's item type (and every
         // producer call site) unchanged.
