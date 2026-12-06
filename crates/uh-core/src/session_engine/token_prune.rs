@@ -221,6 +221,18 @@ mod tests {
         AgentMessage::user(text)
     }
 
+    /// The text of a user message (the kept-tail assertions compare
+    /// content, since the helper mints a fresh timestamp per call).
+    fn user_text(message: &AgentMessage) -> &str {
+        let AgentMessage::Standard(Message::User(user)) = message else {
+            panic!("expected a user message");
+        };
+        let UserContent::Text(text) = &user.content else {
+            panic!("expected text content");
+        };
+        text
+    }
+
     fn tool_result(text: &str) -> AgentMessage {
         AgentMessage::Standard(Message::ToolResult(uh_agent::types::ToolResultMessage {
             tool_call_id: "call-1".to_string(),
@@ -284,15 +296,41 @@ mod tests {
             panic!("first block stays text");
         };
         assert!(text.text.contains("[... pruned by token-prune:"));
-        assert_eq!(pruned[1], text_message("line\nline\n"));
-        assert_eq!(pruned[2], text_message("keep me  exactly"));
+        // The kept tail is byte-identical: compare content, not the
+        // per-message timestamp the helper mints fresh on each call.
+        assert_eq!(user_text(&pruned[1]), "line\nline\n");
+        assert_eq!(user_text(&pruned[2]), "keep me  exactly");
+    }
+
+    #[test]
+    fn prune_is_idempotent_on_its_own_output() {
+        // A second pass must not keep shrinking or re-marking the text:
+        // the head+tail collapse already brought it under the huge
+        // threshold and the markers carry no base64-alphabet run.
+        let huge = format!("HEAD {} TAIL {}", "x".repeat(30_000), "y".repeat(30_000));
+        let once = prune_text(&huge);
+        let twice = prune_text(&once);
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn huge_text_with_embedded_base64_collapses_then_drops() {
+        // The huge pass runs first (head+tail with a sentinel marker), then
+        // the base64 pass drops any long run that survived in the kept
+        // head/tail; the truncation marker itself is preserved.
+        let blob = "QUJD".repeat(2_000); // 8_000 base64 chars
+        let input = format!("head {} middle {} tail", blob, "z".repeat(20_000));
+        let pruned = prune_text(&input);
+        assert!(pruned.contains("[... pruned by token-prune:"));
+        assert!(!pruned.contains(&blob));
+        assert!(pruned.chars().count() < input.chars().count() / 5);
     }
 
     #[test]
     fn keep_recent_zero_prunes_everything() {
         let messages = vec![text_message("a    b"), text_message("c    d")];
         let pruned = prune_messages(messages, 0);
-        assert_eq!(pruned[0], text_message("a b"));
-        assert_eq!(pruned[1], text_message("c d"));
+        assert_eq!(user_text(&pruned[0]), "a b");
+        assert_eq!(user_text(&pruned[1]), "c d");
     }
 }
