@@ -64,6 +64,7 @@ fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) 
             "{separator}[background output (unattributed)]\n{background}"
         );
     }
+    text
 }
 
 async fn ensure_and_execute(
