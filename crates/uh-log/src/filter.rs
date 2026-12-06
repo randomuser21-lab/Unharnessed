@@ -1,0 +1,104 @@
+//! The parsed `UNHARNESSED_LOG` value: a default level plus per-target
+//! overrides, and the level vocabulary they parse from.
+
+use tracing::level_filters::LevelFilter;
+use tracing::Metadata;
+
+// ---------------------------------------------------------------------------
+// Filter
+// ---------------------------------------------------------------------------
+
+/// The parsed `UNHARNESSED_LOG` value: a default level plus per-target
+/// overrides.
+#[derive(Debug)]
+pub(crate) struct Filter {
+    pub(crate) default: LevelFilter,
+    pub(crate) directives: Vec<(String, LevelFilter)>,
+}
+
+impl Filter {
+    pub(crate) fn parse(spec: &str) -> Self {
+        let mut default = None;
+        let mut directives = Vec::new();
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((target, level)) = part.split_once('=') {
+                if let Some(level) = parse_level(level.trim()) {
+                    directives.push((target.trim().to_string(), level));
+                }
+            } else if let Some(level) = parse_level(part) {
+                default = Some(level);
+            }
+        }
+        Self {
+            default: default.unwrap_or(LevelFilter::INFO),
+            directives,
+        }
+    }
+
+    pub(crate) fn is_off(&self) -> bool {
+        self.default == LevelFilter::OFF && self.directives.is_empty()
+    }
+
+    /// The most verbose level any entry can produce, the `max_level_hint` the
+    /// callsites use to skip work. `off` is the most restrictive filter, not
+    /// the most verbose one, so an `off` directive never raises the hint.
+    pub(crate) fn max_level(&self) -> LevelFilter {
+        let mut max = self.default;
+        for (_, level) in &self.directives {
+            if *level != LevelFilter::OFF && *level > max {
+                max = *level;
+            }
+        }
+        max
+    }
+
+    /// The longest matching target prefix wins, so
+    /// `info,uh_core::mcp=debug` is `debug` under `uh_core::mcp` and `info`
+    /// everywhere else.
+    pub(crate) fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.level_enabled(*metadata.level(), metadata.target())
+    }
+
+    /// The same decision on the level and target alone, so the precedence
+    /// rules are testable without building a callsite.
+    pub(crate) fn level_enabled(&self, level: tracing::Level, target: &str) -> bool {
+        let mut best: Option<(usize, LevelFilter)> = None;
+        for (prefix, max) in &self.directives {
+            let matches = target == prefix
+                || (target.len() > prefix.len()
+                    && target.starts_with(prefix.as_str())
+                    && target.as_bytes()[prefix.len()] == b':');
+            if matches && best.is_none_or(|(len, _)| prefix.len() > len) {
+                best = Some((prefix.len(), *max));
+            }
+        }
+        level_filter(level) <= best.map_or(self.default, |(_, max)| max)
+    }
+}
+
+/// `off`/`none`/`0` disable the sink; the level names are case-insensitive.
+fn parse_level(value: &str) -> Option<LevelFilter> {
+    match value.to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" => Some(LevelFilter::OFF),
+        "error" | "1" => Some(LevelFilter::ERROR),
+        "warn" | "2" => Some(LevelFilter::WARN),
+        "info" | "3" => Some(LevelFilter::INFO),
+        "debug" | "4" => Some(LevelFilter::DEBUG),
+        "trace" | "5" => Some(LevelFilter::TRACE),
+        _ => None,
+    }
+}
+
+fn level_filter(level: tracing::Level) -> LevelFilter {
+    match level {
+        tracing::Level::ERROR => LevelFilter::ERROR,
+        tracing::Level::WARN => LevelFilter::WARN,
+        tracing::Level::INFO => LevelFilter::INFO,
+        tracing::Level::DEBUG => LevelFilter::DEBUG,
+        tracing::Level::TRACE => LevelFilter::TRACE,
+    }
+}
