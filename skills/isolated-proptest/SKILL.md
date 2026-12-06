@@ -25,9 +25,11 @@ dep graph, so the iterate loop is seconds, and proptest generates the inputs
 
 ## Setup (once)
 
+The crate lives at `uh-scratch/` in the repo root and is **gitignored** (local dev tool, not committed). Its own empty `[workspace]` table detaches it from the project workspace, so `cargo test` there never rebuilds the project.
+
 ```bash
-mkdir -p ~/uh-scratch/tests
-cat > ~/uh-scratch/Cargo.toml <<'EOF'
+mkdir -p uh-scratch/tests
+cat > uh-scratch/Cargo.toml <<'EOF'
 [package]
 name = "uh-scratch"
 version = "0.0.0"
@@ -42,7 +44,7 @@ proptest = "1"
 EOF
 ```
 
-Then create `~/uh-scratch/tests/diff.rs` from the template below.
+Then create `uh-scratch/tests/diff.rs` from the template below.
 
 ## Template (`tests/diff.rs`)
 
@@ -87,8 +89,8 @@ fn complexity_and_speed() {
 
 ## Workflow for an agent
 
-1. Open `~/uh-scratch/tests/diff.rs`, paste **v1** (reference) and **v2** (candidate).
-2. `cd ~/uh-scratch && cargo test -- --nocapture`
+1. Open `uh-scratch/tests/diff.rs`, paste **v1** (reference) and **v2** (candidate).
+2. `cd uh-scratch && cargo test -- --nocapture`
 3. Read the verdict:
    - `v2_matches_v1 ... ok`  -> equivalent on 256 generated inputs (correct).
    - `v2_matches_v1 ... FAIL` -> proptest prints a MINIMAL counterexample; fix and rerun.
