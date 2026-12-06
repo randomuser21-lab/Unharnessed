@@ -27,6 +27,18 @@
     {
       "id": "long-context",
       "prompt": "Lis le fichier Cargo.toml du dépôt et résume en 3 puces les dépendances principales."
+    },
+    {
+      "id": "voxel-build",
+      "kind": "voxel-json",
+      "source": "inspiré de github.com/Ammaar-Alam/minebench (raisonnement spatial voxel)",
+      "prompt": "Construis un château médiéval avec quatre tours d'angle. Réponds UNIQUEMENT avec un tableau JSON de blocs, chaque bloc ayant {\"x\":int,\"y\":int,\"z\":int,\"mat\":\"stone\"|\"wood\"|\"roof\"}. Aucune explication, aucun commentaire, pas de bloc Markdown."
+    },
+    {
+      "id": "svg-art",
+      "kind": "svg",
+      "source": "inspiré de svgbench.ai (SVG aveugle)",
+      "prompt": "Génère une illustration SVG d'un renard roux dans une forêt. Contrainte: un seul fichier SVG autonome, viewBox 0 0 256 256, formes vectorielles uniquement (pas de bitmap, pas de texte), code seul sans bloc Markdown."
     }
   ]
 }

@@ -66,8 +66,38 @@ def binary_identity(path: Path) -> dict:
 def key_of(identity: dict) -> str:
     return f"{identity['profile']}-{identity['version'].split()[-1]}-{identity['sha256'][:12]}"
 
+def grade(kind: str, text: str) -> dict:
+    """Objective signal for the two external-inspired events."""
+    body = text.strip()
+    if kind == "voxel-json":
+        start, end = body.find("["), body.rfind("]")
+        try:
+            blocks = json.loads(body[start : end + 1]) if start >= 0 < end else []
+        except ValueError:
+            blocks = []
+        mats = {b.get("mat") for b in blocks if isinstance(b, dict)}
+        return {
+            "blocks": len(blocks),
+            "materials": sorted(m for m in mats if isinstance(m, str)),
+            "valid": bool(blocks),
+        }
+    if kind == "svg":
+        start = body.find("<svg")
+        end = body.rfind("</svg>")
+        svg = body[start : end + 6] if start >= 0 > end else ""
+        return {
+            "elements": svg.count("<"),
+            "has_viewbox": "viewBox" in svg,
+            "bytes": len(svg),
+            "valid": bool(svg),
+        }
+    return {}
 
-def run_once(binary: Path, model: str, prompt: str, timeout_s: int, offline: bool) -> dict:
+
+
+def run_once(
+    binary: Path, model: str, prompt: str, timeout_s: int, offline: bool, kind: str = ""
+) -> dict:
     cmd = [str(binary), "--no-session", "--mode", "json", "--model", model, "-p", prompt]
     if offline:
         cmd.insert(1, "--offline")
@@ -112,6 +142,7 @@ def run_once(binary: Path, model: str, prompt: str, timeout_s: int, offline: boo
         "tool_calls": tool_calls,
         "out_chars": len(text),
         "usage": usage,
+        "score": grade(kind, text) if kind else {},
         "stderr_tail": err[-300:] if code else "",
     }
 
@@ -188,7 +219,10 @@ def main() -> int:
 
         def work(item):
             prompt, rep = item
-            result = run_once(args.binary, model, prompt["prompt"], timeout_s, args.offline)
+            result = run_once(
+                args.binary, model, prompt["prompt"], timeout_s, args.offline,
+                prompt.get("kind", ""),
+            )
             row = {"prompt": prompt["id"], "rep": rep, **result}
             line = (
                 f"{prompt['id']:14s} r{rep} {result['wall_s']:7.2f}s "
@@ -218,6 +252,14 @@ def main() -> int:
         "output_tokens": {"p50": percentile(outputs, 0.5), "max": max(outputs) if outputs else 0},
         "exit_codes": sorted({r["exit"] for r in rows}),
         "tool_calls": sum(r["tool_calls"] for r in rows),
+        "events": {
+            p["id"]: {
+                "valid": sum(1 for r in rows if r["prompt"] == p["id"] and r["score"].get("valid")),
+                "runs": sum(1 for r in rows if r["prompt"] == p["id"]),
+            }
+            for p in prompts
+            if p.get("kind")
+        },
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps({"key": key, "out_dir": str(out_dir), "summary": summary}, indent=2))
