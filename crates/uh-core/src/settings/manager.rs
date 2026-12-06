@@ -495,6 +495,17 @@ impl SettingsManager {
         self.merged.request_timing.unwrap_or(false)
     }
 
+    /// `compaction.tokenPrune`: the LLMLingua-lite pruning variant. Unset
+    /// means OFF — the LLM summarizer stays the default compaction.
+    #[must_use]
+    pub fn get_token_prune(&self) -> bool {
+        self.merged
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.token_prune)
+            .unwrap_or(false)
+    }
+
     #[must_use]
     pub fn get_session_dir(&self) -> Option<std::path::PathBuf> {
         let session_dir = self.merged.session_dir.as_ref()?;

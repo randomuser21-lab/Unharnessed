@@ -40,6 +40,7 @@ pub mod slash_commands;
 pub mod state_restore_notice;
 pub mod todo_host_requests;
 pub mod tool_bridge;
+pub mod token_prune;
 pub mod tool_usage_log;
 pub mod turn_boundary;
 pub mod turn_retry;
