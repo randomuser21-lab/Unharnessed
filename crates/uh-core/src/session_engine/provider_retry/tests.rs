@@ -123,7 +123,12 @@ fn retry_delay_caps_server_requests() {
 /// backoff alone is jittered when no (or a smaller) floor is present.
 #[test]
 fn jitter_never_undercuts_the_server_retry_after_floor() {
-    let policy = DEFAULT_PROVIDER_RETRY_POLICY;
+    // The 2000ms-base schedule this test's expected 1600/2400 come from; the
+    // shipped default is the 15s rate-limit ladder, so pin the policy here.
+    let policy = ProviderRetryPolicy {
+        base_delay_ms: 2000,
+        ..DEFAULT_PROVIDER_RETRY_POLICY
+    };
     for rand01 in [0.0, 0.5, 1.0] {
         assert_eq!(
             provider_retry_delay_jittered(1, Some(9000), &policy, rand01),
@@ -226,8 +231,15 @@ fn stream_failure_fields_read_from_diagnostics() {
     );
     assert_eq!(provider_stream_failure_status(&message), Some(500));
     assert_eq!(provider_stream_failure_retry_after_ms(&message), Some(120));
+    // A sub-base `Retry-After` (120ms) does not raise the schedule's first
+    // wait: it stays the policy's base delay (the 15s rate-limit default).
     let retry_after = provider_retry_delay(1, Some(120), &DEFAULT_PROVIDER_RETRY_POLICY);
-    assert_eq!(retry_after, ProviderRetryDelay::Wait { delay_ms: 2000 });
+    assert_eq!(
+        retry_after,
+        ProviderRetryDelay::Wait {
+            delay_ms: DEFAULT_PROVIDER_RETRY_POLICY.base_delay_ms
+        }
+    );
 }
 
 /// A failed message that already streamed output must be surfaced, not

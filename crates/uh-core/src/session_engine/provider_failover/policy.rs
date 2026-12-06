@@ -21,15 +21,18 @@ pub struct ProviderFailoverPolicy {
     pub max_delay_ms: u64,
 }
 
-/// Default failover schedule: 3 retries per provider (the TS quick-retry
-/// `maxRetries` default), 1s doubling backoff capped at 30s, before switching
-/// to the next provider serving the model. (SANCTIONED DIVERGENCE, operator
-/// ruling 2026-09-23 "30 retries is a lot for provider failures": this was 5,
-/// which walked a multi-provider chain into ~30 attempts.)
+/// Default failover schedule: 4 retries per provider (matching the quick-retry
+/// `maxRetries` default), 15s doubling backoff capped at 30s, before switching
+/// to the next provider serving the model. The 15s/15s/30s/30s ladder is the
+/// rate-limit schedule: a provider that answers `429 retry in 15s` is not
+/// re-hit after 1-2s, and the turn gets four tries to outlast it. (SANCTIONED
+/// DIVERGENCE, operator ruling 2026-09-23 "30 retries is a lot for provider
+/// failures": this was 5 at a 1s base, which walked a multi-provider chain
+/// into ~30 attempts; the whole-episode ceiling below still caps the chain.)
 pub const DEFAULT_PROVIDER_FAILOVER_POLICY: ProviderFailoverPolicy = ProviderFailoverPolicy {
     enabled: true,
-    max_retries: 3,
-    base_delay_ms: 1000,
+    max_retries: 4,
+    base_delay_ms: 15000,
     max_delay_ms: 30000,
 };
 

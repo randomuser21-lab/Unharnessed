@@ -20,6 +20,8 @@ unicode-segmentation = "1"
 # The session's folder as git sees it, for the `@` menu; a mention's link.
 ignore = "0.4"
 url = "2"
+# The thread plan model (`todos`), read back for the `/todo` panel.
+uh-core = { path = "../uh-core" }
 
 [lints]
 workspace = true

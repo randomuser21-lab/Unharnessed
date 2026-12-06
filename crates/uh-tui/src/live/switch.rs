@@ -129,6 +129,13 @@ impl Session {
         }
     }
 
+    /// The read-only plan panel opens over the conversation, or closes.
+    pub(super) fn toggle_todo(&mut self) {
+        let ui = &mut self.desk.ui;
+        ui.todo = !ui.todo;
+        (ui.pick, ui.slash, ui.menu) = (None, None, None);
+    }
+
     /// The saved conversations' screen opens, on what the agent now lists
     /// of them; an agent that ended is replaced first, on a new conversation.
     pub(super) fn history(&mut self) {

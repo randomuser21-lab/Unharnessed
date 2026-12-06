@@ -52,7 +52,7 @@ const TOLD: [(&str, &str, &str, &str); 2] = [
 ];
 /// The screen's own commands: the name of each, the other names it goes
 /// by, and what it does.
-const OWN: [(&str, &[&str], &str); 6] = [
+const OWN: [(&str, &[&str], &str); 7] = [
     ("new", &[], "Starts a new conversation."),
     (
         "history",
@@ -61,6 +61,7 @@ const OWN: [(&str, &[&str], &str); 6] = [
     ),
     ("model", &[], "Chooses the model."),
     ("effort", &[], "Sets the reasoning effort."),
+    ("todo", &[], "Shows the plan and its steps."),
     ("login", &[], "Connects a provider, or removes one."),
     ("quit", &["exit"], "Leaves Unharnessed."),
 ];
