@@ -329,10 +329,29 @@ async fn run_ipython(
     // so the callback reaches the kernel's `'static` execute future and
     // live output is forwarded/persisted during execution, not only at the
     // end.
+    // The kernel caps each stream at `DEFAULT_MAX_OUTPUT_CHARS`, but that cap
+    // is only applied once the cell finishes: a cell that streams a lot before
+    // the cap would make the host allocate without bound (one `chunk.to_string()`
+    // + `json!` per chunk). Track a running byte budget here and stop
+    // forwarding/persisting once the cap is exceeded, emitting a single
+    // truncation note instead.
+    let streamed_bytes = Arc::new(AtomicU64::new(0));
+    let truncation_noted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stream_update: StreamFn = Some(Arc::new(move |chunk: &str, _stream: &'static str| {
-        if let Some(on_update) = &on_update {
+        let Some(on_update) = &on_update else { return };
+        let cap = MAX_OUTPUT_FILE_BYTES;
+        let total = streamed_bytes.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
+            + chunk.len() as u64;
+        if total <= cap {
             on_update(ToolUpdate {
                 content: vec![ToolContentBlock::text(chunk.to_string())],
+                details: Some(json!({ "status": "ok" })),
+            });
+        } else if !truncation_noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            on_update(ToolUpdate {
+                content: vec![ToolContentBlock::text(
+                    "\n[output truncated — stream exceeded the output cap]",
+                )],
                 details: Some(json!({ "status": "ok" })),
             });
         }
