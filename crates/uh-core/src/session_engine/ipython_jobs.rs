@@ -432,12 +432,16 @@ impl IpythonJobRegistry {
     /// every background cell left its Python child resident until session
     /// teardown, even after its result had been consumed.
     pub async fn reap(&self, handle: &str) {
-        let (provisioner, task) = {
+        let (provisioner, task, removed) = {
             let mut state = self.state.lock().expect("registry state lock");
-            let Some(job) = state.jobs.get_mut(handle) else {
-                return;
-            };
-            (job.provisioner.take(), job.task.take())
+            if let Some((provisioner, task)) = self.take_consumed_locked(&mut state, handle) {
+                (provisioner, task, true)
+            } else {
+                let Some(job) = state.jobs.get_mut(handle) else {
+                    return;
+                };
+                (job.provisioner.take(), job.task.take(), false)
+            }
         };
         if let Some(provisioner) = provisioner {
             provisioner.kill().await;
@@ -445,6 +449,37 @@ impl IpythonJobRegistry {
         // Dropping the JoinHandle detaches it: the calling task is reaping
         // itself, so awaiting it here would deadlock.
         drop(task);
+        // A consumed record is fully delivered; drop it from the journal too so
+        // a long session does not grow one row per background cell forever.
+        if removed {
+            self.persist();
+        }
+    }
+
+    /// Remove a job record whose outcome has already been consumed, handing
+    /// back any child kernel and task the caller must still release.
+    ///
+    /// A record is only dropped once it is `Consumed` (`wait_for` already
+    /// returned its outcome and withdrew the wake notice) and no notice is
+    /// still queued for it, so removing it can never strand a pending notice
+    /// or an in-flight `wait_for`. Keeping the registry bounded is what stops
+    /// the journal and RAM from growing without limit over a long session.
+    fn take_consumed_locked(
+        &self,
+        state: &mut RegistryState,
+        handle: &str,
+    ) -> Option<(
+        Option<Arc<dyn IpythonKernelProvisioner>>,
+        Option<JoinHandle<()>>,
+    )> {
+        let job = state.jobs.get(handle)?;
+        if job.state != JobState::Consumed
+            || state.notices.iter().any(|notice| notice.handle == handle)
+        {
+            return None;
+        }
+        let job = state.jobs.remove(handle)?;
+        Some((job.provisioner, job.task))
     }
 
     /// Delete settled jobs' `.out` files once the session output directory
@@ -584,12 +619,29 @@ impl IpythonJobRegistry {
         if let Some(path) = entry.3 {
             let _ = std::fs::remove_file(path);
         }
+        // The child is gone and the job is terminal (`Killed`); drop the record
+        // so a killed cell does not linger in the registry or journal. A queued
+        // notice (never produced for a job killed mid-flight) would keep it.
+        {
+            let mut state = self.state.lock().expect("registry state lock");
+            if !state.notices.iter().any(|notice| notice.handle == handle) {
+                state.jobs.remove(handle);
+            }
+        }
         self.persist();
         self.changed.notify_waiters();
         self.notify_change();
     }
 
     pub async fn kill_all(&self) {
+        // Capture the output directory before `kill` starts removing records,
+        // so the purge below still runs once every record is gone.
+        let output_dir = self.lock_state().jobs.values().find_map(|job| {
+            job.output_path
+                .as_ref()
+                .and_then(|path| path.parent())
+                .map(std::path::Path::to_path_buf)
+        });
         let handles = self
             .lock_state()
             .jobs
@@ -605,13 +657,7 @@ impl IpythonJobRegistry {
         // pipe from a surviving kernel keeps the host process alive.
         self.reap_all().await;
         // Purge the session-scoped output directory once all jobs are gone.
-        if let Some(first) = self
-            .lock_state()
-            .jobs
-            .values()
-            .filter_map(|job| job.output_path.as_ref())
-            .find_map(|path| path.parent())
-        {
+        if let Some(first) = output_dir {
             if first
                 .file_name()
                 .is_some_and(|name| name == "ipython-output")
@@ -672,6 +718,13 @@ impl IpythonJobRegistry {
                 None => std::future::pending().await,
             }
         };
+        // Children of records consumed below are killed after the lock is
+        // released; collect them here so removal stays synchronous with the
+        // state transition.
+        let mut reaped: Vec<(
+            Option<Arc<dyn IpythonKernelProvisioner>>,
+            Option<JoinHandle<()>>,
+        )> = Vec::new();
         let wait = async {
             loop {
                 // Register the notification BEFORE checking the state so a
@@ -725,6 +778,12 @@ impl IpythonJobRegistry {
                             state
                                 .notices
                                 .retain(|notice| notice.handle.as_str() != handle.as_str());
+                            // The outcome was just handed to the caller and the
+                            // wake notice withdrawn, so the record is safe to
+                            // drop; release its child kernel after unlocking.
+                            if let Some(entry) = self.take_consumed_locked(&mut state, handle) {
+                                reaped.push(entry);
+                            }
                         }
                         Some(outcomes)
                     }
@@ -752,6 +811,12 @@ impl IpythonJobRegistry {
             }
         }
         self.persist();
+        for (provisioner, task) in reaped {
+            if let Some(provisioner) = provisioner {
+                provisioner.kill().await;
+            }
+            drop(task);
+        }
         result
     }
 }

@@ -53,6 +53,11 @@ const LSOF_TIMEOUT: Duration = Duration::from_millis(1500);
 /// The wait when nothing is due: a kernel change is the normal wake, this is
 /// the backstop that keeps the loop from parking forever on a silent producer.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
+/// How many kernel changes may queue while the consumer is busy. The consumer
+/// can stall on a rescan (an `lsof` of up to 1.5 s), so a cell spawning many
+/// handles must not grow this queue without limit: it is bounded, and a full
+/// queue drops the incoming change instead of blocking the event path.
+const KERNEL_CHANGE_QUEUE: usize = 256;
 
 /// The last `bash_activity("list")` answer: the panel is rescanned only when a
 /// kernel change invalidates it, or on the heartbeat, never on every timer tick.
@@ -78,9 +83,14 @@ pub(super) async fn watch(
     mode: AcpModeState,
     tx: producer::FrameSink,
 ) {
-    let (changes_tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let (changes_tx, mut changes) = tokio::sync::mpsc::channel(KERNEL_CHANGE_QUEUE);
     mode.engine.watch_kernel(Arc::new(move |change| {
-        let _ = changes_tx.send(change);
+        // The consumer can stall on a rescan (an `lsof` of up to 1.5 s), so a
+        // cell spawning many handles must not grow this queue without limit:
+        // the channel is bounded, and a full one drops the change rather than
+        // blocking the kernel's event path (the consumer coalesces bursts, so
+        // a dropped duplicate is harmless). A closed channel means teardown.
+        let _ = changes_tx.try_send(change);
     }));
     let mut sent_variables: Option<Value> = None;
     let mut sent_jobs: Option<Value> = None;

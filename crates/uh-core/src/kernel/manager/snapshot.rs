@@ -616,18 +616,18 @@ impl Inner {
                 let _ = self.interrupt(None).await;
             }
             // Wait for the execution queue to drain, bounded by the snapshot
-            // execution timeout.
+            // execution timeout. Acquire the async lock fairly (FIFO) instead
+            // of spinning `try_lock` every 10ms: the request path releases the
+            // lock with `.lock().await`, which wakes this waiter directly, so a
+            // queued exec hands the slot over without a poll storm.
             let deadline = Instant::now() + Duration::from_millis(SNAPSHOT_EXECUTION_TIMEOUT_MS);
-            let drained = loop {
-                if let Ok(guard) = self.execution_queue.try_lock() {
+            let drained = tokio::select! {
+                guard = self.execution_queue.lock() => {
                     // Release immediately: the snapshot's own request takes the slot next.
                     drop(guard);
-                    break true;
+                    true
                 }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                () = tokio::time::sleep_until(deadline.into()) => false,
             };
             if !drained {
                 // Reset before leaving: the flag outlives the drain loop, and a

@@ -659,6 +659,29 @@ impl Desk {
             || (self.ui.slid).is_some_and(|(at, _)| wall - at < LANDS)
     }
 
+    /// The line under the pointer, what it is over, and the screen's place,
+    /// read off `self.screen`; answers whether they moved from what `ui` held.
+    fn read_screen(&mut self) -> bool {
+        // The panel's rows left, or closed: it shows no further than its last.
+        let most = self.screen.panel.map_or(0, |(_, most)| most);
+        self.ui.panel_top = self.ui.panel_top.min(most);
+        let top = self.ui.top;
+        self.reveal();
+        // Back at the conversation's end once a fold has settled, it follows again.
+        if !self.moving() && self.ui.top.is_some_and(|top| top >= self.screen.most) {
+            self.ui.top = None;
+        }
+        // The line under the pointer, as the screen now is.
+        let hover = self.pointer.and_then(|(x, y)| self.screen.fold_at(x, y));
+        let over = (self.pointer)
+            .and_then(|(x, y)| self.screen.spot_at(x, y))
+            .cloned();
+        let moved = hover != self.ui.hover || over != self.ui.over || self.ui.top != top;
+        self.ui.hover = hover;
+        self.ui.over = over;
+        moved
+    }
+
     /// The conversation at `now`, on the terminal.
     ///
     /// # Errors
@@ -673,13 +696,19 @@ impl Desk {
         let size = terminal.size()?;
         self.height = size.height;
         let (width, height) = (size.width, size.height);
-        // The second pass only when the first one left the line under the
-        // pointer or the screen's place changed: it lays the whole page out
-        // again, so a frame that settled is drawn once.
+        // The line under the pointer, the screen's place and the panel's rows
+        // are read off the screen and the page laid out; only a frame that
+        // actually moves them is laid out a second time, and the page is
+        // written to the terminal once, after it has settled.
         let mut again = false;
         for pass in 0..2 {
             if pass > 0 && !again {
                 break;
+            }
+            // The first pass reads the pointer and place off the screen as it
+            // stands; a pass after it reads them off the page it just drew.
+            if pass == 0 {
+                self.read_screen();
             }
             self.scratch.reset(width, height);
             self.screen = view::draw(&mut self.scratch, chat, &self.ui, now, &mut self.kept);
@@ -688,34 +717,24 @@ impl Desk {
                 self.scratch
                     .highlight(select.from.0, select.from.1, select.to.0, select.to.1);
             }
-            // Only a frame that differs from the last goes to the terminal, and
-            // then whole: the page it replaces is the scratch for the next one.
-            if self.shown.as_ref() != Some(&self.scratch) {
-                io::stdout().execute(BeginSynchronizedUpdate)?;
-                terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
-                io::stdout().execute(EndSynchronizedUpdate)?;
-                // Keep the drawn page as what the terminal shows; the page it
-                // replaces becomes the scratch for the next frame, already sized.
-                let shown = self.shown.get_or_insert_with(|| Canvas::new(width, height));
-                std::mem::swap(&mut self.scratch, shown);
-            }
-            // The panel's rows left, or closed: it shows no further than its last.
-            let most = self.screen.panel.map_or(0, |(_, most)| most);
-            self.ui.panel_top = self.ui.panel_top.min(most);
-            let top = self.ui.top;
-            self.reveal();
-            // Back at the conversation's end once a fold has settled, it follows again.
-            if !self.moving() && self.ui.top.is_some_and(|top| top >= self.screen.most) {
-                self.ui.top = None;
-            }
-            // The line under the pointer, as the screen now is.
-            let hover = self.pointer.and_then(|(x, y)| self.screen.fold_at(x, y));
-            let over = (self.pointer)
-                .and_then(|(x, y)| self.screen.spot_at(x, y))
-                .cloned();
-            again = hover != self.ui.hover || over != self.ui.over || self.ui.top != top;
-            self.ui.hover = hover;
-            self.ui.over = over;
+            // Did the page just drawn leave the pointer or the place elsewhere
+            // than what it was drawn with? Then it is laid out once more.
+            again = self.read_screen();
+        }
+        // Only a frame that differs from the last goes to the terminal, and
+        // then whole: the page it replaces is the scratch for the next one.
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|shown| !shown.same_as(&self.scratch))
+        {
+            io::stdout().execute(BeginSynchronizedUpdate)?;
+            terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
+            io::stdout().execute(EndSynchronizedUpdate)?;
+            // Keep the drawn page as what the terminal shows; the page it
+            // replaces becomes the scratch for the next frame, already sized.
+            let shown = self.shown.get_or_insert_with(|| Canvas::new(width, height));
+            std::mem::swap(&mut self.scratch, shown);
         }
         Ok(())
     }
