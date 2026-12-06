@@ -45,21 +45,24 @@ mod session;
 mod settings;
 mod skills;
 mod steer;
+mod transport;
 mod types;
 mod usage;
+
+use std::collections::HashMap;
+use tokio::io::AsyncWriteExt;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
+use agent_client_protocol::Responder;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 use uh_core::autonomous::create_autonomous_runtime_state;
 use uh_core::session_engine::engine::SessionEngine;
 
-use jsonrpc::Incoming;
 use meta::UnharnessedSessionMeta;
 use producer::UpdateProducer;
 use session::AcpSession;
@@ -309,30 +312,64 @@ struct SessionEntry {
     config_refresh: Option<uh_agent::agent::Subscription>,
 }
 
+/// Drain the write queue: write each frame in publication order, and answer
+/// the SDK request a response frame belongs to. The response value was parked
+/// by [`producer::FrameSink::send_response`] under the frame's id before the
+/// frame was queued, so it is always here when the frame reaches the head.
+async fn write_frames(
+    mut rx: producer::FrameStream,
+    pending: Arc<Mutex<HashMap<String, Value>>>,
+    responders: Arc<Mutex<HashMap<String, Responder>>>,
+) {
+    let mut stdout = tokio::io::stdout();
+    while let Some(frame) = rx.recv().await {
+        // A response frame: answer the request whose responder the handler
+        // parked under this id, with the value `send_response` parked.
+        if frame.get("method").is_none() {
+            if let Some(id) = frame.get("id") {
+                let key = jsonrpc::id_key(id);
+                let value = pending.lock().await.remove(&key);
+                let responder = responders.lock().await.remove(&key);
+                if let (Some(value), Some(responder)) = (value, responder) {
+                    let _ = responder.respond(value);
+                }
+            }
+        }
+        let Ok(mut line) = serde_json::to_string(&frame) else {
+            continue;
+        };
+        line.push('\n');
+        if stdout.write_all(line.as_bytes()).await.is_err() {
+            break;
+        }
+        if stdout.flush().await.is_err() {
+            break;
+        }
+    }
+}
+
 /// Run the ACP stdio mode until stdin closes or SIGTERM comes. Returns the
 /// process exit code.
 ///
+/// The connection itself is the official `agent-client-protocol` SDK's
+/// (the `Agent` role over the stdio transport): it parses each frame,
+/// dispatches it to the handler below and writes the answer. This mode
+/// only supplies the handler, the bounded write queue the SDK writes into
+/// (`transport::QueueTransport`) and the process identity.
+///
 /// # Errors
 ///
-/// Never errors: parse failures answer on stdout and stdin close settles
-/// the loop (the `Result` return keeps the stdio entry points uniform).
+/// Never errors: a handler failure answers on stdout and stdin close (or
+/// SIGTERM) settles the loop (the `Result` return keeps the stdio entry
+/// points uniform).
 pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
-    let (tx, mut rx) = producer::frame_channel();
-    let mut writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(frame) = rx.recv().await {
-            let Ok(mut line) = serde_json::to_string(&frame) else {
-                continue;
-            };
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            if stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
+    let (frame_tx, rx) = producer::frame_channel();
+    // The write queue: one task drains it in publication order, writing each
+    // frame and answering the SDK request whose response frame it just wrote
+    // (the value was parked by `send_response`).
+    let pending = Arc::new(Mutex::new(HashMap::new()));
+    let responders = Arc::new(Mutex::new(HashMap::new()));
+    let mut writer = tokio::spawn(write_frames(rx, pending.clone(), responders.clone()));
 
     let state = Arc::new(Mutex::new(ConnectionState::default()));
     let service_tier =
@@ -366,8 +403,8 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     // The idle wakes (UNHARNESSED_PLAN.md Q7): the agent starts a turn on
     // its own when a detached `bash()` finishes, a goal backoff passes or
     // a quota park resets while no prompt runs.
-    let wake_watcher = tokio::spawn(watch_wakes(state.clone(), mode.clone(), tx.clone()));
-    let kernel_watcher = tokio::spawn(kernel::watch(state.clone(), mode.clone(), tx.clone()));
+    let wake_watcher = tokio::spawn(watch_wakes(state.clone(), mode.clone(), frame_tx.clone()));
+    let kernel_watcher = tokio::spawn(kernel::watch(state.clone(), mode.clone(), frame_tx.clone()));
     let providers =
         providers::Providers::new(options.provider_auth.clone(), options.agent_dir.clone());
     let models_watcher = tokio::spawn(watch_models(
@@ -375,49 +412,45 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         mode.clone(),
         providers.auth_changes(),
     ));
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut line = String::new();
     let terminated = terminated();
     tokio::pin!(terminated);
-    loop {
-        line.clear();
-        tokio::select! {
-            read = stdin.read_line(&mut line) => match read {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+    let handler = AcpHandler {
+        state: state.clone(),
+        mode: mode.clone(),
+        providers: providers.clone(),
+        tx: producer::FrameSink::with_pending(frame_tx.clone(), pending.clone()),
+        responders: responders.clone(),
+    };
+    // The official SDK connection: it owns the read loop, the JSON-RPC framing
+    // and the response correlation. The handler runs inside its dispatch loop
+    // (one message at a time, like the previous read loop), so frames keep
+    // request order; a prompt detaches its turn and `session/close` bounds
+    // its teardown, so no request can park it indefinitely. SIGTERM aborts
+    // the connection future, which drops the transport and the writer's
+    // queue with it.
+    let connection = agent_client_protocol::Builder::new(agent_client_protocol::UntypedRole)
+        .name("unharnessed")
+        .on_receive_dispatch(
+            async move |dispatch: agent_client_protocol::Dispatch<
+                agent_client_protocol::UntypedMessage,
+                agent_client_protocol::UntypedMessage,
+                agent_client_protocol::Raw,
+            >,
+            _cx: transport::ClientConnection,
+        | {
+                handler.handle(dispatch).await;
+                Ok::<_, agent_client_protocol::Error>(agent_client_protocol::Handled::Yes)
             },
-            () = &mut terminated => break,
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let request = match jsonrpc::parse_line(&line) {
-            Ok(incoming) => incoming,
-            Err(error_response) => {
-                tracing::error!(
-                    event = "acp_error",
-                    method = "parse",
-                    error = "the frame is not a JSON-RPC message"
-                );
-                let _ = tx.send(error_response).await;
-                continue;
+            agent_client_protocol::on_receive_dispatch!(),
+        )
+        .connect_to(transport::QueueTransport::new(frame_tx.clone()));
+    tokio::select! {
+        result = connection => {
+            if let Err(error) = result {
+                tracing::error!(event = "acp_error", error = %error, "the ACP connection ended");
             }
-        };
-        let handler = spawn_handler(
-            request,
-            state.clone(),
-            mode.clone(),
-            providers.clone(),
-            tx.clone(),
-        );
-        // Handlers are awaited here to keep frames in request order. A
-        // prompt detaches its turn, and `session/close` bounds its teardown,
-        // so no request can park this loop indefinitely; SIGTERM also
-        // breaks it while a handler is in flight.
-        tokio::select! {
-            _ = handler => {}
-            () = &mut terminated => break,
         }
+        () = &mut terminated => {}
     }
 
     // Exit when the client disconnects or SIGTERM comes: stop a running
@@ -440,7 +473,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
     if settled {
         mode.release_session_lease().await;
     }
-    drop(tx);
+    drop(frame_tx);
     // A teardown that timed out leaves the turn detached: it still owns a
     // `FrameSink` clone, so the writer's `recv()` never sees channel close.
     // Bound the final drain by the same deadline and abort the writer rather
@@ -548,23 +581,59 @@ async fn teardown(state: &Arc<Mutex<ConnectionState>>, mode: &AcpModeState) {
     entry.session.close_producer().await;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_handler(
-    request: Incoming,
+/// The SDK dispatch handler: every incoming frame the official
+/// `agent-client-protocol` connection decodes lands here.
+///
+/// A request is answered by queueing its response frame on the same bounded
+/// queue the session producers write to ([`FrameSink::send_response`]), so a
+/// response and the `session/update` notifications published around it keep
+/// publication order; the SDK connection's writer hands the parked value to
+/// the request's responder when the frame reaches the head of the queue.
+/// A notification is applied directly. A client's response to a
+/// server-initiated request carries no method and is ignored, exactly like
+/// the hand-rolled transport did.
+struct AcpHandler {
     state: Arc<Mutex<ConnectionState>>,
     mode: AcpModeState,
     providers: providers::Providers,
     tx: producer::FrameSink,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        match request {
-            Incoming::Request { id, method, params } => {
+    /// The SDK responders, keyed by request id: the writer answers the
+    /// request whose response frame it just wrote.
+    responders: Arc<Mutex<HashMap<String, Responder>>>,
+}
+
+impl AcpHandler {
+    async fn handle(
+        &self,
+        dispatch: agent_client_protocol::Dispatch<
+            agent_client_protocol::UntypedMessage,
+            agent_client_protocol::UntypedMessage,
+            agent_client_protocol::Raw,
+        >,
+    ) {
+        match dispatch {
+            agent_client_protocol::Dispatch::Request(request, responder) => {
+                let method = request.method().to_string();
+                let params = request.params().clone();
+                let id = jsonrpc::id_value(responder.raw_id());
                 let began = std::time::Instant::now();
                 tracing::info!(event = "acp_request", method = %method, id = %id);
-                let handled = if providers.handle_request(&id, &method, &params, &tx).await {
+                let handled = if self
+                    .providers
+                    .handle_request(&id, &method, &params, &self.tx)
+                    .await
+                {
                     true
                 } else {
-                    handle_request(id, &method, params, state, mode, tx).await
+                    handle_request(
+                        id.clone(),
+                        &method,
+                        params,
+                        self.state.clone(),
+                        self.mode.clone(),
+                        self.tx.clone(),
+                    )
+                    .await
                 };
                 tracing::info!(
                     event = "acp_response",
@@ -572,19 +641,32 @@ fn spawn_handler(
                     duration_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
                     ok = handled
                 );
+                // The handler already queued the response frame on the shared
+                // write queue (`send_response`), which is what decides when the
+                // peer sees it; a handler that detaches its turn
+                // (`session/prompt`) queues it when the turn settles. Park the
+                // responder under the request id so the writer answers it —
+                // and only it — once that frame reaches the head of the queue.
+                // Answering here instead would send a second, empty reply.
+                self.responders
+                    .lock()
+                    .await
+                    .insert(jsonrpc::id_key(&id), responder);
             }
-            Incoming::Notification { method, params } => {
+            agent_client_protocol::Dispatch::Notification(notification) => {
+                let method = notification.method().to_string();
+                let params = notification.params().clone();
                 if method == providers::LOGIN_CANCEL {
-                    providers.cancel_login();
+                    self.providers.cancel_login();
                 } else {
-                    handle_notification(method, params, state).await;
+                    handle_notification(method, params, self.state.clone()).await;
                 }
             }
             // A client's reply to a server-initiated request is not a
             // request: there is nothing to answer, silently ignore it.
-            Incoming::Response => {}
+            agent_client_protocol::Dispatch::Response(..) => {}
         }
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,7 +740,7 @@ async fn handle_request(
                 error = "method not found"
             );
             let _ = tx
-                .send(jsonrpc::error_response(
+                .send_response(jsonrpc::error_response(
                     &id,
                     jsonrpc::METHOD_NOT_FOUND,
                     &format!("\"Method not found\": {other}"),
@@ -686,7 +768,7 @@ async fn handle_initialize(
         return;
     }
     let result = serde_json::to_value(initialize_result(product_version)).expect("serializes");
-    let _ = tx.send(jsonrpc::response(id, &result)).await;
+    let _ = tx.send_response(jsonrpc::response(id, &result)).await;
 }
 
 /// The `initialize` schema check the TS SDK performs: the protocol version
@@ -761,7 +843,7 @@ async fn admit_session(
     let mut state = state.lock().await;
     if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 id,
                 "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
             ))
@@ -806,7 +888,7 @@ async fn handle_session_new(
             state.session_new_in_flight = false;
             state.session = Some(entry);
             drop(state);
-            let _ = tx.send(jsonrpc::response(&id, &result)).await;
+            let _ = tx.send_response(jsonrpc::response(&id, &result)).await;
             producer.commit_session_new_response().await;
             // The slash commands the prompt takes, once per session.
             let commands = AcpSessionUpdate::AvailableCommandsUpdate {
@@ -846,7 +928,7 @@ async fn handle_session_load(
     };
     if requested != held {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 &id,
                 &format!("This process holds session {held}: start unharnessed with --resume <its file> to load {requested}."),
             ))
@@ -898,7 +980,7 @@ async fn handle_session_load(
     }
     // A kernel that revived the saved variables before the session opened.
     kernel::report_restore(&mode.engine, &loaded.id, &tx).await;
-    let _ = tx.send(jsonrpc::response(&id, &result)).await;
+    let _ = tx.send_response(jsonrpc::response(&id, &result)).await;
     let commands = AcpSessionUpdate::AvailableCommandsUpdate {
         available_commands: commands::available_commands(&mode.engine),
     };
@@ -931,7 +1013,7 @@ async fn handle_session_list(
             .await
             .unwrap_or_default();
     let _ = tx
-        .send(jsonrpc::response(id, &json!({ "sessions": sessions })))
+        .send_response(jsonrpc::response(id, &json!({ "sessions": sessions })))
         .await;
 }
 
@@ -965,7 +1047,7 @@ async fn session_new(
     // `session/close` released: this connection keeps the same backing
     // session and must not admit a second writer over a live foreign hold.
     if let Err(error) = mode.reacquire_session_lease().await {
-        let _ = tx.send(internal_error(id, &error)).await;
+        let _ = tx.send_response(internal_error(id, &error)).await;
         return Err(());
     }
     // The agent's cwd is fixed at startup; a client-supplied cwd is reported
@@ -1068,7 +1150,7 @@ async fn handle_session_close(
                 }
                 _ => {
                     let _ = tx
-                        .send(internal_error(
+                        .send_response(internal_error(
                             &id,
                             &format!("Unknown ACP session: {session_id}"),
                         ))
@@ -1080,7 +1162,7 @@ async fn handle_session_close(
     };
     let Some(mut entry) = taken else {
         let _ = tx
-            .send(internal_error(
+            .send_response(internal_error(
                 &id,
                 &format!("ACP session is already closing: {session_id}"),
             ))
@@ -1157,7 +1239,7 @@ async fn handle_session_close(
     }
     // Always answer: a stalled turn must not leave the client (or the
     // read loop waiting on this handler) hanging on `session/close`.
-    let _ = tx.send(jsonrpc::response(&id, &json!({}))).await;
+    let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
     if writer_gone {
         let mut state = state.lock().await;
         state.session_close_in_flight = false;

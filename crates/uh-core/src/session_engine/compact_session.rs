@@ -29,8 +29,11 @@ mod summarization;
 // child; the REPL surface reaches it through the `context.*` host handlers.
 pub mod context_store;
 // Agent-driven dynamic compaction (billion-context style): `<acp>` history tags
-// and the `compress` / `acp_status` tools the model drives itself.
+// and the `compress` / `acp_status` tools the model drives itself. The gentle /
+// emergency nudge that drives adoption lives in the child; both are adapted from
+// billion-context (https://github.com/ranxianglei/billion-context, MIT).
 pub mod acp;
+pub mod nudge;
 #[cfg(test)]
 mod acp_tests;
 use summarization::{history_summary_completion_budget, turn_prefix_summary_completion_budget};
