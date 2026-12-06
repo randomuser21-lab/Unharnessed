@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """COMPLETE BEFORE/AFTER benchmark system for DYNAMIC (auto + agent-driven) compaction.
 
-Standard library only. Deterministic (fixed faux script, fixed tool payload,
-fixed conversation shape); only wall-clock figures vary.
+Standard library only. Two provider modes:
 
-It runs one or more `unharnessed` binaries with a scripted faux provider
-(`UNHARNESSED_FAUX_SCRIPT`) over the prompts in `benchmarks/suite.json`, each
-grown past a SMALL context window so compaction actually triggers, in
-`--mode json`, and reports three failure-mode families plus comparison:
+  * faux (default): deterministic. A scripted faux provider
+    (`UNHARNESSED_FAUX_SCRIPT`) over the prompts in `benchmarks/suite.json`,
+    each grown past a SMALL context window so compaction actually triggers.
+    Only wall-clock figures vary.
+
+  * real (`--real`): the REAL binary on a REAL provider with REAL auth. The
+    faux script is NOT set; instead `--model <id>` selects a real model and a
+    `--models-json PATH` override (e.g. a `contextWindow` lie) is merged on top
+    of the real HOME models.json so compaction triggers at the lied window on a
+    model whose true window is much larger. The prompt is padded past the lied
+    window (but kept well under the model's true window) so compaction engages
+    exactly once or twice and the run stays bounded.
+
+It runs one or more `unharnessed` binaries in `--mode json` and reports three
+failure-mode families plus comparison:
 
   F1  compaction_start count + peak assistant usage totalTokens vs contextWindow
-  F2  final-answer non-empty + a simple per-suite-prompt correctness signal
+  F2  final-answer non-empty + (with `--grader`) an expected-substring check
+      against the suite prompt's `expect` value (the REAL correctness signal)
   F3  (agent-driven runs) count of search_context / decompress / acp_status
       tool calls
   +   cost (sum usage.cost.total), latency p50/p90/wall, exit code
@@ -25,11 +36,19 @@ Usage:
         [--settings '{"compaction":{"hierarchical":true}}' [--settings ...]] \
         [--label NAME]
 
+    # REAL-model bakeoff (100k lie on a real 1M model):
+    python3 scripts/compaction-bench.py --real --grader \
+        --binary target/debug/unharnessed \
+        --models-json /path/to/override.json \
+        --settings '{"compaction":{"enabled":true}}' \
+        --out /tmp/real-bench --label static
+
 `--settings` is repeatable: every JSON object is deep-merged, in order, into
-a fresh isolated HOME's `.unharnessed/settings.json` before any run, so one
-invocation compares one compaction variant (the BEFORE/AFTER comparison stays
-valid per variant). `--label` names that variant in the comparison table.
-The context window is still forced through `UNHARNESSED_FAUX_SCRIPT`.
+the run's `.unharnessed/settings.json` before any run, so one invocation
+compares one compaction variant. `--label` names that variant in the table.
+In faux mode the context window is forced through `UNHARNESSED_FAUX_SCRIPT`; in
+real mode it is forced through the `--models-json` override merged into the
+real HOME models.json (real provider auth is preserved).
 """
 
 import argparse
@@ -42,7 +61,7 @@ import tempfile
 import time
 
 # --- Deterministic conversation shape -------------------------------------
-CONTEXT_WINDOW = 12000          # SMALL window: BEFORE bug never compacts here
+CONTEXT_WINDOW = 12000          # SMALL window (faux): BEFORE bug never compacts
 TOOL_TURNS = 8                  # tool-calling assistant turns before the answer
 BLOB = "Z" * 6000               # deterministic tool payload (~1.5k tokens each)
 DEFAULT_SUITE = os.path.join(
@@ -51,6 +70,9 @@ DEFAULT_SUITE = os.path.join(
 )
 # F3: agent-driven compaction tool names to count (TRACK B).
 AGENT_TOOLS = ("search_context", "decompress", "acp_status")
+# real mode: pad the prompt past the lied window so compaction engages, but
+# keep the whole run comfortably under the model's TRUE window.
+REAL_PAD_TOKENS = 90000
 
 
 def load_suite(path):
@@ -59,7 +81,7 @@ def load_suite(path):
     prompts = data.get("prompts") or []
     if not prompts:
         raise SystemExit("no prompts in suite: %s" % path)
-    return prompts
+    return prompts, data.get("model")
 
 
 def build_faux_script(prompt, agent_driven):
@@ -95,6 +117,56 @@ def build_faux_script(prompt, agent_driven):
     final = expect if isinstance(expect, str) and expect else "FINAL ANSWER"
     responses.append({"text": final})
     return {"contextWindow": CONTEXT_WINDOW, "responses": responses, "repeatLastResponse": True}
+
+
+def _make_filler(n_tokens):
+    """Deterministic, varied filler text of roughly `n_tokens` tokens.
+
+    A repeated line with an incrementing index avoids pathological run-length
+    tokenisation while staying trivially reproducible. ~14 tokens per line.
+    """
+    if n_tokens <= 0:
+        return ""
+    lines = []
+    i = 0
+    approx = 0
+    while approx < n_tokens:
+        lines.append(
+            "context line %06d: the quick brown fox jumps over the lazy dog "
+            "while a deterministic counter advances through the log." % i
+        )
+        i += 1
+        approx += 14
+    return "\n".join(lines)
+
+
+# Linux caps a single argv string at MAX_ARG_STRLEN (128 KiB); the piped-stdin
+# reader caps at 1 MiB. Keep the real-mode filler under the stdin cap.
+MAX_STDIN_FILLER_BYTES = (1 << 20) - 4096
+
+
+def build_real_prompt(prompt, pad_tokens):
+    """Real-mode prompt split into (question, stdin_filler).
+
+    The filler is delivered on stdin (the binary joins stdin + first message),
+    which keeps the huge padded text out of argv (capped at 128 KiB per arg).
+    The filler pushes the initial context past the lied window so compaction
+    triggers; the real question is the last/most-recent part so it survives
+    compaction and the F2 grader can still match the expected substring.
+    """
+    question = prompt["prompt"]
+    if pad_tokens <= 0:
+        return question, ""
+    filler = _make_filler(pad_tokens)
+    # Guard the 1 MiB piped-stdin cap; trim whole lines to stay well under it.
+    if len(filler.encode("utf-8")) > MAX_STDIN_FILLER_BYTES:
+        keep = MAX_STDIN_FILLER_BYTES // 4
+        filler = filler[:keep]
+    header = (
+        "---\nThe text above is inert context padding. IGNORE it. "
+        "Answer ONLY the task below, concisely and exactly.\n\n"
+    )
+    return question, filler + "\n\n" + header
 
 
 def _percentile(values, pct):
@@ -144,26 +216,114 @@ def write_settings(home, settings_layers):
     return merged, home, path
 
 
-def run_once(binary, home, prompt, agent_driven):
+# ModelOverride fields (custom.rs) that can be baked into a model definition.
+_OVERRIDE_FIELDS = (
+    "name", "reasoning", "thinkingLevelMap", "input", "cost",
+    "contextWindow", "maxTokens", "headers", "compat",
+)
+
+
+def _bake_model_overrides(merged):
+    """Fold each provider's `modelOverrides` into its `models` entries.
+
+    The runtime registry only applies override *headers* (custom.rs
+    `apply_model_override` is not wired into model selection on this branch),
+    so a bare `modelOverrides.<id>.contextWindow` lie would be dropped. To make
+    the lied window actually reach the compaction trigger, copy the override
+    fields onto the matching model definition (override wins). A no-op when a
+    provider has no overrides or the model id is absent from its `models`.
+    """
+    providers = merged.get("providers")
+    if not isinstance(providers, dict):
+        return merged
+    for provider in providers.values():
+        if not isinstance(provider, dict):
+            continue
+        overrides = provider.get("modelOverrides")
+        models = provider.get("models")
+        if not isinstance(overrides, dict) or not isinstance(models, list):
+            continue
+        by_id = {m.get("id"): m for m in models if isinstance(m, dict)}
+        for model_id, over in overrides.items():
+            target = by_id.get(model_id)
+            if not isinstance(target, dict) or not isinstance(over, dict):
+                continue
+            for field in _OVERRIDE_FIELDS:
+                if field in over and over[field] is not None:
+                    target[field] = over[field]
+    return merged
+
+
+def build_real_models_json(real_home, override_path):
+    """Merge the `--models-json` override on top of the real HOME models.json.
+
+    The real HOME models.json carries the real provider auth (baseUrl + apiKey);
+    the override file (e.g. `modelOverrides.<id>.contextWindow`) is deep-merged
+    on top so the lied window wins while real auth is preserved, then baked into
+    the model definitions so it reaches the runtime trigger. Returns the merged
+    document (empty dict when neither source exists).
+    """
+    base = {}
+    real_path = os.path.join(real_home, ".unharnessed", "models.json")
+    if os.path.exists(real_path):
+        with open(real_path, encoding="utf-8") as fh:
+            base = json.load(fh)
+    override = {}
+    if override_path:
+        with open(override_path, encoding="utf-8") as fh:
+            override = json.load(fh)
+    merged = merge_settings(base, override)
+    return _bake_model_overrides(merged)
+
+
+def run_once(binary, home, prompt, agent_driven, real_mode=False,
+             model=None, grader=False, pad_tokens=REAL_PAD_TOKENS,
+             real_home=None, models_json=None, context_window=CONTEXT_WINDOW):
     """Run the binary once on one prompt; return a metrics dict."""
     agent_dir = tempfile.mkdtemp(prefix="uh-bench-agent-")
     env = dict(os.environ)
     env["HOME"] = home  # real HOME keeps the ipython kernel venv cached (fast)
-    env["UNHARNESSED_AGENT_DIR"] = agent_dir
-    env["UNHARNESSED_FAUX_SCRIPT"] = json.dumps(
-        build_faux_script(prompt, agent_driven)
-    )
     for key in (
         "UNHARNESSED_CODING_AGENT_DIR",
+        "UNHARNESSED_AGENT_DIR",
         "UNHARNESSED_SESSION_DIR",
         "UNHARNESSED_CODING_AGENT_SESSION_DIR",
         "RLM_DEPTH",
     ):
         env.pop(key, None)
 
-    cmd = [binary, "--mode", "json", "--no-session", "-p", prompt["prompt"]]
+    if real_mode:
+        # Real provider, real auth, real model; the lied window comes from the
+        # merged models.json placed in an isolated agent dir.
+        env["UNHARNESSED_CODING_AGENT_DIR"] = agent_dir
+        env.pop("UNHARNESSED_FAUX_SCRIPT", None)
+        merged_models = build_real_models_json(real_home, models_json)
+        with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as fh:
+            json.dump(merged_models, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        # Report the lied window actually in effect for the selected model.
+        for _p in (merged_models.get("providers") or {}).values():
+            for _m in (_p.get("models") or []):
+                if isinstance(_m, dict) and _m.get("id") == model:
+                    cw = _m.get("contextWindow")
+                    if isinstance(cw, (int, float)):
+                        context_window = int(cw)
+        run_prompt, stdin_filler = build_real_prompt(prompt, pad_tokens)
+    else:
+        env["UNHARNESSED_AGENT_DIR"] = agent_dir
+        env["UNHARNESSED_FAUX_SCRIPT"] = json.dumps(
+            build_faux_script(prompt, agent_driven)
+        )
+        run_prompt = prompt["prompt"]
+        stdin_filler = ""
+
+    cmd = [binary, "--mode", "json", "--no-session"]
+    if real_mode and model:
+        cmd += ["--model", model]
+    cmd += ["-p", run_prompt]
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                          input=(stdin_filler or None), timeout=1200)
     wall = time.monotonic() - t0
 
     compaction_start = 0
@@ -223,15 +383,29 @@ def run_once(binary, home, prompt, agent_driven):
         correct = nonempty
         basis = "nonempty-only"
 
+    # F2 REAL grader: strict expected-substring check (only meaningful with an
+    # `expect` in the suite prompt). Reported separately so the faux default's
+    # correctness basis is untouched.
+    grader_result = None
+    if grader:
+        if isinstance(expect, str) and expect:
+            grader_result = {"expected": expect, "passed": expect in final_text}
+        else:
+            grader_result = {"expected": None, "passed": nonempty,
+                             "note": "no-expect-nonempty"}
+
     return {
         "prompt_id": prompt.get("id"),
+        "mode": "real" if real_mode else "faux",
+        "model": model if real_mode else None,
         "exit_code": proc.returncode,
         "compaction_start": compaction_start,
         "peak_total_tokens": peak_total,
-        "context_window": CONTEXT_WINDOW,
+        "context_window": context_window,
         "final_answer_nonempty": nonempty,
         "correct": bool(correct),
         "correctness_basis": basis,
+        "grader": grader_result,
         "cost_total": round(cost_total, 6),
         "wall_seconds": round(wall, 3),
         "agent_tool_calls": agent_calls,
@@ -242,19 +416,23 @@ def aggregate(runs):
     """Aggregate a binary's per-run metrics into the comparison columns."""
     walls = [r["wall_seconds"] for r in runs]
     n = len(runs)
+    graded = [r["grader"]["passed"] for r in runs
+              if isinstance(r.get("grader"), dict)]
     return {
         "runs": n,
         "exit_ok": all(r["exit_code"] == 0 for r in runs),
         "compaction_start_total": sum(r["compaction_start"] for r in runs),
         "compaction_start_max": max((r["compaction_start"] for r in runs), default=0),
         "peak_total_tokens": max((r["peak_total_tokens"] for r in runs), default=0),
-        "context_window": CONTEXT_WINDOW,
+        "context_window": max((r["context_window"] for r in runs), default=CONTEXT_WINDOW),
         "final_nonempty_pct": round(
             100.0 * sum(1 for r in runs if r["final_answer_nonempty"]) / n, 1
         ) if n else 0.0,
         "correct_pct": round(
             100.0 * sum(1 for r in runs if r["correct"]) / n, 1
         ) if n else 0.0,
+        "grader_pct": round(100.0 * sum(1 for g in graded if g) / len(graded), 1)
+        if graded else None,
         "cost_total": round(sum(r["cost_total"] for r in runs), 6),
         "wall_p50": _percentile(walls, 50),
         "wall_p90": _percentile(walls, 90),
@@ -275,6 +453,7 @@ def write_markdown(path, binaries, agg_by_binary, labels=None):
         ("ctxWindow", lambda b, a: a["context_window"]),
         ("finalNonEmpty%", lambda b, a: a["final_nonempty_pct"]),
         ("correct%", lambda b, a: a["correct_pct"]),
+        ("grader%", lambda b, a: a["grader_pct"] if a["grader_pct"] is not None else "n/a"),
         ("costTotal", lambda b, a: a["cost_total"]),
         ("wallP50", lambda b, a: a["wall_p50"]),
         ("wallP90", lambda b, a: a["wall_p90"]),
@@ -287,8 +466,9 @@ def write_markdown(path, binaries, agg_by_binary, labels=None):
     lines = [
         "# Dynamic-compaction benchmark (BEFORE/AFTER comparison)",
         "",
-        "Forced contextWindow=%d, tool_turns=%d, deterministic faux provider." % (
-            CONTEXT_WINDOW, TOOL_TURNS),
+        "contextWindow is forced per variant (faux: %d via UNHARNESSED_FAUX_SCRIPT; "
+        "real: the --models-json lie) — see the ctxWindow column. Faux tool_turns=%d."
+        % (CONTEXT_WINDOW, TOOL_TURNS),
         "",
         header,
         sep,
@@ -318,12 +498,26 @@ def main(argv=None):
                         help="suite JSON (default benchmarks/suite.json)")
     parser.add_argument("--agent-driven", action="store_true",
                         help="drive search_context/decompress/acp_status tools (F3)")
+    parser.add_argument("--real", action="store_true",
+                        help="REAL provider mode: do NOT set UNHARNESSED_FAUX_SCRIPT; "
+                             "run the real binary with real auth, --model from the "
+                             "suite, and the --models-json override merged on top of "
+                             "the real HOME models.json (the lied context window)")
+    parser.add_argument("--models-json", default=None, metavar="PATH",
+                        help="models.json override (real mode) deep-merged on top of "
+                             "the real HOME models.json, e.g. a "
+                             "providers.<id>.modelOverrides.<model>.contextWindow lie")
+    parser.add_argument("--grader", action="store_true",
+                        help="F2 REAL grader: check the final answer against the "
+                             "suite prompt's `expect` substring (reported as grader%)")
+    parser.add_argument("--real-pad-tokens", type=int, default=REAL_PAD_TOKENS,
+                        help="real mode: pad the prompt with ~N filler tokens so the "
+                             "lied window is exceeded (default %d)" % REAL_PAD_TOKENS)
     parser.add_argument("--settings", action="append", default=[],
                         metavar="JSON",
-                        help="settings JSON object deep-merged into the isolated "
-                             "HOME .unharnessed/settings.json (repeatable, "
-                             "later layers win); e.g. "
-                             "'{\"compaction\":{\"hierarchical\":true}}'")
+                        help="settings JSON object deep-merged into the run's "
+                             ".unharnessed/settings.json (repeatable, later layers "
+                             "win); e.g. '{\"compaction\":{\"hierarchical\":true}}'")
     parser.add_argument("--label", default=None,
                         help="variant name shown in the comparison table row "
                              "(default: the binary path)")
@@ -343,6 +537,13 @@ def main(argv=None):
     for b in args.binary:
         if not os.path.exists(b):
             parser.error("binary not found: %s" % b)
+    if args.real and not args.models_json:
+        parser.error("--real requires --models-json PATH (the contextWindow lie)")
+
+    real_home = os.environ.get("HOME") or tempfile.mkdtemp(prefix="uh-bench-home-")
+    prompts, suite_model = load_suite(args.suite)
+    repeats = max(1, args.repeats)
+    model = suite_model
 
     # The isolated HOME carries the merged variant settings; when no
     # --settings layer is given the real HOME is reused (kernel venv cache).
@@ -351,16 +552,21 @@ def main(argv=None):
         print("settings ->", settings_path, json.dumps(settings, sort_keys=True),
               flush=True)
     else:
-        home = os.environ.get("HOME") or tempfile.mkdtemp(prefix="uh-bench-home-")
-    prompts = load_suite(args.suite)
-    repeats = max(1, args.repeats)
+        home = real_home
+    if args.real:
+        print("REAL mode: model=%s models-json=%s pad_tokens=%d grader=%s"
+              % (model, args.models_json, args.real_pad_tokens, args.grader),
+              flush=True)
 
     agg_by_binary = {}
     for idx, binary in enumerate(args.binary):
         runs = []
         for prompt in prompts:
             for _ in range(repeats):
-                m = run_once(binary, home, prompt, args.agent_driven)
+                m = run_once(binary, home, prompt, args.agent_driven,
+                             real_mode=args.real, model=model,
+                             grader=args.grader, pad_tokens=args.real_pad_tokens,
+                             real_home=real_home, models_json=args.models_json)
                 m["binary"] = binary
                 m["label"] = args.label or binary
                 runs.append(m)
@@ -373,6 +579,8 @@ def main(argv=None):
             os.makedirs(out_dir, exist_ok=True)
         with open(out_json, "w", encoding="utf-8") as fh:
             json.dump({"binary": binary, "label": args.label or binary,
+                       "real": args.real, "model": model if args.real else None,
+                       "models_json": args.models_json,
                        "settings": settings_layers, "agent_driven": args.agent_driven,
                        "repeats": repeats, "aggregate": agg, "runs": runs},
                       fh, indent=2)
