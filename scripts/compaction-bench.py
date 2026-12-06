@@ -73,6 +73,8 @@ AGENT_TOOLS = ("search_context", "decompress", "acp_status")
 # real mode: pad the prompt past the lied window so compaction engages, but
 # keep the whole run comfortably under the model's TRUE window.
 REAL_PAD_TOKENS = 90000
+# gentle pad-mode: pad less aggressively so compaction is less adversarial.
+GENTLE_PAD_TOKENS = 60000
 
 
 def load_suite(path):
@@ -509,10 +511,17 @@ def main(argv=None):
                              "providers.<id>.modelOverrides.<model>.contextWindow lie")
     parser.add_argument("--grader", action="store_true",
                         help="F2 REAL grader: check the final answer against the "
-                             "suite prompt's `expect` substring (reported as grader%)")
-    parser.add_argument("--real-pad-tokens", type=int, default=REAL_PAD_TOKENS,
+                             "suite prompt's `expect` substring (reported as grader%%)")
+    parser.add_argument("--real-pad-tokens", type=int, default=None,
                         help="real mode: pad the prompt with ~N filler tokens so the "
-                             "lied window is exceeded (default %d)" % REAL_PAD_TOKENS)
+                             "lied window is exceeded (default: --pad-mode normal -> %d, "
+                             "gentle -> %d)" % (REAL_PAD_TOKENS, GENTLE_PAD_TOKENS))
+    parser.add_argument("--pad-mode", choices=("normal", "gentle"), default="normal",
+                        help="real-mode padding aggressiveness: 'normal' pads "
+                             "~%d tokens (adversarial, current default); 'gentle' "
+                             "pads ~%d tokens so compaction is less adversarial. "
+                             "An explicit --real-pad-tokens always wins."
+                             % (REAL_PAD_TOKENS, GENTLE_PAD_TOKENS))
     parser.add_argument("--settings", action="append", default=[],
                         metavar="JSON",
                         help="settings JSON object deep-merged into the run's "
@@ -522,6 +531,14 @@ def main(argv=None):
                         help="variant name shown in the comparison table row "
                              "(default: the binary path)")
     args = parser.parse_args(argv)
+
+    # Resolve effective real-mode pad tokens: explicit --real-pad-tokens wins,
+    # otherwise --pad-mode picks the default aggressiveness.
+    if args.real_pad_tokens is not None:
+        effective_pad_tokens = args.real_pad_tokens
+    else:
+        effective_pad_tokens = (GENTLE_PAD_TOKENS if args.pad_mode == "gentle"
+                                else REAL_PAD_TOKENS)
 
     settings_layers = []
     for raw in args.settings:
@@ -554,8 +571,8 @@ def main(argv=None):
     else:
         home = real_home
     if args.real:
-        print("REAL mode: model=%s models-json=%s pad_tokens=%d grader=%s"
-              % (model, args.models_json, args.real_pad_tokens, args.grader),
+        print("REAL mode: model=%s models-json=%s pad_tokens=%d grader=%s pad_mode=%s"
+              % (model, args.models_json, effective_pad_tokens, args.grader, args.pad_mode),
               flush=True)
 
     agg_by_binary = {}
@@ -565,7 +582,7 @@ def main(argv=None):
             for _ in range(repeats):
                 m = run_once(binary, home, prompt, args.agent_driven,
                              real_mode=args.real, model=model,
-                             grader=args.grader, pad_tokens=args.real_pad_tokens,
+                             grader=args.grader, pad_tokens=effective_pad_tokens,
                              real_home=real_home, models_json=args.models_json)
                 m["binary"] = binary
                 m["label"] = args.label or binary
