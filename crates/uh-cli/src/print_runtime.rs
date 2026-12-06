@@ -191,23 +191,6 @@ fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
 async fn print_mode_main(options: &RunOptions) -> Result<i32, String> {
     let headless = build_headless_engine(options).await?;
     let engine = std::sync::Arc::new(headless.engine);
-    // The CLI `--goal` seed (TS constructor seeding): a fresh root branch
-    // starts the goal and queues its continuation context as the first
-    // turn's leading row; a resumed or already-seeded branch keeps its
-    // persisted goal. Say so when the seed was refused — otherwise the
-    // flag is silently swallowed on a resumed/forked session.
-    if let Some(goal) = &options.config.initial_goal {
-        let seeded = engine
-            .seed_initial_goal(&goal.objective, goal.token_budget.map(u64::from))
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        if !seeded {
-            eprintln!(
-                "Warning: --goal was ignored because this session branch already has messages \
-                 or a goal. Start a fresh session to seed a goal, or use /goal on this one."
-            );
-        }
-    }
     let outcome = run_prompts_and_emit(
         &engine,
         &headless.model,

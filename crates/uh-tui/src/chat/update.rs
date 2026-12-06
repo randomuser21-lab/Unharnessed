@@ -1,12 +1,10 @@
 use super::{
-    clean, slash, Arc, Chat, Goal, Item, Kind, Stream, Tone, ToolStatus, Turn, TurnState, Usage,
+    clean, slash, Arc, Chat, Item, Kind, Stream, ToolStatus, Turn, TurnState, Usage,
     Value,
 };
 
 impl Chat {
     pub(super) fn update(&mut self, now: f64, update: &Value) {
-        // The goal's time counts from when it is told, also for a conversation coming back.
-        let told = now;
         let now = self.dated(now);
         let meta = update.pointer("/_meta/unharnessed").unwrap_or(&Value::Null);
         let kind = update
@@ -33,16 +31,6 @@ impl Chat {
             });
             return;
         }
-        // The goal, and whether it stands elsewhere than it did.
-        let mut moved = false;
-        if let Some(goal) = meta.get("goal") {
-            self.goal = Goal::read(told, goal, self.goal.as_ref());
-            let named = goal.get("status").and_then(Value::as_str);
-            moved = named.is_some() && named != self.goal_named.as_deref();
-            if moved {
-                self.goal_named = named.map(str::to_string);
-            }
-        }
         let agent_turn = meta
             .get("promptTurnId")
             .and_then(Value::as_i64)
@@ -54,12 +42,6 @@ impl Chat {
         let Some(turn) = self.ids.get(&agent_turn).copied().or(self.live) else {
             return;
         };
-        // The goal's change, once: a `/goal` command's answer says the same,
-        // and says alone that it was cleared.
-        if let Some(goal) = self.goal.as_ref().filter(|_| moved) {
-            let text = format!("Goal {}: {}", goal.named, goal.objective);
-            self.notice(now, turn, Tone::Info, text);
-        }
         match kind {
             "user_message_chunk" => self.replayed(turn, update),
             "agent_thought_chunk" | "agent_message_chunk" => {
@@ -119,11 +101,18 @@ impl Chat {
             self.turns[sent].rewind = rewind;
             return;
         }
+        // A side question (`/btw`): its turn is the one we just sent; the
+        // agent's updates stream into it, shown as a transient follow-up.
+        if let (Some("side"), Some(sent)) = (origin, ours) {
+            self.ids.insert(agent_turn, sent);
+            self.live = Some(sent);
+            self.turns[sent].began = now;
+            return;
+        }
         let wake = match start.get("wake").and_then(Value::as_str) {
             Some("bash") => Some("a background command ended"),
             Some("ipython") => Some("a background Python job finished"),
             Some("quota") => Some("the usage limit reset"),
-            Some("goal") => Some("the goal's pause ended"),
             _ => None,
         };
         self.turns.push(Turn {
@@ -136,6 +125,7 @@ impl Chat {
             at: now,
             began: now,
             ended: None,
+            side: false,
             replayed: self.loading,
         });
         let turn = self.turns.len() - 1;
@@ -175,6 +165,7 @@ impl Chat {
             at: now,
             began: now,
             ended: None,
+            side: false,
             replayed: false,
         });
         let turn = self.turns.len() - 1;

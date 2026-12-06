@@ -91,16 +91,6 @@ pub enum AcpEngineEvent {
         tokens_before: Option<u64>,
         summary: Option<String>,
     },
-    /// The session goal changed (`/goal` commands and driver turns).
-    GoalUpdate {
-        status: String,
-        objective: Option<String>,
-        token_budget: Option<u64>,
-        tokens_used: Option<u64>,
-        created_at: Option<u64>,
-        updated_at: Option<u64>,
-        last_reason: Option<String>,
-    },
 }
 
 impl AcpEngineEvent {
@@ -117,7 +107,6 @@ impl AcpEngineEvent {
             Self::ToolExecutionStart { .. } => "tool_start",
             Self::ToolExecutionEnd { .. } => "tool_end",
             Self::CompactionEnd { .. } => "compaction_end",
-            Self::GoalUpdate { .. } => "goal_update",
         }
     }
 }
@@ -228,28 +217,7 @@ pub fn acp_updates_for_event(
                 ..Default::default()
             })]
         }
-        AcpEngineEvent::GoalUpdate {
-            status,
-            objective,
-            token_budget,
-            tokens_used,
-            created_at,
-            updated_at,
-            last_reason,
-        } => {
-            vec![session_info_update(&UnharnessedSessionMeta {
-                goal: Some(super::meta::UnharnessedGoalMeta {
-                    status: status.clone(),
-                    objective: objective.clone(),
-                    token_budget: *token_budget,
-                    tokens_used: *tokens_used,
-                    created_at: *created_at,
-                    updated_at: *updated_at,
-                    last_reason: last_reason.clone(),
-                }),
-                ..Default::default()
-            })]
-        }
+
         AcpEngineEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,
@@ -573,28 +541,6 @@ mod tests {
         assert_eq!(
             meta_of(&updates[0].to_bare_value())["compaction"],
             json!({})
-        );
-    }
-
-    #[test]
-    fn goal_update_maps_to_namespaced_meta() {
-        let mut state = MappingState::default();
-        let updates = acp_updates_for_event(
-            &AcpEngineEvent::GoalUpdate {
-                status: "active".into(),
-                objective: Some("ship it".into()),
-                token_budget: Some(1000),
-                tokens_used: Some(42),
-                created_at: None,
-                updated_at: None,
-                last_reason: None,
-            },
-            &mut state,
-        );
-        let meta = meta_of(&updates[0].to_bare_value());
-        assert_eq!(
-            meta["goal"],
-            json!({ "status": "active", "objective": "ship it", "tokenBudget": 1000, "tokensUsed": 42 })
         );
     }
 

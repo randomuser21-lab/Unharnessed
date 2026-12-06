@@ -36,6 +36,11 @@ impl Session {
             self.desk.ui.todo = false;
             return true;
         }
+        // Esc returns from a side question (`/btw`) to the main conversation.
+        if key.code == KeyCode::Esc && self.chat.side_turn().is_some() {
+            self.chat.dismiss_side();
+            return true;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let plain = !key
             .modifiers

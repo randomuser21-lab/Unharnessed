@@ -228,10 +228,6 @@ impl Replay {
                 let text = user.content.text();
                 if text == uh_core::session_engine::provider_park::QUOTA_RESUME_MARKER_TEXT {
                     self.start(Some("quota"));
-                } else if text
-                    == uh_core::session_engine::goal_driver::GOAL_BACKOFF_WAKE_MARKER_TEXT
-                {
-                    self.start(Some("goal"));
                 } else {
                     // The turn it was steered into went on in its own.
                     if self.open && self.steered {
@@ -309,8 +305,8 @@ impl Replay {
     }
 
     /// A row the agent wrote: a slash command and its answer, what woke it,
-    /// a goal's continuation, an answer cut at the output limit; the others
-    /// are its own bookkeeping.
+    /// an answer cut at the output limit; the others are its own
+    /// bookkeeping.
     fn custom(
         &mut self,
         kind: &str,
@@ -343,8 +339,7 @@ impl Replay {
                     ..Default::default()
                 });
                 self.last().push(update);
-                // Its answer ends the command's turn, unless the model goes
-                // on in it (a goal it set).
+                // Its answer ends the command's turn.
                 self.end = Some(("done", None));
                 self.open = false;
             }
@@ -355,7 +350,6 @@ impl Replay {
             uh_core::session_engine::messages::IPYTHON_DONE_CUSTOM_TYPE if !self.open => {
                 self.start(Some("ipython"));
             }
-            uh_core::goals::GOAL_CONTEXT_CUSTOM_TYPE if !self.open => self.go_on(),
             // The provider cut the answer at the output limit: the turn
             // went on.
             uh_core::session_engine::messages::OUTPUT_LIMIT_CUSTOM_TYPE => {

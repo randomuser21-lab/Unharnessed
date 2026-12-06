@@ -3,7 +3,7 @@
 use uh_types::session::FileEntry;
 
 use super::super::window_cache::Snapshot;
-use super::entries::{valid_goal, valid_warning_shown};
+use super::entries::valid_warning_shown;
 
 pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     if !matches!(
@@ -14,9 +14,6 @@ pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileE
             | FileEntry::ServiceTierChange { .. }
     ) {
         snapshot.non_bootstrap = true;
-    }
-    if let Some(goal) = valid_goal(entry) {
-        snapshot.goal = Some(goal);
     }
     if let Some(todo) = crate::todos::persisted_todo_state(entry) {
         snapshot.todo = Some(todo);

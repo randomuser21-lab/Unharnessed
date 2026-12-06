@@ -78,9 +78,8 @@ pub(super) struct Snapshot {
     pub compaction_count: usize,
     pub stats: WindowStats,
     pub first_user: Option<serde_json::Value>,
-    pub goal: Option<crate::goals::GoalState>,
-    /// The latest `thread_todo_state` row on the older path (hydrated like
-    /// `goal`, so a compacted session resumes with its plan intact).
+    /// The latest `thread_todo_state` row on the older path (hydrated on the
+    /// walk, so a compacted session resumes with its plan intact).
     /// Absent in a v7 sidecar; the version bump forces a re-walk rather than
     /// serving a snapshot built before this field existed.
     #[serde(default)]
@@ -92,7 +91,7 @@ pub(super) struct Snapshot {
     /// Whether the active branch already carries an
     /// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] row: the
     /// subscription warning's once-per-session-lifecycle gate, hydrated
-    /// from the walk like `goal`. Older sidecars deserialize this as
+    /// from the walk. Older sidecars deserialize this as
     /// `false` (the conservative default: the warning shows again rather
     /// than being suppressed by a cache that predates the flag).
     #[serde(default)]

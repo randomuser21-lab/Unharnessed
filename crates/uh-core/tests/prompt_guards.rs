@@ -483,7 +483,7 @@ fn core_layer_documents_the_real_tool_surface() {
 /// on its own), plus the Unharnessed-only `todo` planning skill and the
 /// `ledger` skill for durable decisions across compactions. Keep this
 /// inventory in sync when adding or removing a bundled skill.
-const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "goal", "ledger", "mcp", "todo"];
+const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "ledger", "mcp", "todo"];
 
 /// The bundled skills directory matches the TS packaged set name-for-name:
 /// the generic `mcp` skill is present and markdown-only, and the retired

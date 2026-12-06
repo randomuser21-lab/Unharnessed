@@ -230,7 +230,6 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         model_info: Some(registry_model()),
         mcp_manager: None,
         prewarm_ipython_kernel: None,
-        queued_goal_context_purge: None,
     })
     .await
     .expect("create_session");

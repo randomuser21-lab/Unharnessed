@@ -281,27 +281,6 @@ impl SessionManager {
             .collect()
     }
 
-    #[must_use]
-    pub fn active_goal_state(&self) -> Option<crate::goals::GoalState> {
-        if let Some(window) = &self.window {
-            return window.goal_state().cloned();
-        }
-        self.active_branch_entries().iter().rev().find_map(|entry| {
-            let FileEntry::Custom { payload, .. } = entry else {
-                return None;
-            };
-            let data = payload.data.as_ref()?;
-            if payload.custom_type != crate::goals::GOAL_STATE_CUSTOM_TYPE
-                || !crate::goals::is_persisted_goal_state(data)
-            {
-                return None;
-            }
-            serde_json::from_value(data.clone())
-                .ok()
-                .map(crate::goals::normalize_goal_state)
-        })
-    }
-
     /// The branch's latest persisted todo list: the windowed snapshot's
     /// hydrated value, else a newest-first scan over the active branch's
     /// custom entries.
@@ -353,19 +332,6 @@ impl SessionManager {
                 Ok(FileEntry::GitState { payload, .. }) => Some(payload.git),
                 _ => None,
             })
-    }
-
-    /// The restore-resurrection guard over this branch (the 402
-    /// diagnosis's (d)): `Some(failure_text)` when the branch's newest
-    /// goal-state row is `active` but a terminal provider failure
-    /// (stop reason `error`, not the quota-park class) settled after it
-    /// — the interrupted terminal settle's stale-active marker. A
-    /// rehydrating driver adopts the failure as the goal's terminal
-    /// state instead of resurrecting the active row.
-    #[must_use]
-    pub fn stale_active_goal_failure(&self) -> Option<String> {
-        let branch = self.active_branch_entries();
-        crate::goals::stale_active_goal_failure(&branch)
     }
 
     pub fn has_non_bootstrap_entries(&self) -> bool {

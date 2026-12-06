@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use super::slash_commands::parse_session_command;
 use super::{
     session_message_to_loop, user_prompt_message, AgentSession, PromptOptions, PromptOutcome,
@@ -5,7 +7,7 @@ use super::{
 };
 
 impl AgentSession {
-    /// Submit a prompt. Session commands (compact/goal/autonomous)
+    /// Submit a prompt. Session commands (compact/autonomous)
     /// are recognized before admission and never reach the model.
     ///
     /// # Errors
@@ -97,6 +99,66 @@ impl AgentSession {
     /// Returns an error when the prompt fails validation, the session is
     /// busy under its admission rule, or the agent rejects the turn.
     pub async fn prompt_with_images(
+        &self,
+        text: &str,
+        images: Vec<uh_agent::types::ImageContent>,
+        options: PromptOptions,
+    ) -> anyhow::Result<PromptOutcome> {
+        // A normal turn first clears any side lane left by a `/btw`, so the
+        // side question never rides the main context.
+        self.side_cleanup().await;
+        self.prompt_with_images_inner(text, images, options).await
+    }
+
+    /// A side question (`/btw`): the agent answers it, but the turn leaves the
+    /// session log and the live context unchanged. The persistence listener is
+    /// muted for the turn and the live transcript is truncated back to the mark
+    /// taken here, so the main conversation is byte-for-byte as it was. The
+    /// caller streams the answer as a transient follow-up; nothing is recorded.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::prompt_with_images`].
+    pub async fn side_prompt(
+        &self,
+        text: &str,
+        images: Vec<uh_agent::types::ImageContent>,
+        options: PromptOptions,
+    ) -> anyhow::Result<PromptOutcome> {
+        self.side_enter().await;
+        self.prompt_with_images_inner(text, images, options).await
+    }
+
+    /// Mute persistence and mark where the live context stands, so the side
+    /// turn's rows can be dropped afterwards. A previous side lane is cleaned
+    /// first (back-to-back `/btw`).
+    async fn side_enter(&self) {
+        self.side_cleanup().await;
+        let mut len = 0;
+        self.agent.mutate_messages(|messages| len = messages.len()).await;
+        *self.side.mark.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(len);
+        self.side.suppress.store(true, Ordering::Relaxed);
+    }
+
+    /// Drop the side lane's rows from the live context and unmute persistence.
+    /// A no-op when no side turn is outstanding.
+    async fn side_cleanup(&self) {
+        let mark = self
+            .side
+            .mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.side.suppress.store(false, Ordering::Relaxed);
+        if let Some(mark) = mark {
+            self.agent
+                .mutate_messages(|messages| messages.truncate(mark))
+                .await;
+        }
+    }
+
+    async fn prompt_with_images_inner(
         &self,
         text: &str,
         images: Vec<uh_agent::types::ImageContent>,

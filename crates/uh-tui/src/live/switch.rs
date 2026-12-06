@@ -85,7 +85,6 @@ impl Session {
         self.said.clear();
         (self.next, self.owed) = (None, false);
         self.offered = false;
-        (self.control, self.pressed) = (None, None);
         self.edit = None;
         self.start.first = None;
         self.start.images.clear();

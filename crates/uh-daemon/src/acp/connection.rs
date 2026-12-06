@@ -105,8 +105,8 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         counters: Arc::new(producer::ConnectionCounters::new()),
     };
     // The idle wakes (UNHARNESSED_PLAN.md Q7): the agent starts a turn on
-    // its own when a detached `bash()` finishes, a goal backoff passes or
-    // a quota park resets while no prompt runs.
+    // its own when a detached `bash()` finishes or a quota park resets
+    // while no prompt runs.
     let wake_watcher = tokio::spawn(watch_wakes(state.clone(), mode.clone(), frame_tx.clone()));
     let kernel_watcher = tokio::spawn(kernel::watch(state.clone(), mode.clone(), frame_tx.clone()));
     let providers =

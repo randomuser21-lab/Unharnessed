@@ -35,13 +35,6 @@ impl AppMode {
     }
 }
 
-/// A seeded persistent goal (`initialGoal` in the runtime config).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitialGoal {
-    pub objective: String,
-    pub token_budget: Option<u32>,
-}
-
 /// The typed per-session runtime configuration, mirroring
 /// `AgentSessionRuntimeConfig`. This is the API boundary the uh-core/uh-ai
 /// crates consume at merge time.
@@ -59,7 +52,6 @@ pub struct RuntimeConfig {
     pub skills: Vec<PathBuf>,
     pub prompt_templates: Vec<PathBuf>,
     pub autonomous: Option<AutonomousConfig>,
-    pub initial_goal: Option<InitialGoal>,
     /// `--background-wait-ms` (`None`: the 10-minute default).
     pub background_wait_ms: Option<u64>,
 }
@@ -181,10 +173,6 @@ pub fn runtime_config_from_args(
         skills,
         prompt_templates,
         autonomous: AutonomousConfig::from_args(parsed),
-        initial_goal: parsed.goal.as_ref().map(|objective| InitialGoal {
-            objective: objective.clone(),
-            token_budget: parsed.goal_token_budget,
-        }),
         background_wait_ms: parsed.background_wait_ms,
     }
 }

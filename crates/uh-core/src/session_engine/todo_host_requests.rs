@@ -3,15 +3,11 @@
 
 use serde_json::Value;
 
-use crate::goals::GoalState;
 use crate::session::manager::SessionManager;
-use crate::todos::{TodoDriver, TodoGoal, TodoHostResponse, TodoState, TodoStatus};
-
-use super::goal_driver::GoalDriver;
+use crate::todos::{TodoDriver, TodoHostResponse, TodoState, TodoStatus};
 
 /// Handle a `todo.*` host request. The list stays host-side; every reply
-/// carries the full list plus the current goal context, so one round trip
-/// shows the plan and what it serves.
+/// carries the full list, so one round trip shows the plan.
 ///
 /// # Errors
 ///
@@ -21,18 +17,17 @@ pub fn handle_todo_host_request(
     request_type: &str,
     payload: &Value,
     driver: &mut TodoDriver,
-    goal_driver: &GoalDriver,
     session: &mut SessionManager,
 ) -> anyhow::Result<TodoHostResponse> {
     let record = payload.as_object().cloned().unwrap_or_default();
     match request_type {
-        "todo.list" => Ok(response(driver.state(), goal_driver.state())),
+        "todo.list" => Ok(response(driver.state())),
         "todo.add" => {
             let Some(text) = record.get("text").and_then(Value::as_str) else {
                 anyhow::bail!("todo.add text must be a string");
             };
             driver.add(session, text)?;
-            Ok(response(driver.state(), goal_driver.state()))
+            Ok(response(driver.state()))
         }
         "todo.update" => {
             let id = request_id(&record, request_type)?;
@@ -52,21 +47,21 @@ pub fn handle_todo_host_request(
                 anyhow::bail!("todo.update requires text and/or status");
             }
             driver.update(session, id, text, status)?;
-            Ok(response(driver.state(), goal_driver.state()))
+            Ok(response(driver.state()))
         }
         "todo.complete" => {
             let id = request_id(&record, request_type)?;
             driver.complete(session, id)?;
-            Ok(response(driver.state(), goal_driver.state()))
+            Ok(response(driver.state()))
         }
         "todo.remove" => {
             let id = request_id(&record, request_type)?;
             driver.remove(session, id)?;
-            Ok(response(driver.state(), goal_driver.state()))
+            Ok(response(driver.state()))
         }
         "todo.clear" => {
             driver.clear(session)?;
-            Ok(response(driver.state(), goal_driver.state()))
+            Ok(response(driver.state()))
         }
         _ => anyhow::bail!("unknown todo request type \"{request_type}\""),
     }
@@ -80,17 +75,8 @@ fn request_id(record: &serde_json::Map<String, Value>, request_type: &str) -> an
         .ok_or_else(|| anyhow::anyhow!("{request_type} id must be a positive integer"))
 }
 
-fn response(state: &TodoState, goal: &GoalState) -> TodoHostResponse {
-    let goal_context = goal
-        .objective
-        .as_ref()
-        .filter(|_| goal.status != crate::goals::GoalStatus::Idle)
-        .map(|objective| TodoGoal {
-            objective: objective.clone(),
-            status: goal.status,
-        });
+fn response(state: &TodoState) -> TodoHostResponse {
     TodoHostResponse {
         items: state.items.clone(),
-        goal: goal_context,
     }
 }

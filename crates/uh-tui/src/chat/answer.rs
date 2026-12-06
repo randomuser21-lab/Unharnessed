@@ -1,5 +1,5 @@
 use super::{
-    clean, history, models, why, Asked, Chat, Goal, Item, Kind, Message, Preview, Set, Tone, Turn,
+    clean, history, models, why, Asked, Chat, Item, Kind, Message, Preview, Set, Tone, Turn,
     TurnState, Value, LONG_AGO,
 };
 
@@ -209,6 +209,7 @@ impl Chat {
             at: now,
             began: now,
             ended: Some(now),
+            side: false,
             replayed: false,
         });
     }
@@ -323,14 +324,8 @@ impl Chat {
             at: now,
             began: now,
             ended: Some(now),
+            side: false,
             replayed: false,
         });
-    }
-
-    /// The goal the box shows was read to its end: one reached or failed leaves it.
-    pub(crate) fn read_goal(&mut self) {
-        if self.goal.as_ref().is_some_and(Goal::over) {
-            self.goal = None;
-        }
     }
 }

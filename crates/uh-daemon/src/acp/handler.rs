@@ -434,7 +434,6 @@ async fn handle_session_load(
         .publish(&commands, 0, meta::UnharnessedEventPhase::Event, None)
         .await;
     usage.changed().await;
-    loaded.publish_loaded_goal().await;
 }
 
 /// `session/list`: the saved conversations (`history.rs`), in the

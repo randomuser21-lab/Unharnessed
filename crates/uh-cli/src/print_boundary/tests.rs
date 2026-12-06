@@ -93,7 +93,6 @@ async fn faux_engine_with_settings(
         extra_builtin_skill_overrides: Vec::new(),
         model_info: Some(model.clone()),
         prewarm_ipython_kernel: None,
-        queued_goal_context_purge: None,
         queued_steering_probe: None,
     })
     .await

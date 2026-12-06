@@ -1,6 +1,6 @@
 //! The shared ACP unit-test bed: one armed prompt turn over an in-process
 //! faux engine, wrapped exactly like `session/new` does. Both the
-//! compaction arms and the goal continuation batteries drive it; only the
+//! compaction arms and the continuation batteries drive it; only the
 //! compaction settings and the session manager differ between them.
 //! The faux provider registry is process-global, so every test holds
 //! `crate::FAUX_TEST_LOCK` like the daemon engine tests.
@@ -112,7 +112,6 @@ impl AcpBed {
                 extra_builtin_skill_overrides: Vec::new(),
                 model_info: Some(model.clone()),
                 prewarm_ipython_kernel: None,
-                queued_goal_context_purge: None,
             })
             .await
             .unwrap(),
@@ -291,7 +290,7 @@ impl AcpBed {
             .collect()
     }
 
-    /// The goal-update and compaction frame kinds, for ordering
+    /// The compaction frame kinds, for ordering
     /// assertions.
     pub(super) fn frame_kinds(notifications: &[serde_json::Value]) -> Vec<&'static str> {
         notifications
@@ -302,9 +301,7 @@ impl AcpBed {
                     .get("update")?
                     .get("_meta")?
                     .get(META)?;
-                if meta.get("goal").is_some_and(|value| !value.is_null()) {
-                    Some("goal")
-                } else if meta.get("compaction").is_some_and(|value| !value.is_null()) {
+                if meta.get("compaction").is_some_and(|value| !value.is_null()) {
                     Some("compaction")
                 } else {
                     None
@@ -348,43 +345,4 @@ impl AcpBed {
             .get_entries()
     }
 
-    /// Start a goal directly on the engine's driver (no session-command
-    /// segment runs, so no scripted response is consumed).
-    pub(super) async fn start_goal(&self, objective: &str, budget: Option<u64>) {
-        let persistence = self.engine.session.shared_persistence();
-        let mut driver = self.engine.goal_driver.lock().await;
-        let mut persistence = persistence.lock().await;
-        driver.start(&mut persistence, objective, budget).unwrap();
-    }
-
-    /// The goal driver's current state.
-    pub(super) async fn goal_state(&self) -> uh_core::goals::GoalState {
-        self.engine.goal_driver.lock().await.state().clone()
-    }
-}
-
-/// The turn-failure detail the settle loop reports (the wire shape
-/// the prompt response carries).
-pub(super) fn turn_error_details(response: &serde_json::Value) -> String {
-    response["error"]["data"]["details"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// The TS overflow error shape: an Anthropic token-overflow message.
-/// The retry-turn entry paces the stream (`delayMs`) so its settled
-/// message timestamp lands strictly after the compaction entry's (the
-/// `assistantIsFromBeforeCompaction` guard compares millisecond
-/// timestamps; a real provider round-trip spans more than one).
-pub(super) fn overflow_error(delay_ms: u64) -> serde_json::Value {
-    let mut entry = json!({
-        "text": "",
-        "stopReason": "error",
-        "errorMessage": "prompt is too long: 213462 tokens > 200000 maximum",
-    });
-    if delay_ms > 0 {
-        entry["delayMs"] = json!(delay_ms);
-    }
-    entry
 }

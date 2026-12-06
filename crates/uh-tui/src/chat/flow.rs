@@ -49,13 +49,16 @@ impl Chat {
                 self.asked.insert(id, Asked::Session);
             }
             Some(STEER) => {
-                self.read_goal();
                 self.steering.push((id, message(params)));
                 self.asked.insert(id, Asked::Steer);
             }
             Some("session/prompt") => {
                 let quiet = frame.pointer(QUIET) == Some(&Value::Bool(true));
-                self.prompted(now, id, quiet, params);
+                let side = params
+                    .and_then(|params| params.pointer("/_meta/unharnessedTui/side"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.prompted(now, id, quiet, side, params);
             }
             Some("_unharnessed/kernel/tail") => {
                 if let Some(command) = params
@@ -94,9 +97,14 @@ impl Chat {
 
     /// Our prompt, sent at `now` as request `id`: its turn starts. `quiet`:
     /// the user did not write it, and it shows no message.
-    pub(super) fn prompted(&mut self, now: f64, id: i64, quiet: bool, params: Option<&Value>) {
-        // A goal reached or failed leaves with the next message.
-        self.read_goal();
+    pub(super) fn prompted(
+        &mut self,
+        now: f64,
+        id: i64,
+        quiet: bool,
+        side: bool,
+        params: Option<&Value>,
+    ) {
         let Message { text, images } = message(params);
         self.turns.push(Turn {
             prompt: (!quiet).then_some(text),
@@ -108,6 +116,7 @@ impl Chat {
             at: now,
             began: now,
             ended: None,
+            side,
             replayed: false,
         });
         let turn = self.turns.len() - 1;

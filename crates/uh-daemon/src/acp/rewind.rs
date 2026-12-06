@@ -3,7 +3,7 @@
 //! `_unharnessed/session/rewind` `{ sessionId, to }` takes the conversation
 //! back to `to`, where it stood before a prompt (its turn's
 //! `turnStart.rewindTo`): the next prompt follows it. What came after stays
-//! in the session file on a branch of its own; the goal state follows the
+//! in the session file on a branch of its own; the todo state follows the
 //! branch, and the kernel keeps what it holds. It answers `{}`, or is
 //! refused: while a turn runs (`-32603`), or when `to` is not in the
 //! conversation (`-32602`, `data.details`).
@@ -67,7 +67,6 @@ pub(super) async fn handle_rewind(
             .await;
         return;
     }
-    entry.session.publish_goal_update().await;
     entry.session.usage.changed().await;
     let _ = tx.send_response(jsonrpc::response(&id, &json!({}))).await;
 }

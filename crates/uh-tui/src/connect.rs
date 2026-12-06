@@ -96,10 +96,6 @@ pub(crate) enum Spot {
     Port(u64),
     /// The kernel's panel: what closes it, and its rail, which opens it.
     Panel,
-    /// On the message box, while the conversation has a goal: what lets a
-    /// goal that waits go on, and what ends it.
-    Play,
-    EndGoal,
     /// On the message box: what takes an image off the message, by its
     /// place; and, while an earlier message is being changed, what leaves
     /// it as it was.

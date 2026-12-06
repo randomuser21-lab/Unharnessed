@@ -1,30 +1,24 @@
 //! Session slash-command execution: the daemon-side behavior behind
-//! `/compact`, `/goal`, and `/autonomous`. Port of
+//! `/compact` and `/autonomous`. Port of
 //! agent-session.ts `_executeSelectedSessionCommand` (the durable echo
 //! row) and `_executeQueuedSessionCommand` (the per-command executors and
 //! their result rows).
 //!
 //! The host runtime owns persistence of what this returns: the messages
-//! (echo, result, status rows), the compaction record, and any follow-up
-//! prompt to admit as a turn (goal start/resume). Errors carry the exact
-//! TS message; the host renders the `Command failed: ...` result row.
-
-use std::sync::Arc;
+//! (echo, result, status rows) and the compaction record. Errors carry the
+//! exact TS message; the host renders the `Command failed: ...` result row.
 
 use uh_types::session::CustomMessage;
 
 use crate::autonomous::{
     autonomous_status, set_autonomous_enabled, set_autonomous_limits, AutonomousRuntimeState,
 };
-use crate::goals::{create_goal_context_message, GoalContextKind, GoalStatus};
 use crate::slash_command_args::{
-    format_autonomous_status, parse_autonomous_command, parse_goal_command, AutonomousCommand,
-    GoalCommand,
+    format_autonomous_status, parse_autonomous_command, AutonomousCommand,
 };
 
 use super::compact_session::CompactOutcome;
 use super::engine::SessionEngine;
-use super::goal_driver::GoalDriver;
 use super::messages::{
     SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
 };
@@ -68,8 +62,8 @@ pub struct SessionCommandExecution {
     /// (the durable transcript itself records nothing, matching the TS
     /// queued-command catch arm that returns silently).
     pub compaction_skipped: Option<&'static str>,
-    /// An injected custom row the follow-up turn runs on (goal
-    /// start/resume): the loop admission carries the row itself, so the
+    /// An injected custom row the follow-up turn runs on: the loop
+    /// admission carries the row itself, so the
     /// transcript holds ONE representation of the turn (the custom row),
     /// like TS's prepared-turn primary record. It is NOT part of
     /// `messages` — the loop's `message_end` persists it once the turn
@@ -138,21 +132,6 @@ fn slash_command_result(
     }
 }
 
-/// The goal status line (`Goal <status>: <objective>` / `No active goal.`);
-/// a blocked goal says why.
-fn goal_status_text(state: &crate::goals::GoalState) -> String {
-    match &state.objective {
-        Some(objective) if state.status != GoalStatus::Idle => {
-            let line = format!("Goal {}: {objective}", state.status.slug());
-            match (&state.status, &state.last_reason) {
-                (GoalStatus::Blocked, Some(reason)) => format!("{line}\nBlocked by: {reason}"),
-                _ => line,
-            }
-        }
-        _ => "No active goal.".to_string(),
-    }
-}
-
 /// Execute one session command against the engine's session. The echo row
 /// is durable whether the command succeeds or fails (TS
 /// `_executeSelectedSessionCommand` appends it before execution); a failure
@@ -174,7 +153,6 @@ pub async fn execute_session_command(
     }
     let result = match command.name {
         "compact" => execute_compact(engine, params, command, &mut execution).await,
-        "goal" => execute_goal(engine, command, &mut execution).await,
         "autonomous" => execute_autonomous(params, command, &mut execution),
         other => Err(format!("Unknown session command: {other}")),
     };
@@ -244,87 +222,6 @@ async fn execute_compact(
     Ok(())
 }
 
-/// `/goal`: status, clear, pause, resume, and start (which schedules the
-/// first continuation turn). The status result row precedes the durable
-/// goal-context row of the scheduled turn.
-async fn execute_goal(
-    engine: &SessionEngine,
-    command: &SessionSlashCommand,
-    execution: &mut SessionCommandExecution,
-) -> Result<(), String> {
-    let goal = parse_goal_command(&command.args)?;
-    let driver: Arc<tokio::sync::Mutex<GoalDriver>> = engine.goal_driver.clone();
-    let session = engine.session.session_handle().clone();
-    let mut context_message: Option<CustomMessage> = None;
-    {
-        let mut driver = driver.lock().await;
-        let mut session = session.lock().await;
-        // The clear's reply reflects the action, not the post-clear
-        // state (the operator's 2026-09-25 bug report): TS answers
-        // "No active goal." either way, which reads as the command
-        // having failed on the goal it just cleared. A clear that
-        // removed a goal record answers "Goal cleared."; the
-        // nothing-to-clear case keeps the plain status text.
-        let mut cleared_goal = false;
-        match goal {
-            GoalCommand::Status => {}
-            // TS `_clearGoal`/`_pauseGoal`/`_startGoal` route through
-            // `_clearQueuedGoalContexts` first: a minted continuation
-            // waiting in the queue never runs behind the state change.
-            GoalCommand::Clear => {
-                engine.purge_queued_goal_contexts();
-                cleared_goal =
-                    driver.state().objective.is_some() && driver.state().status != GoalStatus::Idle;
-                driver
-                    .clear(&mut session)
-                    .map_err(|error| format!("{error:#}"))?;
-            }
-            GoalCommand::Pause => {
-                engine.purge_queued_goal_contexts();
-                driver
-                    .pause(&mut session, "Paused by user")
-                    .map_err(|error| format!("{error:#}"))?;
-            }
-            GoalCommand::Resume => {
-                context_message = driver
-                    .resume(&mut session)
-                    .map_err(|error| format!("{error:#}"))?;
-            }
-            GoalCommand::Start {
-                objective,
-                token_budget,
-            } => {
-                engine.purge_queued_goal_contexts();
-                let state = driver
-                    .start(&mut session, &objective, token_budget)
-                    .map_err(|error| format!("{error:#}"))?;
-                context_message = Some(
-                    create_goal_context_message(&state, GoalContextKind::Continuation)
-                        .map_err(|error| format!("{error:#}"))?,
-                );
-            }
-        }
-        let status_text = if cleared_goal {
-            "Goal cleared.".to_string()
-        } else {
-            goal_status_text(driver.state())
-        };
-        execution.messages.push(slash_command_result(
-            command,
-            status_text,
-            true,
-            "info",
-            None,
-            true,
-        ));
-    }
-    // TS `_runOrQueueGoalContext`: the goal-context row becomes the
-    // turn's primary record (an injected custom row), never an early
-    // durable row — the loop admission appends it once.
-    execution.continuation_message = context_message;
-    Ok(())
-}
-
 /// `/autonomous`: status, on (with budget flags), off. Emits the durable
 /// `autonomous_status` row (TS `_emitAutonomousStatus`).
 fn execute_autonomous(
@@ -379,7 +276,6 @@ async fn persist_rows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::goals::{empty_goal_state, GoalState, GoalStatus};
     use uh_types::ai::UserContent;
 
     fn command(name: &'static str, args: &str) -> SessionSlashCommand {
@@ -419,15 +315,15 @@ mod tests {
     #[test]
     fn result_row_shape_matches_ts() {
         let result = slash_command_result(
-            &command("goal", "ship it"),
-            "Goal active: ship it".to_string(),
+            &command("compact", "focus"),
+            "Compacted.".to_string(),
             true,
             "info",
             None,
             true,
         );
         assert_eq!(result.custom_type, "session_slash_command_result");
-        assert_eq!(message_text(&result), "Goal active: ship it");
+        assert_eq!(message_text(&result), "Compacted.");
         let details = result.details.unwrap();
         assert_eq!(details["success"], serde_json::json!(true));
         assert_eq!(details["severity"], serde_json::json!("info"));
@@ -441,19 +337,6 @@ mod tests {
             true,
         );
         assert_eq!(failed.details.unwrap()["error"], serde_json::json!("boom"));
-    }
-
-    #[test]
-    fn goal_status_text_matches_ts() {
-        let mut state = empty_goal_state();
-        assert_eq!(goal_status_text(&state), "No active goal.");
-        state.objective = Some("ship it".to_string());
-        state.status = GoalStatus::Active;
-        assert_eq!(goal_status_text(&state), "Goal active: ship it");
-        state.status = GoalStatus::Paused;
-        assert_eq!(goal_status_text(&state), "Goal paused: ship it");
-        state.status = GoalStatus::BudgetLimited;
-        assert_eq!(goal_status_text(&state), "Goal budget_limited: ship it");
     }
 
     #[tokio::test]
@@ -491,12 +374,4 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn goal_state_slugs() {
-        let state = GoalState {
-            status: GoalStatus::Complete,
-            ..empty_goal_state()
-        };
-        assert_eq!(state.status.slug(), "complete");
-    }
 }

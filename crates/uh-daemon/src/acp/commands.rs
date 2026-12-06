@@ -1,6 +1,6 @@
 //! The slash commands the session takes, advertised to the client as the
 //! ACP `available_commands_update` once the session is admitted: the
-//! session commands (`/compact`, `/goal`, `/autonomous`), the prompt
+//! session commands (`/compact`, `/autonomous`), the prompt
 //! templates, and the skills as `/skill:<name>` while `enableSkillCommands`
 //! is on, each with where it comes from (`builtin`, `user`, ...). Prompt admission expands a skill first, then a template, then
 //! runs a session command (`prompt_with_images`), so a template named like

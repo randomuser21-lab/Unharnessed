@@ -1,11 +1,10 @@
-//! The message box: the messages that wait on top, the goal, the message
+//! The message box: the messages that wait on top, the message
 //! being written with its caret and its images, and the bar under it.
 
 use crate::canvas::Canvas;
 use crate::chat::Chat;
 use crate::connect::Spot;
 use crate::draft::Laid;
-use crate::goal::{clock, Goal, Status};
 use crate::line::{cells, Line};
 use crate::message::{Attached, Message};
 use crate::motion::{breathe, progress, FADE_IN, FOLD};
@@ -15,7 +14,7 @@ use crate::theme::{Rgb, ACCENT, INK, RAISED};
 
 use std::borrow::Cow;
 
-use crate::view::{CHANGE, DROP, EDIT, END, IMAGE, NOW, PLACEHOLDER, PLAY, RESUME, STOP};
+use crate::view::{CHANGE, DROP, EDIT, END, IMAGE, NOW, PLACEHOLDER, RESUME, STOP};
 
 use super::{joined, short, Area, Edited, Ui, Waiting};
 
@@ -26,7 +25,7 @@ pub(super) fn composer(
     area: (u16, u16, u16, u16),
     ui: &Ui,
     noted: Option<&(String, bool)>,
-    (tray, goal_rows, now): (&Tray, u16, f64),
+    tray: &Tray,
 ) -> (Option<(u16, u16)>, Vec<Area>) {
     let (x, y, w, rows) = area;
     let wide = usize::from(w);
@@ -45,23 +44,9 @@ pub(super) fn composer(
         spot: spot.clone(),
     }));
     let tray_rows = cells(tray.rows.len());
-    // What stands over the message, a row each; the message starts
-    // `goal_rows` under where it would.
+    // What stands over the message, a row each.
     let mut top = y + 1 + tray_rows;
-    let (y, rows) = (y + tray_rows + goal_rows, rows - tray_rows - goal_rows);
-    if let Some(goal) = chat.goal.as_ref().filter(|_| goal_rows > 0) {
-        let (row, end) = goal_row(goal, room, ui, now);
-        let shown = progress(now, goal.shown, FADE_IN) as f32;
-        canvas.put(x + 2, top, x + w, &row, shown);
-        // A cell on each side of the mark takes the click too.
-        spots.push(Area {
-            y: top,
-            from: x + 2 + cells(end.saturating_sub(1)),
-            to: x + 2 + cells(end + 2),
-            spot: Spot::EndGoal,
-        });
-        top += 1;
-    }
+    let (y, rows) = (y + tray_rows, rows - tray_rows);
     if ui.editing.is_some() {
         let (row, end) = editing_row(room, ui);
         canvas.put(x + 2, top, x + w, &row, 1.0);
@@ -107,7 +92,7 @@ pub(super) fn composer(
             }
         }
     }
-    let (bar, links) = bar(chat, room, ui, now);
+    let (bar, links) = bar(chat, room, ui);
     let row = y + rows - 2;
     canvas.put(x + 2, row, x + w, &bar, 1.0);
     spots.extend(links.into_iter().map(|(from, to, spot)| Area {
@@ -119,14 +104,6 @@ pub(super) fn composer(
     let mark = |mark: char| {
         (bar.iter().position(|glyph| glyph.ch == mark)).map(|at| x + 2 + cells(width(&bar[..at])))
     };
-    if let Some(play) = mark(PLAY) {
-        spots.push(Area {
-            y: row,
-            from: play.saturating_sub(1),
-            to: play + 2,
-            spot: Spot::Play,
-        });
-    }
     (mark(STOP).map(|stop| (row, stop)), spots)
 }
 
@@ -139,36 +116,6 @@ fn row_ending(left: Vec<Glyph>, end: Vec<Glyph>, room: usize) -> (Vec<Glyph>, us
     row.extend(glyphs(&" ".repeat(gap), Ink::faint(), 0));
     row.extend(end);
     (row, at)
-}
-
-/// The goal on top of the message box, `room` cells wide: its mark, where
-/// it stands, what it is after (blocked: why), and at the row's end what
-/// ends it. Answers the row, and the cell of what ends it.
-fn goal_row(goal: &Goal, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, usize) {
-    let mark = match goal.status {
-        Status::Active => glyphs("⚑", Ink::accent().alpha(0.55 + 0.45 * breathe(now)), 0),
-        Status::Complete => glyphs("✓", Ink::accent(), 0),
-        _ => glyphs("⚑", Ink::muted(), 0),
-    };
-    let head = joined([
-        mark,
-        glyphs(" ", Ink::faint(), 0),
-        glyphs(goal.state(), Ink::text().bold(), 0),
-        glyphs("  ", Ink::faint(), 0),
-    ]);
-    let end = glyphs(
-        END,
-        if ui.over == Some(Spot::EndGoal) {
-            Ink::text()
-        } else {
-            Ink::faint()
-        },
-        0,
-    );
-    // Two cells stay between what it says and what ends it.
-    let says = room.saturating_sub(width(&head) + 3);
-    let left = joined([head, fit(glyphs(goal.says(), Ink::muted(), 0), says)]);
-    row_ending(left, end, room)
 }
 
 /// What says, on top of the message box, that the message in it takes
@@ -508,7 +455,7 @@ fn pair(aw: usize, ae: bool, bw: usize, be: bool) -> usize {
 
 /// What stands in the bar for the model while no provider is connected: a
 /// click on it leads to the providers' screen.
-fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
+fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
     let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
     let over = |spot: Spot| ui.over == Some(spot);
     let unconnected = chat.unconnected();
@@ -550,7 +497,7 @@ fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, 
             word = glyphs(" context", Ink::faint(), 0);
         }
     }
-    let stop = stop(chat, ui, now);
+    let stop = stop(chat);
     // The right part joins its parts with a two-cell blank between the ones
     // that are not empty. Only the chosen candidate row is built.
     let right = |parts: &[&[Glyph]]| -> Vec<Glyph> {
@@ -611,39 +558,14 @@ fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, 
     (joined([left, space(gap), right]), links)
 }
 
-/// What stands at the bar's right while the agent works or the
-/// conversation has a goal: the goal's time, and the mark of what a click
-/// does there. The square stops the agent; while a goal is active, it
-/// makes the goal wait too. A goal that waits has what lets it go on, and
-/// one reached, its check.
-fn stop(chat: &Chat, ui: &Ui, now: f64) -> Vec<Glyph> {
-    let goal = chat.goal.as_ref();
-    let square = || glyphs(STOP.encode_utf8(&mut [0; 4]), Ink::of(INK, 0.8), 0);
-    let mark = match goal {
-        Some(goal) if goal.going() => square(),
-        _ if chat.busy() => square(),
-        Some(goal) if goal.waits() => {
-            let lit = ui.over == Some(Spot::Play);
-            let ink = Ink::accent().alpha(if lit { 1.0 } else { 0.8 });
-            glyphs(PLAY.encode_utf8(&mut [0; 4]), ink, 0)
-        }
-        _ => Vec::new(),
-    };
-    let done = match goal {
-        Some(goal) if goal.status == Status::Complete => glyphs("✓", Ink::accent(), 0),
-        _ => Vec::new(),
-    };
-    let time = goal
-        .and_then(|goal| goal.seconds(now))
-        .map_or_else(Vec::new, |seconds| glyphs(&clock(seconds), Ink::muted(), 0));
-    let mut out = Vec::new();
-    for part in [done, time, mark] {
-        if !part.is_empty() && !out.is_empty() {
-            out.extend(glyphs(" ", Ink::faint(), 0));
-        }
-        out.extend(part);
+/// What stands at the bar's right while the agent works: the mark that
+/// stops it.
+fn stop(chat: &Chat) -> Vec<Glyph> {
+    if chat.busy() {
+        glyphs(STOP.encode_utf8(&mut [0; 4]), Ink::of(INK, 0.8), 0)
+    } else {
+        Vec::new()
     }
-    out
 }
 
 const CONNECT: &str = "Connect a provider";

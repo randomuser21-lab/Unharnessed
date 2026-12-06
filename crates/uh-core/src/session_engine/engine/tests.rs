@@ -1,5 +1,5 @@
 //! The engine unit battery: the scripted tool loop,
-//! the MCP-gating unlock, and the goal handler
+//! the MCP-gating unlock, and the ipython tool
 //! registration.
 use super::*;
 use crate::session_engine::tool_bridge::{bridge_tool, ToolDefinitionBridge};
@@ -73,7 +73,6 @@ async fn engine_runs_tool_loop_and_persists() {
         extra_builtin_skill_overrides: vec![],
         model_info: None,
         prewarm_ipython_kernel: None,
-        queued_goal_context_purge: None,
     })
     .await
     .unwrap();
@@ -165,8 +164,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             extra_builtin_skill_overrides: vec![],
             model_info: None,
             prewarm_ipython_kernel: None,
-            queued_goal_context_purge: None,
-        }
+            }
     }
 
     let tmp = tempfile::tempdir().unwrap();
@@ -239,7 +237,7 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
 }
 
 #[tokio::test]
-async fn create_session_registers_goal_handlers() {
+async fn create_session_registers_ipython_tool() {
     let dir = tempfile::TempDir::new().unwrap();
     let registration =
         uh_ai::faux::register_faux_provider(uh_ai::faux::RegisterFauxProviderOptions {

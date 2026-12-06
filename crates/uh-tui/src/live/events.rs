@@ -1,5 +1,5 @@
 use super::{
-    io, message, Came, Click, Cow, Duration, Event, Goal, Instant, KeyEventKind, MouseEvent,
+    io, message, Came, Click, Cow, Duration, Event, Instant, KeyEventKind, MouseEvent,
     MouseEventKind, PathBuf, Phase, Pick, Receiver, RecvTimeoutError, Session, SystemTime, Told,
     TryRecvError, BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
 };
@@ -129,15 +129,14 @@ impl Session {
             // The saved conversations are being read: their screen says so, turning.
             let reading = self.desk.ui.history.is_some() && self.chat.history.is_none();
             // A command left running breathes on the panel, and so does an
-            // active goal: both keep moving with no agent working, but a slow
+            // keep moving with no agent working, but a slow
             // breath needs only the old idle pace, not a full frame rate.
             let breathing = (self.chat.kernel.commands.iter())
-                .any(|command| command.phase == Phase::Running)
-                || self.chat.goal.as_ref().is_some_and(Goal::going);
+                .any(|command| command.phase == Phase::Running);
             // The screen can differ only when something arrived, when the
             // clock's second turned, or while something is still on its way: a
             // fold or the panel moving, a message fading in, a command or a
-            // goal breathing, a spinner turning, or a turn at work (its
+            // a spinner turning, or a turn at work (its
             // "Working" line breathes and shines even between frames).
             let animated = self.desk.moving()
                 || breathing

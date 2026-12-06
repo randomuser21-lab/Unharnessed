@@ -1,8 +1,7 @@
-//! The persisted plan model: items, state, goal context, and host replies.
+//! The persisted plan model: items, state, and host replies.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uh_types::goal::GoalStatus;
 
 /// Custom entry type persisting the todo list in the session JSONL.
 pub const TODO_STATE_CUSTOM_TYPE: &str = "thread_todo_state";
@@ -66,21 +65,11 @@ pub struct TodoState {
     pub next_id: u64,
 }
 
-/// Current goal context carried by every `todo.*` reply, so the model can
-/// read the plan and the objective it serves in one round trip.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct TodoGoal {
-    pub objective: String,
-    pub status: GoalStatus,
-}
-
 /// Reply payload for `todo.*` host requests from the Python kernel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TodoHostResponse {
     pub items: Vec<TodoItem>,
-    pub goal: Option<TodoGoal>,
 }
 
 /// Validate and normalize item text.

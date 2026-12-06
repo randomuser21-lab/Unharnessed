@@ -63,10 +63,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let conversation_log = session_manager
         .get_session_file()
         .map(|path| path.display().to_string());
-    let wiring = crate::session_engine::runtime_wiring::wire_session_runtime(
-        session_manager,
-        config.queued_goal_context_purge.clone(),
-    );
+    let wiring = crate::session_engine::runtime_wiring::wire_session_runtime(session_manager);
 
     let settings = crate::settings::SettingsManager::create(&cwd, &config.agent_dir);
     let service_tier_preference = settings.get_default_service_tier();
@@ -77,14 +74,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let max_parallel_cells = crate::session_engine::ipython_jobs::resolve_max_parallel_cells(
         settings.settings().max_parallel_cells,
     );
-    // Goal-mode hard continuation ceiling (settings `goal.maxContinuations`);
-    // applied to the driver below so an unbounded-budget goal cannot mint
-    // continuations forever.
-    let goal_max_continuations = settings
-        .settings()
-        .goal
-        .as_ref()
-        .and_then(|goal| goal.max_continuations);
     // Per-session spend cap (settings `cost.maxSessionUsd`): the turn
     // boundary warns at 80% and stops the session at 100% of it.
     let cost_cap = settings
@@ -149,9 +138,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         },
     };
 
-    // The runtime wiring: goal host handlers ride the kernel
-    // provisioner, and the agent gains the `ipython` tool backed by that
-    // kernel (unless the caller supplied one).
+    // The runtime wiring: host handlers ride the kernel provisioner, and
+    // the agent gains the `ipython` tool backed by that kernel (unless the
+    // caller supplied one).
     let python_skills =
         crate::session_engine::runtime_wiring::kernel_python_skills(&resources.skills);
     let session_id = wiring.session.lock().await.get_session_id().to_string();
@@ -749,10 +738,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Bind the model facts `model.info` reports.
     turn_boundary.bind(model_info);
 
-    let goal_driver = wiring.runtime.goal_driver().clone();
-    if let Some(max) = goal_max_continuations {
-        goal_driver.lock().await.set_max_continuations(max);
-    }
     let todo_driver = wiring.runtime.todo_driver().clone();
     let ledger_driver = wiring.runtime.ledger_driver().clone();
     Ok(SessionEngine {
@@ -763,10 +748,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         prompt_templates: resources.prompts,
         agents_files: resources.agents_files,
         system_prompt,
-        goal_driver,
         todo_driver,
         ledger_driver,
-        queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
         provisioner,
         wakes,

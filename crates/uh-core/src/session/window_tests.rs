@@ -207,35 +207,6 @@ fn blank_rows_and_uncompacted_context_are_warm() {
 }
 
 #[test]
-fn valid_goal_and_physical_metadata_survive_invalid_newer_branch_goal() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("goal.jsonl");
-    let mut rows: Vec<serde_json::Value> = fixture()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    rows[1]["parentId"] = json!("valid-goal");
-    rows.insert(1, json!({"type":"custom","id":"valid-goal","parentId":null,"customType":"thread_goal_state","data":{"active":true,"status":"active","objective":"work","goalId":"goal","tokensUsed":9,"timeUsedSeconds":0,"continuationsUsed":0}}));
-    rows.push(json!({"type":"session_info","id":"offpath","parentId":null,"name":"physical"}));
-    rows.push(json!({"type":"custom","id":"invalid-goal","parentId":"leaf","customType":"thread_goal_state","data":{"bad":true}}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
-    std::fs::write(&path, body).unwrap();
-    for _ in 0..2 {
-        let store = WindowedSessionStore::open(&path).unwrap().unwrap();
-        assert_eq!(store.goal_state().unwrap().goal_id.as_deref(), Some("goal"));
-        assert_eq!(store.compaction_count(), 2);
-        assert_eq!(store.context().thinking_level, "high");
-    }
-}
-
-/// The Anthropic subscription warning's once-per-session-lifecycle marker
-/// hydrates from the discarded prefix exactly like the goal row (operator
-/// directive 2026-09-29): the walk parses on-path custom rows beyond the
-/// retained window, so a resume of a long session reads the marker without
-/// paying a full-file parse — and the cached sidecar serves it warm. The
-/// matcher is honest about the payload: a row with `data.shown` false is
-/// not a marker.
-#[test]
 fn anthropic_warning_marker_hydrates_from_before_the_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("warning.jsonl");
@@ -244,8 +215,7 @@ fn anthropic_warning_marker_hydrates_from_before_the_boundary() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     // Put the marker deep in the discarded prefix, on the active chain
-    // (the same rewiring the goal fixture uses: u0 parents to the marker,
-    // the marker parents to the settings row).
+    // (u0 parents to the marker, the marker parents to the settings row).
     rows[2]["parentId"] = json!("marked");
     rows.insert(
         2,

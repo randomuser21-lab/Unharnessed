@@ -30,7 +30,6 @@ mod compaction_arms;
 mod config_options;
 mod connection;
 mod events;
-mod goal_continuation;
 mod handler;
 mod history;
 mod in_process_config;

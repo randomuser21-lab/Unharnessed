@@ -147,8 +147,6 @@ pub struct Args {
     pub autonomous_timeout_ms: Option<u64>,
     /// `--background-wait-ms`: how long `-p` waits for pending wakes.
     pub background_wait_ms: Option<u64>,
-    pub goal: Option<String>,
-    pub goal_token_budget: Option<u32>,
     /// The `--list-models` tri-state (None = absent, Some(None) = bare,
     /// Some(Some(x)) = with a value).
     #[allow(clippy::option_option)]
@@ -354,19 +352,6 @@ pub fn parse_args(args: &[String]) -> Args {
         result.background_wait_ms =
             parse_u64(value, "--background-wait-ms", &mut result.diagnostics);
     }
-    if let Some(value) = matches.get_one::<String>("goal") {
-        if value.trim().is_empty() {
-            result
-                .diagnostics
-                .push(Diagnostic::error("--goal requires a non-empty objective"));
-        } else {
-            result.goal = Some(value.clone());
-        }
-    }
-    if let Some(value) = matches.get_one::<String>("goal_token_budget") {
-        result.goal_token_budget =
-            parse_positive_u32(value, "--goal-token-budget", &mut result.diagnostics);
-    }
 
     // Autonomous numeric flags (each also flips `autonomous` on).
     macro_rules! autonomous_u32 {
@@ -430,11 +415,6 @@ pub fn parse_args(args: &[String]) -> Args {
 }
 
 fn finish(mut result: Args) -> Args {
-    if result.goal_token_budget.is_some() && result.goal.is_none() {
-        result
-            .diagnostics
-            .push(Diagnostic::error("--goal-token-budget requires --goal"));
-    }
     tracing::debug!(
         target: "harness.cli",
         event = "cli_args",
@@ -448,7 +428,6 @@ fn finish(mut result: Args) -> Args {
         verbose = result.verbose,
         offline = result.offline,
         list_models = result.list_models.is_some(),
-        goal = result.goal.is_some(),
         autonomous = result.autonomous,
         messages = result.messages.len(),
         file_args = result.file_args.len(),

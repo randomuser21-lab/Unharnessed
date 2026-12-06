@@ -5,7 +5,7 @@
 //! for what it shows, and stops a server at a click. A message's `@`
 //! mentions go with it as links, a command goes under the name the agent
 //! knows it by (the `/` menu offers the agent's and the screen's own), and
-//! a message can be sent into the turn that runs. A goal waits, goes on and ends from the message box, with
+//! a message can be sent into the turn that runs. A command waits, goes on and ends from the message box, with
 //! commands the user does not have to write. The providers' screen
 //! acts through it too: a key
 //! saved, a credential removed, a sign-in started, answered and stopped.
@@ -41,7 +41,6 @@ use crate::connect::{self, Act, Connect, Mode, Spot};
 use crate::desk::{self, Click, Desk, FRAME, FRAME_LEAST};
 use crate::draft::Draft;
 use crate::files;
-use crate::goal::{Goal, Status};
 use crate::history::{self, History};
 use crate::kernel::{Phase, TAIL_LINES};
 use crate::mention::{self, Paths};
@@ -60,7 +59,7 @@ mod queue;
 mod switch;
 
 /// How often the screen is drawn again while something breathes but the
-/// agent is idle: a command left running, or an active goal.
+/// agent is idle: a command left running.
 const IDLE: u64 = 250;
 /// How long after something happened the screen keeps the pace of what
 /// moves: a turn's card fades in over `FADE_IN` (0.32 s) and the pace covers
@@ -72,9 +71,6 @@ const BATCH: usize = 2000;
 /// closed, and after how long the wait is told.
 const EXIT_WAIT: Duration = Duration::from_secs(40);
 const EXIT_QUIET: Duration = Duration::from_millis(1200);
-/// How long a button of the goal's waits for the goal to move before it
-/// acts again.
-const GOAL_WAIT: f64 = 5.0;
 /// How many of the agent's last error lines are kept, to show if it stops.
 const SAID: usize = 20;
 /// How long a letter of what the terminal writes at once waits for the
@@ -211,12 +207,6 @@ struct Session {
     next: Option<(String, Vec<String>)>,
     /// The saved conversations are to be listed once the session is open.
     owed: bool,
-    /// The goal's command a button sent (`/goal pause`, `resume`, `clear`):
-    /// it goes once nothing runs, before any message.
-    control: Option<&'static str>,
-    /// When a button of the goal's last acted, where the goal stood, and
-    /// what it sent.
-    pressed: Option<(f64, Status, &'static str)>,
     /// The agent's commands the `/` menu was last made from.
     commands: Arc<Vec<Command>>,
     /// The message that waits for the agent to go back to an earlier one.
@@ -399,8 +389,6 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui)
         agent: Some(agent),
         stage: Stage::Opening(0),
         owed: start.choose,
-        control: None,
-        pressed: None,
         commands: Arc::default(),
         edit: None,
         start,

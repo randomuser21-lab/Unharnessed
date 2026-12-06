@@ -397,6 +397,9 @@ impl NewSessionParams {
 pub struct PromptParams {
     pub session_id: String,
     pub prompt: Vec<Value>,
+    /// A side question (`/btw`): the turn answers it but leaves the session
+    /// log and live context unchanged (`_meta.unharnessedTui.side`).
+    pub side: bool,
 }
 
 impl PromptParams {
@@ -412,6 +415,10 @@ impl PromptParams {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            side: params
+                .pointer("/_meta/unharnessedTui/side")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 }

@@ -17,7 +17,6 @@ const KNOWN_FIELDS: &[&str] = &[
     "followUpMode",
     "compaction",
     "maxParallelCells",
-    "goal",
     "retry",
     "imageModel",
     "mcpServers",

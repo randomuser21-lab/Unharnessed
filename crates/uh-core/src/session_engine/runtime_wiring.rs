@@ -1,4 +1,4 @@
-//! Wires the session runtime (goal host bridge) and the
+//! Wires the session runtime (host bridge) and the
 //! Python kernel into the session engine build. This is the product-path
 //! equivalent of the TS `AgentSession` host-request controllers: the kernel
 //! provisioner receives the host-handler registry, and the agent loop gains
@@ -9,7 +9,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::runtime::QueuedGoalContextPurge;
 use crate::kernel::bootstrap::KernelPythonSkill;
 use crate::kernel::provisioner::{
     IpythonKernelProvisioner as KernelProvisioner, IpythonKernelProvisionerOptions,
@@ -33,19 +32,11 @@ pub struct SessionKernelWiring {
     pub runtime: Arc<SessionRuntime>,
 }
 
-/// Build the session runtime and register the `goal.*` host handlers the
-/// kernel reaches through its registry.
-/// `goal_complete_purge` is the embedding's queued-goal-context purge (TS
-/// `_completeGoalFromHost` -> `_clearQueuedGoalContexts`).
+/// Build the session runtime and register the host handlers the kernel
+/// reaches through its registry.
 #[must_use]
-pub fn wire_session_runtime(
-    session: SessionManager,
-    goal_complete_purge: Option<QueuedGoalContextPurge>,
-) -> SessionKernelWiring {
-    let mut runtime = SessionRuntime::new(&session);
-    if let Some(purge) = goal_complete_purge {
-        runtime.set_goal_complete_purge(purge);
-    }
+pub fn wire_session_runtime(session: SessionManager) -> SessionKernelWiring {
+    let runtime = SessionRuntime::new(&session);
     let runtime = Arc::new(runtime);
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
@@ -71,8 +62,8 @@ pub fn kernel_python_skills(skills: &[Skill]) -> Vec<KernelPythonSkill> {
         .collect()
 }
 
-/// Build the kernel provisioner for a session: host handlers for the
-/// goal bridge plus the pre-imported Python skills.
+/// Build the kernel provisioner for a session: host handlers plus the
+/// pre-imported Python skills.
 ///
 /// The session's agent dir is propagated explicitly into the kernel env
 /// (`UNHARNESSED_CODING_AGENT_DIR`): ambient inheritance is correct for the

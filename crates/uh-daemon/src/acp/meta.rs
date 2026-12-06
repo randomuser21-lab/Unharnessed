@@ -84,8 +84,6 @@ pub struct UnharnessedSessionMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipython: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub goal: Option<UnharnessedGoalMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<UnharnessedCompactionMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autonomous: Option<UnharnessedAutonomousMeta>,
@@ -179,9 +177,8 @@ pub struct UnharnessedTurnStartMeta {
     /// `prompt`, `wake`, or `steer`: a message steered into the running
     /// turn (`_unharnessed/session/steer`) joined it here.
     pub origin: String,
-    /// What woke the agent: `bash` (a detached `bash()` finished), `quota`
-    /// (a provider usage limit reset), `goal` (a goal backoff passed, or its
-    /// wait on a command ended).
+    /// What woke the agent: `bash` (a detached `bash()` finished) or `quota`
+    /// (a provider usage limit reset).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
     /// Where the conversation stood before the prompt: going back there
@@ -190,37 +187,14 @@ pub struct UnharnessedTurnStartMeta {
     pub rewind_to: Option<String>,
 }
 
-/// What a session command answered (the `/goal` status, `/autonomous
-/// status`, a refusal): its result rows, in order.
+/// What a session command answered (the `/autonomous status`, a refusal):
+/// its result rows, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnharnessedCommandMeta {
     pub name: String,
     pub text: String,
     /// `info`, `warning` or `error`.
     pub severity: String,
-}
-
-/// A goal's live state, surfaced after `/goal` commands and driver turns.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnharnessedGoalMeta {
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub objective: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token_budget: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tokens_used: Option<u64>,
-    /// When the goal was set, Unix ms: the panel's timer counts from it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<u64>,
-    /// The goal's last change, Unix ms: a paused or finished goal's timer
-    /// stands at it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<u64>,
-    /// Why it stands where it does: what a blocked goal shows.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_reason: Option<String>,
 }
 
 /// One compaction that ran during the session.

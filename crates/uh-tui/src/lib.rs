@@ -23,7 +23,6 @@ mod desk;
 mod draft;
 mod files;
 mod fold;
-mod goal;
 mod history;
 mod json;
 mod kernel;

@@ -85,7 +85,6 @@ async fn acp_test_bed(
             extra_builtin_skill_overrides: Vec::new(),
             model_info: Some(model.clone()),
             prewarm_ipython_kernel: None,
-            queued_goal_context_purge: None,
         })
         .await
         .unwrap(),
