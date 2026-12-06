@@ -184,12 +184,11 @@ impl Kernel {
         for command in list {
             let text = |key: &str| command.get(key).and_then(Value::as_str).unwrap_or_default();
             let id = text("id");
-            let started = match self.seen.get(id) {
-                Some(started) => *started,
-                None => {
-                    self.seen.insert(id.to_string(), now);
-                    now
-                }
+            let started = if let Some(started) = self.seen.get(id) {
+                *started
+            } else {
+                self.seen.insert(id.to_string(), now);
+                now
             };
             let running = text("status") == "running";
             let killed = command

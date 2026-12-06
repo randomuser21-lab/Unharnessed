@@ -92,7 +92,7 @@ impl Agent {
         let said = tell.clone();
         std::thread::spawn(move || {
             // A line that is not UTF-8 is an error, not the end of the output.
-            for line in BufReader::new(errors).lines().filter_map(Result::ok) {
+            for line in BufReader::new(errors).lines().map_while(Result::ok) {
                 said(Told::Said(line));
             }
         });

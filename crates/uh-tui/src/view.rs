@@ -821,7 +821,7 @@ fn composer(
     }
     if let Some((said, refused)) = noted.map(|(said, refused)| (said, *refused)) {
         let ink = if refused { Ink::danger() } else { Ink::muted() };
-        canvas.put(x + 2, top, x + w, &fit(glyphs(&said, ink, 0), room), 1.0);
+        canvas.put(x + 2, top, x + w, &fit(glyphs(said, ink, 0), room), 1.0);
     }
     let caret = caret(RAISED);
     // While the models are searched, what is typed goes to their menu: the caret is there.
@@ -1284,6 +1284,7 @@ fn chip(mut glyphs: Vec<Glyph>, lit: bool) -> Vec<Glyph> {
 /// the model and the effort. Answers its glyphs, and where a click lands
 /// on what it leads to: the providers' screen, the models' menu, the
 /// effort's (a model with one level has nothing to choose).
+#[allow(clippy::too_many_lines)]
 fn bar(chat: &Chat, room: usize, ui: &Ui, now: f64) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
     let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
     let over = |spot: Spot| ui.over == Some(spot);
