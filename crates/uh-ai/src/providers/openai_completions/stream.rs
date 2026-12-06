@@ -20,11 +20,11 @@ use crate::providers::openai_completions::{
     encode_reasoning_details, get_compat, resolve_cache_retention, OpenAICompletionsOptions,
     REASONING_FIELDS,
 };
-use crate::types::{AssistantMessageEvent, PartialAssistantMessage};
 use crate::types::{
     done_reason, error_reason, AssistantContent, AssistantMessage, CacheRetention, Context, Model,
     StopReason, TextContent, ThinkingContent, ToolCall, Usage,
 };
+use crate::types::{AssistantMessageEvent, PartialAssistantMessage};
 use crate::utils_inner::http::{send, HttpResponse, RequestOptions};
 use crate::utils_inner::json_parse::{
     parse_json_with_repair, parse_streaming_json, repair_tool_call_arguments,
@@ -34,7 +34,7 @@ use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{record_stream_failure, ProviderError};
 
 struct StreamingState {
-    output: AssistantMessage,
+    output: PartialAssistantMessage,
     text_block: Option<usize>,
     thinking_block: Option<usize>,
     tool_call_blocks_by_index: HashMap<u64, usize>,
@@ -49,7 +49,7 @@ struct StreamingState {
 impl StreamingState {
     fn new(output: AssistantMessage) -> Self {
         Self {
-            output,
+            output: PartialAssistantMessage::new(output),
             text_block: None,
             thinking_block: None,
             tool_call_blocks_by_index: HashMap::new(),
@@ -67,6 +67,7 @@ impl StreamingState {
             return index;
         }
         self.output
+            .make_mut()
             .content
             .push(AssistantContent::Text(TextContent {
                 text: String::new(),
@@ -77,7 +78,7 @@ impl StreamingState {
         self.text_block = Some(index);
         writer.push(AssistantMessageEvent::TextStart {
             content_index: index as u64,
-            partial: PartialAssistantMessage::new(self.output.clone()),
+            partial: self.output.clone(),
         });
         index
     }
@@ -91,6 +92,7 @@ impl StreamingState {
             return index;
         }
         self.output
+            .make_mut()
             .content
             .push(AssistantContent::Thinking(ThinkingContent {
                 thinking: String::new(),
@@ -102,7 +104,7 @@ impl StreamingState {
         self.thinking_block = Some(index);
         writer.push(AssistantMessageEvent::ThinkingStart {
             content_index: index as u64,
-            partial: PartialAssistantMessage::new(self.output.clone()),
+            partial: self.output.clone(),
         });
         index
     }
@@ -130,6 +132,7 @@ impl StreamingState {
             return index;
         }
         self.output
+            .make_mut()
             .content
             .push(AssistantContent::ToolCall(ToolCall {
                 id: id.unwrap_or("").to_string(),
@@ -147,7 +150,7 @@ impl StreamingState {
         }
         writer.push(AssistantMessageEvent::ToolcallStart {
             content_index: index as u64,
-            partial: PartialAssistantMessage::new(self.output.clone()),
+            partial: self.output.clone(),
         });
         index
     }
@@ -160,13 +163,13 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
             AssistantContent::Text(text) => writer.push(AssistantMessageEvent::TextEnd {
                 content_index: index as u64,
                 content: text.text.clone(),
-                partial: PartialAssistantMessage::new(state.output.clone()),
+                partial: state.output.clone(),
             }),
             AssistantContent::Thinking(thinking) => {
                 writer.push(AssistantMessageEvent::ThinkingEnd {
                     content_index: index as u64,
                     content: thinking.thinking.clone(),
-                    partial: PartialAssistantMessage::new(state.output.clone()),
+                    partial: state.output.clone(),
                 });
             }
             AssistantContent::ToolCall(_) => {
@@ -176,7 +179,9 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
                     |accumulator| parse_streaming_json(Some(accumulator.text())),
                 );
                 let arguments = arguments.as_object().cloned().unwrap_or_default();
-                if let AssistantContent::ToolCall(tool_call) = &mut state.output.content[index] {
+                if let AssistantContent::ToolCall(tool_call) =
+                    &mut state.output.make_mut().content[index]
+                {
                     tool_call.arguments = arguments;
                 }
                 let tool_call = match &state.output.content[index] {
@@ -186,7 +191,7 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
                 writer.push(AssistantMessageEvent::ToolcallEnd {
                     content_index: index as u64,
                     tool_call,
-                    partial: PartialAssistantMessage::new(state.output.clone()),
+                    partial: state.output.clone(),
                 });
             }
         }
@@ -207,7 +212,7 @@ fn handle_chunk(
     }
     if let Some(id) = chunk.get("id").and_then(|value| value.as_str()) {
         if state.output.response_id.is_none() {
-            state.output.response_id = Some(id.to_string());
+            state.output.make_mut().response_id = Some(id.to_string());
         }
     }
     if let Some(service_tier) = chunk.get("service_tier").and_then(|value| value.as_str()) {
@@ -218,12 +223,12 @@ fn handle_chunk(
             && chunk_model != model.id
             && state.output.response_model.is_none()
         {
-            state.output.response_model = Some(chunk_model.to_string());
+            state.output.make_mut().response_model = Some(chunk_model.to_string());
         }
     }
     if let Some(usage) = chunk.get("usage") {
         if usage.is_object() {
-            state.output.usage = parse_chunk_usage(usage, model);
+            state.output.make_mut().usage = parse_chunk_usage(usage, model);
         }
     }
 
@@ -239,16 +244,16 @@ fn handle_chunk(
     if !chunk.get("usage").is_some_and(serde_json::Value::is_object) {
         if let Some(usage) = choice.get("usage") {
             if usage.is_object() {
-                state.output.usage = parse_chunk_usage(usage, model);
+                state.output.make_mut().usage = parse_chunk_usage(usage, model);
             }
         }
     }
 
     if let Some(finish_reason) = choice.get("finish_reason").and_then(|value| value.as_str()) {
         let (stop_reason, error_message) = map_stop_reason(finish_reason);
-        state.output.stop_reason = stop_reason;
+        state.output.make_mut().stop_reason = stop_reason;
         if error_message.is_some() {
-            state.output.error_message = error_message;
+            state.output.make_mut().error_message = error_message;
         }
     }
 
@@ -260,13 +265,15 @@ fn handle_chunk(
     if let Some(content) = delta.get("content").and_then(|value| value.as_str()) {
         if !content.is_empty() {
             let index = state.ensure_text_block(writer);
-            if let Some(AssistantContent::Text(text)) = state.output.content.get_mut(index) {
+            if let Some(AssistantContent::Text(text)) =
+                state.output.make_mut().content.get_mut(index)
+            {
                 text.text.push_str(content);
             }
             writer.push(AssistantMessageEvent::TextDelta {
                 content_index: index as u64,
                 delta: content.to_string(),
-                partial: PartialAssistantMessage::new(state.output.clone()),
+                partial: state.output.clone(),
             });
         }
     }
@@ -285,13 +292,15 @@ fn handle_chunk(
     }
     if let Some((field, reasoning_delta)) = found_reasoning_field {
         let index = state.ensure_thinking_block(field, writer);
-        if let Some(AssistantContent::Thinking(thinking)) = state.output.content.get_mut(index) {
+        if let Some(AssistantContent::Thinking(thinking)) =
+            state.output.make_mut().content.get_mut(index)
+        {
             thinking.thinking.push_str(reasoning_delta);
         }
         writer.push(AssistantMessageEvent::ThinkingDelta {
             content_index: index as u64,
             delta: reasoning_delta.to_string(),
-            partial: PartialAssistantMessage::new(state.output.clone()),
+            partial: state.output.clone(),
         });
     }
 
@@ -301,7 +310,9 @@ fn handle_chunk(
             let stream_index = tool_call.get("index").and_then(serde_json::Value::as_u64);
             let id = tool_call.get("id").and_then(|value| value.as_str());
             let index = state.ensure_tool_call_block(stream_index, id, writer);
-            if let Some(AssistantContent::ToolCall(block)) = state.output.content.get_mut(index) {
+            if let Some(AssistantContent::ToolCall(block)) =
+                state.output.make_mut().content.get_mut(index)
+            {
                 if block.id.is_empty() {
                     if let Some(id) = id {
                         block.id = id.to_string();
@@ -332,7 +343,7 @@ fn handle_chunk(
                     .append(arguments);
                 if let Some(parsed) = parsed {
                     if let Some(AssistantContent::ToolCall(block)) =
-                        state.output.content.get_mut(index)
+                        state.output.make_mut().content.get_mut(index)
                     {
                         block.arguments = parsed.as_object().cloned().unwrap_or_default();
                     }
@@ -341,7 +352,7 @@ fn handle_chunk(
             writer.push(AssistantMessageEvent::ToolcallDelta {
                 content_index: index as u64,
                 delta: delta_text,
-                partial: PartialAssistantMessage::new(state.output.clone()),
+                partial: state.output.clone(),
             });
         }
     }
@@ -387,7 +398,7 @@ fn handle_chunk(
                     detail.get("data").filter(|value| !value.is_null()),
                 ) {
                     let _ = data;
-                    for block in &mut state.output.content {
+                    for block in &mut state.output.make_mut().content {
                         if let AssistantContent::ToolCall(tool_call) = block {
                             if tool_call.id == id {
                                 tool_call.thought_signature = Some(detail.to_string());
@@ -402,6 +413,7 @@ fn handle_chunk(
         if !state.reasoning_details_by_index.is_empty() && state.reasoning_details_block.is_none() {
             state
                 .output
+                .make_mut()
                 .content
                 .push(AssistantContent::Thinking(ThinkingContent {
                     thinking: String::new(),
@@ -413,7 +425,7 @@ fn handle_chunk(
             state.reasoning_details_block = Some(index);
             writer.push(AssistantMessageEvent::ThinkingStart {
                 content_index: index as u64,
-                partial: PartialAssistantMessage::new(state.output.clone()),
+                partial: state.output.clone(),
             });
         }
     }
@@ -433,7 +445,9 @@ fn encode_reasoning_details_signature(state: &mut StreamingState) {
         .into_iter()
         .map(|(_, detail)| Value::Object(detail))
         .collect();
-    if let Some(AssistantContent::Thinking(thinking)) = state.output.content.get_mut(block_index) {
+    if let Some(AssistantContent::Thinking(thinking)) =
+        state.output.make_mut().content.get_mut(block_index)
+    {
         thinking.thinking_signature = Some(encode_reasoning_details(&details));
     }
 }
@@ -448,7 +462,9 @@ fn encode_reasoning_details_signature(state: &mut StreamingState) {
 /// streaming preview would have shown.
 fn settle_partial_tool_calls(state: &mut StreamingState) {
     for (index, accumulator) in &mut state.tool_call_partial_args {
-        let Some(AssistantContent::ToolCall(block)) = state.output.content.get_mut(*index) else {
+        let Some(AssistantContent::ToolCall(block)) =
+            state.output.make_mut().content.get_mut(*index)
+        else {
             continue;
         };
         match repair_tool_call_arguments(accumulator.text()) {
@@ -649,7 +665,7 @@ async fn run_stream(
                 // carries the message (TS PR #2783).
                 encode_reasoning_details_signature(&mut state);
                 settle_partial_tool_calls(&mut state);
-                *output = state.output;
+                *output = state.output.into();
                 return Err(error);
             }
         };
@@ -668,7 +684,7 @@ async fn run_stream(
     // The multiplier table is OpenAI's own; gateways price tiers per endpoint.
     if model.provider == "openai" {
         apply_service_tier_pricing(
-            &mut state.output.usage,
+            &mut state.output.make_mut().usage,
             state.response_service_tier.as_deref(),
             &model.id,
         );
@@ -676,7 +692,7 @@ async fn run_stream(
 
     encode_reasoning_details_signature(&mut state);
     finish_blocks(&mut state, writer);
-    *output = state.output;
+    *output = state.output.into();
 
     if base_options
         .signal
@@ -839,5 +855,4 @@ mod tests {
         assert!((message.usage.cost.output.as_f64() - 10.0).abs() < 1e-9);
         assert!((message.usage.cost.total.as_f64() - 11.25).abs() < 1e-9);
     }
-
 }

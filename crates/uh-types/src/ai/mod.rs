@@ -12,8 +12,8 @@ pub use thinking_levels::{
 };
 
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::{JsNumber, JsonMap};
 
@@ -659,7 +659,9 @@ impl Serialize for PartialAssistantMessage {
 
 impl<'de> Deserialize<'de> for PartialAssistantMessage {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        AssistantMessage::deserialize(deserializer).map(Arc::new).map(Self)
+        AssistantMessage::deserialize(deserializer)
+            .map(Arc::new)
+            .map(Self)
     }
 }
 
@@ -668,6 +670,16 @@ impl PartialAssistantMessage {
     #[must_use]
     pub fn new(message: AssistantMessage) -> Self {
         Self(Arc::new(message))
+    }
+
+    /// Get exclusive access to the shared message for in-place mutation.
+    ///
+    /// This is the copy-on-write half of the streaming accumulator: when the
+    /// previously published handle has already been consumed (refcount 1) the
+    /// mutation is free; only a still-live snapshot forces a single deep clone.
+    /// A per-token stream therefore stays O(N) instead of O(N^2).
+    pub fn make_mut(&mut self) -> &mut AssistantMessage {
+        Arc::make_mut(&mut self.0)
     }
 }
 
