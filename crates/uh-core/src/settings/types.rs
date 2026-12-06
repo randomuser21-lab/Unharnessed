@@ -66,6 +66,10 @@ pub struct CompactionSettings {
     pub enabled: Option<bool>,
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
+    /// Hierarchical rolling summarization variant (default false): fold the
+    /// oldest tier into a summary and re-summarize accumulated summaries into
+    /// higher tiers (T1 raw -> T2 -> T3) instead of the default single summary.
+    pub hierarchical: Option<bool>,
 }
 
 /// Goal-mode bounds (settings `goal`). A goal with no token budget mints a

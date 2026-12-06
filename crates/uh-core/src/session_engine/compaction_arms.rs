@@ -395,6 +395,8 @@ impl AgentSession {
                 "customInstructions": instructions.is_some(),
             }),
         );
+        let settings = self.compaction_settings();
+        let hierarchical = settings.hierarchical;
         let mut outcome = {
             let mut session = self.session.lock().await;
             let summary_delta = self
@@ -402,19 +404,25 @@ impl AgentSession {
                 .lock()
                 .expect("compaction summary sink lock")
                 .clone();
-            crate::session_engine::compact_session::execute_compaction(
-                &mut session,
-                crate::session_engine::compact_session::CompactOptions {
-                    model: model.clone(),
-                    api_key,
-                    custom_instructions: instructions,
-                    settings: self.compaction_settings(),
-                    abort,
-                    auxiliary: self.auxiliary_model.as_ref(),
-                    summary_delta,
-                },
-            )
-            .await?
+            let options = crate::session_engine::compact_session::CompactOptions {
+                model: model.clone(),
+                api_key,
+                custom_instructions: instructions,
+                settings,
+                abort,
+                auxiliary: self.auxiliary_model.as_ref(),
+                summary_delta,
+            };
+            if hierarchical {
+                crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
+                    &mut session,
+                    options,
+                    crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
+                )
+                .await?
+            } else {
+                crate::session_engine::compact_session::execute_compaction(&mut session, options).await?
+            }
         };
         if matches!(outcome, CompactOutcome::Skipped(_)) {
             compaction_trace::trace("compact.skipped", &serde_json::Value::Null);

@@ -1039,3 +1039,56 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
         }
     );
 }
+
+/// Hierarchical rolling summarization (settings `compaction.hierarchical`):
+/// with a small window, each crossing turn folds the oldest tier into a
+/// tier-tagged compaction entry, and once two T1 summaries have accumulated a
+/// further crossing re-summarizes them into a T2 summary-of-summaries. The
+/// session file therefore holds tiered summaries (T1, T1, T2).
+#[test]
+fn print_mode_hierarchical_compaction_promotes_tiers() {
+    let home = isolated_home();
+    write_compaction_settings(
+        home.path(),
+        &serde_json::json!({
+            "compaction": { "enabled": true, "hierarchical": true, "reserveTokens": 1, "keepRecentTokens": 10 }
+        }),
+    );
+    // A small window so each big turn crosses the threshold; the big turns are
+    // large enough that the third crossing is past the T2 ratio with two T1
+    // summaries already accumulated, triggering a T1 -> T2 promotion.
+    let script = serde_json::json!({
+        "contextWindow": 24000,
+        "repeatLastResponse": true,
+        "responses": [
+            {"text": "seed reply"},
+            {"text": "crossing reply one"},
+            {"text": "T1 summary one"},
+            {"text": "crossing reply two"},
+            {"text": "T1 summary two"},
+            {"text": "crossing reply three"},
+            {"text": "T2 summary of summaries"},
+        ]
+    });
+    let seed = "seed turn".to_string();
+    let big = |n: &str| format!("crossing turn {n} {}", "x".repeat(120_000));
+    let (_stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["-p", &seed, &big("one"), &big("two"), &big("three")],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let files = session_files(home.path());
+    assert_eq!(files.len(), 1);
+    let entries = read_entries(&files[0]);
+    let tiers: Vec<u64> = entries
+        .iter()
+        .filter(|entry| entry["type"] == "compaction")
+        .filter_map(|entry| {
+            entry["details"]["hierarchicalTier"].as_u64()
+        })
+        .collect();
+    assert_eq!(tiers.len(), 3, "three tiered compactions: {tiers:?}");
+    assert_eq!(tiers.iter().filter(|tier| **tier == 1).count(), 2, "two T1 summaries: {tiers:?}");
+    assert!(tiers.contains(&2), "a T2 promotion happened: {tiers:?}");
+}
