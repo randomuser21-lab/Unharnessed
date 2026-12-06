@@ -282,10 +282,12 @@ impl AgentTool for ToolDefinitionBridge {
         })
     }
 
-    /// Several `ipython` calls from one assistant message share one REPL
-    /// request and run concurrently inside it.
+    /// `ipython` no longer batches: the parallel array form was removed, so a
+    /// message's calls each run as their own single-cell request (still sharing
+    /// the one persistent kernel). Concurrency is explicit via `background` +
+    /// the `bg` manager, or `await asyncio.gather(...)` inside one cell.
     fn supports_batch(&self) -> bool {
-        self.definition.name == "ipython"
+        false
     }
 
     fn execute_batch(

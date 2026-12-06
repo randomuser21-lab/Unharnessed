@@ -203,6 +203,14 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         environment_section(options, has_ipython),
     ));
 
+    if has_ipython {
+        segments.push(PromptSegment::dynamic_segment(
+            "ipython-background",
+            "detached background cells",
+            ipython_background_section(),
+        ));
+    }
+
     let role = session_role_section(has_ipython);
     if !role.is_empty() {
         segments.push(PromptSegment::dynamic_segment(
@@ -376,6 +384,12 @@ fn acp_section() -> String {
     "# Dynamic Context Compaction (ACP)\n\n
 Addressable messages are annotated with an <acp tokens=\"2.1K\" type=\"tool:bash\">m00175</acp> tag showing the reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo, repeat, or reference these XML tags in your responses. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper.\n\n
 - `compress`: Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call. Use when content is genuinely consumed.\n- `acp_status`: Show context usage and compressible ranges. No args = overview.\n- `search_context`: Search through compressed block summaries by keyword. Use BEFORE decompressing to find the right block.\n- `decompress`: Restores previously compressed content. Use when you need exact details lost in compression. By default restores one tier up. Use full:true for all the way to original messages. Use toFile to write to file instead of inflating context.\n".to_string()
+}
+
+/// Detached background cells: the `background` flag and the `bg` manager.
+fn ipython_background_section() -> String {
+    "# Background cells (ipython `background: true`)\n\nPass `background: true` to run the cell detached in its own kernel; the call returns a `[bg:n]` handle at once, with no inline output. Manage it from the REPL through the `bg` object (all methods are async): `await bg.list()` shows every handle and its state; `await bg.output('bg:n')` returns the output captured so far; `await bg.join('bg:n')` waits for it to finish and returns the result; `await bg.kill('bg:n')` stops it. A finished job also posts an `[ipython-done]` notice. Use this for long or parallel work so the turn is not blocked.\n"
+        .to_string()
 }
 
 fn session_role_section(has_ipython: bool) -> String {

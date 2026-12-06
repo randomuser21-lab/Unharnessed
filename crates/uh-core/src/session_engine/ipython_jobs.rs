@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -219,6 +219,94 @@ pub struct IpythonJobRegistry {
 }
 
 mod registry;
+
+/// Register the `ipython.bg` host request the REPL's `bg` manager calls.
+///
+/// One request type carries every operation in its `op` field so the
+/// model-facing surface stays a single documented token:
+///   - `{"op": "list"}`                       -> `{"jobs": [...]}`
+///   - `{"op": "output", "handle": "bg:n"}`  -> `{"handle", "state", "output", "outputPath"}`
+///   - `{"op": "join",   "handle": "bg:n"}`  -> `{"handle", "state", "summary", "durationMs", "outputPath"}`
+///   - `{"op": "kill",   "handle": "bg:n"}`  -> `{"handle", "killed": true}`
+pub fn register_bg_handlers(jobs: &Arc<IpythonJobRegistry>, handlers: &mut crate::kernel::shared::HostRequestHandlers) {
+    let jobs = Arc::clone(jobs);
+    handlers.register(
+        "ipython.bg",
+        crate::kernel::shared::host_handler(move |payload| {
+            let jobs = Arc::clone(&jobs);
+            async move {
+                let op = payload.data.get("op").and_then(serde_json::Value::as_str).unwrap_or("");
+                let handle = || -> anyhow::Result<String> {
+                    payload
+                        .data
+                        .get("handle")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow::anyhow!("ipython.bg requires a string `handle`"))
+                };
+                match op {
+                    "list" => {
+                        let jobs = jobs
+                            .list()
+                            .into_iter()
+                            .map(|view| {
+                                serde_json::json!({
+                                    "handle": view.handle,
+                                    "state": view.state.as_str(),
+                                    "sourceIndex": view.source_index,
+                                    "durationMs": view.duration_ms,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(serde_json::json!({ "jobs": jobs }))
+                    }
+                    "output" => {
+                        let handle = handle()?;
+                        let state = jobs
+                            .state(&handle)
+                            .ok_or_else(|| anyhow::anyhow!("unknown bg handle {handle:?}"))?;
+                        let path = jobs.output_path(&handle);
+                        let output = path
+                            .as_ref()
+                            .and_then(|path| std::fs::read_to_string(path).ok())
+                            .unwrap_or_default();
+                        Ok(serde_json::json!({
+                            "handle": handle,
+                            "state": state.as_str(),
+                            "output": output,
+                            "outputPath": path.map(|path| path.display().to_string()),
+                        }))
+                    }
+                    "join" => {
+                        let handle = handle()?;
+                        let mut outcomes = jobs
+                            .wait_for(
+                                &[handle.clone()],
+                                None,
+                                Duration::from_millis(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+                            )
+                            .await
+                            .map_err(|error| anyhow::anyhow!(error))?;
+                        let outcome = outcomes.remove(0);
+                        Ok(serde_json::json!({
+                            "handle": handle,
+                            "state": outcome.state.as_str(),
+                            "summary": outcome.summary,
+                            "durationMs": outcome.duration_ms,
+                            "outputPath": outcome.output_path.map(|path| path.display().to_string()),
+                        }))
+                    }
+                    "kill" => {
+                        let handle = handle()?;
+                        jobs.kill(&handle).await;
+                        Ok(serde_json::json!({ "handle": handle, "killed": true }))
+                    }
+                    other => Err(anyhow::anyhow!("unknown ipython.bg op {other:?}")),
+                }
+            }
+        }),
+    );
+}
 
 #[cfg(test)]
 mod tests {

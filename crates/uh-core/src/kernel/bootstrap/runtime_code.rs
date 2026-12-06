@@ -70,6 +70,35 @@ class _UnharnessedMcp:
         return getattr(mcp, name)
 
 mcp = _UnharnessedMcp()
+
+# The `bg` manager: control detached background cells launched with
+# ipython(background=True). Every method is async because each one is a
+# round-trip to the host job registry; the handle is a `[bg:n]` string.
+class _UnharnessedBg:
+    async def _call(self, op, handle=None):
+        try:
+            import rlm as _unharnessed_rlm_module
+        except Exception as _unharnessed_rlm_error:
+            raise RuntimeError(
+                "unharnessed-runtime is not installed in this kernel. "
+                "Remove ~/.unharnessed/kernel-venv so unharnessed can rebuild it, or set "
+                "UNHARNESSED_KERNEL_PYTHON to a kernel environment with unharnessed-runtime installed. "
+                f"Import error: {_unharnessed_rlm_error}"
+            ) from _unharnessed_rlm_error
+        payload = {"op": op}
+        if handle is not None:
+            payload["handle"] = handle
+        return await _unharnessed_rlm_module.host_request("ipython.bg", payload)
+    async def list(self):
+        return await self._call("list")
+    async def output(self, handle):
+        return await self._call("output", handle)
+    async def join(self, handle):
+        return await self._call("join", handle)
+    async def kill(self, handle):
+        return await self._call("kill", handle)
+
+bg = _UnharnessedBg()
 "#;
 
 /// The code the session injects right after kernel start/restore: binds the
