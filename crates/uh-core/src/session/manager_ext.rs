@@ -179,12 +179,7 @@ impl SessionManager {
         let start = from_id
             .filter(|id| !id.is_empty())
             .or_else(|| self.get_leaf_id().filter(|id| !id.is_empty()))
-            .or_else(|| {
-                self.retained_entries()
-                    .iter()
-                    .rev()
-                    .find_map(FileEntry::id)
-            });
+            .or_else(|| self.retained_entries().iter().rev().find_map(FileEntry::id));
         let bound = self.retained_entries().len();
         let mut path = Vec::new();
         let mut visited = HashSet::new();

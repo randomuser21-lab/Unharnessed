@@ -11,7 +11,8 @@ fn corrupt_session_is_quarantined_before_truncation() {
     let sessions = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     let file = sessions.join("session-corrupt.jsonl");
-    let transcription = "{\"type\":\"user\",\"message\":\"hello\"}\n{\"type\":\"assistant\",\"message\":\"hi\"}\n";
+    let transcription =
+        "{\"type\":\"user\",\"message\":\"hello\"}\n{\"type\":\"assistant\",\"message\":\"hi\"}\n";
     std::fs::write(&file, transcription).unwrap();
 
     let manager = SessionManager::open(Path::new("/tmp"), &sessions, &file);

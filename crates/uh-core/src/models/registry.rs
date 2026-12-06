@@ -167,11 +167,9 @@ impl ModelRegistry {
         // (it used to be parsed twice per load).
         let config = super::custom::parse_models_config(&content);
         let mut result = match &config {
-            Ok(config) => load_custom_models_from_config(
-                config,
-                &|_provider| false,
-                &|_provider| None,
-            ),
+            Ok(config) => {
+                load_custom_models_from_config(config, &|_provider| false, &|_provider| None)
+            }
             Err(error) => CustomModelsResult {
                 error: Some(error.clone()),
                 ..Default::default()
@@ -240,7 +238,6 @@ impl ModelRegistry {
             }
         }
     }
-
 
     /// Reload local state and re-resolve the available models.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {

@@ -64,10 +64,9 @@ impl PluginsCatalogCache {
     /// A warm list reads this and skips the refresh await entirely.
     fn refresh_due(&self) -> bool {
         let now = super::now_ms();
-        self.last_attempt
-            .lock()
-            .unwrap()
-            .is_none_or(|at| now.saturating_sub(at) >= crate::mcp::catalog::CATALOG_REFRESH_INTERVAL_MS)
+        self.last_attempt.lock().unwrap().is_none_or(|at| {
+            now.saturating_sub(at) >= crate::mcp::catalog::CATALOG_REFRESH_INTERVAL_MS
+        })
     }
 
     /// Record that this process just drove a refresh, arming the next

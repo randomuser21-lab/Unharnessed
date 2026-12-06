@@ -1065,8 +1065,7 @@ fn apply_attributions(entries: &mut [FileEntry], metadata: &[String]) {
         .filter_map(|(position, entry)| entry.id().map(|id| (id.to_owned(), position)))
         .collect();
     for row in metadata {
-        let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row)
-        else {
+        let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row) else {
             continue;
         };
         if let Some(&position) = index.get(&payload.target_id) {

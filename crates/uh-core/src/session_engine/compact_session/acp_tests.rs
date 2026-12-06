@@ -1,4 +1,3 @@
-
 #[cfg(test)]
 mod tests {
     use crate::session_engine::compact_session::acp::*;
@@ -99,9 +98,11 @@ mod tests {
             acp_tag(175, 2100, "tool:bash"),
             "<acp tokens=\"2100\" type=\"tool:bash\">m00175</acp>"
         );
-        assert_eq!(acp_tag(1, 0, "user"), "<acp tokens=\"0\" type=\"user\">m00001</acp>");
+        assert_eq!(
+            acp_tag(1, 0, "user"),
+            "<acp tokens=\"0\" type=\"user\">m00001</acp>"
+        );
     }
-
 
     // ---- acp_search / acp_decompress (failure list) ----
     // search: a stored block is found by keyword; limit caps the hits; an empty
@@ -121,7 +122,9 @@ mod tests {
     fn search_finds_a_stored_block_by_keyword() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rt = test_runtime(&tmp);
-        rt.store.compress("b1", "the quick brown fox jumped").unwrap();
+        rt.store
+            .compress("b1", "the quick brown fox jumped")
+            .unwrap();
         rt.store.compress("b2", "a lazy dog slept").unwrap();
         let out = acp_search(&rt, "brown", None);
         assert!(out.contains("b1"), "{out}");
@@ -161,7 +164,9 @@ mod tests {
         rt.store.compress("b5", "file body here").unwrap();
         let target = tmp.path().join("restored.txt");
         let target_str = target.to_str().unwrap();
-        let out = acp_decompress(&rt, "b5", Some(target_str), true).await.unwrap();
+        let out = acp_decompress(&rt, "b5", Some(target_str), true)
+            .await
+            .unwrap();
         assert!(out.contains("written to"), "{out}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "file body here");
     }

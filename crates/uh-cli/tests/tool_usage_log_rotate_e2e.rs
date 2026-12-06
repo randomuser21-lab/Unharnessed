@@ -83,7 +83,10 @@ fn tool_usage_log_is_left_alone_under_the_cap() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "ok\n");
 
-    assert!(!agent_dir.join(ROTATED).exists(), "no rotation under the cap");
+    assert!(
+        !agent_dir.join(ROTATED).exists(),
+        "no rotation under the cap"
+    );
     assert_eq!(
         std::fs::read(&log).unwrap(),
         b"prior line\n",

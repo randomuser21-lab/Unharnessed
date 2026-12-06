@@ -81,11 +81,10 @@ pub fn process_file_arguments(
                 // pulled whole into RAM (the old `std::fs::read` OOMed).
                 // Read at most `DEFAULT_MAX_BYTES` and note the truncation,
                 // keeping this expansion O(cap) instead of O(file size).
-                let file = std::fs::File::open(&absolute_path).map_err(|error| {
-                    FileProcessingError {
+                let file =
+                    std::fs::File::open(&absolute_path).map_err(|error| FileProcessingError {
                         message: format!("Error: Could not read file {resolved}: {error}"),
-                    }
-                })?;
+                    })?;
                 let mut bytes = Vec::new();
                 file.take(DEFAULT_MAX_BYTES as u64)
                     .read_to_end(&mut bytes)

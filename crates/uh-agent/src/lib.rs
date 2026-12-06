@@ -32,8 +32,8 @@
 pub mod abort;
 pub mod agent;
 pub mod agent_loop;
-mod bounded;
 pub mod ai_convert;
+mod bounded;
 pub mod scripted;
 pub mod stream;
 pub mod types;

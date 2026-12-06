@@ -42,10 +42,7 @@ pub(crate) fn block_send<T>(tx: &mpsc::Sender<T>, value: T) {
         Ok(()) => {}
         Err(TrySendError::Closed(_)) => {}
         Err(TrySendError::Full(value)) => match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor()
-                    == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {
                     let _ = handle.block_on(tx.send(value));
                 });

@@ -41,9 +41,7 @@ fn compress_parameters() -> serde_json::Value {
 /// means a definition was bridged without a runtime — a wiring bug.
 fn unreachable_executor() -> ExecuteFn {
     Arc::new(|_id, _params, _signal, _on_update| {
-        Box::pin(async move {
-            anyhow::bail!("acp tool executed without an AcpRuntime bridge")
-        })
+        Box::pin(async move { anyhow::bail!("acp tool executed without an AcpRuntime bridge") })
     })
 }
 
@@ -147,13 +145,19 @@ mod tests {
         assert_eq!(defs[2].name, "search_context");
         assert_eq!(defs[3].name, "decompress");
         assert!(defs[0].description.contains("ONE plain string"));
-        assert_eq!(defs[0].parameters["properties"]["content"]["type"], "string");
+        assert_eq!(
+            defs[0].parameters["properties"]["content"]["type"],
+            "string"
+        );
         assert_eq!(defs[1].parameters["type"], "object");
         // search_context requires a query; limit is optional.
         assert_eq!(defs[2].parameters["required"][0], "query");
         assert_eq!(defs[2].parameters["properties"]["query"]["type"], "string");
         // decompress requires a blockId; toFile/full are optional.
         assert_eq!(defs[3].parameters["required"][0], "blockId");
-        assert_eq!(defs[3].parameters["properties"]["blockId"]["type"], "string");
+        assert_eq!(
+            defs[3].parameters["properties"]["blockId"]["type"],
+            "string"
+        );
     }
 }

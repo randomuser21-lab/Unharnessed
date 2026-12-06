@@ -15,8 +15,9 @@ use crate::registry::{register_api_provider, unregister_api_providers, Provider}
 use crate::types::{
     done_reason, error_reason, zero_model_cost, AssistantContent, AssistantMessage,
     AssistantMessageEvent, Context, ErrorStopReason, Message, MessageExt, Model, ModelCost,
-    ModelInput, PartialAssistantMessage, SimpleStreamOptions, StopReason, StreamOptions, TextContent,
-    ThinkingContent, ToolCall, ToolResultMessage, Usage, UsageCost, UserMessageContent,
+    ModelInput, PartialAssistantMessage, SimpleStreamOptions, StopReason, StreamOptions,
+    TextContent, ThinkingContent, ToolCall, ToolResultMessage, Usage, UsageCost,
+    UserMessageContent,
 };
 use crate::utils_inner::diagnostics::now_ms;
 use rand::Rng;

@@ -234,7 +234,10 @@ impl SessionManager {
         let revision = self.file_entries.len() as u64;
         if let Some((cached_revision, cached_leaf, branch)) = self.branch_cache.get() {
             if *cached_revision == revision && cached_leaf.as_deref() == leaf_id {
-                return branch.iter().map(|&index| &self.file_entries[index]).collect();
+                return branch
+                    .iter()
+                    .map(|&index| &self.file_entries[index])
+                    .collect();
             }
         }
         let mut branch = Vec::new();
@@ -267,10 +270,15 @@ impl SessionManager {
         }
         branch.reverse();
         let branch: std::sync::Arc<[usize]> = branch.into();
-        let _ = self
-            .branch_cache
-            .set((revision, leaf_id.map(str::to_string), std::sync::Arc::clone(&branch)));
-        branch.iter().map(|&index| &self.file_entries[index]).collect()
+        let _ = self.branch_cache.set((
+            revision,
+            leaf_id.map(str::to_string),
+            std::sync::Arc::clone(&branch),
+        ));
+        branch
+            .iter()
+            .map(|&index| &self.file_entries[index])
+            .collect()
     }
 
     #[must_use]

@@ -10,7 +10,7 @@
 
 use std::io::IsTerminal as _;
 use std::io::Read as _;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 /// Env override for the no-input window of a non-interactive stdin read,

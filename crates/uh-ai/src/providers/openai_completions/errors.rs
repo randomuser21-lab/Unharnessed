@@ -85,7 +85,6 @@ fn js_truthy(value: &Value) -> bool {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +169,4 @@ mod tests {
             Some("req_1")
         );
     }
-
 }
