@@ -5,7 +5,7 @@
 <p align="center">
   <a href="#architecture"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.98-86defc?style=for-the-badge&labelColor=1a1a1b&logo=rust&logoColor=white"></a>
   <a href="#architecture"><img alt="Python" src="https://img.shields.io/badge/Python-3.11+-86defc?style=for-the-badge&labelColor=1a1a1b&logo=python&logoColor=white"></a>
-  <a href="#providers-and-failover"><img alt="Providers" src="https://img.shields.io/badge/Providers-30+-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
+  <a href="#providers-and-failover"><img alt="Providers" src="https://img.shields.io/badge/Providers-OpenAI--compatible-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-86defc?style=for-the-badge&labelColor=1a1a1b"></a>
 </p>
 
@@ -35,7 +35,7 @@ Unharnessed is a coding agent harness built on one idea: **the model gets exactl
 
 The harness around it (Rust) does the rest of the job: the agent loop, compaction, goals, provider retry and failover, sessions. It ships as a terminal app, a headless CLI and an [ACP](https://agentclientprotocol.com) agent. This fork is terminal-only: it has no IDE extension and no webview.
 
-Run a one-shot prompt with `unharnessed -p "mon prompt"` (globally installed binary), or from this checkout with `cargo unharnessed -p "mon prompt"` (Cargo alias for the local debug binary).
+Run a one-shot prompt with `unharnessed -p "your prompt"` (globally installed binary), or from this checkout with `cargo unharnessed -p "your prompt"` (Cargo alias for the local debug binary).
 
 Every tool execution is appended as one JSON line to `tool-usage.jsonl` in the agent directory (with arguments, duration, `ok`, error and a short output excerpt) so tool regressions can be inspected later.
 
@@ -435,7 +435,7 @@ unharnessed prompt                                # the assembled system prompt
 |---|---|
 | [`crates/uh-types`](crates/uh-types) | the only shared vocabulary: messages, session entries, goal state |
 | [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
-| [`crates/uh-ai`](crates/uh-ai) | provider clients (Anthropic, OpenAI Completions/Responses, Google, Bedrock, Mistral, Azure, ...), usage, overflow detection, a faux provider for tests |
+| [`crates/uh-ai`](crates/uh-ai) | the OpenAI-compatible (`openai-completions`) streaming client, model lookup/resolution, usage, overflow detection, a faux provider for tests |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |
 | [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, goals, autonomous mode, retry/failover, wakes, sessions, skills, MCP, system prompt |
 | [`crates/uh-daemon`](crates/uh-daemon) | the ACP transport and the session leases (no daemon, despite the name) |
@@ -468,22 +468,23 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Rust 1.98.1 (pinned in `rust-toolchain.toml`) and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-cargo build --release -p uh-cli --bin unharnessed
-./target/release/unharnessed --unharnessed-bootstrap     # build the kernel venv
+scripts/fast-cargo.sh release-full                       # the shipping binary (sccache + mold, full release profile)
+./target/release/unharnessed --unharnessed-bootstrap   # build the kernel venv
 ```
 
-The `release` profile is the shipping one: full LTO, a single codegen unit and `opt-level = 3`, with `debug = false` and `strip = "symbols"`. The binary is about 24 MiB, stripped, with no DWARF or symbol table. The default `dev`/`test` profiles are kept fast for iteration (`cargo check -p <crate>`, `cargo test -p <crate> --lib`); build release only for the shippable binary or a performance measurement.
+The `release` profile is the shipping one: full LTO, a single codegen unit, `opt-level = 3` and **zero debug data** (`debug = false`, `strip = "symbols"`). The binary is about 24 MiB, stripped, with no DWARF or symbol table. Iterate on the default `dev`/`test` profiles, kept fast (`scripts/fast-cargo.sh {check|test|build-dev}`, `cargo check -p <crate>`, `cargo test -p <crate> --lib`); `scripts/fast-cargo.sh release-full` is the only build to distribute. (`scripts/cargo-mw.sh` refuses `--release`/`--profile release*`/`--profile dist` during agent work; `UH_ALLOW_RELEASE=1` is the explicit override.)
 
 Credentials live in `~/.unharnessed/models.json` (per provider) or in the providers' usual environment variables. Settings live in `~/.unharnessed/settings.json` and `<project>/.unharnessed/settings.json`.
 
 ## Development
 
-- `make check`: fmt, clippy (`-D warnings`), the tests and the release build. CI runs the same gates plus `cargo deny`.
+- `make check`: fmt, clippy (`-D warnings`) and the tests (it no longer builds the release). `make check-release` adds the release build for the pre-merge gate; CI runs the same gates plus `cargo deny`.
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
+- `benchmarks/run.py benchmarks/suite.json`: benchmark a real binary against the fixed suite (`--binary target/release/unharnessed`, `--suite benchmarks/suite.json`, `--repeats`, `--jobs`, `--offline`); writes per-version `runs.jsonl`/`summary.json`/`meta.json` under `benchmarks/results/`, standard library only, nothing installed or uploaded.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
 - `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
 - `scripts/unharnessed-ledger-e2e.py <dir>`: the ledger skill on the real binary — durable notes, validation errors and the entry cap, verbatim splicing into the compaction summary, then survival across `/compact` and `--resume` in a new process.
 - `scripts/unharnessed-ledger-real-e2e.py <dir>`: the same path against the **real configured model** (global `~/.unharnessed` model/provider, no faux provider): the model writes the notes, the real summarizer receives the ledger as guidance and the notes come back verbatim, then `--resume` in a new process. The global model config is copied into an isolated agent dir with a narrow `keepRecentTokens` so a short session can be summarised.
-- `scripts/unharnessed-terminal-path-e2e.py <dir>`: the path `mx` uses — a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
+- `scripts/unharnessed-terminal-path-e2e.py <dir>`: a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.
