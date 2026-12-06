@@ -374,7 +374,6 @@ fn write_compaction_settings(home: &std::path::Path, settings: &serde_json::Valu
     std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
 
-<<<<<<< HEAD
 /// The token/line pruning variant (`compaction.tokenPrune`): a pure,
 /// LLM-free text transform that collapses low-information content in the
 /// OLD messages before each request while the most recent
@@ -450,8 +449,6 @@ fn print_mode_token_prune_reduces_peak_total_tokens() {
     );
 }
 
-=======
->>>>>>> cleanup/static-dynamic
 /// The TS overflow error shape as a faux response entry (the `content`
 /// form carries the stop reason and error message through the print
 /// harness's script parser; `delayMs` paces the retried turn's timestamp
@@ -1118,7 +1115,174 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     );
 }
 
-/// Hierarchical rolling summarization (always on):
+/// The F2=0 regression (the settled boundary's threshold-stop continue): a
+/// tool turn that crossed the threshold stops the loop with its tool results
+/// unanswered, and the boundary's threshold compaction SKIPS as too short
+/// (`keepRecentTokens` beyond the whole session: the cut is empty, so there is
+/// nothing to summarize). The stop was the boundary's own, so the run must
+/// still re-issue the turn and answer the tool results — the skip is benign
+/// and never a reason to end on the unanswered tool call. Only
+/// `MAX_SETTLED_BOUNDARY_CONTINUES` bounds the loop.
+///
+/// The pre-fix run printed nothing and exited 1 on the skipped-compaction row
+/// alone (the last live message was the tool result, so the terminal selection
+/// found no primary answer).
+#[test]
+fn print_mode_threshold_stop_continues_after_a_too_short_skip() {
+    let home = isolated_home();
+    write_compaction_settings(
+        home.path(),
+        &serde_json::json!({
+            "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 100_000 }
+        }),
+    );
+    // One tool call, then the answer. The faux provider estimates usage from
+    // the serialized context (chars/4), so the ~60k-char prompt puts the tool
+    // turn over the 15_808-token threshold (24k window - 16_384 output budget
+    // - 4_096 headroom floor) and the stop fires with a tool result pending.
+    let script = serde_json::json!({
+        "contextWindow": 24000,
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "nonexistent_probe_tool", "arguments": {} } ] },
+            { "text": "the final answer after the continue" },
+        ]
+    });
+    let prompt = format!(
+        "call the probe tool once then answer {}",
+        "x".repeat(60_000)
+    );
+    let (stdout, stderr, code) =
+        run_in_home(home.path(), &["--mode", "json", "-p", &prompt], &script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // The threshold arm ran at the settled tool turn and skipped as too short.
+    let start_at = events
+        .iter()
+        .position(|event| event["type"] == "compaction_start" && event["reason"] == "threshold")
+        .expect("the threshold compaction_start event");
+    let skipped_at = events
+        .iter()
+        .position(|event| {
+            event["type"] == "compaction_end"
+                && event["reason"] == "threshold"
+                && event["errorMessage"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Session is too short to compact"))
+        })
+        .expect("the skipped threshold compaction_end event");
+    assert!(start_at < skipped_at);
+    // The skipped compaction did not block the continue: a second run re-
+    // issued on the stopped context and the tool results got their answer.
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "turn_start")
+            .count(),
+        2,
+        "the owed continue ran a second turn"
+    );
+    let answers: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["message"]["stopReason"] == "stop"
+        })
+        .collect();
+    assert_eq!(answers.len(), 1, "one settled final answer");
+    assert_eq!(
+        answers[0]["message"]["content"][0]["text"],
+        "the final answer after the continue"
+    );
+    // Exactly one continue ran, and it settled: the answer's own boundary
+    // re-ran the threshold arm (the skip leaves the context due, so its
+    // disclosure pair trails the last `agent_end`) but the answered turn
+    // ended the loop — no further run.
+    let answer_at = events
+        .iter()
+        .rposition(|event| {
+            event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["message"]["stopReason"] == "stop"
+        })
+        .expect("the final answer");
+    assert!(
+        events[..answer_at]
+            .iter()
+            .filter(|event| event["type"] == "turn_start")
+            .count()
+            <= 2,
+        "the boundary issued at most one continue"
+    );
+    assert_eq!(
+        events[answer_at..]
+            .iter()
+            .filter(|event| event["type"] == "turn_start")
+            .count(),
+        0,
+        "nothing ran after the answered turn settled"
+    );
+    // The skip stays a durable disclosure, not a failure: the row rides the
+    // session, and the run exits 0 with the answer.
+    let entries = read_entries(&session_files(home.path())[0]);
+    let rows = entries
+        .iter()
+        .filter(|entry| entry["customType"] == "compaction_outcome")
+        .collect::<Vec<_>>();
+    assert!(!rows.is_empty(), "the skip is disclosed durably");
+    assert!(
+        rows.iter()
+            .all(|row| row["details"]["outcome"] == "skipped"),
+        "a benign skip is never recorded as a failure: {rows:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["type"] == "message" && entry["message"]["role"] == "toolResult"),
+        "the tool result is part of the answered context"
+    );
+}
+
+/// The same shape in text mode: the skipped threshold compaction surfaces on
+/// stderr and the run still prints the final answer with exit 0 (pre-fix this
+/// printed nothing and exited 1 on the skipped row).
+#[test]
+fn print_mode_text_prints_the_answer_after_a_too_short_skip() {
+    let home = isolated_home();
+    write_compaction_settings(
+        home.path(),
+        &serde_json::json!({
+            "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 100_000 }
+        }),
+    );
+    let script = serde_json::json!({
+        "contextWindow": 24000,
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "nonexistent_probe_tool", "arguments": {} } ] },
+            { "text": "the final answer after the continue" },
+        ]
+    });
+    let prompt = format!(
+        "call the probe tool once then answer {}",
+        "x".repeat(60_000)
+    );
+    let (stdout, stderr, code) = run_in_home(home.path(), &["-p", &prompt], &script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout, "the final answer after the continue\n",
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Auto-compaction skipped: Session is too short to compact"),
+        "the skip is disclosed on stderr: {stderr}"
+    );
+}
+
+/// Hierarchical rolling summarization (settings `compaction.hierarchical`):
 /// with a small window, each crossing turn folds the oldest tier into a
 /// tier-tagged compaction entry, and once two T1 summaries have accumulated a
 /// further crossing re-summarizes them into a T2 summary-of-summaries. The
