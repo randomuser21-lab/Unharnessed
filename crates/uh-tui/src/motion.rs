@@ -1,8 +1,6 @@
 //! What moves: every animation is a function of the clock, so a frame at a
 //! given time is always the same frame.
 
-use crate::theme::{Rgb, ACCENT, WHITE};
-
 /// The soft curve (`--uh-soft`): fast, then settling.
 #[must_use]
 fn soft(p: f64) -> f64 {
@@ -34,61 +32,8 @@ pub(crate) fn breathe(now: f64) -> f32 {
     (0.5 - 0.5 * (now * std::f64::consts::TAU / 2.2).cos()) as f32
 }
 
-/// The light that crosses a live word every 1.4 s (`uh-shine`): how bright
-/// letter `at` of `of` is, 0 to 1.
-#[must_use]
-pub(crate) fn shine(now: f64, at: usize, of: usize) -> f32 {
-    let p = now.rem_euclid(1.4) / 1.4;
-    // It rests a moment at each end.
-    let p = ((p - 0.08) / 0.77).clamp(0.0, 1.0);
-    let p = p * p * (3.0 - 2.0 * p);
-    let centre = -0.35 + 1.7 * p;
-    let x = (at as f64 + 0.5) / of.max(1) as f64;
-    (1.0 - (x - centre).abs() / 0.35).max(0.0) as f32
-}
-
-/// A light running through a text, letter after letter (`uh-letter-light-back`):
-/// letter `at`'s colour `since` seconds after it started. From its own
-/// colour it flashes white, turns cyan, and comes back.
-#[must_use]
-pub(crate) fn lit(base: Rgb, since: f64, at: usize) -> Rgb {
-    let p = (since - 0.022 * at as f64) / 0.9;
-    if !(0.0..1.0).contains(&p) {
-        return base;
-    }
-    let between =
-        |from: Rgb, to: Rgb, lo: f64, hi: f64| from.mix(to, ((p - lo) / (hi - lo)) as f32);
-    if p < 0.3 {
-        between(base, WHITE, 0.0, 0.3)
-    } else if p < 0.6 {
-        between(WHITE, ACCENT, 0.3, 0.6)
-    } else {
-        between(ACCENT, base, 0.6, 1.0)
-    }
-}
-
-/// How long a line that lands takes to be in: its letters come in one
-/// after another, blue, then turn to their own colour (`landing`).
+/// How long the slider takes to settle after it moves.
 pub(crate) const LANDS: f64 = 1.6;
-/// The longest its letters take to start, first to last, and the least
-/// time between two; how long one takes to turn from the blue.
-const LAND_SPREAD: f64 = 0.6;
-const LAND_STEP: f64 = 0.03;
-const LAND_COOL: f64 = 0.75;
-
-/// A line landing (the kernel back, a compaction over, a level chosen):
-/// letter `at` of `of`, `since` seconds after the first started. Answers
-/// how far in it is, and how much of the blue it still has, each 0 to 1.
-#[must_use]
-pub(crate) fn landing(since: f64, at: usize, of: usize) -> (f32, f32) {
-    let step = (LAND_SPREAD / of.max(1) as f64).min(LAND_STEP);
-    let since = since - step * at as f64;
-    let inn = (since / WAVE_FADE).clamp(0.0, 1.0);
-    let cooled = ((since - WAVE_FADE * 0.6) / LAND_COOL).clamp(0.0, 1.0);
-    let blue = 1.0 - cooled * cooled * (3.0 - 2.0 * cooled);
-    (inn as f32, blue as f32)
-}
-
 /// How long a streamed word takes to come in once the front reaches it.
 pub(crate) const WAVE_FADE: f64 = 0.26;
 /// The reasoning's words are grey: from the page to them is half the way to

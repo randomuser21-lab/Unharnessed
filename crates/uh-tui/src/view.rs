@@ -35,12 +35,12 @@ use crate::markdown;
 use crate::markdown::Pages;
 use crate::mention::{mentions, name_of, Paths, Word};
 use crate::message::{Attached, Message};
-use crate::motion::{breathe, landing, lit, progress, shine, spinner, FADE_IN, FOLD};
+use crate::motion::{breathe, progress, spinner, FADE_IN, FOLD};
 use crate::past::Past;
 use crate::pick::{self, Entry, Pick};
 use crate::slash::{self, Slash};
 use crate::text::{fit, glyphs, one_line, width, wrap, wrap_hard, Glyph, Ink};
-use crate::theme::{sunk, Rgb, ACCENT, BG, INK, MUTED, PYTHON_BLUE, RAISED, RAISED_2};
+use crate::theme::{sunk, Rgb, ACCENT, BG, INK, PYTHON_BLUE, RAISED, RAISED_2};
 
 /// The page's margin, left and right.
 pub(crate) const MARGIN: u16 = 2;
@@ -1459,16 +1459,6 @@ fn took(seconds: f64) -> String {
     }
 }
 
-/// A live word: muted, a light crossing it.
-fn shining(word: &str, now: f64) -> Vec<Glyph> {
-    let letters = word.chars().count();
-    let mut out = glyphs(word, Ink::muted(), 0);
-    for (at, glyph) in out.iter_mut().enumerate() {
-        glyph.ink.alpha = MUTED + (1.0 - MUTED) * shine(now, at, letters);
-    }
-    out
-}
-
 /// Glyph lists end to end.
 fn joined(parts: impl IntoIterator<Item = Vec<Glyph>>) -> Vec<Glyph> {
     parts.into_iter().flatten().collect()
@@ -1823,7 +1813,7 @@ fn turn_lines(
     section(rest);
     if running && !busy(turn, now) {
         let dot = glyphs("●", Ink::accent().alpha(0.35 + 0.65 * breathe(now)), 0);
-        section(vec![Line::of(joined([lead(dot), shining("Working", now)]))]);
+        section(vec![Line::of(joined([lead(dot), glyphs("Working", Ink::muted(), 0)]))]);
     }
     match &turn.state {
         TurnState::Cancelled => section(vec![Line::of(glyphs("Stopped", Ink::faint(), 0))]),
@@ -1990,9 +1980,7 @@ fn item_lines(
         }
         Kind::Compaction { .. } => compaction(item, Fold::Item(index, at), ui, width, now),
         Kind::Kernel { restored: true } => {
-            // It streams in blue, as the answer streams in, then settles in the ink.
-            let mut words = glyphs("Python kernel restored", Ink::text(), 0);
-            landed(&mut words, now - item.at);
+            let words = glyphs("Python kernel restored", Ink::text(), 0);
             wrap(words, width).into_iter().map(Line::of).collect()
         }
         Kind::Kernel { restored: false } => {
@@ -2042,7 +2030,7 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
     };
     let Some(ended) = ended else {
         let words = joined([spinning(now), glyphs(" ", Ink::faint(), 0)]);
-        let words = joined([words, shining("Compacting the conversation", now)]);
+        let words = joined([words, glyphs("Compacting the conversation", Ink::muted(), 0)]);
         let line = Line::of(centred(words, 0.0)).faded(progress(now, item.at, FADE_IN));
         return vec![line];
     };
@@ -2057,7 +2045,6 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
         Ink::faint(),
         0,
     ));
-    landed(&mut words, now - ended);
     let opens = summary.is_some();
     let words = lifted(words, opens && ui.hover == Some(fold));
     let line = Line::of(centred(words, progress(now, *ended, SEAMS)));
@@ -2086,18 +2073,6 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
     out
 }
 
-/// `glyphs` landing, `since` seconds after they started to: each comes in
-/// blue, a little after the one before it, then turns to its own colour.
-pub(crate) fn landed(glyphs: &mut [Glyph], since: f64) {
-    let of = glyphs.len();
-    for (at, glyph) in glyphs.iter_mut().enumerate() {
-        let (inn, blue) = landing(since, at, of);
-        let own = glyph.ink;
-        glyph.ink.rgb = own.rgb.mix(ACCENT, blue);
-        glyph.ink.alpha = (own.alpha + (1.0 - own.alpha) * blue) * inn;
-    }
-}
-
 /// The model's reasoning. While it thinks, its words stream in a window
 /// that grows to a few rows, then keeps the newest in view under a fade;
 /// once it is over it folds into "Thought for 6s", which a click opens whole.
@@ -2117,7 +2092,7 @@ fn thought(
         let seconds = started.map_or(0.0, |started| now - started);
         joined([
             lead(spinning(now)),
-            shining("Thinking", now),
+            glyphs("Thinking", Ink::muted(), 0),
             glyphs(
                 &if seconds < 1.0 {
                     String::new()
@@ -2203,7 +2178,7 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
     let cell = (title == "Python cell").then(|| summary(input));
     let shell = cell.as_ref().is_some_and(|cell| cell.shell);
     let start = if live {
-        joined([lead(spinning(now)), shining("Running", now)])
+        joined([lead(spinning(now)), glyphs("Running", Ink::muted(), 0)])
     } else {
         let verb = if failed {
             glyphs("Failed", Ink::danger(), 0)
@@ -2644,13 +2619,7 @@ fn command_lines(
     right.extend(time);
     right.extend(end);
     let room = inner.saturating_sub(2 + width(&right));
-    let mut text = fit(glyphs(&command.line, Ink::of(INK, 0.86), 0), room);
-    // It ended well: a light runs through it.
-    if let (Phase::Ok, Some(ended)) = (command.phase, command.ended) {
-        for (at, glyph) in text.iter_mut().enumerate() {
-            glyph.ink.rgb = lit(INK, now - ended, at);
-        }
-    }
+    let text = fit(glyphs(&command.line, Ink::of(INK, 0.86), 0), room);
     let gap = room.saturating_sub(width(&text));
     let from = 2 + width(&text) + gap;
     let mut spots: Vec<(usize, usize, Spot)> = (chips.into_iter())
@@ -2713,12 +2682,7 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
     let left = inner.saturating_sub(2 + width(&name));
     let kind = fit(glyphs(&variable.kind, Ink::faint(), 0), half.max(left));
     let room = inner.saturating_sub(width(&kind) + 2);
-    let mut name = fit(name, room);
-    if let Some(since) = variable.lit {
-        for (at, glyph) in name.iter_mut().enumerate() {
-            glyph.ink.rgb = lit(INK, now - since, at);
-        }
-    }
+    let name = fit(name, room);
     let gap = inner.saturating_sub(width(&name) + width(&kind));
     let row = joined([name, glyphs(&" ".repeat(gap), Ink::faint(), 0), kind]);
     let head = Line::of(lifted(row, ui.hover == Some(fold)))
