@@ -401,6 +401,9 @@ pub(crate) struct Inner {
     /// races startup can await the child becoming visible instead of polling.
     child_visible: Notify,
     busy_notify: Notify,
+    /// Set once the single busy-cell watchdog task has been spawned; every
+    /// later `arm_busy_cell_watchdog` call is a no-op (one task per manager).
+    busy_watchdog_armed: AtomicBool,
     /// Serializes `execute()` calls — the runtime runs one request at a time.
     execution_queue: tokio::sync::Mutex<()>,
     start_memo: Mutex<Option<Arc<MemoSlot>>>,
@@ -529,6 +532,7 @@ impl ReplKernelManager {
             child: Mutex::new(None),
             child_visible: Notify::new(),
             busy_notify: Notify::new(),
+            busy_watchdog_armed: AtomicBool::new(false),
             execution_queue: tokio::sync::Mutex::new(()),
             start_memo: Mutex::new(None),
             shutdown_memo: Mutex::new(None),
