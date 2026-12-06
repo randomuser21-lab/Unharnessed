@@ -714,7 +714,7 @@ await _uh_main()
 "
     );
 
-    let result = run_ipython(options, &wrapper, signal, on_update).await?;
+    let mut result = run_ipython(options, &wrapper, signal, on_update).await?;
     let prefix = format!("{token} ");
     let mut outcomes: HashMap<usize, (String, String, u64)> = HashMap::new();
     // Raw fd writes (os.write, C extensions, inherited subprocess handles)
@@ -750,6 +750,9 @@ await _uh_main()
         let duration_ms = value.get("ms").and_then(Value::as_u64).unwrap_or(0);
         outcomes.insert(index as usize, (status, body, duration_ms));
     }
+    // The whole batch stdout has been split into per-cell bodies above;
+    // release it now so it is not held alongside the assembled text.
+    drop(std::mem::take(&mut result.stdout));
     if !result.stderr.is_empty() {
         unattributed.push_str(&result.stderr);
         if !result.stderr.ends_with('\n') {
@@ -765,73 +768,66 @@ await _uh_main()
 
     let total_sources = unique_cells.len() + duplicates.len();
     let mut duplicate_of: HashMap<usize, usize> = duplicates.into_iter().collect();
-    let mut prefix_text = wait_for_prefix(&waited);
+    let prefix_text = wait_for_prefix(&waited);
 
-    let mut blocks: Vec<ToolContentBlock> = Vec::new();
     let mut cells_details = Vec::new();
     let mut any_error = false;
     // The Python wrapper enumerates unique cells only, so `outcomes` is keyed
     // 0..unique_cells.len(); duplicates must not consume an index.
     let mut unique_index = 0usize;
+    // Assemble the final text in one buffer: each piece (the wait prefix, one
+    // block per cell, the unattributed tail) is appended once and separated by
+    // a blank line. This avoids keeping a `blocks` Vec plus a joined `body_text`
+    // alive at the same time as the per-cell bodies and the final string.
+    let mut text = prefix_text;
     for index in 0..total_sources {
         let source_index = index + 1;
-        if let Some(first) = duplicate_of.remove(&source_index) {
+        let block = if let Some(first) = duplicate_of.remove(&source_index) {
             cells_details.push(json!({
                 "sourceIndex": source_index,
                 "status": "skipped",
                 "duplicateOf": first,
             }));
-            blocks.push(ToolContentBlock::text(format!(
+            format!(
                 "[{source_index}] status=skipped (doublon de [{first}], ignoré — effets de bord non rejoués)"
-            )));
-            continue;
-        }
-        let (status, body, duration_ms) = outcomes.remove(&unique_index).unwrap_or_else(|| {
-            (
-                "error".to_string(),
-                "cell produced no result".to_string(),
-                0,
             )
-        });
-        any_error |= status == "error";
-        let fence = fence_for(&body);
-        let block = if body.is_empty() {
-            format!("[{source_index}] status={status}")
         } else {
-            format!("[{source_index}] status={status}\n{fence}\n{body}\n{fence}")
+            let (status, body, duration_ms) = outcomes.remove(&unique_index).unwrap_or_else(|| {
+                (
+                    "error".to_string(),
+                    "cell produced no result".to_string(),
+                    0,
+                )
+            });
+            any_error |= status == "error";
+            let fence = fence_for(&body);
+            let block = if body.is_empty() {
+                format!("[{source_index}] status={status}")
+            } else {
+                format!("[{source_index}] status={status}\n{fence}\n{body}\n{fence}")
+            };
+            cells_details.push(json!({
+                "sourceIndex": source_index,
+                "executionIndex": unique_index,
+                "status": status,
+                "durationMs": duration_ms,
+            }));
+            unique_index += 1;
+            block
         };
-        blocks.push(ToolContentBlock::text(block));
-        cells_details.push(json!({
-            "sourceIndex": source_index,
-            "executionIndex": unique_index,
-            "status": status,
-            "durationMs": duration_ms,
-        }));
-        unique_index += 1;
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&block);
     }
     any_error |= result.status == ExecuteStatus::Error || result.status == ExecuteStatus::Aborted;
 
-    let body_text = blocks
-        .into_iter()
-        .filter_map(|block| match block {
-            ToolContentBlock::Text { text } => Some(text),
-            ToolContentBlock::Image { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let mut text = if prefix_text.is_empty() {
-        body_text
-    } else {
-        prefix_text.push_str("\n\n");
-        prefix_text.push_str(&body_text);
-        prefix_text
-    };
     if !unattributed.is_empty() {
-        let _ = write!(
-            text,
-            "{}[background output (unattributed)]\n{unattributed}",
-            if text.is_empty() { "" } else { "\n\n" }
-        );
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("[background output (unattributed)]\n");
+        text.push_str(&unattributed);
     }
     let mut content = vec![ToolContentBlock::text(text)];
     content.extend(image_blocks_from_attachments(&result.attachments));
