@@ -146,7 +146,7 @@ fn parse_script_step(entry: &Value) -> Result<FauxResponseStep, String> {
     let stop_reason = stop_reason.unwrap_or({
         let has_tool_call = content
             .iter()
-            .any(|block| matches!(block, super::AssistantContent::ToolCall(_)));
+            .any(|block| matches!(block, crate::types::AssistantContent::ToolCall(_)));
         if has_tool_call {
             StopReason::ToolUse
         } else {
@@ -175,7 +175,7 @@ fn parse_script_step(entry: &Value) -> Result<FauxResponseStep, String> {
 }
 
 /// Parse one scripted content block (thinking, text, or tool call).
-fn parse_content_block(block: &Value) -> Result<super::AssistantContent, String> {
+fn parse_content_block(block: &Value) -> Result<crate::types::AssistantContent, String> {
     let Some(object) = block.as_object() else {
         return Err("a faux script content block must be an object".to_string());
     };
