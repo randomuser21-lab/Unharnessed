@@ -1,0 +1,87 @@
+t_s,pid,ppid,role,rss_kib,cpu_s,cmd
+0.001,215607,215601,agent,17852,0.000,target/debug/unharnessed --mode json -p hello
+0.214,215624,215607,kernel,9584,0.000,"/home/lancelot/.unharnessed/kernel-venv/bin/python -c import rlm
+from rlm import McpIntegration
+import rlm.mcp as mcp
+_mcp_discovery_methods = ['list_connection"
+0.214,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+0.425,215625,215607,child,12092,0.000,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+0.425,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+0.636,215625,215607,child,25808,0.030,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+0.636,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+0.847,215625,215607,child,26064,0.040,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+0.847,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+1.058,215625,215607,child,26740,0.170,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+1.058,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+1.269,215656,215625,child,21412,0.100,"/home/lancelot/.cache/uv/builds-v0/.tmpwnjwhC/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.269,215657,215625,child,21412,0.110,"/home/lancelot/.cache/uv/builds-v0/.tmpwAO8DV/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.269,215625,215607,child,48676,0.260,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+1.269,215658,215625,child,22216,0.100,"/home/lancelot/.cache/uv/builds-v0/.tmpDtKSaD/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.269,215659,215625,child,21740,0.100,"/home/lancelot/.cache/uv/builds-v0/.tmpwOsKuA/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.269,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+1.508,215625,215607,child,49444,0.290,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+1.508,215661,215625,child,21076,0.090,"/home/lancelot/.cache/uv/builds-v0/.tmpDtKSaD/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.508,215663,215625,child,22008,0.080,"/home/lancelot/.cache/uv/builds-v0/.tmpwOsKuA/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.508,215666,215625,child,15080,0.070,"/home/lancelot/.cache/uv/builds-v0/.tmpwAO8DV/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.508,215667,215625,child,17264,0.070,"/home/lancelot/.cache/uv/builds-v0/.tmpwnjwhC/bin/python -c import sys
+
+if sys.path[0] == """":
+    sys.path.pop(0)
+
+sys.path = [] + sys.path
+
+import hatchling.bu"
+1.508,215607,215601,agent,27400,0.200,target/debug/unharnessed --mode json -p hello
+1.748,215625,215607,child,52976,0.310,/home/lancelot/.local/bin/uv pip install --python /home/lancelot/.unharnessed/kernel-venv/bin/python --editable /home/lancelot/ai/uh-baseline/skills/attach-imag
+1.748,215607,215601,agent,27400,0.210,target/debug/unharnessed --mode json -p hello
+1.987,215668,215607,kernel,24176,0.130,/home/lancelot/.unharnessed/kernel-venv/bin/python -m rlm.repl
+1.987,215607,215601,agent,27528,0.230,target/debug/unharnessed --mode json -p hello

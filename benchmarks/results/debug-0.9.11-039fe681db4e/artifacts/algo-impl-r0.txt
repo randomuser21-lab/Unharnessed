@@ -1,0 +1,236 @@
+C'est implémenté, compilé et testé. Vérifications réelles effectuées dans le REPL :
+
+- `rustc --edition 2021 --test lru.rs` → **exit 0**, puis exécution : **5 tests passés, 0 échec**.
+- Compilation en bibliothèque (`--crate-type lib`) → **exit 0**.
+
+Fichier complet : `sandbox/lru-cache/lru.rs` (std uniquement, aucun crate externe).
+
+```rust
+//! A generic fixed-capacity LRU (least-recently-used) cache.
+//!
+//! Only `std` is used: a `HashMap` for O(1) key lookup plus a hand-written
+//! intrusive doubly linked list (an arena of nodes indexed by `usize`) that
+//! keeps the recency order.
+//!
+//! Complexity (n = number of entries, all O(1) average for `HashMap`):
+//!   * `get`  -> O(1)  : one hash lookup + O(1) list relink.
+//!   * `put`  -> O(1)  : one hash lookup/insert + O(1) list relink,
+//!                        plus O(1) eviction when over capacity.
+//!   * `len`  -> O(1).
+//! Memory is O(capacity): at most `capacity` live nodes are kept.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+
+/// A node of the intrusive doubly linked list, stored in an arena.
+struct Node<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// A fixed-capacity least-recently-used cache.
+pub struct LruCache<K, V> {
+    capacity: usize,
+    /// key -> index of its node in `nodes`.
+    map: HashMap<K, usize>,
+    /// Arena of nodes; a slot is `None` when it is on the free list.
+    nodes: Vec<Option<Node<K, V>>>,
+    /// Indices of reusable (freed) slots.
+    free: Vec<usize>,
+    /// Most-recently-used end of the list.
+    head: Option<usize>,
+    /// Least-recently-used end of the list (eviction candidate).
+    tail: Option<usize>,
+    len: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    /// Creates an empty cache holding at most `capacity` entries.
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "capacity must be greater than zero");
+        LruCache {
+            capacity,
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            len: 0,
+        }
+    }
+
+    /// Returns the value for `k`, marking it as most-recently-used.
+    /// O(1) average.
+    pub fn get(&mut self, k: &K) -> Option<&V> {
+        let &idx = self.map.get(k)?;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|n| &n.value)
+    }
+
+    /// Inserts or updates `k` with `v`, marking it as most-recently-used.
+    /// If inserting would exceed capacity, the least-recently-used entry is
+    /// evicted first. O(1) average.
+    pub fn put(&mut self, k: K, v: V) {
+        if let Some(&idx) = self.map.get(&k) {
+            // Key already present: overwrite the value and refresh recency.
+            self.nodes[idx].as_mut().unwrap().value = v;
+            self.move_to_front(idx);
+            return;
+        }
+
+        // Make room if we are at capacity.
+        if self.len == self.capacity {
+            self.evict_lru();
+        }
+
+        // Allocate a node slot (reuse a freed one or grow the arena).
+        let idx = match self.free.pop() {
+            Some(f) => {
+                self.nodes[f] = Some(Node { key: k.clone(), value: v, prev: None, next: None });
+                f
+            }
+            None => {
+                let id = self.nodes.len();
+                self.nodes.push(Some(Node { key: k.clone(), value: v, prev: None, next: None }));
+                id
+            }
+        };
+
+        self.map.insert(k, idx);
+        self.push_front(idx);
+        self.len += 1;
+    }
+
+    /// Number of entries currently stored. O(1).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when the cache holds no entries. O(1).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Removes the least-recently-used entry, if any. O(1).
+    fn evict_lru(&mut self) {
+        if let Some(t) = self.tail {
+            self.unlink(t);
+            let node = self.nodes[t].take().unwrap();
+            self.map.remove(&node.key);
+            self.free.push(t);
+            self.len -= 1;
+        }
+    }
+
+    /// Detaches `idx` from the recency list, keeping its links cleared.
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_ref().unwrap();
+            (n.prev, n.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().unwrap().next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(nx) => self.nodes[nx].as_mut().unwrap().prev = prev,
+            None => self.tail = prev,
+        }
+        let n = self.nodes[idx].as_mut().unwrap();
+        n.prev = None;
+        n.next = None;
+    }
+
+    /// Inserts `idx` at the most-recently-used end.
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let n = self.nodes[idx].as_mut().unwrap();
+            n.prev = None;
+            n.next = old_head;
+        }
+        match old_head {
+            Some(h) => self.nodes[h].as_mut().unwrap().prev = Some(idx),
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    /// Moves an existing node to the most-recently-used end. O(1).
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_missing_returns_none() {
+        let mut c: LruCache<i32, &str> = LruCache::new(2);
+        assert_eq!(c.get(&1), None);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn put_then_get_returns_value() {
+        let mut c = LruCache::new(2);
+        c.put(1, "one");
+        c.put(2, "two");
+        assert_eq!(c.get(&1), Some(&"one"));
+        assert_eq!(c.get(&2), Some(&"two"));
+        assert_eq!(c.len(), 2);
+    }
+
+    #[test]
+    fn over_capacity_evicts_least_recently_used() {
+        let mut c = LruCache::new(2);
+        c.put(1, "one");
+        c.put(2, "two");
+        c.put(3, "three"); // evicts key 1 (oldest)
+        assert_eq!(c.get(&1), None);
+        assert_eq!(c.get(&2), Some(&"two"));
+        assert_eq!(c.get(&3), Some(&"three"));
+        assert_eq!(c.len(), 2);
+    }
+
+    #[test]
+    fn get_refreshes_recency() {
+        let mut c = LruCache::new(2);
+        c.put(1, "one");
+        c.put(2, "two");
+        assert_eq!(c.get(&1), Some(&"one")); // 1 becomes most recent
+        c.put(3, "three"); // evicts key 2, not 1
+        assert_eq!(c.get(&1), Some(&"one"));
+        assert_eq!(c.get(&2), None);
+        assert_eq!(c.get(&3), Some(&"three"));
+    }
+
+    #[test]
+    fn updating_existing_key_keeps_len_and_value() {
+        let mut c = LruCache::new(2);
+        c.put(1, "one");
+        c.put(2, "two");
+        c.put(1, "uno"); // update, no eviction
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get(&1), Some(&"uno"));
+        assert_eq!(c.get(&2), Some(&"two"));
+    }
+}
+```
+
+Notes de conception :
+- **Structure** : `HashMap<K, usize>` (clé → indice de nœud) + liste doublement chaînée « intrusive » stockée dans un aréna `Vec<Option<Node>>` avec liste libre (`free`) pour réutiliser les cases. Toutes les opérations sont O(1) amorties, sans allocation par nœud.
+- **Complexités** : `get` O(1), `put` O(1) (éviction incluse), `len` O(1), `is_empty` O(1) ; mémoire O(capacity).
+- **Capacité** : `put` évince la queue (LRU) quand `len == capacity` avant d'insérer.
+- **Bornes de trait** : `K: Eq + Hash + Clone`. Le `Clone` évite de dupliquer la clé sans `unsafe` (la clé est possédée à la fois par le nœud — nécessaire pour l'éviction — et par la `HashMap`). Si tu préfères zéro `Clone`, on peut stocker la clé uniquement dans la map et retrouver la clé du nœud LRU autrement, mais cela demande de la machinerie supplémentaire.
+- **Incrément** : `capacity == 0` lève une assertion (un cache LRU de capacité nulle n'a pas de sens) ; dis-moi si tu veux plutôt un cache qui n'accepte rien silencieusement.
+
+Pour l'utiliser : copie le contenu dans un module et ajoute `#[cfg(test)]` pour les tests, ou lance `rustc --test lru.rs && ./lru_test`.

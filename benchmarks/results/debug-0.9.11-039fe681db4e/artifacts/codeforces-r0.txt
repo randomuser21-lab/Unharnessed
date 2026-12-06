@@ -1,0 +1,1 @@
+Confirmé : les trois exécutions ont terminé avec `exit: 0`.

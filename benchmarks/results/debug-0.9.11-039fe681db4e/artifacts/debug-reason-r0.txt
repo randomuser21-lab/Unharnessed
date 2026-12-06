@@ -1,0 +1,78 @@
+Tout est vérifié sur le vrai compilateur (`rustc --edition 2021`). Voici l'analyse.
+
+## Cause racine de chaque erreur
+
+### 1. `E0106 : missing lifetime specifier` (erreur bloquante)
+```
+fn longest(a: &Vec<String>, b: &Vec<String>) -> &String
+```
+La règle d'élision des durées de vie dit : si une fonction a **plusieurs** paramètres de type référence et **aucun** `&self`, alors il n'y a **aucune** durée de vie par défaut pour le type de retour. Le compilateur ne peut pas deviner si le `&String` retourné est emprunté à `a` ou à `b` — d'où le message « does not say whether it is borrowed from `a` or `b` ». Il faut donc **nommer** explicitement une durée de vie.
+
+### 2. Pourquoi `best = s` pose problème sur les durées de vie
+C'est le point subtil, et il n'apparaît **pas** avec la signature à une seule durée de vie (qui compile et imprime `abcd`). Il apparaît dès qu'on donne des durées **distinctes** aux deux vecteurs, ce qui est le cas réaliste (deux vecteurs qui ne vivent pas la même durée) :
+
+```
+fn longest<'a, 'b>(a: &'a Vec<String>, b: &'b Vec<String>) -> &'a String
+```
+```
+error: lifetime may not live long enough
+5 |     best
+  |     ^^^^ function was supposed to return data with lifetime `'a`
+                but it is returning data with lifetime `'b`
+  = help: consider adding the following bound: `'b: 'a`
+```
+
+Explication précise :
+- `it` est un `Chain<Iter<'a, String>, Iter<'b, String>>`. Sa méthode `next()` renvoie un `&String` dont la durée de vie est **le plus petit commun** des deux, c'est-à-dire une durée qui vaut `'a` **ou** `'b` selon l'élément.
+- `best` est déclaré avec la durée de vie inférée du premier `next()`, mais surtout la signature promet de renvoyer du `&'a String`.
+- `s` (dans `for s in it`) peut provenir de `b`, donc porter la durée `'b`. Faire `best = s` revient à ranger une référence `'b` dans une variable qui doit finir par être rendue comme `'a`.
+- Le compilateur exige donc `'b: 'a` (« `'b` vit au moins aussi longtemps que `'a` ») pour garantir que la référence rangée dans `best` survit bien jusqu'au `return`. Sans ce bound, le contrat de la signature serait violé : on pourrait renvoyer une donnée de `b` déjà expirée alors que l'appelant croit tenir du `'a`.
+
+Autrement dit : `best = s` n'est pas une erreur d'ownership (on ne déplace rien, `&String` est `Copy`), c'est une **contrainte de durée de vie** que la signature doit exprimer via `'b: 'a`. La version à une seule durée de vie `'a` masque le problème en forçant les deux vecteurs à vivre exactement aussi longtemps — plus restrictif pour l'appelant, mais correct.
+
+### 3. Types / traits
+Aucune erreur de type ni de trait dans ce code : `s.len()` et `best.len()` marchent par auto-deref, `Chain` et `Iterator` sont corrects. `&Vec<String>` est accepté (clippy suggérerait `&[String]`, mais ce n'est pas une erreur). Le seul vrai défaut est la durée de vie.
+
+## Signature correcte
+
+Deux formes valides et vérifiées :
+
+**Forme recommandée (slice + bound explicite, la plus générale) :**
+```rust
+fn longest<'a, 'b: 'a>(a: &'a [String], b: &'b [String]) -> &'a String {
+    a.iter()
+        .chain(b.iter())
+        .max_by(|x, y| x.len().cmp(&y.len()))
+        .unwrap()
+}
+```
+Le bound `'b: 'a` exprime exactement la contrainte qui manquait ; `&[String]` est plus idiomatique que `&Vec<String>`. → compile et imprime `abcd`.
+
+**Forme minimale (une seule durée de vie, celle suggérée par le compilateur) :**
+```rust
+fn longest<'a>(a: &'a Vec<String>, b: &'a Vec<String>) -> &'a String { ... }
+```
+→ compile et imprime `abcd`, mais impose aux deux vecteurs la **même** durée de vie, ce qui est plus contraignant.
+
+## Version corrigée complète
+
+```rust
+fn longest<'a, 'b: 'a>(a: &'a [String], b: &'b [String]) -> &'a String {
+    let mut it = a.iter().chain(b.iter());
+    let mut best = it.next().unwrap();
+    for s in it {
+        if s.len() > best.len() {
+            best = s;
+        }
+    }
+    best
+}
+
+fn main() {
+    let v = vec![String::from("ab")];
+    let w = vec![String::from("abcd")];
+    println!("{}", longest(&v, &w)); // affiche: abcd
+}
+```
+
+Vérifié par compilation réelle : la version finale compile et affiche `abcd` ; j'ai aussi reproduit les deux erreurs (`E0106` sur la signature d'origine, « lifetime may not live long enough » sur la variante à deux durées de vie sans bound).
