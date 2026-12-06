@@ -209,6 +209,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             jobs.upgrade().is_some_and(|jobs| jobs.any_running())
         }));
     }
+    // The REPL `bg` manager (list/output/join/kill detached background cells)
+    // reaches the job registry through this host request.
+    crate::session_engine::ipython_jobs::register_bg_handlers(&ipython_jobs, &mut handlers);
     // The session's artifact dir (TS `getSessionArtifactDir`), where the
     // kernel snapshot lives.
     let session_artifact_dir: Option<PathBuf> =

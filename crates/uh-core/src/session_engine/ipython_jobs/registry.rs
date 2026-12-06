@@ -368,6 +368,16 @@ impl IpythonJobRegistry {
             .map(|job| job.state)
     }
 
+    /// The output file a job captures to, if it has one (background cells do).
+    pub fn output_path(&self, handle: &str) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .expect("registry state lock")
+            .jobs
+            .get(handle)
+            .and_then(|job| job.output_path.clone())
+    }
+
     pub fn any_running(&self) -> bool {
         self.state
             .lock()
