@@ -60,6 +60,33 @@ fn print_mode_multi_prompt_consumes_responses_in_order() {
 }
 
 #[test]
+fn print_mode_repeat_last_response_keeps_answering_past_script_depth() {
+    // One queued response, but `repeatLastResponse` keeps the provider
+    // answering past the script depth: three prompts, so the second and third
+    // turns re-serve the last response instead of erroring with "No more faux
+    // responses queued".
+    let script = serde_json::json!({
+        "responses": ["only answer"],
+        "repeatLastResponse": true
+    });
+    let (stdout, stderr, code) = run(&["-p", "one", "two", "three"], &script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    // The terminal result is the final response: the re-served last answer.
+    assert_eq!(stdout, "only answer\n");
+}
+
+#[test]
+fn print_mode_without_repeat_last_response_errors_past_script_depth() {
+    // The default stays the finite budget: a second prompt past the single
+    // queued response exhausts the queue and the provider errors.
+    let script = serde_json::json!({ "responses": ["only answer"] });
+    let (stdout, stderr, code) = run(&["-p", "one", "two"], &script);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(!stderr.is_empty());
+}
+
+#[test]
 fn print_mode_json_streams_ts_shaped_events() {
     let script = serde_json::json!({ "responses": ["json answer"] });
     let (stdout, stderr, code) = run(&["--mode", "json", "-p", "hi"], &script);
