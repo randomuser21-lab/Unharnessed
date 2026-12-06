@@ -10,6 +10,9 @@
 //! `acp_status` reports the context estimate, window, threshold and the
 //! compressible range. Reversible (the store keeps the bytes), range-based, and
 //! prefix-cache friendly (tags are stable per request).
+//!
+//! Agent-driven compaction + nudge adapted from billion-context
+//! (https://github.com/ranxianglei/billion-context, MIT).
 
 use std::sync::{Arc, OnceLock};
 
@@ -300,6 +303,63 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
     ))
 }
 
+/// One compressible span: 1-based inclusive message range, the message count,
+/// and the summed token estimate. The index space is the `mNNNNN` tags name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressibleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub msgs: usize,
+    pub tokens: u64,
+}
+
+/// The compressible spans of the live context: everything outside the recent-keep
+/// tail (by token budget). The single source of truth the `acp_status` readout
+/// and the agent-driven nudge both build their `mNNNNN-mNNNNN` ranges from.
+#[must_use]
+pub fn compressible_spans(rt: &AcpRuntime, session: &SessionManager) -> Vec<CompressibleSpan> {
+    let items = addressable(session);
+    let messages: Vec<SessionAgentMessage> =
+        items.iter().map(|(_, m)| m.clone()).collect();
+    // The recent-keep tail (by token budget) is not compressible.
+    let mut kept_tokens = 0u64;
+    let mut keep_from = messages.len();
+    for (index, message) in messages.iter().enumerate().rev() {
+        let tokens = super::super::compaction::estimate_tokens(message);
+        if kept_tokens + tokens > rt.keep_recent {
+            break;
+        }
+        kept_tokens += tokens;
+        keep_from = index;
+    }
+    // messages [0, keep_from) are compressible; one span over that head.
+    if keep_from == 0 {
+        return Vec::new();
+    }
+    let tokens: u64 = messages[..keep_from]
+        .iter()
+        .map(super::super::compaction::estimate_tokens)
+        .sum();
+    vec![CompressibleSpan {
+        start: 1,
+        end: keep_from,
+        msgs: keep_from,
+        tokens,
+    }]
+}
+
+/// The live context estimate and the compressible spans, the inputs the
+/// agent-driven adoption nudge builds its ranges from (see
+/// [`super::nudge`]).
+#[must_use]
+pub fn nudge_inputs(rt: &AcpRuntime, session: &SessionManager) -> (u64, Vec<CompressibleSpan>) {
+    let items = addressable(session);
+    let messages: Vec<SessionAgentMessage> =
+        items.iter().map(|(_, m)| m.clone()).collect();
+    let estimate = estimate_context_tokens(&messages).tokens;
+    (estimate, compressible_spans(rt, session))
+}
+
 /// Report the context estimate, window, compaction threshold, and the
 /// compressible range (everything outside the recent-keep tail).
 #[must_use]
@@ -314,22 +374,9 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
         ..Default::default()
     };
     let threshold = compaction_threshold(rt.window, 0, &settings);
-    // The recent-keep tail (by token budget) is not compressible.
-    let mut kept_tokens = 0u64;
-    let mut keep_from = messages.len();
-    for (index, message) in messages.iter().enumerate().rev() {
-        let tokens = super::super::compaction::estimate_tokens(message);
-        if kept_tokens + tokens > rt.keep_recent {
-            break;
-        }
-        kept_tokens += tokens;
-        keep_from = index;
-    }
-    let compressible = keep_from; // messages [0, keep_from) are compressible
-    let range = if compressible > 0 {
-        format!("m{:05}-m{:05}", 1, compressible)
-    } else {
-        "(none)".to_string()
+    let range = match compressible_spans(rt, session).first() {
+        Some(span) => format!("m{:05}-m{:05}", span.start, span.end),
+        None => "(none)".to_string(),
     };
     format!(
         "context: ~{} tokens / window {} (threshold {})\nmessages: {} (compressible: {})",

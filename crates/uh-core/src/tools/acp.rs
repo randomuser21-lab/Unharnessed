@@ -3,6 +3,9 @@
 //! `acp_status` (context usage + compressible ranges). The descriptions are
 //! verbatim from the billion-context ACP tool surface; the executors are wired
 //! by the session engine's `AcpToolDefinitionBridge` over an `AcpRuntime`.
+//!
+//! Agent-driven compaction + nudge adapted from billion-context
+//! (https://github.com/ranxianglei/billion-context, MIT).
 
 use std::sync::Arc;
 
