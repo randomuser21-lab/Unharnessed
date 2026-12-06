@@ -298,6 +298,13 @@ pub(super) async fn run_batch(
         let group_len = group.len();
         for (local_index, (global_index, id, params)) in group.into_iter().enumerate() {
             let local = local_index + 1;
+            // A single foreground `wait_for`-only call takes the whole
+            // rendered prefix as its body; that prefix embeds per-job
+            // summaries the ipython task already truncated *with* their
+            // full-output path. Re-truncating here would re-scan every
+            // char and swap the path note for a path-less one, so mark
+            // such a body as already truncated and pass it through.
+            let mut pre_truncated = false;
             let body = blocks
                 .iter()
                 .find(|(number, _)| *number == local)
@@ -314,6 +321,7 @@ pub(super) async fn run_batch(
                     // the engine and emits no `[n] status=` block: its
                     // whole output belongs to that one call.
                     if group_len == 1 && blocks.is_empty() {
+                        pre_truncated = true;
                         text.trim().to_string()
                     } else {
                         "parallel cell produced no output".to_string()
@@ -347,8 +355,11 @@ pub(super) async fn run_batch(
                 }));
             }
             let total = body.len() as u64;
-            let body =
-                crate::session_engine::ipython_jobs::truncate_tool_output(&body, None, total);
+            let body = if pre_truncated {
+                body
+            } else {
+                crate::session_engine::ipython_jobs::truncate_tool_output(&body, None, total)
+            };
             results[global_index] = Some((
                 id,
                 AgentToolResult {
