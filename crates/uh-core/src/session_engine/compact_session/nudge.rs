@@ -102,7 +102,8 @@ pub const HOW_TO_COMPRESS_SHORT: &str = "HOW TO COMPRESS\n- Write a self-contain
 pub const GENTLE_HEADER: &str = "This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.";
 
 /// The emergency header (billion-context `emergencyHeader`, MIT).
-pub const EMERGENCY_HEADER: &str = "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.";
+pub const EMERGENCY_HEADER: &str =
+    "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.";
 
 /// The one-call hint (billion-context `ONE_CALL_HINT`, MIT): fold every kept
 /// range into a single `compress` call.
@@ -213,7 +214,10 @@ mod tests {
     #[test]
     fn decide_nudge_emergency_ratio_is_emergency_regardless_of_growth() {
         // 90% of the window, zero growth: emergency still fires.
-        assert_eq!(decide_nudge(90_000, 100_000, 0, 0.0), Some(NudgeVoice::Emergency));
+        assert_eq!(
+            decide_nudge(90_000, 100_000, 0, 0.0),
+            Some(NudgeVoice::Emergency)
+        );
     }
 
     #[test]
@@ -256,7 +260,12 @@ mod tests {
 
     #[test]
     fn render_nudge_no_ranges_falls_back_to_the_generic_line() {
-        let text = render_nudge(NudgeVoice::Gentle, "Context breakdown: 1.0K text", vec![], "");
+        let text = render_nudge(
+            NudgeVoice::Gentle,
+            "Context breakdown: 1.0K text",
+            vec![],
+            "",
+        );
         assert!(text.contains("[No specific ranges detected"));
     }
 }

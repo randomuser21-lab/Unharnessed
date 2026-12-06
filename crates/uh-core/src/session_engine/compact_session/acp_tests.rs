@@ -81,7 +81,10 @@ mod tests {
         assert_eq!(blocks.len(), 1, "no false split: {blocks:?}");
         assert_eq!((blocks[0].start, blocks[0].end), (1, 2));
         assert!(blocks[0].summary.contains("(m00132)"), "{blocks:?}");
-        assert!(blocks[0].summary.contains("m00132: a glued ref line"), "{blocks:?}");
+        assert!(
+            blocks[0].summary.contains("m00132: a glued ref line"),
+            "{blocks:?}"
+        );
     }
 
     #[test]

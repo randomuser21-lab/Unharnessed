@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::kernel::cancellation::AbortSignal;
@@ -23,7 +23,7 @@ use crate::platform::process::Signal;
 
 use super::requests::describe_failure;
 use super::{
-    InternalExecuteResult, KernelStartOptions, KernelState, MemoSlot, ReplKernelManager, lock,
+    lock, InternalExecuteResult, KernelStartOptions, KernelState, MemoSlot, ReplKernelManager,
 };
 
 impl ReplKernelManager {

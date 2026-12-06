@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::kernel::shared::{HostRequestHandlers, host_handler};
+use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
-use super::McpManager;
 use super::catalog_views;
+use super::McpManager;
 
 impl McpManager {
     /// Register the `mcp.*` host-request handlers onto a handler map
