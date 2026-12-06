@@ -66,14 +66,6 @@ pub struct CompactionSettings {
     pub enabled: Option<bool>,
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
-    /// Hierarchical rolling summarization variant (default false): fold the
-    /// oldest tier into a summary and re-summarize accumulated summaries into
-    /// higher tiers (T1 raw -> T2 -> T3) instead of the default single summary.
-    pub hierarchical: Option<bool>,
-    /// The token/line pruning variant (LLMLingua-lite, no LLM call): prune
-    /// low-information content from old messages before each request. Unset
-    /// means OFF — the summarizer is the default.
-    pub token_prune: Option<bool>,
     /// Agent-driven dynamic compaction (billion-context style): inject
     /// `<acp>` history tags and expose the `compress` / `acp_status` tools
     /// so the model summarizes consumed ranges itself. `None`/false keeps the
