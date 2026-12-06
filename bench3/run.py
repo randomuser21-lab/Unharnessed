@@ -22,6 +22,7 @@ import os
 import shutil
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -237,8 +238,8 @@ def run_one(task: Path, out_root: Path, timeout: int) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tasks", default="/home/lancelot/.cache/uh-tmp/bench2")
-    parser.add_argument("--out", default="/home/lancelot/.cache/uh-tmp/bench3-out")
+    parser.add_argument("--tasks", default=str(Path(tempfile.gettempdir()) / "bench2"))
+    parser.add_argument("--out", default=str(Path(tempfile.gettempdir()) / "bench3-out"))
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--id")

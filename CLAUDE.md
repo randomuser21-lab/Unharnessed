@@ -11,7 +11,7 @@
 - Iterate with `scripts/fast-cargo.sh {check|test|build-dev}` (sccache + mold + nextest) or `cargo check -p <crate>`. Test with `cargo test -p <crate> --lib`. CI uses `--workspace`, which is not the local working command.
 - Agent work: **debug only**. `scripts/cargo-mw.sh` refuses `--release`, `--profile release*` and `--profile dist` (explicit override: `UH_ALLOW_RELEASE=1`), and `make check` no longer builds the release (`make check-release` for the pre-merge gate, `release-full` is the only build to distribute).
 - Before launching several agents, warm up once, alone: `scripts/fast-cargo.sh warm`. Without it, N agents compile the same cold wave at once (sccache does not deduplicate simultaneous misses).
-- For tests and E2E, export `TMPDIR=/home/lancelot/.cache/uh-tmp`: the zram `/tmp` fills up fast with the kernel's venvs.
+- For tests and E2E, export a roomy `TMPDIR` (for example `~/.cache/uh-tmp`): a small `/tmp` fills up fast with the kernel's venvs.
 - A single `main` branch, a single worktree. Delete each worktree after integrating its commits.
 - Do not commit `.md` report files: replayable traces (command + output) go in the conversation and the git history.
 - Delivered surface: terminal only (TUI + ACP + MCP). Preserve `--model`, `--append-system-prompt`, `--session-dir` and `--continue`.
