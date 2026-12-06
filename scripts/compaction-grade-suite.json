@@ -1,0 +1,46 @@
+{
+  "model": "kilo:baidu/ernie-5.5-flash-preview:free",
+  "repeats": 1,
+  "prompts": [
+    {
+      "id": "sum-1-100",
+      "expect": "5050",
+      "prompt": "Use the ipython tool to compute the sum of all integers from 1 to 100 inclusive. Reply with ONLY that integer, no other text."
+    },
+    {
+      "id": "factorial-10",
+      "expect": "3628800",
+      "prompt": "Use a tool to compute 10 factorial (10!). Reply with ONLY the integer, no other text."
+    },
+    {
+      "id": "fib-20",
+      "expect": "6765",
+      "prompt": "Use a tool to compute the 20th Fibonacci number where F(1)=1 and F(2)=1. Reply with ONLY the integer, no other text."
+    },
+    {
+      "id": "reverse-unharnessed",
+      "expect": "dessenrahnu",
+      "prompt": "Use a tool to reverse the string 'unharnessed'. Reply with ONLY the reversed string in lowercase, no quotes, no other text."
+    },
+    {
+      "id": "sum-first-10-primes",
+      "expect": "129",
+      "prompt": "Use a tool to compute the sum of the first 10 prime numbers. Reply with ONLY the integer, no other text."
+    },
+    {
+      "id": "pow-2-16",
+      "expect": "65536",
+      "prompt": "Use a tool to compute 2 raised to the power 16. Reply with ONLY the integer, no other text."
+    },
+    {
+      "id": "sum-squares-1-10",
+      "expect": "385",
+      "prompt": "Use a tool to compute the sum of the squares of the integers 1 through 10. Reply with ONLY the integer, no other text."
+    },
+    {
+      "id": "reverse-benchmark",
+      "expect": "kramhcneb",
+      "prompt": "Use a tool to reverse the string 'benchmark'. Reply with ONLY the reversed string in lowercase, no quotes, no other text."
+    }
+  ]
+}
