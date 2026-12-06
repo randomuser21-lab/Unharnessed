@@ -74,6 +74,11 @@ pub struct CompactionSettings {
     /// low-information content from old messages before each request. Unset
     /// means OFF — the summarizer is the default.
     pub token_prune: Option<bool>,
+    /// Agent-driven dynamic compaction (billion-context style): inject
+    /// `<acp>` history tags and expose the `compress` / `acp_status` tools
+    /// so the model summarizes consumed ranges itself. `None`/false keeps the
+    /// classic automatic compaction only.
+    pub agent_driven: Option<bool>,
 }
 
 /// Goal-mode bounds (settings `goal`). A goal with no token budget mints a

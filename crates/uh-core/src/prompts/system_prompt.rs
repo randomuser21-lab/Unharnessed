@@ -212,6 +212,16 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
+    // Agent-driven dynamic compaction: when the `compress` / `acp_status` tools
+    // are active, describe the `<acp>` history tags and the two tools.
+    if tools.contains(&"compress") || tools.contains(&"acp_status") {
+        segments.push(PromptSegment::dynamic_segment(
+            "acp",
+            "agent-driven compaction",
+            acp_section(),
+        ));
+    }
+
     let guidelines = options
         .prompt_guidelines
         .as_deref()
@@ -357,6 +367,15 @@ fn shell_note(shells: &KernelShells) -> String {
         );
     }
     note
+}
+
+/// The agent-driven compaction section: the `<acp>` history tags and the
+/// `compress` / `acp_status` tools (descriptions verbatim from the billion-context
+/// ACP surface).
+fn acp_section() -> String {
+    "# Dynamic Context Compaction (ACP)\n\n
+Addressable messages are annotated with an <acp tokens=\"2.1K\" type=\"tool:bash\">m00175</acp> tag showing the reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo, repeat, or reference these XML tags in your responses. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper.\n\n
+- `compress`: Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call. Use when content is genuinely consumed.\n- `acp_status`: Show context usage and compressible ranges. No args = overview.\n- `search_context`: Search through compressed block summaries by keyword. Use BEFORE decompressing to find the right block.\n- `decompress`: Restores previously compressed content. Use when you need exact details lost in compression. By default restores one tier up. Use full:true for all the way to original messages. Use toFile to write to file instead of inflating context.\n".to_string()
 }
 
 fn session_role_section(has_ipython: bool) -> String {
