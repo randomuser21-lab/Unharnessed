@@ -184,6 +184,7 @@ fn per_call_details(
 /// Run one merged batch request and split its payload back into per-call
 /// results. `request_seq`/`model` are the batch's shared correlation; `signal`
 /// is the loop abort source relayed into the engine request.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_batch(
     execute_fn: ExecuteFn,
     tool_name: String,

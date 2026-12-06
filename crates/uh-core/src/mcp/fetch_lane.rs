@@ -167,10 +167,7 @@ mod tests {
             .cache
             .refresh(
                 PUBLIC_SCOPE,
-                RefreshOptions {
-                    force: true,
-                    ..Default::default()
-                },
+                RefreshOptions { force: true },
             )
             .await
             .expect("the fixture fetch parses");

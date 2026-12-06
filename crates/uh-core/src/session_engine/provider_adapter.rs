@@ -273,9 +273,7 @@ impl ModelStream for PumpedStream {
         &mut self,
     ) -> uh_agent::BoxFut<'_, Option<uh_agent::stream::AssistantMessageEvent>> {
         Box::pin(async move {
-            let Some(stream) = self.stream.as_mut() else {
-                return None;
-            };
+            let stream = self.stream.as_mut()?;
             while let Some(event) = stream.next_event().await {
                 // The provider produced `event` by value: move it into the loop
                 // conversion so the accumulating partial is never cloned here.

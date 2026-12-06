@@ -187,7 +187,7 @@ impl AgentSession {
             estimate,
             window,
             if growth > 0 {
-                format!(" (+{} since last nudge)", growth)
+                format!(" (+{growth} since last nudge)")
             } else {
                 String::new()
             }

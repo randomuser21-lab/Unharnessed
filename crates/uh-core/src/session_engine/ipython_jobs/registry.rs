@@ -271,6 +271,7 @@ impl IpythonJobRegistry {
     /// still queued for it, so removing it can never strand a pending notice
     /// or an in-flight `wait_for`. Keeping the registry bounded is what stops
     /// the journal and RAM from growing without limit over a long session.
+    #[allow(clippy::unused_self)]
     fn take_consumed_locked(
         &self,
         state: &mut RegistryState,

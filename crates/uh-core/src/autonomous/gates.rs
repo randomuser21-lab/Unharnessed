@@ -412,7 +412,7 @@ fn hash_untracked_path(path: &Path) -> String {
             // Stream the file through the hasher: an untracked path can be
             // large and only its digest is kept.
             let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 64 * 1024];
+            let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
             loop {
                 let read = match file.read(&mut buffer) {
                     Ok(0) => break,

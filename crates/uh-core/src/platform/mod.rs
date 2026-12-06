@@ -53,7 +53,7 @@ pub(crate) fn brief(text: &str, max: usize) -> &str {
 pub(crate) fn retry_sleep(delay: std::time::Duration) {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)))
+            tokio::task::block_in_place(|| handle.block_on(tokio::time::sleep(delay)));
         }
         _ => std::thread::sleep(delay),
     }

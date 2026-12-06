@@ -79,6 +79,11 @@ impl ToolUsageLog {
     /// Append one JSON object. Errors are swallowed on purpose (logging must
     /// never break a tool call) but each one bumps the persistent `lost` counter
     /// so a degraded log is observable via [`ToolUsageLog::lost_lines`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the cached file handle is `None` immediately after it was
+    /// set above, which cannot happen; the `expect` documents that invariant.
     pub fn record(&self, entry: &Value) {
         let lost = || {
             self.lost.fetch_add(1, Ordering::Relaxed);
@@ -151,6 +156,7 @@ impl ToolUsageLog {
 
     /// Build the entry for one tool call; kept here so the bridge stays thin.
     #[must_use]
+    #[allow(clippy::needless_pass_by_value)]
     pub fn entry(entry: Entry<'_>) -> Value {
         let (excerpt, truncated) = truncate_utf8(entry.output_excerpt, 2 * 1024);
         json!({
