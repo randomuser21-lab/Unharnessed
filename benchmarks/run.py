@@ -202,6 +202,46 @@ def grade(kind: str, text: str, expect: str = "") -> dict:
 
 
 
+_CLK = os.sysconf("SC_CLK_TCK")
+_PAGE = os.sysconf("SC_PAGE_SIZE")
+
+
+def _proc_fields(pid: int):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+        return data[data.rfind(b")") + 2 :].split()
+    except (OSError, ValueError):
+        return []
+
+
+def _proc_session(pid: int):
+    rest = _proc_fields(pid)
+    return int(rest[3]) if len(rest) > 3 else None
+
+
+def _proc_cpu_rss(pid: int):
+    rest = _proc_fields(pid)
+    if len(rest) <= 21:
+        return 0, 0
+    return int(rest[11]) + int(rest[12]), int(rest[21]) * _PAGE
+
+
+def sample_tree(root: int, stop: threading.Event, sink: list) -> None:
+    """Sample CPU jiffies + RSS of every process in root's session."""
+    while not stop.is_set():
+        tj = trss = 0
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            if _proc_session(int(entry)) == root:
+                j, r = _proc_cpu_rss(int(entry))
+                tj += j
+                trss += r
+        sink.append((time.perf_counter(), tj, trss))
+        stop.wait(0.2)
+
+
 def run_once(
     binary: Path, model: str, prompt: str, timeout_s: int, offline: bool, kind: str = "", expect: str = ""
 ) -> dict:
@@ -209,15 +249,35 @@ def run_once(
     if offline:
         cmd.insert(1, "--offline")
     before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    stop = threading.Event()
+    sink: list = []
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    sampler = threading.Thread(target=sample_tree, args=(proc.pid, stop, sink), daemon=True)
     t0 = time.perf_counter()
+    sampler.start()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
-        code, out, err = proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        code, out, err = -1, exc.stdout or "", (exc.stderr or "") + "\n<timeout>"
+        out, err = proc.communicate(timeout=timeout_s)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        code = -1
+        err = (err or "") + "\n<timeout>"
     wall = time.perf_counter() - t0
+    stop.set()
+    sampler.join(timeout=1.0)
     after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-
+    if len(sink) >= 2:
+        dj = sink[-1][1] - sink[0][1]
+        dt = sink[-1][0] - sink[0][0]
+        cpu_pct_avg = round(dj / _CLK / dt * 100, 1) if dt > 0 else 0.0
+    else:
+        cpu_pct_avg = 0.0
+    rss_peak_kb = max([after, before] + [r for _, _, r in sink]) // 1024 if sink else max(after, before)
+    rss_avg_kb = (sum(r for _, _, r in sink) // len(sink)) // 1024 if sink else after
     usage: dict = {}
     text = ""
     turns = 0
@@ -243,7 +303,10 @@ def run_once(
             )
     return {
         "wall_s": round(wall, 3),
-        "rss_peak_kb": max(after, before),
+        "rss_peak_kb": rss_peak_kb,
+        "rss_avg_kb": rss_avg_kb,
+        "cpu_pct_avg": cpu_pct_avg,
+        "samples": len(sink),
         "exit": code,
         "turns": turns,
         "tool_calls": tool_calls,
@@ -301,7 +364,11 @@ def main() -> int:
     key = key_of(identity)
     out_dir = args.out / key
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "artifacts").mkdir(exist_ok=True)
+    import shutil as _sh
+    _art = out_dir / "artifacts"
+    if _art.exists():
+        _sh.rmtree(_art)
+    _art.mkdir()
 
     (out_dir / "meta.json").write_text(
         json.dumps(
@@ -341,7 +408,9 @@ def main() -> int:
             line = (
                 f"{prompt['id']:14s} r{rep} {result['wall_s']:7.2f}s "
                 f"out={result['usage'].get('output', 0):5d} "
-                f"rss={result['rss_peak_kb'] // 1024:5d}MiB exit={result['exit']}"
+                f"cpu={result.get('cpu_pct_avg', 0):5.1f}% "
+                f"rss pk/avg={result['rss_peak_kb'] // 1024:4d}/{result.get('rss_avg_kb', 0) // 1024:4d}MiB "
+                f"exit={result['exit']}"
             )
             with lock:
                 fh.write(json.dumps(row) + "\n")
@@ -354,6 +423,8 @@ def main() -> int:
 
     walls = [r["wall_s"] for r in rows]
     rss = [r["rss_peak_kb"] for r in rows]
+    rss_avg = [r.get("rss_avg_kb", 0) for r in rows]
+    cpu = [r.get("cpu_pct_avg", 0.0) for r in rows]
     outputs = [r["usage"].get("output", 0) for r in rows]
     summary = {
         "runs": len(rows),
@@ -363,6 +434,8 @@ def main() -> int:
             "max": round(max(walls), 3) if walls else 0.0,
         },
         "rss_peak_kb": {"p50": percentile(rss, 0.5), "max": max(rss) if rss else 0},
+        "rss_avg_kb": {"p50": percentile(rss_avg, 0.5), "max": max(rss_avg) if rss_avg else 0},
+        "cpu_pct_avg": {"p50": round(percentile(cpu, 0.5), 1), "max": round(max(cpu), 1) if cpu else 0.0},
         "output_tokens": {"p50": percentile(outputs, 0.5), "max": max(outputs) if outputs else 0},
         "exit_codes": sorted({r["exit"] for r in rows}),
         "tool_calls": sum(r["tool_calls"] for r in rows),
