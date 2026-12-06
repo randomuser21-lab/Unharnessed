@@ -13,29 +13,28 @@ use std::time::{Duration, Instant};
 use std::io::Write;
 
 use anyhow::anyhow;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{oneshot, Notify};
 
-use crate::kernel::cancellation::{AbortSignal, merge_signals};
+use crate::kernel::cancellation::{merge_signals, AbortSignal};
 use crate::kernel::live_kernels;
 use crate::kernel::orphan_journal;
-use crate::kernel::protocol::{Event, REPL_PROTOCOL_VERSION, Request, parse_event};
+use crate::kernel::protocol::{parse_event, Event, Request, REPL_PROTOCOL_VERSION};
 use crate::kernel::shared::{
-    ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS,
-    DEFAULT_SNAPSHOT_DEBOUNCE_MS, DIFF_DISPLAY_MIME, ExecuteOptions, ExecuteResult, ExecuteStatus,
-    HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, HostRequestPayload, KERNEL_ABORT_GRACE_MS,
+    parse_attachment_display, parse_diff_display, ExecuteOptions, ExecuteResult, ExecuteStatus,
+    HostRequestPayload, KernelAttachment, KernelChange, KernelChangeListener, KernelDiffDisplay,
+    KernelError, KernelManagerOptions, KernelShutdownOptions, StreamName, ATTACHMENT_DISPLAY_MIME,
+    BASH_ACTIVITY_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS,
+    DIFF_DISPLAY_MIME, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, KERNEL_ABORT_GRACE_MS,
     KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
     KERNEL_BUSY_REUSE_WAIT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS, KERNEL_STDERR_LOG_BUDGET_MARKER,
-    KernelAttachment, KernelChange, KernelChangeListener, KernelDiffDisplay, KernelError,
-    KernelManagerOptions, KernelShutdownOptions, MAX_ATTACHMENT_DATA_CHARS,
-    MAX_BACKGROUND_OUTPUT_CHARS, MAX_KERNEL_STDERR_CHARS, MAX_KERNEL_STDERR_LOG_BYTES,
-    RESTORE_EXECUTION_TIMEOUT_MS, SNAPSHOT_EXECUTION_TIMEOUT_MS, StreamName,
-    parse_attachment_display, parse_diff_display,
+    MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS, MAX_KERNEL_STDERR_CHARS,
+    MAX_KERNEL_STDERR_LOG_BYTES, RESTORE_EXECUTION_TIMEOUT_MS, SNAPSHOT_EXECUTION_TIMEOUT_MS,
 };
 use crate::kernel::state_snapshot::{
-    DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES, RestoreResult, SnapshotResult,
-    SnapshotSkip,
+    RestoreResult, SnapshotResult, SnapshotSkip, DEFAULT_SNAPSHOT_MAX_BYTES,
+    DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES,
 };
 
 const READY_TIMEOUT_MS: u64 = 30_000;
@@ -486,7 +485,7 @@ mod snapshot;
 mod startup;
 mod teardown;
 
-use requests::{Signal, append_truncated, describe_failure};
+use requests::{append_truncated, describe_failure, Signal};
 
 // ---------------------------------------------------------------------------
 // Public API

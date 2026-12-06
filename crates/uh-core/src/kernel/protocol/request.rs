@@ -2,9 +2,9 @@
 //! the kernel's stdin, in the exact field order the runtime expects.
 
 use serde::ser::{Error as _, SerializeMap, Serializer as _};
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use serde_json::Value;
 
 /// One request frame.
 #[derive(Debug, Clone)]

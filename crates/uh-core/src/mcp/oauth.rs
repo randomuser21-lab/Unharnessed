@@ -10,15 +10,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{anyhow, bail, Result};
 use tokio::time::Duration;
 
 use crate::auth::types::AuthCredential;
 
 use super::oauth_callback::{CallbackCode, CallbackServer};
 use super::oauth_discovery::{
-    TOKEN_EXPIRY_BUFFER_MS, TokenResponse, canonical_resource, discover, exchange_token,
-    generate_pkce, parse_redirect_input, random_state, register_client, validated_https_url,
+    canonical_resource, discover, exchange_token, generate_pkce, parse_redirect_input,
+    random_state, register_client, validated_https_url, TokenResponse, TOKEN_EXPIRY_BUFFER_MS,
 };
 use super::oauth_http::OAuthHttp;
 use url::Url;

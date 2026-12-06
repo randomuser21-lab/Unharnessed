@@ -1,8 +1,8 @@
 //! Inbound event frames: the newline-delimited JSON the runtime writes on its
 //! private protocol dup of fd 1, parsed into typed events.
 
-use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// One parsed event frame.

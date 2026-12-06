@@ -33,9 +33,9 @@ pub mod context_store;
 // emergency nudge that drives adoption lives in the child; both are adapted from
 // billion-context (https://github.com/ranxianglei/billion-context, MIT).
 pub mod acp;
-pub mod nudge;
 #[cfg(test)]
 mod acp_tests;
+pub mod nudge;
 use summarization::{history_summary_completion_budget, turn_prefix_summary_completion_budget};
 // Re-exported for the test seam (`compact_session::tests` reaches it via
 // `use super::*`); production builds the request bodies once and estimates

@@ -10,7 +10,7 @@
 mod event;
 mod request;
 
-pub use event::{Event, parse_event};
+pub use event::{parse_event, Event};
 pub use request::Request;
 
 /// Protocol version the manager speaks; the runtime announces its own in the

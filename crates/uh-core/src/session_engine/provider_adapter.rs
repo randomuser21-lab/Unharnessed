@@ -295,7 +295,9 @@ impl ModelStream for PumpedStream {
             // Drain events the consumer did not read so the terminal result
             // (and the request_end log) settles.
             while stream.next_event().await.is_some() {}
-            Ok(uh_agent::types::AssistantMessage::from(stream.result().await))
+            Ok(uh_agent::types::AssistantMessage::from(
+                stream.result().await,
+            ))
         })
     }
 

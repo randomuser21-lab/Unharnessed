@@ -415,13 +415,11 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
             continue;
         }
         let converted = match message {
-            AgentMessage::BashExecution(bash) => {
-                AgentMessage::User(UserMessage {
-                    content: UserContent::Blocks(vec![text_block(bash_execution_to_text(bash))]),
-                    timestamp: bash.timestamp,
-                    rest: serde_json::Map::default(),
-                })
-            }
+            AgentMessage::BashExecution(bash) => AgentMessage::User(UserMessage {
+                content: UserContent::Blocks(vec![text_block(bash_execution_to_text(bash))]),
+                timestamp: bash.timestamp,
+                rest: serde_json::Map::default(),
+            }),
             AgentMessage::Custom(custom) => {
                 // TS wraps a string content into a text-part array and
                 // passes block content through (the request's cacheable

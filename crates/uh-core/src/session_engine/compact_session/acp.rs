@@ -20,9 +20,7 @@ use std::sync::{Arc, OnceLock};
 use uh_agent::agent::Agent;
 use uh_types::session::AgentMessage as SessionAgentMessage;
 
-use super::super::compaction::{
-    compaction_threshold, estimate_context_tokens, CompactionSettings,
-};
+use super::super::compaction::{compaction_threshold, estimate_context_tokens, CompactionSettings};
 use super::context_store::ContextSideStore;
 use crate::session::manager::SessionManager;
 
@@ -144,12 +142,19 @@ fn parse_header(line: &str) -> Option<(usize, usize, Option<String>)> {
     }
     let start = first;
     // A range separator (`-` or en-dash) followed by a second ref.
-    if let Some(after) = tail.strip_prefix('-').or_else(|| tail.strip_prefix('\u{2013}')) {
+    if let Some(after) = tail
+        .strip_prefix('-')
+        .or_else(|| tail.strip_prefix('\u{2013}'))
+    {
         let after = after.trim_start();
         if let Some(after) = after.strip_prefix('m') {
             let (second, topic) = split_ref(after)?;
             let topic = topic.trim();
-            return Some((start, second, (!topic.is_empty()).then(|| topic.to_string())));
+            return Some((
+                start,
+                second,
+                (!topic.is_empty()).then(|| topic.to_string()),
+            ));
         }
     }
     // Single-ref form: the tail (if any) is the topic.
@@ -240,7 +245,9 @@ fn addressable(session: &SessionManager) -> Vec<(String, SessionAgentMessage)> {
     // Mirror build_session_context: the LAST compaction on the path is the
     // active boundary; its summary leads, then the retained tail, then the
     // rows after it.
-    let compaction = path.iter().rposition(|e| matches!(e, FileEntry::Compaction { .. }));
+    let compaction = path
+        .iter()
+        .rposition(|e| matches!(e, FileEntry::Compaction { .. }));
     if let Some(ci) = compaction {
         let payload = match &path[ci] {
             FileEntry::Compaction { payload, .. } => payload.clone(),
@@ -303,10 +310,7 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
     let total = items.len();
     // Validate every range first, so a bad range aborts before any write.
     for block in &blocks {
-        if block.start == 0
-            || block.end < block.start
-            || block.end > total
-        {
+        if block.start == 0 || block.end < block.start || block.end > total {
             anyhow::bail!(
                 "compress: range m{:05}-m{:05} out of bounds (1..={total})",
                 block.start,
@@ -360,10 +364,8 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
         .get(last_end)
         .map(|(id, _)| id.clone())
         .unwrap_or_default();
-    let tokens_before = estimate_context_tokens(
-        &items.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(),
-    )
-    .tokens;
+    let tokens_before =
+        estimate_context_tokens(&items.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()).tokens;
     session.append_compaction(uh_types::session::CompactionEntry {
         summary,
         first_kept_entry_id,
@@ -381,7 +383,10 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
         let loop_messages = super::super::compaction_arms::rebuilt_loop_messages_typed(rebuilt);
         agent.set_messages(loop_messages).await;
     }
-    Ok(format!("compressed {} block(s) into the reversible store", blocks.len()))
+    Ok(format!(
+        "compressed {} block(s) into the reversible store",
+        blocks.len()
+    ))
 }
 
 /// One compressible span: 1-based inclusive message range, the message count,
@@ -400,8 +405,7 @@ pub struct CompressibleSpan {
 #[must_use]
 pub fn compressible_spans(rt: &AcpRuntime, session: &SessionManager) -> Vec<CompressibleSpan> {
     let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> =
-        items.iter().map(|(_, m)| m.clone()).collect();
+    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
     // The recent-keep tail (by token budget) is not compressible.
     let mut kept_tokens = 0u64;
     let mut keep_from = messages.len();
@@ -435,8 +439,7 @@ pub fn compressible_spans(rt: &AcpRuntime, session: &SessionManager) -> Vec<Comp
 #[must_use]
 pub fn nudge_inputs(rt: &AcpRuntime, session: &SessionManager) -> (u64, Vec<CompressibleSpan>) {
     let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> =
-        items.iter().map(|(_, m)| m.clone()).collect();
+    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
     let estimate = estimate_context_tokens(&messages).tokens;
     (estimate, compressible_spans(rt, session))
 }
@@ -446,8 +449,7 @@ pub fn nudge_inputs(rt: &AcpRuntime, session: &SessionManager) -> (u64, Vec<Comp
 #[must_use]
 pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
     let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> =
-        items.iter().map(|(_, m)| m.clone()).collect();
+    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
     let estimate = estimate_context_tokens(&messages);
     let settings = CompactionSettings {
         enabled: true,
@@ -462,7 +464,11 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
     };
     format!(
         "context: ~{} tokens / window {} (threshold {})\nmessages: {} (compressible: {})",
-        estimate.tokens, rt.window, threshold, messages.len(), range
+        estimate.tokens,
+        rt.window,
+        threshold,
+        messages.len(),
+        range
     )
 }
 
@@ -474,11 +480,13 @@ pub fn annotate(messages: &[uh_types::ai::Message]) -> Vec<uh_types::ai::Message
     use uh_types::ai::{
         AssistantContentBlock, Message, TextContent, UserContent, UserContentBlock,
     };
-    let text_block = |text: String| UserContentBlock::Text(TextContent {
-        text,
-        text_signature: None,
-        rest: serde_json::Map::default(),
-    });
+    let text_block = |text: String| {
+        UserContentBlock::Text(TextContent {
+            text,
+            text_signature: None,
+            rest: serde_json::Map::default(),
+        })
+    };
     messages
         .iter()
         .enumerate()
@@ -578,8 +586,7 @@ fn wire_tokens(message: &uh_types::ai::Message) -> u64 {
                 AssistantContentBlock::Thinking(thinking) => chars(&thinking.thinking),
                 AssistantContentBlock::ToolCall(call) => {
                     chars(&call.name)
-                        + serde_json::to_string(&call.arguments)
-                            .map_or(0, |json| chars(&json))
+                        + serde_json::to_string(&call.arguments).map_or(0, |json| chars(&json))
                 }
             })
             .sum(),
@@ -595,7 +602,6 @@ fn wire_tokens(message: &uh_types::ai::Message) -> u64 {
     };
     total.div_ceil(4)
 }
-
 
 /// Run a `search_context` call: grep every stored block summary for `query`
 /// (case-insensitive) and return up to `limit` hits (default 5), each a key, a
@@ -658,9 +664,7 @@ pub async fn acp_decompress(
     }
     let record = rt.store.decompress(block_id)?;
     let Some(record) = record else {
-        return Ok(format!(
-            "decompress: no block stored under {block_id:?}"
-        ));
+        return Ok(format!("decompress: no block stored under {block_id:?}"));
     };
     if let Some(path) = to_file {
         let path = path.trim();

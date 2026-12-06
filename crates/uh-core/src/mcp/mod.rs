@@ -42,7 +42,7 @@ pub use fetch_lane::refresh_plugins_catalog_for;
 pub(crate) use manager::ResolvedIntegration;
 pub use manager::{BeginLoginFn, BeginLoginFuture, McpManager, McpManagerOptions};
 pub use manager_catalog::{install_static_token, remove_mcp_connection};
-pub use oauth::{McpLoginUi, mcp_login};
+pub use oauth::{mcp_login, McpLoginUi};
 pub use oauth_http::{OAuthHttp, OAuthHttpRequest, OAuthHttpResponse, ReqwestOAuthHttp};
 pub use probe::PROBE_ERROR_UNAUTHORIZED;
 

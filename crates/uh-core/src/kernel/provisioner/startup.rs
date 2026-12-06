@@ -6,9 +6,9 @@ use std::sync::Arc;
 use anyhow::anyhow;
 
 use crate::kernel::bootstrap::{
-    KernelBootstrapProgressHandler, build_rlm_bootstrap_code, parse_unavailable_python_skills,
+    build_rlm_bootstrap_code, parse_unavailable_python_skills, KernelBootstrapProgressHandler,
 };
-use crate::kernel::manager::{KernelStartOptions, ReplKernelManager, tail_start};
+use crate::kernel::manager::{tail_start, KernelStartOptions, ReplKernelManager};
 use crate::kernel::shared::ExecuteStatus;
 use crate::kernel::shared::{
     ExecuteOptions, KernelManagerOptions, KernelShutdownOptions, KernelSnapshotConfig,

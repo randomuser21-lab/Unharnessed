@@ -6,7 +6,7 @@ use crate::auth::manager::AuthStorage;
 use crate::kernel::shared::HostRequestHandlers;
 use crate::mcp::config::{AcpMcpServerConfig, McpServerConfig};
 
-use super::{McpManager, McpManagerOptions, is_generic_server_name};
+use super::{is_generic_server_name, McpManager, McpManagerOptions};
 
 fn test_auth_storage() -> AuthStorage {
     AuthStorage::in_memory(
@@ -102,11 +102,9 @@ fn stdio_and_env_token_servers_are_enabled() {
         },
     );
     let manager = catalog_manager_with(Some(override_servers));
-    assert!(
-        manager
-            .get_enabled_persistent_generic_servers()
-            .contains(&"linear".to_string())
-    );
+    assert!(manager
+        .get_enabled_persistent_generic_servers()
+        .contains(&"linear".to_string()));
 }
 
 #[test]
@@ -288,11 +286,9 @@ async fn list_connections_host_handler_serves_the_inventory() {
     // sort by connectionId.
     let mut ids = Vec::new();
     for entry in connections {
-        assert!(
-            entry["connectionId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        );
+        assert!(entry["connectionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
         assert!(entry["status"].as_str().is_some());
         assert!(entry["transport"].as_str().is_some());
         ids.push(entry["connectionId"].as_str().unwrap().to_string());
