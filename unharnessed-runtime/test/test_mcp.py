@@ -324,6 +324,37 @@ class McpRegistryTest(unittest.TestCase):
         opening = None
         run(scenario())
 
+    def test_open_reaps_lifecycle_across_repeated_cancellation(self):
+        # A second interrupt during open()'s cancellation cleanup must not
+        # orphan the lifecycle task. An orphan keeps running its finally (anyio
+        # aclose, a blocking stderr join) on the only loop thread and
+        # contaminates every later cell (the KeyboardInterrupt storm).
+        generation = mcp._Generation("svc", {"type": "stdio"})
+        state = {"done": False}
+
+        async def lifecycle(ready):
+            try:
+                await asyncio.sleep(3600)  # startup never completes
+            finally:
+                await asyncio.sleep(0.05)  # slow cleanup
+                state["done"] = True
+
+        async def scenario():
+            with mock.patch.object(generation, "_run_lifecycle", lifecycle):
+                opening = asyncio.create_task(generation.open())
+                await asyncio.sleep(0.05)
+                opening.cancel()  # first interrupt
+                await asyncio.sleep(0.02)
+                opening.cancel()  # second interrupt during the cleanup await
+                with self.assertRaises(asyncio.CancelledError):
+                    await opening
+            # The lifecycle is fully reaped before open() propagated, so no
+            # background task is left running on the loop.
+            self.assertTrue(generation._lifecycle.done())
+            self.assertTrue(state["done"])
+
+        run(scenario())
+
     def test_stdio_env_is_scrubbed_and_tagged(self):
         with mock.patch.dict(os.environ, {"PATH": "/bin", "SECRET": "value", "UNRELATED": "no"}, clear=True):
             env = mcp._stdio_env({"env": {"TOKEN": {"env": "SECRET"}}})
