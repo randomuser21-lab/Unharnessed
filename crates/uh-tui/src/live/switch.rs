@@ -1,0 +1,230 @@
+use super::{
+    history, json, typed_query, Agent, Came, Chat, History, KeyCode, KeyEvent, KeyModifiers,
+    Launch, Leaving, Session, Stage, EXIT_WAIT,
+};
+
+impl Session {
+    /// An agent starts with `args`: the session's, from now on.
+    pub(super) fn launch(&mut self, args: Vec<String>) {
+        self.run += 1;
+        let (run, tell) = (self.run, self.tell.clone());
+        let launch = Launch {
+            args,
+            ..self.start.launch.clone()
+        };
+        let agent = Agent::start(&launch, move |told| {
+            let _ = tell.send(Came::Agent(run, told));
+        });
+        match agent {
+            Ok(agent) => {
+                self.agent = Some(agent);
+                self.begin();
+            }
+            Err(error) => {
+                let now = self.now();
+                let how = format!("The agent could not start: {error}");
+                self.chat.stopped(now, &how, &[]);
+                self.stage = Stage::Over;
+            }
+        }
+    }
+
+    /// The session's agent is let go of: its input closes, it saves its
+    /// kernel and exits, on a thread of its own; until then it holds its
+    /// conversation.
+    pub(super) fn let_go(&mut self) {
+        let Some(agent) = self.agent.take() else {
+            return;
+        };
+        let held = (self.chat.saved.as_ref()).map(|(id, _)| id.clone());
+        let (run, tell) = (self.run, self.tell.clone());
+        let thread = std::thread::spawn(move || {
+            let saved = agent.stop(EXIT_WAIT).is_some();
+            let _ = tell.send(Came::Left(run));
+            saved
+        });
+        self.leaving.push(Leaving { run, held, thread });
+    }
+
+    /// An agent let go of has exited: the conversation that waited for it starts.
+    pub(super) fn left(&mut self, run: u64) {
+        let Some(at) = self.leaving.iter().position(|leaving| leaving.run == run) else {
+            return;
+        };
+        let leaving = self.leaving.remove(at);
+        let saved = leaving.thread.join().unwrap_or(false);
+        let held =
+            |id: &String| (self.leaving.iter()).any(|leaving| leaving.held.as_ref() == Some(id));
+        if !saved {
+            // Killed before it saved its kernel: the conversation that waited
+            // for it must not open on a kernel that was never written.
+            let now = self.now();
+            self.chat.told(
+                now,
+                "The conversation that was waiting was not opened: the agent did not save its kernel.",
+            );
+            return;
+        }
+        if self.next.as_ref().is_some_and(|(id, _)| !held(id)) {
+            if let Some((_, args)) = self.next.take() {
+                self.launch(args);
+            }
+        }
+    }
+
+    /// The session leaves its conversation for another: a new one, or the
+    /// saved one of that id and file. Its agent is let go of and another
+    /// starts; what waited to be sent comes back to the message box, and
+    /// what is written there stays.
+    pub(super) fn turn_to(&mut self, saved: Option<(String, String)>) {
+        self.unqueue();
+        self.let_go();
+        self.leave();
+        self.desk.fresh();
+        self.chat = Chat::default();
+        self.said.clear();
+        (self.next, self.owed) = (None, false);
+        self.offered = false;
+        (self.control, self.pressed) = (None, None);
+        self.edit = None;
+        self.start.first = None;
+        self.start.images.clear();
+        self.start.resumes = saved.is_some();
+        let Some((id, file)) = saved else {
+            return self.launch(self.start.fresh.clone());
+        };
+        let mut args = self.start.saved.clone();
+        args.push(format!("--resume={file}"));
+        // The agent that leaves it holds its file until it has exited.
+        if (self.leaving.iter()).any(|leaving| leaving.held.as_ref() == Some(&id)) {
+            self.stage = Stage::Waiting;
+            self.next = Some((id, args));
+            let now = self.now();
+            (self.chat).told(now, "Waiting for this conversation's kernel to be saved…");
+        } else {
+            self.launch(args);
+        }
+    }
+
+    /// A new conversation, unless this one is: nothing was asked in it yet.
+    /// A switch to a saved conversation may be parked on the kernel its old
+    /// agent still holds: that conversation must not open after this one.
+    pub(super) fn new_chat(&mut self) {
+        let parked = self.next.is_some();
+        let new = self.chat.turns.is_empty() && !self.chat.busy() && self.stage != Stage::Over;
+        if parked || !new {
+            // Also clears `next` and starts a fresh agent: in `Waiting` there
+            // is no agent to leave, so only clearing it would leave none.
+            self.turn_to(None);
+            if parked {
+                let now = self.now();
+                self.chat.told(
+                    now,
+                    "The conversation that was waiting was not opened: this is a new chat.",
+                );
+            }
+        } else {
+            self.leave();
+            (self.desk.ui.history, self.desk.ui.pick) = (None, None);
+        }
+    }
+
+    /// The saved conversations' screen opens, on what the agent now lists
+    /// of them; an agent that ended is replaced first, on a new conversation.
+    pub(super) fn history(&mut self) {
+        if self.stage == Stage::Over {
+            self.turn_to(None);
+        }
+        self.leave();
+        self.desk.ui.pick = None;
+        self.desk.ui.history = Some(History::default());
+        self.relist();
+    }
+
+    /// The folder's saved conversations are asked for, now or once the session is open.
+    pub(super) fn relist(&mut self) {
+        if self.open().is_some() {
+            self.ask("session/list", &json!({ "cwd": self.start.cwd }));
+        } else {
+            self.owed = true;
+        }
+    }
+
+    /// A saved conversation takes the screen; the one that is there already stays.
+    pub(super) fn resume(&mut self, id: &str) {
+        let saved = (self.chat.history.iter().flatten()).find(|chat| chat.id == id);
+        let Some(saved) = saved.cloned() else {
+            return;
+        };
+        if saved.current {
+            self.desk.ui.history = None;
+        } else {
+            self.turn_to(Some((saved.id, saved.path)));
+        }
+    }
+
+    /// What deletes a saved conversation: its row asks once more, then it is.
+    pub(super) fn forget(&mut self, id: &str) {
+        let Some(history) = &mut self.desk.ui.history else {
+            return;
+        };
+        if history.asking.as_deref() == Some(id) {
+            history.asking = None;
+            self.ask(history::DELETE, &json!({ "sessionId": id }));
+        } else {
+            history.ask(id);
+        }
+    }
+
+    /// A key on the saved conversations' screen; answers whether the
+    /// session goes on. The arrows choose a row, Enter opens it, Delete
+    /// asks to delete it and Enter then does; Esc steps back; what is typed
+    /// filters the rows.
+    pub(super) fn history_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.desk.page();
+        let saved = self.chat.history.as_deref().unwrap_or_default();
+        let Some(history) = &mut self.desk.ui.history else {
+            return true;
+        };
+        let on = history
+            .on(saved)
+            .map(|chat| (chat.id.clone(), chat.current));
+        // Where Delete has nothing of the filter to delete, it is the row's.
+        let ended = history.query.caret() == history.query.text().len();
+        match key.code {
+            KeyCode::Char('q') if ctrl => return false,
+            // What opened the screen closes it.
+            KeyCode::Char('r') if ctrl => self.desk.ui.history = None,
+            KeyCode::Esc | KeyCode::Char('c') if key.code == KeyCode::Esc || ctrl => {
+                if history.asking.take().is_some() {
+                } else if !history.query.is_empty() {
+                    history.query.take();
+                    history.searched();
+                } else {
+                    self.desk.ui.history = None;
+                }
+            }
+            KeyCode::Enter => match (history.asking.clone(), on) {
+                (Some(id), _) => self.forget(&id),
+                (None, Some((id, _))) => self.resume(&id),
+                (None, None) => {}
+            },
+            KeyCode::Delete if ended => {
+                if let Some((id, false)) = on {
+                    self.forget(&id);
+                }
+            }
+            KeyCode::Up => history.step(-1, saved),
+            KeyCode::Down => history.step(1, saved),
+            KeyCode::PageUp => self.desk.scroll(-page),
+            KeyCode::PageDown => self.desk.scroll(page),
+            _ => {
+                if typed_query(&mut history.query, key) {
+                    history.searched();
+                }
+            }
+        }
+        true
+    }
+}
