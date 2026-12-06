@@ -241,6 +241,10 @@ impl ReplKernelManager {
             let mut g = lock(&self.inner.guarded);
             g.active_execution = Some(execution.clone());
         }
+        // Wake the busy-cell watchdog (and any reuse waiter) that the active
+        // execution changed: the watchdog's enable-before-check wait is
+        // event-driven and would otherwise sleep until its deadline.
+        self.inner.busy_notify.notify_waiters();
 
         // Abort watcher: interrupts the kernel out-of-band, then force-aborts
         // after the grace window if the runtime did not settle the cell.
