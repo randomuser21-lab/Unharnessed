@@ -1,8 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use serde::Deserialize;
-
 use super::compact_session::nudge::{self, NudgeVoice};
 use super::compact_session::CompactOutcome;
 use super::{
@@ -10,6 +8,15 @@ use super::{
     session_message_to_loop, standard_message, AgentMessage, AgentSession, SessionAgentMessage,
     TrailingAssistantFilter,
 };
+
+// The arms are one concern of the session; the helpers they lean on and
+// their tests are children of this module.
+mod helpers;
+
+// The typed loop/session conversion pair is also reached through this
+// path by `compact_session::acp` and `session_commands`.
+pub(crate) use helpers::rebuilt_loop_messages_typed;
+use helpers::{compaction_summary_timestamp, early_growth_due, threshold_due};
 
 impl AgentSession {
     /// The latest compaction boundary in the live loop context, if any
@@ -123,7 +130,10 @@ impl AgentSession {
     /// turn boundary reads its window / keep-recent budget and compressible spans
     /// to build the adoption nudge. `None` (hierarchical path) leaves the nudge
     /// dormant.
-    pub fn set_acp_runtime(&mut self, runtime: Option<Arc<super::compact_session::acp::AcpRuntime>>) {
+    pub fn set_acp_runtime(
+        &mut self,
+        runtime: Option<Arc<super::compact_session::acp::AcpRuntime>>,
+    ) {
         self.acp = runtime;
     }
 
@@ -634,367 +644,8 @@ impl AgentSession {
     }
 }
 
-/// The compaction boundary timestamp one loop message carries, read as a
-/// typed field instead of serializing every message to `Value` and back:
-/// only a custom `compactionSummary` row can hold a summary, so every other
-/// row is skipped by shape.
-///
-#[must_use]
-fn compaction_summary_timestamp(message: &AgentMessage) -> Option<u64> {
-    let AgentMessage::Custom(custom) = message else {
-        return None;
-    };
-    if custom.role != "compactionSummary" {
-        return None;
-    }
-    let summary = uh_types::session::CompactionSummaryMessage::deserialize(&custom.payload).ok()?;
-    Some(summary.timestamp)
-}
-
-/// Whether the typed loop -> session conversion produces exactly the row the
-/// old JSON round-trip did. The agent types carry no `rest` catch-all, so the
-/// only values that need the slow path are ones the session wire types
-/// cannot represent: negative loop timestamps (session timestamps are
-/// `u64`), non-object tool-call arguments (`JsonMap`), non-finite usage costs
-/// (`JsNumber` rejects the `null` a non-finite `f64` serializes to), and
-/// diagnostics whose loosely typed `error`/`details` payloads do not fit
-/// the session diagnostic shape. Custom rows need no check: the typed helper
-/// converts them through the very same role gate and JSON round-trip.
-#[must_use]
-fn typed_session_conversion_safe(message: &AgentMessage) -> bool {
-    use uh_agent::types::{AgentMessage as LoopMessage, AssistantContent, Message};
-    match message {
-        LoopMessage::Custom(_) => true,
-        LoopMessage::Standard(Message::User(user)) => user.timestamp >= 0,
-        LoopMessage::Standard(Message::ToolResult(result)) => result.timestamp >= 0,
-        LoopMessage::Standard(Message::Assistant(assistant)) => {
-            assistant.timestamp >= 0
-                && [
-                    assistant.usage.cost.input,
-                    assistant.usage.cost.output,
-                    assistant.usage.cost.cache_read,
-                    assistant.usage.cost.cache_write,
-                    assistant.usage.cost.total,
-                ]
-                .iter()
-                .all(|value| value.is_finite())
-                && assistant.content.iter().all(|block| match block {
-                    AssistantContent::ToolCall(call) => call.arguments.is_object(),
-                    AssistantContent::Text(_) | AssistantContent::Thinking(_) => true,
-                })
-                && diagnostics_session_safe(assistant.diagnostics.as_deref())
-        }
-    }
-}
-
-/// Serde's exact requirements for an assistant diagnostic to survive the
-/// session round-trip (a malformed `error`/`details` used to drop the whole
-/// assistant message, while the typed conversion would keep it).
-#[must_use]
-fn diagnostics_session_safe(
-    diagnostics: Option<&[uh_agent::types::AssistantMessageDiagnostic]>,
-) -> bool {
-    diagnostics.is_none_or(|items| {
-        items.iter().all(|diagnostic| {
-            diagnostic.timestamp >= 0
-                && match &diagnostic.details {
-                    None | Some(serde_json::Value::Object(_)) => true,
-                    Some(_) => false,
-                }
-                && match &diagnostic.error {
-                    None => true,
-                    Some(serde_json::Value::Object(map)) => {
-                        map.get("message").is_some_and(serde_json::Value::is_string)
-                            && map.get("code").is_none_or(|code| {
-                                code.is_string() || code.is_number() || code.is_null()
-                            })
-                            && ["name", "stack"]
-                                .iter()
-                                .all(|key| map.get(*key).is_none_or(serde_json::Value::is_string))
-                    }
-                    Some(_) => false,
-                }
-        })
-    })
-}
-
-/// One loop message in session shape for the threshold check: typed on the
-/// common path (no intermediate `Value` tree), with the old round-trip kept
-/// only for the loose values the typed conversion cannot reproduce.
-#[must_use]
-fn threshold_session_message(message: &AgentMessage) -> Option<SessionAgentMessage> {
-    if typed_session_conversion_safe(message) {
-        provider_adapter::agent_message_to_session(message)
-    } else {
-        serde_json::from_value(serde_json::to_value(message).ok()?).ok()
-    }
-}
-
-/// One session row in the loop's shape, typed on the roles the loop models
-/// as standard messages: the live-context rebuild converts a whole
-/// transcript row by row, and the shared wire-shape path it replaces built a
-/// `Value` tree per row and parsed it straight back. The rows the loop only
-/// carries as custom rows (app custom rows, `bashExecution`,
-/// `compactionSummary`) keep that path: their payload is the wire object
-/// itself, so only the round-trip reproduces it.
-#[must_use]
-pub(super) fn session_message_to_loop_typed(message: SessionAgentMessage) -> Option<AgentMessage> {
-    use uh_agent::types::{CustomAgentMessage, Message};
-    let standard = match message {
-        SessionAgentMessage::User(user) => Message::User(user.into()),
-        SessionAgentMessage::Assistant(assistant) => Message::Assistant(assistant.into()),
-        SessionAgentMessage::ToolResult(result) => Message::ToolResult(result.into()),
-        SessionAgentMessage::BashExecution(bash) => {
-            return Some(AgentMessage::Custom(CustomAgentMessage {
-                role: "bashExecution".to_string(),
-                payload: serde_json::to_value(&bash).ok()?,
-            }));
-        }
-        other => return session_message_to_loop(&other),
-    };
-    Some(AgentMessage::Standard(standard))
-}
-
-/// The live-context rebuild's conversion half: the rebuilt session rows in
-/// the loop's shape, converted row by row without the per-row JSON
-/// round-trip. Rows the shared wire-shape conversion cannot represent drop,
-/// exactly like the inline closures this replaced.
-pub(super) fn rebuilt_loop_messages_typed(rebuilt: Vec<SessionAgentMessage>) -> Vec<AgentMessage> {
-    rebuilt
-        .into_iter()
-        .filter_map(session_message_to_loop_typed)
-        .collect()
-}
-
-/// The early growth trigger over loop messages: whether the live context is
-/// past [`compaction::COMPACT_TRIGGER_RATIO`] of the model's window AND has
-/// grown by at least [`compaction::compact_growth_floor`] tokens since the
-/// last compaction. The baseline is the POST-compaction context size (the
-/// kept tail after the last compaction, [`compaction::post_compaction_tokens`]),
-/// not the pre-compaction `tokensBefore` peak; the whole context when the
-/// session has never compacted. Growth is measured against that baseline so
-/// the arm is reachable before the 0.95 backstop in [`threshold_due`], which
-/// stays as the net. Respects `settings.enabled` like the threshold arm.
-fn early_growth_due(
-    messages: &[AgentMessage],
-    model: &uh_types::ai::Model,
-    settings: &compaction::CompactionSettings,
-) -> bool {
-    if !settings.enabled || model.context_window == 0 {
-        return false;
-    }
-    // The live loop context in session shape, the same conversion the
-    // threshold arm uses.
-    let messages: Vec<SessionAgentMessage> = messages
-        .iter()
-        .filter_map(threshold_session_message)
-        .collect();
-    let Some(context_tokens) = compaction::measured_context_tokens(&messages) else {
-        return false;
-    };
-    let ratio = context_tokens as f64 / model.context_window as f64;
-    if ratio <= compaction::COMPACT_TRIGGER_RATIO {
-        return false;
-    }
-    // Baseline on the post-compaction size, never the pre-compaction peak.
-    let baseline = compaction::post_compaction_tokens(&messages).unwrap_or(0);
-    let growth = context_tokens.saturating_sub(baseline);
-    growth >= compaction::compact_growth_floor(model.context_window)
-}
-
-/// The threshold decision over loop messages: the context against the
-/// model's window with its request output budget.
-fn threshold_due(
-    messages: &[AgentMessage],
-    model: &uh_types::ai::Model,
-    thinking_level: uh_agent::types::ThinkingLevel,
-    settings: &compaction::CompactionSettings,
-) -> bool {
-    // The live loop context in session shape, converted field by field
-    // instead of serializing every message to `Value` twice per check.
-    let messages: Vec<SessionAgentMessage> = messages
-        .iter()
-        .filter_map(threshold_session_message)
-        .collect();
-    compaction::threshold_compaction_due(
-        &messages,
-        model.context_window,
-        // The live thinking level decides whether the request folds a
-        // thinking budget on top of the base output budget.
-        compaction::output_reserve(
-            model,
-            provider_adapter::model_thinking_level(thinking_level),
-        ),
-        settings,
-    )
-}
+#[cfg(test)]
+mod typed_conversion_tests;
 
 #[cfg(test)]
-mod typed_conversion_tests {
-    use super::*;
-
-    fn row(value: serde_json::Value) -> SessionAgentMessage {
-        serde_json::from_value(value).expect("wire row")
-    }
-
-    /// The typed session -> loop conversion must produce exactly the row the
-    /// shared JSON round-trip produced: the live-context rebuild swaps the
-    /// round-trip for the typed path, and a row the two disagree on would
-    /// change what the next request carries.
-    #[test]
-    fn typed_matches_the_json_round_trip() {
-        let rows = vec![
-            row(serde_json::json!({ "role": "user", "content": "hi", "timestamp": 1 })),
-            row(
-                serde_json::json!({ "role": "user", "content": [{ "type": "text", "text": "hi" }], "timestamp": 2 }),
-            ),
-            row(
-                serde_json::json!({ "role": "assistant", "content": [{ "type": "text", "text": "yo" }], "api": "openai-completions", "provider": "p", "model": "m", "usage": { "input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } }, "stopReason": "stop", "timestamp": 3 }),
-            ),
-            row(
-                serde_json::json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "ls" } }], "api": "openai-completions", "provider": "p", "model": "m", "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } }, "stopReason": "toolUse", "timestamp": 4 }),
-            ),
-            row(
-                serde_json::json!({ "role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{ "type": "text", "text": "out" }], "isError": false, "timestamp": 5 }),
-            ),
-            row(
-                serde_json::json!({ "role": "bashExecution", "command": "ls", "output": "out", "cancelled": false, "truncated": false, "timestamp": 6 }),
-            ),
-            row(
-                serde_json::json!({ "role": "custom", "customType": "goal_context", "content": "ctx", "display": false, "timestamp": 7 }),
-            ),
-            row(
-                serde_json::json!({ "role": "compactionSummary", "summary": "s", "tokensBefore": 10, "timestamp": 8 }),
-            ),
-        ];
-        for row in rows {
-            let typed = session_message_to_loop_typed(row.clone());
-            let json = session_message_to_loop(&row);
-            assert_eq!(typed, json, "row {row:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod early_growth_tests {
-    use super::*;
-    use uh_types::ai::{AssistantMessage, StopReason, TextContent, Usage, UsageCost};
-
-    fn test_model(context_window: u64) -> uh_types::ai::Model {
-        serde_json::from_value(serde_json::json!({
-            "id": "m", "name": "m", "api": "openai-completions", "provider": "test",
-            "baseUrl": "http://localhost", "reasoning": false, "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": context_window, "maxTokens": 1000
-        }))
-        .unwrap()
-    }
-
-    fn user(text: &str, timestamp: u64) -> SessionAgentMessage {
-        SessionAgentMessage::User(uh_types::ai::UserMessage {
-            content: uh_types::ai::UserContent::Text(text.to_string()),
-            timestamp,
-            rest: serde_json::Map::default(),
-        })
-    }
-
-    fn assistant(total: u64, timestamp: u64) -> SessionAgentMessage {
-        SessionAgentMessage::Assistant(AssistantMessage {
-            content: vec![uh_types::ai::AssistantContentBlock::Text(TextContent {
-                text: "ok".to_string(),
-                text_signature: None,
-                rest: serde_json::Map::default(),
-            })],
-            api: "openai-completions".to_string(),
-            provider: "test".to_string(),
-            model: "m".to_string(),
-            response_model: None,
-            response_id: None,
-            diagnostics: None,
-            usage: Usage {
-                input: total,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                total_tokens: total,
-                cost: UsageCost::default(),
-            },
-            stop_reason: StopReason::Stop,
-            stop_reason_raw: None,
-            error_message: None,
-            timestamp,
-            rest: serde_json::Map::default(),
-        })
-    }
-
-    fn summary(tokens_before: u64, retained: Option<u64>, timestamp: u64) -> SessionAgentMessage {
-        SessionAgentMessage::CompactionSummary(uh_types::session::CompactionSummaryMessage {
-            summary: "the story so far".to_string(),
-            tokens_before,
-            retained_message_count: retained,
-            custom_instructions: None,
-            harness_digest: None,
-            harness_state_fingerprint: None,
-            timestamp,
-        })
-    }
-
-    fn to_loop(rows: &[SessionAgentMessage]) -> Vec<AgentMessage> {
-        rows.iter().filter_map(session_message_to_loop).collect()
-    }
-
-    fn settings(enabled: bool) -> compaction::CompactionSettings {
-        compaction::CompactionSettings {
-            enabled,
-            ..Default::default()
-        }
-    }
-
-    // Regression: the baseline is the POST-compaction size, not the
-    // pre-compaction `tokensBefore` peak. Here the peak (90k) is above the
-    // live context (60k): the old code computed growth = 0 and never fired;
-    // the fixed code measures growth from the kept tail and fires.
-    #[test]
-    fn early_growth_measures_from_post_compaction_not_the_peak() {
-        let model = test_model(100_000);
-        let rows = vec![
-            summary(90_000, Some(1), 1),
-            user("kept", 2),
-            assistant(60_000, 3),
-        ];
-        let messages = to_loop(&rows);
-        assert!(early_growth_due(&messages, &model, &settings(true)));
-    }
-
-    // The scaled floor: on a 100k window the floor is 45k (not the fixed
-    // 50k), so a 47k context (never compacted, baseline 0) clears it.
-    #[test]
-    fn early_growth_uses_the_scaled_floor_on_small_windows() {
-        let model = test_model(100_000);
-        let rows = vec![assistant(47_000, 1)];
-        let messages = to_loop(&rows);
-        assert!(early_growth_due(&messages, &model, &settings(true)));
-    }
-
-    // Below the scaled floor the early arm stays quiet.
-    #[test]
-    fn early_growth_quiet_below_the_floor() {
-        let model = test_model(100_000);
-        let rows = vec![assistant(44_000, 1)];
-        let messages = to_loop(&rows);
-        assert!(!early_growth_due(&messages, &model, &settings(true)));
-    }
-
-    // The early arm respects settings.enabled like the threshold arm.
-    #[test]
-    fn early_growth_respects_disabled_settings() {
-        let model = test_model(100_000);
-        let rows = vec![
-            summary(90_000, Some(1), 1),
-            user("kept", 2),
-            assistant(60_000, 3),
-        ];
-        let messages = to_loop(&rows);
-        assert!(!early_growth_due(&messages, &model, &settings(false)));
-    }
-}
+mod early_growth_tests;
