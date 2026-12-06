@@ -11,6 +11,7 @@ pub mod auto_retry;
 pub mod auxiliary_model;
 pub mod compact_session;
 pub mod compaction;
+pub mod hierarchical_compaction;
 pub mod compaction_exec;
 pub mod compaction_trace;
 pub mod compaction_utils;
