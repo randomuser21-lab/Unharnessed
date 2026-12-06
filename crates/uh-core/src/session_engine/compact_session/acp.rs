@@ -632,7 +632,11 @@ pub fn acp_search(rt: &AcpRuntime, query: &str, limit: Option<usize>) -> String 
         shown.len()
     );
     for hit in shown {
-        let _ = write!(out, "\n- {} ({} chars): {}", hit.key, hit.chars, hit.snippet);
+        let _ = write!(
+            out,
+            "\n- {} ({} chars): {}",
+            hit.key, hit.chars, hit.snippet
+        );
     }
     out
 }
