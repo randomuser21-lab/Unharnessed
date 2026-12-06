@@ -78,6 +78,7 @@ fn request_frame_matches_value_serialization() {
             path: "/tmp/s.dill".into(),
             max_bytes: 3,
             max_variable_bytes: 4,
+            replace: true,
         },
         Request::ListNames,
         Request::McpStatus {

@@ -205,6 +205,52 @@ impl Inner {
         })
     }
 
+    /// Strictly restore a namespace from explicit paths, replacing the user
+    /// namespace wholesale (names created after the snapshot was taken are
+    /// dropped). Unlike [`Self::perform_restore`] this is strict — a stopped
+    /// kernel, a failed request or a missing `done` payload is an error, not
+    /// `None` — and it bypasses the freshness memo and the restore boot hold:
+    /// a rewind/fork must leave the namespace exactly as of the target point.
+    pub(crate) async fn force_restore_snapshot(
+        self: &Arc<Self>,
+        path: &std::path::Path,
+        execution_timeout_ms: u64,
+    ) -> anyhow::Result<RestoreResult> {
+        if !self.is_running_state() {
+            anyhow::bail!("cannot restore namespace: kernel is not running");
+        }
+        let request = Request::Restore {
+            path: path.to_string_lossy().to_string(),
+            max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
+            max_variable_bytes: DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES,
+            replace: true,
+        };
+        let result = self
+            .enqueue_request(
+                request,
+                "",
+                ExecuteOptions {
+                    internal: true,
+                    ..ExecuteOptions::default()
+                },
+                Some(execution_timeout_ms),
+            )
+            .await?;
+        if result.result.status != ExecuteStatus::Ok {
+            anyhow::bail!("state restore failed: {}", describe_failure(&result.result));
+        }
+        let fields = result
+            .done_fields
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("state restore failed: no done fields"))?;
+        let failed = as_reason_array(fields, "failed");
+        Ok(RestoreResult {
+            restored: as_string_array(fields, "restored"),
+            failed,
+            path: path.to_path_buf(),
+        })
+    }
+
     fn is_running_state(&self) -> bool {
         lock(&self.guarded).state == KernelState::Running
     }
@@ -356,6 +402,7 @@ impl Inner {
             max_variable_bytes: cfg
                 .max_variable_bytes
                 .unwrap_or(DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+            replace: false,
         };
         let result = self
             .enqueue_request(

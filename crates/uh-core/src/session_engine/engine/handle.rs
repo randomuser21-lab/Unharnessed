@@ -31,10 +31,37 @@ impl SessionEngine {
         std::sync::Arc::clone(&self.ipython_jobs)
     }
 
+    /// Capture the kernel namespace as it stands now, keyed by `entry_id` (the
+    /// turn-start leaf the conversation rewinds to), so a later rewind to that
+    /// point can revive it. Called at turn start, before the prompt's cells run:
+    /// the snapshot is the namespace the conversation had reached. Best-effort —
+    /// an ephemeral session (no artifact dir), a stopped kernel or a failed
+    /// capture is a no-op, and the rewind then leaves the namespace as it is.
+    pub async fn capture_rewind_point(&self, entry_id: &str) {
+        let artifact_dir = self
+            .session
+            .shared_persistence()
+            .lock()
+            .await
+            .get_session_artifact_dir();
+        let Some(dir) = artifact_dir
+            .as_ref()
+            .and_then(|dir| crate::kernel::state_snapshot::rewind_snapshot_dir_in(dir, entry_id))
+        else {
+            return;
+        };
+        self.provisioner
+            .capture_rewind_snapshot(&dir, crate::kernel::shared::SNAPSHOT_EXECUTION_TIMEOUT_MS)
+            .await;
+    }
+
     /// Go back to `entry_id`, an entry on the current branch, while no
     /// turn runs: the conversation goes on from there, what came after
     /// stays in the file on a branch of its own, and the todo state follows
-    /// the branch. The kernel keeps what it holds.
+    /// the branch. The kernel namespace is restored to the snapshot captured
+    /// at that point (names created later disappear), so the REPL matches the
+    /// rewound context; with no snapshot for the point the kernel is left as
+    /// it is.
     ///
     /// # Errors
     ///
@@ -47,9 +74,25 @@ impl SessionEngine {
         let mut todo = self.todo_driver.lock().await;
         self.session.rewind_to(entry_id).await?;
         let persistence = self.session.shared_persistence();
-        let session = persistence.lock().await;
-        todo.reload_from_branch(&session);
-        ledger.reload_from_branch(&session);
+        let artifact_dir = {
+            let session = persistence.lock().await;
+            todo.reload_from_branch(&session);
+            ledger.reload_from_branch(&session);
+            session.get_session_artifact_dir()
+        };
+        drop(ledger);
+        drop(todo);
+        // Restore the kernel namespace to the rewound point. After the session
+        // lock is released so the kernel request never runs under it.
+        if let Some(dir) = artifact_dir
+            .as_ref()
+            .and_then(|dir| crate::kernel::state_snapshot::rewind_snapshot_dir_in(dir, entry_id))
+        {
+            let _ = self
+                .provisioner
+                .restore_rewind_snapshot(&dir, crate::kernel::shared::RESTORE_EXECUTION_TIMEOUT_MS)
+                .await;
+        }
         Ok(())
     }
 
