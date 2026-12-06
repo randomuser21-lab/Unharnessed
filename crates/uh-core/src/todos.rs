@@ -18,8 +18,8 @@ pub use plan::{
     PLAN_FILE_NAME, TODO_RESTORED_CUSTOM_TYPE,
 };
 pub use types::{
-    is_persisted_todo_state, normalize_todo_state, validate_todo_text, TodoHostResponse,
-    TodoItem, TodoState, TodoStatus, MAX_TODO_ITEMS, MAX_TODO_TEXT_CHARS, TODO_STATE_CUSTOM_TYPE,
+    is_persisted_todo_state, normalize_todo_state, validate_todo_text, TodoHostResponse, TodoItem,
+    TodoState, TodoStatus, MAX_TODO_ITEMS, MAX_TODO_TEXT_CHARS, TODO_STATE_CUSTOM_TYPE,
 };
 
 #[cfg(test)]

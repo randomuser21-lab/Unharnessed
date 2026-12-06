@@ -34,15 +34,13 @@ const ABOUT_ROWS: usize = 3;
 /// The agent's commands the menu offers: what each takes after its name,
 /// what it does in a line of the menu, and said whole (the agent's own
 /// descriptions are terse). Its others (`/autonomous`) run typed.
-const TOLD: [(&str, &str, &str, &str); 1] = [
-    (
-        "compact",
-        "instructions",
-        "Summarizes the conversation to free context.",
-        "Summarizes the conversation so far, to free room in the context. \
+const TOLD: [(&str, &str, &str, &str); 1] = [(
+    "compact",
+    "instructions",
+    "Summarizes the conversation to free context.",
+    "Summarizes the conversation so far, to free room in the context. \
          Instructions, if you write some, say what the summary should keep.",
-    ),
-];
+)];
 /// The screen's own commands: the name of each, the other names it goes
 /// by, and what it does.
 const OWN: [(&str, &[&str], &str); 7] = [

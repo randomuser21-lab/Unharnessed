@@ -446,12 +446,7 @@ mod tests {
         let boolean = boolean_flag_spellings();
         // Value flags (long + the multi-char shorts normalized away, plus the
         // optional-value `--resume`/`-r`).
-        for long in [
-            "--model",
-            "--provider",
-            "--mode",
-            "--system-prompt",
-        ] {
+        for long in ["--model", "--provider", "--mode", "--system-prompt"] {
             assert!(value.contains(long), "{long} should be a value flag");
         }
         assert!(value.contains("--resume") && value.contains("-r"));

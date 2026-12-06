@@ -257,7 +257,6 @@ impl SessionWakes {
     pub(crate) fn end_quota_episode(&self) {
         self.state().quota_parks_used = 0;
     }
-
 }
 
 fn ipython_notice_matches(row: &uh_types::session::CustomMessage, handle: &str) -> bool {

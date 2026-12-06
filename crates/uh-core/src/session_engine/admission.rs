@@ -135,9 +135,14 @@ impl AgentSession {
     async fn side_enter(&self) {
         self.side_cleanup().await;
         let mut len = 0;
-        self.agent.mutate_messages(|messages| len = messages.len()).await;
-        *self.side.mark.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(len);
+        self.agent
+            .mutate_messages(|messages| len = messages.len())
+            .await;
+        *self
+            .side
+            .mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(len);
         self.side.suppress.store(true, Ordering::Relaxed);
     }
 

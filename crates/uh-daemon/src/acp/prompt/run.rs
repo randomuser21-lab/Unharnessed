@@ -96,11 +96,12 @@ pub(super) async fn run_prompt_turn(
     let session_command = match &start {
         TurnStart::Prompt { prompt, side, .. } => {
             // A side question never compacts or classifies as a command.
-            !*side && mode
-                .engine
-                .session
-                .classify_session_command(&prompt.text)
-                .is_some()
+            !*side
+                && mode
+                    .engine
+                    .session
+                    .classify_session_command(&prompt.text)
+                    .is_some()
         }
         TurnStart::Wake(_) => false,
     };
@@ -290,9 +291,7 @@ pub(super) async fn run_prompt_turn(
                     .await;
                     session.producer().finish_prompt(turn_id).await;
                     if let Some(id) = &id {
-                        let _ = tx
-                            .send_response(internal_error(id, &failure))
-                            .await;
+                        let _ = tx.send_response(internal_error(id, &failure)).await;
                     }
                     clear_prompt_slot(&state, &session, &session_id, generation).await;
                     return;
@@ -330,9 +329,7 @@ pub(super) async fn run_prompt_turn(
             .await;
             session.producer().finish_prompt(turn_id).await;
             if let Some(id) = &id {
-                let _ = tx
-                    .send_response(internal_error(id, &failure))
-                    .await;
+                let _ = tx.send_response(internal_error(id, &failure)).await;
             }
             clear_prompt_slot(&state, &session, &session_id, generation).await;
             return;

@@ -124,15 +124,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         }
     }
     let area = (MARGIN, composer, column, box_rows);
-    let (stop, links) = self::composer(
-        canvas,
-        chat,
-        &laid,
-        area,
-        ui,
-        noted.as_ref(),
-        &tray,
-    );
+    let (stop, links) = self::composer(canvas, chat, &laid, area, ui, noted.as_ref(), &tray);
     spots.extend(links);
     let field = (!ui.draft.is_empty()).then(|| {
         let wide = column.saturating_sub(4);
@@ -168,11 +160,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
 /// changed, the images, what is said of them; and a row before the message
 /// where there is room (`roomy`). Answers how many rows they take.
 fn tops(ui: &Ui, roomy: bool, noted: Option<&(String, bool)>) -> u16 {
-    let tops = [
-        ui.editing.is_some(),
-        !ui.images.is_empty(),
-        noted.is_some(),
-    ];
+    let tops = [ui.editing.is_some(), !ui.images.is_empty(), noted.is_some()];
     match cells(tops.into_iter().filter(|top| *top).count()) {
         0 => 0,
         count => count + u16::from(roomy),
