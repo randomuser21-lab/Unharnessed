@@ -1,0 +1,313 @@
+use super::{
+    chat, files, json, mention, providers, settings, slash, Arc, Attached, Came, Connect, Duration,
+    Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
+};
+
+impl Session {
+    pub(super) fn frame(&mut self, frame: &Value) {
+        let now = self.now();
+        let answers = frame.get("id").and_then(Value::as_i64);
+        match self.stage {
+            Stage::Starting(id) if answers == Some(id) => {
+                if let Some(error) = frame.get("error") {
+                    let message = error.get("message").and_then(Value::as_str);
+                    let why = format!(
+                        "The agent refused to start: {}",
+                        message.unwrap_or("it did not say why")
+                    );
+                    self.chat.stopped(now, &why, &[]);
+                    self.stage = Stage::Over;
+                    return;
+                }
+                self.ask(providers::LIST, &json!({}));
+                // What this agent started with, and how it takes images.
+                self.read_settings();
+                if self.start.resumes {
+                    // Whatever folder it was started in: a file given by its path may be from another.
+                    let id = self.ask("session/list", &json!({}));
+                    self.stage = Stage::Finding(id);
+                } else {
+                    self.open_session(None);
+                }
+            }
+            Stage::Finding(id) if answers == Some(id) => {
+                // The conversation the agent holds, once something was asked in it.
+                let held = frame
+                    .pointer("/result/sessions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|session| {
+                        session.pointer("/_meta/unharnessed/current") == Some(&json!(true))
+                    })
+                    .and_then(|session| session.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.open_session(held.as_deref());
+            }
+            _ => {
+                // A `session/new` or `session/load` the agent refused leaves no session
+                // to write to: the conversation is over, as an agent that would not start.
+                if let Stage::Opening(id) = self.stage {
+                    if answers == Some(id) {
+                        if let Some(error) = frame.get("error") {
+                            let message = error.get("message").and_then(Value::as_str);
+                            let why = format!(
+                                "The session could not open: {}",
+                                message.unwrap_or("it did not say why")
+                            );
+                            self.chat.stopped(now, &why, &[]);
+                            self.stage = Stage::Over;
+                            return;
+                        }
+                    }
+                }
+                self.chat.received(now, frame);
+                self.offer();
+                self.rewound(now);
+                if matches!(self.stage, Stage::Opening(_)) {
+                    if let Some(session) = self.chat.session.as_deref() {
+                        self.stage = Stage::Open;
+                        tracing::info!(event = "tui_attach", acp_session_id = session);
+                    }
+                    if std::mem::take(&mut self.owed) {
+                        self.relist();
+                    }
+                    // The messages of a conversation that came back are there to bring back.
+                    for turn in &self.chat.turns {
+                        self.desk
+                            .ui
+                            .past
+                            .keep(turn.prompt.as_deref().unwrap_or_default());
+                    }
+                }
+                // What the turn did not take goes first of what waits.
+                let untaken = self.chat.returned();
+                self.desk.ui.wait_first(untaken);
+                self.follow();
+            }
+        }
+    }
+
+    /// The agent went back to before an earlier message, or refused to:
+    /// the message that takes its place goes, or shows with why it did not.
+    pub(super) fn rewound(&mut self, now: f64) {
+        let Some(rewound) = self.chat.rewound.take() else {
+            return;
+        };
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        match (rewound, self.open().map(ToOwned::to_owned)) {
+            (Ok(turn), Some(session)) => {
+                self.desk.forget_from(turn);
+                self.prompt(&session, &edit.message);
+            }
+            (Ok(_), None) => {}
+            (Err(why), _) => self.chat.unsent(now, edit.message, &why),
+        }
+    }
+
+    /// The agent's effective settings are asked for: the image handling reads
+    /// them.
+    pub(super) fn read_settings(&mut self) {
+        self.ask(settings::GET, &json!({}));
+    }
+
+    /// An agent is there to ask.
+    pub(super) fn asks(&self) -> bool {
+        self.agent.is_some() && !matches!(self.stage, Stage::Over | Stage::Waiting)
+    }
+
+    /// The `/` menu offers what the agent now lists, and the screen's own:
+    /// a new agent lists its commands again.
+    pub(super) fn offer(&mut self) {
+        if Arc::ptr_eq(&self.commands, &self.chat.commands) {
+            return;
+        }
+        self.commands = Arc::clone(&self.chat.commands);
+        self.desk.ui.commands = Arc::new(slash::with_own(&self.commands));
+        self.desk.suggest();
+    }
+
+    /// The session's folder is listed again, for the `@` menu and the
+    /// mentions it marks: from a thread, a large folder takes a moment.
+    pub(super) fn list(&mut self) {
+        if std::mem::replace(&mut self.reading.folder, true) {
+            return;
+        }
+        let (folder, tell) = (PathBuf::from(&self.start.cwd), self.tell.clone());
+        std::thread::spawn(move || {
+            let _ = tell.send(Came::Files(files::list(&folder)));
+        });
+    }
+
+    /// The folder's files, as just listed.
+    pub(super) fn listed(&mut self, files: Vec<String>) {
+        self.reading.folder = false;
+        let files = Paths::of(files);
+        let ui = &mut self.desk.ui;
+        if ui.files.as_deref() != Some(&files) {
+            ui.files = Some(Arc::new(files));
+            ui.listed += 1;
+        }
+        self.desk.suggest();
+    }
+
+    /// The agent's output closed: it ended. Answers whether the session
+    /// goes on: an agent that ended before any session opened leaves
+    /// nothing to show but why, which the terminal keeps better.
+    pub(super) fn closed(&mut self) -> bool {
+        let Some(agent) = self.agent.take() else {
+            return true;
+        };
+        let how = match agent.stop(Duration::from_secs(2)) {
+            Some(status) => match status.code() {
+                Some(code) => format!("The agent stopped (exit code {code})."),
+                None => "The agent stopped (killed by a signal).".to_string(),
+            },
+            None => "The agent stopped.".to_string(),
+        };
+        let said = std::mem::take(&mut self.said);
+        // The launch's own agent: one started since leaves the screen to say why.
+        if !matches!(self.stage, Stage::Open | Stage::Over) && self.run == 1 {
+            self.failed = Some(if said.is_empty() { vec![how] } else { said });
+            return false;
+        }
+        self.stage = Stage::Over;
+        let now = self.now();
+        self.chat.stopped(now, &how, &said);
+        self.unqueue();
+        // Its providers went with it: the conversation says what happened.
+        self.leave();
+        true
+    }
+
+    /// What goes by itself once the agent can take it: the launch's
+    /// message, the messages that waited, what the panel shows.
+    pub(super) fn tick(&mut self) {
+        let now = self.now();
+        self.chat.tick(now);
+        // A server added, changed or removed changes their list.
+        if self.chat.settings.stale() && self.asks() {
+            self.ask(settings::MCP_LIST, &json!({}));
+        }
+        let idle = self.open().is_some() && !self.chat.busy() && self.edit.is_none();
+        self.desk.ui.editable = idle;
+        let Some(session) = self.open().map(ToOwned::to_owned) else {
+            return;
+        };
+        if !self.offered && self.chat.providers.list.is_some() {
+            self.offered = true;
+            // A new conversation that nothing can answer yet starts on the providers.
+            let new = self.start.first.is_none()
+                && self.desk.ui.waiting.is_empty()
+                && self.chat.turns.is_empty()
+                && self.desk.ui.history.is_none();
+            if new && self.chat.unconnected() {
+                self.desk.ui.connect = Some(Connect::default());
+            }
+        }
+        let ui = &mut self.desk.ui;
+        // Once none waits, the next ones open on the message box, and go by themselves.
+        if ui.waiting.is_empty() && ui.rushed.is_empty() && self.chat.steering().next().is_none() {
+            (ui.queue.shut, ui.queue.paused) = (false, false);
+        }
+        if let Some(edit) = &mut self.edit {
+            // Nothing else goes before the message that takes an earlier
+            // one's place: the agent goes back first, once nothing runs.
+            if !edit.asked && !self.chat.busy() {
+                edit.asked = true;
+                let (turn, to) = (edit.turn, edit.to.clone());
+                self.chat.rewinding(turn);
+                self.ask(REWIND, &json!({ "sessionId": session, "to": to }));
+            }
+        } else if let Some(command) = self.control.take_if(|_| !self.chat.busy()) {
+            // The user did not write it: it shows no message.
+            self.ask(
+                "session/prompt",
+                &json!({
+                    "sessionId": session,
+                    "prompt": [{ "type": "text", "text": command }],
+                    "_meta": chat::quiet(),
+                }),
+            );
+        } else if !self.chat.busy() {
+            // Nothing runs: what was for the turn goes first, as a prompt;
+            // then the first that waits, unless it is being changed.
+            if let Some(text) = self.start.first.take() {
+                let images = std::mem::take(&mut self.start.images);
+                let images = images.into_iter().map(|image| Attached {
+                    name: UNNAMED.to_string(),
+                    mime: image.mime,
+                    data: image.data.into(),
+                });
+                let first = Message {
+                    text,
+                    images: images.collect(),
+                };
+                self.prompt(&session, &first);
+            } else if !ui.rushed.is_empty() {
+                let next = ui.rushed.remove(0);
+                self.prompt(&session, &next);
+            } else if !ui.queue.paused && ui.waiting.first().is_some_and(|waiting| !waiting.held) {
+                let next = ui.waiting.remove(0).message;
+                self.prompt(&session, &next);
+            }
+        } else if let Some(turn) = self.chat.joinable() {
+            // Into the running turn, once the agent said it started: it
+            // reads them before its next step.
+            for message in std::mem::take(&mut ui.rushed) {
+                let mut params = self.blocks(&message);
+                params["sessionId"] = json!(session);
+                params["turn"] = json!(turn);
+                self.ask(STEER, &params);
+            }
+        }
+        let (names, commands) = self.chat.wanted(now, &self.desk.ui.folds);
+        for name in names {
+            self.ask(
+                "_unharnessed/kernel/preview",
+                &json!({ "sessionId": session, "name": name }),
+            );
+        }
+        for id in commands {
+            self.ask(
+                "_unharnessed/kernel/tail",
+                &json!({ "sessionId": session, "id": id, "lines": TAIL_LINES }),
+            );
+        }
+    }
+
+    /// What goes to the agent for a message, as a request's parameters:
+    /// its blocks (its text, a command under the name the agent knows it
+    /// by; a link for each of its `@` mentions that names something in the
+    /// folder; its images) and, beside them, its images' names.
+    pub(super) fn blocks(&self, message: &Message) -> Value {
+        let text = &slash::sent(&message.text, &self.desk.ui.commands);
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        let links = mention::links(Path::new(&self.start.cwd), text);
+        blocks.extend(
+            (links.iter())
+                .map(|(uri, name)| json!({ "type": "resource_link", "uri": uri, "name": name })),
+        );
+        blocks.extend(
+            message.images.iter().map(
+                |image| json!({ "type": "image", "mimeType": image.mime, "data": &*image.data }),
+            ),
+        );
+        let mut params = json!({ "prompt": blocks });
+        if !message.images.is_empty() {
+            params["_meta"] = chat::named(&message.images);
+        }
+        params
+    }
+
+    pub(super) fn prompt(&mut self, session: &str, message: &Message) {
+        let mut params = self.blocks(message);
+        params["sessionId"] = json!(session);
+        self.ask("session/prompt", &params);
+        // The conversation follows what comes.
+        self.desk.ui.top = None;
+    }
+}

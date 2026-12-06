@@ -1,0 +1,336 @@
+use super::{
+    clean, history, models, why, Asked, Chat, Goal, Item, Kind, Message, Preview, Set, Tone, Turn,
+    TurnState, Value, LONG_AGO,
+};
+
+impl Chat {
+    pub(super) fn answered(&mut self, now: f64, frame: &Value) {
+        let Some(id) = frame.get("id").and_then(Value::as_i64) else {
+            return;
+        };
+        let Some(asked) = self.asked.remove(&id) else {
+            match self.settings.answered(id, frame) {
+                Some(false) => self.line(
+                    now,
+                    vec![(
+                        Tone::Warning,
+                        "The agent's settings could not be read.".to_string(),
+                    )],
+                ),
+                Some(true) => {}
+                None => {
+                    self.providers.answered(id, frame);
+                    // Signed in to an MCP server: its list shows it, a restart applies it.
+                    let signed = self.providers.signed.take();
+                    if signed.is_some_and(|provider| provider.starts_with("mcp:")) {
+                        self.settings.signed_in();
+                    }
+                }
+            }
+            return;
+        };
+        let result = frame.get("result");
+        match asked {
+            Asked::Session => self.opened(now, frame),
+            Asked::Prompt(turn) => {
+                // The answer ends the last turn of the request.
+                let turn = self.sent_turn.unwrap_or(turn);
+                let state = match frame.get("error") {
+                    Some(_) => TurnState::Failed(why(frame, "The turn failed.")),
+                    None => match result
+                        .and_then(|result| result.get("stopReason"))
+                        .and_then(Value::as_str)
+                    {
+                        Some("cancelled") => TurnState::Cancelled,
+                        _ => TurnState::Done,
+                    },
+                };
+                self.end(now, turn, state);
+            }
+            Asked::Steer => {
+                // Refused: the turn is over, or the message cannot join one.
+                let refused = (self.steering.iter()).position(|(request, _)| *request == id);
+                if let (Some(_), Some(at)) = (frame.get("error"), refused) {
+                    self.back.push(self.steering.remove(at).1);
+                }
+            }
+            Asked::Option(before) => self.set_to(now, frame, *before),
+            Asked::History => {
+                self.history_error = result
+                    .is_none()
+                    .then(|| why(frame, "The conversations could not be listed."));
+                if let Some(result) = result {
+                    self.history = Some(history::listed(result));
+                }
+            }
+            Asked::Forget(session) => {
+                self.history_error = (result.is_none()).then(|| why(frame, "It was not deleted."));
+                if let (Some(_), Some(saved)) = (result, &mut self.history) {
+                    saved.retain(|chat| chat.id != session);
+                }
+            }
+            Asked::Rewind(turn) => {
+                self.rewound = Some(match result {
+                    Some(_) => {
+                        self.forget(turn);
+                        Ok(turn)
+                    }
+                    None => Err(why(frame, "the agent did not say why")),
+                });
+            }
+            // Stopped, or already ended: its list says which. Refused, it runs on.
+            Asked::Kill(command) => {
+                if result.is_none() {
+                    self.kernel.unstopped(&command);
+                }
+            }
+            Asked::Tail(command) => {
+                if let Some(tail) = result
+                    .and_then(|result| result.get("tail"))
+                    .and_then(Value::as_str)
+                {
+                    self.kernel.tail(now, &command, tail);
+                }
+            }
+            Asked::Preview(name) => {
+                let preview = match result {
+                    Some(result) => Ok(Preview {
+                        text: clean(
+                            result
+                                .get("preview")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        ),
+                        code: result.get("style").and_then(Value::as_str) == Some("code"),
+                        truncated: result.get("truncated").and_then(Value::as_bool) == Some(true),
+                    }),
+                    // Why it was refused: `busy` while a cell runs, else the kernel's words.
+                    None => Err(why(frame, "The value could not be shown.")),
+                };
+                self.kernel.previewed(&name, preview);
+            }
+        }
+    }
+
+    /// The session's pickers, as the agent gives them whole: the models
+    /// and the one in use, the reasoning efforts and the one in use (a
+    /// model that takes none has no such option).
+    pub(super) fn options(&mut self, options: &Value) {
+        let option = |id: &str| {
+            (options.as_array().into_iter().flatten())
+                .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
+        };
+        if let Some(model) = option("model") {
+            if model.get("options").is_some() {
+                self.models = models::listed(model, &self.models);
+            }
+            if let Some(current) = model.get("currentValue").and_then(Value::as_str) {
+                self.choose(current);
+            }
+        }
+        let effort = option("thought_level");
+        let current = effort.and_then(|effort| effort.get("currentValue"));
+        self.effort = current.and_then(Value::as_str).map(clean);
+        self.efforts = (effort.and_then(|effort| effort.get("options")))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|level| level.get("value").and_then(Value::as_str))
+            .map(clean)
+            .collect();
+    }
+
+    /// The agent's answer to an option set: what they all are now; or,
+    /// refused, the screen shows again what is still in use (`before`),
+    /// and why.
+    pub(super) fn set_to(&mut self, now: f64, frame: &Value, before: Set) {
+        if let Some(options) = frame.pointer("/result/configOptions") {
+            return self.options(options);
+        }
+        let Set {
+            chosen,
+            model,
+            maker,
+            effort,
+        } = before;
+        (self.chosen, self.model, self.maker, self.effort) = (chosen, model, maker, effort);
+        let why = why(frame, "the agent did not say why");
+        let text = format!("The session was not changed: {why}");
+        self.line(now, vec![(Tone::Error, text)]);
+    }
+
+    /// The model of value `value` is the one in use.
+    pub(super) fn choose(&mut self, value: &str) {
+        let model = self.models.iter().find(|model| model.value == value);
+        self.maker = model.map(|model| model.provider.clone());
+        self.model = Some(model.map_or_else(|| clean(value), |model| model.name.clone()));
+        self.chosen = Some(value.to_string());
+    }
+
+    /// The session's options as the screen shows them.
+    pub(super) fn set(&self) -> Set {
+        Set {
+            chosen: self.chosen.clone(),
+            model: self.model.clone(),
+            maker: self.maker.clone(),
+            effort: self.effort.clone(),
+        }
+    }
+
+    /// When what comes at `now` happened: long ago, for a saved conversation coming back.
+    pub(super) fn dated(&self, now: f64) -> f64 {
+        if self.loading {
+            now - LONG_AGO
+        } else {
+            now
+        }
+    }
+
+    /// A line of the conversation that is no turn of the agent's: what
+    /// happened to its kernel, or to its process.
+    pub(super) fn line(&mut self, now: f64, notices: Vec<(Tone, String)>) {
+        let kinds = notices
+            .into_iter()
+            .map(|(tone, text)| Kind::Notice { tone, text });
+        self.lines(now, kinds.collect());
+    }
+
+    pub(super) fn lines(&mut self, now: f64, kinds: Vec<Kind>) {
+        self.turns.push(Turn {
+            prompt: None,
+            images: Vec::new(),
+            rewind: None,
+            wake: None,
+            state: TurnState::Done,
+            items: kinds
+                .into_iter()
+                .map(|kind| Item { at: now, kind })
+                .collect(),
+            at: now,
+            began: now,
+            ended: Some(now),
+            replayed: false,
+        });
+    }
+
+    /// A word of the client's own in the conversation's place: what it
+    /// waits for before the agent is there.
+    pub(crate) fn told(&mut self, now: f64, text: &str) {
+        self.line(now, vec![(Tone::Info, text.to_string())]);
+    }
+
+    /// The agent works: on our prompt, or on a turn it started.
+    #[must_use]
+    pub(crate) fn busy(&self) -> bool {
+        self.sent_turn.is_some() || self.live.is_some()
+    }
+
+    /// The agent's id for the turn running, once it said it started: a
+    /// message can be sent into it.
+    #[must_use]
+    pub(crate) fn joinable(&self) -> Option<i64> {
+        let live = self.live.filter(|live| self.turns[*live].running())?;
+        (self.ids.iter())
+            .find(|(_, turn)| **turn == live)
+            .map(|(id, _)| *id)
+    }
+
+    /// The messages sent into the running turn that it has not taken yet.
+    pub(crate) fn steering(&self) -> impl Iterator<Item = &Message> {
+        self.steering.iter().map(|(_, message)| message)
+    }
+
+    /// The messages the turn did not take, for the client to send again:
+    /// they are no longer kept here.
+    pub(crate) fn returned(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.back)
+    }
+
+    /// The messages sent into the running turn are the client's again,
+    /// with the ones it already gave back: the user stopped the turn.
+    pub(crate) fn unsteer(&mut self) -> Vec<Message> {
+        let mut all = std::mem::take(&mut self.back);
+        all.extend(self.steering.drain(..).map(|(_, text)| text));
+        all
+    }
+
+    /// No provider is connected, and the model the session opened on is
+    /// one of theirs: nothing can answer until one is.
+    #[must_use]
+    pub(crate) fn unconnected(&self) -> bool {
+        let listed =
+            |maker: &String| (self.providers.list.iter().flatten()).any(|row| row.key.id == *maker);
+        self.providers.none_connected() && self.maker.as_ref().is_none_or(listed)
+    }
+
+    /// The agent's process ended, `how` (and what it last wrote, `said`):
+    /// what ran did not finish, and nothing more comes.
+    pub(crate) fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
+        self.loading = false;
+        for turn in [self.sent_turn, self.live].into_iter().flatten() {
+            self.end(
+                now,
+                turn,
+                TurnState::Failed("The agent stopped.".to_string()),
+            );
+        }
+        self.kernel.gone(now);
+        self.providers.stopped();
+        let mut notices = vec![(Tone::Error, clean(how))];
+        if !said.is_empty() {
+            notices.push((Tone::Info, clean(&said.join("\n"))));
+        }
+        self.line(now, notices);
+    }
+
+    /// The next going back (`REWIND`) is to before turn `turn`: what it
+    /// cuts the conversation at, once the agent went back.
+    pub(crate) fn rewinding(&mut self, turn: usize) {
+        self.cut = Some(turn);
+    }
+
+    /// The conversation went back to before turn `turn`: that turn and
+    /// what came after it are no longer in it.
+    pub(super) fn forget(&mut self, turn: usize) {
+        self.turns.truncate(turn);
+        self.ids.retain(|_, kept| *kept < turn);
+        let gone = |kept: &usize| *kept >= turn;
+        if self.sent_turn.as_ref().is_some_and(gone) {
+            self.sent_turn = None;
+        }
+        if self.live.as_ref().is_some_and(gone) {
+            self.live = None;
+        }
+        if self.thinking.is_some_and(|(kept, _)| kept >= turn) {
+            self.thinking = None;
+        }
+        if self.compacting.is_some_and(|(kept, _)| kept >= turn) {
+            self.compacting = None;
+        }
+        self.streaming = None;
+    }
+
+    /// `message` was to take the place of an earlier one, and the agent
+    /// could not go back to it (`why`): it shows as a turn that failed.
+    pub(crate) fn unsent(&mut self, now: f64, message: Message, why: &str) {
+        self.turns.push(Turn {
+            prompt: Some(message.text),
+            images: message.images,
+            rewind: None,
+            wake: None,
+            state: TurnState::Failed(format!("It could not go back to the message: {why}")),
+            items: Vec::new(),
+            at: now,
+            began: now,
+            ended: Some(now),
+            replayed: false,
+        });
+    }
+
+    /// The goal the box shows was read to its end: one reached or failed leaves it.
+    pub(crate) fn read_goal(&mut self) {
+        if self.goal.as_ref().is_some_and(Goal::over) {
+            self.goal = None;
+        }
+    }
+}
