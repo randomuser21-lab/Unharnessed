@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use super::resolve_config_value::{resolve_config_value, resolve_config_value_uncached};
 use super::storage::{parse_storage_data, AuthStorageBackend};
-use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData};
+use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStorageData};
 
-// The inline unit battery moved to the child module at the same tree
+// The inline unit battery lives in the child module at the same tree
 // position (auth::manager::tests); its use-super glob keeps resolving
 // through the facade bindings and re-exports (the manager stage-1
 // precedent, #3039).
@@ -19,7 +19,7 @@ use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStatus, Auth
 mod tests;
 
 // The API-key lookup + OAuth refresh arm (get_api_key_with_source_token,
-// get_api_key, refresh_oauth) moved to the child module at the same tree
+// get_api_key, refresh_oauth) lives in the child module at the same tree
 // position (auth::manager::lookup) as its own impl AuthStorage block -
 // inherent impls split freely; the pub methods stay on the facade-
 // resident type (external callers resolve through the type; the
@@ -30,8 +30,11 @@ mod tests;
 // resolve through the use-super glob (the descendant visibility rule).
 mod lookup;
 
-/// SHA-256 fingerprint of an auth-source material, `source:hex` form.
-fn fingerprint(source: AuthSource, material: &str) -> String {
+mod candidates;
+mod constructors;
+mod queries;
+
+pub(super) fn fingerprint(source: AuthSource, material: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(format!("{source:?}"));
@@ -40,7 +43,7 @@ fn fingerprint(source: AuthSource, material: &str) -> String {
     format!("{source:?}:{}", hex(&hasher.finalize()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut output, b| {
         let _ = write!(output, "{b:02x}");
         output
@@ -48,7 +51,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Wall-clock milliseconds since the epoch (auth expiry comparison).
-fn now_epoch_ms() -> i64 {
+pub(super) fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(i64::MAX, |d| d.as_millis() as i64)
@@ -60,7 +63,7 @@ fn now_epoch_ms() -> i64 {
 /// needs its own gate. The registry mirrors the storage backend's
 /// process-lock registry (created once, lives for the process, recovered
 /// on poisoning).
-fn refresh_flight(provider: &str) -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn refresh_flight(provider: &str) -> std::sync::MutexGuard<'static, ()> {
     static FLIGHTS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, &'static std::sync::Mutex<()>>>,
     > = std::sync::OnceLock::new();
@@ -83,12 +86,12 @@ fn refresh_flight(provider: &str) -> std::sync::MutexGuard<'static, ()> {
 type SharedStaleSources =
     std::sync::Mutex<HashMap<(Option<PathBuf>, String), Vec<AuthSourceToken>>>;
 
-fn shared_stale_sources() -> &'static SharedStaleSources {
+pub(super) fn shared_stale_sources() -> &'static SharedStaleSources {
     static SHARED: std::sync::OnceLock<SharedStaleSources> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn shared_stale(provider: &str, namespace: &std::path::Path) -> Vec<AuthSourceToken> {
+pub(super) fn shared_stale(provider: &str, namespace: &std::path::Path) -> Vec<AuthSourceToken> {
     shared_stale_sources()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -292,593 +295,4 @@ pub struct AuthStorage {
     /// resolver) is recomputed on every call, and stale checks run against
     /// the memoized candidate — candidates are immutable.
     candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>,
-}
-
-impl AuthStorage {
-    pub fn from_storage(
-        storage: Arc<dyn AuthStorageBackend>,
-        oauth: Arc<dyn OAuthIntegration>,
-    ) -> Self {
-        let mut auth = Self {
-            storage,
-            oauth,
-            env_credentials: Arc::new(ProcessEnvCredentials),
-            data: AuthStorageData::default(),
-            runtime_overrides: HashMap::new(),
-            stale_namespace: None,
-            stale_auth_sources: HashMap::new(),
-            fallback_resolver: None,
-            load_error: None,
-            errors: Vec::new(),
-            candidate_memos: std::sync::Mutex::new(HashMap::new()),
-        };
-        auth.reload();
-        auth
-    }
-
-    /// File-backed storage at `agentDir/auth.json`.
-    ///
-    /// No subscription token refresh exists in this build: stored OAuth
-    /// credentials are only surfaced (as legacy wire data) and are never
-    /// used to sign requests. MCP integrations pass their own
-    /// [`OAuthIntegration`] via [`Self::create_with_oauth`].
-    pub fn create(agent_dir: impl AsRef<std::path::Path>) -> Self {
-        Self::create_with_oauth(agent_dir, Arc::new(NoOAuth))
-    }
-
-    /// File-backed storage with an explicit OAuth integration (the MCP
-    /// manager uses this so stored `mcp:*` tokens refresh on expiry).
-    pub fn create_with_oauth(
-        agent_dir: impl AsRef<std::path::Path>,
-        oauth: Arc<dyn OAuthIntegration>,
-    ) -> Self {
-        let backend: Arc<dyn AuthStorageBackend> = Arc::new(
-            super::storage::FileAuthStorageBackend::new(agent_dir.as_ref().join("auth.json")),
-        );
-        let mut auth = Self::from_storage(backend, oauth);
-        auth.stale_namespace = Some(agent_dir.as_ref().to_path_buf());
-        auth
-    }
-
-    pub fn in_memory(data: &AuthStorageData, oauth: Arc<dyn OAuthIntegration>) -> Self {
-        Self::in_memory_with_env_source(data, oauth, Arc::new(ProcessEnvCredentials))
-    }
-
-    /// In-memory storage with no ambient environment source: hermetic
-    /// resolution for embedded hosts and test harnesses that must pin the
-    /// model catalog scope (an ambient provider credential variable such
-    /// as `PRIME_API_KEY` cannot make models available through this
-    /// storage). Otherwise behaves like [`AuthStorage::in_memory`].
-    pub fn in_memory_without_env(data: &AuthStorageData, oauth: Arc<dyn OAuthIntegration>) -> Self {
-        Self::in_memory_with_env_source(data, oauth, Arc::new(NoEnvCredentials))
-    }
-
-    /// In-memory storage with an injected environment source: hermetic
-    /// resolution for tests and embedded hosts (no ambient env reads).
-    #[cfg(test)]
-    pub(crate) fn in_memory_with_env(
-        data: &AuthStorageData,
-        oauth: Arc<dyn OAuthIntegration>,
-        env_credentials: Arc<dyn EnvCredentialSource>,
-    ) -> Self {
-        Self::in_memory_with_env_source(data, oauth, env_credentials)
-    }
-
-    fn in_memory_with_env_source(
-        data: &AuthStorageData,
-        oauth: Arc<dyn OAuthIntegration>,
-        env_credentials: Arc<dyn EnvCredentialSource>,
-    ) -> Self {
-        let backend: Arc<dyn AuthStorageBackend> =
-            Arc::new(crate::auth::storage::InMemoryAuthStorageBackend::default());
-        let content = serde_json::to_string_pretty(&data.0).unwrap_or_default();
-        backend
-            .with_lock(&mut |current| {
-                let _ = current;
-                Ok(((), Some(content.clone())))
-            })
-            .ok();
-        let mut auth = Self {
-            storage: backend,
-            oauth,
-            env_credentials,
-            data: AuthStorageData::default(),
-            runtime_overrides: HashMap::new(),
-            stale_namespace: None,
-            stale_auth_sources: HashMap::new(),
-            fallback_resolver: None,
-            load_error: None,
-            errors: Vec::new(),
-            candidate_memos: std::sync::Mutex::new(HashMap::new()),
-        };
-        auth.reload();
-        auth
-    }
-
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
-    }
-
-    pub fn drain_errors(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.errors)
-    }
-
-    /// Reload credentials from storage.
-    pub fn reload(&mut self) {
-        // The pure-read arm: a locked protocol read on any cache miss, the
-        // process-cached copy on a hit (see `AuthStorageBackend::read`).
-        let result = self.storage.read();
-        match result.and_then(|content| parse_storage_data(content.as_deref())) {
-            Ok(data) => {
-                self.data = data;
-                self.load_error = None;
-            }
-            Err(error) => {
-                self.load_error = Some(error.to_string());
-                self.errors.push(error.to_string());
-            }
-        }
-    }
-
-    /// Runtime API-key override (CLI `--api-key`); not persisted.
-    pub fn set_runtime_api_key(&mut self, provider: &str, api_key: String) {
-        self.clear_stale_auth_source(provider, AuthSource::Runtime);
-        self.runtime_overrides.insert(provider.to_string(), api_key);
-    }
-
-    pub fn remove_runtime_api_key(&mut self, provider: &str) {
-        self.clear_stale_auth_source(provider, AuthSource::Runtime);
-        self.runtime_overrides.remove(provider);
-    }
-
-    /// Fallback resolver for keys from custom provider configs (models.json).
-    pub fn set_fallback_resolver(&mut self, resolver: FallbackResolver) {
-        self.fallback_resolver = Some(resolver);
-    }
-
-    // -- candidates ----------------------------------------------------------
-
-    fn stored_value_material(&self, credential: &AuthCredential) -> Option<String> {
-        match credential {
-            AuthCredential::ApiKey { key, .. } => {
-                if key.starts_with('!') {
-                    let resolved = resolve_config_value_uncached(key)?;
-                    Some(format!("api_key:command:{key} {resolved}"))
-                } else {
-                    Some(format!(
-                        "api_key:{key} {}",
-                        resolve_config_value(key).unwrap_or_default()
-                    ))
-                }
-            }
-            AuthCredential::Oauth {
-                access,
-                refresh,
-                expires,
-                ..
-            } => {
-                let api_key = self
-                    .oauth
-                    .api_key_for("", credential)
-                    .unwrap_or_else(|| access.clone());
-                Some(format!(
-                    "oauth:{api_key} {} {expires}",
-                    refresh.clone().unwrap_or_default()
-                ))
-            }
-            AuthCredential::McpStaticToken { bearer, .. } => {
-                Some(format!("mcp_static_token:{bearer}"))
-            }
-        }
-    }
-
-    /// Memo marker for candidates whose value material could not be
-    /// resolved into a key (TS #2479's `AUTH_SOURCE_LAZY_VALUE_KEY`): the
-    /// entry is keyed by everything else the candidate hashes.
-    fn auth_source_lazy_value_key() -> &'static str {
-        "value-lazy"
-    }
-
-    /// The memo reuse arm (TS #2479's `reuseAuthSourceCandidate`): the key
-    /// is the hashed material itself, so the memo is superseded exactly
-    /// when the material is.
-    fn reuse_auth_source_candidate(
-        &self,
-        source: AuthSource,
-        provider: &str,
-        key: String,
-        build: impl FnOnce() -> AuthSourceCandidate,
-    ) -> AuthSourceCandidate {
-        let memo_slot = format!("{source:?}:{provider}");
-        let mut memos = self
-            .candidate_memos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((memo_key, candidate)) = memos.get(&memo_slot) {
-            if memo_key == &key {
-                return candidate.clone();
-            }
-        }
-        let candidate = build();
-        memos.insert(memo_slot, (key, candidate.clone()));
-        candidate
-    }
-
-    fn runtime_candidate(&self, provider: &str) -> Option<AuthSourceCandidate> {
-        let key = self.runtime_overrides.get(provider)?.clone();
-        Some(self.reuse_auth_source_candidate(
-            AuthSource::Runtime,
-            provider,
-            key.clone(),
-            move || AuthSourceCandidate {
-                source: AuthSource::Runtime,
-                configured: true,
-                label: None,
-                identity_fingerprint: fingerprint(AuthSource::Runtime, "identity:runtime-override"),
-                value_fingerprint: Some(fingerprint(
-                    AuthSource::Runtime,
-                    &format!("value:runtime-override {key}"),
-                )),
-                resolve_value_fingerprint: None,
-            },
-        ))
-    }
-
-    fn stored_candidate(&self, provider: &str) -> Option<AuthSourceCandidate> {
-        let credential = self.data.credential(provider)?;
-        let value_material = self.stored_value_material(&credential);
-        // The key is the hashed material itself (TS #2479: keyed by
-        // credential fields, never object identity, so the key
-        // changes exactly when the hashed material does).
-        let key = format!(
-            "identity:auth.json {}",
-            value_material
-                .as_deref()
-                .unwrap_or(Self::auth_source_lazy_value_key()),
-        );
-        Some(
-            self.reuse_auth_source_candidate(AuthSource::Stored, provider, key, || {
-                AuthSourceCandidate {
-                    source: AuthSource::Stored,
-                    configured: true,
-                    label: None,
-                    identity_fingerprint: fingerprint(AuthSource::Stored, "identity:auth.json"),
-                    value_fingerprint: value_material.map(|material| {
-                        fingerprint(AuthSource::Stored, &format!("value:auth.json {material}"))
-                    }),
-                    resolve_value_fingerprint: None,
-                }
-            }),
-        )
-    }
-
-    fn environment_candidate(&self, provider: &str) -> Option<AuthSourceCandidate> {
-        let env_keys = self.env_credentials.key_names(provider);
-        let api_key = self.env_credentials.api_key(provider)?;
-        let label = env_keys
-            .as_ref()
-            .and_then(|keys| keys.first().cloned())
-            .unwrap_or_else(|| "ambient credentials".to_string());
-        let identity_material = env_keys
-            .and_then(|keys| keys.first().cloned())
-            .unwrap_or_else(|| self.env_credentials.ambient_identity_material(provider));
-        // Env values are deliberately re-read on every call (TS
-        // #2479); the memo only skips re-fingerprinting unchanged
-        // material.
-        let key = format!("{identity_material} {api_key}");
-        Some(
-            self.reuse_auth_source_candidate(AuthSource::Environment, provider, key, || {
-                AuthSourceCandidate {
-                    source: AuthSource::Environment,
-                    configured: false,
-                    label: Some(label),
-                    identity_fingerprint: fingerprint(
-                        AuthSource::Environment,
-                        &format!("identity:{identity_material}"),
-                    ),
-                    value_fingerprint: Some(fingerprint(
-                        AuthSource::Environment,
-                        &format!("value:{identity_material} {api_key}"),
-                    )),
-                    resolve_value_fingerprint: None,
-                }
-            }),
-        )
-    }
-
-    fn fallback_candidate(&self, provider: &str) -> Option<AuthSourceCandidate> {
-        let resolver = self.fallback_resolver.as_ref()?;
-        let api_key = resolver(provider)?;
-        Some(self.reuse_auth_source_candidate(
-            AuthSource::Fallback,
-            provider,
-            api_key.clone(),
-            || AuthSourceCandidate {
-                source: AuthSource::Fallback,
-                configured: false,
-                label: Some("custom provider config".to_string()),
-                identity_fingerprint: fingerprint(
-                    AuthSource::Fallback,
-                    &format!("identity:{provider}"),
-                ),
-                value_fingerprint: Some(fingerprint(
-                    AuthSource::Fallback,
-                    &format!("value:{provider} {api_key}"),
-                )),
-                resolve_value_fingerprint: None,
-            },
-        ))
-    }
-
-    /// Candidate priority: runtime, stored, environment, fallback.
-    fn auth_source_candidates(
-        &self,
-        provider: &str,
-        include_fallback: bool,
-    ) -> Vec<AuthSourceCandidate> {
-        let fallback = include_fallback
-            .then(|| self.fallback_candidate(provider))
-            .flatten();
-        vec![
-            self.runtime_candidate(provider),
-            self.stored_candidate(provider),
-            self.environment_candidate(provider),
-            fallback,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    fn matching_stale(
-        &self,
-        provider: &str,
-        candidate: &AuthSourceCandidate,
-    ) -> Vec<AuthSourceToken> {
-        let local = self
-            .stale_auth_sources
-            .get(provider)
-            .cloned()
-            .unwrap_or_default();
-        let shared = self
-            .stale_namespace
-            .as_ref()
-            .map_or_else(Vec::new, |namespace| shared_stale(provider, namespace));
-        local
-            .into_iter()
-            .chain(shared)
-            .filter(|token| {
-                token.source == candidate.source
-                    && token.identity_fingerprint == candidate.identity_fingerprint
-            })
-            .collect()
-    }
-
-    fn is_stale(&self, provider: &str, candidate: &AuthSourceCandidate) -> bool {
-        let matching = self.matching_stale(provider, candidate);
-        if matching.is_empty() {
-            return false;
-        }
-        candidate.resolved_value_fingerprint().is_some_and(|value| {
-            matching
-                .iter()
-                .any(|token| token.value_fingerprint == value)
-        })
-    }
-
-    fn available_candidate(
-        &self,
-        provider: &str,
-        include_fallback: bool,
-    ) -> Option<AuthSourceCandidate> {
-        self.auth_source_candidates(provider, include_fallback)
-            .into_iter()
-            .find(|candidate| !self.is_stale(provider, candidate))
-    }
-
-    fn token_for(provider: &str, candidate: &AuthSourceCandidate) -> Option<AuthSourceToken> {
-        Some(AuthSourceToken {
-            provider: provider.to_string(),
-            source: candidate.source,
-            identity_fingerprint: candidate.identity_fingerprint.clone(),
-            value_fingerprint: candidate.resolved_value_fingerprint()?,
-        })
-    }
-
-    /// Cooldown marker for a failed refresh of this exact credential, or
-    /// `None` for storages without a shared auth document.
-    fn refresh_cooldown_key(
-        &self,
-        provider: &str,
-        credential: &AuthCredential,
-    ) -> Option<(PathBuf, String)> {
-        let namespace = self.stale_namespace.clone()?;
-        let material = self.stored_value_material(credential)?;
-        Some((
-            namespace,
-            format!("{provider}:{}", fingerprint(AuthSource::Stored, &material)),
-        ))
-    }
-
-    fn refresh_cooling_down(&self, provider: &str, credential: &AuthCredential) -> bool {
-        let Some(key) = self.refresh_cooldown_key(provider, credential) else {
-            return false;
-        };
-        refresh_cooldowns()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .is_some_and(|failed_at| failed_at.elapsed() < REFRESH_FAILURE_COOLDOWN)
-    }
-
-    fn record_refresh_failure(&self, provider: &str, credential: &AuthCredential) {
-        let Some(key) = self.refresh_cooldown_key(provider, credential) else {
-            return;
-        };
-        refresh_cooldowns()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, std::time::Instant::now());
-    }
-
-    // -- public surface ------------------------------------------------------
-
-    pub fn list(&self) -> Vec<String> {
-        self.data.keys()
-    }
-
-    pub fn has(&self, provider: &str) -> bool {
-        self.data.get(provider).is_some()
-    }
-
-    /// Any form of auth configured (never refreshes tokens).
-    pub fn has_auth(&self, provider: &str) -> bool {
-        self.available_candidate(provider, true).is_some()
-    }
-
-    /// Status without credential values.
-    pub fn get_auth_status(&self, provider: &str) -> AuthStatus {
-        let candidates = self.auth_source_candidates(provider, true);
-        let mut has_stale = false;
-        for candidate in &candidates {
-            if self.is_stale(provider, candidate) {
-                has_stale = true;
-                continue;
-            }
-            return AuthStatus {
-                configured: candidate.configured,
-                source: Some(candidate.source),
-                label: candidate.label.clone(),
-            };
-        }
-        if has_stale {
-            AuthStatus {
-                configured: false,
-                source: Some(AuthSource::Stale),
-                label: Some("expired".to_string()),
-            }
-        } else {
-            AuthStatus::default()
-        }
-    }
-
-    pub fn get_all(&self) -> AuthStorageData {
-        self.data.clone()
-    }
-
-    /// Mark the current credential stale (e.g. the server rejected it).
-    pub fn mark_auth_stale(&mut self, provider: &str) -> bool {
-        let Some(candidate) = self.available_candidate(provider, true) else {
-            return false;
-        };
-        let Some(token) = Self::token_for(provider, &candidate) else {
-            return false;
-        };
-        self.mark_auth_source_stale(token)
-    }
-
-    pub fn mark_auth_source_stale(&mut self, token: AuthSourceToken) -> bool {
-        if token.provider.is_empty() {
-            return false;
-        }
-        let stale = self
-            .stale_auth_sources
-            .entry(token.provider.clone())
-            .or_default();
-        if !stale.contains(&token) {
-            stale.push(token.clone());
-        }
-        if let Some(namespace) = self.stale_namespace.clone() {
-            let mut shared = shared_stale_sources()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let shared = shared
-                .entry((Some(namespace), token.provider.clone()))
-                .or_default();
-            if !shared.contains(&token) {
-                shared.push(token);
-            }
-        }
-        true
-    }
-
-    /// Forget every stale marking for a provider.
-    pub fn clear_auth_stale(&mut self, provider: &str) {
-        self.stale_auth_sources.remove(provider);
-        if let Some(namespace) = self.stale_namespace.clone() {
-            shared_stale_sources()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(Some(namespace), provider.to_string()));
-        }
-    }
-
-    fn clear_stale_auth_source(&mut self, provider: &str, source: AuthSource) {
-        if let Some(stale) = self.stale_auth_sources.get_mut(provider) {
-            stale.retain(|token| token.source != source);
-            if stale.is_empty() {
-                self.stale_auth_sources.remove(provider);
-            }
-        }
-        if let Some(namespace) = self.stale_namespace.clone() {
-            let mut shared = shared_stale_sources()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let key = (Some(namespace), provider.to_string());
-            if let Some(stale) = shared.get_mut(&key) {
-                stale.retain(|token| token.source != source);
-                if stale.is_empty() {
-                    shared.remove(&key);
-                }
-            }
-        }
-    }
-
-    /// Store a credential for a provider.
-    pub fn set(&mut self, provider: &str, credential: AuthCredential) {
-        self.persist_provider_change(provider, Some(credential));
-    }
-
-    /// Remove a provider's stored credential.
-    pub fn remove(&mut self, provider: &str) {
-        self.persist_provider_change(provider, None);
-    }
-
-    pub fn logout(&mut self, provider: &str) {
-        self.remove(provider);
-    }
-
-    fn persist_provider_change(&mut self, provider: &str, credential: Option<AuthCredential>) {
-        if self.load_error.is_some() {
-            return;
-        }
-        let outcome = if credential.is_some() {
-            "stored"
-        } else {
-            "removed"
-        };
-        let mut next_credential = credential;
-        let result = self.storage.with_lock(&mut |current| {
-            let mut data = parse_storage_data(current.as_deref())?;
-            match next_credential.take() {
-                Some(credential) => data.insert(provider, &credential),
-                None => data.remove(provider),
-            }
-            let content = serde_json::to_string_pretty(&data.0)?;
-            Ok(((), Some(content)))
-        });
-        if let Err(error) = result {
-            tracing::error!(
-                event = "auth_error",
-                provider = provider,
-                outcome = "write_failed",
-                error = crate::platform::brief(&error.to_string(), 200)
-            );
-            self.errors.push(error.to_string());
-            return;
-        }
-        tracing::info!(event = "auth_login", provider = provider, outcome);
-        // Reload from what we wrote.
-        self.reload();
-    }
 }

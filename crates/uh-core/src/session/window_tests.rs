@@ -1,3 +1,4 @@
+use super::reverse_lines::ReverseLines;
 use super::*;
 use serde_json::json;
 
