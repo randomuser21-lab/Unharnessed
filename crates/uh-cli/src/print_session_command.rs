@@ -594,7 +594,7 @@ mod tests {
         let error = run_command(&test, "/compact focus").await;
         assert_eq!(
             error.as_deref(),
-            Some("Summarization failed: No more faux responses queued")
+            Some("Hierarchical summarization failed: No more faux responses queued")
         );
         // The failure result row is durable ahead of the exit.
         let rows = custom_rows(&test.engine).await;
