@@ -123,15 +123,7 @@ pub struct ModelDefinition {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelOverride {
-    pub name: Option<String>,
-    pub reasoning: Option<bool>,
-    pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
-    pub input: Option<Vec<String>>,
-    pub cost: Option<ModelCostConfig>,
-    pub context_window: Option<u64>,
-    pub max_tokens: Option<u64>,
     pub headers: Option<BTreeMap<String, String>>,
-    pub compat: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -305,66 +297,6 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
         merged.insert(key.clone(), value.clone());
     }
     Some(ModelCompat { raw: merged })
-}
-
-/// Deep-merge a model override into a model.
-#[must_use]
-pub fn apply_model_override(model: &Model, over: &ModelOverride) -> Model {
-    let mut result = model.clone();
-    if let Some(name) = &over.name {
-        result.name.clone_from(name);
-    }
-    if let Some(reasoning) = over.reasoning {
-        result.reasoning = reasoning;
-    }
-    if let Some(thinking_level_map) = &over.thinking_level_map {
-        let mut merged = serde_json::to_value(&result.thinking_level_map).unwrap_or_default();
-        if let (Some(merged_obj), Some(incoming)) = (
-            merged.as_object_mut(),
-            serde_json::to_value(thinking_level_map)
-                .ok()
-                .and_then(|v| v.as_object().cloned()),
-        ) {
-            for (key, value) in incoming {
-                merged_obj.insert(key, value);
-            }
-            result.thinking_level_map =
-                serde_json::from_value(serde_json::Value::Object(merged_obj.clone()))
-                    .unwrap_or(result.thinking_level_map);
-        }
-    }
-    if let Some(input) = &over.input {
-        result.input = model_inputs(Some(input));
-    }
-    if let Some(window) = over.context_window {
-        result.context_window = window;
-    }
-    if let Some(max_tokens) = over.max_tokens {
-        result.max_tokens = max_tokens;
-    }
-    if let Some(cost) = &over.cost {
-        let base = &result.cost;
-        result.cost = ModelCost {
-            input: JsNumber::from(cost.input.unwrap_or(base.input.0)),
-            output: JsNumber::from(cost.output.unwrap_or(base.output.0)),
-            cache_read: JsNumber::from(cost.cache_read.unwrap_or(base.cache_read.0)),
-            cache_write: JsNumber::from(cost.cache_write.unwrap_or(base.cache_write.0)),
-        };
-    }
-    if over.compat.is_some() || result.compat.is_some() {
-        result.compat = merge_compat(
-            result.compat.as_ref(),
-            compat_from_value(over.compat.as_ref()),
-        );
-    }
-    if let Some(headers) = &over.headers {
-        let mut merged = result.headers.clone().unwrap_or_default();
-        for (key, value) in headers {
-            merged.insert(key.clone(), value.clone());
-        }
-        result.headers = Some(merged);
-    }
-    result
 }
 
 /// Parse models.json into custom models + override maps.
@@ -555,29 +487,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_overrides_merge() {
-        let base = serde_json::from_value(serde_json::json!({
-            "id": "m", "name": "M", "api": "openai-completions", "provider": "p",
-            "baseUrl": "http://x", "reasoning": false, "input": [],
-            "cost": { "input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 1000, "maxTokens": 100
-        }))
-        .unwrap();
-        let over = ModelOverride {
-            name: Some("Renamed".to_string()),
-            context_window: Some(2000),
-            cost: Some(ModelCostConfig {
-                output: Some(9.0),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let merged = apply_model_override(&base, &over);
-        assert_eq!(merged.name, "Renamed");
-        assert_eq!(merged.context_window, 2000);
-        assert_eq!(merged.cost.output.0, 9.0);
-        // Untouched cost fields survive.
-        assert_eq!(merged.cost.input.0, 1.0);
-    }
 }
