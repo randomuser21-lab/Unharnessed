@@ -66,6 +66,10 @@ pub struct CompactionSettings {
     pub enabled: Option<bool>,
     pub reserve_tokens: Option<u64>,
     pub keep_recent_tokens: Option<u64>,
+    /// The token/line pruning variant (LLMLingua-lite, no LLM call): prune
+    /// low-information content from old messages before each request. Unset
+    /// means OFF — the summarizer is the default.
+    pub token_prune: Option<bool>,
 }
 
 /// Goal-mode bounds (settings `goal`). A goal with no token budget mints a

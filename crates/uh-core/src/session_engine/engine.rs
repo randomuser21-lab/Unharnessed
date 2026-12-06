@@ -187,6 +187,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let service_tier_preference = settings.get_default_service_tier();
     // Captured before `settings` moves into the resource loader.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
+    // The token/line pruning variant (LLMLingua-lite, no LLM call): a pure
+    // text transform at the `transformContext` seam, off unless the
+    // `compaction.tokenPrune` setting opts in.
+    let token_prune = settings.get_token_prune();
     // Isolated ipython cells and detached jobs share one permit budget; the
     // setting is fixed for the session, like the other resource bounds.
     let max_parallel_cells =
@@ -596,7 +600,20 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // gets its dispatch timestamp.
         transform_context: Some(super::request_timing::instrument_transform_context(
             std::sync::Arc::clone(&request_timing_wiring),
-            super::request_timing::pass_through_transform(),
+            if token_prune {
+                // The pruning variant: old messages are pruned in place,
+                // the most recent `DEFAULT_KEEP_RECENT` stay byte-identical.
+                std::sync::Arc::new(|messages, _signal| {
+                    Box::pin(async move {
+                        Ok(super::token_prune::prune_messages(
+                            messages,
+                            super::token_prune::DEFAULT_KEEP_RECENT,
+                        ))
+                    })
+                })
+            } else {
+                super::request_timing::pass_through_transform()
+            },
         )),
         // TS `_steeringStopPending`: both the after-turn and the
         // before-turn hooks consult the same probe (a queued steer stops
