@@ -39,7 +39,6 @@ pub mod skills_unavailable_notice;
 pub mod slash_commands;
 pub mod state_restore_notice;
 pub mod todo_host_requests;
-pub mod token_prune;
 pub mod tool_bridge;
 pub mod tool_usage_log;
 pub mod turn_boundary;

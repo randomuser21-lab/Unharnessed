@@ -374,6 +374,7 @@ fn write_compaction_settings(home: &std::path::Path, settings: &serde_json::Valu
     std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
 
+<<<<<<< HEAD
 /// The token/line pruning variant (`compaction.tokenPrune`): a pure,
 /// LLM-free text transform that collapses low-information content in the
 /// OLD messages before each request while the most recent
@@ -449,6 +450,8 @@ fn print_mode_token_prune_reduces_peak_total_tokens() {
     );
 }
 
+=======
+>>>>>>> cleanup/static-dynamic
 /// The TS overflow error shape as a faux response entry (the `content`
 /// form carries the stop reason and error message through the print
 /// harness's script parser; `delayMs` paces the retried turn's timestamp
@@ -1115,7 +1118,7 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     );
 }
 
-/// Hierarchical rolling summarization (settings `compaction.hierarchical`):
+/// Hierarchical rolling summarization (always on):
 /// with a small window, each crossing turn folds the oldest tier into a
 /// tier-tagged compaction entry, and once two T1 summaries have accumulated a
 /// further crossing re-summarizes them into a T2 summary-of-summaries. The
@@ -1126,7 +1129,7 @@ fn print_mode_hierarchical_compaction_promotes_tiers() {
     write_compaction_settings(
         home.path(),
         &serde_json::json!({
-            "compaction": { "enabled": true, "hierarchical": true, "reserveTokens": 1, "keepRecentTokens": 10 }
+            "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 }
         }),
     );
     // A small window so each big turn crosses the threshold; the big turns are
