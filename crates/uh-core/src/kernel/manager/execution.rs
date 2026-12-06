@@ -73,17 +73,29 @@ impl Inner {
             // Wait for the next execution to become active (the request being
             // admitted right after this call). Bounded: a request that fails
             // before installing its execution must not leave this watchdog
-            // armed for the next, legitimate cell.
-            let deadline = Instant::now() + Duration::from_millis(2 * KERNEL_BUSY_REUSE_WAIT_MS);
+            // armed for the next, legitimate cell. Event-driven: the waiter is
+            // registered before the state read (enable-before-check, like
+            // `wait_for_active_execution_to_clear_for_reuse`), so a cell that
+            // becomes active between the check and the wait is caught on the
+            // next loop turn instead of costing a 5 ms poll (up to 2000 wakeups
+            // and mutex locks per arm) — one notify now detects the active cell.
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(2 * KERNEL_BUSY_REUSE_WAIT_MS);
             let execution = loop {
+                let notified = inner.busy_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let active = lock(&inner.guarded).active_execution.clone();
                 if let Some(execution) = active {
                     break execution;
                 }
-                if Instant::now() >= deadline {
+                if tokio::time::Instant::now() >= deadline {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep_until(deadline) => return,
+                }
             };
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS)) => {}
