@@ -101,7 +101,7 @@ impl Inner {
                 // result lists with the newer capture's files.
                 let capture_sequence = {
                     let mut g = lock(&self.guarded);
-                    g.capture_sequence += 1;
+                    g.capture_sequence = g.capture_sequence.saturating_add(1);
                     g.capture_sequence
                 };
                 // A task or thread a cell started can still change the

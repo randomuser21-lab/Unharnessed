@@ -143,7 +143,7 @@ impl Inner {
             if g.state != KernelState::Idle {
                 return Ok(());
             }
-            g.start_generation += 1;
+            g.start_generation = g.start_generation.saturating_add(1);
             g.state = KernelState::Starting;
         }
         // A previous child's stderr reader leaves this latch set at its EOF.
