@@ -107,9 +107,9 @@ impl DeferredStdinRead {
             .expect("deferred stdin read finished once");
         let (data, idle_expired) = collect_from(&receiver, idle_timeout_ms);
         if idle_expired {
-            eprintln!(
+            crate::stderr_line(&format!(
                 "stdin did not close within {idle_timeout_ms}ms; continuing without waiting for more piped input"
-            );
+            ));
         }
         let data = String::from_utf8_lossy(&data);
         let trimmed = data.trim();

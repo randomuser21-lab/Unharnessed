@@ -121,7 +121,9 @@ impl TurnBoundary {
             recovery: OverflowRecovery::Idle,
             threshold_failures: 0,
             json_mode,
-            sink: std::sync::Arc::new(|event| println!("{event}")),
+            sink: std::sync::Arc::new(|event| {
+                crate::stdout_line(&event.to_string());
+            }),
             retry: None,
         }
     }

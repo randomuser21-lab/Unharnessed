@@ -327,9 +327,9 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             // The server is already gone. A stale credential is benign, so a
             // credential-drop failure is a warning, not a failed command.
             if let Err(error) = drop_server_credentials(name) {
-                eprintln!(
+                crate::stderr_line(&format!(
                     "Warning: could not remove the credential for MCP server \"{name}\": {error}"
-                );
+                ));
             }
             Ok(format!("Removed MCP server \"{name}\"."))
         }
@@ -343,9 +343,9 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
                 // Only a replaced entry can carry a credential for the old
                 // transport; drop it now that the new config is on disk.
                 if let Err(error) = drop_server_credentials(name) {
-                    eprintln!(
+                    crate::stderr_line(&format!(
                         "Warning: could not remove the old credential for MCP server \"{name}\": {error}"
-                    );
+                    ));
                 }
             }
             Ok(format!(
