@@ -276,13 +276,32 @@ impl SessionEngine {
                     // join plus the cross-process refresh lock): keep it off
                     // the async worker that owns this retry turn.
                     let resolve_next = next.clone();
-                    let auth = tokio::task::spawn_blocking(move || {
+                    // Awaited inline, never detached: a panic or cancellation
+                    // in the blocking auth resolution must surface here as
+                    // the switch error, not vanish with a dropped handle.
+                    let auth_handle = tokio::task::spawn_blocking(move || {
                         let mut registry = model_registry(&agent_dir);
                         registry
                             .get_api_key_and_headers(&resolve_next, resolve_next.headers.as_ref())
-                    })
-                    .await
-                    .map_err(|error| anyhow::anyhow!("auth resolution task failed: {error}"))?;
+                    });
+                    let auth = match auth_handle.await {
+                        Ok(auth) => auth,
+                        Err(error) => {
+                            let kind = if error.is_panic() { "panic" } else { "cancelled" };
+                            tracing::warn!(
+                                event = "auth_resolution_task_failed",
+                                provider = %next.provider,
+                                model = %next.id,
+                                failure = kind,
+                                error = %error,
+                            );
+                            anyhow::bail!(
+                                "auth resolution task failed ({kind}) for {}/{}: {error}",
+                                next.provider,
+                                next.id
+                            );
+                        }
+                    };
                     if !auth.ok {
                         anyhow::bail!(auth.error.unwrap_or_else(|| format!(
                             "no credentials resolved for {}/{}",
