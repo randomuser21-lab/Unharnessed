@@ -249,10 +249,13 @@ pub fn create_autonomous_runtime_state(
                 .and_then(|gates| gates.commands.as_deref())
                 .map(normalize_gate_commands)
                 .unwrap_or_default(),
-            max_retries: normalize_limit(
-                config.gates.as_ref().and_then(|gates| gates.max_retries),
-                DEFAULT_GATE_MAX_RETRIES,
-            ),
+            // Unlike the caps, `0` retries is a real value (fail once and
+            // stop); only an unset `maxRetries` falls back to the default.
+            max_retries: config
+                .gates
+                .as_ref()
+                .and_then(|gates| gates.max_retries)
+                .unwrap_or(DEFAULT_GATE_MAX_RETRIES),
             timeout_ms: normalize_limit(
                 config.gates.as_ref().and_then(|gates| gates.timeout_ms),
                 DEFAULT_GATE_TIMEOUT_MS,
@@ -310,7 +313,8 @@ pub fn set_autonomous_limits(state: &mut AutonomousRuntimeState, config: &AgentA
         if let Some(commands) = &gates.commands {
             state.gates.commands = normalize_gate_commands(commands);
         }
-        state.gates.max_retries = normalize_limit(gates.max_retries, state.gates.max_retries);
+        // `0` is a real retry budget here; only `None` keeps the old value.
+        state.gates.max_retries = gates.max_retries.unwrap_or(state.gates.max_retries);
         state.gates.timeout_ms = normalize_limit(gates.timeout_ms, state.gates.timeout_ms);
     }
 }
