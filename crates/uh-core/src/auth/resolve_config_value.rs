@@ -32,7 +32,7 @@ pub fn resolve_config_value(config: &str) -> Option<String> {
 /// Never-cached variant used when a command key was marked stale.
 pub fn resolve_config_value_uncached(config: &str) -> Option<String> {
     if let Some(command) = config.strip_prefix('!') {
-        return run_command(command).ok().flatten();
+        return run_command(command);
     }
     resolve_env_or_literal(config)
 }
@@ -53,7 +53,7 @@ fn execute_command(cache_key: &str, command: &str) -> Option<String> {
     if let Some(cached) = cache.get(cache_key) {
         return Some(cached.clone());
     }
-    let value = run_command(command).ok().flatten();
+    let value = run_command(command);
     // A command that produced no value is not a resolution: a locked
     // keychain, a missing network, or a rotated secret must be retried on
     // the next lookup instead of pinning the failure for the lifetime of
@@ -64,17 +64,28 @@ fn execute_command(cache_key: &str, command: &str) -> Option<String> {
     value
 }
 
-fn run_command(command: &str) -> Result<Option<String>> {
+fn run_command(command: &str) -> Option<String> {
     // Hidden spawn (see `hidden_spawn`): stdout captured, stderr suppressed.
-    let output = hidden_spawn(command)?;
-    let Some(output) = output else {
-        return Ok(None);
+    // A spawn failure resolves to no value: log it first so the failure
+    // is diagnosable instead of discarding the `Err`. Never log
+    // `command` itself -- it may embed a secret literal.
+    let output = match hidden_spawn(command) {
+        Ok(Some(output)) => output,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::debug!(
+                event = "resolve_config_value_command_spawn_failed",
+                error = %error,
+                "hidden_spawn failed for config value command"
+            );
+            return None;
+        }
     };
     if !output.status.success() {
-        return Ok(None);
+        return None;
     }
     let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!value.is_empty()).then_some(value))
+    (!value.is_empty()).then_some(value)
 }
 
 /// Fixed wrapper fed to `bash -s` over stdin: the argv is only
@@ -163,7 +174,14 @@ fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
             // ENOENT: the configured shell is missing; other spawn errors
             // are `executed` with no value (TS `executeWithConfiguredShell`).
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Ok(None),
+            Err(error) => {
+                tracing::debug!(
+                    event = "resolve_config_value_command_spawn_failed",
+                    error = %error,
+                    "configured shell failed to spawn for config value command"
+                );
+                return Ok(None);
+            }
         }
     }
     let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
