@@ -405,19 +405,51 @@ pub(crate) fn convert_tools(tools: &[Tool], compat: &ResolvedCompat) -> Vec<Valu
         .collect()
 }
 
-pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
-    let get_u64 = |value: &Value| value.as_u64().unwrap_or(0);
-    let prompt_tokens = raw_usage.get("prompt_tokens").map_or(0, get_u64);
+/// Checked `u64` conversion for one peer-controlled usage field.
+///
+/// Integral floats (e.g. `42.0` from providers that serialize counts as
+/// JSON floats) are accepted; anything else present is warned about and
+/// treated as zero rather than silently becoming zero.
+fn usage_field_u64(value: &Value, field: &str) -> u64 {
+    if let Some(value) = value.as_u64() {
+        return value;
+    }
+    if let Some(value) = value.as_f64() {
+        if value == 0.0 {
+            return 0;
+        }
+        // Checked conversion: formatting an integral float with `.0`
+        // precision and parsing rejects values outside the `u64` range
+        // instead of saturating/truncating through a cast.
+        if value > 0.0 && value.fract() == 0.0 && value.is_finite() {
+            if let Ok(parsed) = format!("{value:.0}").parse::<u64>() {
+                return parsed;
+            }
+        }
+    }
+    tracing::warn!(field = %field, "ignoring unparseable usage field");
+    0
+}
+
+pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Option<Usage> {
+    // An empty (or non-object) usage object carries no counts; ignore it
+    // rather than zeroing usage already reported by an earlier chunk.
+    if raw_usage.as_object().is_none_or(Map::is_empty) {
+        return None;
+    }
+    let get_field = |parent: &Value, field: &str| -> Option<u64> {
+        parent.get(field).map(|value| usage_field_u64(value, field))
+    };
+    let prompt_tokens = get_field(raw_usage, "prompt_tokens").unwrap_or(0);
     let reported_cached_tokens = raw_usage
         .get("prompt_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .map(get_u64)
-        .or_else(|| raw_usage.get("prompt_cache_hit_tokens").map(get_u64))
+        .and_then(|details| get_field(details, "cached_tokens"))
+        .or_else(|| get_field(raw_usage, "prompt_cache_hit_tokens"))
         .unwrap_or(0);
     let cache_write_tokens = raw_usage
         .get("prompt_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .map_or(0, get_u64);
+        .and_then(|details| get_field(details, "cache_write_tokens"))
+        .unwrap_or(0);
 
     // Normalize to the provider-layer usage accounting semantics:
     // - cacheRead: hits from cache created by previous requests only
@@ -434,7 +466,7 @@ pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
         .saturating_sub(cache_read_tokens)
         .saturating_sub(cache_write_tokens);
     // OpenAI completion_tokens already includes reasoning_tokens.
-    let output_tokens = raw_usage.get("completion_tokens").map_or(0, get_u64);
+    let output_tokens = get_field(raw_usage, "completion_tokens").unwrap_or(0);
     let mut usage = Usage {
         input,
         output: output_tokens,
@@ -444,7 +476,7 @@ pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
         cost: UsageCost::default(),
     };
     calculate_cost(model, &mut usage);
-    usage
+    Some(usage)
 }
 
 pub(crate) fn map_stop_reason(reason: &str) -> (StopReason, Option<String>) {
