@@ -70,6 +70,18 @@ async fn prepare_tool_call_inner(
         },
         None => tool_call.clone(),
     };
+    // tool-call arguments cross to the wire only as a JSON object; a
+    // non-object value rejected here becomes an immediate error tool result
+    // via the `prepare_tool_call` catch-all instead of silently reaching
+    // the tool (or the wire conversion) as `{}`.
+    if !prepared_tool_call.arguments.is_object() {
+        return Err(anyhow::Error::new(
+            crate::ai_convert::ConversionError::NonObjectToolArguments {
+                tool_name: tool_call.name.clone(),
+                arguments: prepared_tool_call.arguments.clone(),
+            },
+        ));
+    }
     let validated_args = crate::validation::validate_tool_arguments(
         tool_call.name.as_str(),
         tool.parameters(),

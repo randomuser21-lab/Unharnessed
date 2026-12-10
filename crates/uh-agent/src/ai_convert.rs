@@ -49,6 +49,36 @@ fn number(value: f64) -> Value {
     serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
 }
 
+/// Agent-to-wire conversion failure: the wire `ToolCall.arguments` is a JSON
+/// object (`JsonMap`), so a non-object agent-side value cannot cross without
+/// erasing its shape. Surface it instead of silently substituting `{}`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConversionError {
+    /// Tool-call arguments were not a JSON object.
+    NonObjectToolArguments {
+        /// Name of the tool whose call carried the non-object arguments.
+        tool_name: String,
+        /// The offending arguments value, preserved for the error message.
+        arguments: Value,
+    },
+}
+
+impl std::fmt::Display for ConversionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonObjectToolArguments {
+                tool_name,
+                arguments,
+            } => write!(
+                f,
+                "tool call arguments for tool \"{tool_name}\" must be a JSON object, received: {arguments}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConversionError {}
+
 // ---------------------------------------------------------------------------
 // Usage / stop reasons / thinking levels
 // ---------------------------------------------------------------------------
@@ -271,18 +301,23 @@ impl From<ai::ToolCall> for ToolCall {
     }
 }
 
-impl From<&ToolCall> for ai::ToolCall {
-    fn from(value: &ToolCall) -> Self {
-        Self {
+impl TryFrom<&ToolCall> for ai::ToolCall {
+    type Error = ConversionError;
+
+    fn try_from(value: &ToolCall) -> Result<Self, Self::Error> {
+        let Value::Object(map) = &value.arguments else {
+            return Err(ConversionError::NonObjectToolArguments {
+                tool_name: value.name.clone(),
+                arguments: value.arguments.clone(),
+            });
+        };
+        Ok(Self {
             id: value.id.clone(),
             name: value.name.clone(),
-            arguments: match &value.arguments {
-                Value::Object(map) => map.clone(),
-                _ => JsonMap::new(),
-            },
+            arguments: map.clone(),
             thought_signature: value.thought_signature.clone(),
             rest: JsonMap::new(),
-        }
+        })
     }
 }
 
@@ -296,13 +331,15 @@ impl From<ai::AssistantContentBlock> for AssistantContent {
     }
 }
 
-impl From<&AssistantContent> for ai::AssistantContentBlock {
-    fn from(value: &AssistantContent) -> Self {
-        match value {
+impl TryFrom<&AssistantContent> for ai::AssistantContentBlock {
+    type Error = ConversionError;
+
+    fn try_from(value: &AssistantContent) -> Result<Self, Self::Error> {
+        Ok(match value {
             AssistantContent::Text(text) => Self::Text(text.into()),
             AssistantContent::Thinking(thinking) => Self::Thinking(thinking.into()),
-            AssistantContent::ToolCall(call) => Self::ToolCall(call.into()),
-        }
+            AssistantContent::ToolCall(call) => Self::ToolCall(ai::ToolCall::try_from(call)?),
+        })
     }
 }
 
@@ -472,10 +509,16 @@ impl From<ai::AssistantMessage> for AssistantMessage {
     }
 }
 
-impl From<&AssistantMessage> for ai::AssistantMessage {
-    fn from(value: &AssistantMessage) -> Self {
-        Self {
-            content: value.content.iter().map(Into::into).collect(),
+impl TryFrom<&AssistantMessage> for ai::AssistantMessage {
+    type Error = ConversionError;
+
+    fn try_from(value: &AssistantMessage) -> Result<Self, Self::Error> {
+        Ok(Self {
+            content: value
+                .content
+                .iter()
+                .map(ai::AssistantContentBlock::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
             api: value.api.clone(),
             provider: value.provider.clone(),
             model: value.model.clone(),
@@ -491,7 +534,7 @@ impl From<&AssistantMessage> for ai::AssistantMessage {
             error_message: value.error_message.clone(),
             timestamp: back_ts(value.timestamp),
             rest: JsonMap::new(),
-        }
+        })
     }
 }
 
@@ -546,13 +589,17 @@ impl From<ai::Message> for Message {
     }
 }
 
-impl From<&Message> for ai::Message {
-    fn from(value: &Message) -> Self {
-        match value {
+impl TryFrom<&Message> for ai::Message {
+    type Error = ConversionError;
+
+    fn try_from(value: &Message) -> Result<Self, Self::Error> {
+        Ok(match value {
             Message::User(user) => Self::User(user.into()),
-            Message::Assistant(assistant) => Self::Assistant(assistant.into()),
+            Message::Assistant(assistant) => {
+                Self::Assistant(ai::AssistantMessage::try_from(assistant)?)
+            }
             Message::ToolResult(result) => Self::ToolResult(result.into()),
-        }
+        })
     }
 }
 

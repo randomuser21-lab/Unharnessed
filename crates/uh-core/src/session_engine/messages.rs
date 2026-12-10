@@ -501,14 +501,26 @@ pub fn loop_convert_to_llm_ai(
     let mut out = Vec::new();
     for message in messages {
         match message {
-            uh_agent::types::AgentMessage::Standard(message) => out.push((&message).into()),
+            uh_agent::types::AgentMessage::Standard(message) => {
+                match uh_types::ai::Message::try_from(&message) {
+                    Ok(ai) => out.push(ai),
+                    Err(error) => {
+                        tracing::error!(error = %error, "agent-to-wire message conversion failed; dropping LLM row");
+                    }
+                }
+            }
             uh_agent::types::AgentMessage::Custom(ref custom) => {
                 let Some(session_message) = custom_message_to_session(custom) else {
                     continue;
                 };
                 for converted in convert_to_llm(std::slice::from_ref(&session_message)) {
                     if let Some(message) = session_llm_row_to_loop(&converted) {
-                        out.push((&message).into());
+                        match uh_types::ai::Message::try_from(&message) {
+                            Ok(ai) => out.push(ai),
+                            Err(error) => {
+                                tracing::error!(error = %error, "agent-to-wire message conversion failed; dropping LLM row");
+                            }
+                        }
                     }
                 }
             }

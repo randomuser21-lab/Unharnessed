@@ -159,21 +159,26 @@ impl AgentLoopConfig {
     pub fn default_convert_to_llm() -> ConvertToLlmFn {
         Arc::new(|messages: Vec<AgentMessage>| {
             Box::pin(async move {
-                Ok(messages
-                    .into_iter()
-                    .filter(|m| {
-                        matches!(
-                            m,
-                            AgentMessage::Standard(
-                                Message::User(_) | Message::Assistant(_) | Message::ToolResult(_),
-                            )
+                let mut out = Vec::new();
+                for message in messages.into_iter().filter(|m| {
+                    matches!(
+                        m,
+                        AgentMessage::Standard(
+                            Message::User(_) | Message::Assistant(_) | Message::ToolResult(_),
                         )
-                    })
-                    .map(|m| match m {
-                        AgentMessage::Standard(message) => (&message).into(),
+                    )
+                }) {
+                    match message {
+                        AgentMessage::Standard(message) => {
+                            out.push(
+                                uh_types::ai::Message::try_from(&message)
+                                    .map_err(anyhow::Error::from)?,
+                            );
+                        }
                         AgentMessage::Custom(_) => unreachable!("filtered above"),
-                    })
-                    .collect())
+                    }
+                }
+                Ok(out)
             })
         })
     }
