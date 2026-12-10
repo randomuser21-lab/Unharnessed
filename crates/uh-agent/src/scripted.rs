@@ -294,8 +294,22 @@ fn text_delta_steps(
             partial: partial.clone(),
         },
     )));
-    for chunk in text.as_bytes().chunks(8) {
-        let delta = String::from_utf8_lossy(chunk).to_string();
+    // Chunk by char boundary: accumulate chars into ~8-byte deltas so every
+    // slice ends on a char boundary (splitting the raw bytes at 8 would
+    // corrupt multi-byte UTF-8).
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut chunk_start = 0usize;
+    for (index, ch) in text.char_indices() {
+        if index > chunk_start && index + ch.len_utf8() - chunk_start > 8 {
+            chunks.push(&text[chunk_start..index]);
+            chunk_start = index;
+        }
+    }
+    if chunk_start < text.len() {
+        chunks.push(&text[chunk_start..]);
+    }
+    for chunk in chunks {
+        let delta = chunk.to_string();
         if let Some(AssistantContent::Text(text_content)) = partial.content.get_mut(content_index) {
             text_content.text.push_str(&delta);
         }
