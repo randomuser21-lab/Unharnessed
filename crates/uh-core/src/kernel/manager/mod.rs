@@ -42,7 +42,7 @@ const REPAIR_STEP_TIMEOUT_MS: u64 = 30_000;
 /// Largest legit frame is an attachment display event, base64 capped at
 /// `MAX_ATTACHMENT_DATA_CHARS`; a line that cannot complete within this ceiling
 /// is corruption the protocol repair owns, not output worth buffering until OOM.
-const MAX_PROTOCOL_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PROTOCOL_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Runtime-minted host-request ids never repeat; the bound only guards a
 /// misbehaving runtime from growing the dedup set forever.
 const MAX_HANDLED_HOST_REQUEST_IDS: usize = 1024;
