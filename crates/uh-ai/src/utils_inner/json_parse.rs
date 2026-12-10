@@ -191,7 +191,17 @@ impl PartialParser<'_> {
         match self.peek() {
             Some('{') => self.parse_object(depth + 1),
             Some('[') => self.parse_array(depth + 1),
-            Some('"') => self.parse_string().map(|(value, _)| Value::String(value)),
+            Some('"') => {
+                let (value, closed) = self.parse_string()?;
+                if !closed {
+                    // Unclosed string is EOF truncation: consume any partial
+                    // escape remainder so the enclosing container closes on
+                    // the recovered prefix instead of resuming mid-escape
+                    // and failing the whole parse as invalid trailing input.
+                    self.pos = self.text.len();
+                }
+                Ok(Value::String(value))
+            }
             Some('t') => self.parse_literal("true", Value::Bool(true)),
             Some('f') => self.parse_literal("false", Value::Bool(false)),
             Some('n') => self.parse_literal("null", Value::Null),
@@ -294,7 +304,6 @@ impl PartialParser<'_> {
                                 let lookahead = self.text.as_bytes().get(self.pos) == Some(&b'\\')
                                     && self.text.as_bytes().get(self.pos + 1) == Some(&b'u');
                                 if lookahead {
-                                    let save = self.pos;
                                     self.pos += 2;
                                     let mut low = String::new();
                                     let mut complete = true;
@@ -321,7 +330,12 @@ impl PartialParser<'_> {
                                             }
                                         }
                                     } else {
-                                        self.pos = save;
+                                        // EOF split this escape: the string is
+                                        // truncated, so consume to the end
+                                        // (the `false` closed flag) instead of
+                                        // rewinding to the escape start, where
+                                        // callers would resume mid-escape.
+                                        self.pos = self.text.len();
                                         return Ok((out, false));
                                     }
                                     // Invalid surrogate pair content.
@@ -641,6 +655,20 @@ mod tests {
         assert_eq!(
             parse_partial_json("{\"arr\": [1, 2").unwrap(),
             json!({"arr": [1, 2]})
+        );
+    }
+
+    #[test]
+    fn parses_partial_string_split_in_low_surrogate_escape() {
+        // EOF splitting the low-surrogate `\u` escape is truncation of the
+        // string, not invalid input: the recovered prefix closes cleanly.
+        assert_eq!(
+            parse_partial_json("{\"a\": \"x\\uD83D\\uDE").unwrap(),
+            json!({"a": "x"})
+        );
+        assert_eq!(
+            parse_partial_json("[\"x\\uD83D\\uDE0").unwrap(),
+            json!(["x"])
         );
     }
 
