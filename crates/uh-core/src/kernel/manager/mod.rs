@@ -358,7 +358,10 @@ struct Guarded {
     pending_done_waiters: HashMap<String, oneshot::Sender<()>>,
     /// Resolvers for the out-of-band requests (bash activity, variables).
     side_waiters: HashMap<String, oneshot::Sender<Value>>,
-    host_inflight: Vec<tokio::task::JoinHandle<()>>,
+    /// In-flight host-request tasks. A `JoinSet` (R21): completed tasks are
+    /// reaped on every new spawn (`try_join_next`) instead of accumulating
+    /// finished `JoinHandle`s in a Vec until teardown.
+    host_inflight: tokio::task::JoinSet<()>,
     active_execution: Option<Arc<ActiveExecution>>,
     /// Source of the most recently started cell, retained after it finishes so
     /// rlm.run spawns from detached asyncio tasks (cell already idle) can
@@ -532,7 +535,7 @@ impl ReplKernelManager {
                 handled_host_request_ids: (HashSet::new(), VecDeque::new()),
                 pending_done_waiters: HashMap::new(),
                 side_waiters: HashMap::new(),
-                host_inflight: Vec::new(),
+                host_inflight: tokio::task::JoinSet::new(),
                 active_execution: None,
                 last_cell_code: None,
                 ready_tx: None,
