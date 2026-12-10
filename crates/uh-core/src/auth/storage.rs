@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -166,7 +166,8 @@ fn refresh_lock_path(auth_path: &Path, provider: &str) -> PathBuf {
 /// the microseconds the small read/modify/write holds; the file protocol
 /// and its retry semantics are untouched, so a foreign holder (another
 /// process) still surfaces `WouldBlock` and still takes the 10x20ms
-/// retry. Each path's mutex is created once and lives for the process
+/// retry. Each path's mutex is created once and held in an
+/// `Arc<Mutex<()>>` in the registry for the life of the process
 /// (a handful of documents per process, a `Mutex<()>` each).
 ///
 /// The mutex is a leaf: the locked section performs only the document's
@@ -174,17 +175,15 @@ fn refresh_lock_path(auth_path: &Path, provider: &str) -> PathBuf {
 /// callback re-enters `with_lock`. Poisoning cannot wedge later reads: the
 /// file protocol is the correctness mechanism, so a poisoned mutex is
 /// recovered instead of propagated.
-fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+fn process_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let lock = {
-        let mut registry = registry.lock().expect("auth process-lock registry");
-        *registry
+    let mut registry = registry.lock().expect("auth process-lock registry");
+    Arc::clone(
+        registry
             .entry(path.to_path_buf())
-            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
-    };
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// The stat identity a cached read is validated against: device, inode,
@@ -262,7 +261,10 @@ impl AuthStorageBackend for FileAuthStorageBackend {
     /// external write changes the stat identity, so the next read
     /// misses and re-reads fresh.
     fn read(&self) -> Result<Option<String>> {
-        let _process_guard = process_lock(&self.auth_path);
+        let lock = process_lock(&self.auth_path);
+        let _process_guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_identity = fs::metadata(&self.auth_path)
             .ok()
             .and_then(|metadata| stat_identity(&metadata));
@@ -307,7 +309,10 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         &self,
         update: &mut dyn FnMut(Option<String>) -> Result<((), Option<String>)>,
     ) -> Result<()> {
-        let _process_guard = process_lock(&self.auth_path);
+        let lock = process_lock(&self.auth_path);
+        let _process_guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_parent_dir()?;
         self.ensure_file_exists()?;
         let guard = self.acquire_lock()?;
