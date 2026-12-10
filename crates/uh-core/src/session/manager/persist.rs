@@ -227,7 +227,10 @@ impl SessionManager {
 /// zero the file on a hard crash, the window TS tolerates through
 /// repair-on-open. Disclosed in the atomic-write durability audit: the
 /// session family keeps its fsync; every other `atomic_write` family site
-/// is TS-default (no fsync).
+/// is TS-default (no fsync). The parent-directory sync after the rename is
+/// part of that contract: `atomic_write` logs and returns its failure
+/// instead of discarding it, so a landed-but-possibly-undurable rename is
+/// never reported to this caller as a successful durable write.
 pub(super) fn atomic_write_durable(path: &Path, content: &str) -> std::io::Result<()> {
     crate::platform::atomic_write(path, content, crate::platform::Durability::Fsync)
 }
