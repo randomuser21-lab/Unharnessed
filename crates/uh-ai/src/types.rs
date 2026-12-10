@@ -267,17 +267,16 @@ impl ModelExt for Model {
 
 /// Map a [`StopReason`] to the terminal reason of a `done` event.
 ///
-/// # Panics
-///
-/// Panics for `error`/`aborted`, which only terminate streams through `error`
-/// events.
+/// Returns `None` for `error`/`aborted`, which only terminate streams
+/// through `error` events; callers route `None` to the error-event arm
+/// (see [`error_reason`]) instead of panicking on a reachable value.
 #[must_use]
-pub fn done_reason(reason: StopReason) -> DoneStopReason {
+pub fn done_reason(reason: StopReason) -> Option<DoneStopReason> {
     match reason {
-        StopReason::Stop => DoneStopReason::Stop,
-        StopReason::Length => DoneStopReason::Length,
-        StopReason::ToolUse => DoneStopReason::ToolUse,
-        reason => panic!("stop reason {reason:?} cannot terminate a done event"),
+        StopReason::Stop => Some(DoneStopReason::Stop),
+        StopReason::Length => Some(DoneStopReason::Length),
+        StopReason::ToolUse => Some(DoneStopReason::ToolUse),
+        StopReason::Error | StopReason::Aborted => None,
     }
 }
 
