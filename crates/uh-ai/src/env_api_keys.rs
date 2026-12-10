@@ -36,7 +36,7 @@ pub fn find_env_keys(provider: &str) -> Option<Vec<String>> {
     let env_vars = get_api_key_env_vars(provider)?;
     let found: Vec<String> = env_vars
         .into_iter()
-        .filter(|env_var| std::env::var_os(env_var).is_some_and(|v| !v.is_empty()))
+        .filter(|env_var| usable_env_key(env_var).is_some())
         .map(std::string::ToString::to_string)
         .collect();
     if found.is_empty() {
@@ -50,8 +50,33 @@ pub fn find_env_keys(provider: &str) -> Option<Vec<String>> {
 #[must_use]
 pub fn get_env_api_key(provider: &str) -> Option<String> {
     let env_var = get_api_key_env_vars(provider)?.into_iter().next()?;
-    let value = std::env::var(env_var).ok()?;
-    (!value.is_empty()).then_some(value)
+    usable_env_key(env_var)
+}
+
+/// The one extraction every env-key lookup shares: a non-UTF8 value counts
+/// as absent (with a value-free warning -- the variable name only, never
+/// its bytes), and the value must be non-empty after trimming surrounding
+/// whitespace and contain no control characters. The trimmed value is
+/// what callers get, so a whitespace-only or padded value can never be
+/// reported present here but unusable (or usable-but-different) there.
+fn usable_env_key(env_var: &str) -> Option<String> {
+    let value = match std::env::var(env_var) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::warn!(
+                event = "env_api_key_not_utf8",
+                env_var = env_var,
+                "environment API key is not valid UTF-8; treating it as absent"
+            );
+            return None;
+        }
+        Err(std::env::VarError::NotPresent) => return None,
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
