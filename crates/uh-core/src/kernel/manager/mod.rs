@@ -109,6 +109,9 @@ impl PoisonRecover for Guarded {
         self.host_inflight = tokio::task::JoinSet::new();
         if let Some(handle) = self.protocol_repair.take() {
             handle.owner.superseded.store(true, Ordering::SeqCst);
+            if let Some(task) = lock(&handle.task).take() {
+                task.abort();
+            }
             handle
                 .slot
                 .finish(Some(anyhow!("protocol repair superseded")));
@@ -290,6 +293,9 @@ struct RepairOwner {
 struct RepairHandle {
     owner: Arc<RepairOwner>,
     slot: Arc<MemoSlot>,
+    /// Handle of the repair task, kept so supersession can abort it
+    /// instead of detaching it (R20); `None` until the spawn is stored.
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// File-stat identity of a snapshot manifest (TS `manifestStatOf`).
