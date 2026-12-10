@@ -132,6 +132,26 @@ pub async fn should_autonomously_continue(
     }
 }
 
+/// Per-gate timeout capped at the remaining overall budget, or `None` when
+/// an autonomous limit has already been reached. The gates-before-limits
+/// precedence in [`should_autonomously_continue`] holds only within this
+/// remaining budget: no gate may run past the overall `timeout_ms` deadline.
+fn gate_timeout_within_overall_budget(
+    state: &AutonomousRuntimeState,
+    gate_timeout_ms: u64,
+) -> Option<u64> {
+    let now = now_millis();
+    if super::autonomous_limit_reason(state, now).is_some() {
+        return None;
+    }
+    let remaining = state.started_at.map(|started_at| {
+        started_at
+            .saturating_add(state.limits.timeout_ms)
+            .saturating_sub(now)
+    });
+    Some(remaining.map_or(gate_timeout_ms, |remaining| remaining.min(gate_timeout_ms)))
+}
+
 /// Evaluate every configured gate in order; the first failure wins.
 async fn run_autonomous_quality_gates(
     state: &mut AutonomousRuntimeState,
@@ -140,7 +160,17 @@ async fn run_autonomous_quality_gates(
     let commands = state.gates.commands.clone();
     let max_retries = state.gates.max_retries;
     let gate_timeout_ms = state.gates.timeout_ms;
+    // A limit already reached before any gate runs ends the run without
+    // spending the (expired) budget on gate commands.
+    if gate_timeout_within_overall_budget(state, gate_timeout_ms).is_none() {
+        return AutonomousGateResult::Failed;
+    }
     for command in &commands {
+        // Between commands: stop checking further gates once the budget is
+        // spent (the snapshot/run below may have consumed the remainder).
+        if gate_timeout_within_overall_budget(state, gate_timeout_ms).is_none() {
+            return AutonomousGateResult::Failed;
+        }
         // A failed gate is not re-run over an unchanged workspace: the
         // snapshot taken after the failure must differ first.
         let current_snapshot = gates.capture_snapshot().await;
@@ -175,7 +205,14 @@ async fn run_autonomous_quality_gates(
             );
             return gate_attempt_result(attempt, max_retries);
         }
-        let result = gates.run_gate(command, gate_timeout_ms).await;
+        // Re-check after the snapshot above and cap this gate at the time
+        // remaining until the overall deadline.
+        let Some(effective_gate_timeout_ms) =
+            gate_timeout_within_overall_budget(state, gate_timeout_ms)
+        else {
+            return AutonomousGateResult::Failed;
+        };
+        let result = gates.run_gate(command, effective_gate_timeout_ms).await;
         let Ok(result) = result else {
             // A spawn/IO failure counts as a failed attempt.
             let attempt = state.gate_attempts.get(command).copied().unwrap_or(0) + 1;
