@@ -12,14 +12,29 @@ use crate::utils_inner::diagnostics::now_ms;
 
 use super::content::{estimate_tokens, split_string_by_token_size};
 
-pub(super) async fn schedule_chunk(chunk: &str, tokens_per_second: Option<f64>) {
+pub(super) async fn schedule_chunk(
+    chunk: &str,
+    tokens_per_second: Option<f64>,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) {
     if let Some(rate) = tokens_per_second {
         if rate > 0.0 {
             // The streaming rate delay is f64 math (tokens / rate -> ms); Duration's unit is u64 ms.
             #[allow(clippy::cast_precision_loss)]
             let delay_ms = (estimate_tokens(chunk) as f64 / rate) * 1000.0;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
+            let sleep = tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64));
+            // Race the pacing hold against cancellation so an abort lands
+            // promptly instead of after the full chunk delay; the caller's
+            // is_cancelled check turns the wake into the abort event.
+            if let Some(signal) = signal {
+                tokio::select! {
+                    () = sleep => {},
+                    () = signal.cancelled() => {},
+                }
+            } else {
+                sleep.await;
+            }
         }
     }
 }
@@ -73,7 +88,7 @@ pub(super) async fn stream_with_deltas(
                     min_token_size,
                     max_token_size,
                 ) {
-                    schedule_chunk(&chunk, tokens_per_second).await;
+                    schedule_chunk(&chunk, tokens_per_second, signal).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
                         abort_or(writer, &partial);
                         return;
@@ -108,7 +123,7 @@ pub(super) async fn stream_with_deltas(
                 for chunk in
                     split_string_by_token_size(&text_block.text, min_token_size, max_token_size)
                 {
-                    schedule_chunk(&chunk, tokens_per_second).await;
+                    schedule_chunk(&chunk, tokens_per_second, signal).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
                         abort_or(writer, &partial);
                         return;
@@ -145,7 +160,7 @@ pub(super) async fn stream_with_deltas(
                 for chunk in
                     split_string_by_token_size(&arguments_text, min_token_size, max_token_size)
                 {
-                    schedule_chunk(&chunk, tokens_per_second).await;
+                    schedule_chunk(&chunk, tokens_per_second, signal).await;
                     if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
                         abort_or(writer, &partial);
                         return;
