@@ -14,19 +14,31 @@ use crate::utils::stream_failure::{
     ConnectionErrorKind, ProviderConnectionError, ProviderError, ProviderHttpError,
 };
 
-static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
 /// The HTTP/1.1 client every provider shares. Pinned with `http1_only()`:
 /// OpenAI-compatible providers speak HTTP/1.1 and must not change transport
 /// when the `http2` reqwest feature is enabled for error classification.
-fn client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .http1_only()
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .build()
-            .expect("reqwest client")
-    })
+///
+/// The build result is stored (not `expect`ed): a TLS/backend init failure
+/// is a provider connection failure the caller can surface and retry, not a
+/// process panic on a path no request has been issued through yet.
+fn client() -> Result<&'static reqwest::Client, ProviderError> {
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .http1_only()
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|cause| {
+            ProviderError::Connection(ProviderConnectionError {
+                kind: ConnectionErrorKind::Connect,
+                cause: format!("reqwest client initialization failed: {cause}"),
+            })
+        })
 }
 
 /// An opened HTTP response: status, headers, and the byte stream.
@@ -200,7 +212,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         return Err(ProviderError::Aborted);
     }
 
-    let mut builder = client().request(request.method, &request.url);
+    let mut builder = client()?.request(request.method, &request.url);
     for (name, value) in &request.headers {
         builder = builder.header(name, value);
     }
