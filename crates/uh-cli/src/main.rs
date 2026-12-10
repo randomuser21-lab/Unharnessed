@@ -1,4 +1,4 @@
-fn main() {
+fn main() -> std::process::ExitCode {
     // Allocator tuning before any thread spawns: the session-load and
     // attach-snapshot phases are large transient bursts, and glibc's
     // per-thread arenas otherwise keep each burst's high-water pages
@@ -11,5 +11,8 @@ fn main() {
     let _log = uh_cli::init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = uh_cli::main_with_runtime(&args);
-    std::process::exit(code);
+    // Return the code instead of `process::exit`: destructors (the log
+    // guard above) and stdio flush run on the way out. Internal codes are
+    // 0/1, clamped into the `u8` range `ExitCode` carries.
+    std::process::ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(0))
 }
