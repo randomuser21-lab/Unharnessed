@@ -84,10 +84,17 @@ pub fn process_file_arguments(
         if metadata_len == 0 {
             continue;
         }
-        match crate::image_load::load_image_from_file(&mut file) {
+        // Under auto-resize an oversized image is omitted, never attached:
+        // cap the read itself at the largest raw payload whose base64 fits
+        // the inline limit (+1 byte to detect overflow), so a huge image
+        // is never pulled whole into RAM just to be dropped. With
+        // auto-resize off the raw payload attaches regardless of size, so
+        // the read stays unbounded on that arm.
+        let image_cap = auto_resize_images.then(|| (DEFAULT_MAX_BYTES / 4) * 3);
+        match crate::image_load::load_image_from_file_capped(&mut file, image_cap) {
             // An image: attach the payload (the same sniff the paste path
             // uses), with the auto-resize setting gating the size limit.
-            Ok(Some(image)) => {
+            Ok(crate::image_load::ImageLoadOutcome::Image(image)) => {
                 if auto_resize_images && image.data.len() > DEFAULT_MAX_BYTES {
                     let _ = writeln!(
                     processed.text,
@@ -114,7 +121,14 @@ pub fn process_file_arguments(
             // Not an image: embed the content in a file block. Node's
             // utf-8 read decodes invalid sequences lossily (U+FFFD), so
             // binary non-image files embed instead of failing the run.
-            Ok(None) => {
+            Ok(crate::image_load::ImageLoadOutcome::OversizedImage) => {
+                let _ = writeln!(
+                    processed.text,
+                    "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
+                );
+                continue;
+            }
+            Ok(crate::image_load::ImageLoadOutcome::NotImage) => {
                 // Bounded read: a multi-GB non-image `@file` must not be
                 // pulled whole into RAM (the old `std::fs::read` OOMed).
                 // Read at most the per-file cap and at most what remains of
