@@ -39,8 +39,10 @@ pub struct FauxScript {
 /// not an array, when a response entry is neither a string nor an object,
 /// when a `content` block is malformed, or when `stopReason` is unknown.
 /// Entry objects whose `content` is not an array and whose `text` is not a
-/// string (for example `{"content": 1}` or `{"text": 1}`) are accepted as
-/// empty text responses rather than errors.
+/// string (for example `{"content": 1}` or `{"text": 1}`), and a
+/// `tokensPerSecond` that is not a positive number, log a warning and are
+/// otherwise accepted (as an empty text response / no pacing) rather than
+/// errors.
 pub fn parse_faux_script(script: &Value) -> Result<FauxScript, String> {
     let Some(object) = script.as_object() else {
         return Err("the faux script must be a JSON object".to_string());
@@ -85,6 +87,16 @@ pub fn parse_faux_script(script: &Value) -> Result<FauxScript, String> {
                 .unwrap_or(16_384),
         ),
     };
+    if let Some(rate) = object.get("tokensPerSecond") {
+        if !rate.as_f64().is_some_and(|rate| rate > 0.0) {
+            tracing::warn!(
+                event = "faux_script_malformed",
+                field = "tokensPerSecond",
+                value = %rate,
+                "ignoring type-mismatched faux script tokensPerSecond (expected a positive number)"
+            );
+        }
+    }
     let tokens_per_second = object
         .get("tokensPerSecond")
         .and_then(Value::as_f64)
@@ -120,6 +132,24 @@ fn parse_script_step(entry: &Value) -> Result<FauxResponseStep, String> {
                     .map(parse_content_block)
                     .collect::<Result<Vec<_>, _>>()?
             } else {
+                if let Some(content) = map.get("content") {
+                    tracing::warn!(
+                        event = "faux_script_malformed",
+                        field = "content",
+                        value = %content,
+                        "ignoring type-mismatched faux script content (expected an array); falling back to text"
+                    );
+                }
+                if let Some(text) = map.get("text") {
+                    if !text.is_string() {
+                        tracing::warn!(
+                            event = "faux_script_malformed",
+                            field = "text",
+                            value = %text,
+                            "ignoring type-mismatched faux script text (expected a string); serving an empty text response"
+                        );
+                    }
+                }
                 vec![faux_text(
                     map.get("text").and_then(Value::as_str).unwrap_or_default(),
                 )]
