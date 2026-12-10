@@ -234,10 +234,11 @@ fn handle_chunk(
             state.output.make_mut().response_model = Some(chunk_model.to_string());
         }
     }
-    if let Some(usage) = chunk.get("usage") {
-        if usage.is_object() {
-            state.output.make_mut().usage = parse_chunk_usage(usage, model);
-        }
+    if let Some(parsed_usage) = chunk
+        .get("usage")
+        .and_then(|usage| parse_chunk_usage(usage, model))
+    {
+        state.output.make_mut().usage = parsed_usage;
     }
 
     let Some(choice) = chunk
@@ -250,10 +251,11 @@ fn handle_chunk(
 
     // Fallback: some providers (e.g., Moonshot) return usage in choice.usage.
     if !chunk.get("usage").is_some_and(serde_json::Value::is_object) {
-        if let Some(usage) = choice.get("usage") {
-            if usage.is_object() {
-                state.output.make_mut().usage = parse_chunk_usage(usage, model);
-            }
+        if let Some(parsed_usage) = choice
+            .get("usage")
+            .and_then(|usage| parse_chunk_usage(usage, model))
+        {
+            state.output.make_mut().usage = parsed_usage;
         }
     }
 
@@ -634,6 +636,7 @@ async fn run_stream(
     let api_key = base_options
         .api_key
         .clone()
+        .filter(|key| !key.is_empty())
         .or_else(|| get_env_api_key(&model.provider))
         .unwrap_or_default();
     let compat = get_compat(model);
@@ -666,7 +669,7 @@ async fn run_stream(
         base_options.headers.as_ref(),
         cache_session_id.as_deref(),
         &compat,
-    );
+    )?;
 
     let idle_timeout = stream_idle_timeout(base_options.timeout_ms);
     let mut response: HttpResponse = send(RequestOptions {

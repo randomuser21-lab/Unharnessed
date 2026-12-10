@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Map, Value};
 
 use crate::models::supports_thinking;
@@ -12,6 +13,7 @@ use crate::providers::openai_completions::{
     OpenAICompatCacheControl, OpenAICompletionsOptions, ResolvedCompat,
 };
 use crate::types::{CacheRetention, Context, Model, ModelExt, ModelThinkingLevel};
+use crate::utils_inner::stream_failure::ProviderError;
 
 // Long by design (a 1:1 port of the upstream provider shape); refactoring is out of scope for the zero-behavior pedantic sweep.
 #[allow(clippy::too_many_lines)]
@@ -308,35 +310,88 @@ fn add_cache_control_to_message(
     }
 }
 
+/// Validate one header name/value pair and push it, replacing any earlier
+/// header with the same name (case-insensitive).
+///
+/// # Errors
+///
+/// Returns a config error when the name or value is not a valid HTTP header
+/// name/value, instead of letting the HTTP layer discover it at send time.
+/// The value itself is never echoed in the error (it may be a credential).
+fn push_header(
+    headers: &mut Vec<(String, String)>,
+    name: String,
+    value: String,
+) -> Result<(), ProviderError> {
+    HeaderName::try_from(name.as_str()).map_err(|_| {
+        ProviderError::Message(format!("Invalid header name: {name}"))
+    })?;
+    HeaderValue::try_from(value.as_str()).map_err(|_| {
+        ProviderError::Message(format!("Invalid value for header: {name}"))
+    })?;
+    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+    headers.push((name, value));
+    Ok(())
+}
+
+/// Assemble request headers, validating every name/value and deduplicating
+/// by case-insensitive name (later sources win, as before).
+///
+/// # Errors
+///
+/// Returns the same `No API key for provider: ...` message as the
+/// simple-stream entry point when `api_key` is empty, and a config error
+/// when any header name/value (including the generated `Authorization`
+/// value) is invalid.
 pub(crate) fn build_headers(
     model: &Model,
     api_key: &str,
     options_headers: Option<&HashMap<String, String>>,
     cache_session_id: Option<&str>,
     compat: &ResolvedCompat,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, ProviderError> {
+    if api_key.is_empty() {
+        return Err(ProviderError::Message(format!(
+            "No API key for provider: {}",
+            model.provider
+        )));
+    }
     let mut headers: Vec<(String, String)> = Vec::new();
     for (name, value) in model.headers.iter().flatten() {
-        headers.push((name.clone(), value.clone()));
+        push_header(&mut headers, name.clone(), value.clone())?;
     }
 
     if let Some(session_id) = cache_session_id {
         if compat.send_session_affinity_headers {
-            headers.push(("session_id".into(), session_id.to_string()));
-            headers.push(("x-client-request-id".into(), session_id.to_string()));
-            headers.push(("x-session-affinity".into(), session_id.to_string()));
+            push_header(&mut headers, "session_id".into(), session_id.to_string())?;
+            push_header(
+                &mut headers,
+                "x-client-request-id".into(),
+                session_id.to_string(),
+            )?;
+            push_header(
+                &mut headers,
+                "x-session-affinity".into(),
+                session_id.to_string(),
+            )?;
         }
     }
 
     if let Some(options_headers) = options_headers {
         for (name, value) in options_headers {
-            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
-            headers.push((name.clone(), value.clone()));
+            push_header(&mut headers, name.clone(), value.clone())?;
         }
     }
 
-    headers.insert(0, ("Authorization".into(), format!("Bearer {api_key}")));
-    headers
+    // The generated Bearer credential is authoritative: drop any configured
+    // Authorization duplicate (case-insensitive) so exactly one is sent.
+    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case("authorization"));
+    let authorization = format!("Bearer {api_key}");
+    HeaderValue::try_from(authorization.as_str()).map_err(|_| {
+        ProviderError::Message("Invalid Authorization header value".to_string())
+    })?;
+    headers.insert(0, ("Authorization".into(), authorization));
+    Ok(headers)
 }
 
 #[cfg(test)]
@@ -372,7 +427,8 @@ mod tests {
         std::env::set_var("PRIME_TEAM_ID", "cli-profile-team");
         let model = test_model("openai", "gpt-4");
         let compat = crate::providers::openai_completions::get_compat(&model);
-        let headers = build_headers(&model, "k", None, None, &compat);
+        let headers =
+            build_headers(&model, "k", None, None, &compat).expect("valid test headers");
         std::env::remove_var("PRIME_TEAM_ID");
         assert!(
             headers
@@ -386,7 +442,8 @@ mod tests {
             "X-Prime-Team-ID".to_string(),
             "auth-owner-team".to_string(),
         )]);
-        let headers = build_headers(&model, "k", Some(&caller), None, &compat);
+        let headers = build_headers(&model, "k", Some(&caller), None, &compat)
+            .expect("valid test headers");
         assert!(
             headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("X-Prime-Team-ID") && value == "auth-owner-team"
