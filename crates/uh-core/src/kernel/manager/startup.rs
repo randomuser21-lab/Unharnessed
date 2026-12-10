@@ -494,8 +494,9 @@ impl Inner {
                                 let mut failure: Option<std::io::Error> = None;
                                 {
                                     let mut log = lock(log);
-                                    let bytes: &[u8] = if log.budget >= n as u64 {
-                                        log.budget -= n as u64;
+                                    let n_bytes = u64::try_from(n).unwrap_or(u64::MAX);
+                                    let bytes: &[u8] = if log.budget >= n_bytes {
+                                        log.budget -= n_bytes;
                                         &buffer[..n]
                                     } else if log.budget > 0 {
                                         log.budget = 0;
