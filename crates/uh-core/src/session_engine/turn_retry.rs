@@ -391,13 +391,23 @@ async fn mark_auth_stale_on_permanent_failure(
     }
     let agent_dir = host.agent_dir.to_path_buf();
     let provider = message.provider.clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || {
+    // Tracked and awaited inline, never detached: this call returns only
+    // after the marking ran, so a later auth resolution (or shutdown of
+    // the settled turn) cannot outrun it, and a panic in the blocking
+    // closure surfaces here as a JoinError instead of being dropped.
+    let marking_handle = tokio::task::spawn_blocking(move || {
         let mut registry = model_registry(&agent_dir);
         registry.auth.mark_auth_stale(&provider);
-    })
-    .await
-    {
-        tracing::warn!("auth stale marking task failed: {error}");
+    });
+    if let Err(error) = marking_handle.await {
+        let kind = if error.is_panic() { "panic" } else { "cancelled" };
+        tracing::warn!(
+            event = "auth_stale_marking_task_failed",
+            provider = %message.provider,
+            failure = kind,
+            error = %error,
+            "auth stale marking task failed"
+        );
     }
 }
 
