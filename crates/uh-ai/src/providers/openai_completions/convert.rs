@@ -472,7 +472,10 @@ pub(crate) fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Option<Usag
         output: output_tokens,
         cache_read: cache_read_tokens,
         cache_write: cache_write_tokens,
-        total_tokens: input + output_tokens + cache_read_tokens + cache_write_tokens,
+        total_tokens: input
+            .saturating_add(output_tokens)
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens),
         cost: UsageCost::default(),
     };
     calculate_cost(model, &mut usage);
