@@ -499,16 +499,25 @@ async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
     let agent_dir = host.agent_dir.to_path_buf();
     let resolve_model = current.model.clone();
     // Same off-worker rule as the failover switch: a refresh must not stall
-    // the turn's async task.
-    let auth = match tokio::task::spawn_blocking(move || {
+    // the turn's async task. Awaited inline via a named handle, never
+    // detached: a panic in the blocking re-resolution surfaces here
+    // instead of vanishing with a dropped `JoinHandle`.
+    let auth_handle = tokio::task::spawn_blocking(move || {
         let mut registry = model_registry(&agent_dir);
         registry.get_api_key_and_headers(&resolve_model, resolve_model.headers.as_ref())
-    })
-    .await
-    {
+    });
+    let auth = match auth_handle.await {
         Ok(auth) => auth,
         Err(error) => {
-            tracing::warn!("stored credential re-resolution failed: {error}");
+            let kind = if error.is_panic() { "panic" } else { "cancelled" };
+            tracing::warn!(
+                event = "stored_credential_reresolution_failed",
+                provider = %current.model.provider,
+                model = %current.model.id,
+                failure = kind,
+                error = %error,
+                "stored credential re-resolution failed"
+            );
             return;
         }
     };
