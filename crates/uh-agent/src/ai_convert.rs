@@ -642,24 +642,41 @@ impl From<ai::Model> for Model {
     }
 }
 
-impl From<&Model> for ai::Model {
-    fn from(value: &Model) -> Self {
-        Self {
-            id: value.id.clone(),
-            name: value.name.clone(),
-            api: value.api.clone(),
-            provider: value.provider.clone(),
-            base_url: value.base_url.clone(),
-            reasoning: value.reasoning,
-            thinking_level_map: None,
-            input: Vec::new(),
-            cost: (&value.cost).into(),
-            context_window: value.context_window,
-            max_tokens: value.max_tokens,
-            featured: None,
-            headers: None,
-            compat: None,
-        }
+/// Build the wire model from the agent-side descriptor, supplying every
+/// field the agent `Model` does not carry explicitly.
+///
+/// The agent `Model` is a minimal loop descriptor: it has no
+/// `thinking_level_map`, `input`, `featured`, `headers`, or `compat`. The
+/// former blanket `From<&Model> for ai::Model` silently zeroed those fields
+/// (`None`/empty), so a model converted that way reached providers with its
+/// thinking-level map, input modalities, featured flag, headers, and compat
+/// overrides stripped. Callers that need a wire model must now pass those
+/// fields explicitly, so `None`/empty here is a deliberate choice made at
+/// the call site rather than a silent default.
+#[must_use]
+pub fn wire_model_from_agent_model(
+    value: &Model,
+    thinking_level_map: Option<ai::ThinkingLevelMap>,
+    input: Vec<ai::ModelInput>,
+    featured: Option<bool>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    compat: Option<ai::ModelCompat>,
+) -> ai::Model {
+    ai::Model {
+        id: value.id.clone(),
+        name: value.name.clone(),
+        api: value.api.clone(),
+        provider: value.provider.clone(),
+        base_url: value.base_url.clone(),
+        reasoning: value.reasoning,
+        thinking_level_map,
+        input,
+        cost: (&value.cost).into(),
+        context_window: value.context_window,
+        max_tokens: value.max_tokens,
+        featured,
+        headers,
+        compat,
     }
 }
 
