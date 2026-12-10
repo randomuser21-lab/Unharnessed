@@ -48,11 +48,11 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     let mut registry =
         uh_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.json"));
     if let Some(error) = registry.get_error() {
-        eprintln!("Warning: errors loading models.json:\n{error}");
+        crate::stderr_line(&format!("Warning: errors loading models.json:\n{error}"));
     }
     let models = registry.refresh_available_models().await;
     if models.is_empty() {
-        println!("{}", no_models_available_message());
+        crate::stdout_line(&no_models_available_message());
         return Ok(0);
     }
     let search = options.list_models.clone().flatten();
@@ -63,7 +63,7 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
                     format!("{} {}", model.provider, model.id)
                 });
             if matched.is_empty() {
-                println!("No models matching \"{pattern}\"");
+                crate::stdout_line(&format!("No models matching \"{pattern}\""));
                 return Ok(0);
             }
             matched
@@ -181,9 +181,13 @@ fn print_table(models: &[uh_types::ai::Model]) {
             .collect::<Vec<_>>()
             .join("  ")
     };
-    println!("{}", line(HEADERS));
+    if !crate::stdout_line(&line(HEADERS)) {
+        return;
+    }
     for row in &rows {
-        println!("{}", line(row.cells()));
+        if !crate::stdout_line(&line(row.cells())) {
+            break;
+        }
     }
 }
 
