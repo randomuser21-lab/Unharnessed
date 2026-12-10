@@ -22,6 +22,9 @@ const SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
 /// Max bytes of one untracked file fed into the snapshot hash; beyond this
 /// the file reports a unique overflow digest (see `hash_untracked_path`).
 const MAX_HASH_BYTES_PER_FILE: u64 = 1024 * 1024;
+/// Grace for draining a timed-out child's pipes after the kill before the
+/// pipes are dropped, so a descendant holding them cannot hang the gate.
+const POST_KILL_DRAIN_GRACE_MS: u64 = 500;
 
 /// Monotonic-ish stamp making overflow digests unique per capture, so an
 /// over-cap file never compares equal between two snapshots.
@@ -508,19 +511,24 @@ async fn run_child_process(
     cwd: &Path,
     timeout_ms: u64,
 ) -> anyhow::Result<ChildProcessResult> {
-    let mut child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    // Own process group (pgid == pid): a timeout then kills the whole tree
+    // the gate spawned, not just the direct `bash` child.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
     // Spawned, not merely constructed: the readers must actually run while
     // the wait below is pending, or a child filling the OS pipe buffer
     // (~64 KiB) blocks on write and never exits before the timeout.
-    let stdout = tokio::spawn(read_pipe_capped(child.stdout.take()));
-    let stderr = tokio::spawn(read_pipe_capped(child.stderr.take()));
+    let mut stdout = tokio::spawn(read_pipe_capped(child.stdout.take()));
+    let mut stderr = tokio::spawn(read_pipe_capped(child.stderr.take()));
     let timeout = tokio::time::Duration::from_millis(timeout_ms.max(1));
     let (status, timed_out) = tokio::select! {
         result = child.wait() => {
@@ -528,12 +536,46 @@ async fn run_child_process(
             (status.code(), false)
         }
         () = tokio::time::sleep(timeout) => {
+            if let Some(pid) = child.id() {
+                if let Ok(pid) = i32::try_from(pid) {
+                    crate::platform::process::kill_process_group_or_pid(pid);
+                }
+            }
             let _ = child.kill().await;
             (None, true)
         }
     };
-    let (stdout, stdout_truncated) = stdout.await.unwrap_or_else(|_| (String::new(), true));
-    let (stderr, stderr_truncated) = stderr.await.unwrap_or_else(|_| (String::new(), true));
+    let (stdout, stdout_truncated, stderr, stderr_truncated) = if timed_out {
+        // Bound the post-kill drain: descendants that survived (or hold the
+        // pipes open) must not hang the gate. Past the grace, abort the
+        // readers, which drops the pipes.
+        let grace = tokio::time::Duration::from_millis(POST_KILL_DRAIN_GRACE_MS);
+        let (out, err) = tokio::join!(
+            tokio::time::timeout(grace, &mut stdout),
+            tokio::time::timeout(grace, &mut stderr),
+        );
+        let (stdout, stdout_truncated) = match out {
+            Ok(joined) => joined.unwrap_or_else(|_| (String::new(), true)),
+            Err(_) => {
+                stdout.abort();
+                let _ = (&mut stdout).await;
+                (String::new(), true)
+            }
+        };
+        let (stderr, stderr_truncated) = match err {
+            Ok(joined) => joined.unwrap_or_else(|_| (String::new(), true)),
+            Err(_) => {
+                stderr.abort();
+                let _ = (&mut stderr).await;
+                (String::new(), true)
+            }
+        };
+        (stdout, stdout_truncated, stderr, stderr_truncated)
+    } else {
+        let (stdout, stdout_truncated) = stdout.await.unwrap_or_else(|_| (String::new(), true));
+        let (stderr, stderr_truncated) = stderr.await.unwrap_or_else(|_| (String::new(), true));
+        (stdout, stdout_truncated, stderr, stderr_truncated)
+    };
     Ok(ChildProcessResult {
         status,
         stdout,
