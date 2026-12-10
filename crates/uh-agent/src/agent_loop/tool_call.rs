@@ -122,10 +122,40 @@ pub(crate) fn outcome_from_result(result: AgentToolResult) -> ExecutedToolCallOu
     ExecutedToolCallOutcome { result, is_error }
 }
 
+// Outcome of the spawned tool task: a panic is kept apart from an ordinary
+// tool error so the caller can tear the update emitter down instead of
+// draining it on that path.
+enum ToolTaskOutcome {
+    Completed(anyhow::Result<AgentToolResult>),
+    Panicked(anyhow::Error),
+}
+
+fn tool_task_outcome(
+    tool_name: &str,
+    join_result: Result<anyhow::Result<AgentToolResult>, tokio::task::JoinError>,
+) -> ToolTaskOutcome {
+    match join_result {
+        Ok(result) => ToolTaskOutcome::Completed(result),
+        Err(error) if error.is_panic() => {
+            let payload = error.into_panic();
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .map(str::to_owned)
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| String::from("unknown panic payload"));
+            ToolTaskOutcome::Panicked(anyhow::anyhow!("Tool {tool_name} panicked: {message}"))
+        }
+        Err(error) => ToolTaskOutcome::Completed(Err(anyhow::anyhow!(
+            "Tool {tool_name} execution task failed: {error}"
+        ))),
+    }
+}
+
 /// Port of `executePreparedToolCall`: race the tool against abort, stream
 /// `tool_execution_update` events through a background emitter task, and
-/// return an error tool result when the tool fails (or aborts, with the TS
-/// message "Tool execution aborted").
+/// return an error tool result when the tool fails, panics, or aborts (with
+/// the TS message "Tool execution aborted").
 #[allow(clippy::too_many_lines)] // Long by design: a 1:1 port of `executePreparedToolCall`; the borrow/drop order is load-bearing.
 pub(crate) async fn execute_prepared_tool_call(
     prepared: &PreparedToolCall,
@@ -200,16 +230,48 @@ pub(crate) async fn execute_prepared_tool_call(
     };
 
     let tool_started = std::time::Instant::now();
-    let execute_result = race_with_abort(
-        (Arc::clone(&prepared.tool)).execute(
-            prepared.tool_call.id.clone(),
-            prepared.args.clone(),
-            signal.cloned().unwrap_or_default(),
+    // Spawn the tool so a panic surfaces as a `JoinError` instead of
+    // unwinding through the caller (and the whole sequential batch).
+    // Calling `execute` inside the spawned task also captures a panic from
+    // its synchronous prologue, not just from polling the returned future.
+    let tool = Arc::clone(&prepared.tool);
+    let tool_call_id_for_task = prepared.tool_call.id.clone();
+    let args_for_task = prepared.args.clone();
+    let signal_for_task = signal.cloned().unwrap_or_default();
+    let mut execute_task = tokio::spawn(async move {
+        tool.execute(
+            tool_call_id_for_task,
+            args_for_task,
+            signal_for_task,
             on_update,
-        ),
-        signal,
-    )
-    .await;
+        )
+        .await
+    });
+    // Held outside the raced future: when the abort wins, dropping that
+    // future must not detach the tool task — it is aborted and joined below.
+    let execute_abort = execute_task.abort_handle();
+    let panicking_tool_name = prepared.tool.name().to_string();
+    // Borrow the handle rather than moving it, mirroring the emitter drain
+    // below, so an abort that drops this future leaves the handle usable.
+    let execute_future = async {
+        Ok::<ToolTaskOutcome, anyhow::Error>(tool_task_outcome(
+            &panicking_tool_name,
+            (&mut execute_task).await,
+        ))
+    };
+    let raced = race_with_abort(execute_future, signal).await;
+    let (execute_result, panicked) = match raced {
+        Ok(ToolTaskOutcome::Completed(result)) => (result, false),
+        Ok(ToolTaskOutcome::Panicked(error)) => (Err(error), true),
+        Err(error) => {
+            // The abort won and dropped the raced future, but not the tool
+            // task: abort and join it so it cannot outlive this call.
+            accepting_updates.store(false, std::sync::atomic::Ordering::SeqCst);
+            execute_abort.abort();
+            let _ = (&mut execute_task).await;
+            (Err(error), false)
+        }
+    };
     // One line per call: the tool, its duration, and whether it succeeded.
     tracing::debug!(
         event = "tool_call",
@@ -220,7 +282,9 @@ pub(crate) async fn execute_prepared_tool_call(
 
     accepting_updates.store(false, std::sync::atomic::Ordering::SeqCst);
     drop(update_tx);
-    let _ = stop_tx.send(());
+    if !panicked {
+        let _ = stop_tx.send(());
+    }
 
     match execute_result {
         Ok(result) => {
@@ -263,6 +327,17 @@ pub(crate) async fn execute_prepared_tool_call(
             ExecutedToolCallOutcome {
                 is_error: result.is_error,
                 result,
+            }
+        }
+        Err(error) if panicked => {
+            // The tool task already died with the panic; abort and join the
+            // emitter (as the abort-drain paths below do) so no late update
+            // can escape after this error result, then report the panic.
+            emitter_abort.abort();
+            let _ = emit_updates.await;
+            ExecutedToolCallOutcome {
+                result: error_tool_result(signal, &error),
+                is_error: true,
             }
         }
         Err(error) => {
