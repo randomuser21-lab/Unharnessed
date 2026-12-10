@@ -343,20 +343,36 @@ impl TryFrom<&AssistantContent> for ai::AssistantContentBlock {
     }
 }
 
-/// A raw, un-modeled user block only crossed the old JSON round-trip when it
-/// carried a recognized `type` tag. Reproduce that: re-read the value as a
-/// typed block; anything else is dropped, exactly as the old
-/// `serde_json::from_value::<UserPart>` would have dropped it.
-fn user_block(value: ai::UserContentBlock) -> Option<UserPart> {
+/// Map one wire block to its agent-side part. Modeled blocks convert
+/// directly; a `Raw` block is first read through the wire type's
+/// `text()`/`image()` helpers (bare `{"text": ...}` / `{"data": ...}`
+/// blocks written without a `type` tag still carry their payload), and any
+/// other shape is preserved verbatim as [`UserPart::Raw`] instead of being
+/// silently dropped.
+fn user_block(value: ai::UserContentBlock) -> UserPart {
     match value {
-        ai::UserContentBlock::Text(text) => Some(UserPart::Text(text.into())),
-        ai::UserContentBlock::Image(image) => Some(UserPart::Image(image.into())),
-        ai::UserContentBlock::Raw(raw) => match serde_json::from_value::<ai::UserContentBlock>(raw)
-        {
-            Ok(ai::UserContentBlock::Text(text)) => Some(UserPart::Text(text.into())),
-            Ok(ai::UserContentBlock::Image(image)) => Some(UserPart::Image(image.into())),
-            _ => None,
-        },
+        ai::UserContentBlock::Text(text) => UserPart::Text(text.into()),
+        ai::UserContentBlock::Image(image) => UserPart::Image(image.into()),
+        ai::UserContentBlock::Raw(raw) => {
+            let block = ai::UserContentBlock::Raw(raw.clone());
+            if let Some(text) = block.text() {
+                let text_signature = raw
+                    .get("textSignature")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                UserPart::Text(crate::types::TextContent {
+                    text: text.to_owned(),
+                    text_signature,
+                })
+            } else if let Some((data, mime_type)) = block.image() {
+                UserPart::Image(ImageContent {
+                    data: data.to_owned(),
+                    mime_type: mime_type.to_owned(),
+                })
+            } else {
+                UserPart::Raw(raw)
+            }
+        }
     }
 }
 
@@ -365,7 +381,7 @@ impl From<ai::UserContent> for UserContent {
         match value {
             ai::UserContent::Text(text) => Self::Text(text),
             ai::UserContent::Blocks(blocks) => {
-                Self::Parts(blocks.into_iter().filter_map(user_block).collect())
+                Self::Parts(blocks.into_iter().map(user_block).collect())
             }
         }
     }
@@ -381,6 +397,7 @@ impl From<&UserContent> for ai::UserContent {
                     .map(|part| match part {
                         UserPart::Text(text) => ai::UserContentBlock::Text(text.into()),
                         UserPart::Image(image) => ai::UserContentBlock::Image(image.into()),
+                        UserPart::Raw(raw) => ai::UserContentBlock::Raw(raw.clone()),
                     })
                     .collect(),
             ),
@@ -546,9 +563,10 @@ impl From<ai::ToolResultMessage> for ToolResultMessage {
             content: value
                 .content
                 .into_iter()
-                .filter_map(|block| match user_block(block)? {
-                    UserPart::Text(text) => Some(ToolResultContent::Text(text)),
-                    UserPart::Image(image) => Some(ToolResultContent::Image(image)),
+                .map(|block| match user_block(block) {
+                    UserPart::Text(text) => ToolResultContent::Text(text),
+                    UserPart::Image(image) => ToolResultContent::Image(image),
+                    UserPart::Raw(raw) => ToolResultContent::Raw(raw),
                 })
                 .collect(),
             details: value.details,
@@ -569,6 +587,7 @@ impl From<&ToolResultMessage> for ai::ToolResultMessage {
                 .map(|content| match content {
                     ToolResultContent::Text(text) => ai::UserContentBlock::Text(text.into()),
                     ToolResultContent::Image(image) => ai::UserContentBlock::Image(image.into()),
+                    ToolResultContent::Raw(raw) => ai::UserContentBlock::Raw(raw.clone()),
                 })
                 .collect(),
             details: value.details.clone(),
