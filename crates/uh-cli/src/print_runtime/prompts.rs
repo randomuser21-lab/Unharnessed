@@ -13,6 +13,9 @@ use crate::headless_autonomous::HeadlessAutonomous;
 use crate::mode::{AppMode, RunOptions};
 use crate::print_runtime::ProviderTargetSlot;
 
+use std::io::{self, Write, ErrorKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 /// The session header line: the session file's `type: "session"` entry in
 /// the TS wire shape and field order (`getSessionHeader` ->
 /// `JSON.stringify`), so a fresh run reports the same identity row the TS
@@ -175,17 +178,39 @@ pub(super) async fn run_prompts_and_emit(
     let json_mode = options.app_mode == AppMode::Json;
     let mut unsubscribe: Option<uh_agent::agent::Subscription> = None;
     if json_mode {
+        // Checked stdout writer that latches on BrokenPipe and stops emitting.
+        let stdout_dead = Arc::new(AtomicBool::new(false));
         if let Some(header) = session_header_json(engine).await {
-            println!("{header}");
+            if !stdout_dead.load(Ordering::Relaxed) {
+                let mut stdout = io::stdout().lock();
+                match writeln!(stdout, "{header}") {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                        stdout_dead.store(true, Ordering::Relaxed);
+                    }
+                    Err(_) => {}
+                }
+            }
         }
+        let stdout_dead_cb = Arc::clone(&stdout_dead);
         unsubscribe = Some(
             engine
                 .session
                 .agent()
-                .subscribe(|event, _signal| {
+                .subscribe(move |event, _signal| {
+                    let stdout_dead = Arc::clone(&stdout_dead_cb);
                     Box::pin(async move {
                         if let Some(json) = agent_event_json(&event) {
-                            println!("{json}");
+                            if !stdout_dead.load(Ordering::Relaxed) {
+                                let mut stdout = io::stdout().lock();
+                                match writeln!(stdout, "{json}") {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                                        stdout_dead.store(true, Ordering::Relaxed);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
                         }
                         Ok(())
                     })
