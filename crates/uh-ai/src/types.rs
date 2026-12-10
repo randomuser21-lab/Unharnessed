@@ -191,7 +191,11 @@ impl SimpleStreamOptions {
 /// type definition; here they are an extension trait because `Model` itself
 /// is owned by `uh-types`).
 pub trait ModelExt {
-    /// Parsed compat overrides for this model, when present.
+    /// Parsed compat overrides for this model, when present and parseable.
+    /// A present-but-unparseable compat logs once (see
+    /// `warn_compat_parse_failed_once`) and yields `None`, so callers fall
+    /// back to detected defaults without conflating invalid config with
+    /// absent compat in the logs.
     fn compat_kind(&self) -> Option<CompatKind>;
     /// Value mapped for a thinking level (provider-specific string); the outer
     /// Option is None when the map is absent, the inner when the level is
@@ -201,9 +205,47 @@ pub trait ModelExt {
     fn supports_image_input(&self) -> bool;
 }
 
+/// Log a compat parse failure once per (provider, model, api, error): the
+/// failure is a persistent config problem, so repeating it on every request
+/// (and every `compat_kind` call within one) would only spam the log. The
+/// raw compat is never logged - only the model's identity and the decode
+/// error. The dedup set is keyed by model identity, so it stays catalog-sized.
+fn warn_compat_parse_failed_once(model: &Model, error: &serde_json::Error) {
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+    let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let key = format!(
+        "{}\u{0}{}\u{0}{}\u{0}{error}",
+        model.provider, model.id, model.api
+    );
+    let Ok(mut seen) = logged.lock() else {
+        return;
+    };
+    if !seen.insert(key) {
+        return;
+    }
+    drop(seen);
+    tracing::warn!(
+        event = "model_compat_parse_failed",
+        provider = %model.provider,
+        model = %model.id,
+        api = %model.api,
+        error = %error,
+        "model compat failed to parse; ignoring compat overrides"
+    );
+}
+
 impl ModelExt for Model {
     fn compat_kind(&self) -> Option<CompatKind> {
-        self.compat.as_ref().and_then(|compat| compat.kind().ok())
+        let compat = self.compat.as_ref()?;
+        match compat.kind() {
+            Ok(kind) => Some(kind),
+            Err(error) => {
+                warn_compat_parse_failed_once(self, &error);
+                None
+            }
+        }
     }
 
     fn thinking_level_map_value(&self, level: ModelThinkingLevel) -> Option<Option<&String>> {
