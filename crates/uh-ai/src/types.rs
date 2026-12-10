@@ -89,8 +89,64 @@ pub struct StreamOptions {
     pub metadata: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
+/// Header names whose values must never appear in `Debug` output (logs,
+/// panic messages): they carry credentials by convention.
+fn is_sensitive_header_name(name: &str) -> bool {
+    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+/// Whether a metadata key looks like it carries a credential (an api key or
+/// an adjacent secret), so its value is redacted from `Debug` output. Keys
+/// are compared lower-cased with `-`/`_` removed, so `api_key`, `Api-Key`,
+/// and `apikey` all match.
+fn is_api_key_like_metadata_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    normalized.contains("apikey")
+        || normalized.contains("authorization")
+        || normalized.contains("secret")
+        || normalized.contains("password")
+        || normalized.contains("passwd")
+        || normalized.contains("token")
+        || normalized.contains("cookie")
+}
+
 impl std::fmt::Debug for StreamOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `api_key` is already masked below; headers and metadata can carry
+        // the same credentials, so redact their sensitive entries too while
+        // keeping the (non-secret) names and other values visible.
+        let headers = self.headers.as_ref().map(|headers| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    let value = if is_sensitive_header_name(name) {
+                        "<redacted>".to_string()
+                    } else {
+                        value.clone()
+                    };
+                    (name.clone(), value)
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let metadata = self.metadata.as_ref().map(|metadata| {
+            metadata
+                .iter()
+                .map(|(key, value)| {
+                    let value = if is_api_key_like_metadata_key(key) {
+                        serde_json::Value::String("<redacted>".to_string())
+                    } else {
+                        value.clone()
+                    };
+                    (key.clone(), value)
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         f.debug_struct("StreamOptions")
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
@@ -102,9 +158,9 @@ impl std::fmt::Debug for StreamOptions {
             .field("session_id", &self.session_id)
             .field("on_payload", &self.on_payload.is_some())
             .field("on_response", &self.on_response.is_some())
-            .field("headers", &self.headers)
+            .field("headers", &headers)
             .field("timeout_ms", &self.timeout_ms)
-            .field("metadata", &self.metadata)
+            .field("metadata", &metadata)
             .finish()
     }
 }
