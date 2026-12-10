@@ -178,9 +178,18 @@ impl ProviderAuthCommands for ProviderAuth {
         Box::pin(async move {
             // The row build locks the auth store and the MCP manager
             // (blocking mutexes); keep them off the async workers.
-            tokio::task::spawn_blocking(move || provider.login_rows_blocking())
-                .await
-                .expect("the row build task ran")
+            match tokio::task::spawn_blocking(move || provider.login_rows_blocking()).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::error!(
+                        target: "harness.cli",
+                        event = "provider_login",
+                        error = %error,
+                        "login options task failed"
+                    );
+                    Vec::new()
+                }
+            }
         })
     }
 
@@ -191,9 +200,18 @@ impl ProviderAuthCommands for ProviderAuth {
         Box::pin(async move {
             // The stored-credential list locks the auth store; keep it
             // off the async workers.
-            tokio::task::spawn_blocking(move || provider.logout_rows_blocking())
-                .await
-                .expect("the row build task ran")
+            match tokio::task::spawn_blocking(move || provider.logout_rows_blocking()).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::error!(
+                        target: "harness.cli",
+                        event = "provider_login",
+                        error = %error,
+                        "logout options task failed"
+                    );
+                    Vec::new()
+                }
+            }
         })
     }
 
@@ -207,9 +225,10 @@ impl ProviderAuthCommands for ProviderAuth {
         Box::pin(async move {
             // The auth-store writes and the MCP manager locks stay off
             // the async workers.
-            tokio::task::spawn_blocking(move || login_blocking(&provider_row, &agent_dir, api_key))
-                .await
-                .expect("the login task ran")
+            match tokio::task::spawn_blocking(move || login_blocking(&provider_row, &agent_dir, api_key)).await {
+                Ok(outcome) => outcome,
+                Err(error) => ProviderAuthOutcome::Error(format!("login task failed: {error}")),
+            }
         })
     }
 
@@ -229,11 +248,12 @@ impl ProviderAuthCommands for ProviderAuth {
             // The auth-store writes, the MCP manager locks, and the
             // panel round-trips stay off the async workers (a prompt's
             // answer arrives from the TUI loop's thread).
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 login_blocking_on_panel(&provider_row, cwd, agent_dir, panel)
-            })
-            .await
-            .expect("the login task ran")
+            }).await {
+                Ok(outcome) => outcome,
+                Err(error) => ProviderAuthOutcome::Error(format!("login task failed: {error}")),
+            }
         })
     }
 
@@ -243,9 +263,10 @@ impl ProviderAuthCommands for ProviderAuth {
         let provider_row = provider.clone();
         let agent_dir = self.agent_dir.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || logout_blocking(&provider_row, &agent_dir))
-                .await
-                .expect("the logout task ran")
+            match tokio::task::spawn_blocking(move || logout_blocking(&provider_row, &agent_dir)).await {
+                Ok(outcome) => outcome,
+                Err(error) => ProviderAuthOutcome::Error(format!("logout task failed: {error}")),
+            }
         })
     }
 }
@@ -258,55 +279,65 @@ impl ProviderAuth {
     /// view instead.
     fn login_rows_blocking(self) -> Vec<ProviderRow> {
         let provider = self;
-        {
-            let mut rows: Vec<ProviderRow> = Vec::new();
+        let mut rows: Vec<ProviderRow> = Vec::new();
 
-            // The API-key model providers (TS `isApiKeyLoginProvider` over
-            // the registry's provider set).
-            let registry = ModelRegistry::create(
-                provider.auth_storage(),
-                provider.agent_dir.join("models.json"),
+        // The API-key model providers (TS `isApiKeyLoginProvider` over
+        // the registry's provider set).
+        let registry = ModelRegistry::create(
+            provider.auth_storage(),
+            provider.agent_dir.join("models.json"),
+        );
+        // Surface any models.json load error the way `list_models` does:
+        // a malformed file yields a warning but does not crash the UI.
+        if let Some(error) = registry.get_error() {
+            tracing::error!(
+                target: "harness.cli",
+                event = "provider_login",
+                error = %error,
+                "models.json load error"
             );
-            // No built-in providers remain: every provider comes from the
-            // user's models.json (registry.get_all), so the login rows list
-            // only custom providers.
-            let built_in_provider_ids: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut providers: Vec<String> = registry
-                .get_all()
-                .iter()
-                .map(|model| model.provider.clone())
-                .collect();
-            providers.sort();
-            providers.dedup();
-            for provider_id in providers {
-                if !is_api_key_login_provider(&provider_id, &built_in_provider_ids) {
-                    continue;
-                }
-                let (credential, status) = provider.credential_status(&provider_id);
-                rows.push(ProviderRow {
-                    status: status_indicator(credential.as_ref(), &status, AuthType::ApiKey),
-                    id: provider_id.clone(),
-                    name: display_name(&provider_id),
-                    auth_type: AuthType::ApiKey,
-                    flow: AuthFlow::ApiKeyPrompt,
-                    configured: status.configured,
-                    available: true,
-                });
-            }
-
-            // Configured first, then by name.
-            rows.sort_by(|a, b| {
-                let configured = |row: &ProviderRow| {
-                    matches!(
-                        row.status.as_ref().map(|status| status.style),
-                        Some(AuthStatusStyle::Success)
-                    )
-                };
-                configured(b).cmp(&configured(a)).then(a.name.cmp(&b.name))
-            });
-            rows
+            eprintln!("Warning: errors loading models.json:
+{error}");
         }
+        // No built-in providers remain: every provider comes from the
+        // user's models.json (registry.get_all), so the login rows list
+        // only custom providers.
+        let built_in_provider_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut providers: Vec<String> = registry
+            .get_all()
+            .iter()
+            .map(|model| model.provider.clone())
+            .collect();
+        providers.sort();
+        providers.dedup();
+        for provider_id in providers {
+            if !is_api_key_login_provider(&provider_id, &built_in_provider_ids) {
+                continue;
+            }
+            let (credential, status) = provider.credential_status(&provider_id);
+            rows.push(ProviderRow {
+                status: status_indicator(credential.as_ref(), &status, AuthType::ApiKey),
+                id: provider_id.clone(),
+                name: display_name(&provider_id),
+                auth_type: AuthType::ApiKey,
+                flow: AuthFlow::ApiKeyPrompt,
+                configured: status.configured,
+                available: true,
+            });
+        }
+
+        // Configured first, then by name.
+        rows.sort_by(|a, b| {
+            let configured = |row: &ProviderRow| {
+                matches!(
+                    row.status.as_ref().map(|status| status.style),
+                    Some(AuthStatusStyle::Success)
+                )
+            };
+            configured(b).cmp(&configured(a)).then(a.name.cmp(&b.name))
+        });
+        rows
     }
 
     /// The logout row build (blocking: the auth store lock stays off the
