@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::utils::stream_failure::{
     ConnectionErrorKind, ProviderConnectionError, ProviderError, ProviderHttpError,
+    StreamFailureError, StreamFailureInfo, StreamFailureKind,
 };
 
 static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -184,10 +185,92 @@ impl HttpResponse {
     }
 }
 
+/// Strip request-URL credentials (and the raw URL itself) from text bound
+/// for an error cause, so a URL carrying `user:pass@` or a query key never
+/// lands in logs/diagnostics.
+fn sanitize_error_text(text: &str, raw_url: &str) -> String {
+    let replaced = if raw_url.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(raw_url, "<request url>")
+    };
+    let mut out = String::with_capacity(replaced.len());
+    let mut rest = &replaced[..];
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let authority_end = after
+            .find(|ch: char| {
+                ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || ch == ')'
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        out.push_str(&rest[..pos + 3]);
+        // Drop any `userinfo@` prefix, keeping only the host authority.
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn timeout_error(cause: String) -> ProviderError {
     ProviderError::Connection(ProviderConnectionError {
         kind: ConnectionErrorKind::Timeout,
         cause,
+    })
+}
+
+/// Classify a request-send failure. Builder errors are local invalid
+/// requests (see below); timeout/connect keep their kinds, and Reset is
+/// reserved for transport failures after the connection was established.
+fn send_error(error: reqwest::Error, raw_url: &str) -> ProviderError {
+    if error.is_builder() {
+        // The request could not even be built (bad URL scheme, invalid
+        // header value, ...): a local invalid-request failure, not a
+        // transport reset. Surface the cause with the request URL
+        // stripped so credentials in it never reach logs/diagnostics.
+        use std::error::Error as _;
+        let mut sources: Vec<String> = Vec::new();
+        let mut source = error.source();
+        while let Some(err) = source {
+            sources.push(err.to_string());
+            source = err.source();
+        }
+        let base = error.without_url().to_string();
+        let joined = if sources.is_empty() {
+            base
+        } else {
+            format!("{base}: {}", sources.join(": "))
+        };
+        let cause = sanitize_error_text(&joined, raw_url);
+        return ProviderError::StreamFailure(StreamFailureError {
+            message: format!("Invalid request: {cause}"),
+            info: StreamFailureInfo {
+                kind: StreamFailureKind::InvalidRequest,
+                provider_error_type: None,
+                status: None,
+                request_id: None,
+                retry_after_ms: None,
+                raw: None,
+            },
+        });
+    }
+    let kind = if error.is_timeout() {
+        ConnectionErrorKind::Timeout
+    } else if error.is_connect() {
+        ConnectionErrorKind::Connect
+    } else {
+        // The peer closed or reset after the connection was established
+        // but before the response arrived.
+        ConnectionErrorKind::Reset
+    };
+    ProviderError::Connection(ProviderConnectionError {
+        kind,
+        cause: error.to_string(),
     })
 }
 
@@ -268,21 +351,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     // error texts: the openai/anthropic SDK family throws
     // `APIConnectionError` ("Connection error.") / `APIConnectionTimeoutError`
     // ("Request timed out.") for every fetch failure.
-    let response = response.map_err(|error| {
-        let kind = if error.is_timeout() {
-            ConnectionErrorKind::Timeout
-        } else if error.is_connect() {
-            ConnectionErrorKind::Connect
-        } else {
-            // The peer closed or reset after the connection was established
-            // but before the response arrived.
-            ConnectionErrorKind::Reset
-        };
-        ProviderError::Connection(ProviderConnectionError {
-            kind,
-            cause: error.to_string(),
-        })
-    })?;
+    let response = response.map_err(|error| send_error(error, &request.url))?;
 
     let status = response.status().as_u16();
     let mut headers = std::collections::HashMap::new();
