@@ -52,6 +52,17 @@ pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::
             file.sync_all()?;
         }
     }
+    // Tighten the temp before it is published: the rename preserves the
+    // temp's mode/ACLs, so restricting only the destination afterwards
+    // would leave an exposure window (and on Windows the temp - hence the
+    // destination - would otherwise keep the parent directory's inherited
+    // ACLs, since `set_private_mode` is Unix-only). On failure the temp
+    // holds the full new content, so it is removed rather than left
+    // behind next to the destination.
+    if let Err(error) = crate::platform::perms::restrict_file(&temp) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     crate::platform::rename_onto(&temp, path)?;
     if durability == Durability::Fsync {
         // Without this the fsynced temp inode can be lost on a hard crash

@@ -105,6 +105,14 @@ impl FileAuthStorageBackend {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
+        // Owner-only from birth, whatever the parent directory inherited:
+        // `set_private_mode` above is Unix-only, so on Windows a fresh file
+        // (and on every platform a pre-existing loose one) is tightened
+        // explicitly here - the created handle is dropped by now, so the
+        // path restriction cannot race a sharing violation on Windows.
+        // A failure fails closed: credentials must not sit under an ACL
+        // this process could not verify or replace.
+        crate::platform::perms::restrict_file(&self.auth_path)?;
         Ok(())
     }
 
@@ -320,6 +328,11 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         let ((), next) = update(current)?;
         if let Some(next) = next {
             super::super::settings::storage::atomic_write(&self.auth_path, &next)?;
+            // The rename landed the temp file's permissions in place of the
+            // document's; re-assert owner-only on the final path so a
+            // permissive parent cannot leave the saved credentials exposed
+            // on Windows (where the temp inherits ACLs at creation).
+            crate::platform::perms::restrict_file(&self.auth_path)?;
         }
         drop(guard);
         Ok(())
