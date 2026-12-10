@@ -3,7 +3,7 @@
 //! message emission. Section of the port of
 //! `packages/agent/src/agent-loop.ts`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
@@ -175,6 +175,16 @@ async fn execute_tool_calls_parallel(
         Batch(tokio::task::JoinHandle<anyhow::Result<Vec<(usize, FinalizedToolCallOutcome)>>>),
     }
 
+    // Prepare-time validation: parallel dispatch maps batch results back by
+    // tool call id (coalescing builds an id-keyed map), so a duplicate id
+    // would silently collapse entries. Reject before any start event.
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(tool_calls.len());
+    for tool_call in tool_calls {
+        if !seen_ids.insert(tool_call.id.as_str()) {
+            return Err(anyhow::anyhow!("duplicate tool call id {}", tool_call.id));
+        }
+    }
+
     let mut entries: Vec<Option<TaskOrOutcome>> = (0..tool_calls.len()).map(|_| None).collect();
     let mut pending: Vec<(usize, PreparedToolCall)> = Vec::new();
 
@@ -252,14 +262,28 @@ async fn execute_tool_calls_parallel(
                 })
                 .collect::<HashMap<_, _>>();
             let semaphore = Arc::clone(&semaphore);
+            let expected = calls.len();
             let handle = tokio::spawn(async move {
                 let no_updates: AgentToolUpdateCallback = Arc::new(|_| {});
                 let results = {
                     let _permit = semaphore.acquire().await?;
                     tool.execute_batch(calls, signal, no_updates).await?
                 };
+                // Finalize-time coverage: the batch must return exactly one
+                // result per call, with no id repeated (a repeated id would
+                // mask a missing one).
+                anyhow::ensure!(
+                    results.len() == expected,
+                    "batch returned {} results for {expected} calls",
+                    results.len()
+                );
                 let mut finalizeds = Vec::new();
+                let mut seen_ids: HashSet<String> = HashSet::with_capacity(results.len());
                 for (id, result) in results {
+                    anyhow::ensure!(
+                        seen_ids.insert(id.clone()),
+                        "duplicate batch result for call {id}"
+                    );
                     let (index, prepared) = prepared_map
                         .get(&id)
                         .ok_or_else(|| anyhow::anyhow!("batch result for unknown call {id}"))?;
@@ -293,25 +317,76 @@ async fn execute_tool_calls_parallel(
     }
 
     // Promise.all semantics: await every entry; results stay in source order.
-    let mut ordered_finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
-    for entry in entries.into_iter().flatten() {
+    // Drain every handle before propagating any error: an early return here
+    // used to drop the remaining entries, detaching their tasks so their
+    // results were lost mid-flight. Record the first error, keep collecting
+    // into source-indexed slots, and only then propagate.
+    let mut by_index: Vec<Option<FinalizedToolCallOutcome>> =
+        (0..tool_calls.len()).map(|_| None).collect();
+    let mut first_error: Option<anyhow::Error> = None;
+    for (index, entry) in entries.into_iter().enumerate() {
         match entry {
-            TaskOrOutcome::Outcome(finalized) => ordered_finalized_calls.push(*finalized),
-            TaskOrOutcome::Task(handle) => {
-                let finalized = handle.await.map_err(|error| {
-                    anyhow::anyhow!("Parallel tool execution task failed: {error}")
-                })??;
-                ordered_finalized_calls.push(finalized);
+            None => {}
+            Some(TaskOrOutcome::Outcome(finalized)) => {
+                by_index[index] = Some(*finalized);
             }
-            TaskOrOutcome::Batch(handle) => {
-                let mut batch = handle
-                    .await
-                    .map_err(|error| anyhow::anyhow!("Parallel tool batch failed: {error}"))??;
-                batch.sort_by_key(|(index, _)| *index);
-                for (_, finalized) in batch {
-                    ordered_finalized_calls.push(finalized);
+            Some(TaskOrOutcome::Task(handle)) => match handle.await {
+                Ok(Ok(finalized)) => by_index[index] = Some(finalized),
+                Ok(Err(error)) => record_first_error(&mut first_error, error),
+                Err(error) => record_first_error(
+                    &mut first_error,
+                    anyhow::anyhow!("Parallel tool execution task failed: {error}"),
+                ),
+            },
+            Some(TaskOrOutcome::Batch(handle)) => match handle.await {
+                Ok(Ok(batch)) => {
+                    for (batch_index, finalized) in batch {
+                        if batch_index >= by_index.len() {
+                            record_first_error(
+                                &mut first_error,
+                                anyhow::anyhow!("batch result index {batch_index} out of range"),
+                            );
+                        } else if by_index[batch_index].is_some() {
+                            record_first_error(
+                                &mut first_error,
+                                anyhow::anyhow!("duplicate batch outcome for index {batch_index}"),
+                            );
+                        } else {
+                            by_index[batch_index] = Some(finalized);
+                        }
+                    }
                 }
-            }
+                Ok(Err(error)) => record_first_error(&mut first_error, error),
+                Err(error) => record_first_error(
+                    &mut first_error,
+                    anyhow::anyhow!("Parallel tool batch failed: {error}"),
+                ),
+            },
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+
+    // Coverage: every source index must yield exactly one outcome. A batch
+    // entry occupies only its first index in `entries`, so empty slots can
+    // be legitimate until collection fills them; any index still empty now
+    // is a missing result. Synthesize an aborted error outcome for it (plus
+    // the end event its task never emitted) instead of silently dropping
+    // the call.
+    let mut ordered_finalized_calls: Vec<FinalizedToolCallOutcome> =
+        Vec::with_capacity(tool_calls.len());
+    for (index, outcome) in by_index.into_iter().enumerate() {
+        if let Some(finalized) = outcome {
+            ordered_finalized_calls.push(finalized);
+        } else {
+            let finalized = FinalizedToolCallOutcome {
+                tool_call: tool_calls[index].clone(),
+                result: AgentToolResult::error("Tool execution aborted"),
+                is_error: true,
+            };
+            emit_tool_execution_end(&finalized, emit).await?;
+            ordered_finalized_calls.push(finalized);
         }
     }
 
@@ -341,6 +416,14 @@ pub(crate) struct PreparedToolCall {
     pub(crate) tool_call: ToolCall,
     pub(crate) tool: Arc<dyn AgentTool>,
     pub(crate) args: serde_json::Value,
+}
+
+/// Keep the first parallel-collection error; later ones are drained and
+/// dropped so every spawned task is awaited before any error propagates.
+fn record_first_error(slot: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    if slot.is_none() {
+        *slot = Some(error);
+    }
 }
 
 /// Port of `shouldTerminateToolBatch`.
