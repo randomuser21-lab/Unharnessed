@@ -569,6 +569,7 @@ async fn run_stream(
     let api_key = base_options
         .api_key
         .clone()
+        .filter(|key| !key.is_empty())
         .or_else(|| get_env_api_key(&model.provider))
         .unwrap_or_default();
     let compat = get_compat(model);
@@ -601,7 +602,7 @@ async fn run_stream(
         base_options.headers.as_ref(),
         cache_session_id.as_deref(),
         &compat,
-    );
+    )?;
 
     let mut response: HttpResponse = send(RequestOptions {
         method: reqwest::Method::POST,
