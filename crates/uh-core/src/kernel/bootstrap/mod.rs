@@ -23,14 +23,14 @@ pub use runtime_code::{
     PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER,
 };
 use venv::{
-    bootstrap_venv, ensure_uv, expand_home, has_unharnessed_runtime,
+    bootstrap_venv, ensure_uv, expand_home, has_unharnessed_runtime_async,
     missing_python_skill_import_labels, missing_rlm_extra_import_labels, normalize_python_skills,
     resolve_writable_kernel_venv_dir, sync_python_skills, BootstrapPythonSkill,
 };
 pub use venv::{
     invalidate_runtime_probe_cache, kernel_venv_dir, kernel_venv_python, resolve_runtime_identity,
 };
-use venv::{kernel_base_ready, kernel_ready};
+use venv::{kernel_base_ready_async, kernel_ready_async};
 
 /// One Python skill the kernel should import at bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +190,8 @@ async fn ensure_kernel_python_uncached(
             // One interpreter for the runtime check and every import: the
             // separate probes each paid a cold interpreter start. The probe
             // is direct — the managed venv's disk memo is never touched.
-            let probe = has_unharnessed_runtime(&python_str, &options.python_skills);
+            let probe =
+                has_unharnessed_runtime_async(&python_str, &options.python_skills).await;
             if probe.ready {
                 let missing_extras = missing_rlm_extra_import_labels(&probe);
                 if !missing_extras.is_empty() {
@@ -239,7 +240,7 @@ async fn ensure_kernel_python_uncached(
     let python = kernel_venv_python(&venv);
     let python_str = python.to_string_lossy().to_string();
     let runtime_identity = resolve_runtime_identity();
-    if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+    if kernel_ready_async(&python_str, &venv, &runtime_identity, python_skills).await {
         tracing::info!(
             event = "venv_ready",
             python = crate::platform::brief(&python_str, 200),
@@ -257,7 +258,7 @@ async fn ensure_kernel_python_uncached(
         // Re-probed under the lock on purpose: another process may have
         // built the venv while this one waited, and only the winner of the
         // lock may skip the build.
-        if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+        if kernel_ready_async(&python_str, &venv, &runtime_identity, python_skills).await {
             tracing::info!(
                 event = "venv_ready",
                 python = crate::platform::brief(&python_str, 200),
@@ -265,7 +266,7 @@ async fn ensure_kernel_python_uncached(
             );
             return Ok(python);
         }
-        if kernel_base_ready(&python_str, &venv, &runtime_identity) {
+        if kernel_base_ready_async(&python_str, &venv, &runtime_identity).await {
             let uv = ensure_uv()?;
             sync_python_skills(
                 &uv,
