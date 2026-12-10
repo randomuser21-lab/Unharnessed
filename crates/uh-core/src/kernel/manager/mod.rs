@@ -400,10 +400,14 @@ pub(crate) struct Inner {
     /// Signalled (permit-storing) whenever a child is wired, so a dispose that
     /// races startup can await the child becoming visible instead of polling.
     child_visible: Notify,
-    busy_notify: Notify,
+    busy_notify: Arc<Notify>,
     /// Set once the single busy-cell watchdog task has been spawned; every
     /// later `arm_busy_cell_watchdog` call is a no-op (one task per manager).
     busy_watchdog_armed: AtomicBool,
+    /// Handle of the busy-cell watchdog task, kept so Drop can abort it
+    /// instead of detaching it (R20). The task holds only a Weak to this
+    /// Inner, so Drop can actually run.
+    busy_watchdog: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Serializes `execute()` calls — the runtime runs one request at a time.
     execution_queue: tokio::sync::Mutex<()>,
     start_memo: Mutex<Option<Arc<MemoSlot>>>,
@@ -464,6 +468,9 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some(handle) = lock(&self.busy_watchdog).take() {
+            handle.abort();
+        }
         // Synchronous best-effort cleanup, mirroring disposeSync().
         self.supersede_protocol_repair();
         lock(&self.guarded).state = KernelState::Shutdown;
@@ -532,8 +539,9 @@ impl ReplKernelManager {
             }),
             child: Mutex::new(None),
             child_visible: Notify::new(),
-            busy_notify: Notify::new(),
+            busy_notify: Arc::new(Notify::new()),
             busy_watchdog_armed: AtomicBool::new(false),
+            busy_watchdog: Mutex::new(None),
             execution_queue: tokio::sync::Mutex::new(()),
             start_memo: Mutex::new(None),
             shutdown_memo: Mutex::new(None),
