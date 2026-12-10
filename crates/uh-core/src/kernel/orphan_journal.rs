@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use serde_json::json;
@@ -27,7 +28,24 @@ pub const ORPHAN_PROCESS_JOURNAL_ENV: &str = "UNHARNESSED_INTERNAL_ORPHAN_PROCES
 static JOURNAL: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// Number of started kernels still using the journal. The file is removed
 /// when the last one tears down - not per kernel, since siblings share it.
+///
+/// Reap-then-release invariant: a kernel that spawned a pid must
+/// `reap_kernel_orphan_processes(pid)` (which records its groups inactive)
+/// BEFORE its matching `release_journal`, and must not record or reap for
+/// that pid afterwards. The last release deletes the shared file, so an
+/// active record released without reaping would be discarded unreaped -
+/// leaked process groups - and no sibling kernel reaps it (the reaper
+/// filters records by kernel pid). The single release without a preceding
+/// reap is the spawn-failure hand-back in `manager/startup.rs`, where no
+/// kernel pid was ever spawned or recorded under that registration.
+/// Verified call sites: `manager/teardown.rs` reaps each child pid first
+/// and only then releases every outstanding registration.
 static JOURNAL_USERS: AtomicUsize = AtomicUsize::new(0);
+/// Serializes registration against last-user removal: without it, an
+/// `acquire_journal` (count 0 -> 1) could land between another thread's
+/// release decrement to zero and its `remove_file`, and the remover would
+/// unlink the file the new kernel is about to write records into.
+static JOURNAL_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 /// Set up the host-owned journal and register one kernel as a user.
 ///
@@ -38,6 +56,12 @@ static JOURNAL_USERS: AtomicUsize = AtomicUsize::new(0);
 /// stays best-effort just as it was before the journal was wired.
 #[must_use]
 pub fn acquire_journal() -> Option<PathBuf> {
+    // Held across path publication and the user-count increment so a
+    // concurrent last-user `release_journal` cannot remove the file in
+    // between (see `JOURNAL_USERS`).
+    let _lifecycle = JOURNAL_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = JOURNAL.get_or_init(|| {
         let path = std::env::temp_dir()
             .join("unharnessed-orphans")
@@ -69,9 +93,17 @@ pub fn acquire_journal() -> Option<PathBuf> {
 }
 
 /// Unregister one kernel and, when the last one is gone, remove the journal.
-/// Called from the kernel manager's teardown after reaping, so no active
-/// record is discarded with the file.
+///
+/// Pair every `acquire_journal` with exactly one release, and reap before
+/// releasing (see the reap-then-release invariant on `JOURNAL_USERS`):
+/// called from the kernel manager's teardown after reaping, so no active
+/// record is discarded with the file. The decrement and the conditional
+/// removal run under `JOURNAL_LIFECYCLE`, atomically against a concurrent
+/// `acquire_journal` incrementing the count back from zero.
 pub fn release_journal() {
+    let _lifecycle = JOURNAL_LIFECYCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if JOURNAL_USERS.fetch_sub(1, Ordering::SeqCst) != 1 {
         return;
     }
