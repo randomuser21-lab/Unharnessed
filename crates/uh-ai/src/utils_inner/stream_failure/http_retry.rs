@@ -12,6 +12,30 @@ pub(super) fn header_value<S: std::hash::BuildHasher>(
         .map(|(_, value)| value.clone())
 }
 
+/// Node caps timers at 2^31-1 ms; longer delays overflow setTimeout and
+/// fire after ~1ms. Clamp peer-supplied Retry-After waits at the same bound
+/// (mirrors `MAX_TIMER_DELAY_MS` in uh-core) instead of letting a huge
+/// finite value saturate the float-to-u64 cast to `u64::MAX`.
+const MAX_RETRY_AFTER_MS: u64 = 2_147_483_647;
+
+/// Convert a finite, non-negative millisecond value to a wait, clamped to
+/// [`MAX_RETRY_AFTER_MS`]. Non-finite values (including a seconds product
+/// that overflowed to infinity) and negative values are rejected, so no
+/// cast below can saturate.
+fn clamped_retry_after_ms(ms: f64) -> Option<u64> {
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    // `ms` is finite and >= 0 and the clamp keeps it in u64 range; the cast
+    // only truncates any fractional millisecond, as before.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    Some(ms.min(MAX_RETRY_AFTER_MS as f64) as u64)
+}
+
 /// Parse Retry-After / Retry-After-Ms headers into a millisecond wait.
 #[must_use]
 pub fn parse_retry_after_ms<S: std::hash::BuildHasher>(
@@ -20,18 +44,18 @@ pub fn parse_retry_after_ms<S: std::hash::BuildHasher>(
     if let Some(value) = header_value(headers, "retry-after-ms") {
         if let Ok(ms) = value.parse::<f64>() {
             // The wire's retry-after-ms is a lenient header value (finite, non-negative); u64 ms is the wait's unit.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            if ms.is_finite() && ms >= 0.0 {
-                return Some(ms as u64);
+            if let Some(ms) = clamped_retry_after_ms(ms) {
+                return Some(ms);
             }
         }
     }
     let raw = header_value(headers, "retry-after")?;
     if let Ok(seconds) = raw.parse::<f64>() {
         // The wire's retry-after is a lenient second count (finite, non-negative); u64 ms is the wait's unit.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Some((seconds * 1000.0) as u64);
+        // The product is computed in f64 first: a non-finite product
+        // (overflow to infinity) is rejected by the clamp helper.
+        if let Some(ms) = clamped_retry_after_ms(seconds * 1000.0) {
+            return Some(ms);
         }
     }
     // HTTP-date form: compute the delta against now.
@@ -41,7 +65,7 @@ pub fn parse_retry_after_ms<S: std::hash::BuildHasher>(
             #[allow(clippy::cast_possible_wrap)]
             let now = now_ms() as i64;
             #[allow(clippy::cast_sign_loss)]
-            let wait = (date_ms - now).max(0) as u64;
+            let wait = date_ms.saturating_sub(now).max(0) as u64;
             Some(wait)
         }
         None => None,
@@ -80,16 +104,55 @@ fn parse_http_date(raw: &str) -> Option<i64> {
         time[1].parse().ok()?,
         time[2].parse().ok()?,
     );
-    let days = days_from_civil(year, month, day);
-    Some((days * 86_400 + h * 3600 + m * 60 + s) * 1000)
+    // Peer-supplied fields must be in range before any arithmetic: the year
+    // is a 4-digit IMF-fixdate year, the day must exist in the given month
+    // (leap Februaries included), and the time must be a time of day.
+    if !(0..=9999).contains(&year)
+        || day < 1
+        || day > days_in_month(year, month)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&m)
+        || !(0..=59).contains(&s)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    days.checked_mul(86_400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?
+        .checked_mul(1000)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
+    let era = if y >= 0 { y } else { y.checked_sub(399)? } / 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
+    let mp = m.checked_add(9)? % 12;
+    let doy = d
+        .checked_add(mp.checked_mul(153)?.checked_add(2)? / 5)?
+        .checked_sub(1)?;
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?;
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
