@@ -443,41 +443,32 @@ async fn run_child_process(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let stdout = read_pipe_capped(child.stdout.take());
-    let stderr = read_pipe_capped(child.stderr.take());
+    // Spawned, not merely constructed: the readers must actually run while
+    // the wait below is pending, or a child filling the OS pipe buffer
+    // (~64 KiB) blocks on write and never exits before the timeout.
+    let stdout = tokio::spawn(read_pipe_capped(child.stdout.take()));
+    let stderr = tokio::spawn(read_pipe_capped(child.stderr.take()));
     let timeout = tokio::time::Duration::from_millis(timeout_ms.max(1));
-    let wait = async {
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>(status)
-    };
-    tokio::select! {
-        status = wait => {
-            let status = status.map_err(|error| anyhow::anyhow!("{error}"))?;
-            let (stdout, stdout_truncated) = stdout.await;
-            let (stderr, stderr_truncated) = stderr.await;
-            Ok(ChildProcessResult {
-                status: status.code(),
-                stdout,
-                stderr,
-                error: None,
-                timed_out: false,
-                output_truncated: stdout_truncated || stderr_truncated,
-            })
+    let (status, timed_out) = tokio::select! {
+        result = child.wait() => {
+            let status = result.map_err(|error| anyhow::anyhow!("{error}"))?;
+            (status.code(), false)
         }
         () = tokio::time::sleep(timeout) => {
             let _ = child.kill().await;
-            let (stdout, stdout_truncated) = stdout.await;
-            let (stderr, stderr_truncated) = stderr.await;
-            Ok(ChildProcessResult {
-                status: None,
-                stdout,
-                stderr,
-                error: None,
-                timed_out: true,
-                output_truncated: stdout_truncated || stderr_truncated,
-            })
+            (None, true)
         }
-    }
+    };
+    let (stdout, stdout_truncated) = stdout.await.unwrap_or_else(|_| (String::new(), true));
+    let (stderr, stderr_truncated) = stderr.await.unwrap_or_else(|_| (String::new(), true));
+    Ok(ChildProcessResult {
+        status,
+        stdout,
+        stderr,
+        error: None,
+        timed_out,
+        output_truncated: stdout_truncated || stderr_truncated,
+    })
 }
 
 /// Run a shell gate command with the configured timeout and output caps.
@@ -494,41 +485,98 @@ pub async fn run_gate_command(
 /// remainder is drained so a full pipe never blocks the child.
 async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: Option<R>) -> (String, bool) {
     use tokio::io::AsyncReadExt;
-    let cap = MAX_CHILD_PROCESS_OUTPUT_CHARS;
     let mut kept = String::new();
     let mut truncated = false;
+    let mut pending: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 8192];
     if let Some(pipe) = pipe.as_mut() {
         loop {
             match pipe.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    let chunk = String::from_utf8_lossy(&buffer[..read]);
-                    if kept.len() < cap {
-                        let remaining = cap - kept.len();
-                        if chunk.len() <= remaining {
-                            kept.push_str(&chunk);
-                        } else {
-                            // `remaining` is a byte count and may fall inside
-                            // a multi-byte character: slice at the last char
-                            // boundary that fits instead of panicking.
-                            let boundary = chunk
-                                .char_indices()
-                                .take_while(|(byte, ch)| byte + ch.len_utf8() <= remaining)
-                                .map(|(byte, _)| byte)
-                                .last()
-                                .unwrap_or(0);
-                            kept.push_str(&chunk[..boundary]);
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
-                    }
+                    let chunk = decode_utf8_incremental(&mut pending, &buffer[..read]);
+                    push_capped(&mut kept, &mut truncated, &chunk);
                 }
             }
         }
     }
+    let tail = flush_utf8_incremental(&mut pending);
+    push_capped(&mut kept, &mut truncated, &tail);
     (kept, truncated)
+}
+
+/// Append `chunk` to `kept` up to the output cap, flagging truncation once
+/// anything is dropped. The cap is a byte count and may fall inside a
+/// multi-byte character: slice at the last char boundary that fits instead
+/// of panicking (the pre-existing truncation semantics).
+fn push_capped(kept: &mut String, truncated: &mut bool, chunk: &str) {
+    let cap = MAX_CHILD_PROCESS_OUTPUT_CHARS;
+    if kept.len() < cap {
+        let remaining = cap - kept.len();
+        if chunk.len() <= remaining {
+            kept.push_str(chunk);
+        } else {
+            let boundary = chunk
+                .char_indices()
+                .take_while(|(byte, ch)| byte + ch.len_utf8() <= remaining)
+                .map(|(byte, _)| byte)
+                .last()
+                .unwrap_or(0);
+            kept.push_str(&chunk[..boundary]);
+            *truncated = true;
+        }
+    } else {
+        *truncated = true;
+    }
+}
+
+/// Decode one pipe chunk as UTF-8 lossily, holding back a trailing
+/// incomplete multi-byte sequence in `pending` so a character split across
+/// reads decodes whole instead of becoming replacement characters (as a
+/// per-chunk `from_utf8_lossy` would produce at every 8 KiB boundary).
+/// Genuinely invalid bytes become `U+FFFD`, exactly as in `from_utf8_lossy`
+/// on the whole stream.
+fn decode_utf8_incremental(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    let mut owned: Vec<u8> = Vec::new();
+    let mut data: &[u8] = chunk;
+    if !pending.is_empty() {
+        owned.extend_from_slice(pending);
+        pending.clear();
+        owned.extend_from_slice(chunk);
+        data = &owned;
+    }
+    let mut decoded = String::new();
+    while !data.is_empty() {
+        match std::str::from_utf8(data) {
+            Ok(valid) => {
+                decoded.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                let valid = data.get(..valid_up_to).unwrap_or(&[]);
+                decoded.push_str(std::str::from_utf8(valid).unwrap_or(""));
+                if let Some(invalid_len) = error.error_len() {
+                    decoded.push('\u{FFFD}');
+                    data = data.get(valid_up_to + invalid_len..).unwrap_or(&[]);
+                } else {
+                    // Incomplete sequence at the end of this chunk: keep
+                    // its bytes for the next read (or the EOF flush).
+                    pending.extend_from_slice(data.get(valid_up_to..).unwrap_or(&[]));
+                    break;
+                }
+            }
+        }
+    }
+    decoded
+}
+
+/// Flush bytes held back by [`decode_utf8_incremental`] at EOF: an incomplete
+/// trailing sequence becomes a replacement character, as in `from_utf8_lossy`.
+fn flush_utf8_incremental(pending: &mut Vec<u8>) -> String {
+    let flushed = String::from_utf8_lossy(pending.as_slice()).into_owned();
+    pending.clear();
+    flushed
 }
 
 #[cfg(test)]
@@ -697,6 +745,76 @@ mod tests {
         assert_eq!(format_process_exit(&timed_out), "timed out");
         // Outside a git worktree no snapshot is captured.
         assert!(runner.capture_snapshot().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shell_runner_drains_chatty_pipes_before_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let runner = ShellGateRunner::new(dir.path());
+        // More than the ~64 KiB OS pipe buffer on each stream: the readers
+        // must drain concurrently with the wait or the child wedges until
+        // the gate timeout instead of exiting.
+        let chatty = runner
+            .run_gate(
+                "{ head -c 150000 /dev/zero | tr '\\0' x; head -c 150000 /dev/zero | tr '\\0' y >&2; }",
+                5_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(chatty.status, Some(0));
+        assert!(!chatty.timed_out);
+        assert!(!chatty.output_truncated);
+        assert_eq!(chatty.stdout.len(), 150_000);
+        assert_eq!(chatty.stderr.len(), 150_000);
+        // Beyond the output cap the surplus is still drained (and flagged),
+        // so an over-producing gate completes instead of blocking.
+        let over_cap = runner
+            .run_gate("head -c 1200000 /dev/zero | tr '\\0' x", 5_000)
+            .await
+            .unwrap();
+        assert_eq!(over_cap.status, Some(0));
+        assert!(!over_cap.timed_out);
+        assert!(over_cap.output_truncated);
+        assert!(over_cap.stdout.len() <= MAX_CHILD_PROCESS_OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn utf8_incremental_decode_matches_lossy_for_every_split() {
+        // Failure cases, derived from the per-chunk lossy bug: every split
+        // offset of multi-byte characters (2-, 3- and 4-byte), invalid bytes
+        // between valid text, an incomplete sequence followed by a
+        // non-continuation byte, and incomplete sequences at EOF. The
+        // reference is `from_utf8_lossy` on the whole byte string, plus a
+        // flush of any held-back bytes at EOF.
+        let cases: Vec<Vec<u8>> = vec![
+            "a\u{e9}\u{20ac}\u{1f980}b".as_bytes().to_vec(),
+            b"a\xff\x80b\xe2\x82c".to_vec(),
+            b"\xed\xa0\x80surrogate".to_vec(),
+            b"trailing-incomplete\xe2\x82".to_vec(),
+            b"trailing-4byte\xf0\x9f\xa6".to_vec(),
+            Vec::new(),
+        ];
+        for case in &cases {
+            let expected = String::from_utf8_lossy(case).into_owned();
+            for split in 0..=case.len() {
+                let mut pending = Vec::new();
+                let mut decoded = decode_utf8_incremental(&mut pending, &case[..split]);
+                decoded.push_str(&decode_utf8_incremental(&mut pending, &case[split..]));
+                decoded.push_str(&flush_utf8_incremental(&mut pending));
+                assert_eq!(decoded, expected, "split {split} of {case:?}");
+            }
+            // Byte-at-a-time reads exercise the carry-over maximally.
+            let mut pending = Vec::new();
+            let mut decoded = String::new();
+            for byte in case {
+                decoded.push_str(&decode_utf8_incremental(
+                    &mut pending,
+                    std::slice::from_ref(byte),
+                ));
+            }
+            decoded.push_str(&flush_utf8_incremental(&mut pending));
+            assert_eq!(decoded, expected, "bytewise {case:?}");
+        }
     }
 
     #[tokio::test]
