@@ -34,7 +34,8 @@ use probe::{
     lock_probe_memo, runtime_probe_key,
 };
 pub(crate) use probe::{
-    has_unharnessed_runtime, missing_python_skill_import_labels, missing_rlm_extra_import_labels,
+    has_unharnessed_runtime_async, missing_python_skill_import_labels,
+    missing_rlm_extra_import_labels,
 };
 use probe::{has_unharnessed_runtime_memoized, installed_runtime_identity};
 pub use runtime_source::resolve_runtime_identity;
@@ -287,6 +288,55 @@ pub(crate) fn kernel_ready(
             &installed_runtime_identity(Path::new(python), venv),
             venv,
         )
+}
+
+/// Run a readiness probe on a blocking thread: on a memo miss the probe
+/// spawns a cold interpreter (`Command::status` in the probe concern), so
+/// calling the synchronous probe from an `async fn` stalls the executor for
+/// the spawn (R18). A failed blocking task (panic or shutdown) fails closed
+/// — not ready — exactly like a probe whose interpreter would not start, so
+/// the caller rebuilds instead of trusting an unprobed venv.
+async fn probe_ready_blocking<F>(name: &'static str, probe: F) -> bool
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    tokio::task::spawn_blocking(probe).await.unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "kernel::bootstrap",
+            "{name} probe task failed, treating venv as not ready: {error}"
+        );
+        false
+    })
+}
+
+pub(crate) async fn kernel_base_ready_async(
+    python: &str,
+    venv: &Path,
+    runtime_identity: &str,
+) -> bool {
+    let python = python.to_string();
+    let venv = venv.to_path_buf();
+    let runtime_identity = runtime_identity.to_string();
+    probe_ready_blocking("kernel_base_ready", move || {
+        kernel_base_ready(&python, &venv, &runtime_identity)
+    })
+    .await
+}
+
+pub(crate) async fn kernel_ready_async(
+    python: &str,
+    venv: &Path,
+    runtime_identity: &str,
+    python_skills: &[BootstrapPythonSkill],
+) -> bool {
+    let python = python.to_string();
+    let venv = venv.to_path_buf();
+    let runtime_identity = runtime_identity.to_string();
+    let python_skills = python_skills.to_vec();
+    probe_ready_blocking("kernel_ready", move || {
+        kernel_ready(&python, &venv, &runtime_identity, &python_skills)
+    })
+    .await
 }
 
 #[cfg(test)]
