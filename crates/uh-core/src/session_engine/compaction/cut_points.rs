@@ -70,11 +70,6 @@ pub struct CutPointResult {
 }
 
 /// Find the cut point keeping approximately `keep_recent_tokens`.
-///
-/// # Panics
-///
-/// The `unwrap` on the last cut point cannot fire: the cut-point list was
-/// checked non-empty above.
 #[must_use]
 pub fn find_cut_point(
     entries: &[FileEntry],
@@ -105,7 +100,10 @@ pub fn find_cut_point(
         };
         accumulated = accumulated.saturating_add(estimate_tokens(message));
         if accumulated >= keep_recent_tokens {
-            cut_index = *cut_points.last().unwrap();
+            cut_index = cut_points
+                .get(cut_points.len().saturating_sub(1))
+                .copied()
+                .unwrap_or(cut_index);
             for &point in &cut_points {
                 if point >= i {
                     cut_index = point;
