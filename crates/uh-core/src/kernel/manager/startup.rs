@@ -97,6 +97,7 @@ impl Inner {
         Ok(Arc::new(Mutex::new(StderrLog {
             file,
             budget: MAX_KERNEL_STDERR_LOG_BYTES.saturating_sub(size),
+            write_failed: false,
         })))
     }
 
@@ -464,17 +465,39 @@ impl Inner {
                             };
                             inner.append_kernel_stderr_text(&decoded);
                             if let Some(log) = &log {
-                                let mut log = lock(log);
-                                if log.budget >= n as u64 {
-                                    let _ = log.file.write_all(&buffer[..n]);
-                                    let _ = log.file.flush();
-                                    log.budget -= n as u64;
-                                } else if log.budget > 0 {
-                                    let _ = log
-                                        .file
-                                        .write_all(KERNEL_STDERR_LOG_BUDGET_MARKER.as_bytes());
-                                    let _ = log.file.flush();
-                                    log.budget = 0;
+                                // Report the first write/flush failure once
+                                // to the diagnostics tail (R10); the guard is
+                                // dropped before appending so lock order
+                                // stays log-then-guarded nowhere nested.
+                                let mut failure: Option<std::io::Error> = None;
+                                {
+                                    let mut log = lock(log);
+                                    let bytes: &[u8] = if log.budget >= n as u64 {
+                                        log.budget -= n as u64;
+                                        &buffer[..n]
+                                    } else if log.budget > 0 {
+                                        log.budget = 0;
+                                        KERNEL_STDERR_LOG_BUDGET_MARKER.as_bytes()
+                                    } else {
+                                        &[]
+                                    };
+                                    if !bytes.is_empty() {
+                                        let result = match log.file.write_all(bytes) {
+                                            Ok(()) => log.file.flush(),
+                                            Err(error) => Err(error),
+                                        };
+                                        if let Err(error) = result {
+                                            if !log.write_failed {
+                                                log.write_failed = true;
+                                                failure = Some(error);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(error) = failure {
+                                    inner.append_diagnostic(&format!(
+                                        "cannot write kernel stderr log: {error}"
+                                    ));
                                 }
                             }
                         }
