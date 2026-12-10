@@ -206,7 +206,13 @@ pub fn agent_message_to_session(
     use uh_agent::types::AgentMessage;
     match message {
         AgentMessage::Standard(inner) => {
-            let ai: uh_types::ai::Message = inner.into();
+            let ai: uh_types::ai::Message = match uh_types::ai::Message::try_from(inner) {
+                Ok(ai) => ai,
+                Err(error) => {
+                    tracing::error!(error = %error, "agent-to-wire message conversion failed; dropping session row");
+                    return None;
+                }
+            };
             Some(match ai {
                 uh_types::ai::Message::User(message) => {
                     uh_types::session::AgentMessage::User(message)
