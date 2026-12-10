@@ -92,10 +92,6 @@ async fn execute_tool_calls_sequential(
     let mut messages: Vec<ToolResultMessage> = Vec::new();
 
     for tool_call in tool_calls {
-        if signal.is_some_and(AbortSignal::is_aborted) {
-            break;
-        }
-
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: tool_call.id.clone(),
             tool_name: tool_call.name.clone(),
@@ -103,14 +99,25 @@ async fn execute_tool_calls_sequential(
         })
         .await?;
 
-        let preparation = prepare_tool_call(
-            current_context,
-            assistant_message,
-            tool_call,
-            config,
-            signal,
-        )
-        .await;
+        // On abort, synthesize an immediate aborted outcome for this and
+        // every remaining call instead of breaking: the assistant message is
+        // already in context, so each dangling call needs its own result
+        // (emitted below in source order) before the batch returns.
+        let preparation = if signal.is_some_and(AbortSignal::is_aborted) {
+            Preparation::Immediate {
+                result: AgentToolResult::error("Tool execution aborted"),
+                is_error: true,
+            }
+        } else {
+            prepare_tool_call(
+                current_context,
+                assistant_message,
+                tool_call,
+                config,
+                signal,
+            )
+            .await
+        };
         let finalized = match preparation {
             Preparation::Immediate { result, is_error } => FinalizedToolCallOutcome {
                 tool_call: tool_call.clone(),
@@ -128,10 +135,8 @@ async fn execute_tool_calls_sequential(
         emit_tool_result_message(&tool_result_message, emit).await?;
         messages.push(tool_result_message);
         finalized_calls.push(finalized);
-
-        if signal.is_some_and(AbortSignal::is_aborted) {
-            break;
-        }
+        // No abort break here: the next iteration synthesizes aborted
+        // outcomes for any remaining calls (see above).
     }
 
     Ok(ExecutedToolCallBatch {
