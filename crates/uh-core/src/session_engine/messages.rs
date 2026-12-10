@@ -496,13 +496,13 @@ fn session_llm_row_to_loop(message: &AgentMessage) -> Option<uh_agent::types::Me
 /// after those rules have produced a loop message.
 #[must_use]
 pub fn loop_convert_to_llm_ai(
-    messages: Vec<uh_agent::types::AgentMessage>,
+    messages: &[uh_agent::types::AgentMessage],
 ) -> Vec<uh_types::ai::Message> {
     let mut out = Vec::new();
     for message in messages {
         match message {
-            uh_agent::types::AgentMessage::Standard(message) => out.push((&message).into()),
-            uh_agent::types::AgentMessage::Custom(ref custom) => {
+            uh_agent::types::AgentMessage::Standard(message) => out.push(message.into()),
+            uh_agent::types::AgentMessage::Custom(custom) => {
                 let Some(session_message) = custom_message_to_session(custom) else {
                     continue;
                 };
@@ -521,8 +521,8 @@ pub fn loop_convert_to_llm_ai(
 /// (a failed wire round-trip drops the row, mirroring the TS default arm).
 #[must_use]
 pub fn engine_convert_to_llm() -> uh_agent::agent_loop::ConvertToLlmFn {
-    std::sync::Arc::new(|messages: Vec<uh_agent::types::AgentMessage>| {
-        Box::pin(async move { Ok(loop_convert_to_llm_ai(messages)) })
+    std::sync::Arc::new(|messages: std::sync::Arc<Vec<uh_agent::types::AgentMessage>>| {
+        Box::pin(async move { Ok(loop_convert_to_llm_ai(&messages)) })
     })
 }
 
@@ -668,7 +668,8 @@ state
             serde_json::from_value(serde_json::json!({ "role": "arbitrary", "payload": "x" }))
                 .unwrap();
         let user = uh_agent::types::AgentMessage::user("keep");
-        let converted = loop_convert_to_llm_ai(vec![digest_row, user, outcome_row, unknown_row]);
+        let converted =
+            loop_convert_to_llm_ai(&[digest_row, user, outcome_row, unknown_row]);
         // The digest row converts to a user turn; bookkeeping custom rows
         // and unknown roles drop; standard rows pass through.
         assert_eq!(converted.len(), 2);
