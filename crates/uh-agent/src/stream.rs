@@ -249,6 +249,25 @@ struct SharedStreamState {
     result: std::sync::Mutex<Option<AssistantMessage>>,
     notify: Notify,
     closed: std::sync::Mutex<bool>,
+    /// Current-thread overflow drops from `block_send`, aggregated and
+    /// logged once when the stream ends/closes (see `log_dropped_overflow`).
+    dropped_overflow: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedStreamState {
+    /// Log (once) and reset the aggregated overflow-drop count.
+    fn log_dropped_overflow(&self) {
+        let dropped = self
+            .dropped_overflow
+            .swap(0, std::sync::atomic::Ordering::SeqCst);
+        if dropped > 0 {
+            tracing::warn!(
+                event = "stream_overflow_dropped",
+                dropped_overflow = dropped,
+                "model stream events dropped on current-thread runtime overflow"
+            );
+        }
+    }
 }
 
 /// Producer handle of an [`AssistantMessageEventStream`] (the TS
@@ -278,6 +297,7 @@ pub fn event_stream() -> (
         result: std::sync::Mutex::new(None),
         notify: Notify::new(),
         closed: std::sync::Mutex::new(false),
+        dropped_overflow: std::sync::atomic::AtomicUsize::new(0),
     });
     (
         AssistantMessageEventStreamHandle {
@@ -315,7 +335,13 @@ impl AssistantMessageEventStreamHandle {
                 output_tokens = message.usage.output,
             );
         }
-        crate::bounded::block_send(&self.tx, event);
+        if crate::bounded::block_send(&self.tx, event)
+            == crate::bounded::BlockSendOutcome::DroppedOverflow
+        {
+            self.shared
+                .dropped_overflow
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// End the stream, optionally resolving `result()`.
@@ -337,6 +363,7 @@ impl AssistantMessageEventStreamHandle {
             }
         }
         self.shared.notify.notify_waiters();
+        self.shared.log_dropped_overflow();
     }
 }
 
@@ -397,5 +424,6 @@ impl ModelStream for AssistantMessageEventStream {
         self.rx.close();
         *self.shared.closed.lock().unwrap() = true;
         self.shared.notify.notify_waiters();
+        self.shared.log_dropped_overflow();
     }
 }
