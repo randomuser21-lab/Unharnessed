@@ -10,7 +10,7 @@ pub const SERPER_CREDENTIAL_ID: &str = "serper";
 /// The credential's display name (the logout row).
 pub const SERPER_CREDENTIAL_NAME: &str = "Serper (web search)";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthCredential {
     #[serde(rename = "api_key")]
@@ -67,6 +67,50 @@ pub enum AuthCredential {
         #[serde(rename = "issuer", default, skip_serializing_if = "Option::is_none")]
         issuer: Option<String>,
     },
+}
+
+// Manual `Debug`: the derived impl would print raw secret values
+// (`key` / `bearer` / `access` / `refresh`) into logs and panics.
+impl std::fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthCredential::ApiKey { .. } => f
+                .debug_struct("ApiKey")
+                .field("key", &"[redacted]")
+                .finish(),
+            AuthCredential::McpStaticToken { endpoint, .. } => f
+                .debug_struct("McpStaticToken")
+                .field("bearer", &"[redacted]")
+                .field("endpoint", endpoint)
+                .finish(),
+            AuthCredential::Oauth {
+                refresh,
+                expires,
+                account_id,
+                enterprise_url,
+                endpoint,
+                token_endpoint,
+                client_id,
+                resource,
+                issuer,
+                ..
+            } => {
+                let refresh = refresh.as_ref().map(|_| "[redacted]");
+                f.debug_struct("Oauth")
+                    .field("access", &"[redacted]")
+                    .field("refresh", &refresh)
+                    .field("expires", expires)
+                    .field("account_id", account_id)
+                    .field("enterprise_url", enterprise_url)
+                    .field("endpoint", endpoint)
+                    .field("token_endpoint", token_endpoint)
+                    .field("client_id", client_id)
+                    .field("resource", resource)
+                    .field("issuer", issuer)
+                    .finish()
+            }
+        }
+    }
 }
 
 impl AuthCredential {
