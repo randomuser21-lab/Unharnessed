@@ -446,11 +446,43 @@ pub struct CustomAgentMessage {
 // `Standard` mirrors the TS union member shape; boxing it would ripple
 // through every consumer of the wire type for no practical benefit.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AgentMessage {
     Standard(Message),
     Custom(CustomAgentMessage),
+}
+
+impl Serialize for AgentMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            AgentMessage::Standard(message) => message.serialize(serializer),
+            AgentMessage::Custom(custom) => custom.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Dispatch on the `role` tag instead of an untagged fallback: a
+        // malformed *standard* message (known role, bad fields) must surface
+        // its decode error rather than degrade into `Custom`, where the
+        // default LLM conversion would silently drop it. Only genuinely
+        // unknown roles become `Custom`.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value.get("role").and_then(serde_json::Value::as_str) {
+            Some("user" | "assistant" | "toolResult") => {
+                serde_json::from_value::<Message>(value)
+                    .map(Self::Standard)
+                    .map_err(serde::de::Error::custom)
+            }
+            _ => serde_json::from_value::<CustomAgentMessage>(value)
+                .map(Self::Custom)
+                .map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl AgentMessage {
