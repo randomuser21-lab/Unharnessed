@@ -27,6 +27,22 @@ pub(crate) use engine::{resolve_thinking_level, HeadlessEngine};
 /// engine. Modes not wired here still report their typed missing subsystem.
 pub struct PrintRuntime;
 
+/// Build a tokio runtime with the shutdown_timeout bound ACP needs: after
+/// SIGTERM the stdin reader stays blocked in its read, which nothing can
+/// cancel; the runtime gives other blocking work a moment, not that read
+/// forever.
+fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+/// Shut down a runtime with the same timeout bound ACP uses.
+fn finish_runtime(rt: tokio::runtime::Runtime) {
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+}
+
 /// The mode dispatch, without the run bookends. It never fails: a runtime
 /// failure prints itself and exits non-zero.
 fn run_inner(options: &RunOptions) -> i32 {
@@ -138,15 +154,12 @@ fn open_page(url: &str) {
 /// the print mode does, then serve the ACP JSON-RPC surface over stdio until
 /// the client disconnects.
 fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
+    let rt = build_runtime()?;
     let code = rt.block_on(acp_mode_main(options));
     // After SIGTERM the stdin reader is still blocked in its read, which
     // nothing can cancel: the runtime gives the other blocking work a
     // moment, not that read forever.
-    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    finish_runtime(rt);
     code
 }
 
@@ -181,11 +194,13 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
 }
 
 fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    rt.block_on(print_mode_main(options))
+    let rt = build_runtime()?;
+    let code = rt.block_on(print_mode_main(options))?;
+    // After SIGTERM the stdin reader is still blocked in its read, which
+    // nothing can cancel: the runtime gives the other blocking work a
+    // moment, not that read forever.
+    finish_runtime(rt);
+    Ok(code)
 }
 
 async fn print_mode_main(options: &RunOptions) -> Result<i32, String> {
