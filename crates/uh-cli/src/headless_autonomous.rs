@@ -117,7 +117,13 @@ impl HeadlessAutonomous {
                             ),
                     } = &event
                     {
-                        let message = uh_types::ai::AssistantMessage::from(assistant);
+                        let message = match uh_types::ai::AssistantMessage::try_from(assistant) {
+                            Ok(message) => message,
+                            Err(error) => {
+                                tracing::error!(error = %error, "agent-to-wire assistant conversion failed; skipping usage accounting");
+                                return Ok(());
+                            }
+                        };
                         {
                             let mut state = state.lock().await;
                             driver.account_message(&mut state, &message);
@@ -139,7 +145,13 @@ impl HeadlessAutonomous {
         &self,
         message: &uh_agent::types::AssistantMessage,
     ) -> Option<String> {
-        let message = uh_types::ai::AssistantMessage::from(message);
+        let message = match uh_types::ai::AssistantMessage::try_from(message) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::error!(error = %error, "agent-to-wire assistant conversion failed; ending autonomous follow-up");
+                return None;
+            }
+        };
         let follow_up = {
             let mut state = self.state.lock().await;
             self.driver.after_turn(&mut state, &message).await
