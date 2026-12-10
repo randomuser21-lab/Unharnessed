@@ -4,7 +4,7 @@
 use super::host_requests::cap_cell_source;
 use super::{
     anyhow, lock, merge_signals, oneshot, AbortSignal, ActiveExecution, Arc, AsyncWriteExt,
-    Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus, Instant,
+    AbortMode, Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus, Instant,
     InternalExecuteResult, KernelStartOptions, KernelState, Mutex, ReplKernelManager, Request,
     DEFAULT_MAX_OUTPUT_CHARS, KERNEL_ABORT_GRACE_MS,
 };
@@ -90,13 +90,11 @@ impl ReplKernelManager {
     ) -> anyhow::Result<InternalExecuteResult> {
         let started = Instant::now();
         let kind = request.type_name();
-        if let Some(signal) = &opts.signal {
-            if signal.is_aborted() {
-                return Ok(InternalExecuteResult::aborted(started));
-            }
+        if opts.signal.is_aborted() {
+            return Ok(InternalExecuteResult::aborted(started));
         }
         self.start(KernelStartOptions {
-            signal: opts.signal.clone(),
+            signal: opts.signal.to_signal(),
             on_bootstrap_progress: None,
         })
         .await?;
@@ -107,15 +105,13 @@ impl ReplKernelManager {
             return Err(anyhow!("Kernel is shutting down"));
         }
         if !opts.protocol_repair {
-            self.ensure_kernel_rebootstrapped(opts.signal.as_ref())
+            self.ensure_kernel_rebootstrapped(opts.signal.signal())
                 .await?;
         }
         // Aborted while waiting on the re-bootstrap: settle now instead of
         // parking on the queue slot behind the still-running bootstrap.
-        if let Some(signal) = &opts.signal {
-            if signal.is_aborted() {
-                return Ok(InternalExecuteResult::aborted(started));
-            }
+        if opts.signal.is_aborted() {
+            return Ok(InternalExecuteResult::aborted(started));
         }
         // Re-check: a final flush may have started while this request awaited
         // the lazy re-bootstrap; admitting it now would splice it between the
@@ -131,16 +127,14 @@ impl ReplKernelManager {
         // behind it.
         if lock(&self.inner.guarded).protocol_repair.is_some() && !opts.protocol_repair {
             drop(queue_guard);
-            self.wait_for_protocol_repair(opts.signal.as_ref()).await?;
+            self.wait_for_protocol_repair(opts.signal.signal()).await?;
             return Box::pin(self.enqueue_request(request, code, opts, execution_timeout_ms)).await;
         }
 
-        self.wait_for_active_execution_to_clear_for_reuse(opts.signal.as_ref())
+        self.wait_for_active_execution_to_clear_for_reuse(opts.signal.signal())
             .await?;
-        if let Some(signal) = &opts.signal {
-            if signal.is_aborted() {
-                return Ok(InternalExecuteResult::aborted(started));
-            }
+        if opts.signal.is_aborted() {
+            return Ok(InternalExecuteResult::aborted(started));
         }
         if self.state() == KernelState::Shutdown {
             return Err(anyhow!("Kernel has been shut down"));
@@ -159,9 +153,9 @@ impl ReplKernelManager {
             });
             signal
         });
-        let merged = merge_signals(opts.signal.as_ref(), timeout_signal.clone());
+        let merged = merge_signals(opts.signal.signal(), timeout_signal.clone());
         let mut opts = opts;
-        opts.signal = merged;
+        opts.signal = AbortMode::from_signal(merged);
         let result = self.execute_inner(request, code, opts, started).await;
         // Also fires a merged signal, which ends its relay to the caller's.
         if let Some(signal) = &timeout_signal {
@@ -193,10 +187,8 @@ impl ReplKernelManager {
         let max_chars = DEFAULT_MAX_OUTPUT_CHARS;
         let request_id = uuid::Uuid::new_v4().to_string();
 
-        if let Some(signal) = &opts.signal {
-            if signal.is_aborted() {
-                return Ok(InternalExecuteResult::aborted(started));
-            }
+        if opts.signal.is_aborted() {
+            return Ok(InternalExecuteResult::aborted(started));
         }
         if lock(&self.inner.guarded).active_execution.is_some() {
             return Err(anyhow!("Kernel already has an active execution"));
@@ -253,7 +245,7 @@ impl ReplKernelManager {
         // leave a task parked for the rest of the process's life.
         let watcher_done = AbortSignal::new();
         let _watcher_done_guard = AbortWatcherDone(watcher_done.clone());
-        if let Some(signal) = execution.opts.signal.clone() {
+        if let Some(signal) = execution.opts.signal.signal().cloned() {
             // Weak on both sides: a strong manager would pin the kernel past
             // the last manager's drop (the reader-retention class).
             let inner = Arc::downgrade(&self.inner);

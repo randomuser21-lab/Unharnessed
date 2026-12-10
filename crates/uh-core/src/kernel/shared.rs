@@ -132,11 +132,73 @@ pub struct ExecuteResult {
     pub duration_ms: u64,
 }
 
+/// How an `execute` call may be aborted, spelled out instead of encoding
+/// the three states (no signal / a live signal / an already-aborted
+/// signal) in an `Option<AbortSignal>`. Convert plain optional signals at
+/// the boundary with [`AbortMode::from_signal`].
+#[derive(Debug, Clone, Default)]
+pub enum AbortMode {
+    /// No signal: the operation cannot be aborted.
+    #[default]
+    None,
+    /// Abortable via this signal. It may fire at any time, so
+    /// [`AbortMode::is_aborted`] remains the dynamic check.
+    Signal(crate::kernel::cancellation::AbortSignal),
+    /// Already aborted before the operation starts.
+    Aborted,
+}
+
+impl AbortMode {
+    /// Normalize an optional signal: an already-aborted signal becomes
+    /// [`AbortMode::Aborted`] (a fired signal has already retired its
+    /// helper tasks, so it needs no owner in the mode).
+    #[must_use]
+    pub fn from_signal(signal: Option<crate::kernel::cancellation::AbortSignal>) -> Self {
+        match signal {
+            None => Self::None,
+            Some(signal) if signal.is_aborted() => Self::Aborted,
+            Some(signal) => Self::Signal(signal),
+        }
+    }
+
+    /// The live signal, if any. `None`/`Aborted` have none to hand out;
+    /// use [`AbortMode::is_aborted`] or [`AbortMode::to_signal`] there.
+    #[must_use]
+    pub fn signal(&self) -> Option<&crate::kernel::cancellation::AbortSignal> {
+        match self {
+            Self::Signal(signal) => Some(signal),
+            Self::None | Self::Aborted => None,
+        }
+    }
+
+    /// True when already aborted, or when the live signal has fired.
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        match self {
+            Self::Aborted => true,
+            Self::Signal(signal) => signal.is_aborted(),
+            Self::None => false,
+        }
+    }
+
+    /// Owned signal for boundaries that still take
+    /// `Option<AbortSignal>`: `Aborted` becomes a fresh already-aborted
+    /// signal, so an abort wait on it resolves immediately as before.
+    #[must_use]
+    pub fn to_signal(&self) -> Option<crate::kernel::cancellation::AbortSignal> {
+        match self {
+            Self::Signal(signal) => Some(signal.clone()),
+            Self::Aborted => Some(crate::kernel::cancellation::AbortSignal::aborted()),
+            Self::None => None,
+        }
+    }
+}
+
 /// Options for one `execute` call.
 #[derive(Default)]
 pub struct ExecuteOptions {
     /// Aborting interrupts the kernel out-of-band.
-    pub signal: Option<crate::kernel::cancellation::AbortSignal>,
+    pub signal: AbortMode,
     /// Streaming callback for stdout/stderr chunks.
     pub on_stream: Option<StreamCallback>,
     /// Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution.

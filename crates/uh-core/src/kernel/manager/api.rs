@@ -15,8 +15,8 @@ use crate::kernel::cancellation::AbortSignal;
 use crate::kernel::live_kernels;
 use crate::kernel::protocol::Request;
 use crate::kernel::shared::{
-    ExecuteOptions, ExecuteResult, ExecuteStatus, KernelChange, KernelShutdownOptions,
-    SNAPSHOT_EXECUTION_TIMEOUT_MS,
+    AbortMode, ExecuteOptions, ExecuteResult, ExecuteStatus, KernelChange,
+    KernelShutdownOptions, SNAPSHOT_EXECUTION_TIMEOUT_MS,
 };
 use crate::kernel::state_snapshot::{RestoreResult, SnapshotResult};
 use crate::platform::process::Signal;
@@ -111,7 +111,8 @@ impl ReplKernelManager {
     /// Returns an error when the in-flight protocol repair fails, or when the
     /// enqueued execution fails (kernel error, timeout, or aborted request).
     pub async fn execute(&self, code: &str, opts: ExecuteOptions) -> anyhow::Result<ExecuteResult> {
-        self.wait_for_protocol_repair(opts.signal.as_ref()).await?;
+        let signal = opts.signal.to_signal();
+        self.wait_for_protocol_repair(signal.as_ref()).await?;
         let result = self.enqueue_execute(code, opts, None).await;
         if matches!(&result, Ok(r) if r.reached_kernel) {
             // A cell that reached the kernel may have bound names even when
@@ -381,7 +382,7 @@ impl ReplKernelManager {
         }
         let opts = ExecuteOptions {
             internal: true,
-            signal,
+            signal: AbortMode::from_signal(signal),
             ..ExecuteOptions::default()
         };
         match self

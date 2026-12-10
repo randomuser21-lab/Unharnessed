@@ -207,7 +207,9 @@ impl KernelExecutor for KernelManagerExecutor {
                 .execute(
                     &code,
                     crate::kernel::shared::ExecuteOptions {
-                        signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        signal: crate::kernel::shared::AbortMode::from_signal(
+                            signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        ),
                         on_stream,
                         ..Default::default()
                     },
