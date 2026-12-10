@@ -65,10 +65,73 @@ pub(crate) fn tail_start(s: &str, n: usize) -> usize {
     s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
 }
 
-/// Lock a mutex, surviving poisoning: the guarded state is plain data, and a
-/// panicked reader must not cascade into an unusable kernel.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Sanitization run when a mutex is recovered from poisoning, before the
+/// poison flag is cleared and the guard handed out. Recovering the data is
+/// not the same as recovering the invariants a panicked holder may have
+/// left half-established, so each payload decides what "safe to continue"
+/// means; plain-data payloads need none.
+trait PoisonRecover {
+    fn recover_poison(&mut self);
+}
+
+impl<T> PoisonRecover for Option<T> {
+    fn recover_poison(&mut self) {}
+}
+
+impl PoisonRecover for ExecBuffers {
+    fn recover_poison(&mut self) {}
+}
+
+impl PoisonRecover for StderrLog {
+    fn recover_poison(&mut self) {}
+}
+
+impl PoisonRecover for Guarded {
+    fn recover_poison(&mut self) {
+        // A panic mid-mutation may have left this half-updated: an active
+        // execution installed but never settled, a repair registered with
+        // no live task, waiters stranded on senders that will never fire.
+        // Do not trust the invariants -- park the kernel in terminal
+        // `Shutdown` and drop every in-flight handle and waiter, so their
+        // receivers resolve as shut down instead of waiting on a
+        // half-mutated world. Only a fresh manager can serve again.
+        self.state = KernelState::Shutdown;
+        self.graceful_shutdown_generation = None;
+        self.teardown_in_flight = 0;
+        self.flushing_snapshot_for_dispose = false;
+        self.startup_protocol_error = None;
+        self.ready_tx = None;
+        self.active_execution = None;
+        self.pending_done_waiters.clear();
+        self.side_waiters.clear();
+        self.background_bash_handles.clear();
+        // Dropping the set aborts host-request handlers still running.
+        self.host_inflight = tokio::task::JoinSet::new();
+        if let Some(handle) = self.protocol_repair.take() {
+            handle.owner.superseded.store(true, Ordering::SeqCst);
+            handle
+                .slot
+                .finish(Some(anyhow!("protocol repair superseded")));
+        }
+    }
+}
+
+/// Lock a mutex, surviving poisoning: a panicked holder must not cascade
+/// into an unusable kernel, but the recovered payload is first sanitized
+/// (`PoisonRecover`) and the poison flag cleared -- `into_inner` alone
+/// leaves the mutex poisoned for every later lock.
+fn lock<T: PoisonRecover>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    loop {
+        match m.lock() {
+            Ok(guard) => return guard,
+            Err(poison) => {
+                let mut guard = poison.into_inner();
+                guard.recover_poison();
+                m.clear_poison();
+                drop(guard);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
