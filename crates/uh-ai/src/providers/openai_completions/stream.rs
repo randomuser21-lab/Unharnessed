@@ -628,6 +628,7 @@ async fn run_stream(
     // non-OK status (2xx only) and whose `APIError` message the provider
     // surfaces verbatim as the assistant message's error message.
     if !(200..300).contains(&response.status) {
+        const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
         // A retryable class is the only retry signal this layer sees; the
         // ladder itself is host-owned. The body is never logged.
         if response.status == 429 || response.status >= 500 {
@@ -640,7 +641,44 @@ async fn run_stream(
                 reason = "retryable_status",
             );
         }
-        let body = response.read_all_text().await.unwrap_or_default();
+        // Cap the error-body read: a misbehaving endpoint must not be able
+        // to stream an unbounded body into memory before we surface the
+        // status. Aborts propagate; other read failures keep whatever was
+        // collected and are logged (the body itself is never logged).
+        let mut body = String::new();
+        let mut truncated = false;
+        loop {
+            match response.next_text().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES {
+                        body.push_str(&chunk);
+                    } else {
+                        let mut end = MAX_ERROR_BODY_BYTES - body.len();
+                        while end > 0 && !chunk.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        body.push_str(&chunk[..end]);
+                        truncated = true;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(ProviderError::Aborted) => return Err(ProviderError::Aborted),
+                Err(error) => {
+                    tracing::warn!(
+                        event = "http_error_body_read_failed",
+                        provider = %model.provider,
+                        model = %model.id,
+                        status = response.status,
+                        error = %error,
+                    );
+                    break;
+                }
+            }
+        }
+        if truncated {
+            body.push_str("\u{2026}[truncated]");
+        }
         return Err(openai_http_error(
             response.status,
             &body,
