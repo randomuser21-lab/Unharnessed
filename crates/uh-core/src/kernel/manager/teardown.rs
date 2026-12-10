@@ -116,7 +116,7 @@ impl Inner {
         let had_background_work = {
             let mut g = lock(&self.guarded);
             // Any teardown invalidates in-flight starts.
-            g.start_generation += 1;
+            g.start_generation = g.start_generation.saturating_add(1);
             if let Some(timer) = lock(&self.snapshot_timer).take() {
                 timer.abort();
             }
