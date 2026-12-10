@@ -234,24 +234,30 @@ async fn run_autonomous_quality_gates(
             return AutonomousGateResult::Failed;
         };
         let result = gates.run_gate(command, effective_gate_timeout_ms).await;
-        let Ok(result) = result else {
-            // A spawn/IO failure counts as a failed attempt.
-            let attempt = state.gate_attempts.get(command).copied().unwrap_or(0) + 1;
-            state.gate_attempts.insert(command.clone(), attempt);
-            state.last_gate_failure = Some(AgentAutonomousGateFailure {
-                command: command.clone(),
-                attempt,
-                exit_text: "failed to run".to_string(),
-                output: String::new(),
-            });
-            state.last_gate_failure_snapshot = None;
-            tracing::debug!(
-                event = "autonomous_gate",
-                gate = %truncate_gate_command(command),
-                attempt,
-                outcome = "spawn_error",
-            );
-            return gate_attempt_result(attempt, max_retries);
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                // A spawn/IO failure counts as a failed attempt. There is
+                // no child output, so the (truncated) error chain is the
+                // failure detail, mirroring `format_process_exit`.
+                let attempt = state.gate_attempts.get(command).copied().unwrap_or(0) + 1;
+                state.gate_attempts.insert(command.clone(), attempt);
+                let error_text = truncate_gate_output(&format!("{error:#}"), false);
+                state.last_gate_failure = Some(AgentAutonomousGateFailure {
+                    command: command.clone(),
+                    attempt,
+                    exit_text: error_text.clone(),
+                    output: error_text,
+                });
+                state.last_gate_failure_snapshot = None;
+                tracing::debug!(
+                    event = "autonomous_gate",
+                    gate = %truncate_gate_command(command),
+                    attempt,
+                    outcome = "spawn_error",
+                );
+                return gate_attempt_result(attempt, max_retries);
+            }
         };
         if result.status == Some(0) && result.error.is_none() && !result.timed_out {
             state.gate_attempts.insert(command.clone(), 0);
