@@ -55,7 +55,10 @@ impl IpythonJobRegistry {
         };
         let next = value.get("nextId").and_then(Value::as_u64).unwrap_or(0);
         self.next_id.store(next, Ordering::SeqCst);
-        let mut state = self.state.lock().expect("registry state lock");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(jobs) = value.get("jobs").and_then(Value::as_object) {
             for (handle, row) in jobs {
                 let state_name = row.get("state").and_then(Value::as_str).unwrap_or("lost");
