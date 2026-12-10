@@ -138,12 +138,23 @@ pub struct AuthStatus {
 }
 
 /// A stale-marking token for one credential source value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuthSourceToken {
     pub provider: String,
     pub source: AuthSource,
     pub identity_fingerprint: String,
     pub value_fingerprint: String,
+}
+
+impl std::fmt::Debug for AuthSourceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSourceToken")
+            .field("provider", &self.provider)
+            .field("source", &self.source)
+            .field("identity_fingerprint", &"[redacted]")
+            .field("value_fingerprint", &"[redacted]")
+            .finish()
+    }
 }
 
 #[cfg(test)]
