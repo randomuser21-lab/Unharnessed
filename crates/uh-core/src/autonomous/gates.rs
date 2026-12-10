@@ -19,6 +19,17 @@ const MAX_GATE_OUTPUT_CHARS: usize = 6000;
 const MAX_CHILD_PROCESS_OUTPUT_CHARS: usize = 1024 * 1024;
 /// Timeout for the git commands that capture a worktree snapshot.
 const SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
+/// Max bytes of one untracked file fed into the snapshot hash; beyond this
+/// the file reports a unique overflow digest (see `hash_untracked_path`).
+const MAX_HASH_BYTES_PER_FILE: u64 = 1024 * 1024;
+
+/// Monotonic-ish stamp making overflow digests unique per capture, so an
+/// over-cap file never compares equal between two snapshots.
+fn overflow_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos())
+}
 
 /// Future returned by [`GateCommandRunner`] methods.
 pub type GateRunFuture<'a> =
@@ -172,13 +183,20 @@ async fn run_autonomous_quality_gates(
             return AutonomousGateResult::Failed;
         }
         // A failed gate is not re-run over an unchanged workspace: the
-        // snapshot taken after the failure must differ first.
-        let current_snapshot = gates.capture_snapshot().await;
-        let same_failure = state
+        // snapshot taken after the failure must differ first. Without a
+        // previous failure for this command there is nothing to compare
+        // against, so skip the (expensive) pre-gate snapshot entirely.
+        let has_previous_failure = state
             .last_gate_failure
             .as_ref()
             .is_some_and(|failure| &failure.command == command)
-            && state.last_gate_failure_snapshot.is_some()
+            && state.last_gate_failure_snapshot.is_some();
+        let current_snapshot = if has_previous_failure {
+            gates.capture_snapshot().await
+        } else {
+            None
+        };
+        let same_failure = has_previous_failure
             && snapshots_equal(
                 current_snapshot.as_ref(),
                 state.last_gate_failure_snapshot.as_ref(),
@@ -368,7 +386,14 @@ pub async fn capture_git_worktree_snapshot(cwd: &Path) -> Option<GitWorktreeSnap
         cwd,
     )
     .await?;
-    let untracked_hash = hash_untracked_files(cwd, &status);
+    // Hashing reads every untracked file: keep it off the async workers.
+    let untracked_hash = {
+        let cwd = cwd.to_path_buf();
+        let status_for_hash = status.clone();
+        tokio::task::spawn_blocking(move || hash_untracked_files(&cwd, &status_for_hash))
+            .await
+            .unwrap_or_else(|_| format!("hash-error:{:x}", overflow_stamp()))
+    };
     Some(GitWorktreeSnapshot {
         status,
         diff,
@@ -444,18 +469,29 @@ fn hash_untracked_path(path: &Path) -> String {
                 .map_or(0, |duration| duration.as_millis())
         );
     }
+    // Over the per-file cap the content is not hashed at all: report a
+    // unique overflow digest so the snapshot compares as changed (the gate
+    // re-runs) instead of spending unbounded time reading a huge file.
+    if metadata.len() > MAX_HASH_BYTES_PER_FILE {
+        return format!("file-overflow:{:x}", overflow_stamp());
+    }
     match std::fs::File::open(path) {
         Ok(mut file) => {
             // Stream the file through the hasher: an untracked path can be
             // large and only its digest is kept.
             let mut hasher = Sha256::new();
             let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
+            let mut hashed: u64 = 0;
             loop {
                 let read = match file.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => read,
                     Err(error) => return format!("error:{error}"),
                 };
+                hashed = hashed.saturating_add(read as u64);
+                if hashed > MAX_HASH_BYTES_PER_FILE {
+                    return format!("file-overflow:{:x}", overflow_stamp());
+                }
                 hasher.update(&buffer[..read]);
             }
             format!("file:{:x}", hasher.finalize())
