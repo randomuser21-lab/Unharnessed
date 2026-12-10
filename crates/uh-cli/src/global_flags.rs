@@ -57,6 +57,54 @@ fn boolean_flag_spellings() -> &'static HashSet<String> {
     })
 }
 
+/// A parsed short-flag cluster (`-pc`, `-pr<selector>`, `-cr`): the boolean
+/// shorts seen before any value short, plus the `-r` remainder when present
+/// (`Some(None)` = a trailing bare `-r` that may consume the next token,
+/// `Some(Some(value))` = an attached `-r<value>`/`-r=<value>`).
+struct ShortCluster {
+    bool_shorts: Vec<char>,
+    resume: Option<Option<String>>,
+}
+
+/// Parse a short cluster the way clap does: boolean shorts may combine, and
+/// the only value-taking short (`-r`) consumes the attached remainder (or,
+/// at the end of the cluster, a following selector under the `--resume`
+/// rule). Returns `None` for non-clusters and clusters with an unknown
+/// short (clap owns that error; the scanner keeps its old fallback).
+fn parse_short_cluster(arg: &str) -> Option<ShortCluster> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let boolean_flags = boolean_flag_spellings();
+    let mut cluster = ShortCluster {
+        bool_shorts: Vec::new(),
+        resume: None,
+    };
+    for (index, short) in rest.char_indices() {
+        if boolean_flags.contains(&format!("-{short}")) {
+            cluster.bool_shorts.push(short);
+        } else if short == 'r' {
+            let remainder = &rest[index + short.len_utf8()..];
+            cluster.resume = Some(match remainder.strip_prefix('=') {
+                Some(value) => Some(value.to_string()),
+                None if remainder.is_empty() => None,
+                None => Some(remainder.to_string()),
+            });
+            break;
+        } else {
+            return None;
+        }
+    }
+    Some(cluster)
+}
+
+/// True when `arg` is a short cluster carrying `short` as a boolean short
+/// (a short after `-r` is part of its value, not a flag).
+fn short_cluster_has(arg: &str, short: char) -> bool {
+    parse_short_cluster(arg).is_some_and(|cluster| cluster.bool_shorts.contains(&short))
+}
+
 /// True when parseArgs consumes the token after `args[index]` as part of the
 /// flag at `args[index]`, mirroring `consumesFollowingToken`.
 fn consumes_following_token(args: &[String], index: usize) -> bool {
@@ -70,6 +118,16 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
     // `--resume`/`-r` has its own rule: a selector never starts with `-` or `@`.
     if arg == "--resume" || arg == "-r" {
         return !next.starts_with('-') && !next.starts_with('@');
+    }
+    // Short clusters (`-pc`, `-pr<selector>`): only a trailing bare `-r`
+    // consumes the following token (under the `--resume` rule above);
+    // boolean shorts and an attached `-r` remainder consume nothing.
+    if arg.len() > 2 {
+        if let Some(cluster) = parse_short_cluster(arg) {
+            return cluster.resume == Some(None)
+                && !next.starts_with('-')
+                && !next.starts_with('@');
+        }
     }
     let value_flags = value_flag_spellings();
     if value_flags.contains(arg) {
@@ -203,6 +261,72 @@ pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
                     sets.resume = Some(value.to_string());
                 }
             }
+            // Short clusters clap accepts: boolean shorts combined
+            // (`-pc`), with `-r` taking the attached remainder as its
+            // selector (`-r<id>`, `-pr<id>`) or, trailing bare, a following
+            // selector. The indices/messages match what clap dispatched.
+            _ if parse_short_cluster(arg).is_some_and(|cluster| {
+                cluster.bool_shorts.len() > 1
+                    || cluster.resume.is_some()
+                    || (cluster.bool_shorts.len() == 1 && arg.len() > 2)
+            }) =>
+            {
+                let cluster = parse_short_cluster(arg).expect("guard checked the cluster");
+                // One argv index, listed once even when the cluster carries
+                // both `-c` and `-r`.
+                let selecting_pushed = cluster.bool_shorts.contains(&'c');
+                if selecting_pushed {
+                    sets.selecting.push(i);
+                }
+                match cluster.resume {
+                    Some(Some(value)) if value.is_empty() => {
+                        if !selecting_pushed {
+                            sets.selecting.push(i);
+                        }
+                        sets.resume_bare = true;
+                    }
+                    Some(Some(value)) => {
+                        if !selecting_pushed {
+                            sets.selecting.push(i);
+                        }
+                        sets.resume = Some(value);
+                    }
+                    Some(None) => {
+                        if !selecting_pushed {
+                            sets.selecting.push(i);
+                        }
+                        match args.get(i + 1) {
+                            Some(next)
+                                if !next.starts_with('-')
+                                    && !next.starts_with('@')
+                                    && !next.is_empty() =>
+                            {
+                                sets.resume = Some(next.clone());
+                                sets.selecting.push(i + 1);
+                                i += 1;
+                            }
+                            Some(next) if next.is_empty() => {
+                                sets.resume_bare = true;
+                                sets.selecting.push(i + 1);
+                                i += 1;
+                            }
+                            _ => sets.resume_bare = true,
+                        }
+                    }
+                    None if cluster.bool_shorts.contains(&'p') => {
+                        if let Some(next) = args.get(i + 1) {
+                            if !next.starts_with('@')
+                                && (!next.starts_with('-') || next.starts_with("---"))
+                            {
+                                sets.positional.push(i + 1);
+                                sets.messages.push(next.clone());
+                                i += 1;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
             _ if arg.starts_with('@') => {
                 sets.positional.push(i);
                 sets.file_args.push(arg[1..].to_string());
@@ -301,7 +425,13 @@ pub fn rotate_global_flags_before_command(
     }
     if args[..positional.index]
         .iter()
-        .any(|arg| PROMPT_RUN_FLAGS.contains(&arg.as_str()) || arg == "--version" || arg == "-v")
+        .any(|arg| {
+            PROMPT_RUN_FLAGS.contains(&arg.as_str())
+                || arg == "--version"
+                || arg == "-v"
+                || short_cluster_has(arg, 'p')
+                || short_cluster_has(arg, 'v')
+        })
     {
         return args.to_vec();
     }
