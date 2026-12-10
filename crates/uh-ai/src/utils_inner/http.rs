@@ -35,6 +35,12 @@ pub struct HttpResponse {
     pub headers: std::collections::HashMap<String, String>,
     body: reqwest::Response,
     signal: Option<CancellationToken>,
+    /// `timeout_ms` from the request that opened this response. It bounds
+    /// the send (raced against cancellation in `send`) and, here, each body
+    /// chunk read as an idle deadline: a stream that keeps making progress
+    /// is not cut off when the total elapsed time passes the timeout, but a
+    /// stalled body read surfaces as a timeout instead of hanging forever.
+    timeout_ms: Option<u64>,
     /// Trailing bytes of a multibyte character split across two body reads.
     /// Held until the next chunk completes it (or the stream ends) so a
     /// streamed character is never turned into U+FFFD by a chunk boundary.
@@ -52,15 +58,42 @@ impl HttpResponse {
             return Err(ProviderError::Aborted);
         }
         let signal = self.signal.clone();
-        let chunk = match signal {
-            Some(signal) => {
+        let chunk = match (&signal, self.timeout_ms) {
+            (Some(signal), Some(timeout_ms)) => {
+                let next = self.body.chunk();
+                let timeout =
+                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), next);
+                tokio::select! {
+                    () = signal.cancelled() => return Err(ProviderError::Aborted),
+                    result = timeout => match result {
+                        Ok(result) => result,
+                        Err(_) => return Err(timeout_error(format!(
+                            "response body read exceeded the {timeout_ms}ms timeout"
+                        ))),
+                    },
+                }
+            }
+            (Some(signal), None) => {
                 let next = self.body.chunk();
                 tokio::select! {
                     () = signal.cancelled() => return Err(ProviderError::Aborted),
                     result = next => result,
                 }
             }
-            None => self.body.chunk().await,
+            (None, Some(timeout_ms)) => {
+                let next = self.body.chunk();
+                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), next)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(timeout_error(format!(
+                            "response body read exceeded the {timeout_ms}ms timeout"
+                        )))
+                    }
+                }
+            }
+            (None, None) => self.body.chunk().await,
         };
         match chunk {
             Ok(Some(bytes)) => Ok(Some(self.decode_text_chunk(&bytes))),
@@ -139,6 +172,13 @@ impl HttpResponse {
     }
 }
 
+fn timeout_error(cause: String) -> ProviderError {
+    ProviderError::Connection(ProviderConnectionError {
+        kind: ConnectionErrorKind::Timeout,
+        cause,
+    })
+}
+
 pub struct RequestOptions {
     pub method: reqwest::Method,
     pub url: String,
@@ -169,8 +209,29 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     }
 
     let send_future = builder.send();
+    // Race the send against cancellation and the timeout in every branch:
+    // a configured deadline must not be silently dropped just because the
+    // caller also supplied a cancellation signal (the previous match
+    // ignored `timeout_ms` whenever a signal was present).
     let response = match (&signal, request.timeout_ms) {
-        (Some(signal), _) => {
+        (Some(signal), Some(timeout_ms)) => {
+            let timed = tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms),
+                send_future,
+            );
+            tokio::select! {
+                () = signal.cancelled() => return Err(ProviderError::Aborted),
+                result = timed => match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(timeout_error(format!(
+                            "request exceeded the {timeout_ms}ms timeout"
+                        )))
+                    }
+                },
+            }
+        }
+        (Some(signal), None) => {
             tokio::select! {
                 () = signal.cancelled() => return Err(ProviderError::Aborted),
                 result = send_future => result,
@@ -182,10 +243,9 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
             {
                 Ok(result) => result,
                 Err(_) => {
-                    return Err(ProviderError::Connection(ProviderConnectionError {
-                        kind: ConnectionErrorKind::Timeout,
-                        cause: format!("request exceeded the {timeout_ms}ms timeout"),
-                    }))
+                    return Err(timeout_error(format!(
+                        "request exceeded the {timeout_ms}ms timeout"
+                    )))
                 }
             }
         }
@@ -225,6 +285,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         headers,
         body: response,
         signal,
+        timeout_ms: request.timeout_ms,
         utf8_pending: Vec::new(),
     })
 }
