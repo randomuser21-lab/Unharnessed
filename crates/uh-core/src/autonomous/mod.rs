@@ -338,15 +338,17 @@ pub fn add_autonomous_usage(
     if !state.enabled {
         return;
     }
-    state.turns_used += 1;
-    state.tokens_used += autonomous_token_delta(usage);
+    state.turns_used = state.turns_used.saturating_add(1);
+    state.tokens_used = state
+        .tokens_used
+        .saturating_add(autonomous_token_delta(usage));
 }
 
 pub fn add_autonomous_continuation(state: &mut AutonomousRuntimeState) {
     if !state.enabled {
         return;
     }
-    state.continuations_used += 1;
+    state.continuations_used = state.continuations_used.saturating_add(1);
 }
 
 /// Cache-read tokens are repeated context served from the provider cache;
@@ -354,7 +356,12 @@ pub fn add_autonomous_continuation(state: &mut AutonomousRuntimeState) {
 #[must_use]
 fn autonomous_token_delta(usage: Option<&uh_types::ai::Usage>) -> u64 {
     match usage {
-        Some(usage) => usage.input + usage.output + usage.cache_write,
+        // Saturating: crafted/huge provider usage must trip the cap
+        // (`>=` comparisons), never wrap past it.
+        Some(usage) => usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_write),
         None => 0,
     }
 }
