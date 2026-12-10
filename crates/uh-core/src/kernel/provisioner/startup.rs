@@ -11,7 +11,8 @@ use crate::kernel::bootstrap::{
 use crate::kernel::manager::{tail_start, KernelStartOptions, ReplKernelManager};
 use crate::kernel::shared::ExecuteStatus;
 use crate::kernel::shared::{
-    ExecuteOptions, KernelManagerOptions, KernelShutdownOptions, KernelSnapshotConfig,
+    AbortMode, ExecuteOptions, KernelManagerOptions, KernelShutdownOptions,
+    KernelSnapshotConfig,
 };
 use crate::kernel::state_snapshot::RestoreResult;
 use crate::kernel::state_snapshot::{manifest_path_in, snapshot_path_in};
@@ -392,7 +393,7 @@ async fn start_kernel(
         .execute(
             &bootstrap_code,
             ExecuteOptions {
-                signal: Some(dispose_signal.clone()),
+                signal: AbortMode::from_signal(Some(dispose_signal.clone())),
                 ..Default::default()
             },
         )

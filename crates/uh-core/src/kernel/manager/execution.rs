@@ -301,12 +301,7 @@ impl Inner {
                     result = Some(clipped);
                 }
             }
-            if execution
-                .opts
-                .signal
-                .as_ref()
-                .is_some_and(AbortSignal::is_aborted)
-            {
+            if execution.opts.signal.is_aborted() {
                 status = ExecuteStatus::Aborted;
             }
 
