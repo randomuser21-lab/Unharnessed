@@ -31,7 +31,9 @@ use crate::utils_inner::json_parse::{
     StreamingJsonAccumulator, ToolArgsRepair,
 };
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
-use crate::utils_inner::stream_failure::{record_stream_failure, ProviderError};
+use crate::utils_inner::stream_failure::{
+    record_stream_failure, truncate_raw_payload, ProviderError,
+};
 
 struct StreamingState {
     output: PartialAssistantMessage,
@@ -44,6 +46,10 @@ struct StreamingState {
     next_reasoning_details_index: u64,
     reasoning_details_block: Option<usize>,
     response_service_tier: Option<String>,
+    /// A chunk carried a string `finish_reason` (the provider signalled
+    /// completion; the mapped stop reason alone cannot show this because the
+    /// initial output already defaults to `Stop`).
+    observed_finish_reason: bool,
 }
 
 impl StreamingState {
@@ -59,6 +65,7 @@ impl StreamingState {
             next_reasoning_details_index: 0,
             reasoning_details_block: None,
             response_service_tier: None,
+            observed_finish_reason: false,
         }
     }
 
@@ -250,6 +257,7 @@ fn handle_chunk(
     }
 
     if let Some(finish_reason) = choice.get("finish_reason").and_then(|value| value.as_str()) {
+        state.observed_finish_reason = true;
         let (stop_reason, error_message) = map_stop_reason(finish_reason);
         state.output.make_mut().stop_reason = stop_reason;
         if error_message.is_some() {
@@ -484,6 +492,15 @@ fn settle_partial_tool_calls(state: &mut StreamingState) {
     }
 }
 
+/// TS-catch settle shared by every stream-error exit: encode the
+/// reasoning-details signature, settle the partial tool calls, and copy the
+/// accumulator into `output` so the error event carries the partial message.
+fn settle_state_on_error(state: &mut StreamingState, output: &mut AssistantMessage) {
+    encode_reasoning_details_signature(state);
+    settle_partial_tool_calls(state);
+    *output = state.output.clone().into();
+}
+
 fn error_to_message(error: &ProviderError) -> String {
     match error {
         ProviderError::StreamFailure(failure) => failure.message.clone(),
@@ -654,6 +671,8 @@ async fn run_stream(
 
     let mut state = StreamingState::new(output.clone());
     let mut decoder = SseDecoder::new();
+    let mut saw_done = false;
+    let mut sse_parse_failures: u64 = 0;
     loop {
         let chunk = match response.next_text().await {
             Ok(Some(chunk)) => chunk,
@@ -662,23 +681,74 @@ async fn run_stream(
                 // TS catch: encode the reasoning-details signature, then
                 // settle the partial tool calls before the error event
                 // carries the message (TS PR #2783).
-                encode_reasoning_details_signature(&mut state);
-                settle_partial_tool_calls(&mut state);
-                *output = state.output.into();
+                settle_state_on_error(&mut state, output);
                 return Err(error);
             }
         };
         let events = decoder.push_text(&chunk);
         for event in &events {
-            if let Some(chunk) = parse_sse_event_data(event) {
-                handle_chunk(&chunk, model, &mut state, writer);
+            if let Err(error) = apply_sse_event(
+                event,
+                model,
+                &mut state,
+                writer,
+                &mut saw_done,
+                &mut sse_parse_failures,
+            ) {
+                settle_state_on_error(&mut state, output);
+                return Err(error);
             }
         }
     }
     for event in decoder.finish() {
-        if let Some(chunk) = parse_sse_event_data(&event) {
-            handle_chunk(&chunk, model, &mut state, writer);
+        if let Err(error) = apply_sse_event(
+            &event,
+            model,
+            &mut state,
+            writer,
+            &mut saw_done,
+            &mut sse_parse_failures,
+        ) {
+            settle_state_on_error(&mut state, output);
+            return Err(error);
         }
+    }
+    // A stream is trustworthy only when the provider signalled completion: a
+    // `finish_reason` on some chunk or the `[DONE]` sentinel. Either signal
+    // alone satisfies endpoints that omit the other (the compat path);
+    // ending with neither means the connection was truncated or the body was
+    // not SSE at all (e.g. an HTML error page served with 200), and dropped
+    // malformed payloads mean chunks were lost along the way. Both must fail
+    // the stream instead of becoming `Done(Stop)`; no known endpoint
+    // legitimately closes with neither signal, so there is no blanket
+    // exemption beyond the either-signal rule above. An abort wins over this
+    // verdict, matching the transport-error path.
+    if sse_parse_failures > 0 || (!state.observed_finish_reason && !saw_done) {
+        if base_options
+            .signal
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            settle_state_on_error(&mut state, output);
+            return Err(ProviderError::Aborted);
+        }
+        tracing::warn!(
+            event = "openai_sse_stream_rejected_at_eof",
+            provider = %model.provider,
+            model = %model.id,
+            parse_failures = sse_parse_failures,
+            observed_finish_reason = state.observed_finish_reason,
+            saw_done,
+            "openai-completions stream ended without a trustworthy terminal signal; failing instead of Done"
+        );
+        settle_state_on_error(&mut state, output);
+        return Err(ProviderError::Message(if sse_parse_failures > 0 {
+            format!(
+                "Malformed provider stream: {sse_parse_failures} malformed SSE payload(s) dropped"
+            )
+        } else {
+            "Malformed provider stream: ended without finish_reason or [DONE]".to_string()
+        }));
     }
     // The multiplier table is OpenAI's own; gateways price tiers per endpoint.
     if model.provider == "openai" {
@@ -720,13 +790,124 @@ async fn run_stream(
 #[path = "stream_bench.rs"]
 mod stream_bench;
 
-fn parse_sse_event_data(event: &ServerSentEvent) -> Option<Value> {
-    if event.data.trim() == "[DONE]" {
-        return None;
+/// Strictly classified payload of one SSE event.
+///
+/// Payloads are complete JSON documents by SSE construction, so there is no
+/// partial-JSON salvage (and no silent `{}`) here: a payload that does not
+/// parse strictly (after the one bounded `repair_json` pass) is
+/// [`SsePayload::Malformed`], a truthy top-level `error` is
+/// [`SsePayload::ProviderError`], and only `[DONE]`, blank keep-alives, and
+/// JSON-object chunks pass through otherwise.
+enum SsePayload {
+    /// The `[DONE]` sentinel was observed.
+    Done,
+    /// Blank `data:` payload (keep-alive): nothing to parse, not a failure.
+    Empty,
+    /// A parsed JSON-object chunk, ready for `handle_chunk`.
+    Chunk(Value),
+    /// Unparseable or non-object payload; the caller logs and counts it.
+    Malformed(String),
+    /// Provider-sent error (error-shaped chunk or named `error` event);
+    /// the caller surfaces it as a stream error immediately.
+    ProviderError(String),
+}
+
+fn parse_sse_event_data(event: &ServerSentEvent) -> SsePayload {
+    let data = event.data.trim();
+    if data == "[DONE]" {
+        return SsePayload::Done;
     }
-    match parse_json_with_repair(&event.data) {
-        Ok(value) => Some(value),
-        Err(_) => Some(parse_streaming_json(Some(&event.data))),
+    if data.is_empty() {
+        return SsePayload::Empty;
+    }
+    if event.event.as_deref() == Some("error") {
+        // A named error event is terminal whatever the payload shape: take
+        // the provider message out of an error object when there is one,
+        // otherwise surface the bounded raw text.
+        return SsePayload::ProviderError(match parse_json_with_repair(data) {
+            Ok(value) => chunk_error_message(&value).unwrap_or_else(|| truncate_raw_payload(data)),
+            Err(_) => truncate_raw_payload(data),
+        });
+    }
+    match parse_json_with_repair(data) {
+        Ok(value) => {
+            if let Some(message) = chunk_error_message(&value) {
+                SsePayload::ProviderError(message)
+            } else if value.is_object() {
+                SsePayload::Chunk(value)
+            } else {
+                SsePayload::Malformed(format!("expected a JSON object payload, got {value}"))
+            }
+        }
+        Err(error) => SsePayload::Malformed(error.to_string()),
+    }
+}
+
+/// The provider error message of an error-shaped chunk, if the chunk carries
+/// a truthy top-level `error`.
+///
+/// Mirrors the HTTP error surface in `errors`: a non-empty string `error` is
+/// the message, an object `error` contributes its non-empty `message`, and
+/// anything else truthy stringifies. Falsy values (`null`, `false`, `0`,
+/// `""`) are not errors — several endpoints stamp `"error": null` on every
+/// healthy chunk.
+fn chunk_error_message(chunk: &Value) -> Option<String> {
+    let error = chunk.get("error")?;
+    match error {
+        Value::Null | Value::Bool(false) => None,
+        Value::String(message) if message.is_empty() => None,
+        Value::String(message) => Some(message.clone()),
+        Value::Number(number) if number.as_f64() == Some(0.0) => None,
+        Value::Object(_) => Some(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .map_or_else(|| error.to_string(), str::to_string),
+        ),
+        other => Some(other.to_string()),
+    }
+}
+
+/// Apply one SSE event to the stream state.
+///
+/// Returns `Err` only for a provider-sent error, which the caller settles and
+/// returns immediately. Malformed payloads are logged (bounded: error text
+/// and length, never the payload) and counted in `parse_failures` so the
+/// stream fails at end of input instead of silently losing the chunk; the
+/// count is also what the end-of-stream verdict reports.
+fn apply_sse_event(
+    event: &ServerSentEvent,
+    model: &Model,
+    state: &mut StreamingState,
+    writer: &AssistantMessageEventWriter,
+    saw_done: &mut bool,
+    parse_failures: &mut u64,
+) -> Result<(), ProviderError> {
+    match parse_sse_event_data(event) {
+        SsePayload::Done => {
+            *saw_done = true;
+            Ok(())
+        }
+        SsePayload::Empty => Ok(()),
+        SsePayload::Chunk(chunk) => {
+            handle_chunk(&chunk, model, state, writer);
+            Ok(())
+        }
+        SsePayload::Malformed(error) => {
+            *parse_failures = parse_failures.saturating_add(1);
+            tracing::warn!(
+                event = "openai_sse_payload_parse_failed",
+                provider = %model.provider,
+                model = %model.id,
+                parse_failures = *parse_failures,
+                data_len = event.data.len(),
+                error = %error,
+                "malformed SSE payload dropped; stream will fail at end of input"
+            );
+            Ok(())
+        }
+        SsePayload::ProviderError(message) => Err(ProviderError::Message(message)),
     }
 }
 
@@ -853,5 +1034,117 @@ mod tests {
         assert!((message.usage.cost.input.as_f64() - 1.25).abs() < 1e-9);
         assert!((message.usage.cost.output.as_f64() - 10.0).abs() < 1e-9);
         assert!((message.usage.cost.total.as_f64() - 11.25).abs() < 1e-9);
+    }
+
+    /// Run the provider stream and return the terminal message, whether the
+    /// stream ended with `Done` or with `Error`.
+    async fn stream_terminal_message(mut model: Value, body: String) -> AssistantMessage {
+        let addr = serve_sse(body).await;
+        model["baseUrl"] = json!(format!("http://{addr}"));
+        let model: Model = serde_json::from_value(model).unwrap();
+        let options = OpenAICompletionsOptions::from_base(crate::types::StreamOptions {
+            api_key: Some("test".into()),
+            ..Default::default()
+        });
+        let mut reader = stream_openai_completions(
+            &model,
+            &Context {
+                system_prompt: None,
+                messages: vec![],
+                tools: None,
+            },
+            Some(&options),
+        );
+        loop {
+            match reader.next_event().await.unwrap() {
+                AssistantMessageEvent::Done { message, .. } => return message,
+                AssistantMessageEvent::Error { error, .. } => return error,
+                _ => {}
+            }
+        }
+    }
+
+    fn only_text(message: &AssistantMessage) -> String {
+        match &message.content[..] {
+            [AssistantContent::Text(text)] => text.text.clone(),
+            other => panic!("expected one text block: {other:?}"),
+        }
+    }
+
+    const CONTENT_CHUNK: &str = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+
+    // R10 terminal-signal rule: EOF after content with neither a
+    // `finish_reason` nor `[DONE]` is a truncated stream, not `Done(Stop)`;
+    // the partial content rides the error message.
+    #[tokio::test]
+    async fn eof_without_finish_or_done_is_error_not_done_stop() {
+        let model = completions_model("gpt-5.5", "openai", 1.25, 10.0);
+        let message = stream_terminal_message(model, CONTENT_CHUNK.to_string()).await;
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let error_message = message.error_message.as_deref().unwrap_or_default();
+        assert!(
+            error_message.contains("ended without finish_reason or [DONE]"),
+            "{error_message}"
+        );
+        assert_eq!(only_text(&message), "partial");
+    }
+
+    // A non-SSE body (an HTML error page served with 200) yields no chunks at
+    // all; it must fail the same way instead of becoming an empty success.
+    #[tokio::test]
+    async fn html_body_without_sse_events_is_error_not_done_stop() {
+        let model = completions_model("gpt-5.5", "openai", 1.25, 10.0);
+        let body = "<html><head><title>Bad Gateway</title></head><body>oops</body></html>\n\n";
+        let message = stream_terminal_message(model, body.to_string()).await;
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let error_message = message.error_message.as_deref().unwrap_or_default();
+        assert!(
+            error_message.contains("ended without finish_reason or [DONE]"),
+            "{error_message}"
+        );
+        assert!(message.content.is_empty(), "{:?}", message.content);
+    }
+
+    // An error-shaped chunk mid-stream surfaces the provider's message as a
+    // stream error right away, preserving the content streamed before it.
+    #[tokio::test]
+    async fn error_shaped_chunk_surfaces_provider_message() {
+        let model = completions_model("gpt-5.5", "openai", 1.25, 10.0);
+        let body = format!(
+            "{CONTENT_CHUNK}data: {{\"error\":{{\"message\":\"upstream exploded\",\"type\":\"server_error\"}}}}\n\n"
+        );
+        let message = stream_terminal_message(model, body).await;
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(message.error_message.as_deref(), Some("upstream exploded"));
+        assert_eq!(only_text(&message), "partial");
+    }
+
+    // A malformed payload must not be silently dropped as `{}`: even when a
+    // valid `[DONE]` follows, the lost chunk fails the stream (the parse
+    // failure is logged and counted on the way).
+    #[tokio::test]
+    async fn malformed_payload_fails_stream_even_when_done_follows() {
+        let model = completions_model("gpt-5.5", "openai", 1.25, 10.0);
+        let body = format!("{CONTENT_CHUNK}data: <not-json>\n\n{DONE}");
+        let message = stream_terminal_message(model, body).await;
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let error_message = message.error_message.as_deref().unwrap_or_default();
+        assert!(
+            error_message.contains("1 malformed SSE payload"),
+            "{error_message}"
+        );
+        assert_eq!(only_text(&message), "partial");
+    }
+
+    // Compat path: a `finish_reason` alone (no `[DONE]`) succeeds, and a
+    // healthy chunk stamping `"error": null` is not an error.
+    #[tokio::test]
+    async fn finish_reason_without_done_and_error_null_chunk_still_succeeds() {
+        let model = completions_model("gpt-5.5", "openai", 1.25, 10.0);
+        let body = "data: {\"error\":null,\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        let message = stream_terminal_message(model, body.to_string()).await;
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        assert_eq!(message.error_message, None);
+        assert_eq!(only_text(&message), "Hi");
     }
 }
