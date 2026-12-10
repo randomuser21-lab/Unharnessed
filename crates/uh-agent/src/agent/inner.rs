@@ -2,7 +2,9 @@
 //! handle, the mutable state, the active-run bookkeeping, and [`AgentInner`]
 //! with the loop-driving methods.
 
+use std::any::Any;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use tokio::sync::watch;
 
@@ -54,6 +56,59 @@ pub(crate) struct ActiveRun {
     /// Model serving the run when it started; failures stay attributed to
     /// it (TS `ActiveRun.model`).
     pub(crate) model: Model,
+}
+
+/// RAII backstop for an active run: armed when the run registers and
+/// disarmed by the `finishRun` cleanup in `run_with_lifecycle` on every
+/// non-unwinding exit. If unwinding escapes `run_with_lifecycle` while
+/// armed — a panic the executor catch there cannot reach (e.g. inside the
+/// failure handling itself) — Drop performs the same `finishRun` clearing
+/// synchronously, so the run slot is freed and idle waiters wake instead of
+/// the agent staying "already processing" forever. The `shared` lock is
+/// async, so Drop can only `try_lock` it: the executor-panic path runs the
+/// awaited cleanup first and disarms this guard, so the `try_lock` is only
+/// the backstop for secondary panics, when the lock is normally free (the
+/// panicking frame drops its guards before this one).
+struct RunSlotGuard {
+    inner: Arc<AgentInner>,
+    armed: bool,
+}
+
+impl RunSlotGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut shared) = self.inner.shared.try_lock() {
+            shared.state.is_streaming = false;
+            shared.state.streaming_message = None;
+            shared.state.pending_tool_calls.clear();
+        }
+        let mut run = self
+            .inner
+            .run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = run.take() {
+            let _ = active.idle_tx.send(true);
+        }
+    }
+}
+
+/// The `&str`/`String` payload most panics carry (`panic!("...")`), or a
+/// generic stand-in for non-string payloads.
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 
 pub(crate) struct AgentInner {
@@ -371,6 +426,12 @@ impl AgentInner {
                 model: run_model,
             });
         }
+        // Armed from registration until `finishRun` below; see
+        // `RunSlotGuard`.
+        let mut run_guard = RunSlotGuard {
+            inner: Arc::clone(self),
+            armed: true,
+        };
         let run_signal = controller.signal();
 
         {
@@ -382,7 +443,35 @@ impl AgentInner {
         // The run is now streaming: wake any waiter parked on the start.
         let _ = started_tx.send(true);
 
-        let result = executor(run_signal, run_override).await;
+        // A panic in the executor must not unwind past this function with
+        // the run slot still taken: catch it at the poll boundary (the
+        // future is not polled again after a panic), route it through the
+        // same failure handling as an `Err`, run `finishRun`, and only then
+        // resume the unwind with the original payload.
+        let mut executor_fut = Box::pin(executor(run_signal, run_override));
+        let executor_outcome: Result<anyhow::Result<()>, Box<dyn Any + Send + 'static>> =
+            std::future::poll_fn(|cx: &mut Context<'_>| {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    executor_fut.as_mut().poll(cx)
+                })) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(payload) => Poll::Ready(Err(payload)),
+                }
+            })
+            .await;
+        // Drop the completed (or panicked) executor future here, before any
+        // failure handling, exactly as when it completed normally.
+        drop(executor_fut);
+        let (result, panic_payload) = match executor_outcome {
+            Ok(result) => (result, None),
+            Err(payload) => {
+                let message = panic_payload_message(payload.as_ref());
+                (
+                    Err(anyhow::anyhow!("agent run executor panicked: {message}")),
+                    Some(payload),
+                )
+            }
+        };
         if let Err(error) = &result {
             let aborted = self
                 .current_signal()
@@ -402,6 +491,12 @@ impl AgentInner {
             if let Some(active) = run.take() {
                 let _ = active.idle_tx.send(true);
             }
+        }
+        // `finishRun` has freed the slot, so the guard must not clear again
+        // on the way out (a new run may already have registered).
+        run_guard.disarm();
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
         }
         result
     }
