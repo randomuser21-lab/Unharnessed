@@ -29,6 +29,11 @@ pub(crate) struct ExecutedToolCallBatch {
     pub(crate) terminate: bool,
 }
 
+/// Max tool executions running at once in parallel dispatch. A single
+/// assistant message can carry arbitrarily many model-emitted calls; without
+/// a cap the dispatcher spawned one live execution per call.
+const MAX_CONCURRENT_TOOL_EXECUTIONS: usize = 8;
+
 pub(crate) struct FinalizedToolCallOutcome {
     pub(crate) tool_call: ToolCall,
     pub(crate) result: AgentToolResult,
@@ -212,6 +217,14 @@ async fn execute_tool_calls_parallel(
         }
     }
 
+    // Bound live executions: every spawned task acquires a permit before it
+    // runs its tool, so at most `MAX_CONCURRENT_TOOL_EXECUTIONS` executions
+    // (single or coalesced batch) are in flight at once regardless of how
+    // many calls the model emitted. Permits are released as soon as the
+    // execution returns; completion-order end events and source-order
+    // results are unaffected.
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_EXECUTIONS));
+
     // Coalesce contiguous calls of a batchable tool into one physical
     // execution (e.g. several ipython calls share one REPL request).
     let mut cursor = 0;
@@ -238,9 +251,13 @@ async fn execute_tool_calls_parallel(
                     (prepared.tool_call.id.clone(), (*index, prepared.clone()))
                 })
                 .collect::<HashMap<_, _>>();
+            let semaphore = Arc::clone(&semaphore);
             let handle = tokio::spawn(async move {
                 let no_updates: AgentToolUpdateCallback = Arc::new(|_| {});
-                let results = tool.execute_batch(calls, signal, no_updates).await?;
+                let results = {
+                    let _permit = semaphore.acquire().await?;
+                    tool.execute_batch(calls, signal, no_updates).await?
+                };
                 let mut finalizeds = Vec::new();
                 for (id, result) in results {
                     let (index, prepared) = prepared_map
@@ -261,8 +278,12 @@ async fn execute_tool_calls_parallel(
         let (index, prepared) = pending[cursor].clone();
         let sink = Arc::clone(emit);
         let signal = signal.cloned().unwrap_or_default();
+        let semaphore = Arc::clone(&semaphore);
         let handle = tokio::spawn(async move {
-            let executed = execute_prepared_tool_call(&prepared, Some(&signal), &sink).await;
+            let executed = {
+                let _permit = semaphore.acquire().await?;
+                execute_prepared_tool_call(&prepared, Some(&signal), &sink).await
+            };
             let finalized = finalize_executed_tool_call(&prepared, executed);
             emit_tool_execution_end(&finalized, &sink).await?;
             Ok(finalized)
