@@ -44,7 +44,7 @@ pub(crate) fn convert_messages(
     let mut last_role: Option<&'static str> = None;
     let mut index = 0usize;
     while index < transformed.len() {
-        let msg = &transformed[index];
+        let msg: &Message = &transformed[index];
         // Some providers don't allow user messages directly after tool results.
         if compat.requires_assistant_after_tool_result
             && last_role == Some("toolResult")
@@ -276,7 +276,7 @@ pub(crate) fn convert_messages(
                 let mut image_blocks: Vec<Value> = Vec::new();
                 let mut j = index;
                 while j < transformed.len() {
-                    let Message::ToolResult(tool_msg) = &transformed[j] else {
+                    let Message::ToolResult(tool_msg) = &*transformed[j] else {
                         break;
                     };
 
