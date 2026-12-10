@@ -2,7 +2,7 @@
 //! serialization, prompt-cache simulation, and message (re)construction.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rand::Rng;
 use serde_json::Map;
@@ -121,12 +121,16 @@ fn common_prefix_length(a: &str, b: &str) -> usize {
         .count()
 }
 
+/// Upper bound on faux prompt-cache sessions: a long-lived registration
+/// must not retain every session's serialized prompt forever.
+const MAX_PROMPT_CACHE_SESSIONS: usize = 128;
+
 pub(super) fn with_usage_estimate(
     mut message: AssistantMessage,
     model: &Model,
     context: &Context,
     options: Option<&StreamOptions>,
-    prompt_cache: &Mutex<HashMap<String, String>>,
+    prompt_cache: &Mutex<HashMap<String, Arc<String>>>,
 ) -> AssistantMessage {
     let prompt_text = serialize_context(context);
     let prompt_chars = prompt_text.chars().count();
@@ -145,8 +149,14 @@ pub(super) fn with_usage_estimate(
 
     if let Some(session_id) = session_id {
         if !cache_retention_none.unwrap_or(false) {
-            let mut cache = prompt_cache.lock().unwrap();
-            let cached = cache.get(&session_id).map(|previous_prompt| {
+            // Snapshot the previous prompt under the lock and compute the
+            // common prefix outside it: the scan is O(prompt) and must not
+            // block other sessions' cache lookups.
+            let previous = {
+                let cache = prompt_cache.lock().unwrap();
+                cache.get(&session_id).cloned()
+            };
+            let cached = previous.as_deref().map(|previous_prompt| {
                 let cached_chars = common_prefix_length(previous_prompt, &prompt_text);
                 (
                     estimate_tokens_from_chars(cached_chars),
@@ -161,7 +171,16 @@ pub(super) fn with_usage_estimate(
                 }
                 None => cache_write = prompt_tokens,
             }
-            cache.insert(session_id, prompt_text);
+            let mut cache = prompt_cache.lock().unwrap();
+            if !cache.contains_key(&session_id) {
+                while cache.len() >= MAX_PROMPT_CACHE_SESSIONS {
+                    let Some(evict) = cache.keys().next().cloned() else {
+                        break;
+                    };
+                    cache.remove(&evict);
+                }
+            }
+            cache.insert(session_id, Arc::new(prompt_text));
         }
     }
 

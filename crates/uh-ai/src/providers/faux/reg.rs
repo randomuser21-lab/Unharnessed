@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::registry::unregister_api_providers;
 use crate::types::Model;
@@ -16,7 +16,7 @@ pub(super) struct FauxSharedState {
     pub(super) call_count: Mutex<u64>,
     pub(super) received_api_keys: Mutex<Vec<Option<String>>>,
     pub(super) pending: Mutex<VecDeque<FauxResponseStep>>,
-    pub(super) prompt_cache: Mutex<HashMap<String, String>>,
+    pub(super) prompt_cache: Mutex<HashMap<String, Arc<String>>>,
     /// The last served step, recorded on every serve: an exhausted queue
     /// re-serves it in repeat-last mode instead of erroring (the record
     /// is kept regardless of the mode, so repeat-last switched on after
