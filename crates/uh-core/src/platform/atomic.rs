@@ -16,8 +16,9 @@ pub enum Durability {
     TsDefault,
     /// Fsync the temp before the rename and the parent directory after it.
     /// The rename itself is only durable once the directory entry is synced;
-    /// that directory sync is best effort, so a filesystem that cannot sync
-    /// a directory does not fail the write.
+    /// a failed directory sync is therefore returned as an error (and logged),
+    /// never silently discarded - claiming `Fsync` durability while the
+    /// rename may vanish in a crash would be false.
     Fsync,
 }
 
@@ -26,7 +27,9 @@ pub enum Durability {
 /// # Errors
 ///
 /// Returns the temp-file create/write error, or the rename error when the
-/// destination cannot be replaced.
+/// destination cannot be replaced. With [`Durability::Fsync`] on Unix it
+/// also returns the parent-directory open/sync error after the rename: the
+/// new file is in place, but its rename is not known to be durable.
 pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::io::Result<()> {
     // One temp per writer: a pid-only name lets two threads of this process
     // truncate each other's temp and publish a torn document (`models.json`
@@ -54,11 +57,41 @@ pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::
         // Without this the fsynced temp inode can be lost on a hard crash
         // even though its bytes were flushed before the rename.
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
+        sync_parent_dir(path)?;
+    }
+    Ok(())
+}
+
+/// Fsync `path`'s parent directory so the preceding rename is durable.
+///
+/// A failed open or sync is logged and returned, not discarded: the rename
+/// has already landed, so success must not be reported for a write whose
+/// directory entry may not survive a crash. (A `syncfs` fallback was
+/// considered and rejected: it flushes the whole filesystem - including
+/// unrelated writers - to paper over a per-directory failure that callers
+/// such as the session rewrite already retry on their next flush.)
+///
+/// # Errors
+///
+/// Returns the parent-directory open or `sync_all` error.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    // A bare filename has an empty parent; its directory is the cwd.
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => return Ok(()),
+    };
+    let sync_result = fs::File::open(parent).and_then(|dir| dir.sync_all());
+    if let Err(error) = sync_result {
+        tracing::error!(
+            event = "atomic_write_dir_sync_failed",
+            path = %path.display(),
+            parent = %parent.display(),
+            %error,
+            "parent directory sync failed after rename; rename may not be durable"
+        );
+        return Err(error);
     }
     Ok(())
 }
