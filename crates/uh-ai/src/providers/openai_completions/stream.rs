@@ -4,6 +4,7 @@
 //! decoding, and the provider stream function.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -32,7 +33,7 @@ use crate::utils_inner::json_parse::{
 };
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{
-    record_stream_failure, truncate_raw_payload, ProviderError,
+    record_stream_failure, truncate_raw_payload, ProviderError, ConnectionErrorKind, ProviderConnectionError
 };
 
 struct StreamingState {
@@ -569,6 +570,44 @@ pub(crate) fn stream_openai_completions(
     reader
 }
 
+/// Per-chunk idle bound for the streaming body when the caller did not set
+/// `timeout_ms`: the `OpenAI` SDK family's default request timeout (10
+/// minutes). It bounds a stall between chunks, not the whole generation --
+/// a stream that keeps producing chunks is unaffected however long it runs,
+/// while a body that goes silent (dead peer, wedged gateway) fails instead
+/// of parking the turn forever.
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
+
+/// The idle budget for one body read: the caller's `timeout_ms` when set,
+/// otherwise the documented default above.
+fn stream_idle_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS))
+}
+
+/// The retryable connection-timeout failure an expired idle budget produces
+/// (it surfaces as the SDK family's "Request timed out." text).
+fn stream_idle_timeout_error(idle: Duration) -> ProviderError {
+    ProviderError::Connection(ProviderConnectionError {
+        kind: ConnectionErrorKind::Timeout,
+        cause: format!(
+            "stream body idle exceeded the {}ms timeout",
+            idle.as_millis()
+        ),
+    })
+}
+
+/// Read the next streaming chunk, failing with a connection timeout if the
+/// body produces nothing within `idle`.
+async fn next_text_within_idle(
+    response: &mut HttpResponse,
+    idle: Duration,
+) -> Result<Option<String>, ProviderError> {
+    match tokio::time::timeout(idle, response.next_text()).await {
+        Ok(result) => result,
+        Err(_) => Err(stream_idle_timeout_error(idle)),
+    }
+}
+
 // Long by design (a 1:1 port of the upstream provider shape); refactoring is out of scope for the zero-behavior pedantic sweep.
 #[allow(clippy::too_many_lines)]
 async fn run_stream(
@@ -618,6 +657,7 @@ async fn run_stream(
         &compat,
     );
 
+    let idle_timeout = stream_idle_timeout(base_options.timeout_ms);
     let mut response: HttpResponse = send(RequestOptions {
         method: reqwest::Method::POST,
         url,
@@ -660,8 +700,15 @@ async fn run_stream(
         }
         // Cap the error-body read: a misbehaving endpoint must not be able
         // to stream an unbounded body into memory before we surface the
-        // status. Aborts propagate; other read failures keep whatever was
-        // collected and are logged (the body itself is never logged).
+        // status. Bound the read by the same idle budget: on expiry the
+        // connection timeout surfaces instead of the HTTP error below.
+        // Aborts propagate; other read failures keep whatever was collected
+        // and are logged (the body itself is never logged).
+        let mut body = String::new();
+        let mut truncated = false;
+        let read = tokio::time::timeout(
+            idle_timeout,
+            async {
         let mut body = String::new();
         let mut truncated = false;
         loop {
@@ -696,7 +743,18 @@ async fn run_stream(
         if truncated {
             body.push_str("\u{2026}[truncated]");
         }
-        return Err(openai_http_error(
+                Ok::<(), ProviderError>(())
+            },
+        )
+        .await;
+        match read {
+            Err(_) => return Err(stream_idle_timeout_error(idle_timeout)),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(())) => {}
+        }
+        if truncated {
+            body.push_str("\u{2026}[truncated]");
+        }        return Err(openai_http_error(
             response.status,
             &body,
             response.headers.clone(),
@@ -712,15 +770,15 @@ async fn run_stream(
     let mut saw_done = false;
     let mut sse_parse_failures: u64 = 0;
     loop {
-        let chunk = match response.next_text().await {
+        let chunk = match next_text_within_idle(&mut response, idle_timeout).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(error) => {
                 // TS catch: encode the reasoning-details signature, then
                 // settle the partial tool calls before the error event
-                // carries the message (TS PR #2783).
-                settle_state_on_error(&mut state, output);
-                return Err(error);
+                // carries the message (TS PR #2783). An idle-timeout expiry
+                // reaches this same path as a retryable connection timeout.
+                settle_state_on_error(&mut state, output);                return Err(error);
             }
         };
         let events = decoder.push_text(&chunk);
