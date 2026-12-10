@@ -105,6 +105,10 @@ async fn build_headless_engine_with(
         // path; TS #2497 removed the provider-side team-header fallback, so
         // the stored team / `PRIME_TEAM_ID` reach the wire through headers).
         let resolved = registry.get_api_key_and_headers(&model, model.headers.as_ref());
+        // Prebuild the image-route catalog memo so the first `decide()` call
+        // hits the cache instead of doing catalog/auth resolution on the
+        // caller's thread.
+        crate::print_image_route::prebuild_image_route_catalog(&agent_dir);
         Ok::<_, String>((model, resolved))
     })
     .await
