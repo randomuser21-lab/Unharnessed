@@ -527,7 +527,9 @@ fn validate_http_url(value: &str) -> Result<String> {
     // so its serialization is exactly the stored form the daemon reads back:
     // lowercase scheme/host, no default port, resolved dot segments, encoded
     // space.
-    let parsed = url::Url::parse(value).map_err(|_| anyhow!("Invalid MCP URL: {value}"))?;
+    // The raw value is never echoed: it may carry embedded credentials,
+    // and this error lands on stderr and in the harness log.
+    let parsed = url::Url::parse(value).map_err(|_| anyhow!("Invalid MCP URL"))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -582,7 +584,7 @@ mod tests {
             "http://localhost:8080/"
         );
         let err = validate_http_url("notaurl").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: notaurl");
+        assert_eq!(err, "Invalid MCP URL");
         let err = validate_http_url("ftp://example.com")
             .unwrap_err()
             .to_string();
@@ -598,9 +600,9 @@ mod tests {
             "MCP URL must be an http(s) URL without embedded credentials."
         );
         let err = validate_http_url("http://").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: http://");
+        assert_eq!(err, "Invalid MCP URL");
         let err = validate_http_url("https:///").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: https:///");
+        assert_eq!(err, "Invalid MCP URL");
         assert_eq!(validate_http_url("http:///path").unwrap(), "http://path/");
 
         // Failures from the audit: a bad port is rejected, and accepted URLs
@@ -614,7 +616,7 @@ mod tests {
             "http://example.com/MCP"
         );
         let err = validate_http_url("http://h:bad/x").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: http://h:bad/x");
+        assert_eq!(err, "Invalid MCP URL");
     }
 
     #[test]
