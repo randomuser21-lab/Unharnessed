@@ -401,19 +401,23 @@ impl ModelStream for AssistantMessageEventStream {
     fn result(&mut self) -> crate::BoxFut<'_, anyhow::Result<AssistantMessage>> {
         Box::pin(async {
             loop {
+                // Register interest *before* testing result/closed, mirroring
+                // `next_event`: `end()` uses `notify_waiters`, which stores
+                // no permit, so an `end(None)` landing between the closed
+                // test and the wait would be lost and `result()` would hang.
+                let notified = self.shared.notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
                 if let Some(message) = self.shared.result.lock().unwrap().clone() {
                     return Ok(message);
                 }
                 if *self.shared.closed.lock().unwrap() {
                     // Stream ended without a terminal event; unlike TS (which
                     // hangs forever), surface an error.
+                    self.shared.log_dropped_overflow();
                     return Err(anyhow::anyhow!(
                         "Assistant message event stream ended without a terminal done/error event"
                     ));
-                }
-                let notified = self.shared.notify.notified();
-                if let Some(message) = self.shared.result.lock().unwrap().clone() {
-                    return Ok(message);
                 }
                 notified.await;
             }
