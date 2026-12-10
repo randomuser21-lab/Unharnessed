@@ -260,6 +260,12 @@ impl PartialParser<'_> {
             if let Ok(int) = candidate.parse::<i64>() {
                 return Ok(Value::Number(int.into()));
             }
+            // Above `i64::MAX` (but within `u64`), strict serde_json keeps an
+            // exact unsigned integer; try `u64` before the `f64` fallback so
+            // the partial parse does not silently lose precision/type.
+            if let Ok(uint) = candidate.parse::<u64>() {
+                return Ok(Value::Number(uint.into()));
+            }
         }
         Ok(Value::Number(
             serde_json::Number::from_f64(number).ok_or(ParseError::Invalid)?,
@@ -687,6 +693,16 @@ mod tests {
         assert_eq!(parse_partial_json("[12").unwrap(), json!([12]));
         assert_eq!(parse_partial_json("{\"n\": 12.").unwrap(), json!({"n": 12}));
         assert_eq!(parse_partial_json("{\"n\": 1e").unwrap(), json!({"n": 1}));
+        // Integers above i64::MAX keep the exact u64 representation strict
+        // parsing produces, instead of degrading to f64.
+        assert_eq!(
+            parse_partial_json("[9223372036854775808]").unwrap(),
+            serde_json::from_str::<Value>("[9223372036854775808]").unwrap()
+        );
+        assert_eq!(
+            parse_partial_json("[18446744073709551615").unwrap(),
+            json!([u64::MAX])
+        );
     }
 
     #[test]
