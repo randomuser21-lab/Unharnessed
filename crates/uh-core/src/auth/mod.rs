@@ -16,6 +16,6 @@ pub use storage::{
     parse_storage_data, AuthStorageBackend, FileAuthStorageBackend, InMemoryAuthStorageBackend,
 };
 pub use types::{
-    AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData, SERPER_CREDENTIAL_ID,
-    SERPER_CREDENTIAL_NAME,
+    AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData, ProviderId,
+    SERPER_CREDENTIAL_ID, SERPER_CREDENTIAL_NAME,
 };

@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Context, Result};
 
-use super::types::AuthStorageData;
+use super::types::{AuthStorageData, ProviderId};
 
 /// Locked read/modify/write over the auth document. `update` returns
 /// `(result, next)`; `next: Some` writes it back atomically.
@@ -59,7 +59,7 @@ pub trait AuthStorageBackend: Send + Sync {
     ///
     /// Returns an error when the lock cannot be had in time: the refresh
     /// must not go ahead, a peer may be spending the same token.
-    fn hold_refresh(&self, _provider: &str) -> Result<Option<fs::File>> {
+    fn hold_refresh(&self, _provider: &ProviderId) -> Result<Option<fs::File>> {
         Ok(None)
     }
 }
@@ -138,8 +138,8 @@ impl FileAuthStorageBackend {
 const REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// The file a provider's refresh lock is held on, next to the document.
-fn refresh_lock_path(auth_path: &Path, provider: &str) -> PathBuf {
-    let name: String = provider
+fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
+    let name: String = provider.as_str()
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
@@ -321,7 +321,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
     }
 
     /// An OS file lock: a holder that dies releases it with its process.
-    fn hold_refresh(&self, provider: &str) -> Result<Option<fs::File>> {
+    fn hold_refresh(&self, provider: &ProviderId) -> Result<Option<fs::File>> {
         self.ensure_parent_dir()?;
         let path = refresh_lock_path(&self.auth_path, provider);
         let mut options = fs::OpenOptions::new();

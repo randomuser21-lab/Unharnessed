@@ -138,13 +138,17 @@ impl AuthStorage {
 
     /// Runtime API-key override (CLI `--api-key`); not persisted.
     pub fn set_runtime_api_key(&mut self, provider: &str, api_key: String) {
-        self.clear_stale_auth_source(provider, AuthSource::Runtime);
-        self.runtime_overrides.insert(provider.to_string(), api_key);
+        if let Ok(provider_id) = ProviderId::new(provider) {
+            self.clear_stale_auth_source(&provider_id, AuthSource::Runtime);
+            self.runtime_overrides.insert(provider_id, api_key);
+        }
     }
 
     pub fn remove_runtime_api_key(&mut self, provider: &str) {
-        self.clear_stale_auth_source(provider, AuthSource::Runtime);
-        self.runtime_overrides.remove(provider);
+        if let Ok(provider_id) = ProviderId::new(provider) {
+            self.clear_stale_auth_source(&provider_id, AuthSource::Runtime);
+            self.runtime_overrides.remove(&provider_id);
+        }
     }
 
     /// Fallback resolver for keys from custom provider configs (models.json).
