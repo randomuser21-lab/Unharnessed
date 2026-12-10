@@ -7,6 +7,7 @@
 //! extension), keep only the supported image types, and read the payload
 //! as base64.
 
+#[cfg(test)]
 use std::path::Path;
 
 use base64::Engine;
@@ -49,11 +50,22 @@ pub fn detect_supported_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static s
 ///
 /// Returns `Err` when the file cannot be opened, its prefix read, or its
 /// full bytes re-read (an i/o error).
+#[cfg(test)]
 pub fn load_image_from_path(path: &Path) -> std::io::Result<Option<LoadedImage>> {
-    use std::io::Read;
-    // One open: the sniff prefix is read once, and an image's payload is the
-    // rest of the same handle (the non-image path never reads the whole file).
     let mut file = std::fs::File::open(path)?;
+    load_image_from_file(&mut file)
+}
+
+/// Load an image from an already-open handle: the sniff prefix is read
+/// once, and an image's payload is the rest of the same handle (the
+/// non-image path never reads the whole file, and leaves the cursor
+/// wherever the sniff stopped — the caller rewinds for its text read).
+///
+/// # Errors
+///
+/// Returns `Err` when the handle cannot be read.
+pub fn load_image_from_file(file: &mut std::fs::File) -> std::io::Result<Option<LoadedImage>> {
+    use std::io::Read;
     let mut buffer = vec![0u8; SNIFF_BYTES];
     let read = file.read(&mut buffer)?;
     buffer.truncate(read);
