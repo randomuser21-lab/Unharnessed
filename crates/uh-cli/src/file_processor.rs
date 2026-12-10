@@ -21,6 +21,13 @@ use uh_agent::types::ImageContent;
 /// provider's 5MB limit.
 const DEFAULT_MAX_BYTES: usize = 4_500_000;
 
+/// Aggregate budget for one `@file` expansion: the embedded payload summed
+/// across every argument (text bytes, plus base64 image bytes) never
+/// exceeds this, however many files are named. A single file at or below
+/// the budget keeps the exact per-file behavior above; past it, embedding
+/// stops with the same truncation note the per-file cap emits.
+const AGGREGATE_MAX_BYTES: usize = DEFAULT_MAX_BYTES;
+
 /// The expanded first prompt: @file text blocks joined into one string,
 /// plus the image attachments.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -47,6 +54,7 @@ pub fn process_file_arguments(
     auto_resize_images: bool,
 ) -> Result<ProcessedFiles, FileProcessingError> {
     let mut processed = ProcessedFiles::default();
+    let mut embedded_bytes: usize = 0;
     for file_arg in file_args {
         let resolved = uh_core::resolve_read_path(file_arg, &cwd.to_string_lossy());
         let absolute_path = PathBuf::from(&resolved);
@@ -67,6 +75,16 @@ pub fn process_file_arguments(
                 );
                     continue;
                 }
+                if auto_resize_images
+                    && embedded_bytes + image.data.len() > AGGREGATE_MAX_BYTES
+                {
+                    let _ = writeln!(
+                    processed.text,
+                    "<file name=\"{resolved}\">[Image omitted: aggregate @file size limit reached.]</file>"
+                );
+                    continue;
+                }
+                embedded_bytes += image.data.len();
                 processed.images.push(ImageContent {
                     data: image.data,
                     mime_type: image.mime_type,
@@ -79,27 +97,31 @@ pub fn process_file_arguments(
             Ok(None) => {
                 // Bounded read: a multi-GB non-image `@file` must not be
                 // pulled whole into RAM (the old `std::fs::read` OOMed).
-                // Read at most `DEFAULT_MAX_BYTES` and note the truncation,
-                // keeping this expansion O(cap) instead of O(file size).
+                // Read at most the per-file cap and at most what remains of
+                // the aggregate budget, and note the truncation, keeping
+                // this expansion O(cap) instead of O(file size).
+                let read_limit = DEFAULT_MAX_BYTES
+                    .min(AGGREGATE_MAX_BYTES.saturating_sub(embedded_bytes));
                 let file =
                     std::fs::File::open(&absolute_path).map_err(|error| FileProcessingError {
                         message: format!("Error: Could not read file {resolved}: {error}"),
                     })?;
                 let mut bytes = Vec::new();
-                file.take(DEFAULT_MAX_BYTES as u64)
+                file.take(read_limit as u64)
                     .read_to_end(&mut bytes)
                     .map_err(|error| FileProcessingError {
                         message: format!("Error: Could not read file {resolved}: {error}"),
                     })?;
                 let content = String::from_utf8_lossy(&bytes);
+                embedded_bytes += content.len();
                 let _ = writeln!(
                     processed.text,
                     "<file name=\"{resolved}\">\n{content}\n</file>"
                 );
-                if metadata.len() > DEFAULT_MAX_BYTES as u64 {
+                if metadata.len() > read_limit as u64 {
                     let _ = writeln!(
                         processed.text,
-                        "[File truncated: {resolved} exceeds {DEFAULT_MAX_BYTES} bytes; showing the first {DEFAULT_MAX_BYTES} bytes.]"
+                        "[File truncated: {resolved} exceeds {read_limit} bytes; showing the first {read_limit} bytes.]"
                     );
                 }
             }
