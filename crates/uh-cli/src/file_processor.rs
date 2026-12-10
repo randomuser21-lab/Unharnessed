@@ -12,7 +12,7 @@
 //! does this path.
 
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use uh_agent::types::ImageContent;
@@ -43,6 +43,21 @@ pub struct FileProcessingError {
     pub message: String,
 }
 
+/// The `@file` failure line for an underlying I/O error: a missing file
+/// keeps the TS `File not found` wording; every other cause (permission,
+/// a directory, a vanished parent) is named instead of discarded.
+fn file_processing_error(resolved: &str, error: &std::io::Error) -> FileProcessingError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        FileProcessingError {
+            message: format!("Error: File not found: {resolved}"),
+        }
+    } else {
+        FileProcessingError {
+            message: format!("Error: Could not read file {resolved}: {error}"),
+        }
+    }
+}
+
 /// Expand the `@file` arguments (TS `processFileArguments`): every
 /// argument resolves against the cwd (with the TS macOS filename
 /// variants), a missing file fails the run, an empty file is skipped, an
@@ -58,13 +73,18 @@ pub fn process_file_arguments(
     for file_arg in file_args {
         let resolved = uh_core::resolve_read_path(file_arg, &cwd.to_string_lossy());
         let absolute_path = PathBuf::from(&resolved);
-        let metadata = std::fs::metadata(&absolute_path).map_err(|_| FileProcessingError {
-            message: format!("Error: File not found: {resolved}"),
-        })?;
-        if metadata.len() == 0 {
+        // One open serves the stat, the image sniff, and the text read:
+        // the handle's own metadata replaces the path stat + reopen.
+        let mut file = std::fs::File::open(&absolute_path)
+            .map_err(|error| file_processing_error(&resolved, &error))?;
+        let metadata_len = file
+            .metadata()
+            .map_err(|error| file_processing_error(&resolved, &error))?
+            .len();
+        if metadata_len == 0 {
             continue;
         }
-        match crate::image_load::load_image_from_path(&absolute_path) {
+        match crate::image_load::load_image_from_file(&mut file) {
             // An image: attach the payload (the same sniff the paste path
             // uses), with the auto-resize setting gating the size limit.
             Ok(Some(image)) => {
@@ -102,23 +122,21 @@ pub fn process_file_arguments(
                 // this expansion O(cap) instead of O(file size).
                 let read_limit = DEFAULT_MAX_BYTES
                     .min(AGGREGATE_MAX_BYTES.saturating_sub(embedded_bytes));
-                let file =
-                    std::fs::File::open(&absolute_path).map_err(|error| FileProcessingError {
-                        message: format!("Error: Could not read file {resolved}: {error}"),
-                    })?;
+                // The sniff read a prefix of this same handle; rewind it
+                // instead of reopening the path for the text arm.
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|error| file_processing_error(&resolved, &error))?;
                 let mut bytes = Vec::new();
                 file.take(read_limit as u64)
                     .read_to_end(&mut bytes)
-                    .map_err(|error| FileProcessingError {
-                        message: format!("Error: Could not read file {resolved}: {error}"),
-                    })?;
+                    .map_err(|error| file_processing_error(&resolved, &error))?;
                 let content = String::from_utf8_lossy(&bytes);
                 embedded_bytes += content.len();
                 let _ = writeln!(
                     processed.text,
                     "<file name=\"{resolved}\">\n{content}\n</file>"
                 );
-                if metadata.len() > read_limit as u64 {
+                if metadata_len > read_limit as u64 {
                     let _ = writeln!(
                         processed.text,
                         "[File truncated: {resolved} exceeds {read_limit} bytes; showing the first {read_limit} bytes.]"
@@ -126,9 +144,7 @@ pub fn process_file_arguments(
                 }
             }
             Err(error) => {
-                return Err(FileProcessingError {
-                    message: format!("Error: Could not read file {resolved}: {error}"),
-                });
+                return Err(file_processing_error(&resolved, &error));
             }
         }
     }
