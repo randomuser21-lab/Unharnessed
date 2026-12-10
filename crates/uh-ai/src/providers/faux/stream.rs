@@ -168,19 +168,16 @@ pub(super) async fn stream_with_deltas(
         }
     }
 
-    if message.stop_reason == StopReason::Error || message.stop_reason == StopReason::Aborted {
-        writer.push(AssistantMessageEvent::Error {
+    match done_reason(message.stop_reason) {
+        Some(reason) => writer.push(AssistantMessageEvent::Done {
+            reason,
+            message: message.clone(),
+        }),
+        None => writer.push(AssistantMessageEvent::Error {
             reason: error_reason(message.stop_reason),
             error: message.clone(),
-        });
-        writer.end(Some(message.clone()));
-        return;
+        }),
     }
-
-    writer.push(AssistantMessageEvent::Done {
-        reason: done_reason(message.stop_reason),
-        message: message.clone(),
-    });
     writer.end(Some(message.clone()));
 }
 
