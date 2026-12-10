@@ -65,6 +65,85 @@ pub(crate) fn tail_start(s: &str, n: usize) -> usize {
     s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
 }
 
+/// Bounded kernel-stderr diagnostics tail: the last
+/// `MAX_KERNEL_STDERR_CHARS` chars, kept as a chunked ring
+/// (`VecDeque<String>`) instead of one `String` trimmed by drain plus a
+/// reverse `tail_start` scan on every append (R16/R17). Char counts are
+/// accounted once per chunk on insert and once on eviction, so appends
+/// and trims stay amortized O(chunk) and the tail retains a fixed cap no
+/// matter how much the child writes.
+#[derive(Default)]
+struct KernelStderrTail {
+    chunks: VecDeque<String>,
+    chars: usize,
+}
+
+impl KernelStderrTail {
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // One insert larger than the whole tail keeps only its last
+        // `MAX_KERNEL_STDERR_CHARS` chars.
+        let text = if text.chars().count() > MAX_KERNEL_STDERR_CHARS {
+            &text[tail_start(text, MAX_KERNEL_STDERR_CHARS)..]
+        } else {
+            text
+        };
+        self.chars += text.chars().count();
+        self.chunks.push_back(text.to_string());
+        while self.chars > MAX_KERNEL_STDERR_CHARS {
+            let excess = self.chars - MAX_KERNEL_STDERR_CHARS;
+            let front_chars = self.chunks.front().map_or(0, |c| c.chars().count());
+            if front_chars <= excess {
+                self.chunks.pop_front();
+                self.chars -= front_chars;
+            } else if let Some(front) = self.chunks.front_mut() {
+                let start = front
+                    .char_indices()
+                    .nth(excess)
+                    .map_or(front.len(), |(i, _)| i);
+                front.drain(..start);
+                self.chars -= excess;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The last `limit` chars of the tail.
+    fn tail(&self, limit: usize) -> String {
+        if limit == 0 {
+            return String::new();
+        }
+        if limit >= self.chars {
+            return self.contents();
+        }
+        let mut remaining = limit;
+        let mut parts: Vec<&str> = Vec::new();
+        for chunk in self.chunks.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let chunk_chars = chunk.chars().count();
+            if chunk_chars <= remaining {
+                parts.push(chunk);
+                remaining -= chunk_chars;
+            } else {
+                parts.push(&chunk[tail_start(chunk, remaining)..]);
+                remaining = 0;
+            }
+        }
+        parts.reverse();
+        parts.concat()
+    }
+
+    /// The whole retained tail.
+    fn contents(&self) -> String {
+        self.chunks.iter().map(String::as_str).collect()
+    }
+}
+
 /// Sanitization run when a mutex is recovered from poisoning, before the
 /// poison flag is cleared and the guard handed out. Recovering the data is
 /// not the same as recovering the invariants a panicked holder may have
@@ -420,7 +499,7 @@ struct Guarded {
     pending_background_output_truncated: bool,
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
-    kernel_stderr: String,
+    kernel_stderr: KernelStderrTail,
     background_bash_handles: HashMap<String, i32>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
     /// Resolvers for done events outside the active execution (the shutdown reply).
@@ -602,7 +681,7 @@ impl ReplKernelManager {
                 pending_background_output_truncated: false,
                 flushing_snapshot_for_dispose: false,
                 protocol_repair: None,
-                kernel_stderr: String::new(),
+                kernel_stderr: KernelStderrTail::default(),
                 background_bash_handles: HashMap::new(),
                 handled_host_request_ids: (HashSet::new(), VecDeque::new()),
                 pending_done_waiters: HashMap::new(),
@@ -682,6 +761,6 @@ impl ReplKernelManager {
     /// Diagnostics tail (kernel stderr, at most the last 8 KiB).
     #[must_use]
     pub(crate) fn kernel_stderr(&self) -> String {
-        lock(&self.inner.guarded).kernel_stderr.clone()
+        lock(&self.inner.guarded).kernel_stderr.contents()
     }
 }
