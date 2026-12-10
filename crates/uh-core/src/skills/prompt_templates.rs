@@ -102,7 +102,7 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
             continue;
         }
         // ARGUMENTS
-        if content[i..].starts_with("$ARGUMENTS") {
+        if bytes[i..].starts_with(&['$', 'A', 'R', 'G', 'U', 'M', 'E', 'N', 'T', 'S']) {
             out.push_str(&all_args);
             i += "$ARGUMENTS".len();
             continue;
