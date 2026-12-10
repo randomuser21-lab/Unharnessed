@@ -179,6 +179,25 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
 
     let send_future = builder.send();
     let response = match (&signal, request.timeout_ms) {
+        (Some(signal), Some(timeout_ms)) => {
+            // The timeout races cancellation too: a signal that never fires
+            // must not disarm the caller's deadline.
+            tokio::select! {
+                () = signal.cancelled() => return Err(ProviderError::Aborted),
+                timed = tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    send_future,
+                ) => match timed {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(ProviderError::Connection(ProviderConnectionError {
+                            kind: ConnectionErrorKind::Timeout,
+                            cause: format!("request exceeded the {timeout_ms}ms timeout"),
+                        }))
+                    }
+                },
+            }
+        }
         (Some(signal), _) => {
             tokio::select! {
                 () = signal.cancelled() => return Err(ProviderError::Aborted),
