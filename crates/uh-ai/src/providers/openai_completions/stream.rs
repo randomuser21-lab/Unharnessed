@@ -540,11 +540,22 @@ pub(crate) fn stream_openai_completions(
         let result = run_stream(&model, &context, options.as_ref(), &mut output, &writer).await;
         match result {
             Ok(()) => {
-                writer.push(AssistantMessageEvent::Done {
-                    reason: done_reason(output.stop_reason),
-                    message: output,
-                });
-                writer.end(None);
+                if let Some(reason) = done_reason(output.stop_reason) {
+                    writer.push(AssistantMessageEvent::Done {
+                        reason,
+                        message: output,
+                    });
+                    writer.end(None);
+                } else {
+                    // `run_stream` already rejects error/aborted stop
+                    // reasons, but one reaching here must still
+                    // terminate through the error event, never panic.
+                    writer.push(AssistantMessageEvent::Error {
+                        reason: error_reason(output.stop_reason),
+                        error: output.clone(),
+                    });
+                    writer.end(Some(output));
+                }
             }
             Err(error) => {
                 output.stop_reason = if error == ProviderError::Aborted {

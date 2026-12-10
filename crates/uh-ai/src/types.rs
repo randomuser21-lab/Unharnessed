@@ -89,8 +89,64 @@ pub struct StreamOptions {
     pub metadata: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
+/// Header names whose values must never appear in `Debug` output (logs,
+/// panic messages): they carry credentials by convention.
+fn is_sensitive_header_name(name: &str) -> bool {
+    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+/// Whether a metadata key looks like it carries a credential (an api key or
+/// an adjacent secret), so its value is redacted from `Debug` output. Keys
+/// are compared lower-cased with `-`/`_` removed, so `api_key`, `Api-Key`,
+/// and `apikey` all match.
+fn is_api_key_like_metadata_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    normalized.contains("apikey")
+        || normalized.contains("authorization")
+        || normalized.contains("secret")
+        || normalized.contains("password")
+        || normalized.contains("passwd")
+        || normalized.contains("token")
+        || normalized.contains("cookie")
+}
+
 impl std::fmt::Debug for StreamOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `api_key` is already masked below; headers and metadata can carry
+        // the same credentials, so redact their sensitive entries too while
+        // keeping the (non-secret) names and other values visible.
+        let headers = self.headers.as_ref().map(|headers| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    let value = if is_sensitive_header_name(name) {
+                        "<redacted>".to_string()
+                    } else {
+                        value.clone()
+                    };
+                    (name.clone(), value)
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let metadata = self.metadata.as_ref().map(|metadata| {
+            metadata
+                .iter()
+                .map(|(key, value)| {
+                    let value = if is_api_key_like_metadata_key(key) {
+                        serde_json::Value::String("<redacted>".to_string())
+                    } else {
+                        value.clone()
+                    };
+                    (key.clone(), value)
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         f.debug_struct("StreamOptions")
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
@@ -102,9 +158,9 @@ impl std::fmt::Debug for StreamOptions {
             .field("session_id", &self.session_id)
             .field("on_payload", &self.on_payload.is_some())
             .field("on_response", &self.on_response.is_some())
-            .field("headers", &self.headers)
+            .field("headers", &headers)
             .field("timeout_ms", &self.timeout_ms)
-            .field("metadata", &self.metadata)
+            .field("metadata", &metadata)
             .finish()
     }
 }
@@ -135,7 +191,11 @@ impl SimpleStreamOptions {
 /// type definition; here they are an extension trait because `Model` itself
 /// is owned by `uh-types`).
 pub trait ModelExt {
-    /// Parsed compat overrides for this model, when present.
+    /// Parsed compat overrides for this model, when present and parseable.
+    /// A present-but-unparseable compat logs once (see
+    /// `warn_compat_parse_failed_once`) and yields `None`, so callers fall
+    /// back to detected defaults without conflating invalid config with
+    /// absent compat in the logs.
     fn compat_kind(&self) -> Option<CompatKind>;
     /// Value mapped for a thinking level (provider-specific string); the outer
     /// Option is None when the map is absent, the inner when the level is
@@ -145,9 +205,47 @@ pub trait ModelExt {
     fn supports_image_input(&self) -> bool;
 }
 
+/// Log a compat parse failure once per (provider, model, api, error): the
+/// failure is a persistent config problem, so repeating it on every request
+/// (and every `compat_kind` call within one) would only spam the log. The
+/// raw compat is never logged - only the model's identity and the decode
+/// error. The dedup set is keyed by model identity, so it stays catalog-sized.
+fn warn_compat_parse_failed_once(model: &Model, error: &serde_json::Error) {
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+    let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let key = format!(
+        "{}\u{0}{}\u{0}{}\u{0}{error}",
+        model.provider, model.id, model.api
+    );
+    let Ok(mut seen) = logged.lock() else {
+        return;
+    };
+    if !seen.insert(key) {
+        return;
+    }
+    drop(seen);
+    tracing::warn!(
+        event = "model_compat_parse_failed",
+        provider = %model.provider,
+        model = %model.id,
+        api = %model.api,
+        error = %error,
+        "model compat failed to parse; ignoring compat overrides"
+    );
+}
+
 impl ModelExt for Model {
     fn compat_kind(&self) -> Option<CompatKind> {
-        self.compat.as_ref().and_then(|compat| compat.kind().ok())
+        let compat = self.compat.as_ref()?;
+        match compat.kind() {
+            Ok(kind) => Some(kind),
+            Err(error) => {
+                warn_compat_parse_failed_once(self, &error);
+                None
+            }
+        }
     }
 
     fn thinking_level_map_value(&self, level: ModelThinkingLevel) -> Option<Option<&String>> {
@@ -169,17 +267,16 @@ impl ModelExt for Model {
 
 /// Map a [`StopReason`] to the terminal reason of a `done` event.
 ///
-/// # Panics
-///
-/// Panics for `error`/`aborted`, which only terminate streams through `error`
-/// events.
+/// Returns `None` for `error`/`aborted`, which only terminate streams
+/// through `error` events; callers route `None` to the error-event arm
+/// (see [`error_reason`]) instead of panicking on a reachable value.
 #[must_use]
-pub fn done_reason(reason: StopReason) -> DoneStopReason {
+pub fn done_reason(reason: StopReason) -> Option<DoneStopReason> {
     match reason {
-        StopReason::Stop => DoneStopReason::Stop,
-        StopReason::Length => DoneStopReason::Length,
-        StopReason::ToolUse => DoneStopReason::ToolUse,
-        reason => panic!("stop reason {reason:?} cannot terminate a done event"),
+        StopReason::Stop => Some(DoneStopReason::Stop),
+        StopReason::Length => Some(DoneStopReason::Length),
+        StopReason::ToolUse => Some(DoneStopReason::ToolUse),
+        StopReason::Error | StopReason::Aborted => None,
     }
 }
 
