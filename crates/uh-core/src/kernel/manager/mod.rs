@@ -502,6 +502,9 @@ pub(crate) struct Inner {
 struct StderrLog {
     file: std::fs::File,
     budget: u64,
+    /// A write/flush failure was already reported to the diagnostics tail:
+    /// later failures stay silent so a dead log cannot spam it per chunk.
+    write_failed: bool,
 }
 
 impl Inner {
