@@ -83,6 +83,15 @@ fn coerce(schema: &Value, value: &mut Value) {
                     return coerce_children(schema, value);
                 }
             }
+            ("integer", Value::Number(n)) => {
+                // Integral floats (`100.0`, `1e2`) satisfy an integer schema
+                // in the TS reference; normalize to an integer Value so the
+                // tool executes with an integer argument.
+                if let Some(normalized) = integral_number_value(n) {
+                    *value = normalized;
+                    return coerce_children(schema, value);
+                }
+            }
             ("boolean", Value::String(s)) => {
                 let lower = s.trim().to_ascii_lowercase();
                 if lower == "true" {
@@ -147,6 +156,21 @@ fn coerce_children(schema: &Value, value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// The integer `Value` for a finite integral float within the exact
+/// range `number_value` converts losslessly (|n| < 2^53), or `None` when
+/// `n` is not an integral number in that range.
+fn integral_number_value(n: &serde_json::Number) -> Option<Value> {
+    if n.is_i64() || n.is_u64() {
+        return Some(Value::Number(n.clone()));
+    }
+    let f = n.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 {
+        Some(number_value(f))
+    } else {
+        None
     }
 }
 
@@ -300,7 +324,7 @@ fn type_name(value: &Value) -> &'static str {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
+            if n.is_i64() || n.is_u64() || integral_number_value(n).is_some() {
                 "integer"
             } else {
                 "number"
@@ -316,7 +340,11 @@ fn type_matches(ty: &str, value: &Value) -> bool {
     match ty {
         "null" => value.is_null(),
         "boolean" => value.is_boolean(),
-        "integer" => value.is_i64() || value.is_u64(),
+        "integer" => {
+            value.is_i64()
+                || value.is_u64()
+                || matches!(value, Value::Number(n) if integral_number_value(n).is_some())
+        }
         "number" => value.is_number(),
         "string" => value.is_string(),
         "array" => value.is_array(),
