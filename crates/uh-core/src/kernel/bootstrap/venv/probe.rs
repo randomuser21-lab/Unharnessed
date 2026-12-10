@@ -66,11 +66,10 @@ fn every_label_missing(imports: &[(String, String, bool)]) -> Vec<OverrideMissin
 /// and Python-skill import in ONE interpreter. Returns the ready verdict,
 /// the missing labels in input order (default extras first, then skills),
 /// and the failing assertion message when the runtime check rejected it.
-fn batched_override_probe(
-    python: &str,
+fn override_probe_imports(
     python_skills: &[KernelPythonSkill],
-) -> (bool, Vec<OverrideMissingImport>, Option<String>) {
-    let imports: Vec<(String, String, bool)> = DEFAULT_RLM_EXTRA_PACKAGES
+) -> Vec<(String, String, bool)> {
+    DEFAULT_RLM_EXTRA_PACKAGES
         .iter()
         .map(|(_, import, label)| ((*import).to_string(), (*label).to_string(), false))
         .chain(python_skills.iter().map(|skill| {
@@ -80,7 +79,14 @@ fn batched_override_probe(
                 true,
             )
         }))
-        .collect();
+        .collect()
+}
+
+fn batched_override_probe(
+    python: &str,
+    python_skills: &[KernelPythonSkill],
+) -> (bool, Vec<OverrideMissingImport>, Option<String>) {
+    let imports = override_probe_imports(python_skills);
 
     // The imports only run when the runtime check passed — the separate
     // probes short-circuited the same way. The flag decided in the child
@@ -214,6 +220,34 @@ pub(crate) fn has_unharnessed_runtime(
         missing,
         runtime_error,
     }
+}
+
+/// [`has_unharnessed_runtime`] off the async executor: the probe spawns a
+/// cold interpreter (`Command::output`), so running it directly in an
+/// `async fn` stalls every other task for the spawn's duration (R18). A
+/// failed blocking task (panic or shutdown) fails closed exactly like a
+/// probe that could not start the interpreter: not ready, every label
+/// missing.
+pub(crate) async fn has_unharnessed_runtime_async(
+    python: &str,
+    python_skills: &[KernelPythonSkill],
+) -> OverrideProbeResult {
+    let failure_missing = every_label_missing(&override_probe_imports(python_skills));
+    let python = python.to_string();
+    let python_skills = python_skills.to_vec();
+    tokio::task::spawn_blocking(move || has_unharnessed_runtime(&python, &python_skills))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                target: "kernel::bootstrap",
+                "override runtime probe task failed, treating python as not ready: {error}"
+            );
+            OverrideProbeResult {
+                ready: false,
+                missing: failure_missing,
+                runtime_error: None,
+            }
+        })
 }
 
 /// The memoized path's probe: the runtime-ready assertions and the pinned
