@@ -37,11 +37,35 @@ async fn mcp_gating(
     // async runtime (session construction is async). The manager stays
     // alive on the session: it is the source for the `mcp.*` host
     // requests the kernel sends while serving generic MCP servers.
-    tokio::task::spawn_blocking(move || {
+    // The task's handle lives in a `JoinSet` (R20): it is joined below and
+    // the set is shut down before returning, so a panic in the blocking
+    // closure surfaces as this function's error instead of being dropped
+    // with an unawaited handle. The result is needed to build the prompt,
+    // so the join cannot wait for engine shutdown — the handle is tracked
+    // here, where the task is spawned.
+    let mut gating_tasks = tokio::task::JoinSet::new();
+    gating_tasks.spawn_blocking(move || {
         crate::mcp::McpManager::prompt_gating(user_servers, &agent_dir)
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("MCP gating task failed: {error}"))
+    });
+    let joined = gating_tasks.join_next().await;
+    gating_tasks.shutdown().await;
+    let (generic_servers, manager) = joined
+        .ok_or_else(|| anyhow::anyhow!("MCP gating task failed: no result"))?
+        .map_err(|error| {
+            if error.is_panic() {
+                let payload = error.into_panic();
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .map(str::to_owned)
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| String::from("unknown panic payload"));
+                anyhow::anyhow!("MCP gating task panicked: {message}")
+            } else {
+                anyhow::anyhow!("MCP gating task failed: {error}")
+            }
+        })?;
+    Ok((generic_servers, manager))
 }
 
 /// Assemble a session: load resources, build the system prompt, and start the
