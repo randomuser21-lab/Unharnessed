@@ -238,6 +238,10 @@ impl AgentTool for LazyToolStub {
         self.tool.label()
     }
 
+    fn prepare_arguments(&self, args: &serde_json::Value) -> Option<serde_json::Value> {
+        self.tool.prepare_arguments(args)
+    }
+
     fn execution_mode(&self) -> Option<crate::types::ToolExecutionMode> {
         self.tool.execution_mode()
     }
