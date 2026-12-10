@@ -73,11 +73,21 @@ fn settings_path() -> PathBuf {
     get_agent_dir().join("settings.json")
 }
 
-fn read_settings() -> serde_json::Value {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+/// The global settings document for the read paths (list/get): an absent
+/// (or empty) file is an empty document, but a present file that fails to
+/// parse is an error naming the path — never a silent `{}` that a later
+/// write could persist over the user's real settings.
+fn read_settings() -> Result<serde_json::Value> {
+    let path = settings_path();
+    match std::fs::read_to_string(&path) {
+        Ok(content) if content.trim().is_empty() => Ok(serde_json::json!({})),
+        Ok(content) => serde_json::from_str(&content)
+            .map_err(|error| anyhow!("parsing {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(serde_json::json!({}))
+        }
+        Err(error) => Err(anyhow!("reading {}: {error}", path.display())),
+    }
 }
 
 /// Locked read/modify/write of the global settings document. The TS `mcp`
@@ -102,9 +112,20 @@ fn mutate_global_settings<T>(
     let mut outcome: Option<T> = None;
     storage
         .with_lock(uh_core::settings::SettingsScope::Global, &mut |current| {
-            let mut settings = current
-                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
+            // Absent/empty is an empty document; present-but-unparseable
+            // fails the transaction (no write-back derived from it).
+            let mut settings = match &current {
+                None => serde_json::json!({}),
+                Some(content) if content.trim().is_empty() => serde_json::json!({}),
+                Some(content) => match serde_json::from_str::<serde_json::Value>(content) {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        failure =
+                            Some(anyhow!("parsing {}: {error}", settings_path().display()));
+                        return None;
+                    }
+                },
+            };
             match mutate(&mut settings) {
                 Ok((changed, value)) => {
                     let content = if changed {
@@ -169,7 +190,7 @@ fn parse_global_mcp_servers(
 }
 
 fn get_global_mcp_servers() -> Result<BTreeMap<String, McpServerConfig>> {
-    parse_global_mcp_servers(&read_settings())
+    parse_global_mcp_servers(&read_settings()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
