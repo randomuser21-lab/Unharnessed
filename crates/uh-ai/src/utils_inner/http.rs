@@ -137,15 +137,6 @@ impl HttpResponse {
             provider_error_type: None,
         })
     }
-
-    /// Read the entire body as text (for error responses and small payloads).
-    pub async fn read_all_text(&mut self) -> Result<String, ProviderError> {
-        let mut out = String::new();
-        while let Some(chunk) = self.next_text().await? {
-            out.push_str(&chunk);
-        }
-        Ok(out)
-    }
 }
 
 pub struct RequestOptions {
