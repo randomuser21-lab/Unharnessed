@@ -12,21 +12,34 @@ use tokio_util::sync::CancellationToken;
 
 use crate::utils::stream_failure::{
     ConnectionErrorKind, ProviderConnectionError, ProviderError, ProviderHttpError,
+    StreamFailureError, StreamFailureInfo, StreamFailureKind,
 };
 
-static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
 /// The HTTP/1.1 client every provider shares. Pinned with `http1_only()`:
 /// OpenAI-compatible providers speak HTTP/1.1 and must not change transport
 /// when the `http2` reqwest feature is enabled for error classification.
-fn client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .http1_only()
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .build()
-            .expect("reqwest client")
-    })
+///
+/// The build result is stored (not `expect`ed): a TLS/backend init failure
+/// is a provider connection failure the caller can surface and retry, not a
+/// process panic on a path no request has been issued through yet.
+fn client() -> Result<&'static reqwest::Client, ProviderError> {
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .http1_only()
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|cause| {
+            ProviderError::Connection(ProviderConnectionError {
+                kind: ConnectionErrorKind::Connect,
+                cause: format!("reqwest client initialization failed: {cause}"),
+            })
+        })
 }
 
 /// An opened HTTP response: status, headers, and the byte stream.
@@ -35,6 +48,12 @@ pub struct HttpResponse {
     pub headers: std::collections::HashMap<String, String>,
     body: reqwest::Response,
     signal: Option<CancellationToken>,
+    /// `timeout_ms` from the request that opened this response. It bounds
+    /// the send (raced against cancellation in `send`) and, here, each body
+    /// chunk read as an idle deadline: a stream that keeps making progress
+    /// is not cut off when the total elapsed time passes the timeout, but a
+    /// stalled body read surfaces as a timeout instead of hanging forever.
+    timeout_ms: Option<u64>,
     /// Trailing bytes of a multibyte character split across two body reads.
     /// Held until the next chunk completes it (or the stream ends) so a
     /// streamed character is never turned into U+FFFD by a chunk boundary.
@@ -52,15 +71,42 @@ impl HttpResponse {
             return Err(ProviderError::Aborted);
         }
         let signal = self.signal.clone();
-        let chunk = match signal {
-            Some(signal) => {
+        let chunk = match (&signal, self.timeout_ms) {
+            (Some(signal), Some(timeout_ms)) => {
+                let next = self.body.chunk();
+                let timeout =
+                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), next);
+                tokio::select! {
+                    () = signal.cancelled() => return Err(ProviderError::Aborted),
+                    result = timeout => match result {
+                        Ok(result) => result,
+                        Err(_) => return Err(timeout_error(format!(
+                            "response body read exceeded the {timeout_ms}ms timeout"
+                        ))),
+                    },
+                }
+            }
+            (Some(signal), None) => {
                 let next = self.body.chunk();
                 tokio::select! {
                     () = signal.cancelled() => return Err(ProviderError::Aborted),
                     result = next => result,
                 }
             }
-            None => self.body.chunk().await,
+            (None, Some(timeout_ms)) => {
+                let next = self.body.chunk();
+                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), next)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(timeout_error(format!(
+                            "response body read exceeded the {timeout_ms}ms timeout"
+                        )))
+                    }
+                }
+            }
+            (None, None) => self.body.chunk().await,
         };
         match chunk {
             Ok(Some(bytes)) => Ok(Some(self.decode_text_chunk(&bytes))),
@@ -139,6 +185,95 @@ impl HttpResponse {
     }
 }
 
+/// Strip request-URL credentials (and the raw URL itself) from text bound
+/// for an error cause, so a URL carrying `user:pass@` or a query key never
+/// lands in logs/diagnostics.
+fn sanitize_error_text(text: &str, raw_url: &str) -> String {
+    let replaced = if raw_url.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(raw_url, "<request url>")
+    };
+    let mut out = String::with_capacity(replaced.len());
+    let mut rest = &replaced[..];
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let authority_end = after
+            .find(|ch: char| {
+                ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || ch == ')'
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        out.push_str(&rest[..pos + 3]);
+        // Drop any `userinfo@` prefix, keeping only the host authority.
+        if let Some(at) = authority.rfind('@') {
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn timeout_error(cause: String) -> ProviderError {
+    ProviderError::Connection(ProviderConnectionError {
+        kind: ConnectionErrorKind::Timeout,
+        cause,
+    })
+}
+
+/// Classify a request-send failure. Builder errors are local invalid
+/// requests (see below); timeout/connect keep their kinds, and Reset is
+/// reserved for transport failures after the connection was established.
+fn send_error(error: reqwest::Error, raw_url: &str) -> ProviderError {
+    if error.is_builder() {
+        // The request could not even be built (bad URL scheme, invalid
+        // header value, ...): a local invalid-request failure, not a
+        // transport reset. Surface the cause with the request URL
+        // stripped so credentials in it never reach logs/diagnostics.
+        use std::error::Error as _;
+        let mut sources: Vec<String> = Vec::new();
+        let mut source = error.source();
+        while let Some(err) = source {
+            sources.push(err.to_string());
+            source = err.source();
+        }
+        let base = error.without_url().to_string();
+        let joined = if sources.is_empty() {
+            base
+        } else {
+            format!("{base}: {}", sources.join(": "))
+        };
+        let cause = sanitize_error_text(&joined, raw_url);
+        return ProviderError::StreamFailure(StreamFailureError {
+            message: format!("Invalid request: {cause}"),
+            info: StreamFailureInfo {
+                kind: StreamFailureKind::InvalidRequest,
+                provider_error_type: None,
+                status: None,
+                request_id: None,
+                retry_after_ms: None,
+                raw: None,
+            },
+        });
+    }
+    let kind = if error.is_timeout() {
+        ConnectionErrorKind::Timeout
+    } else if error.is_connect() {
+        ConnectionErrorKind::Connect
+    } else {
+        // The peer closed or reset after the connection was established
+        // but before the response arrived.
+        ConnectionErrorKind::Reset
+    };
+    ProviderError::Connection(ProviderConnectionError {
+        kind,
+        cause: error.to_string(),
+    })
+}
+
 pub struct RequestOptions {
     pub method: reqwest::Method,
     pub url: String,
@@ -160,7 +295,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         return Err(ProviderError::Aborted);
     }
 
-    let mut builder = client().request(request.method, &request.url);
+    let mut builder = client()?.request(request.method, &request.url);
     for (name, value) in &request.headers {
         builder = builder.header(name, value);
     }
@@ -169,6 +304,10 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     }
 
     let send_future = builder.send();
+    // Race the send against cancellation and the timeout in every branch:
+    // a configured deadline must not be silently dropped just because the
+    // caller also supplied a cancellation signal (the previous match
+    // ignored `timeout_ms` whenever a signal was present).
     let response = match (&signal, request.timeout_ms) {
         (Some(signal), Some(timeout_ms)) => {
             // The timeout races cancellation too: a signal that never fires
@@ -184,13 +323,11 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
                         return Err(ProviderError::Connection(ProviderConnectionError {
                             kind: ConnectionErrorKind::Timeout,
                             cause: format!("request exceeded the {timeout_ms}ms timeout"),
-                        }))
-                    }
+                        }))                    }
                 },
             }
         }
-        (Some(signal), _) => {
-            tokio::select! {
+        (Some(signal), _) => {            tokio::select! {
                 () = signal.cancelled() => return Err(ProviderError::Aborted),
                 result = send_future => result,
             }
@@ -201,10 +338,9 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
             {
                 Ok(result) => result,
                 Err(_) => {
-                    return Err(ProviderError::Connection(ProviderConnectionError {
-                        kind: ConnectionErrorKind::Timeout,
-                        cause: format!("request exceeded the {timeout_ms}ms timeout"),
-                    }))
+                    return Err(timeout_error(format!(
+                        "request exceeded the {timeout_ms}ms timeout"
+                    )))
                 }
             }
         }
@@ -215,21 +351,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
     // error texts: the openai/anthropic SDK family throws
     // `APIConnectionError` ("Connection error.") / `APIConnectionTimeoutError`
     // ("Request timed out.") for every fetch failure.
-    let response = response.map_err(|error| {
-        let kind = if error.is_timeout() {
-            ConnectionErrorKind::Timeout
-        } else if error.is_connect() {
-            ConnectionErrorKind::Connect
-        } else {
-            // The peer closed or reset after the connection was established
-            // but before the response arrived.
-            ConnectionErrorKind::Reset
-        };
-        ProviderError::Connection(ProviderConnectionError {
-            kind,
-            cause: error.to_string(),
-        })
-    })?;
+    let response = response.map_err(|error| send_error(error, &request.url))?;
 
     let status = response.status().as_u16();
     let mut headers = std::collections::HashMap::new();
@@ -244,6 +366,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         headers,
         body: response,
         signal,
+        timeout_ms: request.timeout_ms,
         utf8_pending: Vec::new(),
     })
 }

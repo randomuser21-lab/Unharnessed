@@ -10,22 +10,94 @@ pub struct ServerSentEvent {
     pub data: String,
 }
 
+/// Per-event cap on accumulated `data:` bytes (joined length, counting one
+/// separator byte per line). `MAX_BUFFER_LEN` bounds only the pending line
+/// buffer, not the `data` lines a never-flushed event accumulates across
+/// many pushes. Past the cap the excess is dropped and the event is flushed
+/// (on its terminating blank line) with a truncation marker line appended.
+const MAX_EVENT_DATA_LEN: usize = 1 << 20; // 1 MiB
+/// Per-event cap on accumulated `data:` lines, bounding the `Vec` itself
+/// (many empty data lines cost almost no joined bytes but one allocation
+/// each).
+const MAX_EVENT_DATA_LINES: usize = 16_384;
+const EVENT_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
+
 #[derive(Debug, Default)]
 struct DecoderState {
     event: Option<String>,
     data: Vec<String>,
+    /// Joined length of `data` so far (each line charged `len + 1` for its
+    /// separator), for the per-event cap in `push_data`.
+    data_len: usize,
+    /// Set once the per-event cap was hit: further `data:` lines for this
+    /// event are dropped and the flushed event carries the marker.
+    truncated: bool,
 }
 
 impl DecoderState {
     fn flush(&mut self) -> Option<ServerSentEvent> {
         if self.event.is_none() && self.data.is_empty() {
+            self.data_len = 0;
+            self.truncated = false;
             return None;
         }
         let event = ServerSentEvent {
             event: self.event.take(),
             data: std::mem::take(&mut self.data).join("\n"),
         };
+        self.data_len = 0;
+        self.truncated = false;
         Some(event)
+    }
+
+    /// Flush the in-progress event with the truncation marker appended
+    /// (unless it already carries one), used when the pending line buffer
+    /// overflows mid-line. `None` when no event is in progress.
+    fn flush_truncated(&mut self) -> Option<ServerSentEvent> {
+        if self.event.is_none() && self.data.is_empty() {
+            self.data_len = 0;
+            self.truncated = false;
+            return None;
+        }
+        if !self.truncated {
+            self.data.push(EVENT_TRUNCATION_MARKER.to_string());
+            self.data_len += EVENT_TRUNCATION_MARKER.len() + 1;
+            self.truncated = true;
+        }
+        self.flush()
+    }
+
+    /// Append one `data:` value, enforcing the per-event caps. The line that
+    /// crosses the cap is kept only up to the remaining budget (on a char
+    /// boundary), followed by the truncation marker; later lines are dropped.
+    fn push_data(&mut self, value: &str) {
+        if self.truncated {
+            return;
+        }
+        // Full lines are accepted only with room left for the marker, so a
+        // later truncation can always append it without exceeding the cap.
+        if self.data_len + value.len() + 1 + EVENT_TRUNCATION_MARKER.len() + 1
+            > MAX_EVENT_DATA_LEN
+            || self.data.len() >= MAX_EVENT_DATA_LINES
+        {
+            let budget = MAX_EVENT_DATA_LEN
+                .saturating_sub(self.data_len)
+                .saturating_sub(EVENT_TRUNCATION_MARKER.len() + 1);
+            let mut end = budget.min(value.len());
+            while end > 0 && !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                self.data.push(value[..end].to_string());
+                self.data_len += end + 1;
+            }
+            self.data.push(EVENT_TRUNCATION_MARKER.to_string());
+            self.data_len += EVENT_TRUNCATION_MARKER.len() + 1;
+            self.truncated = true;
+            return;
+        }
+        self.data_len += value.len() + 1;
+        self.data.push(value.to_string());
     }
 
     fn decode_line(&mut self, line: &str) -> Option<ServerSentEvent> {
@@ -49,7 +121,7 @@ impl DecoderState {
         if field_name == "event" {
             self.event = Some(value.to_string());
         } else if field_name == "data" {
-            self.data.push(value.to_string());
+            self.push_data(value);
         }
         None
     }
@@ -76,6 +148,11 @@ pub struct SseDecoder {
     /// Start of the unterminated line inside `buffer`; everything before it
     /// has already been decoded into `state`.
     start: usize,
+    /// Discarding the remainder of an oversized unterminated line (past
+    /// `MAX_BUFFER_LEN`) through its next line break, so parsing never
+    /// resumes mid-line as if the suffix were a fresh line. While set, the
+    /// buffer is empty at `push_text` boundaries.
+    discarding: bool,
 }
 
 impl SseDecoder {
@@ -102,6 +179,14 @@ impl SseDecoder {
                     continue;
                 }
             };
+            if self.discarding {
+                // Remainder of an oversized line: skip through this break
+                // without decoding it, then resume at the next line.
+                index += break_len;
+                line_start = index;
+                self.discarding = false;
+                continue;
+            }
             if let Some(event) = self.state.decode_line(&self.buffer[line_start..index]) {
                 events.push(event);
             }
@@ -115,17 +200,38 @@ impl SseDecoder {
             self.buffer.drain(..self.start);
             self.start = 0;
         }
-        // Hard cap: if a single unterminated line has grown past the limit,
-        // drop the oldest bytes (rounded down to a char boundary) so the
-        // buffer cannot grow without bound. `start` moves back by the same
-        // amount, saturating at 0, keeping later slicing on char boundaries.
+        // Hard cap: keep the buffer bounded without ever resuming mid-line.
+        // `start` is the start of the unterminated line; bytes before it are
+        // already decoded, so excess within that prefix is safe to drop
+        // (rounded down to a char boundary). Excess past `start` means the
+        // unterminated line itself is oversized: flush the in-progress event
+        // with a truncation marker, drop the pending bytes, and discard
+        // through the line's next break instead of parsing its suffix as a
+        // fresh line.
         if self.buffer.len() > MAX_BUFFER_LEN {
             let mut excess = self.buffer.len() - MAX_BUFFER_LEN;
             while excess > 0 && !self.buffer.is_char_boundary(excess) {
                 excess -= 1;
             }
-            self.buffer.drain(..excess);
-            self.start = self.start.saturating_sub(excess);
+            if excess <= self.start {
+                self.buffer.drain(..excess);
+                self.start = self.start.saturating_sub(excess);
+            } else {
+                if let Some(event) = self.state.flush_truncated() {
+                    events.push(event);
+                }
+                self.buffer.clear();
+                self.start = 0;
+                self.discarding = true;
+                return events;
+            }
+        }
+        if self.discarding {
+            // No line break in this push: the whole pending segment is the
+            // remainder of the oversized line, so drop it (this resets the
+            // discard scan to the next push's bytes).
+            self.buffer.clear();
+            self.start = 0;
         }
         events
     }
@@ -136,8 +242,11 @@ impl SseDecoder {
         let buffer = std::mem::take(&mut self.buffer);
         let start = self.start;
         self.start = 0;
-        // Remaining buffer without a line break is the last line.
-        if start < buffer.len() {
+        let discarding = self.discarding;
+        self.discarding = false;
+        // Remaining buffer without a line break is the last line, unless it
+        // is the discarded remainder of an oversized line.
+        if !discarding && start < buffer.len() {
             if let Some(event) = self.state.decode_line(&buffer[start..]) {
                 events.push(event);
             }
@@ -237,6 +346,64 @@ mod tests {
             }]
         );
     }
+    #[test]
+    fn caps_total_data_per_event_with_truncation_marker() {
+        // One oversized data line: kept only up to the cap, then the marker.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.push_text(&format!(
+            "data: {}\n\n",
+            "x".repeat(MAX_EVENT_DATA_LEN + 16)
+        ));
+        assert_eq!(events.len(), 1);
+        assert!(events[0].data.len() <= MAX_EVENT_DATA_LEN);
+        assert!(events[0].data.ends_with(EVENT_TRUNCATION_MARKER));
+        assert!(events[0].data.starts_with("xxx"));
+
+        // Many lines accumulating past the cap are bounded the same way, and
+        // the next event starts clean.
+        let mut decoder = SseDecoder::new();
+        let line = format!("data: {}\n", "y".repeat(1024));
+        let mut text = line.repeat(MAX_EVENT_DATA_LEN / 1024 + 4);
+        text.push('\n');
+        let events = decoder.push_text(&text);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].data.len() <= MAX_EVENT_DATA_LEN);
+        assert!(events[0].data.ends_with(EVENT_TRUNCATION_MARKER));
+        let events = decoder.push_text("data: ok\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok");
+    }
+
+    #[test]
+    fn oversized_unterminated_line_is_discarded_through_next_break() {
+        // A prior data line is flushed with the truncation marker when the
+        // following unterminated line blows the buffer cap; its remainder
+        // (including a fake suffix line) is never parsed.
+        let mut decoder = SseDecoder::new();
+        assert_eq!(decoder.push_text("data: first\n"), vec![]);
+        let events = decoder.push_text(&"x".repeat(MAX_BUFFER_LEN + 32));
+        assert_eq!(events.len(), 1);
+        assert!(events[0].data.starts_with("first"));
+        assert!(events[0].data.ends_with(EVENT_TRUNCATION_MARKER));
+        assert!(!events[0].data.contains("xxxx"));
+        assert_eq!(decoder.push_text("data: garbage-without-break"), vec![]);
+        let events = decoder.push_text("tail\n\ndata: ok\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok");
+
+        // Oversized line with no event in progress: no spurious event.
+        let mut decoder = SseDecoder::new();
+        let events = decoder.push_text(&format!(
+            "data: {}",
+            "x".repeat(MAX_BUFFER_LEN + 32)
+        ));
+        assert_eq!(events, vec![]);
+        assert_eq!(decoder.push_text("\n\n"), vec![]);
+        let events = decoder.push_text("data: ok\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok");
+    }
+
     #[test]
     fn flushes_trailing_event_at_eof() {
         let mut decoder = SseDecoder::new();

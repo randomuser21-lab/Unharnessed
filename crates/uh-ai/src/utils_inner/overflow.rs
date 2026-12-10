@@ -77,6 +77,11 @@ fn context_tokens(usage: &Usage) -> u64 {
 /// returns `stop_reason` "length" with zero output).
 #[must_use]
 pub fn is_context_overflow(message: &AssistantMessage, context_window: Option<u64>) -> bool {
+    // A zero window means "unknown" (model catalogs leave it unset), exactly
+    // as `output_room` treats it in `stream.rs`; without this the silent and
+    // length-stop arms below fired on any positive usage against a 0 limit.
+    // Error-pattern detection is window-independent and unaffected.
+    let context_window = context_window.filter(|window| *window > 0);
     if message.stop_reason == StopReason::Error {
         if let Some(error_message) = &message.error_message {
             let is_non_overflow = non_overflow_patterns()
@@ -231,6 +236,15 @@ mod tests {
             usage(0, 0, 0),
         );
         assert!(is_context_overflow(&m, None));
+    }
+
+    #[test]
+    fn zero_context_window_is_unknown_not_a_zero_limit() {
+        // Some(0) must behave like None for the usage-based arms.
+        let m = message(StopReason::Stop, None, usage(100_001, 10, 0));
+        assert!(!is_context_overflow(&m, Some(0)));
+        let m = message(StopReason::Length, None, usage(99_500, 0, 0));
+        assert!(!is_context_overflow(&m, Some(0)));
     }
 
     #[test]

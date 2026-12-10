@@ -191,7 +191,17 @@ impl PartialParser<'_> {
         match self.peek() {
             Some('{') => self.parse_object(depth + 1),
             Some('[') => self.parse_array(depth + 1),
-            Some('"') => self.parse_string().map(|(value, _)| Value::String(value)),
+            Some('"') => {
+                let (value, closed) = self.parse_string()?;
+                if !closed {
+                    // Unclosed string is EOF truncation: consume any partial
+                    // escape remainder so the enclosing container closes on
+                    // the recovered prefix instead of resuming mid-escape
+                    // and failing the whole parse as invalid trailing input.
+                    self.pos = self.text.len();
+                }
+                Ok(Value::String(value))
+            }
             Some('t') => self.parse_literal("true", Value::Bool(true)),
             Some('f') => self.parse_literal("false", Value::Bool(false)),
             Some('n') => self.parse_literal("null", Value::Null),
@@ -250,6 +260,12 @@ impl PartialParser<'_> {
             if let Ok(int) = candidate.parse::<i64>() {
                 return Ok(Value::Number(int.into()));
             }
+            // Above `i64::MAX` (but within `u64`), strict serde_json keeps an
+            // exact unsigned integer; try `u64` before the `f64` fallback so
+            // the partial parse does not silently lose precision/type.
+            if let Ok(uint) = candidate.parse::<u64>() {
+                return Ok(Value::Number(uint.into()));
+            }
         }
         Ok(Value::Number(
             serde_json::Number::from_f64(number).ok_or(ParseError::Invalid)?,
@@ -294,7 +310,6 @@ impl PartialParser<'_> {
                                 let lookahead = self.text.as_bytes().get(self.pos) == Some(&b'\\')
                                     && self.text.as_bytes().get(self.pos + 1) == Some(&b'u');
                                 if lookahead {
-                                    let save = self.pos;
                                     self.pos += 2;
                                     let mut low = String::new();
                                     let mut complete = true;
@@ -321,7 +336,12 @@ impl PartialParser<'_> {
                                             }
                                         }
                                     } else {
-                                        self.pos = save;
+                                        // EOF split this escape: the string is
+                                        // truncated, so consume to the end
+                                        // (the `false` closed flag) instead of
+                                        // rewinding to the escape start, where
+                                        // callers would resume mid-escape.
+                                        self.pos = self.text.len();
                                         return Ok((out, false));
                                     }
                                     // Invalid surrogate pair content.
@@ -543,6 +563,30 @@ pub(crate) fn parse_streaming_json(partial_json: Option<&str>) -> Value {
 
 const EAGER_PARSE_LENGTH: usize = 8 * 1024;
 
+/// Upper bound on accumulated tool-call argument text. Legitimate payloads
+/// (e.g. a file write streamed as one tool call) can be multi-MiB, so this
+/// is a runaway bound, not a normal-size limit: past it the accumulator
+/// stops appending and keeps a truncation marker in `text()` so the settle
+/// parse surfaces the failure explicitly instead of growing without bound.
+const MAX_ACCUMULATED_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
+const ARGUMENT_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
+
+/// Truncate `text` to the accumulator cap (on a char boundary, leaving room
+/// for the marker) and append the marker. Returns whether it truncated.
+fn truncate_argument_text(text: &mut String) -> bool {
+    if text.len() <= MAX_ACCUMULATED_ARGUMENT_BYTES {
+        return false;
+    }
+    let budget = MAX_ACCUMULATED_ARGUMENT_BYTES.saturating_sub(ARGUMENT_TRUNCATION_MARKER.len());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(ARGUMENT_TRUNCATION_MARKER);
+    true
+}
+
 /// Streamed tool-call argument JSON with a best-effort parsed preview (port of
 /// the TS `StreamingJsonAccumulator`).
 ///
@@ -557,16 +601,21 @@ pub struct StreamingJsonAccumulator {
     /// (`String::length`); maintained incrementally so `append` stays O(delta).
     len_utf16: usize,
     parsed_length: usize,
+    /// Set once the cap was hit: further deltas are dropped and `text`
+    /// carries [`ARGUMENT_TRUNCATION_MARKER`] at its tail.
+    truncated: bool,
 }
 
 impl StreamingJsonAccumulator {
     pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
+        let mut text = text.into();
+        let truncated = truncate_argument_text(&mut text);
         let len_utf16 = text.chars().map(char::len_utf16).sum();
         Self {
             text,
             len_utf16,
             parsed_length: 0,
+            truncated,
         }
     }
 
@@ -578,6 +627,32 @@ impl StreamingJsonAccumulator {
     /// Appends a delta and returns a fresh partial parse, or `None` while the
     /// refresh is throttled (the caller keeps the previous preview).
     pub fn append(&mut self, delta: &str) -> Option<Value> {
+        if self.truncated {
+            // Cap already hit: drop the delta, keep the marked text (and
+            // the caller's last preview) unchanged.
+            return None;
+        }
+        if self.text.len() + delta.len() > MAX_ACCUMULATED_ARGUMENT_BYTES {
+            let budget = MAX_ACCUMULATED_ARGUMENT_BYTES
+                .saturating_sub(ARGUMENT_TRUNCATION_MARKER.len())
+                .saturating_sub(self.text.len());
+            let mut end = budget.min(delta.len());
+            while end > 0 && !delta.is_char_boundary(end) {
+                end -= 1;
+            }
+            let kept = &delta[..end];
+            self.len_utf16 += kept.chars().map(char::len_utf16).sum::<usize>();
+            self.text.push_str(kept);
+            self.len_utf16 += ARGUMENT_TRUNCATION_MARKER
+                .chars()
+                .map(char::len_utf16)
+                .sum::<usize>();
+            self.text.push_str(ARGUMENT_TRUNCATION_MARKER);
+            self.truncated = true;
+            // One forced parse at the crossing so the preview reflects the
+            // truncation (later appends return `None` above).
+            return Some(self.parse());
+        }
         self.text.push_str(delta);
         self.len_utf16 += delta.chars().map(char::len_utf16).sum::<usize>();
         let length = self.len_utf16;
@@ -645,6 +720,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_partial_string_split_in_low_surrogate_escape() {
+        // EOF splitting the low-surrogate `\u` escape is truncation of the
+        // string, not invalid input: the recovered prefix closes cleanly.
+        assert_eq!(
+            parse_partial_json("{\"a\": \"x\\uD83D\\uDE").unwrap(),
+            json!({"a": "x"})
+        );
+        assert_eq!(
+            parse_partial_json("[\"x\\uD83D\\uDE0").unwrap(),
+            json!(["x"])
+        );
+    }
+
+    #[test]
     fn drops_incomplete_keys_and_literals() {
         assert_eq!(parse_partial_json("{\"a\"").unwrap(), json!({}));
         assert_eq!(parse_partial_json("{\"a\": tru").unwrap(), json!({}));
@@ -659,6 +748,16 @@ mod tests {
         assert_eq!(parse_partial_json("[12").unwrap(), json!([12]));
         assert_eq!(parse_partial_json("{\"n\": 12.").unwrap(), json!({"n": 12}));
         assert_eq!(parse_partial_json("{\"n\": 1e").unwrap(), json!({"n": 1}));
+        // Integers above i64::MAX keep the exact u64 representation strict
+        // parsing produces, instead of degrading to f64.
+        assert_eq!(
+            parse_partial_json("[9223372036854775808]").unwrap(),
+            serde_json::from_str::<Value>("[9223372036854775808]").unwrap()
+        );
+        assert_eq!(
+            parse_partial_json("[18446744073709551615").unwrap(),
+            json!([u64::MAX])
+        );
     }
 
     #[test]
@@ -757,6 +856,23 @@ mod tests {
         assert!(parses < 700);
         assert_eq!(acc.flush(), Some(parse_streaming_json(Some(acc.text()))));
         assert_eq!(acc.flush(), None);
+    }
+
+    #[test]
+    fn accumulator_caps_runaway_argument_text() {
+        // Construction past the cap truncates with a marker and stays capped.
+        let mut acc = StreamingJsonAccumulator::new("x".repeat(MAX_ACCUMULATED_ARGUMENT_BYTES + 16));
+        assert!(acc.text().len() <= MAX_ACCUMULATED_ARGUMENT_BYTES);
+        assert!(acc.text().ends_with(ARGUMENT_TRUNCATION_MARKER));
+        let capped = acc.text().to_string();
+        assert_eq!(acc.append("more"), None);
+        assert_eq!(acc.text(), capped);
+
+        // Crossing the cap via append truncates the same way.
+        let mut acc = StreamingJsonAccumulator::default();
+        acc.append(&"y".repeat(MAX_ACCUMULATED_ARGUMENT_BYTES + 16));
+        assert!(acc.text().len() <= MAX_ACCUMULATED_ARGUMENT_BYTES);
+        assert!(acc.text().ends_with(ARGUMENT_TRUNCATION_MARKER));
     }
 
     // Benchmark, not a CI test: measures the throttled accumulator against
