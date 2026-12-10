@@ -38,7 +38,9 @@ pub type AgentEventSink =
 /// seam) so the provider can move the finished message array straight into
 /// the request instead of converting the whole conversation a second time.
 pub type ConvertToLlmFn = Arc<
-    dyn Fn(Vec<AgentMessage>) -> crate::BoxFut<'static, anyhow::Result<Vec<uh_types::ai::Message>>>
+    dyn Fn(
+            Arc<Vec<AgentMessage>>,
+        ) -> crate::BoxFut<'static, anyhow::Result<Vec<uh_types::ai::Message>>>
         + Send
         + Sync,
 >;
@@ -47,9 +49,9 @@ pub type ConvertToLlmFn = Arc<
 /// `convert_to_llm` (context pruning, external injection).
 pub type TransformContextFn = Arc<
     dyn Fn(
-            Vec<AgentMessage>,
+            Arc<Vec<AgentMessage>>,
             AbortSignal,
-        ) -> crate::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>>
+        ) -> crate::BoxFut<'static, anyhow::Result<Arc<Vec<AgentMessage>>>>
         + Send
         + Sync,
 >;
@@ -157,21 +159,17 @@ impl AgentLoopConfig {
 
     #[must_use]
     pub fn default_convert_to_llm() -> ConvertToLlmFn {
-        Arc::new(|messages: Vec<AgentMessage>| {
+        Arc::new(|messages: Arc<Vec<AgentMessage>>| {
             Box::pin(async move {
                 Ok(messages
-                    .into_iter()
-                    .filter(|m| {
-                        matches!(
-                            m,
-                            AgentMessage::Standard(
-                                Message::User(_) | Message::Assistant(_) | Message::ToolResult(_),
-                            )
-                        )
-                    })
-                    .map(|m| match m {
-                        AgentMessage::Standard(message) => (&message).into(),
-                        AgentMessage::Custom(_) => unreachable!("filtered above"),
+                    .iter()
+                    .filter_map(|m| match m {
+                        AgentMessage::Standard(
+                            message @ (Message::User(_)
+                            | Message::Assistant(_)
+                            | Message::ToolResult(_)),
+                        ) => Some(message.into()),
+                        _ => None,
                     })
                     .collect())
             })
