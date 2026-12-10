@@ -2,11 +2,11 @@
 //! capture, and readiness handshake.
 
 use super::{
-    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, tail_start, Arc,
-    AsyncReadExt, BufReader, ChildHandle, Duration, ExitInfo, HashMap, Inner,
-    KernelShutdownOptions, KernelStartOptions, KernelState, Mutex, Ordering, Signal, StderrLog,
-    Write, KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_CHARS, MAX_KERNEL_STDERR_LOG_BYTES,
-    MAX_PROTOCOL_LINE_BYTES, READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
+    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt,
+    BufReader, ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions,
+    KernelStartOptions, KernelState, Mutex, Ordering, Signal, StderrLog, Write,
+    KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES,
+    READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
 };
 
 // ---------------------------------------------------------------------------
@@ -22,19 +22,12 @@ impl Inner {
 
     /// Child stderr tail for error messages: at most the last 1024 chars.
     fn stderr_tail(&self, limit: usize) -> String {
-        let g = lock(&self.guarded);
-        let start = tail_start(&g.kernel_stderr, limit);
-        g.kernel_stderr[start..].to_owned()
+        lock(&self.guarded).kernel_stderr.tail(limit)
     }
 
     /// Append raw kernel stderr text to the diagnostics tail (last 8 KiB).
     fn append_kernel_stderr_text(&self, text: &str) {
-        let mut g = lock(&self.guarded);
-        g.kernel_stderr.push_str(text);
-        if g.kernel_stderr.len() > MAX_KERNEL_STDERR_CHARS {
-            let start = tail_start(&g.kernel_stderr, MAX_KERNEL_STDERR_CHARS);
-            g.kernel_stderr.drain(..start);
-        }
+        lock(&self.guarded).kernel_stderr.push_str(text);
     }
 
     /// Append one `[kernel]`-prefixed diagnostic line.
