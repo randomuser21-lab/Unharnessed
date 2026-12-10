@@ -17,6 +17,29 @@ use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecution
 // Merged `ipython` batch execution lives in the child module.
 mod batch;
 
+/// Cancels the tool's token if the surrounding future is dropped after the
+/// loop signal aborted.
+///
+/// This replaces a detached relay task: the abort is relayed by polling the
+/// signal alongside the tool future in the caller's own task (see
+/// `execute`), so there is no spawned task whose panic could vanish. The
+/// guard covers the one path polling cannot: if the caller drops this
+/// future (e.g. an abort race in the loop), the tool future drops with it,
+/// but clones of the token the tool handed to its own internal tasks must
+/// still observe the abort.
+struct AbortRelayGuard {
+    abort: crate::tools::tool_definition::AbortSignal,
+    signal: AbortSignal,
+}
+
+impl Drop for AbortRelayGuard {
+    fn drop(&mut self) {
+        if self.signal.is_aborted() {
+            self.abort.cancel();
+        }
+    }
+}
+
 /// A loop-visible tool backed by a uh-core definition.
 pub struct ToolDefinitionBridge {
     definition: ToolDefinition,
@@ -129,31 +152,15 @@ impl AgentTool for ToolDefinitionBridge {
         let model = self.model.clone();
         Box::pin(async move {
             let abort = crate::tools::tool_definition::AbortSignal::new();
-            // Ends the relay below when the call settles or is dropped: a
-            // completed call must leave no task parked on the run's signal.
-            let settled = tokio_util::sync::CancellationToken::new();
-            let _settled_guard = settled.clone().drop_guard();
-            {
-                // Wire the loop's signal into the tool's cancellation token.
-                let abort = abort.clone();
-                let signal = signal.clone();
-                tokio::spawn(async move {
-                    // Park on the signal's watch channel: an abort fires the
-                    // cancellation token immediately. When the call is dropped
-                    // by an abort, `settled` and `signal.aborted()` can both be
-                    // ready at once — check the abort first and re-check it in
-                    // the settled arm so the token is never left uncancelled.
-                    tokio::select! {
-                        biased;
-                        () = signal.aborted() => abort.cancel(),
-                        () = settled.cancelled() => {
-                            if signal.is_aborted() {
-                                abort.cancel();
-                            }
-                        }
-                    }
-                });
-            }
+            // No detached relay task (its dropped `JoinHandle` hid panics
+            // and left the task unawaited): the loop signal is polled
+            // alongside the tool future below in this task, cancelling
+            // `abort` when it fires. This guard only covers the drop path
+            // (see `AbortRelayGuard`).
+            let _abort_guard = AbortRelayGuard {
+                abort: abort.clone(),
+                signal: signal.clone(),
+            };
             // Streamed tool updates become `tool_execution_update` events:
             // the same in-flight previews TS forwards to attached clients
             // (streaming cell/bash output, and the kernel-boot stage notes
@@ -180,8 +187,31 @@ impl AgentTool for ToolDefinitionBridge {
                 request_seq,
                 model = %model,
             );
-            let executed: anyhow::Result<ToolExecutionResult> =
-                execute_fn(&tool_call_id, params, Some(abort), tool_on_update).await;
+            let executed: anyhow::Result<ToolExecutionResult> = {
+                let mut execute_fut =
+                    execute_fn(&tool_call_id, params, Some(abort.clone()), tool_on_update);
+                // Relay in-task: on abort, cancel the tool token but keep
+                // polling the tool future to completion instead of dropping
+                // it, so the tool unwinds via its token as it did when a
+                // spawned relay cancelled it. `biased` checks the signal
+                // first on every poll, so when the signal and the tool are
+                // ready at once the token is cancelled before the result is
+                // taken — never left uncancelled. `signal.aborted()` is
+                // cancel-safe (it re-checks the watch value on each call),
+                // and `relay_pending` disables the branch after it fires
+                // so an already-aborted signal cannot spin the loop.
+                let mut relay_pending = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = signal.aborted(), if relay_pending => {
+                            abort.cancel();
+                            relay_pending = false;
+                        }
+                        result = &mut execute_fut => break result,
+                    }
+                }
+            };
             let duration_ms = started.elapsed().as_millis() as u64;
             match executed {
                 Ok(result) => {
