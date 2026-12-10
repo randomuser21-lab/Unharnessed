@@ -255,7 +255,7 @@ impl McpLoginUi for PanelMcpLoginUi {
         let message = format!("{message} (e.g. {placeholder})");
         Box::pin(async move {
             panel
-                .paste_prompt(&message, PastePromptTone::Text, PasteStyle::Visible)
+                .paste_prompt(&message, PastePromptTone::Text, PasteStyle::Masked)
                 .await
                 .filter(|line| !line.is_empty())
                 .ok_or_else(|| anyhow!("Login cancelled"))
@@ -271,7 +271,7 @@ impl McpLoginUi for PanelMcpLoginUi {
                 .paste_prompt(
                     "Paste the redirect URL below, or complete login in the browser:",
                     PastePromptTone::Muted,
-                    PasteStyle::Visible,
+                    PasteStyle::Masked,
                 )
                 .await
         }))
