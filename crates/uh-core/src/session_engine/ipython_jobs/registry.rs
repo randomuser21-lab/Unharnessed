@@ -119,24 +119,33 @@ impl IpythonJobRegistry {
     }
 
     pub fn set_on_settled(&self, callback: Arc<dyn Fn() + Send + Sync>) {
-        *self.on_settled.lock().expect("registry callback lock") = Some(callback);
+        *self
+            .on_settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callback);
     }
 
     /// Called when a barrier consumes a handle so the wakes layer can withdraw
     /// its notice and avoid delivering the same result twice.
     pub fn set_on_consume(&self, callback: Arc<dyn Fn(&str) + Send + Sync>) {
-        *self.on_consume.lock().expect("registry callback lock") = Some(callback);
+        *self
+            .on_consume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callback);
     }
 
     pub fn set_on_change(&self, callback: Arc<dyn Fn() + Send + Sync>) {
-        *self.on_change.lock().expect("registry callback lock") = Some(callback);
+        *self
+            .on_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callback);
     }
 
     fn notify_change(&self) {
         if let Some(callback) = self
             .on_change
             .lock()
-            .expect("registry callback lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
         {
             callback();
@@ -219,7 +228,7 @@ impl IpythonJobRegistry {
             });
             self.on_settled
                 .lock()
-                .expect("registry callback lock")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
         // The just-finished job's notice is still queued, so `reap_finished_outputs`
@@ -624,7 +633,7 @@ impl IpythonJobRegistry {
         if let Some(callback) = self
             .on_consume
             .lock()
-            .expect("registry callback lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
         {
             for handle in handles {
