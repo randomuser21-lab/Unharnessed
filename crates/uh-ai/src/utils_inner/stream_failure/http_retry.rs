@@ -12,6 +12,30 @@ pub(super) fn header_value<S: std::hash::BuildHasher>(
         .map(|(_, value)| value.clone())
 }
 
+/// Node caps timers at 2^31-1 ms; longer delays overflow setTimeout and
+/// fire after ~1ms. Clamp peer-supplied Retry-After waits at the same bound
+/// (mirrors `MAX_TIMER_DELAY_MS` in uh-core) instead of letting a huge
+/// finite value saturate the float-to-u64 cast to `u64::MAX`.
+const MAX_RETRY_AFTER_MS: u64 = 2_147_483_647;
+
+/// Convert a finite, non-negative millisecond value to a wait, clamped to
+/// [`MAX_RETRY_AFTER_MS`]. Non-finite values (including a seconds product
+/// that overflowed to infinity) and negative values are rejected, so no
+/// cast below can saturate.
+fn clamped_retry_after_ms(ms: f64) -> Option<u64> {
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    // `ms` is finite and >= 0 and the clamp keeps it in u64 range; the cast
+    // only truncates any fractional millisecond, as before.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    Some(ms.min(MAX_RETRY_AFTER_MS as f64) as u64)
+}
+
 /// Parse Retry-After / Retry-After-Ms headers into a millisecond wait.
 #[must_use]
 pub fn parse_retry_after_ms<S: std::hash::BuildHasher>(
@@ -20,18 +44,18 @@ pub fn parse_retry_after_ms<S: std::hash::BuildHasher>(
     if let Some(value) = header_value(headers, "retry-after-ms") {
         if let Ok(ms) = value.parse::<f64>() {
             // The wire's retry-after-ms is a lenient header value (finite, non-negative); u64 ms is the wait's unit.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            if ms.is_finite() && ms >= 0.0 {
-                return Some(ms as u64);
+            if let Some(ms) = clamped_retry_after_ms(ms) {
+                return Some(ms);
             }
         }
     }
     let raw = header_value(headers, "retry-after")?;
     if let Ok(seconds) = raw.parse::<f64>() {
         // The wire's retry-after is a lenient second count (finite, non-negative); u64 ms is the wait's unit.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Some((seconds * 1000.0) as u64);
+        // The product is computed in f64 first: a non-finite product
+        // (overflow to infinity) is rejected by the clamp helper.
+        if let Some(ms) = clamped_retry_after_ms(seconds * 1000.0) {
+            return Some(ms);
         }
     }
     // HTTP-date form: compute the delta against now.
