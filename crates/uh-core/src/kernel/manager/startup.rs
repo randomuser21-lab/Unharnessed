@@ -155,6 +155,13 @@ impl Inner {
                     // Never touch a newer start's state.
                     return Err(error);
                 }
+                tracing::error!(
+                    event = "kernel_start_failed",
+                    session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                    pid = -1,
+                    attempt = self.current_generation(),
+                    error = %error
+                );
                 live_kernels::remove(self);
                 let mut g = lock(&self.guarded);
                 if g.state != KernelState::Shutdown {
@@ -224,6 +231,13 @@ impl Inner {
                 // startup retry re-probes (and rebuilds when the probe fails).
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
                 self.append_diagnostic(&format!("spawn error: {error}"));
+                tracing::error!(
+                    event = "kernel_start_failed",
+                    session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                    pid = -1,
+                    attempt = generation,
+                    error = %error
+                );
                 {
                     let mut g = lock(&self.guarded);
                     g.state = KernelState::Shutdown;
@@ -270,6 +284,13 @@ impl Inner {
                 // The child died or never reached ready, so the memoized
                 // runtime-ready result is stale: drop it and let a startup
                 // retry re-probe (and rebuild the venv when the probe fails).
+                tracing::error!(
+                    event = "kernel_start_failed",
+                    session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                    pid,
+                    attempt = generation,
+                    error = %error
+                );
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
                 let can_retry_startup = lock(&self.guarded).state != KernelState::Shutdown;
                 // Only the call that performed the cleanup may resurrect to
@@ -293,10 +314,18 @@ impl Inner {
             // A stale runtime passed a memoized probe's key but speaks the
             // wrong protocol: the memo is stale, so a retry re-probes.
             crate::kernel::bootstrap::invalidate_runtime_probe_cache();
-            return Err(anyhow!(
+            let message = format!(
                 "Kernel runtime speaks protocol {protocol}, expected {REPL_PROTOCOL_VERSION}. \
                  Update unharnessed-runtime in the kernel Python (UNHARNESSED_KERNEL_PYTHON) to match this unharnessed."
-            ));
+            );
+            tracing::error!(
+                event = "kernel_start_failed",
+                session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                pid,
+                attempt = generation,
+                error = %message
+            );
+            return Err(anyhow!("{message}"));
         }
         {
             let mut g = lock(&self.guarded);
