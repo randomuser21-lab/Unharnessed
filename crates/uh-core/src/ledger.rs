@@ -26,6 +26,13 @@ pub const LEDGER_STATE_CUSTOM_TYPE: &str = "thread_ledger_state";
 pub const MAX_LEDGER_ENTRIES: usize = 24;
 /// Bound on each entry's text (characters, not bytes).
 pub const MAX_LEDGER_TEXT_CHARS: usize = 300;
+/// Bound on `next_id` so the session-lifetime id counter cannot grow
+/// unboundedly. The ledger itself is capped at [`MAX_LEDGER_ENTRIES`] live
+/// entries, but `next_id` increments on every `add` and is never reset. A
+/// session that churns through millions of entries would otherwise exhaust
+/// `u64` or produce excessively large ids in the persisted state. This cap
+/// is far above any realistic workload while still providing a hard bound.
+pub const MAX_LEDGER_NEXT_ID: u64 = 1_000_000;
 /// The notice's `customType` when a resumed session revives its ledger.
 pub const LEDGER_RESTORED_CUSTOM_TYPE: &str = "task_ledger_restored";
 /// The header of the verbatim block spliced into summaries and notices.
@@ -162,6 +169,9 @@ pub fn normalize_ledger_state(mut state: LedgerState) -> LedgerState {
     if state.entries.len() > MAX_LEDGER_ENTRIES {
         state.entries.truncate(MAX_LEDGER_ENTRIES);
     }
+    if state.next_id > MAX_LEDGER_NEXT_ID {
+        state.next_id = MAX_LEDGER_NEXT_ID;
+    }
     state
 }
 
@@ -227,6 +237,9 @@ impl LedgerDriver {
         let text = validate_ledger_text(text)?;
         if self.state.entries.len() >= MAX_LEDGER_ENTRIES {
             anyhow::bail!("ledger is full (at most {MAX_LEDGER_ENTRIES} entries)");
+        }
+        if self.state.next_id >= MAX_LEDGER_NEXT_ID {
+            anyhow::bail!("ledger next_id cap reached (at most {MAX_LEDGER_NEXT_ID} entries over session lifetime)");
         }
         let entry = LedgerEntry {
             id: self.state.next_id,
