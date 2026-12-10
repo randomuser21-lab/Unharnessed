@@ -99,14 +99,24 @@ async fn stream_assistant_response_inner(
 ) -> anyhow::Result<AssistantMessage> {
     crate::abort::throw_if_aborted_signal(signal)?;
 
-    let mut messages: Vec<AgentMessage> = context.messages.as_ref().clone();
-    if let Some(transform) = config.transform_context.as_ref() {
-        messages = race_with_abort(
-            transform(messages, signal.cloned().unwrap_or_default()),
-            signal,
-        )
-        .await?;
-    }
+    // Borrow the shared history as-is when no transform is installed: the
+    // hook types take `Arc<Vec<..>>`, so the common path bumps one refcount
+    // instead of deep-cloning every message on every response. A transform
+    // receives the same shared vec and returns the (possibly new) vec to
+    // convert; cloning, when it happens, is the transform's own choice.
+    let messages: Arc<Vec<AgentMessage>> = match config.transform_context.as_ref() {
+        Some(transform) => {
+            race_with_abort(
+                transform(
+                    Arc::clone(&context.messages),
+                    signal.cloned().unwrap_or_default(),
+                ),
+                signal,
+            )
+            .await?
+        }
+        None => Arc::clone(&context.messages),
+    };
 
     let llm_messages = race_with_abort((config.convert_to_llm)(messages), signal).await?;
 

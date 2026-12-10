@@ -200,11 +200,11 @@ pub(super) async fn run_timed_request(
     // fixture emits the single user message the context carries.
     let convert = instrument_convert_to_llm(
         Arc::clone(&wiring),
-        Arc::new(|_messages: Vec<AgentMessage>| {
+        Arc::new(|_messages: Arc<Vec<AgentMessage>>| {
             Box::pin(async move { Ok(vec![ai_user("hello")]) })
         }),
     );
-    let input = vec![AgentMessage::user("hello")];
+    let input = Arc::new(vec![AgentMessage::user("hello")]);
     let llm_messages =
         convert(transform(input, uh_agent::abort::AbortSignal::default()).await?).await?;
     let options = StreamRequestOptions {
