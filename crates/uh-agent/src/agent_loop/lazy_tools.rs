@@ -36,6 +36,10 @@ pub const DESCRIPTION_PREVIEW_CHARS: usize = 200;
 /// Default cap on how many tools one `search_tools` call returns.
 pub const DEFAULT_SEARCH_LIMIT: usize = 8;
 
+/// Hard cap on how many tools one `search_tools` call returns, regardless of
+/// the model-supplied `limit`: one call can never load every registered schema.
+pub const MAX_SEARCH_LIMIT: usize = 16;
+
 /// One tool's full definition as the registry stores it: everything the model
 /// would otherwise see eagerly, plus the live tool the stub delegates to.
 pub struct LoadedTool {
@@ -315,7 +319,8 @@ impl AgentTool for SearchToolsTool {
                 .and_then(serde_json::Value::as_u64)
                 .map_or(DEFAULT_SEARCH_LIMIT, |n| {
                     usize::try_from(n).unwrap_or(DEFAULT_SEARCH_LIMIT)
-                });
+                })
+                .min(MAX_SEARCH_LIMIT);
 
             // Search through a throwaway registry view sharing the same loaded
             // set, so the matched tools are marked loaded for the live stubs.
@@ -360,7 +365,11 @@ fn search_parameters() -> serde_json::Value {
             },
             "limit": {
                 "type": "integer",
-                "description": "Max matches to return (default 8)."
+                "description": format!(
+                    "Max matches to return (default {DEFAULT_SEARCH_LIMIT}, maximum {MAX_SEARCH_LIMIT})."
+                ),
+                "minimum": 0,
+                "maximum": MAX_SEARCH_LIMIT
             }
         }
     })
