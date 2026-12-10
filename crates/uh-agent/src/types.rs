@@ -224,11 +224,80 @@ impl Default for UserContent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+/// One block of a multi-part user message.
+///
+/// Blocks that are not a well-formed `text`/`image` block are preserved
+/// verbatim as [`UserPart::Raw`] (mirroring the wire-side
+/// `uh_types::ai::UserContentBlock::Raw` catch-all) instead of failing the
+/// whole message decode or being dropped at the wire boundary. Serialized
+/// verbatim for `Raw`; the modeled variants use the derived tagged form.
+#[derive(Debug, Clone, PartialEq)]
 pub enum UserPart {
     Text(TextContent),
     Image(ImageContent),
+    /// Un-modeled block, preserved verbatim.
+    Raw(serde_json::Value),
+}
+
+/// Serialize a modeled block as its flat wire object: the `type` tag first,
+/// then the content fields (the order the derived tagged form produces).
+fn serialize_tagged_block<T: Serialize, S: serde::Serializer>(
+    tag: &str,
+    content: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = serde_json::to_value(content)
+        .map_err(|e| <S::Error as serde::ser::Error>::custom(e.to_string()))?;
+    let serde_json::Value::Object(entries) = value else {
+        return Err(<S::Error as serde::ser::Error>::custom(
+            "content block must serialize to an object",
+        ));
+    };
+    let mut map = serde_json::Map::with_capacity(entries.len() + 1);
+    map.insert("type".to_string(), serde_json::Value::String(tag.to_string()));
+    map.extend(entries);
+    serde_json::Value::Object(map).serialize(serializer)
+}
+
+/// Decode a modeled block's content from its raw object without its `type`
+/// tag (filtered out, as the derived tagged form consumed it).
+fn decode_block_content<T: serde::de::DeserializeOwned>(
+    raw: &serde_json::Map<String, serde_json::Value>,
+) -> Result<T, serde_json::Error> {
+    T::deserialize(serde::de::value::MapDeserializer::new(
+        raw.iter()
+            .filter(|(key, _)| key.as_str() != "type")
+            .map(|(key, value)| (key.as_str(), value)),
+    ))
+}
+
+impl Serialize for UserPart {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => serialize_tagged_block("text", text, serializer),
+            Self::Image(image) => serialize_tagged_block("image", image, serializer),
+            Self::Raw(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UserPart {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let tag = value.get("type").and_then(serde_json::Value::as_str);
+        let decoded = match tag {
+            Some("text") => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<TextContent>(raw).ok())
+                .map(Self::Text),
+            Some("image") => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<ImageContent>(raw).ok())
+                .map(Self::Image),
+            _ => None,
+        };
+        Ok(decoded.unwrap_or(Self::Raw(value)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,12 +373,43 @@ pub struct ToolResultMessage {
     pub timestamp: i64,
 }
 
-/// Content blocks allowed in a tool result (text or image).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+/// Content blocks allowed in a tool result (text or image), plus preserved
+/// un-modeled blocks. See [`UserPart`] for the verbatim `Raw` contract.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ToolResultContent {
     Text(TextContent),
     Image(ImageContent),
+    /// Un-modeled block, preserved verbatim.
+    Raw(serde_json::Value),
+}
+
+impl Serialize for ToolResultContent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => serialize_tagged_block("text", text, serializer),
+            Self::Image(image) => serialize_tagged_block("image", image, serializer),
+            Self::Raw(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolResultContent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let tag = value.get("type").and_then(serde_json::Value::as_str);
+        let decoded = match tag {
+            Some("text") => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<TextContent>(raw).ok())
+                .map(Self::Text),
+            Some("image") => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<ImageContent>(raw).ok())
+                .map(Self::Image),
+            _ => None,
+        };
+        Ok(decoded.unwrap_or(Self::Raw(value)))
+    }
 }
 
 impl ToolResultContent {
