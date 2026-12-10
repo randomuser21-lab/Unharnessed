@@ -302,6 +302,7 @@ pub(crate) fn stream_simple_openai_completions(
 ) -> AssistantMessageEventStream {
     let api_key = options
         .and_then(|options| options.base.api_key.clone())
+        .filter(|key| !key.is_empty())
         .or_else(|| get_env_api_key(&model.provider));
     let Some(api_key) = api_key else {
         let (writer, reader) = create_assistant_message_event_stream();
