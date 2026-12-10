@@ -70,6 +70,18 @@ async fn prepare_tool_call_inner(
         },
         None => tool_call.clone(),
     };
+    // tool-call arguments cross to the wire only as a JSON object; a
+    // non-object value rejected here becomes an immediate error tool result
+    // via the `prepare_tool_call` catch-all instead of silently reaching
+    // the tool (or the wire conversion) as `{}`.
+    if !prepared_tool_call.arguments.is_object() {
+        return Err(anyhow::Error::new(
+            crate::ai_convert::ConversionError::NonObjectToolArguments {
+                tool_name: tool_call.name.clone(),
+                arguments: prepared_tool_call.arguments.clone(),
+            },
+        ));
+    }
     let validated_args = crate::validation::validate_tool_arguments(
         tool_call.name.as_str(),
         tool.parameters(),
@@ -217,6 +229,10 @@ pub(crate) async fn execute_prepared_tool_call(
     // stop the emitter, not detach it (which could emit after tool_end).
     let emitter_abort = emit_updates.abort_handle();
 
+    // Overflow drops from the bounded update channel (current-thread
+    // runtimes only), aggregated and logged once after the call settles.
+    let dropped_updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dropped_updates_for_callback = Arc::clone(&dropped_updates);
     let on_update: AgentToolUpdateCallback = {
         let accepting_updates = Arc::clone(&accepting_updates);
         Arc::new(move |partial_result: AgentToolResult| {
@@ -225,7 +241,12 @@ pub(crate) async fn execute_prepared_tool_call(
             {
                 return;
             }
-            crate::bounded::block_send(&update_tx_for_callback, partial_result);
+            if crate::bounded::block_send(&update_tx_for_callback, partial_result)
+                == crate::bounded::BlockSendOutcome::DroppedOverflow
+            {
+                dropped_updates_for_callback
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         })
     };
 
@@ -282,6 +303,15 @@ pub(crate) async fn execute_prepared_tool_call(
 
     accepting_updates.store(false, std::sync::atomic::Ordering::SeqCst);
     drop(update_tx);
+    let dropped_updates = dropped_updates.load(std::sync::atomic::Ordering::SeqCst);
+    if dropped_updates > 0 {
+        tracing::warn!(
+            event = "tool_update_overflow_dropped",
+            tool = %prepared.tool.name(),
+            dropped_updates,
+            "tool execution updates dropped on current-thread runtime overflow"
+        );
+    }
     if !panicked {
         let _ = stop_tx.send(());
     }
