@@ -69,9 +69,9 @@ impl Inner {
         let inner = Arc::clone(self);
         let request_id = request_id.to_string();
         // Hold the guard from the dedup check through registration. A teardown
-        // taking `host_inflight` between the spawn and the push would drain a
-        // list without this task, run its handler past shutdown, and race its
-        // reply against the pipe teardown.
+        // taking `host_inflight` between the spawn and the set insertion would
+        // drain a set without this task, run its handler past shutdown, and
+        // race its reply against the pipe teardown.
         let mut g = lock(&self.guarded);
         {
             let (seen, order) = &mut g.handled_host_request_ids;
@@ -98,7 +98,10 @@ impl Inner {
             .as_ref()
             .map(|e| Arc::clone(&e.code))
             .or_else(|| g.last_cell_code.as_ref().map(Arc::clone));
-        let task = tokio::spawn(async move {
+        // Reap completed tasks first so the set stays bounded by the number
+        // of requests actually in flight, not by completed history (R21).
+        while g.host_inflight.try_join_next().is_some() {}
+        g.host_inflight.spawn(async move {
             let result = inner.handle_host_request(data, cell_source).await;
             let reply = match &result {
                 Ok(value) => ReplyData::Ok(value),
@@ -133,9 +136,6 @@ impl Inner {
                 ));
             }
         });
-        // Completed task handles are dropped so the inflight set stays bounded.
-        g.host_inflight.retain(|handle| !handle.is_finished());
-        g.host_inflight.push(task);
     }
 
     async fn handle_host_request(
@@ -184,14 +184,12 @@ impl Inner {
     /// Wait (bounded) for the in-flight host request tasks to settle.
     pub(crate) async fn wait_for_host_requests_to_settle(
         &self,
-        tasks: Vec<tokio::task::JoinHandle<()>>,
+        mut tasks: tokio::task::JoinSet<()>,
         timeout_ms: u64,
     ) {
-        let all = async {
-            for task in tasks {
-                let _ = task.await;
-            }
-        };
+        // On timeout the future (and the set) is dropped, aborting any
+        // remaining handler instead of detaching it past teardown.
+        let all = async { while tasks.join_next().await.is_some() {} };
         if tokio::time::timeout(Duration::from_millis(timeout_ms), all)
             .await
             .is_err()
