@@ -35,23 +35,44 @@ pub(crate) const CHANNEL_CAPACITY: usize = 1024;
 ///   value is dropped: the buffered items are kept and the seam stays live.
 /// * **no runtime** — `blocking_send` waits for capacity from a plain thread.
 ///
-/// A closed channel drops the value and returns without waiting, which every
-/// caller already ignores.
-pub(crate) fn block_send<T>(tx: &mpsc::Sender<T>, value: T) {
+/// A closed channel drops the value and returns without waiting.
+///
+/// Returns the delivery outcome so callers can count the current-thread
+/// overflow drops (the only lossy path) instead of losing them silently;
+/// each call site aggregates and logs them once per call/turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockSendOutcome {
+    /// The value was queued (possibly after waiting for capacity).
+    Delivered,
+    /// The channel was full on a current-thread runtime; the value was
+    /// dropped to stay non-blocking (see the module docs).
+    DroppedOverflow,
+    /// The channel is closed; the value was dropped without waiting.
+    Closed,
+}
+
+pub(crate) fn block_send<T>(tx: &mpsc::Sender<T>, value: T) -> BlockSendOutcome {
     match tx.try_send(value) {
-        Ok(()) | Err(TrySendError::Closed(_)) => {}
+        Ok(()) => BlockSendOutcome::Delivered,
+        Err(TrySendError::Closed(_)) => BlockSendOutcome::Closed,
         Err(TrySendError::Full(value)) => match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| {
-                    let _ = handle.block_on(tx.send(value));
-                });
+                let send_result = tokio::task::block_in_place(|| handle.block_on(tx.send(value)));
+                match send_result {
+                    Ok(()) => BlockSendOutcome::Delivered,
+                    Err(_) => BlockSendOutcome::Closed,
+                }
             }
             // current-thread runtime: never block or `block_in_place` (both panic
             // or deadlock); drop the overflow value to stay non-blocking.
-            Ok(_) => drop(value),
-            Err(_) => {
-                let _ = tx.blocking_send(value);
+            Ok(_) => {
+                drop(value);
+                BlockSendOutcome::DroppedOverflow
             }
+            Err(_) => match tx.blocking_send(value) {
+                Ok(()) => BlockSendOutcome::Delivered,
+                Err(_) => BlockSendOutcome::Closed,
+            },
         },
     }
 }
