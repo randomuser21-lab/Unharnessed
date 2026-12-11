@@ -446,7 +446,7 @@ pub fn local_providers(models_json: &Path) -> Vec<LocalProvider> {
 }
 
 /// A server to write into models.json, with the models picked from it.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SaveServer {
     /// The server's provider id, when it is in models.json already.
@@ -458,6 +458,21 @@ pub struct SaveServer {
     /// Kept as it is when absent.
     pub api_key: Option<String>,
     pub models: Vec<LocalModel>,
+}
+
+// Manual `Debug`: the derived impl would print the saved API key into
+// logs and panics.
+impl std::fmt::Debug for SaveServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveServer")
+            .field("provider_id", &self.provider_id)
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("models", &self.models)
+            .finish()
+    }
 }
 
 /// Write the server into `models_json`: a new provider, or the one already

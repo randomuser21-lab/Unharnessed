@@ -95,8 +95,19 @@ impl AuthCredential {
 /// [`AuthStorageData::credential`] with a one-time-per-provider warning:
 /// a legacy auth.json must never block startup, and removed credential
 /// shapes are never silently submitted as a credential.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthStorageData(pub serde_json::Map<String, serde_json::Value>);
+
+// Manual `Debug`: the derived impl would print the whole auth.json
+// document (every stored API key) into logs and panics. Provider ids
+// only — they are not secret.
+impl std::fmt::Debug for AuthStorageData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthStorageData")
+            .field("providers", &self.0.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
 
 impl AuthStorageData {
     #[must_use]

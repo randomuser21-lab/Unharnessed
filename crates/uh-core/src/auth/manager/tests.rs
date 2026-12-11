@@ -23,10 +23,6 @@ impl EnvCredentialSource for ScriptedEnv {
         let first = self.key_names(provider)?.first()?.clone();
         self.0.get(&first).cloned().filter(|v| !v.is_empty())
     }
-
-    fn ambient_identity_material(&self, provider: &str) -> String {
-        format!("{provider}:scripted-ambient")
-    }
 }
 
 fn storage_with(data: &serde_json::Value) -> AuthStorage {
