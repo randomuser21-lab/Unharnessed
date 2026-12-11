@@ -2,7 +2,7 @@
 //! being written with its caret and its images, and the bar under it.
 
 use crate::canvas::Canvas;
-use crate::chat::Chat;
+use crate::chat::{Chat, Usage};
 use crate::connect::Spot;
 use crate::draft::Laid;
 use crate::line::{cells, Line};
@@ -453,6 +453,19 @@ fn pair(aw: usize, ae: bool, bw: usize, be: bool) -> usize {
     }
 }
 
+/// The width of parts joined in a row, each with whether it is empty:
+/// [`pair`] folded over the row, so a candidate's width is one call.
+fn chain(parts: &[(usize, bool)]) -> usize {
+    let mut joined: Option<(usize, bool)> = None;
+    for &(w, empty) in parts {
+        joined = Some(match joined {
+            None => (w, empty),
+            Some((aw, ae)) => (pair(aw, ae, w, empty), ae && empty),
+        });
+    }
+    joined.map_or(0, |(w, _)| w)
+}
+
 /// What stands in the bar for the model while no provider is connected: a
 /// click on it leads to the providers' screen.
 fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
@@ -497,6 +510,7 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
             word = glyphs(" context", Ink::faint(), 0);
         }
     }
+    let speed = speed(chat.usage);
     let stop = stop(chat);
     // The right part joins its parts with a two-cell blank between the ones
     // that are not empty. Only the chosen candidate row is built.
@@ -515,18 +529,24 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
         left + right <= room
     };
     let named = width(&model);
-    let (stop_w, num_w, word_w) = (width(&stop), width(&numbers), width(&word));
-    let (stop_e, num_e, word_e) = (stop.is_empty(), numbers.is_empty(), word.is_empty());
+    let (stop_w, num_w, word_w, speed_w) =
+        (width(&stop), width(&numbers), width(&word), width(&speed));
+    let (stop_e, num_e, word_e, speed_e) =
+        (stop.is_empty(), numbers.is_empty(), word.is_empty(), speed.is_empty());
     // The candidate rows, in order: the left part, and the parts the right one
     // joins. The stop mark stands before the numbers, so they stay where they
-    // are when it comes and goes.
+    // are when it comes and goes; the averages stand after them.
     let candidates = [
         (
             both_w,
-            pair(stop_w, stop_e, num_w + word_w, num_e && word_e),
+            chain(&[(stop_w, stop_e), (num_w + word_w, num_e && word_e), (speed_w, speed_e)]),
             0u8,
         ),
-        (both_w, pair(stop_w, stop_e, num_w, num_e), 1),
+        (
+            both_w,
+            chain(&[(stop_w, stop_e), (num_w, num_e), (speed_w, speed_e)]),
+            1,
+        ),
         (both_w, stop_w, 2),
         (width(&model), stop_w, 3),
     ];
@@ -536,9 +556,9 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
     {
         Some((_, _, 0)) => {
             let nw = joined([numbers, word]);
-            (both, right(&[&stop[..], &nw[..]]))
+            (both, right(&[&stop[..], &nw[..], &speed[..]]))
         }
-        Some((_, _, 1)) => (both, right(&[&stop[..], &numbers[..]])),
+        Some((_, _, 1)) => (both, right(&[&stop[..], &numbers[..], &speed[..]])),
         Some((_, _, 2)) => (both, right(&[&stop[..]])),
         Some((_, _, _)) => (model, right(&[&stop[..]])),
         None => (fit(model, room.saturating_sub(stop_w + 2)), stop),
@@ -556,6 +576,44 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
     }
     let gap = room.saturating_sub(kept + width(&right));
     (joined([left, space(gap), right]), links)
+}
+
+/// The session averages at the bar's right: the mean TTFT and the mean
+/// output throughput (`ttft 412ms · 42 tok/s`), each part only when a
+/// completed request measured it; empty until then.
+fn speed(usage: Option<Usage>) -> Vec<Glyph> {
+    let Some(usage) = usage else {
+        return Vec::new();
+    };
+    let mut parts: Vec<Vec<Glyph>> = Vec::new();
+    if let Some(ms) = usage.avg_ttft_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+        let shown = if ms < 1000.0 {
+            format!("{}ms", ms.round() as u64)
+        } else {
+            format!("{:.1}s", ms / 1000.0)
+        };
+        parts.push(joined([
+            glyphs("ttft ", Ink::faint(), 0),
+            glyphs(&shown, Ink::muted(), 0),
+        ]));
+    }
+    if let Some(tps) = usage
+        .avg_tokens_per_sec
+        .filter(|tps| tps.is_finite() && *tps > 0.0)
+    {
+        parts.push(joined([
+            glyphs(&format!("{}", tps.round() as u64), Ink::muted(), 0),
+            glyphs(" tok/s", Ink::faint(), 0),
+        ]));
+    }
+    let mut out = Vec::new();
+    for part in parts {
+        if !out.is_empty() {
+            out.extend(glyphs(" · ", Ink::faint(), 0));
+        }
+        out.extend(part);
+    }
+    out
 }
 
 /// What stands at the bar's right while the agent works: the mark that

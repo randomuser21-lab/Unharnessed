@@ -103,6 +103,12 @@ pub(super) struct RequestTiming {
     /// there, so a tool call admitted by the request logs the same
     /// `request_seq`. `None` leaves the counter untouched.
     seq: Option<Arc<super::RequestSeqCounter>>,
+    /// The session averages this request feeds at its summary (the
+    /// wiring's store); `None` leaves the summary log-only.
+    stats: Option<Arc<super::RequestTimingStats>>,
+    /// Timing log off: phases are still timed for the averages, but no
+    /// log entry (JSONL or tracing) is emitted.
+    silent: bool,
     dispatched_at: Option<Instant>,
     prompt_built_at: Option<Instant>,
     context_entries: Option<usize>,
@@ -124,6 +130,7 @@ struct RequestTimingInner {
 }
 
 impl RequestTiming {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         model: &uh_agent::types::Model,
         options: &StreamRequestOptions,
@@ -131,6 +138,8 @@ impl RequestTiming {
         prompt_build: Option<PromptBuildTiming>,
         log: RequestTimingLog,
         seq: Option<Arc<super::RequestSeqCounter>>,
+        stats: Option<Arc<super::RequestTimingStats>>,
+        silent: bool,
     ) -> Self {
         let timing = Self {
             request_seq,
@@ -142,6 +151,8 @@ impl RequestTiming {
             },
             log,
             seq,
+            stats,
+            silent,
             dispatched_at: prompt_build.map(|timing| timing.dispatched_at),
             prompt_built_at: prompt_build.map(|timing| timing.prompt_built_at),
             context_entries: prompt_build.map(|timing| timing.context_entries),
@@ -151,14 +162,16 @@ impl RequestTiming {
         // The shared JSONL log's request start: the per-request identity
         // every later phase entry correlates on (the JSONL entries stay
         // the single source of phase detail).
-        tracing::info!(
-            event = "request_start",
-            request_seq = request_seq,
-            phase = "stream-fn",
-            model = %timing.info.model,
-            provider = %timing.info.provider,
-            session_id = timing.info.session_id.as_deref().unwrap_or(""),
-        );
+        if !silent {
+            tracing::info!(
+                event = "request_start",
+                request_seq = request_seq,
+                phase = "stream-fn",
+                model = %timing.info.model,
+                provider = %timing.info.provider,
+                session_id = timing.info.session_id.as_deref().unwrap_or(""),
+            );
+        }
         timing
     }
 
@@ -304,6 +317,10 @@ impl RequestTiming {
     /// Emit the summary with every known phase delta (TS `emitSummary`).
     /// Safe to call once; later calls are ignored.
     pub(super) fn emit_summary(&self, outcome: Outcome) {
+        // The session-averages sample of this request (TTFT, generation
+        // span, output tokens), recorded after the lock below when the
+        // outcome is `Done`; stays `None` on every other path.
+        let mut sample: Option<(Option<f64>, Option<f64>, u64)> = None;
         let fields = {
             let mut inner = self
                 .inner
@@ -384,28 +401,52 @@ impl RequestTiming {
                 .first_byte_at
                 .map(|at| round_ms(elapsed_ms(self.stream_fn_entered_at, at)));
             let usage = inner.usage;
-            tracing::info!(
-                event = "request_end",
-                request_seq = self.request_seq,
-                phase = "stream-done",
-                model = %self.info.model,
-                provider = %self.info.provider,
-                session_id = self.info.session_id.as_deref().unwrap_or(""),
-                ttfb_ms = ttfb_ms.unwrap_or(0.0),
-                request_sent_to_first_byte_ms = sent_to_first_byte_ms.unwrap_or(0.0),
-                input = usage.map_or(0, |usage| usage.input),
-                output = usage.map_or(0, |usage| usage.output),
-                cache_read = usage.map_or(0, |usage| usage.cache_read),
-                cache_write = usage.map_or(0, |usage| usage.cache_write),
-                outcome = outcome.as_str(),
-            );
+            if outcome == Outcome::Done {
+                let from = self.dispatched_at.unwrap_or(self.stream_fn_entered_at);
+                sample = Some((
+                    inner
+                        .first_token_at
+                        .map(|first| round_ms(elapsed_ms(from, first))),
+                    inner
+                        .first_token_at
+                        .map(|first| round_ms(elapsed_ms(first, done_at))),
+                    usage.map_or(0, |usage| usage.output),
+                ));
+            }
+            if !self.silent {
+                tracing::info!(
+                    event = "request_end",
+                    request_seq = self.request_seq,
+                    phase = "stream-done",
+                    model = %self.info.model,
+                    provider = %self.info.provider,
+                    session_id = self.info.session_id.as_deref().unwrap_or(""),
+                    ttfb_ms = ttfb_ms.unwrap_or(0.0),
+                    request_sent_to_first_byte_ms = sent_to_first_byte_ms.unwrap_or(0.0),
+                    input = usage.map_or(0, |usage| usage.input),
+                    output = usage.map_or(0, |usage| usage.output),
+                    cache_read = usage.map_or(0, |usage| usage.cache_read),
+                    cache_write = usage.map_or(0, |usage| usage.cache_write),
+                    outcome = outcome.as_str(),
+                );
+            }
             fields
         };
-        self.log.info("request timing summary", fields);
+        if !self.silent {
+            self.log.info("request timing summary", fields);
+        }
+        if let (Some(stats), Some((ttft_ms, generation_ms, output))) = (&self.stats, sample) {
+            stats.record(ttft_ms, generation_ms, output);
+        }
     }
 
     /// TS `emit`: phase entry with the request sequence and identity.
+    /// Silent (timing log off): the phase stays measured in memory for
+    /// the averages, but no entry is written.
     fn emit(&self, msg: &str, mut fields: Map<String, Value>) {
+        if self.silent {
+            return;
+        }
         fields.insert("requestSeq".to_string(), json!(self.request_seq));
         for (key, value) in self.info.fields() {
             fields.insert(key, value);

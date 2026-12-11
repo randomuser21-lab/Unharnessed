@@ -27,6 +27,8 @@ impl Chat {
             self.usage = Some(Usage {
                 tokens: usage.get("tokens").and_then(Value::as_u64),
                 window: usage.get("window").and_then(Value::as_u64).unwrap_or(0),
+                avg_ttft_ms: usage.get("avgTtftMs").and_then(Value::as_f64),
+                avg_tokens_per_sec: usage.get("avgTokensPerSec").and_then(Value::as_f64),
             });
             return;
         }

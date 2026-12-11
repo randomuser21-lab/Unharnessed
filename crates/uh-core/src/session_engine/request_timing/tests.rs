@@ -1,7 +1,7 @@
 //! The request-timing unit battery (moved with its concern): the flag,
 //! the log's rotation + emit shape, the wiring correlation, the transform
 //! and convert instrumentation, the stream seam's first-token capture, and
-//! the summary's usage fields (the TS test port).
+//! the summary's usage fields, and the session averages (the TS test port).
 
 use super::*;
 use uh_agent::stream::{event_stream, LlmContext};
@@ -227,8 +227,9 @@ pub(super) fn timing_on(log_path: &Path) -> Arc<RequestTimingWiring> {
 }
 
 // The request-timing tests are grouped by the seam they drive; the
-// fixtures above are shared by all four.
+// fixtures above are shared by all.
 mod engine_wiring;
 mod flags;
 mod payload;
+mod stats;
 mod timeline;

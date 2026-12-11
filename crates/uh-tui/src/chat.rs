@@ -203,6 +203,12 @@ pub(crate) struct Usage {
     pub tokens: Option<u64>,
     /// The model's context window; 0 when unknown.
     pub window: u64,
+    /// The session's mean time-to-first-token, in ms; absent until a
+    /// completed request measured it.
+    pub avg_ttft_ms: Option<f64>,
+    /// The session's mean output throughput, in tokens per second;
+    /// absent until a completed request produced output.
+    pub avg_tokens_per_sec: Option<f64>,
 }
 
 /// What a request the client sent was for, until its answer comes.
