@@ -16,7 +16,5 @@
 pub(crate) mod manager;
 pub(crate) mod types;
 
-pub use manager::{AuthApiKeyResult, AuthStorage};
-pub use types::{
-    AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData, ProviderId,
-};
+pub use manager::AuthStorage;
+pub use types::{AuthCredential, AuthSource, AuthStatus, AuthStorageData};

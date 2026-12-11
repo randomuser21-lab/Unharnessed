@@ -538,7 +538,7 @@ pub fn save_server(models_path: &Path, request: &SaveServer) -> Result<String, S
             .collect();
         provider.insert(
             "base_url".to_string(),
-            toml::Value::String(base_url.clone()),
+            toml::Value::String(base_url),
         );
         if let Some(key) = api_key {
             provider.insert("api_key".to_string(), toml::Value::String(key.to_string()));

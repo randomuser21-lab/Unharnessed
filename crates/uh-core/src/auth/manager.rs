@@ -15,18 +15,18 @@
 
 use std::path::Path;
 
-use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData};
+use super::types::{AuthCredential, AuthSource, AuthStatus, AuthStorageData};
 
 /// Warn once per process (per agent dir) that a legacy `auth.json` is
 /// ignored: keys now live as literals in `models.toml`.
 fn warn_auth_json_ignored(agent_dir: &Path) {
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
     let auth_path = agent_dir.join("auth.json");
     if !auth_path.exists() {
         return;
     }
-    static WARNED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
-    > = std::sync::OnceLock::new();
     let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     let first = warned
         .lock()
@@ -41,26 +41,6 @@ fn warn_auth_json_ignored(agent_dir: &Path) {
     }
 }
 
-/// The result of an API-key lookup.
-#[derive(Default, Clone)]
-pub struct AuthApiKeyResult {
-    pub api_key: Option<String>,
-    pub source_token: Option<AuthSourceToken>,
-    pub credential_type: Option<&'static str>,
-}
-
-// Manual `Debug`: the derived impl would print the resolved API key
-// into logs and panics.
-impl std::fmt::Debug for AuthApiKeyResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthApiKeyResult")
-            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .field("source_token", &self.source_token)
-            .field("credential_type", &self.credential_type)
-            .finish()
-    }
-}
-
 /// Credential snapshot with no backing store (see module docs). The
 /// production constructor is [`AuthStorage::create`], which resolves
 /// nothing; [`AuthStorage::in_memory`] carries a caller-supplied
@@ -68,6 +48,17 @@ impl std::fmt::Debug for AuthApiKeyResult {
 #[derive(Clone, Default)]
 pub struct AuthStorage {
     data: AuthStorageData,
+}
+
+/// Provider ids are non-empty ASCII alphanumerics plus `-`, `_`, `:`
+/// (the validation the deleted `ProviderId` type enforced; kept here
+/// because [`AuthStorage::set`] is still called by the surfaces with
+/// unchecked input).
+fn valid_provider_id(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
 }
 
 impl AuthStorage {
@@ -81,16 +72,11 @@ impl AuthStorage {
     /// A storage over an in-memory snapshot. The snapshot is
     /// process-local: [`Self::set`]/[`Self::remove`] mutate it and
     /// persist nothing.
+    #[must_use]
     pub fn in_memory(data: &AuthStorageData) -> Self {
         Self {
             data: data.clone(),
         }
-    }
-
-    /// There is no load step anymore, so there is never a load error.
-    /// Kept for callers built against the deleted file store.
-    pub fn load_error(&self) -> Option<&str> {
-        None
     }
 
     /// Errors are never recorded (nothing is persisted). Kept for
@@ -99,31 +85,23 @@ impl AuthStorage {
         Vec::new()
     }
 
-    /// No reload: a production snapshot is always empty and an
-    /// in-memory one is owned by this value. Kept for callers built
-    /// against the deleted file store.
-    pub fn reload(&mut self) {}
-
     /// Provider ids present in the in-memory snapshot.
+    #[must_use]
     pub fn list(&self) -> Vec<String> {
         self.data.keys()
-    }
-
-    /// Whether the in-memory snapshot carries an entry (any shape)
-    /// for `provider`.
-    pub fn has(&self, provider: &str) -> bool {
-        self.data.get(provider).is_some()
     }
 
     /// Whether the snapshot carries a usable API-key credential for
     /// `provider`. Production snapshots are empty: configured
     /// providers come from `models.toml`, not from here.
+    #[must_use]
     pub fn has_auth(&self, provider: &str) -> bool {
         self.data.credential(provider).is_some()
     }
 
     /// Status without credential values, from the snapshot only.
     /// Never stale, never environment-sourced.
+    #[must_use]
     pub fn get_auth_status(&self, provider: &str) -> AuthStatus {
         if self.data.credential(provider).is_some() {
             AuthStatus {
@@ -137,6 +115,7 @@ impl AuthStorage {
     }
 
     /// The in-memory snapshot (usually empty in production).
+    #[must_use]
     pub fn get_all(&self) -> AuthStorageData {
         self.data.clone()
     }
@@ -144,8 +123,11 @@ impl AuthStorage {
     /// Insert into the in-memory snapshot only. Nothing is written to
     /// disk: the deleted login flows that called this are removed
     /// with the surfaces at the merge.
+    // By value for signature compatibility with the deleted store
+    // callers, which pass an owned credential.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn set(&mut self, provider: &str, credential: AuthCredential) {
-        if super::types::ProviderId::new(provider).is_ok() {
+        if valid_provider_id(provider) {
             self.data.insert(provider, &credential);
         }
     }
@@ -162,28 +144,11 @@ impl AuthStorage {
     }
 
     /// Resolve the snapshot credential for `provider`, if any. There
-    /// is no fallback, environment, runtime or stale arm anymore;
-    /// `include_fallback` is accepted for signature compatibility
-    /// and ignored.
-    pub fn get_api_key_with_source_token(
-        &mut self,
-        provider_id: &str,
-        _include_fallback: bool,
-    ) -> AuthApiKeyResult {
-        match self.data.credential(provider_id) {
-            Some(AuthCredential::ApiKey { key }) => AuthApiKeyResult {
-                api_key: Some(key),
-                source_token: None,
-                credential_type: Some("api_key"),
-            },
-            None => AuthApiKeyResult::default(),
-        }
-    }
-
-    /// [`Self::get_api_key_with_source_token`] without the token.
+    /// is no fallback, environment, runtime or stale arm anymore.
     pub fn get_api_key(&mut self, provider_id: &str) -> Option<String> {
-        self.get_api_key_with_source_token(provider_id, true)
-            .api_key
+        self.data
+            .credential(provider_id)
+            .map(|AuthCredential::ApiKey { key }| key)
     }
 }
 
@@ -204,7 +169,7 @@ mod tests {
         let mut auth = AuthStorage::create(dir.path());
         assert_eq!(auth.get_api_key("openai"), None);
         assert!(!auth.has_auth("openai"));
-        assert!(auth.get_all().keys().is_empty());
+        assert_eq!(auth.get_all().keys(), Vec::<String>::new());
         assert_eq!(auth.get_auth_status("openai"), AuthStatus::default());
     }
 
@@ -239,6 +204,33 @@ mod tests {
         // set/remove never persist.
         let dir = tempfile::tempdir().unwrap();
         let other = AuthStorage::create(dir.path());
-        assert!(other.get_all().keys().is_empty());
+        assert_eq!(other.get_all().keys(), Vec::<String>::new());
     }
+    #[test]
+    fn set_ignores_an_invalid_provider_id() {
+        // How it can fail: a surfaces caller passes unchecked input; a
+        // malformed id must not enter the snapshot.
+        let mut auth = AuthStorage::default();
+        auth.set(
+            "bad provider",
+            AuthCredential::ApiKey {
+                key: "sk".to_string(),
+            },
+        );
+        auth.set(
+            "",
+            AuthCredential::ApiKey {
+                key: "sk".to_string(),
+            },
+        );
+        assert_eq!(auth.list(), Vec::<String>::new());
+        auth.set(
+            "mcp:fixture-1_ok",
+            AuthCredential::ApiKey {
+                key: "sk".to_string(),
+            },
+        );
+        assert_eq!(auth.list(), vec!["mcp:fixture-1_ok".to_string()]);
+    }
+
 }
