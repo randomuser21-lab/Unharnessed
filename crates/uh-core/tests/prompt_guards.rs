@@ -150,7 +150,6 @@ fn cached_prefix_is_stable_across_sessions() {
 const INTERNAL_HOST_REQUESTS: &[&str] = &[
     "model.info",
     "mcp.config",
-    "mcp.refresh",
     "bash.completed",
     "bash.consumed",
 ];
