@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use crate::env_api_keys::get_env_api_key;
 use crate::event_stream::{
     create_assistant_message_event_stream, AssistantMessageEventStream, AssistantMessageEventWriter,
 };
@@ -733,11 +732,11 @@ async fn run_stream(
     let base_options = options
         .map(|options| options.base.clone())
         .unwrap_or_default();
+    // No direct env fallback here either (see stream_simple above).
     let api_key = base_options
         .api_key
         .clone()
         .filter(|key| !key.is_empty())
-        .or_else(|| get_env_api_key(&model.provider))
         .unwrap_or_default();
     let compat = get_compat(model);
     let cache_retention = resolve_cache_retention(base_options.cache_retention);

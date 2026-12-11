@@ -12,7 +12,6 @@ use std::sync::LazyLock;
 
 use serde_json::{json, Map, Value};
 
-use crate::env_api_keys::get_env_api_key;
 use crate::event_stream::{create_assistant_message_event_stream, AssistantMessageEventStream};
 use crate::models::clamp_thinking_level;
 use crate::providers::simple_options::build_base_options;
@@ -261,10 +260,11 @@ pub(crate) fn stream_simple_openai_completions(
     context: &Context,
     options: Option<&SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
+    // No direct env fallback here: credential resolution (env, stale and
+    // runtime sources included) is the caller's AuthStorage job.
     let api_key = options
         .and_then(|options| options.base.api_key.clone())
-        .filter(|key| !key.is_empty())
-        .or_else(|| get_env_api_key(&model.provider));
+        .filter(|key| !key.is_empty());
     let Some(api_key) = api_key else {
         let (writer, reader) = create_assistant_message_event_stream();
         let mut message = AssistantMessage {

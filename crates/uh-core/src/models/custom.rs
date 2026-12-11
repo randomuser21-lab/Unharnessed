@@ -2,7 +2,7 @@
 //! Port of the config schema, `stripJsonComments`, `validateConfig`,
 //! `parseModels`, `applyModelOverride`, and `mergeCompat`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +103,7 @@ pub struct ModelCostConfig {
     pub cache_write: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelDefinition {
     pub id: String,
@@ -120,13 +120,13 @@ pub struct ModelDefinition {
     pub compat: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelOverride {
     pub headers: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderConfig {
     pub name: Option<String>,
@@ -140,10 +140,109 @@ pub struct ProviderConfig {
     pub model_overrides: Option<BTreeMap<String, ModelOverride>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+/// Header names whose values must never appear in `Debug` output: they
+/// carry credentials by convention (mirrors the uh-ai StreamOptions rule).
+fn is_sensitive_header_name(name: &str) -> bool {
+    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+fn redacted_headers(
+    headers: &Option<BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    headers.as_ref().map(|headers| {
+        headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if is_sensitive_header_name(name) {
+                    "[redacted]".to_string()
+                } else {
+                    value.clone()
+                };
+                (name.clone(), value)
+            })
+            .collect()
+    })
+}
+
+fn redacted_model_overrides(
+    overrides: &Option<BTreeMap<String, ModelOverride>>,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    overrides.as_ref().map(|overrides| {
+        overrides
+            .iter()
+            .map(|(model_id, model_override)| {
+                let names = model_override
+                    .headers
+                    .as_ref()
+                    .map(|headers| headers.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (model_id.clone(), names)
+            })
+            .collect()
+    })
+}
+
+// Manual `Debug` impls: these config shapes carry `apiKey` and header
+// values (often `Authorization`) from models.json; the derived impls
+// would print them into logs and panics. Credential values are masked,
+// header names and non-sensitive values stay visible.
+impl std::fmt::Debug for ModelDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelDefinition")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("reasoning", &self.reasoning)
+            .field("thinking_level_map", &self.thinking_level_map)
+            .field("input", &self.input)
+            .field("cost", &self.cost)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("headers", &redacted_headers(&self.headers))
+            .field("compat", &self.compat)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ModelOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelOverride")
+            .field("headers", &redacted_headers(&self.headers))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("api", &self.api)
+            .field("headers", &redacted_headers(&self.headers))
+            .field("compat", &self.compat)
+            .field("auth_header", &self.auth_header)
+            .field("models", &self.models)
+            .field("model_overrides", &redacted_model_overrides(&self.model_overrides))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ModelsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelsConfig")
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// Result of loading models.json.
