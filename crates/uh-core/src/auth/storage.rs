@@ -262,7 +262,9 @@ fn process_lock(path: &Path) -> Arc<Mutex<()>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     dev: u64,
-    ino: u64,
+    // u64 inode on Unix; the 128-bit Windows file ID (volume serial in
+    // `dev`) on Windows.
+    ino: u128,
     mtime_sec: i64,
     mtime_nsec: i64,
     len: u64,
@@ -272,11 +274,11 @@ struct FileIdentity {
 // platforms - unwrapping only this arm would split the contract.
 #[allow(clippy::unnecessary_wraps)]
 #[cfg(unix)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+fn stat_identity(_path: &Path, metadata: &fs::Metadata) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     Some(FileIdentity {
         dev: metadata.dev(),
-        ino: metadata.ino(),
+        ino: u128::from(metadata.ino()),
         mtime_sec: metadata.mtime(),
         mtime_nsec: metadata.mtime_nsec(),
         len: metadata.len(),
@@ -284,20 +286,124 @@ fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 #[cfg(windows)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+fn stat_identity(path: &Path, metadata: &fs::Metadata) -> Option<FileIdentity> {
     let modified = metadata.modified().ok()?;
     let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    // The stable identity: volume serial + 128-bit file ID, the Windows
+    // analogue of (dev, ino) - an atomic rename onto the path mints a
+    // new file ID even when the replacement lands within the same
+    // mtime tick at the same length. When the handle query is
+    // unavailable the identity degrades to mtime+length alone, which
+    // still catches every writer that rewrites in place.
+    let (dev, ino) = win32::file_id(path).unwrap_or((0, 0));
     Some(FileIdentity {
-        dev: 0,
-        ino: 0,
+        dev,
+        ino,
         mtime_sec: since.as_secs() as i64,
         mtime_nsec: since.subsec_nanos() as i64,
         len: metadata.len(),
     })
 }
 
+/// The kernel32 file-ID surface (`GetFileInformationByHandleEx` with
+/// `FileIdInfo`), hand-declared like the lock-dir probe (repo policy:
+/// pinned constants/externs, no windows-sys dependency).
+#[cfg(windows)]
+mod win32 {
+    #![allow(non_snake_case)]
+
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// `winnt.h`: read-only attribute access, enough for the query.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    /// `winnt.h` `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`:
+    /// a concurrent atomic rename onto the path must not be blocked.
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    /// `winbase.h`: `OPEN_EXISTING`.
+    const OPEN_EXISTING: u32 = 3;
+    /// `winbase.h`: `CreateFileW` returns this (not null) on failure.
+    const INVALID_HANDLE_VALUE: isize = -1;
+    /// `FILE_INFO_BY_HANDLE_CLASS`: `FileIdInfo` (volume serial + a
+    /// 128-bit file identifier that outlives renames of other files).
+    const FILE_ID_INFO: u32 = 21;
+
+    /// `FILE_FILE_ID_INFO`: `LARGE_INTEGER VolumeSerialNumber` followed
+    /// by the 16-byte `FILE_ID_128`.
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: i64,
+        file_id: [u8; 16],
+    }
+
+    type Handle = *mut c_void;
+
+    extern "system" {
+        fn CreateFileW(
+            filename: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandleEx(
+            handle: Handle,
+            info_class: u32,
+            info_buffer: *mut c_void,
+            info_buffer_size: u32,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    /// `(volume serial, file ID)` for the file at `path`, or `None` when
+    /// the handle cannot be opened or the query fails (a filesystem
+    /// without file IDs, a sharing violation) - the caller degrades to
+    /// its mtime+length identity.
+    pub(super) fn file_id(path: &Path) -> Option<(u64, u128)> {
+        let info_size = u32::try_from(std::mem::size_of::<FileIdInfo>()).ok()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info = FileIdInfo {
+            volume_serial_number: 0,
+            file_id: [0; 16],
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO,
+                (&mut info as *mut FileIdInfo).cast::<c_void>(),
+                info_size,
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            u64::from_ne_bytes(info.volume_serial_number.to_ne_bytes()),
+            u128::from_le_bytes(info.file_id),
+        ))
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
-fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
+fn stat_identity(_path: &Path, _metadata: &fs::Metadata) -> Option<FileIdentity> {
     None
 }
 
@@ -375,7 +481,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_identity = fs::metadata(&self.auth_path)
             .ok()
-            .and_then(|metadata| stat_identity(&metadata));
+            .and_then(|metadata| stat_identity(&self.auth_path, &metadata));
         if let Some(identity) = now_identity {
             let mut cache = read_cache()
                 .lock()
@@ -394,7 +500,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         // with this read is the document as it now stands.
         let now_identity = fs::metadata(&self.auth_path)
             .ok()
-            .and_then(|metadata| stat_identity(&metadata));
+            .and_then(|metadata| stat_identity(&self.auth_path, &metadata));
         let guard = self.acquire_lock()?;
         let content = fs::read_to_string(&self.auth_path).ok();
         drop(guard);
