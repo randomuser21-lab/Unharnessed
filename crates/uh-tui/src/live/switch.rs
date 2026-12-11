@@ -86,6 +86,7 @@ impl Session {
         (self.next, self.owed) = (None, false);
         self.offered = false;
         self.edit = None;
+        self.pending_side = None;
         self.start.first = None;
         self.start.images.clear();
         self.start.resumes = saved.is_some();

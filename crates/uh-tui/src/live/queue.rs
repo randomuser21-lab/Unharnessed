@@ -117,6 +117,13 @@ impl Session {
         parts.extend(self.edit.take().map(|edit| edit.message));
         parts.append(&mut ui.rushed);
         parts.extend(ui.waiting.drain(..).map(|waiting| waiting.message));
+        // A side question that had not gone yet comes back as written.
+        if let Some(question) = self.pending_side.take() {
+            parts.push(Message {
+                text: format!("/btw {question}"),
+                images: Vec::new(),
+            });
+        }
         if parts.is_empty() {
             return;
         }
@@ -177,20 +184,29 @@ impl Session {
             ui.said = Some((ui.wall, "Ask a side question: /btw <question>".to_string()));
             return true;
         }
+        // The agent works: the engine runs one turn at a time, so the
+        // question waits here and goes by itself once it is free again
+        // (see `tick`). A second one asked in between takes its place.
         if self.chat.busy() {
-            let ui = &mut self.desk.ui;
-            ui.said = Some((
-                ui.wall,
-                "Let the agent finish, then ask a side question.".to_string(),
-            ));
+            self.pending_side = Some(question.to_string());
+            let wall = self.desk.ui.wall;
+            let said = "Side question queued: it goes when the agent finishes.".to_string();
+            self.chat.told(wall, &said);
+            self.desk.ui.said = Some((wall, said));
             return true;
         }
         let Some(session) = self.open().map(ToOwned::to_owned) else {
             return true;
         };
-        self.chat.dismiss_side();
-        self.side(&session, question);
+        self.send_side(&session, question);
         true
+    }
+
+    /// Send a side question now: it takes the place of one already on
+    /// screen.
+    pub(super) fn send_side(&mut self, session: &str, question: &str) {
+        self.chat.dismiss_side();
+        self.side(session, question);
     }
 }
 
@@ -202,4 +218,153 @@ fn side_question(text: &str) -> Option<String> {
         None => (rest, ""),
     };
     (name == "btw" || name == "side").then(|| args.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::super::{Came, Chat, Desk, Launch, Reading, Session, Stage, Start, Ui};
+    use super::*;
+
+    fn session() -> Session {
+        let mut chat = Chat::default();
+        chat.session = Some("s1".to_string());
+        Session {
+            desk: Desk::new(Ui::default()),
+            chat,
+            agent: None,
+            stage: Stage::Open,
+            start: Start {
+                launch: Launch {
+                    program: PathBuf::from("uh"),
+                    args: Vec::new(),
+                    dir: PathBuf::from("."),
+                },
+                fresh: Vec::new(),
+                saved: Vec::new(),
+                cwd: ".".to_string(),
+                resumes: false,
+                choose: false,
+                first: None,
+                images: Vec::new(),
+                then: Vec::new(),
+                open: |_| {},
+            },
+            asked: 0,
+            clock: Instant::now(),
+            fresh: false,
+            stirred: 0.0,
+            drawn_clock: None,
+            said: Vec::new(),
+            failed: None,
+            offered: true,
+            tell: mpsc::sync_channel::<Came>(4).0,
+            reading: Reading::default(),
+            run: 1,
+            leaving: Vec::new(),
+            next: None,
+            owed: false,
+            commands: std::sync::Arc::default(),
+            edit: None,
+            pending_side: None,
+        }
+    }
+
+    fn busy_session() -> (Session, i64) {
+        let mut session = session();
+        session.prompt(
+            "s1",
+            &Message {
+                text: "main".to_string(),
+                images: Vec::new(),
+            },
+        );
+        assert!(session.chat.busy(), "the main prompt must be running");
+        let main = session.asked;
+        (session, main)
+    }
+
+    fn ask(session: &mut Session, text: &str) {
+        session.desk.ui.draft.insert(text);
+        assert!(session.submit(false));
+    }
+
+    fn sides(session: &Session) -> Vec<String> {
+        session
+            .chat
+            .turns
+            .iter()
+            .filter(|turn| turn.side)
+            .filter_map(|turn| turn.prompt.clone())
+            .collect()
+    }
+
+    fn finish(session: &mut Session, id: i64) {
+        session.frame(&json!({ "id": id, "result": { "stopReason": "end_turn" } }));
+        assert!(!session.chat.busy(), "the turn must be over");
+    }
+
+    // How a side question asked while the agent works could go wrong: refused
+    // outright (the bug), sent into the running turn, never sent once it ends,
+    // or sent again on every tick. It waits, is said to wait, then goes once.
+    #[test]
+    fn a_side_question_queued_while_busy_goes_once_the_agent_is_free() {
+        let (mut session, main) = busy_session();
+        ask(&mut session, "/btw what is this?");
+        assert_eq!(session.pending_side.as_deref(), Some("what is this?"));
+        assert_eq!(sides(&session), [] as [String; 0], "nothing goes while the agent works");
+        let said = session
+            .desk
+            .ui
+            .said
+            .as_ref()
+            .map_or_default(|(_, text)| text.clone());
+        assert!(said.contains("queued"), "the wait is said: {said:?}");
+        session.tick();
+        assert_eq!(sides(&session), [] as [String; 0], "a tick while busy sends nothing");
+
+        finish(&mut session, main);
+        session.tick();
+        assert_eq!(sides(&session), ["what is this?"]);
+        assert_eq!(session.pending_side, None);
+        let side = session.asked;
+        finish(&mut session, side);
+        session.tick();
+        assert_eq!(sides(&session), ["what is this?"], "it goes once, not per tick");
+    }
+
+    // How a second side question could be lost behind the first, or both
+    // could go: the last one asked is the one that goes, once.
+    #[test]
+    fn a_second_side_question_replaces_the_queued_one() {
+        let (mut session, main) = busy_session();
+        ask(&mut session, "/btw first?");
+        ask(&mut session, "/side second?");
+        finish(&mut session, main);
+        session.tick();
+        assert_eq!(sides(&session), ["second?"]);
+    }
+
+    // How a side question could go astray at the edges: asked while the agent
+    // is free it must go at once, not wait; taken back to the message box (the
+    // agent ended, or another conversation opens) it must come back as
+    // written, not vanish.
+    #[test]
+    fn a_side_question_goes_at_once_when_free_and_comes_back_when_taken_back() {
+        let mut session = session();
+        ask(&mut session, "/btw now?");
+        assert_eq!(sides(&session), ["now?"]);
+        assert_eq!(session.pending_side, None);
+
+        let (mut session, _main) = busy_session();
+        ask(&mut session, "/btw later?");
+        session.unqueue();
+        assert_eq!(session.pending_side, None);
+        assert_eq!(session.desk.ui.draft.text(), "/btw later?");
+    }
 }
