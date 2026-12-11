@@ -112,11 +112,11 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
     // the identity of the messages it built.
     let convert = instrument_convert_to_llm(
         Arc::clone(&wiring),
-        Arc::new(|_messages: Arc<Vec<AgentMessage>>| {
+        Arc::new(|_messages: Vec<AgentMessage>| {
             Box::pin(async move { Ok(vec![ai_user("hello")]) })
         }),
     );
-    let parent_messages = convert(Arc::new(vec![AgentMessage::user("hello")]))
+    let parent_messages = convert(vec![AgentMessage::user("hello")])
         .await
         .unwrap();
 
