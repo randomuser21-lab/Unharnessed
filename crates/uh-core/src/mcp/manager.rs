@@ -178,7 +178,7 @@ impl McpManager {
     /// MCP OAuth was removed: a service that requires an OAuth
     /// credential has no credential shape left to authorize dispatch
     /// and stays gated until the MCP surface is reworked.
-    fn is_authed(&self, integration: &ResolvedIntegration) -> bool {
+    fn is_authed(integration: &ResolvedIntegration) -> bool {
         if !integration.config.is_enabled() {
             return false;
         }
@@ -240,7 +240,7 @@ impl McpManager {
                 // The name check first: `is_authed` reads the auth store and
                 // must not run for integrations filtered out anyway (async
                 // callers).
-                is_generic_server_name(&integration.server) && self.is_authed(integration)
+                is_generic_server_name(&integration.server) && Self::is_authed(integration)
             })
             .map(|integration| integration.server.clone())
             .collect();

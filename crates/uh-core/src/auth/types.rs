@@ -107,29 +107,27 @@ impl AuthStorageData {
     #[must_use]
     pub fn credential(&self, provider: &str) -> Option<AuthCredential> {
         let value = self.0.get(provider)?;
-        match serde_json::from_value(value.clone()) {
-            Ok(credential) => Some(credential),
-            Err(_) => {
-                // Warn once per provider per process: a legacy auth.json
-                // full of removed `oauth` / `mcp_static_token` entries
-                // must not spam the log on every lookup.
-                static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-                    std::sync::OnceLock::new();
-                let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-                let first = warned
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(provider.to_string());
-                if first {
-                    tracing::warn!(
-                        event = "auth_legacy_credential_ignored",
-                        provider = provider,
-                        "ignoring stored credential that is not an api_key (legacy oauth/mcp_static_token entries are no longer accepted)"
-                    );
-                }
-                None
-            }
+        if let Ok(credential) = serde_json::from_value(value.clone()) {
+            return Some(credential);
         }
+        // Warn once per provider per process: a legacy auth.json
+        // full of removed `oauth` / `mcp_static_token` entries
+        // must not spam the log on every lookup.
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let first = warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider.to_string());
+        if first {
+            tracing::warn!(
+                event = "auth_legacy_credential_ignored",
+                provider = provider,
+                "ignoring stored credential that is not an api_key (legacy oauth/mcp_static_token entries are no longer accepted)"
+            );
+        }
+        None
     }
 
     pub fn insert(&mut self, provider: &str, credential: &AuthCredential) {
