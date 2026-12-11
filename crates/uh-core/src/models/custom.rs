@@ -242,9 +242,18 @@ pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
                     "Provider {provider_name}: \"base_url\" is required when defining custom models."
                 ));
             }
-            if provider_config.api_key.is_none() {
+            // Request auth is `api_key`, `headers`, or `auth_header` — the
+            // same rule `has_configured_provider_request_auth` applies at
+            // discovery time, so a provider that discovery admits is never
+            // rejected here (wave 4 reconciled the two: an `auth_header`-only
+            // provider defines models and refuses at switch time with
+            // "No API key found" instead of failing the whole discovery).
+            if provider_config.api_key.is_none()
+                && provider_config.headers.is_none()
+                && provider_config.auth_header.is_none()
+            {
                 return Err(format!(
-                    "Provider {provider_name}: \"api_key\" is required when defining custom models."
+                    "Provider {provider_name}: \"api_key\", \"headers\", or \"auth_header\" is required when defining custom models."
                 ));
             }
         }

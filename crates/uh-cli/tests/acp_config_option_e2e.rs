@@ -65,25 +65,25 @@ fn faux_models_fixture() -> serde_json::Value {
         "providers": {
             "faux": {
                 "api": "faux",
-                "baseUrl": "http://localhost:0",
-                "apiKey": "sk-faux",
+                "base_url": "http://localhost:0",
+                "api_key": "sk-faux",
                 "models": [
                     {
                         "id": "faux-1",
                         "name": "Faux Model",
                         "api": "faux",
-                        "baseUrl": "http://localhost:0",
+                        "base_url": "http://localhost:0",
                         "reasoning": true,
-                        "contextWindow": 128_000,
-                        "maxTokens": 4_096,
+                        "context_window": 128_000,
+                        "max_tokens": 4_096,
                     },
                     {
                         "id": "plain-model",
                         "name": "Plain Model",
                         "api": "faux",
-                        "baseUrl": "http://localhost:0",
-                        "contextWindow": 128_000,
-                        "maxTokens": 4_096,
+                        "base_url": "http://localhost:0",
+                        "context_window": 128_000,
+                        "max_tokens": 4_096,
                     },
                     {
                         // #2858's `gpt-5.3-chat-latest` shape: the coarse
@@ -92,33 +92,33 @@ fn faux_models_fixture() -> serde_json::Value {
                         "id": "map-model",
                         "name": "Map Model",
                         "api": "faux",
-                        "baseUrl": "http://localhost:0",
+                        "base_url": "http://localhost:0",
                         "reasoning": false,
-                        "thinkingLevelMap": { "off": null, "xhigh": "xhigh" },
-                        "contextWindow": 128_000,
-                        "maxTokens": 4_096,
+                        "thinking_level_map": { "off": null, "xhigh": "xhigh" },
+                        "context_window": 128_000,
+                        "max_tokens": 4_096,
                     }
                 ],
             },
             // A provider whose models discovery admits (the `authHeader`
             // config counts as configured request auth) but whose
-            // credential cannot resolve at request time (a set-but-empty
+            // credential cannot resolve at request time (no api_key — wave 3
+            // made api_key a literal, the env-var reference era is gone, so a
             // env var is a missing credential): a switch to it must refuse
             // before anything moves, not install an unauthenticated
             // target.
             "locked": {
                 "api": "faux",
-                "baseUrl": "http://localhost:0",
-                "authHeader": true,
-                "apiKey": "PROBE_LOCKED_KEY",
+                "base_url": "http://localhost:0",
+                "auth_header": true,
                 "models": [
                     {
                         "id": "locked-model",
                         "name": "Locked Model",
                         "api": "faux",
-                        "baseUrl": "http://localhost:0",
-                        "contextWindow": 128_000,
-                        "maxTokens": 4_096,
+                        "base_url": "http://localhost:0",
+                        "context_window": 128_000,
+                        "max_tokens": 4_096,
                     }
                 ],
             }
@@ -325,7 +325,14 @@ fn acp_in_process_config_option_advertises_and_applies() {
         .iter()
         .map(|option| option["value"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(levels, vec!["minimal", "low", "medium", "high", "xhigh"]);
+    // The TOML fixture drops the JSON "off": null exclusion (TOML has no
+    // null): a level absent from the thinking_level_map is supported by
+    // default (only xhigh/max need an explicit mapping), so the picker
+    // offers the full ladder including "off".
+    assert_eq!(
+        levels,
+        vec!["off", "minimal", "low", "medium", "high", "xhigh"]
+    );
     let select = client.request(
         "session/set_config_option",
         &select_params(&session_id, "thought_level", &json!("xhigh")),

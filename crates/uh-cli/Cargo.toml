@@ -33,6 +33,7 @@ path = "src/main.rs"
 tempfile = "3"
 libc = "0.2"
 futures = { workspace = true }
+toml = "0.8"
 
 [lints.clippy]
 # uh-cli keeps its OWN lints table (not `workspace = true`): the
