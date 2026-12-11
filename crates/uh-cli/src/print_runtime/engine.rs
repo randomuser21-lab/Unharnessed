@@ -163,11 +163,9 @@ async fn build_headless_engine_with(
     let agent_model: AgentModel = uh_agent::types::Model::from(model.clone());
 
     // TS `createAgentSessionServices` builds every CLI session — print
-    // included — on a manager whose `getUserServers`/`getCatalogSources`
-    // closures re-read settings on every resolution (construction and
-    // each later `refresh()`: the API the remote-catalog change
-    // subscription drives mid-session), and whose declared local catalog
-    // sources resolve. The session's `mcp.config` host handler keeps
+    // included — on a manager whose `getUserServers` closure re-reads
+    // settings on every resolution (construction and each later
+    // `refresh()`). The session's `mcp.config` host handler keeps
     // serving the registration-time integrations (the uh-core handler
     // design, shared with the daemon worker). Auth construction blocks;
     // run it off the async runtime like the engine's own gating does.

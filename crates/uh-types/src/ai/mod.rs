@@ -35,13 +35,13 @@ pub use thinking_levels::{
 pub use usage::{DoneStopReason, ErrorStopReason, StopReason, Usage, UsageCost};
 
 // The compatibility settings family (the OpenAI-completions compat block,
-// the three format enums, the OpenAI-responses and Anthropic compat
-// blocks, and ModelCompat/CompatKind) lives in the child module; every
+// the three format enums, the OpenAI-responses compat block, and
+// ModelCompat/CompatKind) lives in the child module; every
 // member keeps its pub level and the pub use re-exports keep every
 // external ai:: path stable. ZERO bumps.
 mod compat;
 pub use compat::{
-    AnthropicMessagesCompat, CacheControlFormat, CompatKind, MaxTokensField, ModelCompat,
+    CompatKind, MaxTokensField, ModelCompat,
     OpenAiCompletionsCompat, OpenAiResponsesCompat, ThinkingFormat,
 };
 

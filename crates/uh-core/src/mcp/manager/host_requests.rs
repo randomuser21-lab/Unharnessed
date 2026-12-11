@@ -61,13 +61,6 @@ impl McpManager {
                     let Some(integration) = integrations.get(&server) else {
                         return Ok(json!({}));
                     };
-                    if !integration.user_declared {
-                        // A catalog service: the kernel dispatches it through
-                        // the same generic API once the host resolves it.
-                        let config = serde_json::to_value(&integration.config)
-                            .map_err(anyhow::Error::new)?;
-                        return Ok(config);
-                    }
                     serde_json::to_value(&integration.config).map_err(anyhow::Error::new)
                 })
             }),
@@ -81,7 +74,7 @@ impl McpManager {
                     let connections = tokio::task::spawn_blocking(move || {
                         let manager = manager.lock().unwrap();
                         let acp_servers = manager.get_acp_servers();
-                        manager.service_catalog_connection_views(&acp_servers)
+                        manager.connection_views(&acp_servers)
                     })
                     .await
                     .map_err(|error| anyhow::anyhow!("MCP inventory read failed: {error}"))?;

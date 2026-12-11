@@ -295,7 +295,6 @@ impl ProviderAuth {
                 auth_type: AuthType::ApiKey,
                 flow: AuthFlow::ApiKeyPrompt,
                 configured: status.configured,
-                available: true,
             });
         }
 
@@ -339,7 +338,6 @@ impl ProviderAuth {
                 // login never existed; its logout still removes the
                 // stored credential).
                 configured: true,
-                available: true,
             });
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));

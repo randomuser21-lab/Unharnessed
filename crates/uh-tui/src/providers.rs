@@ -22,12 +22,10 @@ pub(crate) const LOGIN_CANCEL: &str = "_unharnessed/providers/login_cancel";
 pub(crate) const LOGIN_UPDATE: &str = "_unharnessed/providers/login_update";
 pub(crate) const LOCAL_REMOVE: &str = "_unharnessed/providers/local_remove";
 
-/// Which row of the list: Anthropic and xAI have one for their
-/// subscription and one for their API key.
+/// Which row of the list, by provider id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     pub id: String,
-    pub subscription: bool,
 }
 
 /// One row of the agent's list.
@@ -115,8 +113,6 @@ fn rows(result: &Value) -> Option<Vec<Provider>> {
                 Some(Provider {
                     key: Key {
                         id: row.get("id")?.as_str()?.to_string(),
-                        subscription: row.get("method").and_then(Value::as_str)
-                            == Some("subscription"),
                     },
                     name: text(row, "name")?,
                     browser: row.get("login").and_then(Value::as_str) == Some("browser"),
@@ -143,13 +139,6 @@ impl Providers {
     #[must_use]
     pub(crate) fn row(&self, key: &Key) -> Option<&Provider> {
         self.list.iter().flatten().find(|row| row.key == *key)
-    }
-
-    /// The same provider's other credential, when that one is connected.
-    #[must_use]
-    pub(crate) fn other(&self, key: &Key) -> Option<&Provider> {
-        (self.list.iter().flatten())
-            .find(|row| row.key.id == key.id && row.key != *key && row.connected)
     }
 
     /// The agent listed its providers, and none is connected.

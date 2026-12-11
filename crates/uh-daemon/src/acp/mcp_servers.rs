@@ -3,15 +3,14 @@
 //! so they show what the agent will use when it next starts.
 //!
 //! - `_unharnessed/mcp/list` answers `{ servers }`: the `mcpServers`
-//!   servers and the services of the catalog (the Marketplace,
-//!   refreshed first when the last try is an hour old), connected first,
-//!   each `{ id, label, source, status, signIn, signedIn, description?,
-//!   hint?, category?, publisher?, aliases? }`. `source` is
-//!   `catalog` or `user`; `status` is `connected`, `pending`, `not_connected`,
-//!   `setup_required`, `disabled` or `error`, and `hint` says why.
-//!   `signIn` is always false and `signedIn` reports a stored credential:
-//!   MCP OAuth sign-in and token pasting were removed, so a service that
+//!   servers, connected first, each `{ id, label, source, status,
+//!   signIn, signedIn, hint? }`. `source` is always `user`; `status`
+//!   is `connected`, `pending`, `not_connected`, `setup_required`,
+//!   `disabled` or `error`, and `hint` says why. `signIn` is always
+//!   false and `signedIn` reports a stored credential: MCP OAuth
+//!   sign-in and token pasting were removed, so a service that
 //!   requires an auth credential is not configurable yet.
+//!   (The external service catalog was removed: no Marketplace rows.)
 //! - `_unharnessed/mcp/logout` `{ id }` removes the server's stored
 //!   credential and connection record, and answers like `list`.
 //!   (`_unharnessed/mcp/set_token` was removed with the paste flow.)
@@ -26,16 +25,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use uh_core::auth::AuthStorage;
-use uh_core::mcp::{McpManager, ViewSource};
+use uh_core::mcp::McpManager;
 
 use super::jsonrpc;
 use super::producer::FrameSink;
-
-/// The catalog snapshot file the fetch lane writes inside the agent dir.
-/// Mirrors `uh_core::mcp::remote_source::PLUGINS_CACHE_FILE` (that module
-/// is private, so the `pub` const is not re-exported out of `uh_core`);
-/// its mtime keys the memo so a catalog refresh is not served stale rows.
-const CATALOG_SNAPSHOT_FILE: &str = "mcp-service-catalog.v2.json";
 
 pub(super) const LIST: &str = "_unharnessed/mcp/list";
 pub(super) const LOGOUT: &str = "_unharnessed/mcp/logout";
@@ -84,7 +77,7 @@ async fn serve(
     agent_dir: Arc<PathBuf>,
 ) -> Result<Vec<Value>, String> {
     match change {
-        None => uh_core::mcp::refresh_plugins_catalog_for(&agent_dir).await,
+        None => {}
         Some(Change::Logout(server)) => {
             let handles = off_loop({
                 let (cwd, agent_dir) = (Arc::clone(&cwd), Arc::clone(&agent_dir));
@@ -114,7 +107,7 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
     let manager = McpManager::from_settings(cwd, agent_dir);
     let stored = AuthStorage::create(agent_dir).get_all();
     manager
-        .service_catalog_views()
+        .plugin_views()
         .into_iter()
         .map(|view| {
             let signed_in = stored
@@ -123,25 +116,13 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
             let mut server = json!({
                 "id": view.service_id,
                 "label": view.label,
-                "source": if view.source == ViewSource::User { "user" } else { "catalog" },
+                "source": "user",
                 "status": view.connection_status.as_str(),
                 "signIn": false,
                 "signedIn": signed_in,
             });
-            if let Some(description) = view.description {
-                server["description"] = json!(description);
-            }
             if let Some(hint) = view.setup_hint {
                 server["hint"] = json!(hint);
-            }
-            if let Some(category) = view.category {
-                server["category"] = json!(category);
-            }
-            if let Some(publisher) = view.publisher {
-                server["publisher"] = json!(publisher);
-            }
-            if let Some(aliases) = view.aliases {
-                server["aliases"] = json!(aliases);
             }
             server
         })
@@ -150,8 +131,7 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
 
 /// The memo key: the `cwd` and `agent_dir` that shape the rows, plus the
 /// mtimes of the files the rows are built from. A change to any of them (a
-/// token, a logout, a settings edit, a local `mcp-services.json` edit, or a
-/// catalog snapshot refresh) moves the key and rebuilds.
+/// token, a logout, or a settings edit) moves the key and rebuilds.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ListKey {
     cwd: PathBuf,
@@ -159,13 +139,6 @@ struct ListKey {
     settings: Option<u64>,
     connections: Option<u64>,
     auth: Option<u64>,
-    services: Option<u64>,
-    catalog: Option<u64>,
-    /// The mtimes of the declared `mcpCatalogSources` files, in the
-    /// declared order (a missing file is a stable `None` component): the
-    /// resolved catalog rows are built from them, so an edit to any one
-    /// must move the key. Over-invalidation is fine; a stale row is not.
-    catalog_sources: Vec<Option<u64>>,
 }
 
 /// The process-global memo of built `list` rows, keyed by [`ListKey`].
@@ -194,41 +167,7 @@ fn list_cache_key(cwd: &Path, agent_dir: &Path) -> ListKey {
         settings: file_mtime(&agent_dir.join("settings.json")),
         connections: file_mtime(&agent_dir.join("mcp-connections.json")),
         auth: file_mtime(&agent_dir.join("auth.json")),
-        services: file_mtime(&agent_dir.join("mcp-services.json")),
-        catalog: file_mtime(&agent_dir.join(CATALOG_SNAPSHOT_FILE)),
-        catalog_sources: declared_catalog_source_mtimes(cwd, agent_dir),
     }
-}
-
-/// The mtimes of the declared `mcpCatalogSources` files, in declared order.
-/// Mirrors the resolution in `uh_core::mcp` (`SettingsManager::create(cwd,
-/// agent_dir).settings().mcp_catalog_sources`, each path tilde-expanded):
-/// the memo must move when any file the rows are built from changes, not
-/// only when the five well-known files do.
-fn declared_catalog_source_mtimes(cwd: &Path, agent_dir: &Path) -> Vec<Option<u64>> {
-    let declared = uh_core::settings::SettingsManager::create(cwd, agent_dir)
-        .settings()
-        .mcp_catalog_sources
-        .clone()
-        .unwrap_or_default();
-    declared
-        .iter()
-        .map(|path| file_mtime(&expand_declared_path(path)))
-        .collect()
-}
-
-/// The `~`-relative expansion the catalog resolution applies to a declared
-/// source path (`uh_core::mcp::manager_catalog::expand_tilde`, private).
-fn expand_declared_path(path: &str) -> PathBuf {
-    if path == "~" {
-        return std::env::var("HOME").map_or_else(|_| PathBuf::from("~"), PathBuf::from);
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
 }
 
 /// Drop any memoized rows for `agent_dir`: a token or logout changed the

@@ -56,7 +56,7 @@ impl Generation {
 /// aggregate — so the window's prefix totals match a full read. The
 /// sidecar is plain serde JSON without `deny_unknown_fields`: keys this
 /// format does not read are ignored on load.
-pub(super) const SNAPSHOT_VERSION: u32 = 9;
+pub(super) const SNAPSHOT_VERSION: u32 = 10;
 
 #[derive(Clone, Serialize, Deserialize)]
 // The mirrored TS API shape is deliberate (the booleans are the
@@ -88,14 +88,6 @@ pub(super) struct Snapshot {
     /// `todo`, so a compacted session resumes with its decisions intact).
     #[serde(default)]
     pub ledger: Option<crate::ledger::LedgerState>,
-    /// Whether the active branch already carries an
-    /// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] row: the
-    /// subscription warning's once-per-session-lifecycle gate, hydrated
-    /// from the walk. Older sidecars deserialize this as
-    /// `false` (the conservative default: the warning shows again rather
-    /// than being suppressed by a cache that predates the flag).
-    #[serde(default)]
-    pub anthropic_warning_shown: bool,
     pub non_bootstrap: bool,
 }
 fn cache_path(path: &Path) -> PathBuf {

@@ -61,11 +61,6 @@ pub struct ProviderRow {
     /// `getProviderAuthStatus(id).configured`): the onboarding picker's
     /// connected check, distinct from the display indicator.
     pub configured: bool,
-    /// Whether this build carries the row's login flow. An unavailable
-    /// row renders dimmed with the "not available" annotation and Enter
-    /// is inert — the menu states the dead-end BEFORE selection instead
-    /// of error-walling after it.
-    pub available: bool,
 }
 
 /// The outcome of one login/logout flow: the status row to show, the
