@@ -19,8 +19,10 @@
 //! the sink surface this feature needs (one JSON object per line, `ts`/
 //! `level`/`component`/`msg`/`pid` reserved keys, rotation at the TS cap).
 //!
-//! Zero overhead when disabled: the wrappers pass straight through with no
-//! timestamps, no payload serialization, and no log entries.
+//! Zero logging overhead when disabled: the wrappers pass straight through
+//! with no payload serialization and no log entries. The stream seam still
+//! observes first-token and done (untouched request options) so the session
+//! averages ([`RequestTimingStats`]) keep feeding the TUI status bar.
 //!
 //! Correlation mapping: TS keys the dispatch timestamp by the context array
 //! and the prompt-build timing by the fresh per-turn LLM messages array
@@ -246,6 +248,13 @@ impl RequestTimingWiring {
     pub fn seq_counter(self: &Arc<Self>) -> Arc<RequestSeqCounter> {
         Arc::new(RequestSeqCounter(Arc::clone(&self.request_seq)))
     }
+
+    /// The shared handle of the session averages: the engine wiring hands
+    /// it to the session, whose usage report the TUI status bar reads.
+    #[must_use]
+    pub fn stats_handle(self: &Arc<Self>) -> Arc<RequestTimingStats> {
+        Arc::clone(&self.stats)
+    }
 }
 
 impl RequestSeqCounter {
@@ -268,6 +277,86 @@ impl RequestSeqCounter {
     }
 }
 
+/// Session averages over completed requests, fed by the summary each
+/// request emits at stream-done. The TUI status bar shows them (through
+/// the session usage report): mean time-to-first-token and output
+/// throughput. In-memory only, per session, never persisted.
+#[derive(Debug, Default)]
+pub struct RequestTimingStats {
+    inner: Mutex<RequestTimingStatsInner>,
+}
+
+#[derive(Debug, Default)]
+struct RequestTimingStatsInner {
+    ttft_ms_total: f64,
+    ttft_samples: u64,
+    output_tokens: u64,
+    generation_ms_total: f64,
+}
+
+/// The session averages at a moment (`None` until a completed request
+/// measured the phase).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RequestTimingAverages {
+    /// Mean dispatch (or stream entry) to first content token, in ms.
+    pub avg_ttft_ms: Option<f64>,
+    /// Total output tokens over the summed generation spans
+    /// (first token to stream done), in tokens per second.
+    pub avg_tokens_per_sec: Option<f64>,
+}
+
+impl RequestTimingStats {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one completed request: its time-to-first-token and its
+    /// generation span with the output tokens produced. An absent phase
+    /// (no first token observed) and a zero-token reply add nothing to
+    /// their own average.
+    pub(crate) fn record(
+        &self,
+        ttft_ms: Option<f64>,
+        generation_ms: Option<f64>,
+        output_tokens: u64,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ttft_ms) = ttft_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+            inner.ttft_ms_total += ttft_ms;
+            inner.ttft_samples += 1;
+        }
+        if output_tokens > 0 {
+            if let Some(generation_ms) =
+                generation_ms.filter(|ms| ms.is_finite() && *ms > 0.0)
+            {
+                inner.output_tokens += output_tokens;
+                inner.generation_ms_total += generation_ms;
+            }
+        }
+    }
+
+    /// The session averages: the mean TTFT over completed requests, and
+    /// the throughput over the summed generation spans, so a long reply
+    /// weighs by its duration rather than by one vote per request.
+    #[must_use]
+    pub fn snapshot(&self) -> RequestTimingAverages {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        RequestTimingAverages {
+            avg_ttft_ms: (inner.ttft_samples > 0)
+                .then(|| inner.ttft_ms_total / inner.ttft_samples as f64),
+            avg_tokens_per_sec: (inner.generation_ms_total > 0.0 && inner.output_tokens > 0)
+                .then(|| inner.output_tokens as f64 / (inner.generation_ms_total / 1000.0)),
+        }
+    }
+}
+
 /// Per-session timing state: the TS module-level `WeakMap`s (dispatch,
 /// prompt build) and the request-sequence counter, bundled because the Rust
 /// seams share one session wiring.
@@ -277,6 +366,8 @@ pub struct RequestTimingWiring {
     /// The outbound body capture; `None` captures nothing (the timeline
     /// stays at phases and byte counts).
     payload_capture: Option<RequestPayloadCapture>,
+    /// The session averages every summary feeds (see [`RequestTimingStats`]).
+    stats: Arc<RequestTimingStats>,
     dispatch: Mutex<Option<Instant>>,
     prompt_build: Mutex<Option<PromptBuildTiming>>,
     request_seq: Arc<AtomicU64>,
@@ -290,6 +381,7 @@ impl RequestTimingWiring {
             enabled,
             log,
             payload_capture: None,
+            stats: Arc::new(RequestTimingStats::new()),
             dispatch: Mutex::new(None),
             prompt_build: Mutex::new(None),
             request_seq: Arc::new(AtomicU64::new(0)),
@@ -494,8 +586,32 @@ pub fn instrument_stream_fn(wiring: Arc<RequestTimingWiring>, stream_fn: StreamF
                 // with the request) so a re-enabled later request can never
                 // inherit it; a non-matching entry (another loop's pending
                 // state) stays put.
-                wiring.take_prompt_build(context.messages.as_ptr() as usize);
-                return stream_fn(model, context, options).await;
+                let prompt_build = wiring.take_prompt_build(context.messages.as_ptr() as usize);
+                // Silent timing: the request options pass through untouched
+                // (no payload measurement, no log entry) and only the
+                // stream is observed, so the session averages still feed
+                // the TUI status bar while the timing log is off. No
+                // sequence number is allocated or published.
+                let timing = Arc::new(RequestTiming::new(
+                    &model,
+                    &options,
+                    0,
+                    prompt_build,
+                    wiring.log().clone(),
+                    None,
+                    Some(wiring.stats_handle()),
+                    true,
+                ));
+                return match stream_fn(model, context, options).await {
+                    Ok(stream) => Ok(Box::new(TimingStream {
+                        inner: stream,
+                        timing,
+                    }) as Box<dyn ModelStream>),
+                    Err(error) => {
+                        timing.emit_summary(Outcome::Failed);
+                        Err(error)
+                    }
+                };
             }
             let prompt_build = wiring.take_prompt_build(context.messages.as_ptr() as usize);
             let request_seq = match prompt_build {
@@ -511,6 +627,8 @@ pub fn instrument_stream_fn(wiring: Arc<RequestTimingWiring>, stream_fn: StreamF
                 // The tool rows correlate on the number published at
                 // request-sent (the clock owns that store).
                 Some(wiring.seq_counter()),
+                Some(wiring.stats_handle()),
+                false,
             ));
             let mut options = options;
             // The payload hook chains the inner hook first, then measures
