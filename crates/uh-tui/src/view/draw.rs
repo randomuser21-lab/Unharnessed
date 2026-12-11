@@ -109,10 +109,17 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         hits.retain(|hit| hit.y < covered);
         spots.extend(picks);
     }
+    // The plan the kernel mirrors on disk: read once for the panel that
+    // toggles it over the conversation and for its section in the kernel
+    // panel on the right, where a plan the agent made stands unprompted.
+    let plan = if ui.todo || panel > RAIL {
+        crate::todo::read(chat.saved.as_ref()).unwrap_or_default()
+    } else {
+        uh_core::todos::TodoState::default()
+    };
     // The read-only plan panel, over the conversation's last rows.
     if ui.todo {
-        let state = crate::todo::read(chat.saved.as_ref()).unwrap_or_default();
-        if let Some(covered) = crate::todo::draw(canvas, &state, area) {
+        if let Some(covered) = crate::todo::draw(canvas, &plan, area) {
             hits.retain(|hit| hit.y < covered);
         }
     }
@@ -137,7 +144,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
     if panel == RAIL {
         spots.extend(rail(canvas, &chat.kernel, ui, area, now));
     } else if panel > 0 {
-        let (rows, marks, most) = self::panel(canvas, &chat.kernel, ui, area, now);
+        let (rows, marks, most) = self::panel(canvas, &chat.kernel, &plan, ui, area, now);
         hits.extend(rows);
         spots.extend(marks);
         scrolls = Some((area.0, most));
@@ -1264,7 +1271,7 @@ fn run_lines(
 
 #[cfg(test)]
 mod tests {
-    use super::short;
+    use super::*;
 
     // How a count is shortened: the unit it is read in, and the one it
     // rounds up to rather than read as a thousand thousands.
@@ -1278,5 +1285,63 @@ mod tests {
         assert_eq!(short(999_999), "1M");
         assert_eq!(short(1_000_000), "1M");
         assert_eq!(short(1_200_000), "1.2M");
+    }
+
+    /// A saved session whose plan mirror holds one step per status, laid
+    /// out as the kernel writes it: `<root>/sessions/<id>.jsonl` beside
+    /// `<root>/session-artifacts/<id>/plan.md`.
+    fn saved_with_plan(tag: &str) -> (std::path::PathBuf, Chat) {
+        let root =
+            std::env::temp_dir().join(format!("uh-tui-draw-plan-{tag}-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        let mirror = root.join("session-artifacts").join("sess");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&mirror).unwrap();
+        let file = sessions.join("sess.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        std::fs::write(
+            mirror.join("plan.md"),
+            "# Plan\n\n## Phase 1\n- [ ] (1) first step\n- [~] (2) second step\n- [x] (3) third step\n",
+        )
+        .unwrap();
+        let mut chat = Chat::default();
+        chat.saved = Some(("sess".to_string(), file.to_string_lossy().into_owned()));
+        (root, chat)
+    }
+
+    #[test]
+    fn the_kernel_panel_shows_the_plan_without_anything_toggled() {
+        let (root, chat) = saved_with_plan("panel");
+        let ui = Ui {
+            live: true,
+            ..Ui::default()
+        };
+        let mut canvas = Canvas::new(140, 40);
+        let mut kept = Kept::default();
+        draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
+        let shown = canvas.text(0, 0, 139, 39);
+        assert!(shown.contains("Plan"), "{shown}");
+        assert!(shown.contains("[ ] (1) first step"), "{shown}");
+        assert!(shown.contains("[~] (2) second step"), "{shown}");
+        assert!(shown.contains("[x] (3) third step"), "{shown}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_toggled_plan_panel_shows_the_plan_on_a_narrower_screen() {
+        let (root, chat) = saved_with_plan("floating");
+        let ui = Ui {
+            live: true,
+            todo: true,
+            ..Ui::default()
+        };
+        let mut canvas = Canvas::new(80, 24);
+        let mut kept = Kept::default();
+        draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
+        let shown = canvas.text(0, 0, 79, 23);
+        assert!(shown.contains("[ ] (1) first step"), "{shown}");
+        assert!(shown.contains("[~] (2) second step"), "{shown}");
+        assert!(shown.contains("[x] (3) third step"), "{shown}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
