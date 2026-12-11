@@ -2,60 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A validated provider identifier. Provider IDs are non-empty strings
-/// containing only ASCII alphanumerics, hyphens, and underscores.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderId(String);
-
-impl ProviderId {
-    /// Create a new ProviderId, validating the format.
-    pub fn new(id: impl Into<String>) -> Result<Self, &'static str> {
-        let id = id.into();
-        if id.is_empty() {
-            return Err("provider_id must not be empty");
-        }
-        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') {
-            return Err("provider_id must contain only ASCII alphanumerics, hyphens, underscores, and colons");
-        }
-        Ok(Self(id))
-    }
-
-    /// Create a new ProviderId without validation (for internal use with known-good values).
-    pub(crate) fn new_unchecked(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    /// Get the underlying string.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for ProviderId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::borrow::Borrow<str> for ProviderId {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<ProviderId> for String {
-    fn from(id: ProviderId) -> String {
-        id.0
-    }
-}
-
 /// The only credential shape this build issues or accepts: an API key
 /// (`openai-completions` configuration). The former `oauth` and
 /// `mcp_static_token` variants were removed (MCP OAuth removed; see
@@ -80,21 +26,13 @@ impl std::fmt::Debug for AuthCredential {
     }
 }
 
-impl AuthCredential {
-    #[must_use]
-    pub fn credential_type(&self) -> &'static str {
-        match self {
-            AuthCredential::ApiKey { .. } => "api_key",
-        }
-    }
-}
-
-/// auth.json document: provider id -> credential. Entries that are not
-/// API-key credentials (legacy `oauth` / `mcp_static_token` shapes from
-/// earlier builds, or otherwise unrecognised) are ignored by
-/// [`AuthStorageData::credential`] with a one-time-per-provider warning:
-/// a legacy auth.json must never block startup, and removed credential
-/// shapes are never silently submitted as a credential.
+/// In-memory credential snapshot: provider id -> credential. This is
+/// no longer read from any file (the `auth.json` store is deleted);
+/// entries that are not API-key credentials (legacy `oauth` /
+/// `mcp_static_token` shapes from earlier builds, or otherwise
+/// unrecognised) are ignored by [`AuthStorageData::credential`] with a
+/// one-time-per-provider warning, and removed credential shapes are
+/// never silently submitted as a credential.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthStorageData(pub serde_json::Map<String, serde_json::Value>);
 
@@ -121,7 +59,7 @@ impl AuthStorageData {
         if let Ok(credential) = serde_json::from_value(value.clone()) {
             return Some(credential);
         }
-        // Warn once per provider per process: a legacy auth.json
+        // Warn once per provider per process: a legacy snapshot
         // full of removed `oauth` / `mcp_static_token` entries
         // must not spam the log on every lookup.
         static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -158,14 +96,26 @@ impl AuthStorageData {
 }
 
 /// Where a usable credential came from.
+///
+/// Only [`AuthSource::Stored`] (the in-memory snapshot) has a producer
+/// now. `Runtime`, `Environment`, `Fallback` and `Stale` are retained
+/// solely so the not-yet-deleted surfaces' exhaustive matches keep
+/// compiling until the merge that removes them; new code must not
+/// produce them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthSource {
     Stored,
     Runtime,
+    // No producer: environment-variable keys were deleted with
+    // the env-key resolution in uh-ai. The variant is retained only so the
+    // not-yet-deleted surfaces' exhaustive matches keep compiling
+    // until the merge that removes them; new code must not produce it.
     Environment,
     Fallback,
-    /// Marked stale; kept for a later explicit re-login.
+    /// Marked stale in the deleted store. No producer remains; the
+    /// variant is retained only so the not-yet-deleted surfaces'
+    /// exhaustive matches keep compiling until the merge.
     Stale,
 }
 
@@ -176,26 +126,6 @@ pub struct AuthStatus {
     pub configured: bool,
     pub source: Option<AuthSource>,
     pub label: Option<String>,
-}
-
-/// A stale-marking token for one credential source value.
-#[derive(Clone, PartialEq)]
-pub struct AuthSourceToken {
-    pub provider: ProviderId,
-    pub source: AuthSource,
-    pub identity_fingerprint: String,
-    pub value_fingerprint: String,
-}
-
-impl std::fmt::Debug for AuthSourceToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthSourceToken")
-            .field("provider", &self.provider.as_str())
-            .field("source", &self.source)
-            .field("identity_fingerprint", &"[redacted]")
-            .field("value_fingerprint", &"[redacted]")
-            .finish()
-    }
 }
 
 #[cfg(test)]
@@ -245,15 +175,4 @@ mod tests {
         assert_eq!(data.keys().len(), 3);
     }
 
-    #[test]
-    fn provider_id_validation() {
-        assert!(ProviderId::new("openai").is_ok());
-        assert!(ProviderId::new("google-vertex").is_ok());
-        assert!(ProviderId::new("amazon-bedrock").is_ok());
-        assert!(ProviderId::new("custom_provider").is_ok());
-        assert!(ProviderId::new("mcp:fixture").is_ok());
-        assert!(ProviderId::new("").is_err());
-        assert!(ProviderId::new("invalid provider").is_err());
-        assert!(ProviderId::new("invalid@provider").is_err());
-    }
 }

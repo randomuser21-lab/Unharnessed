@@ -1,4 +1,4 @@
-//! `ModelRegistry`: holds the user custom (models.json) entries; resolves
+//! `ModelRegistry`: holds the user custom (models.toml) entries; resolves
 //! request auth per provider/model. Port of model-registry.ts.
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,7 +10,7 @@ use crate::auth::manager::AuthStorage;
 
 use super::custom::{load_custom_models_from_config, CustomModelsResult};
 
-/// Request-auth bits a provider can configure in models.json.
+/// Request-auth bits a provider can configure in models.toml.
 #[derive(Clone, Default)]
 pub struct ProviderRequestConfig {
     pub api_key: Option<String>,
@@ -83,7 +83,7 @@ impl std::fmt::Debug for ResolvedRequestAuth {
 /// Composed model catalog with auth-aware availability.
 pub struct ModelRegistry {
     pub auth: AuthStorage,
-    models_json_path: Option<PathBuf>,
+    models_toml_path: Option<PathBuf>,
     models: Vec<Model>,
     load_error: Option<String>,
     provider_request_configs: HashMap<String, ProviderRequestConfig>,
@@ -91,18 +91,18 @@ pub struct ModelRegistry {
 }
 
 impl ModelRegistry {
-    pub fn create(auth: AuthStorage, models_json_path: impl Into<PathBuf>) -> Self {
-        Self::new(auth, Some(models_json_path.into()))
+    pub fn create(auth: AuthStorage, models_toml_path: impl Into<PathBuf>) -> Self {
+        Self::new(auth, Some(models_toml_path.into()))
     }
 
     pub fn in_memory(auth: AuthStorage) -> Self {
         Self::new(auth, None)
     }
 
-    fn new(auth: AuthStorage, models_json_path: Option<PathBuf>) -> Self {
+    fn new(auth: AuthStorage, models_toml_path: Option<PathBuf>) -> Self {
         let mut registry = Self {
             auth,
-            models_json_path,
+            models_toml_path,
             models: Vec::new(),
             load_error: None,
             provider_request_configs: HashMap::new(),
@@ -112,7 +112,7 @@ impl ModelRegistry {
         registry
     }
 
-    /// Error from loading models.json, if any.
+    /// Error from loading models.toml, if any.
     pub fn get_error(&self) -> Option<&str> {
         self.load_error.as_deref()
     }
@@ -140,30 +140,18 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Models `rlm.find_models` may search: auth-configured, and not on a
-    /// stale or expired provider credential. The per-model status probe
-    /// is answered once per provider (the port of TS #2479's
-    /// `_authenticatedRlmModels` memo — same stability argument as
-    /// [`Self::get_available`]).
+    /// Models `rlm.find_models` may search: the auth-configured ones.
+    /// (Credentials no longer become stale or expire in a store: a
+    /// rejected key is handled by the provider failover chain only.)
     pub fn get_rlm_searchable_models(&self) -> Vec<&Model> {
-        let mut status_by_provider: HashMap<&str, bool> = HashMap::new();
         self.get_available()
-            .into_iter()
-            .filter(|model| {
-                *status_by_provider
-                    .entry(model.provider.as_str())
-                    .or_insert_with(|| {
-                        let status = self.auth.get_auth_status(&model.provider);
-                        status.source != Some(crate::auth::types::AuthSource::Stale)
-                            && status.label.as_deref() != Some("expired")
-                    })
-            })
-            .collect()
     }
 
+    /// Configured means `models.toml` carries request auth for the
+    /// provider (a literal `api_key`, `headers`, or `auth_header`).
+    /// There is no credential store to consult anymore.
     pub fn has_configured_auth(&self, model: &Model) -> bool {
-        self.auth.has_auth(&model.provider)
-            || self.has_configured_provider_request_auth(&model.provider)
+        self.has_configured_provider_request_auth(&model.provider)
     }
 
     fn has_configured_provider_request_auth(&self, provider: &str) -> bool {
@@ -173,21 +161,22 @@ impl ModelRegistry {
         if config.headers.is_some() || config.auth_header.is_some() {
             return true;
         }
-        config.api_key.as_deref().is_some_and(|key| {
-            crate::auth::resolve_config_value::resolve_config_value(key).is_some()
-        })
+        // The configured key is a literal: non-empty means configured.
+        config
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
     }
 
     pub fn refresh(&mut self) {
         self.provider_request_configs.clear();
         self.model_request_headers.clear();
         self.load_error = None;
-        self.auth.reload();
         self.load_models();
     }
 
     fn load_models(&mut self) {
-        let path = self.models_json_path.clone();
+        let path = self.models_toml_path.clone();
         let result = match &path {
             Some(path) => self.load_custom_models_file(path),
             None => CustomModelsResult::default(),
@@ -199,19 +188,24 @@ impl ModelRegistry {
     }
 
     fn load_custom_models_file(&mut self, path: &Path) -> CustomModelsResult {
+        // A legacy `models.json` path resolves to its `models.toml`
+        // sibling (warned once in `resolve_models_toml_path`); the file
+        // actually read is always the TOML one.
+        let path_buf = super::custom::resolve_models_toml_path(path);
+        let path = path_buf.as_path();
         if !path.exists() {
             return CustomModelsResult::default();
         }
         let Ok(content) = std::fs::read_to_string(path) else {
             return CustomModelsResult {
                 error: Some(format!(
-                    "Failed to load models.json\n\nFile: {}",
+                    "Failed to load models.toml\n\nFile: {}",
                     path.display()
                 )),
                 ..Default::default()
             };
         };
-        // Parse models.json once: the same parsed document feeds both the
+        // Parse models.toml once: the same parsed document feeds both the
         // custom-model build and the provider/model request config below
         // (it used to be parsed twice per load).
         let config = super::custom::parse_models_config(&content);
@@ -264,7 +258,7 @@ impl ModelRegistry {
         }
         if let Some(error) = &result.error {
             // Keep built-ins only; message mirrors the TS load failure format.
-            if !error.contains("models.json") {
+            if !error.contains("models.toml") {
                 result.error = Some(format!("{error}\n\nFile: {}", path.display()));
             }
         }
@@ -302,22 +296,13 @@ impl ModelRegistry {
         model: &Model,
         request_headers: Option<&BTreeMap<String, String>>,
     ) -> ResolvedRequestAuth {
-        let stored = self
-            .auth
-            .get_api_key_with_source_token(&model.provider, false);
-        let mut api_key = stored.api_key;
+        // The `models.toml` literal is the only key source: no store,
+        // no environment, no command resolution.
         let provider_config = self.provider_request_configs.get(&model.provider).cloned();
-        if api_key.is_none() {
-            if let Some(config) = &provider_config {
-                if let Some(configured) = &config.api_key {
-                    if let Some(resolved) =
-                        crate::auth::resolve_config_value::resolve_config_value(configured)
-                    {
-                        api_key = Some(resolved);
-                    }
-                }
-            }
-        }
+        let api_key = provider_config
+            .as_ref()
+            .and_then(|config| config.api_key.clone())
+            .filter(|key| !key.trim().is_empty());
         let provider_headers = provider_config
             .as_ref()
             .and_then(|config| config.headers.clone());

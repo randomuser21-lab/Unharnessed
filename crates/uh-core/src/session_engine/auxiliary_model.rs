@@ -11,7 +11,7 @@ use uh_types::ai::Model;
 
 /// The routing context: the working directory and agent directory the
 /// settings (`auxiliaryModel`, `allowedModels`) and the model registry
-/// (`models.json`, auth storage) resolve against. Embeddings wire one at
+/// (`models.toml`, auth storage) resolve against. Embeddings wire one at
 /// session assembly; `None` at a call site keeps the session model
 /// (verification harnesses, in-memory sessions).
 #[derive(Debug, Clone)]
@@ -21,7 +21,7 @@ pub struct AuxiliaryModelContext {
 }
 
 /// The session fallback for a summarizer call, WITH its merged request
-/// headers: the registry (auth storage + models.json) is the single owner
+/// headers: the registry (auth storage + models.toml) is the single owner
 /// of the team header, so a fallback call ships the stored team exactly
 /// like the session's own requests (TS `_resolveAuxiliaryModel`'s fallback
 /// resolves through the same storage the session request path uses).
@@ -32,7 +32,7 @@ pub(crate) fn session_fallback_with_headers(
 ) -> ResolvedAuxiliaryModel {
     let auth = crate::auth::AuthStorage::create(&context.agent_dir);
     let mut registry =
-        crate::models::ModelRegistry::create(auth, context.agent_dir.join("models.json"));
+        crate::models::ModelRegistry::create(auth, context.agent_dir.join("models.toml"));
     let resolved = registry.get_api_key_and_headers(session_model, session_model.headers.as_ref());
     ResolvedAuxiliaryModel {
         model: session_model.clone(),
@@ -116,12 +116,12 @@ pub fn resolve_auxiliary_model(
             return fallback();
         }
     }
-    // The TS find runs over the authenticated, non-stale catalog
+    // The TS find runs over the authenticated catalog
     // (`_authenticatedRlmModels`); the registry's searchable set is the
-    // same filter.
+    // same filter (credentials no longer go stale).
     let auth = crate::auth::AuthStorage::create(&context.agent_dir);
     let mut registry =
-        crate::models::ModelRegistry::create(auth, context.agent_dir.join("models.json"));
+        crate::models::ModelRegistry::create(auth, context.agent_dir.join("models.toml"));
     let model = registry
         .get_rlm_searchable_models()
         .into_iter()
@@ -170,21 +170,21 @@ mod tests {
         .unwrap()
     }
 
-    /// The custom provider the auxiliary model lives under (an `apiKey` on
+    /// The custom provider the auxiliary model lives under (an `api_key` on
     /// the provider config is configured auth for the registry).
-    const MODELS_JSON: &str = r#"{
-      "providers": {
-        "testaux": {
-          "baseUrl": "http://localhost:9",
-          "apiKey": "aux-key",
-          "api": "openai-completions",
-          "models": [ { "id": "aux-model", "name": "Aux Model", "contextWindow": 128000 } ]
-        }
-      }
-    }"#;
+    const MODELS_TOML: &str = r#"
+    [providers.testaux]
+    base_url = "http://localhost:9"
+    api_key = "aux-key"
+    api = "openai-completions"
+    [[providers.testaux.models]]
+    id = "aux-model"
+    name = "Aux Model"
+    context_window = 128000
+    "#;
 
     /// The tempdir must outlive the resolve call (the registry reads
-    /// models.json on demand); each test keeps the handle in scope.
+    /// models.toml on demand); each test keeps the handle in scope.
     fn context_with_settings(
         settings: &serde_json::Value,
     ) -> (tempfile::TempDir, AuxiliaryModelContext) {
@@ -194,7 +194,7 @@ mod tests {
             serde_json::to_string_pretty(&settings).unwrap(),
         )
         .unwrap();
-        std::fs::write(dir.path().join("models.json"), MODELS_JSON).unwrap();
+        std::fs::write(dir.path().join("models.toml"), MODELS_TOML).unwrap();
         let context = AuxiliaryModelContext {
             cwd: dir.path().to_path_buf(),
             agent_dir: dir.path().to_path_buf(),
