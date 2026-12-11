@@ -79,24 +79,53 @@ fn image_route_catalog_key(
 }
 
 /// Runs `f` against the image-route catalog memo for `agent_dir`, rebuilding
-/// it (under the lock) when the agent dir or the auth.json/models.json stat
-/// identity changed. `f` clones out what it needs, so no lock is held across
-/// the caller's work.
+/// it when the agent dir or the auth.json/models.json stat identity changed.
+/// The catalog is built OUTSIDE the lock; the lock is only held to check
+/// freshness and to store-if-stale. A poisoned lock is recovered via
+/// `unwrap_or_else(PoisonError::into_inner)` (the pattern config.rs:121 uses
+/// for its test lock).
 fn with_image_route_catalog<R>(
     agent_dir: &std::path::Path,
     f: impl FnOnce(&ImageRouteCatalog) -> R,
 ) -> R {
     let key = image_route_catalog_key(agent_dir);
     let cache = IMAGE_ROUTE_CATALOG.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = cache.lock().expect("image route catalog lock");
-    let fresh = match guard.as_ref() {
-        Some(cached) => cached.agent_dir == key.0 && cached.stamp == key.1,
-        None => false,
+
+    // Fast path: check freshness under the lock (with poison recovery).
+    let fresh = {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(cached) => cached.agent_dir == key.0 && cached.stamp == key.1,
+            None => false,
+        }
     };
-    if !fresh {
-        *guard = Some(build_image_route_catalog(agent_dir));
+
+    if fresh {
+        // Still fresh: just read under the lock.
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        return f(guard.as_ref().expect("image route catalog exists"));
     }
-    f(guard.as_ref().expect("image route catalog just built"))
+
+    // Stale or missing: build the catalog OUTSIDE the lock.
+    let catalog = build_image_route_catalog(agent_dir);
+
+    // Store-if-stale: re-acquire the lock, re-check freshness, and store only
+    // if still stale. Another thread may have rebuilt in the meantime.
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let still_stale = match guard.as_ref() {
+        Some(cached) => cached.agent_dir != key.0 || cached.stamp != key.1,
+        None => true,
+    };
+    if still_stale {
+        *guard = Some(catalog);
+    }
+    f(guard.as_ref().expect("image route catalog just built or already present"))
 }
 
 /// The full catalog resolution over `agent_dir` (the memo's slow path): the
@@ -156,6 +185,14 @@ fn image_route_catalog(
     with_image_route_catalog(agent_dir, |catalog| {
         (catalog.available.clone(), catalog.resolvable_auth.clone())
     })
+}
+
+/// Prebuild the image-route catalog memo for `agent_dir` so the first
+/// `decide()` call hits the cache instead of doing catalog/auth resolution
+/// on the caller's thread. Called from the engine-build `spawn_blocking`
+/// seam (see `print_runtime::engine::build_headless_engine_with`).
+pub(crate) fn prebuild_image_route_catalog(agent_dir: &std::path::Path) {
+    let _ = image_route_catalog(agent_dir);
 }
 
 /// The resolved request auth for one `(provider, id)` from the same memo

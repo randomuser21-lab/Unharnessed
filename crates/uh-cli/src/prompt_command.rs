@@ -18,26 +18,48 @@ struct PromptCommandArgs {
 
 fn parse_args(args: &[String]) -> Result<PromptCommandArgs, String> {
     let mut parsed = PromptCommandArgs::default();
-    let mut rest = args.iter();
+    let mut rest = args.iter().peekable();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--json" => parsed.json = true,
             "--model" => {
-                let Some(value) = rest.next() else {
-                    return Err("--model requires a value".to_string());
-                };
-                parsed.model = Some(value.clone());
+                let value = parse_option_value(&mut rest, "--model")?;
+                parsed.model = Some(value);
             }
             "--cwd" => {
-                let Some(value) = rest.next() else {
-                    return Err("--cwd requires a value".to_string());
-                };
-                parsed.cwd = Some(value.clone());
+                let value = parse_option_value(&mut rest, "--cwd")?;
+                parsed.cwd = Some(value);
+            }
+            other if other.starts_with("--") => {
+                // Handle --key=value form
+                if let Some((key, value)) = other.split_once('=') {
+                    match key {
+                        "--model" => parsed.model = Some(value.to_string()),
+                        "--cwd" => parsed.cwd = Some(value.to_string()),
+                        _ => return Err(format!("unknown option {key:?}")),
+                    }
+                } else {
+                    return Err(format!("unknown option {other:?}"));
+                }
             }
             other => return Err(format!("unknown option {other:?}")),
         }
     }
     Ok(parsed)
+}
+
+/// Parse an option value, accepting either the next positional argument or
+/// an `--key=value` form (handled by the caller). Rejects a following
+/// `--...` token as a missing value to match clap conventions.
+fn parse_option_value<'a, I>(rest: &mut std::iter::Peekable<I>, option: &str) -> Result<String, String>
+where
+    I: Iterator<Item = &'a String>,
+{
+    match rest.peek() {
+        Some(next) if next.starts_with("--") => Err(format!("{option} requires a value")),
+        Some(_) => Ok(rest.next().unwrap().clone()),
+        None => Err(format!("{option} requires a value")),
+    }
 }
 
 /// Run the `prompt` command; returns the process exit code.
