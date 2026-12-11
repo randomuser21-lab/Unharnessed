@@ -14,9 +14,9 @@ its name so the ACP code stays where it was.
   context window, input kinds and price in `_meta`); `session/prompt` drives
   one engine turn with follow-up queueing; `session/set_config_option`
   applies a picker selection, saved as the settings default the next process
-  starts on. The pickers follow the provider logins and the model catalog,
-  refreshed at startup, hourly and after each login or logout (a model left
-  without credentials switches to the preferred available one);
+  starts on. The pickers follow the model catalog, refreshed at startup,
+  hourly and on a `_unharnessed/providers/reload` (a model left without
+  credentials switches to the preferred available one);
   `session/cancel` and `session/close` stop work (close flushes the kernel
   snapshot). Every frame leaves through one ordered write queue, so responses
   and `session/update` notifications interleave in publication order, with
@@ -29,11 +29,11 @@ its name so the ACP code stays where it was.
   runs, the agent starts the turn itself (`acp/prompt.rs`, `start_wake_turn`):
   it streams like a prompt turn but answers no request, and a client prompt
   waits for it to settle. The `_unharnessed/providers/*` ACP methods
-  (`acp/providers.rs`) list the providers, save or remove an API key, and run
-  saving an API key for the configured OpenAI-compatible endpoint.
-- `provider_auth` — the provider-login contract the ACP methods drive:
-  the `ProviderAuthCommands` trait (implemented by uh-cli, the
-  composition root).
+  (`acp/providers.rs`) list the providers and reload the catalog; there is
+  no key management over ACP (no `set_api_key`, no `logout`).
+- `provider_auth` — the provider catalog the ACP methods drive:
+  `ProviderCatalog`, a reader over the agent dir's model configuration
+  (handed in by the composition root through `AcpOptions`).
 - `lease` — the per-session-file runtime lease
   (`<agent-dir>/session-leases/<sha256(path)>.lock`, atomic acquisition, stale
   owner reclaim), so two processes never drive the same session file.
@@ -50,7 +50,7 @@ Background sessions, reattach, multi-session routing, scheduling, sub-agents.
 ## Public API
 
 `acp::run_acp_mode` with `acp::AcpOptions`; `provider_auth`
-(the login contract uh-cli implements); `lease`
+(the provider catalog the ACP methods read); `lease`
 (`acquire_runtime_session_lease`, `SessionLease`, `SessionAlreadyActiveError`);
 `hold_refusal` (`refusal_message`, `HoldIdentity`). The other modules are
 crate-internal.

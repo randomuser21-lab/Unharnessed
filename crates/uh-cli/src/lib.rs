@@ -24,11 +24,6 @@
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/uh-cli/README.md).
 pub(crate) mod args;
-// The provider logins serve the ACP `_unharnessed/providers/*` methods
-// (the terminal UI's login screens); their contract (the command trait)
-// lives in uh-daemon next to the ACP handlers. (The former MCP login
-// modules and the browser/panel login flows were removed.)
-pub(crate) use uh_daemon::provider_auth;
 pub(crate) mod command_registry;
 pub(crate) mod config;
 pub(crate) mod file_processor;
@@ -41,7 +36,6 @@ pub(crate) mod list_models;
 pub(crate) mod mcp_command;
 pub(crate) mod mode;
 pub(crate) mod prompt_command;
-pub(crate) mod provider_login;
 pub(crate) mod public_command;
 pub(crate) mod timed;
 use std::path::PathBuf;
