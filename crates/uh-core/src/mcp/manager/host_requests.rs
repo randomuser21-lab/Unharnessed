@@ -1,5 +1,6 @@
 //! The `mcp.*` host-request handlers the kernel reaches: `mcp.refresh`,
-//! `mcp.config`, `mcp.begin_login` and `mcp.list_connections`.
+//! `mcp.config` and `mcp.list_connections`. (`mcp.begin_login` was
+//! removed with the MCP OAuth login flow.)
 
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use super::McpManager;
 
 impl McpManager {
     /// Register the `mcp.*` host-request handlers onto a handler map
-    /// (TS `McpManager.hostHandlers`): `refresh`/`config`/`begin_login` dispatch
+    /// (TS `McpManager.hostHandlers`): `refresh`/`config` dispatch
     /// plumbing plus `mcp.list_connections`, the user's connections the
     /// kernel's generic `mcp` module reaches for.
     ///
@@ -28,14 +29,13 @@ impl McpManager {
         manager: &Arc<std::sync::Mutex<Self>>,
         handlers: &mut HostRequestHandlers,
     ) {
-        let (auth, acp_servers, acp_servers_for_config, integrations, begin_login) = {
+        let (auth, acp_servers, acp_servers_for_config, integrations) = {
             let manager = manager.lock().unwrap();
             (
                 manager.auth_storage.clone(),
                 manager.acp_servers.clone(),
                 manager.acp_servers.clone(),
                 manager.integrations.clone(),
-                manager.begin_login.clone(),
             )
         };
         handlers.register(
@@ -120,44 +120,14 @@ impl McpManager {
                     if !integration.user_declared {
                         // A catalog service: the kernel dispatches it through
                         // the same generic API once the host resolves it.
-                        // The static-token marker tells the kernel which
-                        // credential store the bearer comes from.
-                        let mut config = serde_json::to_value(&integration.config)
+                        let config = serde_json::to_value(&integration.config)
                             .map_err(anyhow::Error::new)?;
-                        if integration.static_token_eligible {
-                            if let Value::Object(map) = &mut config {
-                                map.insert("credentialSource".to_string(), json!("static-token"));
-                            }
-                        }
                         return Ok(config);
                     }
                     serde_json::to_value(&integration.config).map_err(anyhow::Error::new)
                 })
             }),
         );
-        // Only expose begin_login when an interactive login is actually wired.
-        if let Some(begin_login) = begin_login {
-            handlers.register(
-                "mcp.begin_login",
-                host_handler(move |payload| {
-                    let begin_login = begin_login.clone();
-                    Box::pin(async move {
-                        let server = payload
-                            .data
-                            .get("server")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        if server.is_empty() {
-                            return Err(anyhow::anyhow!("mcp.begin_login requires a server"));
-                        }
-                        let mut future = std::pin::Pin::from(begin_login(server));
-                        future.as_mut().await?;
-                        Ok(json!({}))
-                    })
-                }),
-            );
-        }
         let manager = std::sync::Arc::clone(manager);
         handlers.register(
             "mcp.list_connections",

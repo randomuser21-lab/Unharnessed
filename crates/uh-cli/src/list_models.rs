@@ -85,7 +85,7 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
 fn no_models_available_message() -> String {
     let docs = uh_core::resource_paths::docs_path();
     format!(
-        "No models available. Use /login to log into a provider via OAuth or API key. See:\n  {}\n  {}",
+        "No models available. Use /login to log into a provider via API key. See:\n  {}\n  {}",
         docs.join("providers.md").display(),
         docs.join("models.md").display()
     )

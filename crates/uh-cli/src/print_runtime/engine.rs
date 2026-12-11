@@ -175,7 +175,7 @@ async fn build_headless_engine_with(
         let cwd = config.cwd.clone();
         let agent_dir = config.agent_dir.clone();
         let manager = tokio::task::spawn_blocking(move || {
-            crate::mcp_login::cli_mcp_manager(&cwd, &agent_dir)
+            uh_core::mcp::McpManager::from_settings(&cwd, &agent_dir)
         })
         .await
         .map_err(|error| format!("MCP manager construction failed: {error}"))?;

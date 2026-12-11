@@ -1,8 +1,9 @@
 //! The composition root's provider auth flows behind the TUI's `/login`
 //! and `/logout` (TS `ProviderAuthFlows`): the provider catalog rows with
-//! their auth status, the API-key store, and the MCP device flow.
-//! Subscription/OAuth logins and the Prime Inference flows were removed:
-//! only OpenAI-compatible API keys remain.
+//! their auth status and the API-key store. Subscription/OAuth logins,
+//! the Prime Inference flows, the MCP OAuth device flow and the
+//! web-search credential slot were removed: only OpenAI-compatible API
+//! keys remain.
 
 use std::path::{Path, PathBuf};
 
@@ -10,9 +11,7 @@ use crate::provider_auth::{
     AuthFlow, AuthStatusIndicator, AuthStatusStyle, AuthType, ProviderAuthCommands,
     ProviderAuthFuture, ProviderAuthOutcome, ProviderRow, ProviderRowsFuture,
 };
-use uh_core::auth::{
-    AuthCredential, AuthSource, AuthStatus, SERPER_CREDENTIAL_ID, SERPER_CREDENTIAL_NAME,
-};
+use uh_core::auth::{AuthCredential, AuthSource, AuthStatus};
 use uh_core::models::ModelRegistry;
 
 /// TS `BUILT_IN_PROVIDER_DISPLAY_NAMES` (provider id -> display name):
@@ -30,7 +29,6 @@ const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("openai", "OpenAI"),
     ("openai-compatible", "OpenAI-Compatible"),
     ("ovh-proxy", "OVH Proxy"),
-    ("serper", "Serper"),
     ("together", "Together"),
     ("vercel-ai-gateway", "Vercel AI Gateway"),
     ("xai", "xAI (Grok)"),
@@ -94,14 +92,9 @@ fn status_indicator(
             };
         }
     }
-    if let Some(credential) = credential {
-        let credential_type = match credential {
-            AuthCredential::ApiKey { .. } | AuthCredential::McpStaticToken { .. } => {
-                AuthType::ApiKey
-            }
-            AuthCredential::Oauth { .. } => AuthType::Oauth,
-        };
-        return Some(if credential_type == auth_type {
+    if credential.is_some() {
+        // The only stored credential shape left is an API key.
+        return Some(if auth_type == AuthType::ApiKey {
             AuthStatusIndicator {
                 style: AuthStatusStyle::Success,
                 label: "configured".to_string(),
@@ -109,10 +102,7 @@ fn status_indicator(
         } else {
             AuthStatusIndicator {
                 style: AuthStatusStyle::Warning,
-                label: match credential_type {
-                    AuthType::Oauth => "OAuth configured".to_string(),
-                    AuthType::ApiKey => "API key configured".to_string(),
-                },
+                label: "API key configured".to_string(),
             }
         });
     }
@@ -134,8 +124,6 @@ fn api_key_source_label(source: AuthSource, label: Option<&str>) -> String {
         }
         AuthSource::Runtime => "runtime API key".to_string(),
         AuthSource::Fallback => "custom API key".to_string(),
-        AuthSource::ModelsJsonKey => "key in models.json".to_string(),
-        AuthSource::ModelsJsonCommand => "command in models.json".to_string(),
         AuthSource::Stored | AuthSource::Stale => "unconfigured".to_string(),
     }
 }
@@ -170,9 +158,9 @@ impl ProviderAuth {
 
 impl ProviderAuthCommands for ProviderAuth {
     /// TS `getLoginProviderOptions`: the API-key model providers,
-    /// configured first then by name. The service rows (the MCP OAuth integrations, the
-    /// web-search credential) live on the `/mcp` view (the operator's
-    /// 2026-09-24 `/login`-is-providers-only directive).
+    /// configured first then by name. (The former service rows — MCP
+    /// OAuth integrations and the web-search credential — were removed:
+    /// MCP OAuth removed, no web-search credential slot remains.)
     fn login_options(&self) -> ProviderRowsFuture {
         let provider = self.clone();
         Box::pin(async move {
@@ -215,9 +203,9 @@ impl ProviderAuthCommands for ProviderAuth {
         })
     }
 
-    /// TS `loginProvider`: the API-key store for prompted keys, the MCP
-    /// device flow for integrations; panel-driven MCP OAuth logins route
-    /// through [`ProviderAuth::login_on_panel`].
+    /// TS `loginProvider`: the API-key store for prompted keys.
+    /// Panel-driven logins route through [`ProviderAuth::login_on_panel`]
+    /// (none remain: MCP OAuth was removed).
     fn login(&self, provider: &ProviderRow, api_key: Option<&str>) -> ProviderAuthFuture {
         let provider_row = provider.clone();
         let agent_dir = self.agent_dir.clone();
@@ -232,10 +220,9 @@ impl ProviderAuthCommands for ProviderAuth {
         })
     }
 
-    /// TS `loginProvider` for the panel-driven MCP OAuth flow: the flow drives the inline
-    /// auth panel (progress lines, prompts, the team picker render in
-    /// the TUI; the oneshot replies answer the flow) and never touches
-    /// the terminal.
+    /// TS `loginProvider` for panel-driven flows. No panel flow remains
+    /// (MCP OAuth removed): every row answers the silent cancel in
+    /// `login_blocking_on_panel`; API-key rows use `login`.
     fn login_on_panel(
         &self,
         provider: &ProviderRow,
@@ -273,10 +260,9 @@ impl ProviderAuthCommands for ProviderAuth {
 
 impl ProviderAuth {
     /// The login row build (blocking: the auth store and MCP manager
-    /// locks must stay off the async workers). The operator's 2026-09-24
-    /// directive keeps `/login` providers only: the service rows (the MCP
-    /// OAuth integrations, the web-search credential) live on the `/mcp`
-    /// view instead.
+    /// locks must stay off the async workers). `/login` is providers
+    /// only: the former service rows (MCP OAuth integrations, the
+    /// web-search credential) were removed with those credential kinds.
     fn login_rows_blocking(self) -> Vec<ProviderRow> {
         let provider = self;
         let mut rows: Vec<ProviderRow> = Vec::new();
@@ -349,26 +335,9 @@ impl ProviderAuth {
             let Some(credential) = auth.get_all().credential(&provider_id) else {
                 continue;
             };
-            let auth_type = match credential {
-                AuthCredential::ApiKey { .. } | AuthCredential::McpStaticToken { .. } => {
-                    AuthType::ApiKey
-                }
-                AuthCredential::Oauth { .. } => AuthType::Oauth,
-            };
-            let (is_serper, is_mcp) = (
-                provider_id == SERPER_CREDENTIAL_ID,
-                provider_id.starts_with("mcp:"),
-            );
-            let name = if is_serper {
-                SERPER_CREDENTIAL_NAME.to_string()
-            } else if is_mcp {
-                provider_id
-                    .strip_prefix("mcp:")
-                    .unwrap_or(&provider_id)
-                    .to_string()
-            } else {
-                display_name(&provider_id)
-            };
+            let _ = credential;
+            let auth_type = AuthType::ApiKey;
+            let name = display_name(&provider_id);
             rows.push(ProviderRow {
                 id: provider_id,
                 name,
@@ -392,11 +361,9 @@ impl ProviderAuth {
     }
 }
 
-/// The login flow body (blocking: the auth store and the MCP manager stay
-/// off the async workers). The panel-driven MCP OAuth rows route to
-/// [`login_blocking_on_panel`]; this body serves the panel-prompted key
-/// store, and an OAuth row reaching it answers the silent cancel (the
-/// session routes the panel rows to the panel body).
+/// The login flow body (blocking: the auth store stays off the async
+/// workers). This body serves the prompted-key store; a non-API-key row
+/// reaching it answers the silent cancel.
 fn login_blocking(
     provider_row: &ProviderRow,
     agent_dir: &Path,
@@ -408,11 +375,9 @@ fn login_blocking(
         provider = provider_row.id,
     );
     if provider_row.auth_type == AuthType::Oauth {
-        // The panel-driven flows (the MCP logins, the Prime Inference
-        // login) run on the panel. An OAuth row reaching this
-        // non-panel body answers the silent cancel — the session
-        // routes the panel rows to the panel body, and no row dead-ends
-        // in an after-selection error wall.
+        // No OAuth rows are produced anymore (the credential shape was
+        // removed); one reaching this body answers the silent cancel
+        // instead of an after-selection error wall.
         return ProviderAuthOutcome::Cancelled;
     }
     let Some(api_key) = api_key.filter(|key| !key.is_empty()) else {
@@ -451,46 +416,15 @@ fn login_blocking(
     ))
 }
 
-/// The login flow body for the panel-driven MCP OAuth rows: blocking on
-/// the dedicated thread — the
-/// flow awaits its transport AND the panel's prompt/picker replies (the
-/// answers arrive from the TUI loop's thread), and the inline auth panel
-/// carries every surface the plain terminal used to.
+/// The panel-login body: no panel-driven flow remains (MCP OAuth was
+/// removed with `mcp_login`), so every row answering here is the silent
+/// cancel. Kept as the `login_on_panel` trait arm's body.
 fn login_blocking_on_panel(
-    provider_row: &ProviderRow,
-    cwd: PathBuf,
-    agent_dir: PathBuf,
-    panel: crate::auth_panel::AuthPanelHandle,
+    _provider_row: &ProviderRow,
+    _cwd: PathBuf,
+    _agent_dir: PathBuf,
+    _panel: crate::auth_panel::AuthPanelHandle,
 ) -> ProviderAuthOutcome {
-    if let Some(server) = provider_row.id.strip_prefix("mcp:") {
-        use crate::client_auth::ClientAuthCommands;
-        let auth = crate::mcp_login::TerminalMcpAuth::new(cwd, agent_dir);
-        // A cancel drops the flow, its callback listener with it, before
-        // it stores anything.
-        let cancel = panel.cancel_signal();
-        return tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_or_else(
-                |error: std::io::Error| {
-                    ProviderAuthOutcome::Error(format!("login failed: {error}"))
-                },
-                |runtime| {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            result = auth.login(server, panel) => match result {
-                                Ok(status) => ProviderAuthOutcome::Status(status),
-                                Err(error) => ProviderAuthOutcome::Error(format!("{error:#}")),
-                            },
-                            () = cancel.wait() => ProviderAuthOutcome::Cancelled,
-                        }
-                    })
-                },
-            );
-    }
-    // Any other row that reaches the panel body answers the silent
-    // cancel (the session routes only the ported rows here — never an
-    // error wall).
     ProviderAuthOutcome::Cancelled
 }
 
