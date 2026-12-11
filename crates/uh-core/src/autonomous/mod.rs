@@ -660,3 +660,5 @@ mod tests {
         );
     }
 }
+pub mod command;
+pub use command::{format_autonomous_status, parse_autonomous_command, AutonomousCommand};
