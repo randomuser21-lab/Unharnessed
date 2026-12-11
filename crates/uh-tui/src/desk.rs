@@ -768,12 +768,14 @@ mod tests {
     // terminal then cannot select to copy), or set to a value that is not
     // the one that asks for it read as asking.
     #[test]
-    fn the_mouse_is_the_terminals_unless_asked_for() {
-        assert!(!capture_mouse(None));
+    fn the_mouse_is_taken_unless_handed_back() {
+        // Capture on by default; only an explicit `UH_MOUSE=0` hands the
+        // mouse to the terminal. Shift+drag reaches the terminal either way.
+        assert!(capture_mouse(None));
         assert!(capture_mouse(Some("1")));
         assert!(!capture_mouse(Some("0")));
-        assert!(!capture_mouse(Some("")));
-        assert!(!capture_mouse(Some("true")));
-        assert!(!capture_mouse(Some("yes")));
+        assert!(capture_mouse(Some("")));
+        assert!(capture_mouse(Some("true")));
+        assert!(capture_mouse(Some("yes")));
     }
 }
