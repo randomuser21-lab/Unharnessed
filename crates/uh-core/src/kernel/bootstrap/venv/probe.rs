@@ -116,8 +116,6 @@ fn batched_override_probe(
 
     let mut child = std::process::Command::new(python);
     child.arg("-c").arg(&code).stdin(Stdio::null());
-    // Hidden window on Windows (TS `spawnHidden`).
-    crate::platform::process::set_no_window(&mut child);
     let Ok(output) = child.output() else {
         return (false, every_label_missing(&imports), None);
     };
@@ -164,8 +162,6 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Hidden window on Windows (TS `spawnHidden`).
-    crate::platform::process::set_no_window(&mut child);
     matches!(child.status(), Ok(status) if status.success())
 }
 
@@ -459,9 +455,8 @@ fn python_tree_stat_signature(dir: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// The installed `rlm` package under the venv's site-packages: the
-/// Windows layout `<venv>/Lib/site-packages/rlm` (no python-version
-/// layer) or the Unix layout `<venv>/lib/python*/site-packages/rlm`.
+/// The installed `rlm` package under the venv's site-packages
+/// (`<venv>/lib/python*/site-packages/rlm`).
 #[cfg(test)]
 pub(super) fn installed_rlm_dir(venv: &Path) -> Option<PathBuf> {
     installed_package_dir(venv, "rlm")
@@ -469,10 +464,6 @@ pub(super) fn installed_rlm_dir(venv: &Path) -> Option<PathBuf> {
 
 pub(super) fn installed_package_dir(venv: &Path, package: &str) -> Option<PathBuf> {
     let lib = venv.join("lib");
-    let windows_layout = lib.join("site-packages").join(package);
-    if windows_layout.is_dir() {
-        return Some(windows_layout);
-    }
     let entries = std::fs::read_dir(&lib).ok()?;
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {

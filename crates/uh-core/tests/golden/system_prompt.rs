@@ -31,7 +31,9 @@ fn bundled_skills_dir() -> std::path::PathBuf {
 }
 
 /// Fixture-state prompt with the per-run values normalized: the skills
-/// directory path, raw readdir skill order (both sides sort), and the date.
+/// directory path, raw readdir skill order (both sides sort), the date, and
+/// the host OS name (the golden pins the prompt's layers, not the machine
+/// that assembled them).
 fn fixture_prompt() -> (String, usize) {
     let skills_dir = bundled_skills_dir();
     let mut loaded = load_skills_from_dir(&skills_dir, "package");
@@ -72,6 +74,24 @@ fn regex_lite_replace(text: &str) -> String {
         } else {
             rest = tail;
         }
+    }
+    out.push_str(rest);
+    normalize_os_name(&out)
+}
+
+/// Replace the `OS: <host>` line with a placeholder: the assembled prompt
+/// names the running system (Linux, macOS), and the golden must not depend
+/// on which one ran the suite.
+fn normalize_os_name(text: &str) -> String {
+    const MARKER: &str = "\nOS: ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARKER) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + MARKER.len()..];
+        let value_len = tail.find('\n').unwrap_or(tail.len());
+        out.push_str("\nOS: <os>");
+        rest = &tail[value_len..];
     }
     out.push_str(rest);
     out
