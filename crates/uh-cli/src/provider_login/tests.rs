@@ -132,7 +132,6 @@ async fn login_stores_an_api_key_and_logout_removes_it() {
         status: None,
         flow: AuthFlow::ApiKeyPrompt,
         configured: false,
-        available: true,
     };
     match auth.login(&row, Some("sk-test")).await {
         ProviderAuthOutcome::Status(message) => {

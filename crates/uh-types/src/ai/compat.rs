@@ -1,6 +1,6 @@
 //! The model-compat family: the OpenAI-completions compat block, the
-//! format enums, the OpenAI-responses and Anthropic compat blocks, and
-//! the `ModelCompat`/`CompatKind` descriptor.
+//! format enums, the OpenAI-responses compat block, and the
+//! `ModelCompat`/`CompatKind` descriptor.
 use crate::ai::{Deserialize, Serialize, VercelGatewayRouting};
 use crate::JsonMap;
 use serde_json::Value;
@@ -36,8 +36,6 @@ pub struct OpenAiCompletionsCompat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_strict_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control_format: Option<CacheControlFormat>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_session_affinity_headers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_long_cache_retention: Option<bool>,
@@ -62,12 +60,6 @@ pub enum ThinkingFormat {
     QwenChatTemplate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheControlFormat {
-    Anthropic,
-}
-
 /// Compatibility settings for `OpenAI` Responses APIs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,18 +70,8 @@ pub struct OpenAiResponsesCompat {
     pub supports_long_cache_retention: Option<bool>,
 }
 
-/// Compatibility settings for Anthropic Messages-compatible APIs.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnthropicMessagesCompat {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_eager_tool_input_streaming: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_long_cache_retention: Option<bool>,
-}
-
 /// TS models `Model.compat` as an API-dependent conditional type. On the wire
-/// it is one of the three compat objects, all with optional fields, so the
+/// it is one of the compat objects, all with optional fields, so the
 /// variant cannot be tagged. serde's `flatten` also cannot carry nested
 /// untagged enums, so this wrapper keeps the raw object and offers typed
 /// views: [`ModelCompat::kind`] sniffs distinctive keys and decodes into the
@@ -101,12 +83,10 @@ pub struct ModelCompat {
     pub raw: JsonMap,
 }
 
-const ANTHROPIC_COMPAT_KEYS: &[&str] = &["supportsEagerToolInputStreaming"];
 const RESPONSES_COMPAT_KEYS: &[&str] = &["sendSessionIdHeader"];
 /// Which compat object a `Model.compat` wire value carries.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompatKind {
-    AnthropicMessages(AnthropicMessagesCompat),
     OpenAiResponses(OpenAiResponsesCompat),
     OpenAiCompletions(Box<OpenAiCompletionsCompat>),
 }
@@ -132,7 +112,6 @@ impl ModelCompat {
     #[must_use]
     pub fn from_kind(kind: CompatKind) -> Self {
         let value = match &kind {
-            CompatKind::AnthropicMessages(c) => serde_json::to_value(c),
             CompatKind::OpenAiResponses(c) => serde_json::to_value(c),
             CompatKind::OpenAiCompletions(c) => serde_json::to_value(c.as_ref()),
         }
@@ -154,9 +133,7 @@ impl ModelCompat {
     /// deserialize into the compat struct its keys selected.
     pub fn kind(&self) -> Result<CompatKind, serde_json::Error> {
         let has_key = |keys: &[&str]| keys.iter().any(|k| self.raw.contains_key(*k));
-        if has_key(ANTHROPIC_COMPAT_KEYS) {
-            Ok(CompatKind::AnthropicMessages(decode(&self.raw)?))
-        } else if has_key(RESPONSES_COMPAT_KEYS) {
+        if has_key(RESPONSES_COMPAT_KEYS) {
             Ok(CompatKind::OpenAiResponses(decode(&self.raw)?))
         } else {
             Ok(CompatKind::OpenAiCompletions(Box::new(decode(&self.raw)?)))

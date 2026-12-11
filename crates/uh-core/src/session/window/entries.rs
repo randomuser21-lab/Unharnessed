@@ -153,23 +153,6 @@ pub(super) fn entry_custom_type(entry: &FileEntry) -> Option<&str> {
     }
 }
 
-/// Whether `entry` is the session's Anthropic subscription warning shown
-/// marker (the once-per-lifecycle gate's persisted row,
-/// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] with
-/// `data.shown == true`).
-pub(super) fn valid_warning_shown(entry: &FileEntry) -> bool {
-    let FileEntry::Custom { payload, .. } = entry else {
-        return false;
-    };
-    payload.custom_type == crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE
-        && payload
-            .data
-            .as_ref()
-            .and_then(|data| data.get("shown"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-}
-
 /// Fold `child_usage_attributed` aggregates into their target assistant rows.
 /// An id -> row index is built once, so the fold is O(m + e) instead of
 /// O(m * e): every attribution used to rescan every entry. Later rows win,

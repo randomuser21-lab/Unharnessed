@@ -40,8 +40,6 @@ pub enum McpServerConfig {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bearer_token_env_var: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        oauth: bool,
     },
     #[serde(rename = "stdio")]
     Stdio {
@@ -414,7 +412,6 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
     let command_args: &[String] = separator.map_or(&[], |sep| &args[sep + 1..]);
     let mut url: Option<String> = None;
     let mut bearer_token_env_var: Option<String> = None;
-    let mut oauth = false;
     let mut force = false;
     let mut cwd: Option<String> = None;
     let mut env: BTreeMap<String, EnvRef> = BTreeMap::new();
@@ -427,12 +424,8 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
             bail!("Duplicate MCP add option: {option}");
         }
         seen_options.push(option);
-        if option == "--oauth" || option == "--force" {
-            if option == "--oauth" {
-                oauth = true;
-            } else {
-                force = true;
-            }
+        if option == "--force" {
+            force = true;
             index += 1;
             continue;
         }
@@ -474,7 +467,7 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
     }
 
     if separator.is_some() {
-        if url.is_some() || bearer_token_env_var.is_some() || oauth {
+        if url.is_some() || bearer_token_env_var.is_some() {
             bail!("Stdio MCP servers cannot use HTTP options.");
         }
         let command = command_args.first().filter(|c| !c.trim().is_empty());
@@ -499,15 +492,11 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
     let Some(url) = url else {
         bail!("Use --url <url> for HTTP or -- <command> [args...] for stdio.");
     };
-    if bearer_token_env_var.is_some() && oauth {
-        bail!("--oauth and --bearer-token-env-var cannot be combined.");
-    }
     Ok((
         name,
         McpServerConfig::Http {
             url: validate_http_url(&url)?,
             bearer_token_env_var,
-            oauth,
         },
         force,
     ))
@@ -553,8 +542,7 @@ mod tests {
             value.get("y"),
             Some(&McpServerConfig::Http {
                 url: "https://example.com/mcp".to_string(),
-                bearer_token_env_var: None,
-                oauth: false
+                bearer_token_env_var: None
             })
         );
         let serialized = serde_json::to_value(&value).unwrap();

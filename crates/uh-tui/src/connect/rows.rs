@@ -183,7 +183,6 @@ fn status(provider: &Provider) -> Vec<Glyph> {
         return out;
     }
     match note {
-        Some("OAuth configured") => muted("The OAuth sign-in is used instead"),
         Some("API key configured") => muted("The saved API key is used instead"),
         Some("expired") => muted("Sign-in expired"),
         Some(note) => muted(note),
@@ -192,36 +191,30 @@ fn status(provider: &Provider) -> Vec<Glyph> {
 }
 
 /// What a row's form says before its buttons.
-fn says(form: &Form, provider: &Provider, other: Option<&Provider>) -> Option<String> {
+fn says(form: &Form, provider: &Provider) -> Option<String> {
     let name = &provider.name;
     match form.mode {
         Mode::Key => {
             // What saving does to the key already in use.
             let outside = (provider.note.as_deref()).and_then(|note| note.strip_prefix("env: "));
-            match (provider.connected, outside, other) {
-                (true, Some(variable), _) => Some(format!(
+            match (provider.connected, outside) {
+                (true, Some(variable)) => Some(format!(
                     "{variable} from your environment is in use. A key saved here is used instead."
                 )),
-                (true, None, _) if provider.removable => {
+                (true, None) if provider.removable => {
                     Some("A key is saved. A new one replaces it.".to_string())
-                }
-                (_, _, Some(other)) => {
-                    Some(format!("Saving a key replaces the {} sign-in.", other.name))
                 }
                 _ => None,
             }
         }
-        Mode::SignIn => Some(match other {
-            _ if provider.connected => format!(
+        Mode::SignIn => Some(if provider.connected {
+            format!(
                 "You are signed in to {name}. Sign in again to switch accounts or renew the sign-in."
-            ),
-            Some(other) if other.removable => {
-                format!("Signing in replaces the saved {} API key.", other.name)
-            }
-            other => format!(
-                "Once you are signed in, the sign-in is used instead of the {} API key.",
-                other.map_or(name.as_str(), |other| other.name.as_str())
-            ),
+            )
+        } else {
+            format!(
+                "Once you are signed in, the sign-in is used instead of the {name} API key."
+            )
         }),
         Mode::Leave if provider.local.is_some() => Some(format!(
             "Remove {name} and its models from the model menu?"
@@ -241,7 +234,7 @@ pub(super) fn form_rows(
     let x = 4;
     let inner = inner.saturating_sub(x + 2);
     let mut rows = vec![Row::blank()];
-    if let Some(says) = says(form, provider, providers.other(&form.row)) {
+    if let Some(says) = says(form, provider) {
         rows.extend(words(&says, Ink::muted(), x, inner));
         rows.push(Row::blank());
     }

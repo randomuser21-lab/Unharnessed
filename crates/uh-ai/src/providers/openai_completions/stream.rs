@@ -14,7 +14,6 @@ use crate::event_stream::{
 };
 use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk_usage};
 use crate::providers::openai_completions::errors::openai_http_error;
-use crate::providers::openai_completions::get_compat_cache_control;
 use crate::providers::openai_completions::params::{build_headers, build_params};
 use crate::providers::openai_completions::service_tier::apply_service_tier_pricing;
 use crate::providers::openai_completions::{
@@ -742,7 +741,6 @@ async fn run_stream(
         .unwrap_or_default();
     let compat = get_compat(model);
     let cache_retention = resolve_cache_retention(base_options.cache_retention);
-    let cache_control = get_compat_cache_control(&compat, cache_retention);
     let cache_session_id = if cache_retention == CacheRetention::None {
         None
     } else {
@@ -755,7 +753,6 @@ async fn run_stream(
         options,
         &compat,
         cache_retention,
-        cache_control.as_ref(),
     );
     if let Some(on_payload) = &base_options.on_payload {
         if let Some(next) = on_payload(params.clone(), model) {

@@ -9,7 +9,7 @@ use crate::chat::Chat;
 use crate::connect::Spot;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
-use crate::models::{maker, matching, specs, subscribed, Model};
+use crate::models::{maker, matching, specs, Model};
 use crate::motion::progress;
 use crate::providers::Provider;
 use crate::text::{fit, glyphs, width, width_of, Glyph, Ink};
@@ -213,8 +213,8 @@ impl Said {
             .sum()
     }
 
-    fn of(&self, model: &Model, priced: bool, ink: Ink) -> Vec<Glyph> {
-        let said = specs(model, priced);
+    fn of(&self, model: &Model, ink: Ink) -> Vec<Glyph> {
+        let said = specs(model);
         let columns = (said.iter().zip(self.wide).take(self.columns)).filter(|(_, wide)| *wide > 0);
         // Each to the right of its column, the cells before it kept.
         let mut out = String::new();
@@ -250,8 +250,7 @@ fn model_row(
     } else {
         glyphs("   ", dim, 0)
     };
-    let priced = !subscribed(providers, &model.provider);
-    let mut right = said.of(model, priced, Ink::faint());
+    let mut right = said.of(model, Ink::faint());
     right.extend(check);
     let left = fit(left, inner.saturating_sub(width(&right)));
     let gap = inner.saturating_sub(width(&left) + width(&right));
@@ -273,7 +272,6 @@ fn models_entries(
     room: usize,
 ) -> (usize, Vec<Entry>) {
     let providers = chat.providers.list.as_deref().unwrap_or_default();
-    let priced = |model: &Model| !subscribed(providers, &model.provider);
     // As wide as the widest of all its models: it keeps its width, and
     // its columns theirs, while they are searched.
     let mut said = Said {
@@ -284,7 +282,7 @@ fn models_entries(
     for model in &chat.models {
         let name = format!("{}  {}", model.name, maker(providers, &model.provider));
         names = names.max(width_of(&name));
-        for (wide, said) in said.wide.iter_mut().zip(specs(model, priced(model))) {
+        for (wide, said) in said.wide.iter_mut().zip(specs(model)) {
             *wide = (*wide).max(said.map_or(0, |said| said.chars().count()));
         }
     }

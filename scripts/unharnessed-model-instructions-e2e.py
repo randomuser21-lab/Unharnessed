@@ -8,8 +8,8 @@ conversation, and `unharnessed prompt --model`.
 
 usage: scripts/unharnessed-model-instructions-e2e.py <out-dir>
 
-Nothing reaches the network: UNHARNESSED_OFFLINE is set, the model catalog
-is the uh-models test fixture seeded as the agent's catalog cache, and the
+Nothing reaches the network: UNHARNESSED_OFFLINE is set, the models come
+from the seeded models.json, and the
 OpenAI requests go to a local server (models.json `baseUrl`) that records
 them and answers 400. Each scenario runs in its own agent dir
 (<out-dir>/<name>/agent) and writes <out-dir>/<name>.out: the command, then
@@ -42,8 +42,6 @@ ENV = {
     if not name.endswith(("_API_KEY", "_TOKEN")) and not name.startswith("UNHARNESSED_")
 }
 ENV.update(UNHARNESSED_KERNEL_VENV=str(OUT / "kernel-venv"), UNHARNESSED_OFFLINE="1", DO_NOT_TRACK="1")
-CATALOG = json.loads((ROOT / "crates/uh-models/tests/fixtures/catalog.v1.json").read_text())
-CATALOG_URL = "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json"
 CORE = (ROOT / "crates/uh-core/src/prompts/layers/core.md").read_text().strip()
 OPENAI_KEY = {"openai": {"type": "api_key", "key": "sk-e2e-test"}}
 SET = "_unharnessed/settings/set"
@@ -81,9 +79,6 @@ def seed(agent_dir, settings=None, auth=None, models_json=None):
         (agent_dir / "auth.json").write_text(json.dumps(auth, indent=2))
     if models_json is not None:
         (agent_dir / "models.json").write_text(json.dumps(models_json, indent=2))
-    cache = {"url": CATALOG_URL, "scope": "public", "fetchedAt": int(time.time() * 1000), "payload": CATALOG}
-    (agent_dir / "models").mkdir(exist_ok=True)
-    (agent_dir / "models" / "provider-model-catalog.v1.json").write_text(json.dumps(cache))
 
 
 class Requests:
