@@ -27,12 +27,9 @@ pub(crate) mod args;
 // The provider logins serve the ACP `_unharnessed/providers/*` methods
 // (the terminal UI's login screens); their contract (the flow's
 // request channel and the command trait) lives in uh-daemon next to the
-// ACP handlers. The `#[allow(dead_code)]` modules below hold the MCP
-// login flows, which no frontend exposes yet; they are kept on purpose
-// (UNHARNESSED_PLAN.md, decision D1).
+// ACP handlers. (The former MCP login modules were removed with the
+// MCP OAuth flow.)
 pub(crate) use uh_daemon::{auth_panel, provider_auth};
-#[allow(dead_code)]
-pub(crate) mod client_auth;
 pub(crate) mod command_registry;
 pub(crate) mod config;
 pub(crate) mod file_processor;
@@ -43,8 +40,6 @@ pub(crate) mod image_load;
 pub(crate) mod initial_message;
 pub(crate) mod list_models;
 pub(crate) mod mcp_command;
-#[allow(dead_code)]
-pub(crate) mod mcp_login;
 pub(crate) mod mode;
 pub(crate) mod prompt_command;
 pub(crate) mod provider_login;

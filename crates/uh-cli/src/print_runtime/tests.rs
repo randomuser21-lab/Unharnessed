@@ -124,7 +124,7 @@ async fn print_mode_mcp_manager_serves_settings_servers_and_resolves_live() {
         .to_string(),
     )
     .unwrap();
-    let built_manager = crate::mcp_login::cli_mcp_manager(&cwd, &agent_dir);
+    let built_manager = uh_core::mcp::McpManager::from_settings(&cwd, &agent_dir);
     assert_eq!(
         built_manager.get_enabled_persistent_generic_servers(),
         vec!["fixture-echo".to_string()]
@@ -235,7 +235,7 @@ fn print_mode_mcp_manager_resolves_declared_catalog_sources() {
         settings(&[&catalog.display().to_string()]),
     )
     .unwrap();
-    let mut manager = crate::mcp_login::cli_mcp_manager(home.path(), &agent_dir);
+    let mut manager = uh_core::mcp::McpManager::from_settings(home.path(), &agent_dir);
     let my_local = manager
         .service_descriptors()
         .iter()

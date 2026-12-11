@@ -23,29 +23,6 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "configured".to_string()
         })
     );
-    // An OAuth credential on an api-key row warns.
-    assert_eq!(
-        status_indicator(
-            Some(&AuthCredential::Oauth {
-                access: "a".to_string(),
-                refresh: None,
-                expires: 1,
-                account_id: None,
-                endpoint: None,
-                token_endpoint: None,
-                client_id: None,
-                resource: None,
-                issuer: None,
-                enterprise_url: None,
-            }),
-            &AuthStatus::default(),
-            AuthType::ApiKey
-        ),
-        Some(AuthStatusIndicator {
-            style: AuthStatusStyle::Warning,
-            label: "OAuth configured".to_string()
-        })
-    );
     // An env key marks the api-key row configured.
     assert_eq!(
         status_indicator(
@@ -180,50 +157,6 @@ async fn login_stores_an_api_key_and_logout_removes_it() {
             auth.logout(&stored[0]).await,
             ProviderAuthOutcome::Status(
                 "Removed stored API key for OpenAI. Environment variables and models.json config are unchanged."
-                    .to_string()
-            )
-        );
-    assert!(auth.logout_options().await.is_empty());
-}
-
-#[tokio::test]
-async fn a_stored_web_search_key_pairs_with_the_logout_row() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let agent = dir.path().join("agent");
-    std::fs::create_dir_all(&agent).expect("agent dir");
-    let auth = ProviderAuth::new(dir.path(), agent);
-    // A key stored at the runtime's slot (the `/mcp` view's key flow
-    // writes the same store through the same form).
-    let row = ProviderRow {
-        id: "serper".to_string(),
-        name: "Serper (web search)".to_string(),
-        auth_type: AuthType::ApiKey,
-        status: None,
-        flow: AuthFlow::ApiKeyPrompt,
-        configured: false,
-        available: true,
-    };
-    match auth.login(&row, Some("the-key")).await {
-        ProviderAuthOutcome::Status(message) => {
-            assert!(
-                message.starts_with("Saved API key for Serper (web search)."),
-                "the store status: {message}"
-            );
-        }
-        other => panic!("expected the store status, got {other:?}"),
-    }
-    // The logout row pairs with the stored key: the `/logout` surface
-    // lists it by its credential name and removes it.
-    let stored = auth.logout_options().await;
-    let row = stored
-        .iter()
-        .find(|row| row.id == "serper")
-        .expect("the web-search credential's logout row");
-    assert_eq!(row.name, "Serper (web search)");
-    assert_eq!(
-            auth.logout(row).await,
-            ProviderAuthOutcome::Status(
-                "Removed stored API key for Serper (web search). Environment variables and models.json config are unchanged."
                     .to_string()
             )
         );
