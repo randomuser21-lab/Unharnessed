@@ -44,8 +44,6 @@ pub(crate) struct Settings {
     /// `None` until the agent has answered.
     pub view: Option<View>,
     pub servers: Option<Vec<Server>>,
-    /// The servers are to be listed again: a sign-in changed one.
-    stale: bool,
     asked: HashMap<i64, Asked>,
 }
 
@@ -89,22 +87,6 @@ impl Settings {
     #[must_use]
     pub(crate) fn on(&self, key: &str) -> bool {
         self.value(key) == &Value::Bool(true)
-    }
-
-    /// The server of that id.
-    #[must_use]
-    pub(crate) fn server(&self, id: &str) -> Option<&Server> {
-        self.servers.iter().flatten().find(|server| server.id == id)
-    }
-
-    /// A sign-in to an MCP server went through: its list shows it, a restart applies it.
-    pub(crate) fn signed_in(&mut self) {
-        self.stale = true;
-    }
-
-    /// The servers are to be listed again: asked once.
-    pub(crate) fn stale(&mut self) -> bool {
-        std::mem::take(&mut self.stale)
     }
 
     /// A request the client sent; answers whether it was one of these.
@@ -171,15 +153,7 @@ mod tests {
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].label, "docs");
         assert_eq!(servers[1].label, "Linear");
-        assert_eq!(
-            settings
-                .server("linear")
-                .map(|server| server.label.as_str()),
-            Some("Linear")
-        );
 
-        settings.signed_in();
-        assert!(settings.stale() && !settings.stale());
         assert_eq!(settings.answered(9, &listed), None);
     }
 

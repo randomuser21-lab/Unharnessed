@@ -6,10 +6,8 @@
 //! mentions go with it as links, a command goes under the name the agent
 //! knows it by (the `/` menu offers the agent's and the screen's own), and
 //! a message can be sent into the turn that runs. A command waits, goes on and ends from the message box, with
-//! commands the user does not have to write. The providers' screen
-//! acts through it too: a key
-//! saved, a credential removed, a sign-in started, answered and stopped.
-//! So do the menus of the session's model and reasoning effort, and the
+//! commands the user does not have to write. The menus of the
+//! session's model and reasoning effort act through it too, and the
 //! saved conversations' screen: opening one, or a new one, lets go of the
 //! agent (it saves its kernel and exits on its own) and starts another on
 //! it, one conversation at a time. The agent's effective settings are read
@@ -21,7 +19,7 @@
 //! one.
 
 use std::borrow::Cow;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -37,7 +35,7 @@ use serde_json::{json, Value};
 use crate::agent::{Agent, Launch, Told};
 use crate::chat::{self, Chat, KILL, REWIND, STEER};
 use crate::clipboard::{self, Clip};
-use crate::connect::{self, Act, Connect, Mode, Spot};
+use crate::connect::Spot;
 use crate::desk::{self, Click, Desk, FRAME, FRAME_LEAST};
 use crate::draft::Draft;
 use crate::files;
@@ -46,7 +44,7 @@ use crate::kernel::{Phase, TAIL_LINES};
 use crate::mention::{self, Paths};
 use crate::message::{self, Attached, Message, MOST, UNNAMED};
 use crate::pick::{self, Models, Pick};
-use crate::providers::{self, Key};
+use crate::providers;
 use crate::settings;
 use crate::slash::{self, Command};
 use crate::view::{Edited, Editing, Ui};
@@ -193,8 +191,6 @@ struct Session {
     said: Vec<String>,
     /// Why the agent ended before a session opened.
     failed: Option<Vec<String>>,
-    /// The providers' screen was offered, or there was no need: once per session.
-    offered: bool,
     /// Where what comes is told: the folder's files come from a thread of their own.
     tell: mpsc::SyncSender<Came>,
     /// What is being read on a thread of its own.
@@ -403,7 +399,6 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui)
         drawn_clock: None,
         said: Vec::new(),
         failed: None,
-        offered: false,
         tell,
         reading: Reading::default(),
         run: 1,
@@ -514,11 +509,3 @@ fn merge_images(mut head: Vec<Attached>, ui: &mut Ui) {
     ui.images = head;
 }
 
-/// `text` to the user's clipboard, through the terminal (OSC 52): it
-/// reaches the machine the terminal is on, whichever one the agent runs
-/// on. A terminal that does not take it leaves the clipboard as it was.
-fn copy(text: &str) {
-    let coded = message::base64(text.as_bytes());
-    let mut out = io::stdout();
-    let _ = write!(out, "\x1b]52;c;{coded}\x07").and_then(|()| out.flush());
-}

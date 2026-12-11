@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::canvas::Canvas;
 use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Stream, Tone, ToolStatus, Turn, TurnState};
-use crate::connect::{self, Spot};
+use crate::connect::Spot;
 use crate::fold::Fold;
 use crate::history;
 use crate::line::{cells, Line};
@@ -49,10 +49,6 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         );
         canvas.put(0, 0, w, &note, 1.0);
         return Screen::default();
-    }
-    if let Some(connect) = &ui.connect {
-        header(canvas, ui, false);
-        return connect::draw(canvas, chat, ui, connect, now);
     }
     if let Some(history) = &ui.history {
         header(canvas, ui, false);

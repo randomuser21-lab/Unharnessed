@@ -8,8 +8,8 @@
 //! drives one engine turn with follow-up queueing semantics,
 //! `session/set_config_option` applies a picker selection, and
 //! `session/cancel` / `session/close` stop work. The
-//! `_unharnessed/providers/*` methods list the providers and run
-//! their logins (`providers.rs`); the `_unharnessed/settings/*` ones read
+//! `_unharnessed/providers/*` methods list the providers
+//! (`providers.rs`); the `_unharnessed/settings/*` ones read
 //! and write the global settings file (`settings.rs`), the
 //! `_unharnessed/mcp/*` ones list the MCP servers and remove their
 //! sign-ins (`mcp_servers.rs`), and the `_unharnessed/skills/*` ones list
@@ -92,9 +92,9 @@ pub struct AcpOptions {
     /// it so the next turn streams on the selected model (TS `setModel`'s
     /// stream re-registration).
     pub provider_target: ProviderTargetSlot,
-    /// The provider logins (the composition root's flows over the agent
-    /// dir), served as `_unharnessed/providers/*`.
-    pub provider_auth: Arc<dyn crate::provider_auth::ProviderAuthCommands>,
+    /// The provider catalog (the composition root's reader over the
+    /// agent dir), served as `_unharnessed/providers/*`.
+    pub provider_auth: Arc<crate::provider_auth::ProviderCatalog>,
 }
 
 /// The `session/prompt` success response: the terminal stop reason.

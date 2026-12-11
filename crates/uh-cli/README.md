@@ -30,10 +30,10 @@ The `unharnessed` binary and composition root.
   `/compact` or `/autonomous` run through the uh-core session-command
   executor instead of reaching the model.
 - **ACP** (`--mode acp`): wires uh-daemon's ACP transport to the same headless
-  engine builder, and hands it the provider logins.
+  engine builder, and hands it the provider catalog reader.
 - **Provider credentials**: API keys for OpenAI-compatible endpoints, read
-  from `~/.unharnessed/models.json` or the provider's environment. No browser
-  sign-ins, no provider-specific login flows.
+  from `~/.unharnessed/models.json`. No browser sign-ins, no provider-specific
+  login flows, and no `/login` surface: the key lives in that file.
 - **Terminal UI**: a terminal launch without `-p`/`--mode` opens uh-tui's
   live session. It starts this binary again as its agent (`--mode acp`),
   with the launch's own options (`args::agent_args`: the arguments without

@@ -60,7 +60,7 @@ over an agent process of its own.
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
   screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
-  `/login`, `/quit`). A row each: the name, what it takes, what it does. What is
+  `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
   `/resume` and `/exit`. The arrows choose one; Tab writes its name and a
@@ -181,29 +181,13 @@ over an agent process of its own.
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
   another agent.
-- **The providers** (`providers.rs`, `connect.rs`): their screen takes the
-  conversation's place, over the agent's `_unharnessed/providers/*` methods. A new
-  conversation that nothing can answer (no provider connected, and the
-  session's model is one of theirs) opens on it; `/login` opens it, and so
-  does a click on "Connect a provider", which stands in the bar for the
-  model meanwhile. The providers come in groups: connected, the servers of
-  this machine and API keys; what is typed filters them. A row
-  opens on its key (a field that shows dots; saved with `set_api_key`), on
-  the question before a sign-in replaces a credential, or straight on its
-  browser sign-in; "Disconnect" asks, then removes the credential
-  (`logout`, `local_remove`). A sign-in (`login`) has a screen of its own,
-  each step as the agent tells it (`login_update`): the page to open
-  (`login_open`: the agent opens it, nothing does unasked) with its address
-  in full and what copies it through the terminal (OSC 52), a device code
-  to enter, what the provider asks to be written (`login_answer`); it
-  stops with `login_cancel`, and a failure
-  stays with its reason until left or tried again. Once a credential
-  changed, the agent moves the session to a model it can use and the bar
-  follows. The arrows choose a row, Enter opens it (the first the filter
-  leaves, when none is chosen) or presses the form's button, Tab goes
-  round the buttons, Esc steps back (the form, the filter, then the
-  conversation), a click on the screen's title leaves it. A key and what a
-  sign-in was answered are never shown.
+- **The providers** (`providers.rs`): only their list, read over the
+  agent's `_unharnessed/providers/list` for the model pickers (each
+  provider's name, whether a credential is configured for it, and a local
+  server's models). There is no providers' screen and no `/login`: the API
+  key lives in the user's `models.json`, edited by hand, and a
+  `_unharnessed/providers/reload` re-reads the catalog when it changed in
+  another agent.
 - **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
   and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
   `/settings` opens their screen in the conversation's place, a tab each.
@@ -219,8 +203,7 @@ over an agent process of its own.
   what the form does not show of an entry kept; removed once asked again),
   the catalog's services signed in to, and the Marketplace, searched,
   whose services are added by a token (written as dots, left out of a
-  token entry) or by a sign-in, which runs on the providers' sign-in screen
-  and comes back. *Skills*: the skills the agent finds, the user's with a
+  token entry). *Skills*: the skills the agent finds, the user's with a
   switch, a form that makes one (its file is told), the folders added to
   the ones it reads. *Instructions*: the groups of the
   `modelInstructions` setting, each a list of models to check and a text;
