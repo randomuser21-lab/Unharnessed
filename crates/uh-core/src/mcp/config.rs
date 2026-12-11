@@ -17,14 +17,18 @@ pub enum McpServerConfig {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HashMap<String, String>>,
-        /// Env var holding a static bearer token (skips OAuth).
+        /// Env var holding a static bearer token.
         #[serde(
             rename = "bearerTokenEnvVar",
             default,
             skip_serializing_if = "Option::is_none"
         )]
         bearer_token_env_var: Option<String>,
-        /// Use the generic OAuth login flow for this server.
+        /// Legacy marker that this server expects a bound stored
+        /// credential. No login flow exists (MCP OAuth was removed);
+        /// `true` makes the auth gate fail closed without a bearer env
+        /// var, and the kernel/python side reads a bound `mcp:<server>`
+        /// credential for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oauth: Option<bool>,
         /// Force-disable even when credentials exist.
