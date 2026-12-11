@@ -3,8 +3,10 @@
 //! with the TUI). The host is now the ACP mode (`acp::providers`), which
 //! relays each request to the client as a `_unharnessed/providers/login_update`
 //! notification. A flow runs in the background and drives the host
-//! through [`AuthPanelHandle`] — progress lines, the browser URL block, a
-//! paste prompt, or the Prime team picker. Every prompt carries its own
+//! through [`AuthPanelHandle`] — progress lines, the browser URL block, or
+//! a paste prompt. (No flow drives the panel anymore since OAuth logins
+//! were removed; the channel remains as the `login_on_panel` trait
+//! shape.) Every prompt carries its own
 //! oneshot reply, and a flow completion is a request too (the `Settled`
 //! variants).
 //!
@@ -49,11 +51,9 @@ pub enum PastePromptTone {
 pub enum AuthPanelRequest {
     /// TS `dialog.showProgress`: a muted progress line joins the panel.
     /// `chatter` marks the line as the `onProgress` callback's step
-    /// chatter (TS `runPrimeInferenceLogin`'s guarded arm): the
-    /// onboarding surface drops it — "onboarding narrates itself; step
-    /// chatter stays in the chat flows" (TS `if (!this.isOnboarding())`)
-    /// — while a direct `showProgress` line (the browser-fallback arm,
-    /// the OAuth dialogs' chatter) renders on every surface.
+    /// chatter: the onboarding surface drops it — "onboarding narrates
+    /// itself; step chatter stays in the chat flows" — while a direct
+    /// `showProgress` line renders on every surface.
     Progress { message: String, chatter: bool },
     /// TS `dialog.showWaiting`: the polling device flow's waiting line
     /// (the Copilot browser authentication pend) — the accent row that
@@ -74,7 +74,7 @@ pub enum AuthPanelRequest {
     /// and `dialog.showPrompt` (the section-title prompt, TS text
     /// colour): the prompt above the panel's paste field. Enter submits
     /// the trimmed value (a blank submit resolves when the prompt allows
-    /// it — TS `OAuthPrompt.allowEmpty` — else the field stays mounted:
+    /// it — TS `allowEmpty` — else the field stays mounted:
     /// the token panel shows its notice, the login dialog waits
     /// silently); Esc cancels the flow (`None`).
     PastePrompt {

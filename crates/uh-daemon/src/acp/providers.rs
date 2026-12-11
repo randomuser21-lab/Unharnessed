@@ -3,7 +3,8 @@
 //! composition root's ([`ProviderAuthCommands`], implemented in uh-cli);
 //! this module lists the providers, stores and removes credentials, and
 //! relays a running login's panel requests (the sign-in URL, the paste
-//! prompts, the Prime team picker) to the client.
+//! prompts) to the client. (No panel flow is produced anymore since
+//! OAuth logins were removed; the relay remains for the trait shape.)
 //!
 //! - `_unharnessed/providers/list` answers `{ providers }`.
 //! - `_unharnessed/providers/reload` reads the credentials and the local
@@ -14,10 +15,10 @@
 //!   `_unharnessed/providers/logout` `{ providerId }` answer
 //!   `{ providers, outcome, message? }` (outcome `done`, `failed` or
 //!   `cancelled`; `message` is the status line, or the error to show).
-//! - `_unharnessed/providers/login` `{ providerId }` runs a browser login
-//!   (the subscriptions, Prime Inference, and an MCP server's OAuth sign-in
-//!   as `mcp:<server>`) and answers the same shape when it
-//!   settles. Until then each step reaches the client as a
+//! - `_unharnessed/providers/login` `{ providerId }` ran a browser login
+//!   and answered the same shape when it settled. No browser/panel flow
+//!   remains (OAuth logins were removed): rows are API-key only and are
+//!   stored through `set_api_key`. Until then each step reaches the client as a
 //!   `_unharnessed/providers/login_update` notification
 //!   `{ providerId, update }`. A prompt update carries a `promptId` the
 //!   client answers with `_unharnessed/providers/login_answer`; an
@@ -50,7 +51,7 @@ use crate::auth_panel::{
     AuthPanelHandle, AuthPanelRequest, FlowCancel, PastePromptTone, PasteStyle,
 };
 use crate::provider_auth::{
-    AuthFlow, AuthStatusStyle, AuthType, ProviderAuthCommands, ProviderAuthOutcome, ProviderRow,
+    AuthFlow, AuthStatusStyle, ProviderAuthCommands, ProviderAuthOutcome, ProviderRow,
 };
 
 use uh_core::models::local;
@@ -115,7 +116,8 @@ const METHOD_API_KEY: &str = "apiKey";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Login {
-    /// `_unharnessed/providers/login`: the browser flow, which may prompt.
+    /// `_unharnessed/providers/login`: the former browser flow, which may
+    /// prompt. No row uses it anymore (OAuth logins were removed).
     Browser,
     /// The client asks for the key and calls `set_api_key`.
     ApiKey,
@@ -135,8 +137,7 @@ struct ProviderEntry {
     /// the environment or models.json is connected but not removable.
     removable: bool,
     /// Where an outside credential comes from (`env: OPENAI_API_KEY`), or
-    /// why the row is not connected (`OAuth configured`: the provider's
-    /// slot holds the other kind of credential; `expired`).
+    /// why the row is not connected (`expired`).
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     /// A local server's address and models, from models.json.
@@ -287,10 +288,7 @@ impl Providers {
         let providers = self.clone();
         let (id, tx) = (id.clone(), tx.clone());
         tokio::spawn(async move {
-            let row = match mcp_login_row(&provider_id) {
-                Some(row) => Some(row),
-                None => providers.row(&provider_id, AuthFlow::TerminalFlow).await,
-            };
+            let row = providers.row(&provider_id, AuthFlow::TerminalFlow).await;
             let Some(row) = row else {
                 providers.logins.lock().expect("logins lock").running = None;
                 let details = format!("no browser login for provider {provider_id}");
@@ -527,20 +525,4 @@ fn local_outcome(written: Result<String, String>) -> ProviderAuthOutcome {
         Ok(message) => ProviderAuthOutcome::Status(message),
         Err(message) => ProviderAuthOutcome::Error(message),
     }
-}
-
-/// An MCP server's sign-in (`mcp:<server>`): the provider rows leave the
-/// MCP servers out, and the flow resolves the server itself (an unknown
-/// server, or one without OAuth, fails it).
-fn mcp_login_row(provider_id: &str) -> Option<ProviderRow> {
-    let server = provider_id.strip_prefix("mcp:")?;
-    Some(ProviderRow {
-        id: provider_id.to_string(),
-        name: server.to_string(),
-        auth_type: AuthType::Oauth,
-        status: None,
-        flow: AuthFlow::TerminalFlow,
-        configured: false,
-        available: true,
-    })
 }
