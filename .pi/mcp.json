@@ -1,3 +1,16 @@
 {
-  "mcpServers": {}
+  "mcpServers": {
+    "mx": {
+      "command": "/home/lancelot/.local/bin/mx",
+      "args": [
+        "mcp",
+        "--root",
+        "/home/lancelot/projet/Unharnessed"
+      ],
+      "cwd": "/home/lancelot/projet/Unharnessed",
+      "exposure": "direct",
+      "timeout": 130,
+      "description": "mx workers: spawn, wait for, list, read, message and update persistent tmux sessions"
+    }
+  }
 }

@@ -13,7 +13,7 @@ use uh_types::session::CustomMessage;
 use crate::autonomous::{
     autonomous_status, set_autonomous_enabled, set_autonomous_limits, AutonomousRuntimeState,
 };
-use crate::slash_command_args::{
+use crate::autonomous::{
     format_autonomous_status, parse_autonomous_command, AutonomousCommand,
 };
 

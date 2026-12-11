@@ -1,9 +1,12 @@
+//! `/autonomous` slash command parsing and status formatting.
+//! Moved from the standalone `slash_command_args.rs` (306 lines).
+
 //! Session slash-command argument parsing and status formatting for
 //! `/autonomous`. Ports of agent-session.ts `_parseAutonomousSlashCommand`,
 //! `parseAutonomousBudgetOptions`, and `_formatAutonomousStatus`; the strings
 //! are user-facing and byte-identical.
 
-use crate::autonomous::{AgentAutonomousConfig, AgentAutonomousStatus, UNLIMITED_AUTONOMOUS_LIMIT};
+use super::{AgentAutonomousConfig, AgentAutonomousStatus, UNLIMITED_AUTONOMOUS_LIMIT};
 use crate::skills::parse_command_args;
 
 pub const AUTONOMOUS_BUDGET_USAGE: &str = "Usage: /autonomous [status|off] or /autonomous on [--max-continuations <n|unlimited>] [--max-turns <n|unlimited>] [--max-tokens <n|unlimited>] [--timeout-ms <n|unlimited>] [--gate <command>] [--gate-retries <n>] [--gate-timeout-ms <n>]";

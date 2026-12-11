@@ -97,26 +97,14 @@ impl AuthStorageData {
 
 /// Where a usable credential came from.
 ///
-/// Only [`AuthSource::Stored`] (the in-memory snapshot) has a producer
-/// now. `Runtime`, `Environment`, `Fallback` and `Stale` are retained
-/// solely so the not-yet-deleted surfaces' exhaustive matches keep
-/// compiling until the merge that removes them; new code must not
-/// produce them.
+/// Only [`AuthSource::Stored`] (the in-memory snapshot) remains: the
+/// surfaces merged in wave 3 deleted the last exhaustive matches over
+/// `Runtime`, `Environment`, `Fallback` and `Stale`, so the compat-only
+/// variants are gone with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthSource {
     Stored,
-    Runtime,
-    // No producer: environment-variable keys were deleted with
-    // the env-key resolution in uh-ai. The variant is retained only so the
-    // not-yet-deleted surfaces' exhaustive matches keep compiling
-    // until the merge that removes them; new code must not produce it.
-    Environment,
-    Fallback,
-    /// Marked stale in the deleted store. No producer remains; the
-    /// variant is retained only so the not-yet-deleted surfaces'
-    /// exhaustive matches keep compiling until the merge.
-    Stale,
 }
 
 /// Auth status without credential values.
