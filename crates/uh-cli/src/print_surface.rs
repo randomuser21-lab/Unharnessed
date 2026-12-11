@@ -26,7 +26,9 @@ impl PrintSurface {
     pub(crate) fn new(json_mode: bool) -> Self {
         Self {
             json_mode,
-            sink: Arc::new(|event| println!("{event}")),
+            sink: Arc::new(|event| {
+                crate::stdout_line(&event.to_string());
+            }),
             last_action_snapshot: Mutex::new(Value::Null),
         }
     }

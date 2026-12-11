@@ -7,6 +7,7 @@
 //! extension), keep only the supported image types, and read the payload
 //! as base64.
 
+#[cfg(test)]
 use std::path::Path;
 
 use base64::Engine;
@@ -49,19 +50,63 @@ pub fn detect_supported_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static s
 ///
 /// Returns `Err` when the file cannot be opened, its prefix read, or its
 /// full bytes re-read (an i/o error).
+#[cfg(test)]
 pub fn load_image_from_path(path: &Path) -> std::io::Result<Option<LoadedImage>> {
-    use std::io::Read;
-    // One open: the sniff prefix is read once, and an image's payload is the
-    // rest of the same handle (the non-image path never reads the whole file).
     let mut file = std::fs::File::open(path)?;
+    match load_image_from_file_capped(&mut file, None)? {
+        ImageLoadOutcome::Image(image) => Ok(Some(image)),
+        ImageLoadOutcome::NotImage | ImageLoadOutcome::OversizedImage => Ok(None),
+    }
+}
+
+/// What an image load from an open handle found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageLoadOutcome {
+    /// The sniffed prefix is not a supported image (the caller treats the
+    /// file as text).
+    NotImage,
+    /// A supported image, base64-encoded and within any byte cap given.
+    Image(LoadedImage),
+    /// A supported image larger than the byte cap: detected from a
+    /// `cap + 1`-bounded read, so an oversized payload is never pulled
+    /// whole into RAM (nor encoded) just to be discarded.
+    OversizedImage,
+}
+
+/// Load an image from an already-open handle with an optional raw-byte
+/// cap: the sniff prefix is read once, and an image's payload is the rest
+/// of the same handle (the non-image path never reads the whole file, and
+/// leaves the cursor wherever the sniff stopped — the caller rewinds for
+/// its text read). With `Some(cap)`, at most `cap + 1` bytes are read in
+/// total and a longer image yields [`ImageLoadOutcome::OversizedImage`]
+/// instead of an unbounded `read_to_end`.
+///
+/// # Errors
+///
+/// Returns `Err` when the handle cannot be read.
+pub fn load_image_from_file_capped(
+    file: &mut std::fs::File,
+    max_raw_bytes: Option<usize>,
+) -> std::io::Result<ImageLoadOutcome> {
+    use std::io::Read;
     let mut buffer = vec![0u8; SNIFF_BYTES];
     let read = file.read(&mut buffer)?;
     buffer.truncate(read);
     let Some(mime_type) = detect_supported_image_mime_from_bytes(&buffer) else {
-        return Ok(None);
+        return Ok(ImageLoadOutcome::NotImage);
     };
-    file.read_to_end(&mut buffer)?;
-    Ok(Some(LoadedImage {
+    if let Some(cap) = max_raw_bytes {
+        let to_read_limit = (cap + 1).saturating_sub(buffer.len());
+        file.by_ref()
+            .take(to_read_limit as u64)
+            .read_to_end(&mut buffer)?;
+        if buffer.len() > cap {
+            return Ok(ImageLoadOutcome::OversizedImage);
+        }
+    } else {
+        file.read_to_end(&mut buffer)?;
+    }
+    Ok(ImageLoadOutcome::Image(LoadedImage {
         data: base64::engine::general_purpose::STANDARD.encode(buffer),
         mime_type: mime_type.to_string(),
     }))

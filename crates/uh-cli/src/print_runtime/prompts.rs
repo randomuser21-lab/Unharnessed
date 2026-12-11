@@ -190,8 +190,7 @@ pub(super) async fn run_prompts_and_emit(
                     }
                     Err(_) => {}
                 }
-            }
-        }
+            }        }
         let stdout_dead_cb = Arc::clone(&stdout_dead);
         unsubscribe = Some(
             engine
@@ -210,8 +209,7 @@ pub(super) async fn run_prompts_and_emit(
                                     }
                                     Err(_) => {}
                                 }
-                            }
-                        }
+                            }                        }
                         Ok(())
                     })
                 })
@@ -352,10 +350,10 @@ pub(super) async fn run_prompts_and_emit(
         }
     }
     if wait_expired_with_background {
-        eprintln!(
+        crate::stderr_line(&format!(
             "Background work was still running after {} ms; exiting now and stopping it with the kernel. Use --background-wait-ms <n> to wait longer.",
             wake_limit.as_millis()
-        );
+        ));
     }
     accounting.unsubscribe().await;
     if let Some(subscription) = unsubscribe {
@@ -365,7 +363,7 @@ pub(super) async fn run_prompts_and_emit(
     // command error to stderr and exit 1 — no later prompts ran and the
     // terminal selection is skipped.
     if let Some(error) = command_failure {
-        eprintln!("{error}");
+        crate::stderr_line(&error);
         return Ok(1);
     }
     // The TS print-mode exit contract (modes/print-mode.ts): json mode
@@ -388,7 +386,7 @@ pub(super) async fn run_prompts_and_emit(
         let result = select_print_terminal_result(&messages);
         if let Some(primary) = result.primary {
             if let Some(stderr) = primary.stderr_text(&mut exit_code) {
-                eprintln!("{stderr}");
+                crate::stderr_line(&stderr);
             } else if exit_code != 0 {
                 // A failed slash-command result sets the exit code but
                 // carries its explanation in `stdout_text`; stdout is
@@ -396,15 +394,15 @@ pub(super) async fn run_prompts_and_emit(
                 // output on either stream (e.g. a malformed command).
                 // Surface the content on stderr instead.
                 let text = primary.stdout_text();
-                eprintln!("{text}");
+                crate::stderr_line(&text);
             }
             if exit_code == 0 {
                 let text = primary.stdout_text();
-                println!("{text}");
+                crate::stdout_line(&text);
             }
         }
         for outcome in result.compaction_outcomes {
-            eprintln!("{}", outcome.content);
+            crate::stderr_line(&outcome.content);
             if outcome.outcome == "failed" {
                 exit_code = 1;
             }
@@ -412,7 +410,7 @@ pub(super) async fn run_prompts_and_emit(
     }
     // The TS print-mode autonomous contract applies to both output modes.
     if let Some(stderr) = autonomous.exit_stderr().await {
-        eprintln!("{stderr}");
+        crate::stderr_line(&stderr);
         exit_code = 1;
     }
     Ok(exit_code)

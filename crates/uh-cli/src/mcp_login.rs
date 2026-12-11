@@ -93,7 +93,16 @@ impl TerminalMcpAuth {
         ui: &dyn McpLoginUi,
         http: &dyn OAuthHttp,
     ) -> Result<String> {
-        let context = self.manager().login_context(server)?;
+        // The context resolution reads settings and the auth store
+        // (blocking I/O under locks); like `provider_login`, it runs on
+        // the blocking pool and only the transport awaits stay async.
+        let this = self.clone();
+        let server_owned = server.to_string();
+        let context = tokio::task::spawn_blocking(move || {
+            this.manager().login_context(&server_owned)
+        })
+        .await
+        .expect("the MCP login context task ran")?;
         context.run(ui, http).await?;
         // TS: `Connected <name>.` after the post-login reload; the skill
         // gating here resolves when the next session builds.
@@ -123,26 +132,42 @@ impl TerminalMcpAuth {
         server: &str,
         panel: crate::auth_panel::AuthPanelHandle,
     ) -> Result<String> {
-        let manager = self.manager();
-        let service = manager
-            .service_descriptor(server)
-            .ok_or_else(|| anyhow!("{server} is not a resolved MCP service."))?;
-        let pasted = uh_core::mcp::mcp_paste_credential(service).ok_or_else(|| {
-            anyhow!("{server} does not collect a single credential; it is not pasteable.")
-        })?;
-        let prompt = uh_core::mcp::mcp_credential_field_prompt_label(service, &pasted.field);
+        // The sync prologue (manager resolution over settings/auth) and
+        // the install-inputs read are blocking I/O: both run on the
+        // blocking pool, as in `provider_login`; only the panel prompt
+        // and the transport verify stay async.
+        let this = self.clone();
+        let server_owned = server.to_string();
+        let (manager, prompt_message) = tokio::task::spawn_blocking(move || {
+            let manager = this.manager();
+            let service = manager
+                .service_descriptor(&server_owned)
+                .ok_or_else(|| anyhow!("{server_owned} is not a resolved MCP service."))?;
+            let pasted = uh_core::mcp::mcp_paste_credential(service).ok_or_else(|| {
+                anyhow!("{server_owned} does not collect a single credential; it is not pasteable.")
+            })?;
+            let prompt = uh_core::mcp::mcp_credential_field_prompt_label(service, &pasted.field);
+            Ok::<_, anyhow::Error>((manager, format!("Paste the {prompt} for {server_owned}:")))
+        })
+        .await
+        .expect("the MCP paste prologue task ran")?;
         let token = panel
             .paste_prompt(
-                &format!("Paste the {prompt} for {server}:"),
+                &prompt_message,
                 PastePromptTone::Text,
                 PasteStyle::Masked,
             )
             .await
             .filter(|line| !line.is_empty())
             .ok_or_else(|| anyhow!("Paste cancelled"))?;
-        let inputs = manager
-            .paste_install_inputs(server)
-            .map_err(|message| anyhow!("{message}"))?;
+        let server_owned = server.to_string();
+        let inputs = tokio::task::spawn_blocking(move || {
+            manager
+                .paste_install_inputs(&server_owned)
+                .map_err(|message| anyhow!("{message}"))
+        })
+        .await
+        .expect("the MCP paste inputs task ran")?;
         let outcome = uh_core::mcp::install_static_token(inputs, &token)
             .await
             .map_err(|message| anyhow!("{message}"))?;
@@ -190,7 +215,13 @@ impl ClientAuthCommands for TerminalMcpAuth {
 
     fn logout(&self, server: &str) -> AuthFuture {
         let (auth, server) = (self.clone(), server.to_string());
-        Box::pin(async move { auth.logout_inner(&server) })
+        Box::pin(async move {
+            // The auth-store removal is blocking I/O; keep it off the
+            // async workers, mirroring `provider_login::logout`.
+            tokio::task::spawn_blocking(move || auth.logout_inner(&server))
+                .await
+                .expect("the MCP logout task ran")
+        })
     }
 }
 
@@ -224,7 +255,7 @@ impl McpLoginUi for PanelMcpLoginUi {
         let message = format!("{message} (e.g. {placeholder})");
         Box::pin(async move {
             panel
-                .paste_prompt(&message, PastePromptTone::Text, PasteStyle::Visible)
+                .paste_prompt(&message, PastePromptTone::Text, PasteStyle::Masked)
                 .await
                 .filter(|line| !line.is_empty())
                 .ok_or_else(|| anyhow!("Login cancelled"))
@@ -240,7 +271,7 @@ impl McpLoginUi for PanelMcpLoginUi {
                 .paste_prompt(
                     "Paste the redirect URL below, or complete login in the browser:",
                     PastePromptTone::Muted,
-                    PasteStyle::Visible,
+                    PasteStyle::Masked,
                 )
                 .await
         }))

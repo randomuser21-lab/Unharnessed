@@ -73,11 +73,21 @@ fn settings_path() -> PathBuf {
     get_agent_dir().join("settings.json")
 }
 
-fn read_settings() -> serde_json::Value {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+/// The global settings document for the read paths (list/get): an absent
+/// (or empty) file is an empty document, but a present file that fails to
+/// parse is an error naming the path — never a silent `{}` that a later
+/// write could persist over the user's real settings.
+fn read_settings() -> Result<serde_json::Value> {
+    let path = settings_path();
+    match std::fs::read_to_string(&path) {
+        Ok(content) if content.trim().is_empty() => Ok(serde_json::json!({})),
+        Ok(content) => serde_json::from_str(&content)
+            .map_err(|error| anyhow!("parsing {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(serde_json::json!({}))
+        }
+        Err(error) => Err(anyhow!("reading {}: {error}", path.display())),
+    }
 }
 
 /// Locked read/modify/write of the global settings document. The TS `mcp`
@@ -102,9 +112,20 @@ fn mutate_global_settings<T>(
     let mut outcome: Option<T> = None;
     storage
         .with_lock(uh_core::settings::SettingsScope::Global, &mut |current| {
-            let mut settings = current
-                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
+            // Absent/empty is an empty document; present-but-unparseable
+            // fails the transaction (no write-back derived from it).
+            let mut settings = match &current {
+                None => serde_json::json!({}),
+                Some(content) if content.trim().is_empty() => serde_json::json!({}),
+                Some(content) => match serde_json::from_str::<serde_json::Value>(content) {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        failure =
+                            Some(anyhow!("parsing {}: {error}", settings_path().display()));
+                        return None;
+                    }
+                },
+            };
             match mutate(&mut settings) {
                 Ok((changed, value)) => {
                     let content = if changed {
@@ -169,7 +190,7 @@ fn parse_global_mcp_servers(
 }
 
 fn get_global_mcp_servers() -> Result<BTreeMap<String, McpServerConfig>> {
-    parse_global_mcp_servers(&read_settings())
+    parse_global_mcp_servers(&read_settings()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,9 +348,9 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             // The server is already gone. A stale credential is benign, so a
             // credential-drop failure is a warning, not a failed command.
             if let Err(error) = drop_server_credentials(name) {
-                eprintln!(
+                crate::stderr_line(&format!(
                     "Warning: could not remove the credential for MCP server \"{name}\": {error}"
-                );
+                ));
             }
             Ok(format!("Removed MCP server \"{name}\"."))
         }
@@ -343,9 +364,9 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
                 // Only a replaced entry can carry a credential for the old
                 // transport; drop it now that the new config is on disk.
                 if let Err(error) = drop_server_credentials(name) {
-                    eprintln!(
+                    crate::stderr_line(&format!(
                         "Warning: could not remove the old credential for MCP server \"{name}\": {error}"
-                    );
+                    ));
                 }
             }
             Ok(format!(
@@ -506,7 +527,9 @@ fn validate_http_url(value: &str) -> Result<String> {
     // so its serialization is exactly the stored form the daemon reads back:
     // lowercase scheme/host, no default port, resolved dot segments, encoded
     // space.
-    let parsed = url::Url::parse(value).map_err(|_| anyhow!("Invalid MCP URL: {value}"))?;
+    // The raw value is never echoed: it may carry embedded credentials,
+    // and this error lands on stderr and in the harness log.
+    let parsed = url::Url::parse(value).map_err(|_| anyhow!("Invalid MCP URL"))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -561,7 +584,7 @@ mod tests {
             "http://localhost:8080/"
         );
         let err = validate_http_url("notaurl").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: notaurl");
+        assert_eq!(err, "Invalid MCP URL");
         let err = validate_http_url("ftp://example.com")
             .unwrap_err()
             .to_string();
@@ -577,9 +600,9 @@ mod tests {
             "MCP URL must be an http(s) URL without embedded credentials."
         );
         let err = validate_http_url("http://").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: http://");
+        assert_eq!(err, "Invalid MCP URL");
         let err = validate_http_url("https:///").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: https:///");
+        assert_eq!(err, "Invalid MCP URL");
         assert_eq!(validate_http_url("http:///path").unwrap(), "http://path/");
 
         // Failures from the audit: a bad port is rejected, and accepted URLs
@@ -593,7 +616,7 @@ mod tests {
             "http://example.com/MCP"
         );
         let err = validate_http_url("http://h:bad/x").unwrap_err().to_string();
-        assert_eq!(err, "Invalid MCP URL: http://h:bad/x");
+        assert_eq!(err, "Invalid MCP URL");
     }
 
     #[test]

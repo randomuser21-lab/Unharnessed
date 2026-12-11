@@ -12,7 +12,7 @@
 //! does this path.
 
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use uh_agent::types::ImageContent;
@@ -20,6 +20,13 @@ use uh_agent::types::ImageContent;
 /// TS `DEFAULT_MAX_BYTES`: 4.5MB of base64 payload, headroom below the
 /// provider's 5MB limit.
 const DEFAULT_MAX_BYTES: usize = 4_500_000;
+
+/// Aggregate budget for one `@file` expansion: the embedded payload summed
+/// across every argument (text bytes, plus base64 image bytes) never
+/// exceeds this, however many files are named. A single file at or below
+/// the budget keeps the exact per-file behavior above; past it, embedding
+/// stops with the same truncation note the per-file cap emits.
+const AGGREGATE_MAX_BYTES: usize = DEFAULT_MAX_BYTES;
 
 /// The expanded first prompt: @file text blocks joined into one string,
 /// plus the image attachments.
@@ -36,6 +43,21 @@ pub struct FileProcessingError {
     pub message: String,
 }
 
+/// The `@file` failure line for an underlying I/O error: a missing file
+/// keeps the TS `File not found` wording; every other cause (permission,
+/// a directory, a vanished parent) is named instead of discarded.
+fn file_processing_error(resolved: &str, error: &std::io::Error) -> FileProcessingError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        FileProcessingError {
+            message: format!("Error: File not found: {resolved}"),
+        }
+    } else {
+        FileProcessingError {
+            message: format!("Error: Could not read file {resolved}: {error}"),
+        }
+    }
+}
+
 /// Expand the `@file` arguments (TS `processFileArguments`): every
 /// argument resolves against the cwd (with the TS macOS filename
 /// variants), a missing file fails the run, an empty file is skipped, an
@@ -47,19 +69,32 @@ pub fn process_file_arguments(
     auto_resize_images: bool,
 ) -> Result<ProcessedFiles, FileProcessingError> {
     let mut processed = ProcessedFiles::default();
+    let mut embedded_bytes: usize = 0;
     for file_arg in file_args {
         let resolved = uh_core::resolve_read_path(file_arg, &cwd.to_string_lossy());
         let absolute_path = PathBuf::from(&resolved);
-        let metadata = std::fs::metadata(&absolute_path).map_err(|_| FileProcessingError {
-            message: format!("Error: File not found: {resolved}"),
-        })?;
-        if metadata.len() == 0 {
+        // One open serves the stat, the image sniff, and the text read:
+        // the handle's own metadata replaces the path stat + reopen.
+        let mut file = std::fs::File::open(&absolute_path)
+            .map_err(|error| file_processing_error(&resolved, &error))?;
+        let metadata_len = file
+            .metadata()
+            .map_err(|error| file_processing_error(&resolved, &error))?
+            .len();
+        if metadata_len == 0 {
             continue;
         }
-        match crate::image_load::load_image_from_path(&absolute_path) {
+        // Under auto-resize an oversized image is omitted, never attached:
+        // cap the read itself at the largest raw payload whose base64 fits
+        // the inline limit (+1 byte to detect overflow), so a huge image
+        // is never pulled whole into RAM just to be dropped. With
+        // auto-resize off the raw payload attaches regardless of size, so
+        // the read stays unbounded on that arm.
+        let image_cap = auto_resize_images.then(|| (DEFAULT_MAX_BYTES / 4) * 3);
+        match crate::image_load::load_image_from_file_capped(&mut file, image_cap) {
             // An image: attach the payload (the same sniff the paste path
             // uses), with the auto-resize setting gating the size limit.
-            Ok(Some(image)) => {
+            Ok(crate::image_load::ImageLoadOutcome::Image(image)) => {
                 if auto_resize_images && image.data.len() > DEFAULT_MAX_BYTES {
                     let _ = writeln!(
                     processed.text,
@@ -67,6 +102,16 @@ pub fn process_file_arguments(
                 );
                     continue;
                 }
+                if auto_resize_images
+                    && embedded_bytes + image.data.len() > AGGREGATE_MAX_BYTES
+                {
+                    let _ = writeln!(
+                    processed.text,
+                    "<file name=\"{resolved}\">[Image omitted: aggregate @file size limit reached.]</file>"
+                );
+                    continue;
+                }
+                embedded_bytes += image.data.len();
                 processed.images.push(ImageContent {
                     data: image.data,
                     mime_type: image.mime_type,
@@ -76,37 +121,44 @@ pub fn process_file_arguments(
             // Not an image: embed the content in a file block. Node's
             // utf-8 read decodes invalid sequences lossily (U+FFFD), so
             // binary non-image files embed instead of failing the run.
-            Ok(None) => {
+            Ok(crate::image_load::ImageLoadOutcome::OversizedImage) => {
+                let _ = writeln!(
+                    processed.text,
+                    "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
+                );
+                continue;
+            }
+            Ok(crate::image_load::ImageLoadOutcome::NotImage) => {
                 // Bounded read: a multi-GB non-image `@file` must not be
                 // pulled whole into RAM (the old `std::fs::read` OOMed).
-                // Read at most `DEFAULT_MAX_BYTES` and note the truncation,
-                // keeping this expansion O(cap) instead of O(file size).
-                let file =
-                    std::fs::File::open(&absolute_path).map_err(|error| FileProcessingError {
-                        message: format!("Error: Could not read file {resolved}: {error}"),
-                    })?;
+                // Read at most the per-file cap and at most what remains of
+                // the aggregate budget, and note the truncation, keeping
+                // this expansion O(cap) instead of O(file size).
+                let read_limit = DEFAULT_MAX_BYTES
+                    .min(AGGREGATE_MAX_BYTES.saturating_sub(embedded_bytes));
+                // The sniff read a prefix of this same handle; rewind it
+                // instead of reopening the path for the text arm.
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|error| file_processing_error(&resolved, &error))?;
                 let mut bytes = Vec::new();
-                file.take(DEFAULT_MAX_BYTES as u64)
+                file.take(read_limit as u64)
                     .read_to_end(&mut bytes)
-                    .map_err(|error| FileProcessingError {
-                        message: format!("Error: Could not read file {resolved}: {error}"),
-                    })?;
+                    .map_err(|error| file_processing_error(&resolved, &error))?;
                 let content = String::from_utf8_lossy(&bytes);
+                embedded_bytes += content.len();
                 let _ = writeln!(
                     processed.text,
                     "<file name=\"{resolved}\">\n{content}\n</file>"
                 );
-                if metadata.len() > DEFAULT_MAX_BYTES as u64 {
+                if metadata_len > read_limit as u64 {
                     let _ = writeln!(
                         processed.text,
-                        "[File truncated: {resolved} exceeds {DEFAULT_MAX_BYTES} bytes; showing the first {DEFAULT_MAX_BYTES} bytes.]"
+                        "[File truncated: {resolved} exceeds {read_limit} bytes; showing the first {read_limit} bytes.]"
                     );
                 }
             }
             Err(error) => {
-                return Err(FileProcessingError {
-                    message: format!("Error: Could not read file {resolved}: {error}"),
-                });
+                return Err(file_processing_error(&resolved, &error));
             }
         }
     }

@@ -68,8 +68,8 @@ pub fn run_prompt_command(args: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(help_request) if help_request.is_empty() => return 0,
         Err(error) => {
-            eprintln!("Error: {error}");
-            eprintln!("Run `unharnessed help prompt` for usage.");
+            crate::stderr_line(&format!("Error: {error}"));
+            crate::stderr_line("Run `unharnessed help prompt` for usage.");
             return 1;
         }
     };
@@ -143,37 +143,48 @@ fn assemble_breakdown(
 }
 
 fn print_text(breakdown: &uh_core::prompts::SystemPromptBreakdown) {
-    println!("# unharnessed system prompt breakdown");
-    println!();
-    println!("cached prefix (static layers, byte-stable across sessions):");
+    // A closed pipe stops the dump quietly (the caller still exits 0).
+    if !crate::stdout_line("# unharnessed system prompt breakdown")
+        || !crate::stdout_line("")
+        || !crate::stdout_line("cached prefix (static layers, byte-stable across sessions):")
+    {
+        return;
+    }
     for segment in &breakdown.segments {
-        if segment.kind == uh_core::prompts::SegmentKind::Static {
-            print_segment(segment);
+        if segment.kind == uh_core::prompts::SegmentKind::Static && !print_segment(segment) {
+            return;
         }
     }
-    println!("dynamic tail (session-specific, appended after the cached prefix):");
+    if !crate::stdout_line(
+        "dynamic tail (session-specific, appended after the cached prefix):",
+    ) {
+        return;
+    }
     for segment in &breakdown.segments {
-        if segment.kind == uh_core::prompts::SegmentKind::Dynamic {
-            print_segment(segment);
+        if segment.kind == uh_core::prompts::SegmentKind::Dynamic && !print_segment(segment) {
+            return;
         }
     }
-    println!();
-    println!(
-        "cached prefix: {} of {} total chars; dynamic tail follows",
-        breakdown.cached_prefix_len,
-        breakdown.assembled.len()
-    );
-    println!();
-    println!("{}", breakdown.assembled);
+    if !crate::stdout_line("")
+        || !crate::stdout_line(&format!(
+            "cached prefix: {} of {} total chars; dynamic tail follows",
+            breakdown.cached_prefix_len,
+            breakdown.assembled.len()
+        ))
+        || !crate::stdout_line("")
+    {
+        return;
+    }
+    crate::stdout_line(&breakdown.assembled);
 }
 
-fn print_segment(segment: &uh_core::prompts::PromptSegment) {
-    println!(
+fn print_segment(segment: &uh_core::prompts::PromptSegment) -> bool {
+    crate::stdout_line(&format!(
         "  {:<20} {:<38} {:>7} chars",
         segment.name,
         segment.source,
         segment.text.chars().count()
-    );
+    ))
 }
 
 fn print_json(breakdown: &uh_core::prompts::SystemPromptBreakdown) {
@@ -189,14 +200,14 @@ fn print_json(breakdown: &uh_core::prompts::SystemPromptBreakdown) {
             })
         })
         .collect::<Vec<_>>();
-    println!(
+    crate::stdout_line(&format!(
         "{}",
         serde_json::json!({
             "segments": segments,
             "cachedPrefixLen": breakdown.cached_prefix_len,
             "prompt": breakdown.assembled,
         })
-    );
+    ));
 }
 
 #[cfg(test)]

@@ -462,7 +462,7 @@ fn lease_fresh_manager(
             ) {
                 Ok(lease) => Some(lease),
                 Err(error) => {
-                    eprintln!("unharnessed: could not lease the fresh session file: {error:#}");
+                    crate::stderr_line(&format!("unharnessed: could not lease the fresh session file: {error:#}"));
                     None
                 }
             }

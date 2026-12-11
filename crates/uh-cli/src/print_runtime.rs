@@ -53,7 +53,7 @@ fn run_inner(options: &RunOptions) -> i32 {
         return match crate::list_models::run(options) {
             Ok(code) => code,
             Err(message) => {
-                eprintln!("Error: {message}");
+                crate::stderr_line(&format!("Error: {message}"));
                 1
             }
         };
@@ -63,7 +63,7 @@ fn run_inner(options: &RunOptions) -> i32 {
         AppMode::Print | AppMode::Json => match run_print_mode(options) {
             Ok(code) => code,
             Err(message) => {
-                eprintln!("Error: {message}");
+                crate::stderr_line(&format!("Error: {message}"));
                 1
             }
         },
@@ -75,7 +75,7 @@ fn run_inner(options: &RunOptions) -> i32 {
         AppMode::Acp => match run_acp_mode(options) {
             Ok(code) => code,
             Err(error) => {
-                eprintln!("Error: {error:#}");
+                crate::stderr_line(&format!("Error: {error:#}"));
                 1
             }
         },
@@ -97,7 +97,7 @@ fn run_interactive(options: &RunOptions) -> i32 {
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => {
-            eprintln!("Error: cannot find this program to start the agent: {error}");
+            crate::stderr_line(&format!("Error: cannot find this program to start the agent: {error}"));
             return 1;
         }
     };
