@@ -36,6 +36,43 @@ use crate::utils_inner::stream_failure::{
     record_stream_failure, truncate_raw_payload, ProviderError, ConnectionErrorKind, ProviderConnectionError
 };
 
+/// Bounds on peer-controlled accumulation (R16). The byte budget is derived
+/// from the clamped output budget in `run_stream` (see
+/// [`received_byte_budget`]); these hard caps bound the block maps even for
+/// a model advertising an effectively unbounded window.
+const RECEIVED_BYTES_HARD_CAP: usize = 64 * 1024 * 1024;
+const RECEIVED_BYTES_PER_TOKEN: usize = 64;
+const RECEIVED_BYTES_MINIMUM: usize = 1024 * 1024;
+const MAX_CONTENT_BLOCKS: usize = 1024;
+const MAX_TOOL_CALL_BLOCKS: usize = 256;
+const MAX_REASONING_DETAIL_ENTRIES: usize = 256;
+
+/// Received-payload byte budget derived from the effective output-token
+/// budget: the requested `max_tokens` (or the model's own maximum) clamped
+/// to the context window when known. 64 bytes per token is generous for
+/// text/tool-argument payloads plus JSON overhead, floored so a tiny
+/// explicit budget cannot reject ordinary replies, and hard-capped so an
+/// absurd advertised window cannot license unbounded memory.
+fn received_byte_budget(model: &Model, max_tokens: Option<u64>) -> usize {
+    let requested = max_tokens.unwrap_or(model.max_tokens);
+    let effective = if model.context_window > 0 {
+        if requested > 0 {
+            requested.min(model.context_window)
+        } else {
+            model.context_window
+        }
+    } else {
+        requested
+    };
+    let budget = effective
+        .saturating_mul(RECEIVED_BYTES_PER_TOKEN as u64)
+        .clamp(
+            RECEIVED_BYTES_MINIMUM as u64,
+            RECEIVED_BYTES_HARD_CAP as u64,
+        );
+    usize::try_from(budget).unwrap_or(RECEIVED_BYTES_HARD_CAP)
+}
+
 struct StreamingState {
     output: PartialAssistantMessage,
     text_block: Option<usize>,
@@ -51,6 +88,10 @@ struct StreamingState {
     /// completion; the mapped stop reason alone cannot show this because the
     /// initial output already defaults to `Stop`).
     observed_finish_reason: bool,
+    accumulated_bytes: usize,
+    received_byte_budget: usize,
+    budget_exceeded: bool,
+    tool_call_block_count: usize,
 }
 
 impl StreamingState {
@@ -67,12 +108,32 @@ impl StreamingState {
             reasoning_details_block: None,
             response_service_tier: None,
             observed_finish_reason: false,
+            accumulated_bytes: 0,
+            received_byte_budget: RECEIVED_BYTES_HARD_CAP,
+            budget_exceeded: false,
+            tool_call_block_count: 0,
         }
+    }
+
+    /// Account accumulated payload bytes against the budget. Returns
+    /// `false` (and latches `budget_exceeded`) once the budget is passed,
+    /// so the caller stops accumulating; `run_stream` then fails the stream.
+    fn account_bytes(&mut self, bytes: usize) -> bool {
+        self.accumulated_bytes = self.accumulated_bytes.saturating_add(bytes);
+        if self.accumulated_bytes > self.received_byte_budget {
+            self.budget_exceeded = true;
+            return false;
+        }
+        true
     }
 
     fn ensure_text_block(&mut self, writer: &AssistantMessageEventWriter) -> usize {
         if let Some(index) = self.text_block {
             return index;
+        }
+        if self.output.content.len() >= MAX_CONTENT_BLOCKS {
+            self.budget_exceeded = true;
+            return self.output.content.len().saturating_sub(1);
         }
         self.output
             .make_mut()
@@ -98,6 +159,10 @@ impl StreamingState {
     ) -> usize {
         if let Some(index) = self.thinking_block {
             return index;
+        }
+        if self.output.content.len() >= MAX_CONTENT_BLOCKS {
+            self.budget_exceeded = true;
+            return self.output.content.len().saturating_sub(1);
         }
         self.output
             .make_mut()
@@ -139,6 +204,13 @@ impl StreamingState {
             }
             return index;
         }
+        if self.tool_call_block_count >= MAX_TOOL_CALL_BLOCKS
+            || self.output.content.len() >= MAX_CONTENT_BLOCKS
+        {
+            self.budget_exceeded = true;
+            return self.output.content.len().saturating_sub(1);
+        }
+        self.tool_call_block_count += 1;
         self.output
             .make_mut()
             .content
@@ -215,7 +287,7 @@ fn handle_chunk(
     state: &mut StreamingState,
     writer: &AssistantMessageEventWriter,
 ) {
-    if !chunk.is_object() {
+    if !chunk.is_object() || state.budget_exceeded {
         return;
     }
     if let Some(id) = chunk.get("id").and_then(|value| value.as_str()) {
@@ -275,7 +347,13 @@ fn handle_chunk(
     // Text content.
     if let Some(content) = delta.get("content").and_then(|value| value.as_str()) {
         if !content.is_empty() {
+            if !state.account_bytes(content.len()) {
+                return;
+            }
             let index = state.ensure_text_block(writer);
+            if state.budget_exceeded {
+                return;
+            }
             if let Some(AssistantContent::Text(text)) =
                 state.output.make_mut().content.get_mut(index)
             {
@@ -302,7 +380,13 @@ fn handle_chunk(
         }
     }
     if let Some((field, reasoning_delta)) = found_reasoning_field {
+        if !state.account_bytes(reasoning_delta.len()) {
+            return;
+        }
         let index = state.ensure_thinking_block(field, writer);
+        if state.budget_exceeded {
+            return;
+        }
         if let Some(AssistantContent::Thinking(thinking)) =
             state.output.make_mut().content.get_mut(index)
         {
@@ -321,6 +405,9 @@ fn handle_chunk(
             let stream_index = tool_call.get("index").and_then(serde_json::Value::as_u64);
             let id = tool_call.get("id").and_then(|value| value.as_str());
             let index = state.ensure_tool_call_block(stream_index, id, writer);
+            if state.budget_exceeded {
+                return;
+            }
             if let Some(AssistantContent::ToolCall(block)) =
                 state.output.make_mut().content.get_mut(index)
             {
@@ -346,6 +433,9 @@ fn handle_chunk(
                 .and_then(|function| function.get("arguments"))
                 .and_then(|value| value.as_str())
             {
+                if !state.account_bytes(arguments.len()) {
+                    return;
+                }
                 delta_text = arguments.to_string();
                 let parsed = state
                     .tool_call_partial_args
@@ -377,6 +467,9 @@ fn handle_chunk(
             let Some(detail_object) = detail.as_object() else {
                 continue;
             };
+            if !state.account_bytes(detail.to_string().len()) {
+                return;
+            }
             let explicit_index = detail.get("index").and_then(serde_json::Value::as_u64);
             let index = explicit_index.unwrap_or(state.next_reasoning_details_index);
             state.next_reasoning_details_index = state.next_reasoning_details_index.max(index + 1);
@@ -398,6 +491,10 @@ fn handle_chunk(
                     }
                 }
             } else {
+                if state.reasoning_details_by_index.len() >= MAX_REASONING_DETAIL_ENTRIES {
+                    state.budget_exceeded = true;
+                    return;
+                }
                 state
                     .reasoning_details_by_index
                     .push((index, detail_object.clone()));
@@ -422,6 +519,10 @@ fn handle_chunk(
         // The signature is encoded once at stream end (and on the error path)
         // by `encode_reasoning_details_signature`, not per delta (TS PR #2783).
         if !state.reasoning_details_by_index.is_empty() && state.reasoning_details_block.is_none() {
+            if state.output.content.len() >= MAX_CONTENT_BLOCKS {
+                state.budget_exceeded = true;
+                return;
+            }
             state
                 .output
                 .make_mut()
@@ -780,6 +881,7 @@ async fn run_stream(
     });
 
     let mut state = StreamingState::new(output.clone());
+    state.received_byte_budget = received_byte_budget(model, base_options.max_tokens);
     let mut decoder = SseDecoder::new();
     let mut saw_done = false;
     let mut sse_parse_failures: u64 = 0;
@@ -981,8 +1083,9 @@ fn chunk_error_message(chunk: &Value) -> Option<String> {
 
 /// Apply one SSE event to the stream state.
 ///
-/// Returns `Err` only for a provider-sent error, which the caller settles and
-/// returns immediately. Malformed payloads are logged (bounded: error text
+/// Returns `Err` only for a provider-sent error or a derived byte/block
+/// budget breach in `handle_chunk`, which the caller settles and returns
+/// immediately. Malformed payloads are logged (bounded: error text
 /// and length, never the payload) and counted in `parse_failures` so the
 /// stream fails at end of input instead of silently losing the chunk; the
 /// count is also what the end-of-stream verdict reports.
@@ -1002,6 +1105,12 @@ fn apply_sse_event(
         SsePayload::Empty => Ok(()),
         SsePayload::Chunk(chunk) => {
             handle_chunk(&chunk, model, state, writer);
+            if state.budget_exceeded {
+                return Err(ProviderError::Message(
+                    "Provider stream exceeded its response budget (derived byte/block cap)"
+                        .to_string(),
+                ));
+            }
             Ok(())
         }
         SsePayload::Malformed(error) => {
