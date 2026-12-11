@@ -17,5 +17,4 @@ pub use storage::{
 };
 pub use types::{
     AuthCredential, AuthSource, AuthSourceToken, AuthStatus, AuthStorageData, ProviderId,
-    SERPER_CREDENTIAL_ID, SERPER_CREDENTIAL_NAME,
 };
