@@ -284,6 +284,15 @@ over an agent process of its own.
   are kept while it is in view, their count while it is not, so a long
   conversation costs a frame no more than a short one. The alternate
   screen, raw mode and the mouse are given back on exit and on a panic.
+  The mouse is the terminal's by default — no capture is asked of it —
+  so highlighting to copy works, tmux's own selection included; what
+  the keyboard does instead: `PageUp`/`PageDown` (and the arrows) scroll,
+  `Ctrl+O` opens or closes the folds, `Shift+↑`/`Shift+↓` brings back an
+  earlier message to change, `Esc` stops, `Ctrl+K` the panel. `UH_MOUSE=1`
+  gives the mouse back to the application: the wheel scrolls (the
+  conversation, or the panel under the pointer), a click opens, picks or
+  stops, and dragging selects text to copy through the terminal
+  (OSC 52).
 ## Non-goals, for now
 
 On the providers' screen, a server of this machine (Ollama, LM Studio)
@@ -316,9 +325,10 @@ whole is a mention all the same). A cell's kind (edit, write, read,
 search) and an edit's changed lines are not read from its code yet. A
 command the agent left running that listens on no port is not on the
 panel, so it cannot be stopped from it; the panel's
-rows are the mouse's only. One theme, the dark one. The mouse is the application's: the terminal's own selection
-needs the key the terminal has for that (Fn in Terminal.app, Option in
-iTerm2), and there is no selection or copy of the application's own yet. No
+rows are the mouse's only — which, the mouse not being the application's
+by default (see "The terminal" above), means `UH_MOUSE=1` for them, and
+the terminal's own selection (Fn in Terminal.app, Option in iTerm2,
+Shift+drag under tmux) for copying. One theme, the dark one. No
 real logo: that takes a font that carries it, or a terminal that draws
 images.
 

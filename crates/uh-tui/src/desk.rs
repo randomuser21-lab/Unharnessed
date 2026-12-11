@@ -1,5 +1,7 @@
 //! The terminal as the conversation's screen for a live session: raw mode,
-//! the alternate screen, the mouse and the pastes;
+//! the alternate screen and the pastes; the mouse only when asked for
+//! (`UH_MOUSE=1`), so the terminal's own selection — tmux's included —
+//! copies by default;
 //! what the user writes in the message box (with the files an `@` offers,
 //! the commands a `/` offers, the messages sent before, and an earlier
 //! message brought back to be changed), what they scroll (the conversation, or
@@ -39,9 +41,19 @@ const WHEEL: usize = 3;
 pub(crate) const FRAME: u64 = 100;
 pub(crate) const FRAME_LEAST: u64 = 16;
 
-/// Takes the terminal: raw mode, the alternate screen, the mouse reported
-/// and the pastes marked. A panic gives it back too (the process ends with
-/// the screen: the hook stays).
+/// Whether the application takes the mouse, for `UH_MOUSE`'s value:
+/// only `1` asks for it. Unset — the usual case, tmux included — the
+/// mouse stays the terminal's, and its selection copies by default.
+fn capture_mouse(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Takes the terminal: raw mode, the alternate screen and the pastes
+/// marked; the mouse reported only when `UH_MOUSE=1` asks for it — by
+/// default it is left to the terminal, so highlighting with the pointer
+/// to copy (tmux's own selection included) works as the user expects.
+/// A panic gives it back too (the process ends with the screen: the hook
+/// stays).
 ///
 /// # Errors
 ///
@@ -56,11 +68,18 @@ pub(crate) fn enter() -> io::Result<ratatui::DefaultTerminal> {
         release();
         restore(info);
     }));
-    // A paste comes whole, its line ends not taken for Enter.
-    let taken = io::stdout()
-        .execute(EnableMouseCapture)
-        .and_then(|out| out.execute(EnableBracketedPaste))
-        .map(|_| ());
+    // A paste comes whole, its line ends not taken for Enter. The mouse
+    // is taken only when asked for: reported, it belongs to the
+    // application, and the terminal (or tmux around it) can no longer
+    // select to copy.
+    let taken = if capture_mouse(std::env::var("UH_MOUSE").ok().as_deref()) {
+        io::stdout()
+            .execute(EnableMouseCapture)
+            .and_then(|out| out.execute(EnableBracketedPaste))
+            .map(|_| ())
+    } else {
+        io::stdout().execute(EnableBracketedPaste).map(|_| ())
+    };
     if let Err(error) = taken {
         leave();
         return Err(error);
@@ -737,5 +756,23 @@ impl Desk {
             std::mem::swap(&mut self.scratch, shown);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_mouse;
+
+    // How the mouse can be taken when it should not be: unset in tmux (the
+    // terminal then cannot select to copy), or set to a value that is not
+    // the one that asks for it read as asking.
+    #[test]
+    fn the_mouse_is_the_terminals_unless_asked_for() {
+        assert!(!capture_mouse(None));
+        assert!(capture_mouse(Some("1")));
+        assert!(!capture_mouse(Some("0")));
+        assert!(!capture_mouse(Some("")));
+        assert!(!capture_mouse(Some("true")));
+        assert!(!capture_mouse(Some("yes")));
     }
 }
