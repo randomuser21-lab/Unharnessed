@@ -2,11 +2,11 @@
 //! capture, and readiness handshake.
 
 use super::{
-    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, tail_start, Arc,
-    AsyncReadExt, BufReader, ChildHandle, Duration, ExitInfo, HashMap, Inner,
-    KernelShutdownOptions, KernelStartOptions, KernelState, Mutex, Ordering, Signal, StderrLog,
-    Write, KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_CHARS, MAX_KERNEL_STDERR_LOG_BYTES,
-    MAX_PROTOCOL_LINE_BYTES, READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
+    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt,
+    BufReader, ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions,
+    KernelStartOptions, KernelState, Mutex, Ordering, Signal, StderrLog, Write,
+    KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES,
+    READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
 };
 
 // ---------------------------------------------------------------------------
@@ -22,19 +22,12 @@ impl Inner {
 
     /// Child stderr tail for error messages: at most the last 1024 chars.
     fn stderr_tail(&self, limit: usize) -> String {
-        let g = lock(&self.guarded);
-        let start = tail_start(&g.kernel_stderr, limit);
-        g.kernel_stderr[start..].to_owned()
+        lock(&self.guarded).kernel_stderr.tail(limit)
     }
 
     /// Append raw kernel stderr text to the diagnostics tail (last 8 KiB).
     fn append_kernel_stderr_text(&self, text: &str) {
-        let mut g = lock(&self.guarded);
-        g.kernel_stderr.push_str(text);
-        if g.kernel_stderr.len() > MAX_KERNEL_STDERR_CHARS {
-            let start = tail_start(&g.kernel_stderr, MAX_KERNEL_STDERR_CHARS);
-            g.kernel_stderr.drain(..start);
-        }
+        lock(&self.guarded).kernel_stderr.push_str(text);
     }
 
     /// Append one `[kernel]`-prefixed diagnostic line.
@@ -97,6 +90,7 @@ impl Inner {
         Ok(Arc::new(Mutex::new(StderrLog {
             file,
             budget: MAX_KERNEL_STDERR_LOG_BYTES.saturating_sub(size),
+            write_failed: false,
         })))
     }
 
@@ -143,7 +137,7 @@ impl Inner {
             if g.state != KernelState::Idle {
                 return Ok(());
             }
-            g.start_generation += 1;
+            g.start_generation = g.start_generation.saturating_add(1);
             g.state = KernelState::Starting;
         }
         // A previous child's stderr reader leaves this latch set at its EOF.
@@ -161,6 +155,13 @@ impl Inner {
                     // Never touch a newer start's state.
                     return Err(error);
                 }
+                tracing::error!(
+                    event = "kernel_start_failed",
+                    session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                    pid = -1,
+                    attempt = self.current_generation(),
+                    error = %error
+                );
                 live_kernels::remove(self);
                 let mut g = lock(&self.guarded);
                 if g.state != KernelState::Shutdown {
@@ -230,6 +231,13 @@ impl Inner {
                 // startup retry re-probes (and rebuilds when the probe fails).
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
                 self.append_diagnostic(&format!("spawn error: {error}"));
+                tracing::error!(
+                    event = "kernel_start_failed",
+                    session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                    pid = -1,
+                    attempt = generation,
+                    error = %error
+                );
                 {
                     let mut g = lock(&self.guarded);
                     g.state = KernelState::Shutdown;
@@ -276,6 +284,13 @@ impl Inner {
                 // The child died or never reached ready, so the memoized
                 // runtime-ready result is stale: drop it and let a startup
                 // retry re-probe (and rebuild the venv when the probe fails).
+                tracing::error!(
+                    event = "kernel_start_failed",
+                    session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                    pid,
+                    attempt = generation,
+                    error = %error
+                );
                 crate::kernel::bootstrap::invalidate_runtime_probe_cache();
                 let can_retry_startup = lock(&self.guarded).state != KernelState::Shutdown;
                 // Only the call that performed the cleanup may resurrect to
@@ -299,10 +314,18 @@ impl Inner {
             // A stale runtime passed a memoized probe's key but speaks the
             // wrong protocol: the memo is stale, so a retry re-probes.
             crate::kernel::bootstrap::invalidate_runtime_probe_cache();
-            return Err(anyhow!(
+            let message = format!(
                 "Kernel runtime speaks protocol {protocol}, expected {REPL_PROTOCOL_VERSION}. \
                  Update unharnessed-runtime in the kernel Python (UNHARNESSED_KERNEL_PYTHON) to match this unharnessed."
-            ));
+            );
+            tracing::error!(
+                event = "kernel_start_failed",
+                session_id = self.options.session_id.as_deref().unwrap_or_default(),
+                pid,
+                attempt = generation,
+                error = %message
+            );
+            return Err(anyhow!("{message}"));
         }
         {
             let mut g = lock(&self.guarded);
@@ -464,17 +487,40 @@ impl Inner {
                             };
                             inner.append_kernel_stderr_text(&decoded);
                             if let Some(log) = &log {
-                                let mut log = lock(log);
-                                if log.budget >= n as u64 {
-                                    let _ = log.file.write_all(&buffer[..n]);
-                                    let _ = log.file.flush();
-                                    log.budget -= n as u64;
-                                } else if log.budget > 0 {
-                                    let _ = log
-                                        .file
-                                        .write_all(KERNEL_STDERR_LOG_BUDGET_MARKER.as_bytes());
-                                    let _ = log.file.flush();
-                                    log.budget = 0;
+                                // Report the first write/flush failure once
+                                // to the diagnostics tail (R10); the guard is
+                                // dropped before appending so lock order
+                                // stays log-then-guarded nowhere nested.
+                                let mut failure: Option<std::io::Error> = None;
+                                {
+                                    let mut log = lock(log);
+                                    let n_bytes = u64::try_from(n).unwrap_or(u64::MAX);
+                                    let bytes: &[u8] = if log.budget >= n_bytes {
+                                        log.budget -= n_bytes;
+                                        &buffer[..n]
+                                    } else if log.budget > 0 {
+                                        log.budget = 0;
+                                        KERNEL_STDERR_LOG_BUDGET_MARKER.as_bytes()
+                                    } else {
+                                        &[]
+                                    };
+                                    if !bytes.is_empty() {
+                                        let result = match log.file.write_all(bytes) {
+                                            Ok(()) => log.file.flush(),
+                                            Err(error) => Err(error),
+                                        };
+                                        if let Err(error) = result {
+                                            if !log.write_failed {
+                                                log.write_failed = true;
+                                                failure = Some(error);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(error) = failure {
+                                    inner.append_diagnostic(&format!(
+                                        "cannot write kernel stderr log: {error}"
+                                    ));
                                 }
                             }
                         }

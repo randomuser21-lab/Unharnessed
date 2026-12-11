@@ -3,7 +3,7 @@
 
 use super::{
     anyhow, live_kernels, lock, AbortSignal, Arc, AtomicBool, ExecuteOptions, ExecuteStatus, Inner,
-    KernelStartOptions, KernelState, MemoSlot, Ordering, RepairHandle, RepairOwner, Request,
+    KernelStartOptions, KernelState, MemoSlot, Mutex, Ordering, RepairHandle, RepairOwner, Request,
     Signal, REPAIR_STEP_TIMEOUT_MS,
 };
 
@@ -43,7 +43,7 @@ impl Inner {
             self.append_diagnostic(
                 "replacement kernel corrupted during protocol repair; giving up",
             );
-            existing.owner.superseded.store(true, Ordering::SeqCst);
+            self.supersede_repair_handle(&existing);
             // performRestore clears pendingRestore, so it still being set
             // means the corruption struck at or before the restore phase: the
             // snapshot stays the prime suspect (ambiguous attribution,
@@ -66,28 +66,31 @@ impl Inner {
         let handle = Arc::new(RepairHandle {
             owner: owner.clone(),
             slot: MemoSlot::new(),
+            task: Mutex::new(None),
         });
         lock(&self.guarded).protocol_repair = Some(handle.clone());
         let inner = Arc::clone(self);
-        tokio::spawn(async move {
+        let task_handle = handle.clone();
+        let join = tokio::spawn(async move {
             inner.repair_protocol_child(generation, owner.clone()).await;
-            let superseded = handle.owner.superseded.load(Ordering::SeqCst);
+            let superseded = task_handle.owner.superseded.load(Ordering::SeqCst);
             let current = lock(&inner.guarded).protocol_repair.clone();
-            if matches!(&current, Some(current) if Arc::ptr_eq(&current.owner, &handle.owner))
+            if matches!(&current, Some(current) if Arc::ptr_eq(&current.owner, &task_handle.owner))
                 && !superseded
             {
-                handle.slot.finish(None);
+                task_handle.slot.finish(None);
             } else {
-                handle
+                task_handle
                     .slot
                     .finish(Some(anyhow!("protocol repair superseded")));
             }
             let mut g = lock(&inner.guarded);
-            if matches!(&g.protocol_repair, Some(current) if Arc::ptr_eq(&current.owner, &handle.owner))
+            if matches!(&g.protocol_repair, Some(current) if Arc::ptr_eq(&current.owner, &task_handle.owner))
             {
                 g.protocol_repair = None;
             }
         });
+        *lock(&handle.task) = Some(join);
     }
 
     /// Replace the corrupted child: fresh spawn, restore the saved namespace,
@@ -316,8 +319,27 @@ impl Inner {
     }
 
     pub(crate) fn supersede_protocol_repair(&self) {
-        if let Some(handle) = &lock(&self.guarded).protocol_repair {
-            handle.owner.superseded.store(true, Ordering::SeqCst);
+        let handle = lock(&self.guarded).protocol_repair.clone();
+        if let Some(handle) = handle {
+            self.supersede_repair_handle(&handle);
+        }
+    }
+
+    /// Supersede one repair: flag it, abort its task, resolve its slot with
+    /// the superseded error (an aborted task never runs its own tail, which
+    /// normally finishes the slot), and unregister it if still current.
+    fn supersede_repair_handle(&self, handle: &Arc<RepairHandle>) {
+        handle.owner.superseded.store(true, Ordering::SeqCst);
+        if let Some(task) = lock(&handle.task).take() {
+            task.abort();
+        }
+        handle
+            .slot
+            .finish(Some(anyhow!("protocol repair superseded")));
+        let mut g = lock(&self.guarded);
+        if matches!(&g.protocol_repair, Some(current) if Arc::ptr_eq(&current.owner, &handle.owner))
+        {
+            g.protocol_repair = None;
         }
     }
 
