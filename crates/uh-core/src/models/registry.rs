@@ -173,9 +173,11 @@ impl ModelRegistry {
         if config.headers.is_some() || config.auth_header.is_some() {
             return true;
         }
-        config.api_key.as_deref().is_some_and(|key| {
-            crate::auth::resolve_config_value::resolve_config_value(key).is_some()
-        })
+        // The configured key is a literal: non-empty means configured.
+        config
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
     }
 
     pub fn refresh(&mut self) {
@@ -314,12 +316,12 @@ impl ModelRegistry {
         let provider_config = self.provider_request_configs.get(&model.provider).cloned();
         if api_key.is_none() {
             if let Some(config) = &provider_config {
-                if let Some(configured) = &config.api_key {
-                    if let Some(resolved) =
-                        crate::auth::resolve_config_value::resolve_config_value(configured)
-                    {
-                        api_key = Some(resolved);
-                    }
+                if let Some(configured) = config
+                    .api_key
+                    .as_deref()
+                    .filter(|key| !key.trim().is_empty())
+                {
+                    api_key = Some(configured.to_string());
                 }
             }
         }

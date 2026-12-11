@@ -9,7 +9,7 @@
 //! dependency (one-way). Per-provider internals are `pub(crate)`; the public
 //! surface is the streaming facade ([`stream`]/[`complete`]/[`stream_simple`]/
 //! [`complete_simple`]), the [`Provider`] trait, the
-//! faux provider for tests/tooling, model helpers, env-key resolution, and the
+//! faux provider for tests/tooling, model helpers, and the
 //! overflow / stream-failure / JSON-repair utilities consumed by the session
 //! engine.
 //!
@@ -17,7 +17,6 @@
 //! and `result_large_err` are allowed crate-wide rather than boxing payloads.
 #![allow(clippy::large_enum_variant, clippy::result_large_err)]
 
-pub mod env_api_keys;
 pub mod models;
 pub mod registry;
 pub mod types;

@@ -7,7 +7,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::resolve_config_value::{resolve_config_value, resolve_config_value_uncached};
 use super::storage::{parse_storage_data, AuthStorageBackend};
 use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStorageData, ProviderId};
 
@@ -113,50 +112,6 @@ impl std::fmt::Debug for AuthApiKeyResult {
 // (The former OAuthIntegration seam was removed with the OAuth
 // credential shape: API keys need no refresh integration.)
 
-/// Environment credential source: the seam through which auth resolution
-/// reads ambient credentials (provider API-key variables). The
-/// production implementation reads the real process
-/// environment via the shared env-var table in `uh-ai`; tests inject a fixed
-/// mapping so resolution order is deterministic and hermetic against
-/// ambient variables and parallel-test env mutation.
-pub(crate) trait EnvCredentialSource: Send + Sync {
-    /// Env var names (priority order) currently set to non-empty values that
-    /// would supply the provider's API key, if any.
-    fn key_names(&self, provider: &str) -> Option<Vec<String>>;
-    /// The provider's API key from the environment, if any.
-    fn api_key(&self, provider: &str) -> Option<String>;
-}
-
-/// Process-environment credential source (production).
-struct ProcessEnvCredentials;
-
-/// No-op environment credential source: no ambient variable can supply a
-/// provider key. The hermetic seam behind
-/// [`AuthStorage::in_memory_without_env`].
-struct NoEnvCredentials;
-
-impl EnvCredentialSource for NoEnvCredentials {
-    fn key_names(&self, _provider: &str) -> Option<Vec<String>> {
-        None
-    }
-
-    fn api_key(&self, _provider: &str) -> Option<String> {
-        None
-    }
-
-}
-
-impl EnvCredentialSource for ProcessEnvCredentials {
-    fn key_names(&self, provider: &str) -> Option<Vec<String>> {
-        uh_ai::env_api_keys::find_env_keys(provider)
-    }
-
-    fn api_key(&self, provider: &str) -> Option<String> {
-        uh_ai::env_api_keys::get_env_api_key(provider)
-    }
-
-}
-
 /// Fallback key resolver (custom provider configs).
 pub type FallbackResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -165,7 +120,6 @@ type ValueFingerprintResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct AuthStorage {
     storage: Arc<dyn AuthStorageBackend>,
-    env_credentials: Arc<dyn EnvCredentialSource>,
     data: AuthStorageData,
     runtime_overrides: HashMap<ProviderId, String>,
     /// The auth document this storage serves, when one exists. Key for the
