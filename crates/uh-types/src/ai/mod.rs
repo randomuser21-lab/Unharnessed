@@ -26,7 +26,7 @@ pub use messages::{
     AssistantMessage, AssistantMessageDiagnostic, DiagnosticCode, DiagnosticErrorInfo, Message,
     ToolResultMessage, UserMessage,
 };
-pub use models::{clamp_service_tier, supports_fast_mode, Model, ModelCost, ModelInput};
+pub use models::{Model, ModelCost, ModelInput};
 pub use thinking_levels::{
     clamp_thinking_level, get_supported_thinking_levels, models_are_equal, supports_thinking,
     thinking_level_from_str, thinking_level_map, EXTENDED_THINKING_LEVELS,
@@ -55,10 +55,6 @@ use serde::{Deserialize, Serialize};
 
 // The unit battery globs `super::*`, so the crate-root names it uses stay in
 // scope on this facade (test builds only).
-#[cfg(test)]
-use crate::JsNumber;
-#[cfg(test)]
-use models::supports_service_tier;
 #[cfg(test)]
 use serde_json::Value;
 

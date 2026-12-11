@@ -25,11 +25,10 @@
 // runtime boundary below (see crates/uh-cli/README.md).
 pub(crate) mod args;
 // The provider logins serve the ACP `_unharnessed/providers/*` methods
-// (the terminal UI's login screens); their contract (the flow's
-// request channel and the command trait) lives in uh-daemon next to the
-// ACP handlers. (The former MCP login modules were removed with the
-// MCP OAuth flow.)
-pub(crate) use uh_daemon::{auth_panel, provider_auth};
+// (the terminal UI's login screens); their contract (the command trait)
+// lives in uh-daemon next to the ACP handlers. (The former MCP login
+// modules and the browser/panel login flows were removed.)
+pub(crate) use uh_daemon::provider_auth;
 pub(crate) mod command_registry;
 pub(crate) mod config;
 pub(crate) mod file_processor;

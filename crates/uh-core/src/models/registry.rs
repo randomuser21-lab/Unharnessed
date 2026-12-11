@@ -168,7 +168,7 @@ impl ModelRegistry {
         let config = super::custom::parse_models_config(&content);
         let mut result = match &config {
             Ok(config) => {
-                load_custom_models_from_config(config, &|_provider| false, &|_provider| None)
+                load_custom_models_from_config(config)
             }
             Err(error) => CustomModelsResult {
                 error: Some(error.clone()),
