@@ -2,15 +2,16 @@
 //! env var, or literal.
 //! Port of resolve-config-value.ts.
 //!
+//! Unix-only (the Windows `cmd.exe` fallback was removed with Windows
+//! support).
+//!
 //! A `!command` fragment is a shell snippet by design (TS compatibility):
 //! the operator's own local config supplies it, so executing it in a
 //! shell is the feature, not injection. The fragment may embed a secret
 //! literal, though, so it must never travel in a child's argv
 //! (world-readable in `ps` / `/proc/<pid>/cmdline` to every local user).
 //! It is fed to the shell over a stdin pipe instead (see
-//! [`bash_stdin_script`]); on the Windows `cmd.exe` fallback, where no
-//! equivalent stdin-eval exists, it travels in an environment variable
-//! behind a fixed `%VAR%` template.
+//! [`bash_stdin_script`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -114,7 +115,7 @@ fn bash_stdin_script(command: &str) -> String {
 /// The script is written from a side thread so a shell that produces
 /// output while still reading stdin cannot deadlock on full pipes;
 /// the thread finishes on EOF or broken pipe, whichever comes first.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn run_via_stdin(
     mut command: std::process::Command,
     script: &str,
@@ -136,21 +137,11 @@ fn run_via_stdin(
     Ok(output)
 }
 
-/// Environment variable carrying the command text to the Windows
-/// `cmd.exe` fallback (see `hidden_spawn` there).
-#[cfg(windows)]
-const CONFIG_COMMAND_ENV: &str = "UH_CONFIG_VALUE_COMMAND";
-
 /// Hidden command execution for `!command` config values.
 ///
-/// TS `resolve-config-value`: Unix runs the default shell; Windows tries
-/// the configured shell first (`getShellConfig`) and falls back to
-/// `ComSpec` (Node `execSync`'s shell) when the configured shell is missing.
-/// On every path the command text stays out of argv: bash shells receive
-/// it over the stdin pipe ([`bash_stdin_script`]), and `cmd.exe` receives
-/// it through [`CONFIG_COMMAND_ENV`] behind the fixed template
-/// `%UH_CONFIG_VALUE_COMMAND%` (percent patterns inside the command text
-/// itself are therefore taken literally there, not re-expanded).
+/// TS `resolve-config-value`: Unix runs the default shell. The command
+/// text never travels in argv: bash receives it over the stdin pipe
+/// ([`bash_stdin_script`]).
 #[cfg(unix)]
 fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
     use std::process::Command;
@@ -158,47 +149,6 @@ fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
     bash.arg("-s");
     let output = run_via_stdin(bash, &bash_stdin_script(command))?;
     Ok(Some(output))
-}
-
-#[cfg(windows)]
-fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
-    use std::process::{Command, Stdio};
-    if let Ok(config) = crate::platform::get_shell_config(None) {
-        // `get_shell_config` on Windows always resolves a bash, whose
-        // fixed args were `-c`; `-s` is the same shell reading the
-        // (secret-bearing) script from stdin instead of argv.
-        let mut shell = Command::new(&config.shell);
-        shell.arg("-s");
-        match run_via_stdin(shell, &bash_stdin_script(command)) {
-            Ok(output) => return Ok(Some(output)),
-            // ENOENT: the configured shell is missing; other spawn errors
-            // are `executed` with no value (TS `executeWithConfiguredShell`).
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::debug!(
-                    event = "resolve_config_value_command_spawn_failed",
-                    error = %error,
-                    "configured shell failed to spawn for config value command"
-                );
-                return Ok(None);
-            }
-        }
-    }
-    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-    let output = Command::new(comspec)
-        .args(["/d", "/s", "/c"])
-        .arg(format!("%{CONFIG_COMMAND_ENV}%"))
-        .env(CONFIG_COMMAND_ENV, command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
-    Ok(Some(output))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn hidden_spawn(_command: &str) -> Result<Option<std::process::Output>> {
-    anyhow::bail!("config value command execution is not implemented on this platform")
 }
 
 #[cfg(test)]
