@@ -2,60 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A validated provider identifier. Provider IDs are non-empty strings
-/// containing only ASCII alphanumerics, hyphens, and underscores.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ProviderId(String);
-
-impl ProviderId {
-    /// Create a new ProviderId, validating the format.
-    pub fn new(id: impl Into<String>) -> Result<Self, &'static str> {
-        let id = id.into();
-        if id.is_empty() {
-            return Err("provider_id must not be empty");
-        }
-        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':') {
-            return Err("provider_id must contain only ASCII alphanumerics, hyphens, underscores, and colons");
-        }
-        Ok(Self(id))
-    }
-
-    /// Create a new ProviderId without validation (for internal use with known-good values).
-    pub(crate) fn new_unchecked(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    /// Get the underlying string.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for ProviderId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::borrow::Borrow<str> for ProviderId {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<ProviderId> for String {
-    fn from(id: ProviderId) -> String {
-        id.0
-    }
-}
-
 /// The only credential shape this build issues or accepts: an API key
 /// (`openai-completions` configuration). The former `oauth` and
 /// `mcp_static_token` variants were removed (MCP OAuth removed; see
@@ -76,15 +22,6 @@ impl std::fmt::Debug for AuthCredential {
                 .debug_struct("ApiKey")
                 .field("key", &"[redacted]")
                 .finish(),
-        }
-    }
-}
-
-impl AuthCredential {
-    #[must_use]
-    pub fn credential_type(&self) -> &'static str {
-        match self {
-            AuthCredential::ApiKey { .. } => "api_key",
         }
     }
 }
@@ -159,6 +96,12 @@ impl AuthStorageData {
 }
 
 /// Where a usable credential came from.
+///
+/// Only [`AuthSource::Stored`] (the in-memory snapshot) has a producer
+/// now. `Runtime`, `Environment`, `Fallback` and `Stale` are retained
+/// solely so the not-yet-deleted surfaces' exhaustive matches keep
+/// compiling until the merge that removes them; new code must not
+/// produce them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthSource {
@@ -183,26 +126,6 @@ pub struct AuthStatus {
     pub configured: bool,
     pub source: Option<AuthSource>,
     pub label: Option<String>,
-}
-
-/// A stale-marking token for one credential source value.
-#[derive(Clone, PartialEq)]
-pub struct AuthSourceToken {
-    pub provider: ProviderId,
-    pub source: AuthSource,
-    pub identity_fingerprint: String,
-    pub value_fingerprint: String,
-}
-
-impl std::fmt::Debug for AuthSourceToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthSourceToken")
-            .field("provider", &self.provider.as_str())
-            .field("source", &self.source)
-            .field("identity_fingerprint", &"[redacted]")
-            .field("value_fingerprint", &"[redacted]")
-            .finish()
-    }
 }
 
 #[cfg(test)]
@@ -252,15 +175,4 @@ mod tests {
         assert_eq!(data.keys().len(), 3);
     }
 
-    #[test]
-    fn provider_id_validation() {
-        assert!(ProviderId::new("openai").is_ok());
-        assert!(ProviderId::new("google-vertex").is_ok());
-        assert!(ProviderId::new("amazon-bedrock").is_ok());
-        assert!(ProviderId::new("custom_provider").is_ok());
-        assert!(ProviderId::new("mcp:fixture").is_ok());
-        assert!(ProviderId::new("").is_err());
-        assert!(ProviderId::new("invalid provider").is_err());
-        assert!(ProviderId::new("invalid@provider").is_err());
-    }
 }
