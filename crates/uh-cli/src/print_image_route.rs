@@ -5,7 +5,7 @@
 
 /// The auth.json (and models.json) stat identity the image-route catalog
 /// memo keys on: a change to either file's size, mtime or inode supersedes
-/// the cached set, so an OAuth refresh that rewrites auth.json (or a
+/// the cached set, so a credential write that rewrites auth.json (or a
 /// models.json edit) is picked up on the next batch. `None` when the file
 /// is absent — an absent auth.json still caches (the env/credential view is
 /// stable within a process), keyed on the `None` identity.
@@ -156,7 +156,7 @@ fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
             .or_default()
             .insert(model.id.clone(), resolved);
     }
-    // An OAuth refresh during resolution can rewrite auth.json: re-stat and
+    // A credential write during resolution can rewrite auth.json: re-stat and
     // cache against the post-resolution identity so the next batch hits the
     // memo instead of rebuilding over the just-refreshed file.
     let post_stamp = (

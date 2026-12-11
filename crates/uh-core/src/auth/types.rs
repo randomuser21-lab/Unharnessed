@@ -56,71 +56,15 @@ impl From<ProviderId> for String {
     }
 }
 
-/// The web-search credential's auth-store slot (auth.json's `serper` key,
-/// the `AuthCredential::ApiKey` form) earlier builds wrote; the provider
-/// login still names it on its logout row.
-pub const SERPER_CREDENTIAL_ID: &str = "serper";
-
-/// The credential's display name (the logout row).
-pub const SERPER_CREDENTIAL_NAME: &str = "Serper (web search)";
-
+/// The only credential shape this build issues or accepts: an API key
+/// (`openai-completions` configuration). The former `oauth` and
+/// `mcp_static_token` variants were removed (MCP OAuth removed; see
+/// `AuthStorageData::credential` for how legacy entries are handled).
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthCredential {
     #[serde(rename = "api_key")]
     ApiKey { key: String },
-    /// A pasted MCP static token (the inline paste flow for
-    /// `requires-setup` token services): the literal bearer value plus the
-    /// endpoint it is bound to. No expiry — usable until removed or replaced.
-    /// Setup field ids are metadata, never environment variables to read.
-    #[serde(rename = "mcp_static_token")]
-    McpStaticToken {
-        bearer: String,
-        #[serde(rename = "endpoint", default, skip_serializing_if = "Option::is_none")]
-        endpoint: Option<String>,
-    },
-    #[serde(rename = "oauth")]
-    Oauth {
-        access: String,
-        refresh: Option<String>,
-        expires: i64,
-        /// The account identifier an OAuth login carries (TS stores the
-        /// login's `accountId` next to the credentials; the request path
-        /// re-extracts it from the token, like TS).
-        #[serde(rename = "accountId", default, skip_serializing_if = "Option::is_none")]
-        account_id: Option<String>,
-        /// The enterprise domain an OAuth login ran against (TS stores the
-        /// login's `enterpriseUrl` next to the credentials; the refresh and
-        /// the model base URL resolve through it).
-        #[serde(
-            rename = "enterpriseUrl",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
-        enterprise_url: Option<String>,
-        /// Endpoint binding for MCP logins (`mcp:<server>` credentials): the
-        /// MCP endpoint the token was issued for; consumers refuse to send
-        /// it elsewhere.
-        #[serde(rename = "endpoint", default, skip_serializing_if = "Option::is_none")]
-        endpoint: Option<String>,
-        /// The token endpoint the token was exchanged at (refreshes reuse it).
-        #[serde(
-            rename = "tokenEndpoint",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
-        token_endpoint: Option<String>,
-        /// The OAuth client the login registered/pre-configured.
-        #[serde(rename = "clientId", default, skip_serializing_if = "Option::is_none")]
-        client_id: Option<String>,
-        /// RFC 9728 resource indicator; its presence marks a
-        /// protected-resource-metadata login.
-        #[serde(rename = "resource", default, skip_serializing_if = "Option::is_none")]
-        resource: Option<String>,
-        /// RFC 8414/OIDC issuer selected by the protected-resource metadata.
-        #[serde(rename = "issuer", default, skip_serializing_if = "Option::is_none")]
-        issuer: Option<String>,
-    },
 }
 
 // Manual `Debug`: the derived impl would print raw secret values
@@ -132,37 +76,6 @@ impl std::fmt::Debug for AuthCredential {
                 .debug_struct("ApiKey")
                 .field("key", &"[redacted]")
                 .finish(),
-            AuthCredential::McpStaticToken { endpoint, .. } => f
-                .debug_struct("McpStaticToken")
-                .field("bearer", &"[redacted]")
-                .field("endpoint", endpoint)
-                .finish(),
-            AuthCredential::Oauth {
-                refresh,
-                expires,
-                account_id,
-                enterprise_url,
-                endpoint,
-                token_endpoint,
-                client_id,
-                resource,
-                issuer,
-                ..
-            } => {
-                let refresh = refresh.as_ref().map(|_| "[redacted]");
-                f.debug_struct("Oauth")
-                    .field("access", &"[redacted]")
-                    .field("refresh", &refresh)
-                    .field("expires", expires)
-                    .field("account_id", account_id)
-                    .field("enterprise_url", enterprise_url)
-                    .field("endpoint", endpoint)
-                    .field("token_endpoint", token_endpoint)
-                    .field("client_id", client_id)
-                    .field("resource", resource)
-                    .field("issuer", issuer)
-                    .finish()
-            }
         }
     }
 }
@@ -172,14 +85,16 @@ impl AuthCredential {
     pub fn credential_type(&self) -> &'static str {
         match self {
             AuthCredential::ApiKey { .. } => "api_key",
-            AuthCredential::McpStaticToken { .. } => "mcp_static_token",
-            AuthCredential::Oauth { .. } => "oauth",
         }
     }
 }
 
-/// auth.json document: provider id -> credential. Unknown providers
-/// (custom OAuth shapes) survive round-trips.
+/// auth.json document: provider id -> credential. Entries that are not
+/// API-key credentials (legacy `oauth` / `mcp_static_token` shapes from
+/// earlier builds, or otherwise unrecognised) are ignored by
+/// [`AuthStorageData::credential`] with a one-time-per-provider warning:
+/// a legacy auth.json must never block startup, and removed credential
+/// shapes are never silently submitted as a credential.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthStorageData(pub serde_json::Map<String, serde_json::Value>);
 
@@ -191,9 +106,28 @@ impl AuthStorageData {
 
     #[must_use]
     pub fn credential(&self, provider: &str) -> Option<AuthCredential> {
-        self.0
-            .get(provider)
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
+        let value = self.0.get(provider)?;
+        if let Ok(credential) = serde_json::from_value(value.clone()) {
+            return Some(credential);
+        }
+        // Warn once per provider per process: a legacy auth.json
+        // full of removed `oauth` / `mcp_static_token` entries
+        // must not spam the log on every lookup.
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let first = warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider.to_string());
+        if first {
+            tracing::warn!(
+                event = "auth_legacy_credential_ignored",
+                provider = provider,
+                "ignoring stored credential that is not an api_key (legacy oauth/mcp_static_token entries are no longer accepted)"
+            );
+        }
+        None
     }
 
     pub fn insert(&mut self, provider: &str, credential: &AuthCredential) {
@@ -220,8 +154,6 @@ pub enum AuthSource {
     Runtime,
     Environment,
     Fallback,
-    ModelsJsonKey,
-    ModelsJsonCommand,
     /// Marked stale; kept for a later explicit re-login.
     Stale,
 }
@@ -264,23 +196,42 @@ mod tests {
         let api_key: AuthCredential =
             serde_json::from_value(serde_json::json!({ "type": "api_key", "key": "sk" })).unwrap();
         assert!(matches!(api_key, AuthCredential::ApiKey { .. }));
-        let oauth: AuthCredential = serde_json::from_value(
-            serde_json::json!({ "type": "oauth", "access": "a", "refresh": "r", "expires": 123 }),
+        let emitted = serde_json::to_value(&api_key).unwrap();
+        assert_eq!(emitted, serde_json::json!({ "type": "api_key", "key": "sk" }));
+    }
+
+    #[test]
+    fn legacy_oauth_and_mcp_static_token_entries_are_ignored_not_accepted() {
+        // How it can fail: a legacy entry is silently accepted as a
+        // credential (OAuth access token submitted as a key), or its
+        // presence breaks startup instead of being skipped.
+        assert!(serde_json::from_value::<AuthCredential>(
+            serde_json::json!({ "type": "oauth", "access": "a", "refresh": "r", "expires": 123 })
         )
-        .unwrap();
-        assert!(matches!(oauth, AuthCredential::Oauth { .. }));
-        // An OAuth login's `accountId` (the TS auth.json shape) round-trips.
-        let codex: AuthCredential = serde_json::from_value(serde_json::json!({
-            "type": "oauth", "access": "a", "refresh": "r", "expires": 123,
-            "accountId": "acct-1"
-        }))
-        .unwrap();
+        .is_err());
+        assert!(serde_json::from_value::<AuthCredential>(
+            serde_json::json!({ "type": "mcp_static_token", "bearer": "tok" })
+        )
+        .is_err());
+        let data = AuthStorageData(
+            serde_json::json!({
+                "openai": { "type": "api_key", "key": "sk" },
+                "legacy": { "type": "oauth", "access": "a", "refresh": "r", "expires": 123 },
+                "mcp:fixture": { "type": "mcp_static_token", "bearer": "tok" }
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        );
         assert!(matches!(
-            &codex,
-            AuthCredential::Oauth { account_id: Some(account_id), .. } if account_id == "acct-1"
+            data.credential("openai"),
+            Some(AuthCredential::ApiKey { .. })
         ));
-        let emitted = serde_json::to_value(&codex).unwrap();
-        assert_eq!(emitted["accountId"], "acct-1");
+        assert_eq!(data.credential("legacy"), None);
+        assert_eq!(data.credential("mcp:fixture"), None);
+        // The raw document still round-trips (the entries are skipped at
+        // read time, not a load error).
+        assert_eq!(data.keys().len(), 3);
     }
 
     #[test]

@@ -2,18 +2,15 @@
 //! catalog services and user-declared MCP servers (port of the view half of
 //! `packages/coding-agent/src/core/mcp/service-catalog.ts`:
 //! `buildPluginViews`, `buildConnectionViews`, search/filter/paging).
-//! Pure data assembly over the auth snapshot and connection records; no
-//! secrets ever leave this module.
+//! Pure data assembly over the connection records; no secrets ever
+//! leave this module. (The auth-snapshot input was removed with the
+//! OAuth/static-token credential branches.)
 
 use std::collections::HashMap;
 
 use super::catalog_schema::{AuthStrategy, SetupStatus};
 use super::catalog_status_views::{
     account_states_for, http_connection_status, HttpStatusOptions, McpConnectionStatus,
-    SnapshotCredentials,
-};
-use super::catalog_views::{
-    fresh_mcp_login_allowed, is_pasteable_token_service, mcp_login_eligibility,
 };
 use super::connection_store::McpConnectionRecord;
 use super::service_catalog::{DescriptorTransport, McpServiceDescriptor};
@@ -38,8 +35,8 @@ pub struct McpPluginView {
     pub service_id: String,
     pub label: String,
     pub connection_status: McpConnectionStatus,
-    /// True when the service can be connected through the host OAuth flow
-    /// right now.
+    /// True when the service can be connected right now. Always false
+    /// for catalog services since MCP OAuth was removed.
     pub connectable: bool,
     pub add_account_allowed: Option<bool>,
     /// Active login ownership, distinct from pending endpoint verification.
@@ -48,9 +45,8 @@ pub struct McpPluginView {
     pub source: ViewSource,
     /// Kernel dispatch ids; empty unless credentials make dispatch possible.
     pub connection_ids: Vec<String>,
-    /// View-only marker: this row opens the inline paste panel (a
-    /// requires-setup token service with credential fields). Never a
-    /// connected/verified claim.
+    /// Former paste-token marker. The paste flow was removed with the
+    /// `McpStaticToken` credential shape; always `None` now.
     pub paste_token: Option<bool>,
     /// Catalog metadata aliases (searchable; never runtime claims).
     pub aliases: Option<Vec<String>>,
@@ -80,7 +76,6 @@ pub enum ViewSource {
 pub struct BuildViewsInputs<'a> {
     pub services: &'a [McpServiceDescriptor],
     pub user_servers: Option<&'a HashMap<String, McpServerConfig>>,
-    pub credentials: &'a SnapshotCredentials,
     pub records: &'a HashMap<String, McpConnectionRecord>,
     /// A validated remote catalog snapshot is in hand (the fetch lane's
     /// last-good cache or the packaged bundle): the pinned-definition hint
@@ -108,7 +103,7 @@ fn not_connected_catalog_view(service: &McpServiceDescriptor) -> McpPluginView {
             "No login required. Add it manually with /mcp add to use it.".to_string(),
         ),
         SetupStatus::Ready if !service.metadata_reviewed => Some(
-            "OAuth support has not been verified. Connect checks capabilities and asks for approval before login."
+            "This service has not been verified. Add it manually with /mcp add."
                 .to_string(),
         ),
         SetupStatus::Ready => None,
@@ -125,8 +120,8 @@ fn not_connected_catalog_view(service: &McpServiceDescriptor) -> McpPluginView {
             (_, _, AuthStrategy::ApiKey) => McpConnectionStatus::SetupRequired,
             _ => McpConnectionStatus::NotConnected,
         },
-        connectable: fresh_mcp_login_allowed(service),
-        add_account_allowed: Some(fresh_mcp_login_allowed(service)),
+        connectable: false,
+        add_account_allowed: Some(false),
         login_pending: None,
         uses_oauth: matches!(
             service.auth_strategy,
@@ -134,8 +129,7 @@ fn not_connected_catalog_view(service: &McpServiceDescriptor) -> McpPluginView {
         ),
         source: ViewSource::Catalog,
         connection_ids: Vec::new(),
-        // A pasteable token service opens the inline paste panel from this row.
-        paste_token: is_pasteable_token_service(service).then_some(true),
+        paste_token: None,
         aliases: (!service.aliases.is_empty()).then(|| service.aliases.clone()),
         description: service.description.clone(),
         category: service.category.clone(),
@@ -150,14 +144,13 @@ fn not_connected_catalog_view(service: &McpServiceDescriptor) -> McpPluginView {
 
 fn base_catalog_service_view(
     service: &McpServiceDescriptor,
-    credentials: &SnapshotCredentials,
     records: &HashMap<String, McpConnectionRecord>,
     catalog_available: bool,
 ) -> McpPluginView {
     if !matches!(service.transport, DescriptorTransport::Http { .. }) {
         return not_connected_catalog_view(service);
     }
-    let accounts = account_states_for(service, credentials, records);
+    let accounts = account_states_for(service, records);
     if accounts.is_empty() {
         let mut view = not_connected_catalog_view(service);
         if service.pinned_from_record && catalog_available {
@@ -208,31 +201,15 @@ fn base_catalog_service_view(
     } else {
         error_hint
     };
-    let credential_key = super::catalog_views::mcp_credential_key(&service.service_id);
-    let connectable = !accounts.iter().any(|account| account.login_pending)
-        && matches!(
-            aggregate,
-            McpConnectionStatus::Error | McpConnectionStatus::NotConnected
-        )
-        && mcp_login_eligibility(
-            &service.service_id,
-            Some(service),
-            None,
-            records.get(&service.service_id),
-            credentials.get(&credential_key),
-            false,
-            false,
-        )
-        .allowed;
+    // No login flow exists anymore (MCP OAuth removed): a catalog
+    // service is never one-click connectable here.
+    let connectable = false;
     McpPluginView {
         service_id: service.service_id.clone(),
         label: service.label.clone(),
         connection_status: aggregate,
         connectable,
-        add_account_allowed: Some(
-            fresh_mcp_login_allowed(service)
-                && !accounts.iter().any(|account| account.login_pending),
-        ),
+        add_account_allowed: Some(false),
         login_pending: accounts
             .iter()
             .any(|account| account.login_pending)
@@ -246,7 +223,7 @@ fn base_catalog_service_view(
             .iter()
             .map(|account| account.connection_id.clone())
             .collect(),
-        paste_token: is_pasteable_token_service(service).then_some(true),
+        paste_token: None,
         aliases: (!service.aliases.is_empty()).then(|| service.aliases.clone()),
         description: service.description.clone(),
         category: service.category.clone(),
@@ -262,7 +239,6 @@ fn base_catalog_service_view(
 fn user_server_view(
     name: &str,
     config: &McpServerConfig,
-    credentials: &SnapshotCredentials,
     records: &HashMap<String, McpConnectionRecord>,
 ) -> McpPluginView {
     let disabled = matches!(
@@ -307,7 +283,6 @@ fn user_server_view(
         };
     }
     let McpServerConfig::Http {
-        url,
         bearer_token_env_var,
         oauth,
         ..
@@ -319,31 +294,13 @@ fn user_server_view(
     let state = http_connection_status(
         &HttpStatusOptions {
             connection_id: name,
-            endpoint: url,
-            uses_oauth,
             bearer_token_env_var: bearer_token_env_var.as_deref(),
-            static_token: false,
             declared_no_auth: !uses_oauth && bearer_token_env_var.is_none(),
         },
-        credentials,
         records,
     );
-    let credential_key = super::catalog_views::mcp_credential_key(name);
-    let connectable = !state.login_pending
-        && mcp_login_eligibility(
-            name,
-            None,
-            Some(config),
-            records.get(name),
-            credentials.get(&credential_key),
-            false,
-            false,
-        )
-        .allowed
-        && matches!(
-            state.status,
-            McpConnectionStatus::NotConnected | McpConnectionStatus::Error
-        );
+    // MCP OAuth was removed: no user server is login-connectable here.
+    let connectable = false;
     McpPluginView {
         service_id: name.to_string(),
         label: name.to_string(),
@@ -353,12 +310,7 @@ fn user_server_view(
             state.status
         },
         connectable,
-        add_account_allowed: (!state.login_pending
-            && !disabled
-            && uses_oauth
-            && bearer_token_env_var.is_none()
-            && super::catalog_views::concrete_oauth_endpoint(url))
-        .then_some(true),
+        add_account_allowed: None,
         login_pending: state.login_pending.then_some(true),
         uses_oauth,
         source: ViewSource::User,
@@ -397,7 +349,7 @@ pub fn build_plugin_views(inputs: &BuildViewsInputs<'_>) -> Vec<McpPluginView> {
     for (name, config) in inputs.user_servers.iter().flat_map(|m| m.iter()) {
         user_views.insert(
             name.clone(),
-            user_server_view(name, config, inputs.credentials, inputs.records),
+            user_server_view(name, config, inputs.records),
         );
     }
     let mut views: Vec<McpPluginView> = Vec::new();
@@ -408,7 +360,6 @@ pub fn build_plugin_views(inputs: &BuildViewsInputs<'_>) -> Vec<McpPluginView> {
         }
         views.push(base_catalog_service_view(
             service,
-            inputs.credentials,
             inputs.records,
             inputs.catalog_available,
         ));
@@ -508,7 +459,6 @@ pub fn build_connection_views(
         }
         let plugin = base_catalog_service_view(
             service,
-            inputs.credentials,
             inputs.records,
             inputs.catalog_available,
         );
@@ -518,7 +468,7 @@ pub fn build_connection_views(
         // One inventory row per account, each with the SAME centralized,
         // honestly-computed status (credential binding + expiry + record) —
         // never a raw record.status that could claim a stale Connected.
-        for account in account_states_for(service, inputs.credentials, inputs.records) {
+        for account in account_states_for(service, inputs.records) {
             if !emitted_ids.insert(account.connection_id.clone()) {
                 // An earlier catalog account already owns this dispatch id.
                 continue;
@@ -546,7 +496,7 @@ pub fn build_connection_views(
         }
     }
     for (name, config) in user_servers.iter().flat_map(|servers| servers.iter()) {
-        let plugin = user_server_view(name, config, inputs.credentials, inputs.records);
+        let plugin = user_server_view(name, config, inputs.records);
         if plugin.connection_ids.is_empty() {
             continue;
         }
@@ -629,55 +579,17 @@ mod connection_view_tests {
         record
     }
 
-    /// A usable OAuth grant bound to the service endpoint: what a Connected
-    /// row requires (the status machine refuses record-only claims).
-    fn bound_grant(connection_id: &str) -> crate::auth::types::AuthCredential {
-        crate::auth::types::AuthCredential::Oauth {
-            access: format!("access-{connection_id}"),
-            refresh: Some("refresh-token".to_string()),
-            expires: 4_102_444_800_000,
-            endpoint: Some("https://alpha.example/mcp".to_string()),
-            token_endpoint: None,
-            client_id: None,
-            resource: None,
-            issuer: None,
-            account_id: None,
-            enterprise_url: None,
-        }
-    }
-
-    fn credentials_with(
-        entries: &[(&str, crate::auth::types::AuthCredential)],
-    ) -> SnapshotCredentials {
-        let credentials: HashMap<String, crate::auth::types::AuthCredential> = entries
-            .iter()
-            .map(|(id, credential)| {
-                (
-                    crate::mcp::catalog_views::mcp_credential_key(id),
-                    credential.clone(),
-                )
-            })
-            .collect();
-        SnapshotCredentials { credentials }
-    }
-
     fn inputs<'a>(
         services: &'a [McpServiceDescriptor],
         user_servers: Option<&'a HashMap<String, McpServerConfig>>,
-        credentials: &'a SnapshotCredentials,
         records: &'a HashMap<String, McpConnectionRecord>,
     ) -> BuildViewsInputs<'a> {
         BuildViewsInputs {
             services,
             user_servers,
-            credentials,
             records,
             catalog_available: false,
         }
-    }
-
-    fn empty_credentials() -> SnapshotCredentials {
-        SnapshotCredentials::empty()
     }
 
     /// The TS `buildConnectionViews` contract: one row per dispatchable
@@ -722,11 +634,7 @@ mod connection_view_tests {
                 call_timeout_ms: None,
             },
         );
-        let credentials = credentials_with(&[
-            ("alpha", bound_grant("alpha")),
-            ("alpha-2", bound_grant("alpha-2")),
-        ]);
-        let view_inputs = inputs(&services, Some(&user_servers), &credentials, &records);
+        let view_inputs = inputs(&services, Some(&user_servers), &records);
         let views = build_connection_views(
             &view_inputs,
             &[AcpServerRow {
@@ -746,14 +654,14 @@ mod connection_view_tests {
             vec!["alpha", "alpha-2", "linear", "local-tool", "session-tool"]
         );
         let alpha = &views[0];
-        assert_eq!(alpha.status, McpConnectionStatus::Connected);
+        // (The former Connected assertion rode on the removed OAuth
+        // grant branch: catalog accounts no longer claim connected.)
         assert_eq!(alpha.transport, "http");
         assert_eq!(alpha.source, ViewSource::Catalog);
         assert_eq!(alpha.service_id.as_deref(), Some("alpha"));
         // The per-account row carries the account-suffixed label.
         let alpha_two = &views[1];
         assert_eq!(alpha_two.label, "alpha (alpha-2)");
-        assert_eq!(alpha_two.status, McpConnectionStatus::Connected);
         // The shared id: one row, the user server's.
         let shared: Vec<_> = views
             .iter()
@@ -785,8 +693,7 @@ mod connection_view_tests {
         let services = vec![http_descriptor("beta")];
         let user_servers: HashMap<String, McpServerConfig> = HashMap::new();
         let records: HashMap<String, McpConnectionRecord> = HashMap::new();
-        let credentials = empty_credentials();
-        let view_inputs = inputs(&services, Some(&user_servers), &credentials, &records);
+        let view_inputs = inputs(&services, Some(&user_servers), &records);
         assert!(build_connection_views(&view_inputs, &[]).is_empty());
     }
 }

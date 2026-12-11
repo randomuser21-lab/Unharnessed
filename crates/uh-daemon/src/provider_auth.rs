@@ -18,13 +18,14 @@ pub enum AuthType {
 /// How the login runs: the frontend prompts for the key, or the
 /// composition root runs the provider's flow against the inline auth
 /// panel (TS splits the same way: `showApiKeyLoginDialog` vs the
-/// OAuth/Prime/Bedrock login dialogs).
+/// panel-driven login dialogs). Only `ApiKeyPrompt` rows are produced
+/// anymore (OAuth logins were removed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFlow {
     /// Prompt for the key in the panel (TS `showPrompt("Enter API key:")`).
     ApiKeyPrompt,
-    /// Run the flow through the inline auth panel (browser OAuth, the
-    /// Prime login, the MCP device flow).
+    /// Run the flow through the inline auth panel. No flow uses this
+    /// anymore (OAuth/Prime/MCP panel logins were removed).
     TerminalFlow,
 }
 
@@ -60,11 +61,10 @@ pub struct ProviderRow {
     /// `getProviderAuthStatus(id).configured`): the onboarding picker's
     /// connected check, distinct from the display indicator.
     pub configured: bool,
-    /// Whether this build carries the row's login flow (the codex
-    /// subscription row does; the not-yet-ported subscription providers
-    /// do not). An unavailable row renders dimmed with the "not
-    /// available" annotation and Enter is inert — the menu states the
-    /// dead-end BEFORE selection instead of error-walling after it.
+    /// Whether this build carries the row's login flow. An unavailable
+    /// row renders dimmed with the "not available" annotation and Enter
+    /// is inert — the menu states the dead-end BEFORE selection instead
+    /// of error-walling after it.
     pub available: bool,
 }
 
@@ -85,12 +85,11 @@ pub type ProviderAuthFuture =
     Pin<Box<dyn std::future::Future<Output = ProviderAuthOutcome> + Send>>;
 
 /// `/login` + `/logout` provider auth, implemented by the composition
-/// root (credential storage, OAuth flows, and the provider catalog stay
-/// above this crate).
+/// root (credential storage and the provider catalog stay above this
+/// crate; the only login flow left is storing an API key).
 pub trait ProviderAuthCommands: Send + Sync {
     /// TS `getLoginProviderOptions`: the provider rows sorted TS-style
-    /// (configured first, oauth before
-    /// api key, then by name).
+    /// (configured first, then by name).
     fn login_options(&self) -> ProviderRowsFuture;
     /// TS `getLogoutProviderOptions`: one row per stored credential,
     /// sorted by name.
@@ -100,11 +99,10 @@ pub trait ProviderAuthCommands: Send + Sync {
     /// selection); an OAuth row arriving here answers the silent
     /// cancel, never an error wall.
     fn login(&self, provider: &ProviderRow, api_key: Option<&str>) -> ProviderAuthFuture;
-    /// TS `loginProvider` for the panel-driven flows (the MCP OAuth
-    /// login, the Prime Inference login): the frontend hosts the auth
-    /// panel channel ([`crate::auth_panel`]) and services the flow's requests
-    /// while it runs in the background; the future settles the flow's
-    /// outcome (the session sends it back through the panel channel).
+    /// TS `loginProvider` for the panel-driven flows. None remain (MCP
+    /// OAuth and the Prime Inference login were removed): the frontend
+    /// hosts the auth panel channel ([`crate::auth_panel`]) and the
+    /// implementation answers the silent cancel.
     fn login_on_panel(
         &self,
         provider: &ProviderRow,

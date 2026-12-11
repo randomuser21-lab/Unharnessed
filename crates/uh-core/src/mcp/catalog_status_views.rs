@@ -5,14 +5,14 @@
 //!
 //! Token presence alone never yields "connected": without a verified
 //! connection record the state stays "pending" until the probe succeeds.
-//! Expiry, retargeting, and missing grants surface as reconnect-required
-//! regardless of what the record last said — one truth, no stale
-//! `record.status` reads.
+//! The former OAuth-grant and pasted-static-token branches were removed
+//! with their credential shapes: a service that requires an auth
+//! credential now honestly reports `not_connected` (or `setup_required`
+//! at the view layer) until the MCP surface is reworked.
 
 use std::collections::HashMap;
 
 use super::connection_store::{McpConnectionRecord, McpRecordStatus as RecordStatus};
-use crate::auth::types::AuthCredential;
 
 /// Connection status vocabulary shared with the kernel host-request
 /// contract. "connected" requires a verified handshake (connection record),
@@ -52,23 +52,6 @@ pub(crate) struct HttpStatusResult {
     pub record: Option<McpConnectionRecord>,
 }
 
-/// Credentials resolved from the on-disk auth store, keyed by provider id.
-pub struct SnapshotCredentials {
-    pub(crate) credentials: HashMap<String, AuthCredential>,
-}
-
-impl SnapshotCredentials {
-    pub fn empty() -> Self {
-        Self {
-            credentials: HashMap::new(),
-        }
-    }
-
-    pub fn get(&self, key: &str) -> Option<&AuthCredential> {
-        self.credentials.get(key)
-    }
-}
-
 fn bearer_token_present(bearer_token_env_var: &str) -> bool {
     std::env::var(bearer_token_env_var).is_ok_and(|value| !value.trim().is_empty())
 }
@@ -77,21 +60,16 @@ fn bearer_token_present(bearer_token_env_var: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HttpStatusOptions<'a> {
     pub connection_id: &'a str,
-    pub endpoint: &'a str,
-    pub uses_oauth: bool,
     pub bearer_token_env_var: Option<&'a str>,
-    /// The connection authenticates with a pasted static token credential.
-    pub static_token: bool,
     /// Declared no-auth endpoint: dispatchable without credentials (the
     /// kernel handshakes).
     pub declared_no_auth: bool,
 }
 
-/// Status for an HTTP connection with an optional OAuth credential or static
-/// bearer token (TS `httpConnectionStatus`).
+/// Status for an HTTP connection (TS `httpConnectionStatus`, minus the
+/// removed OAuth/static-token credential branches).
 pub(crate) fn http_connection_status(
     options: &HttpStatusOptions<'_>,
-    credentials: &SnapshotCredentials,
     records: &HashMap<String, McpConnectionRecord>,
 ) -> HttpStatusResult {
     let connection_id = options.connection_id;
@@ -108,112 +86,6 @@ pub(crate) fn http_connection_status(
             ),
             record,
         };
-    }
-    let credential_key = super::catalog_views::mcp_credential_key(connection_id);
-    if options.uses_oauth && options.bearer_token_env_var.is_none() {
-        // ONE shared grant-usability rule: wrong-type, empty-access, unbound,
-        // cross-endpoint, and expired-no-refresh grants are all unusable.
-        match super::catalog_views::oauth_grant_usable(
-            credentials.get(&credential_key),
-            options.endpoint,
-        ) {
-            Ok(()) => match record.as_ref().map(|record| record.status) {
-                Some(RecordStatus::Connected) => {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Connected,
-                        login_pending: false,
-                        setup_hint: None,
-                        record,
-                    }
-                }
-                Some(RecordStatus::Pending) => {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Pending,
-                        login_pending: false,
-                        setup_hint: record.as_ref().and_then(|r| r.last_error.clone()),
-                        record,
-                    }
-                }
-                Some(RecordStatus::Error) => {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Error,
-                        login_pending: false,
-                        setup_hint: record.as_ref().and_then(|r| r.last_error.clone()),
-                        record,
-                    }
-                }
-                None => {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Pending,
-                        login_pending: false,
-                        setup_hint: Some(
-                            "Credentials stored; connection verification pending.".to_string(),
-                        ),
-                        record,
-                    }
-                }
-            },
-            Err(
-                super::catalog_views::OAuthGrantUsabilityReason::Unbound
-                | super::catalog_views::OAuthGrantUsabilityReason::CrossEndpoint,
-            ) => {
-                // Endpoint binding: a token must prove where it belongs.
-                return HttpStatusResult {
-                    status: McpConnectionStatus::Error,
-                    login_pending: false,
-                    setup_hint: Some(
-                        "Stored credentials are not bound to this endpoint. Reconnect required."
-                            .to_string(),
-                    ),
-                    record,
-                };
-            }
-            Err(super::catalog_views::OAuthGrantUsabilityReason::ExpiredNoRefresh) => {
-                return HttpStatusResult {
-                    status: McpConnectionStatus::Error,
-                    login_pending: false,
-                    setup_hint: Some(
-                        "Stored credentials expired without a refresh token. Reconnect required."
-                            .to_string(),
-                    ),
-                    record,
-                };
-            }
-            Err(_) => {
-                // No usable grant (missing, wrong-type, or empty access): a
-                // record without one is a stale connection, not a fresh one.
-                let pending_stale = record.as_ref().is_some_and(|record| {
-                    record.status == RecordStatus::Pending && record.attempt_id.is_none()
-                });
-                if pending_stale {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::NotConnected,
-                        login_pending: false,
-                        setup_hint: Some(
-                            "Account settings kept. Connect to finish setup, or remove the account."
-                                .to_string(),
-                        ),
-                        record,
-                    };
-                }
-                if record.is_some() {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Error,
-                        login_pending: false,
-                        setup_hint: Some(
-                            "Stored credentials are missing. Reconnect required.".to_string(),
-                        ),
-                        record,
-                    };
-                }
-                return HttpStatusResult {
-                    status: McpConnectionStatus::NotConnected,
-                    login_pending: false,
-                    setup_hint: None,
-                    record,
-                };
-            }
-        }
     }
     if let Some(env_var) = options.bearer_token_env_var {
         if !bearer_token_present(env_var) {
@@ -235,51 +107,6 @@ pub(crate) fn http_connection_status(
                 )),
                 record,
             };
-        }
-        return record_driven(record);
-    }
-    if options.static_token {
-        // A pasted static token: the ONE shared usability rule (type,
-        // endpoint binding, non-empty bearer), then the SAME record-driven
-        // states as the env-var path. No expiry: usable until removed or
-        // replaced, and setup field ids are never read as env vars.
-        match super::catalog_views::mcp_static_token_usable(
-            credentials.get(&credential_key),
-            options.endpoint,
-        ) {
-            Ok(()) => {}
-            Err(
-                super::catalog_views::McpStaticTokenUsabilityReason::Unbound
-                | super::catalog_views::McpStaticTokenUsabilityReason::CrossEndpoint,
-            ) => {
-                return HttpStatusResult {
-                    status: McpConnectionStatus::Error,
-                    login_pending: false,
-                    setup_hint: Some(
-                        "Stored credentials are not bound to this endpoint. Reconnect required."
-                            .to_string(),
-                    ),
-                    record,
-                };
-            }
-            Err(_) => {
-                if record.is_some() {
-                    return HttpStatusResult {
-                        status: McpConnectionStatus::Error,
-                        login_pending: false,
-                        setup_hint: Some(
-                            "Stored credentials are missing. Reconnect required.".to_string(),
-                        ),
-                        record,
-                    };
-                }
-                return HttpStatusResult {
-                    status: McpConnectionStatus::NotConnected,
-                    login_pending: false,
-                    setup_hint: None,
-                    record,
-                };
-            }
         }
         return record_driven(record);
     }
@@ -350,22 +177,14 @@ pub struct McpAccountState {
 
 fn account_state_for(
     connection_id: &str,
-    endpoint: &str,
-    credentials: &SnapshotCredentials,
     records: &HashMap<String, McpConnectionRecord>,
-    uses_oauth: bool,
-    static_token: bool,
 ) -> McpAccountState {
     let state = http_connection_status(
         &HttpStatusOptions {
             connection_id,
-            endpoint,
-            uses_oauth,
             bearer_token_env_var: None,
-            static_token,
             declared_no_auth: false,
         },
-        credentials,
         records,
     );
     McpAccountState {
@@ -383,17 +202,11 @@ fn account_state_for(
 /// (TS `accountStatesFor`).
 pub(crate) fn account_states_for(
     service: &super::service_catalog::McpServiceDescriptor,
-    credentials: &SnapshotCredentials,
     records: &HashMap<String, McpConnectionRecord>,
 ) -> Vec<McpAccountState> {
-    let Some(url) = service.transport.endpoint() else {
+    if service.transport.endpoint().is_none() {
         return Vec::new();
-    };
-    let uses_oauth = matches!(
-        service.auth_strategy,
-        super::catalog_schema::AuthStrategy::Oauth | super::catalog_schema::AuthStrategy::Unknown
-    );
-    let static_token = super::catalog_views::is_pasteable_token_service(service);
+    }
     let mut ids = vec![service.service_id.clone()];
     let mut aliases: Vec<String> = records
         .values()
@@ -405,48 +218,10 @@ pub(crate) fn account_states_for(
     aliases.sort();
     ids.extend(aliases);
     ids.into_iter()
-        .map(|connection_id| {
-            // The repair endpoint: an installed record/credential endpoint
-            // the account is bound to wins over the catalog URL.
-            let endpoint = repair_endpoint(&connection_id, service, credentials, records)
-                .unwrap_or_else(|| url.to_string());
-            account_state_for(
-                &connection_id,
-                &endpoint,
-                credentials,
-                records,
-                uses_oauth,
-                static_token,
-            )
-        })
+        .map(|connection_id| account_state_for(&connection_id, records))
         .filter(|account| {
             account.status != McpConnectionStatus::NotConnected
                 || records.contains_key(&account.connection_id)
         })
         .collect()
-}
-
-/// The endpoint an installed account is pinned to, when a record or bound
-/// credential proves it (endpoint pinning: the catalog URL may have moved).
-fn repair_endpoint(
-    connection_id: &str,
-    service: &super::service_catalog::McpServiceDescriptor,
-    credentials: &SnapshotCredentials,
-    records: &HashMap<String, McpConnectionRecord>,
-) -> Option<String> {
-    let credential_key = super::catalog_views::mcp_credential_key(connection_id);
-    let eligibility = super::catalog_views::mcp_login_eligibility(
-        connection_id,
-        Some(service),
-        None,
-        records.get(connection_id),
-        credentials.get(&credential_key),
-        false,
-        false,
-    );
-    eligibility
-        .repair
-        .then_some(eligibility.endpoint)
-        .flatten()
-        .filter(|_| records.contains_key(connection_id))
 }
