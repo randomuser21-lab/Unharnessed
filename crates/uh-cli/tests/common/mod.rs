@@ -80,8 +80,12 @@ impl AcpChild {
         Self::wrap(child, home)
     }
 
-    /// Spawn the ACP binary with a models.json fixture in place before the
-    /// process starts (discovery reads it through the registry).
+    /// Spawn the ACP binary with a models.toml fixture in place before the
+    /// process starts (discovery reads it through the registry). The JSON
+    /// fixture is deserialized into uh-core's typed `ModelsConfig` (the
+    /// snake_case schema) and serialized as TOML: TOML has no null, a
+    /// JSON `null` level is simply absent, which the thinking helpers
+    /// treat identically.
     pub fn spawn_with_models(
         args: &[&str],
         script: &serde_json::Value,
@@ -92,7 +96,13 @@ impl AcpChild {
         let agent_dir = home.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         if let Some(models) = models_json {
-            std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
+            let config: uh_core::models::ModelsConfig =
+                serde_json::from_value(models).expect("fixture matches the typed schema");
+            std::fs::write(
+                agent_dir.join("models.toml"),
+                toml::to_string(&config).expect("fixture serializes as TOML"),
+            )
+            .unwrap();
         }
         let bin = env!("CARGO_BIN_EXE_unharnessed");
         let mut command = Command::new(bin);

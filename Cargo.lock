@@ -2632,6 +2632,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "uh-agent",
  "uh-ai",
