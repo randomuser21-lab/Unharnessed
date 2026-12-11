@@ -66,10 +66,155 @@ pub(crate) fn tail_start(s: &str, n: usize) -> usize {
     s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
 }
 
-/// Lock a mutex, surviving poisoning: the guarded state is plain data, and a
-/// panicked reader must not cascade into an unusable kernel.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Bounded kernel-stderr diagnostics tail: the last
+/// `MAX_KERNEL_STDERR_CHARS` chars, kept as a chunked ring
+/// (`VecDeque<String>`) instead of one `String` trimmed by drain plus a
+/// reverse `tail_start` scan on every append (R16/R17). Char counts are
+/// accounted once per chunk on insert and once on eviction, so appends
+/// and trims stay amortized O(chunk) and the tail retains a fixed cap no
+/// matter how much the child writes.
+#[derive(Default)]
+struct KernelStderrTail {
+    chunks: VecDeque<String>,
+    chars: usize,
+}
+
+impl KernelStderrTail {
+    fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // One insert larger than the whole tail keeps only its last
+        // `MAX_KERNEL_STDERR_CHARS` chars.
+        let text = if text.chars().count() > MAX_KERNEL_STDERR_CHARS {
+            &text[tail_start(text, MAX_KERNEL_STDERR_CHARS)..]
+        } else {
+            text
+        };
+        self.chars += text.chars().count();
+        self.chunks.push_back(text.to_string());
+        while self.chars > MAX_KERNEL_STDERR_CHARS {
+            let excess = self.chars - MAX_KERNEL_STDERR_CHARS;
+            let front_chars = self.chunks.front().map_or(0, |c| c.chars().count());
+            if front_chars <= excess {
+                self.chunks.pop_front();
+                self.chars -= front_chars;
+            } else if let Some(front) = self.chunks.front_mut() {
+                let start = front
+                    .char_indices()
+                    .nth(excess)
+                    .map_or(front.len(), |(i, _)| i);
+                front.drain(..start);
+                self.chars -= excess;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The last `limit` chars of the tail.
+    fn tail(&self, limit: usize) -> String {
+        if limit == 0 {
+            return String::new();
+        }
+        if limit >= self.chars {
+            return self.contents();
+        }
+        let mut remaining = limit;
+        let mut parts: Vec<&str> = Vec::new();
+        for chunk in self.chunks.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let chunk_chars = chunk.chars().count();
+            if chunk_chars <= remaining {
+                parts.push(chunk);
+                remaining -= chunk_chars;
+            } else {
+                parts.push(&chunk[tail_start(chunk, remaining)..]);
+                remaining = 0;
+            }
+        }
+        parts.reverse();
+        parts.concat()
+    }
+
+    /// The whole retained tail.
+    fn contents(&self) -> String {
+        self.chunks.iter().map(String::as_str).collect()
+    }
+}
+
+/// Sanitization run when a mutex is recovered from poisoning, before the
+/// poison flag is cleared and the guard handed out. Recovering the data is
+/// not the same as recovering the invariants a panicked holder may have
+/// left half-established, so each payload decides what "safe to continue"
+/// means; plain-data payloads need none.
+trait PoisonRecover {
+    fn recover_poison(&mut self);
+}
+
+impl<T> PoisonRecover for Option<T> {
+    fn recover_poison(&mut self) {}
+}
+
+impl PoisonRecover for ExecBuffers {
+    fn recover_poison(&mut self) {}
+}
+
+impl PoisonRecover for StderrLog {
+    fn recover_poison(&mut self) {}
+}
+
+impl PoisonRecover for Guarded {
+    fn recover_poison(&mut self) {
+        // A panic mid-mutation may have left this half-updated: an active
+        // execution installed but never settled, a repair registered with
+        // no live task, waiters stranded on senders that will never fire.
+        // Do not trust the invariants -- park the kernel in terminal
+        // `Shutdown` and drop every in-flight handle and waiter, so their
+        // receivers resolve as shut down instead of waiting on a
+        // half-mutated world. Only a fresh manager can serve again.
+        self.state = KernelState::Shutdown;
+        self.graceful_shutdown_generation = None;
+        self.teardown_in_flight = 0;
+        self.flushing_snapshot_for_dispose = false;
+        self.startup_protocol_error = None;
+        self.ready_tx = None;
+        self.active_execution = None;
+        self.pending_done_waiters.clear();
+        self.side_waiters.clear();
+        self.background_bash_handles.clear();
+        // Dropping the set aborts host-request handlers still running.
+        self.host_inflight = tokio::task::JoinSet::new();
+        if let Some(handle) = self.protocol_repair.take() {
+            handle.owner.superseded.store(true, Ordering::SeqCst);
+            if let Some(task) = lock(&handle.task).take() {
+                task.abort();
+            }
+            handle
+                .slot
+                .finish(Some(anyhow!("protocol repair superseded")));
+        }
+    }
+}
+
+/// Lock a mutex, surviving poisoning: a panicked holder must not cascade
+/// into an unusable kernel, but the recovered payload is first sanitized
+/// (`PoisonRecover`) and the poison flag cleared -- `into_inner` alone
+/// leaves the mutex poisoned for every later lock.
+fn lock<T: PoisonRecover>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    loop {
+        match m.lock() {
+            Ok(guard) => return guard,
+            Err(poison) => {
+                let mut guard = poison.into_inner();
+                guard.recover_poison();
+                m.clear_poison();
+                drop(guard);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +373,9 @@ struct RepairOwner {
 struct RepairHandle {
     owner: Arc<RepairOwner>,
     slot: Arc<MemoSlot>,
+    /// Handle of the repair task, kept so supersession can abort it
+    /// instead of detaching it (R20); `None` until the spawn is stored.
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// File-stat identity of a snapshot manifest (TS `manifestStatOf`).
@@ -352,14 +500,17 @@ struct Guarded {
     pending_background_output_truncated: bool,
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
-    kernel_stderr: String,
+    kernel_stderr: KernelStderrTail,
     background_bash_handles: HashMap<String, i32>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
     /// Resolvers for done events outside the active execution (the shutdown reply).
     pending_done_waiters: HashMap<String, oneshot::Sender<()>>,
     /// Resolvers for the out-of-band requests (bash activity, variables).
     side_waiters: HashMap<String, oneshot::Sender<Value>>,
-    host_inflight: Vec<tokio::task::JoinHandle<()>>,
+    /// In-flight host-request tasks. A `JoinSet` (R21): completed tasks are
+    /// reaped on every new spawn (`try_join_next`) instead of accumulating
+    /// finished `JoinHandle`s in a Vec until teardown.
+    host_inflight: tokio::task::JoinSet<()>,
     active_execution: Option<Arc<ActiveExecution>>,
     /// Source of the most recently started cell, retained after it finishes so
     /// rlm.run spawns from detached asyncio tasks (cell already idle) can
@@ -401,10 +552,14 @@ pub(crate) struct Inner {
     /// Signalled (permit-storing) whenever a child is wired, so a dispose that
     /// races startup can await the child becoming visible instead of polling.
     child_visible: Notify,
-    busy_notify: Notify,
+    busy_notify: Arc<Notify>,
     /// Set once the single busy-cell watchdog task has been spawned; every
     /// later `arm_busy_cell_watchdog` call is a no-op (one task per manager).
     busy_watchdog_armed: AtomicBool,
+    /// Handle of the busy-cell watchdog task, kept so Drop can abort it
+    /// instead of detaching it (R20). The task holds only a Weak to this
+    /// Inner, so Drop can actually run.
+    busy_watchdog: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Serializes `execute()` calls — the runtime runs one request at a time.
     execution_queue: tokio::sync::Mutex<()>,
     start_memo: Mutex<Option<Arc<MemoSlot>>>,
@@ -427,6 +582,9 @@ pub(crate) struct Inner {
 struct StderrLog {
     file: std::fs::File,
     budget: u64,
+    /// A write/flush failure was already reported to the diagnostics tail:
+    /// later failures stay silent so a dead log cannot spam it per chunk.
+    write_failed: bool,
 }
 
 impl Inner {
@@ -465,6 +623,9 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some(handle) = lock(&self.busy_watchdog).take() {
+            handle.abort();
+        }
         // Synchronous best-effort cleanup, mirroring disposeSync().
         self.supersede_protocol_repair();
         lock(&self.guarded).state = KernelState::Shutdown;
@@ -521,20 +682,21 @@ impl ReplKernelManager {
                 pending_background_output_truncated: false,
                 flushing_snapshot_for_dispose: false,
                 protocol_repair: None,
-                kernel_stderr: String::new(),
+                kernel_stderr: KernelStderrTail::default(),
                 background_bash_handles: HashMap::new(),
                 handled_host_request_ids: (HashSet::new(), VecDeque::new()),
                 pending_done_waiters: HashMap::new(),
                 side_waiters: HashMap::new(),
-                host_inflight: Vec::new(),
+                host_inflight: tokio::task::JoinSet::new(),
                 active_execution: None,
                 last_cell_code: None,
                 ready_tx: None,
             }),
             child: Mutex::new(None),
             child_visible: Notify::new(),
-            busy_notify: Notify::new(),
+            busy_notify: Arc::new(Notify::new()),
             busy_watchdog_armed: AtomicBool::new(false),
+            busy_watchdog: Mutex::new(None),
             execution_queue: tokio::sync::Mutex::new(()),
             start_memo: Mutex::new(None),
             shutdown_memo: Mutex::new(None),
@@ -600,6 +762,6 @@ impl ReplKernelManager {
     /// Diagnostics tail (kernel stderr, at most the last 8 KiB).
     #[must_use]
     pub(crate) fn kernel_stderr(&self) -> String {
-        lock(&self.inner.guarded).kernel_stderr.clone()
+        lock(&self.inner.guarded).kernel_stderr.contents()
     }
 }

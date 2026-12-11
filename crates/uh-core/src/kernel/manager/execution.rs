@@ -76,8 +76,14 @@ impl Inner {
         if self.busy_watchdog_armed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let inner = Arc::clone(self);
-        tokio::spawn(async move {
+        // Weak, not a strong clone: a strong Arc would keep this Inner (and
+        // its kernel child) alive for as long as the parked task runs, so
+        // Inner::drop (which aborts the stored handle below) could never
+        // run. The task upgrades per check and drops the strong clone while
+        // parked (its own Arc clone keeps `busy_notify` alive); dropping the
+        // last manager reference then runs Drop, which aborts the task.
+        let weak = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
             loop {
                 // Wait for the next execution to become active. Event-driven:
                 // the waiter is registered before the state read
@@ -89,17 +95,20 @@ impl Inner {
                 // task simply parks until the next real cell, so a request that
                 // fails before installing its execution cannot leave a stale
                 // arm behind.
-                let execution = loop {
-                    let notified = inner.busy_notify.notified();
+                let (inner, execution) = loop {
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let notify = Arc::clone(&inner.busy_notify);
+                    let notified = notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     let active = lock(&inner.guarded).active_execution.clone();
                     if let Some(execution) = active {
-                        break execution;
+                        break (inner, execution);
                     }
-                    tokio::select! {
-                        () = notified => {}
-                    }
+                    drop(inner);
+                    notified.await;
                 };
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS)) => {}
@@ -134,6 +143,7 @@ impl Inner {
                 }
             }
         });
+        *lock(&self.busy_watchdog) = Some(handle);
     }
 
     /// Wait until no execution is active, interrupting a busy cell, bounded by
