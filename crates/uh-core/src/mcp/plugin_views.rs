@@ -100,7 +100,7 @@ pub(crate) fn http_connection_status(
                 )),
                 };
         }
-        return record_driven(record);
+        return record_driven(record.as_ref());
     }
     if options.declared_no_auth {
         // No credential is needed to dispatch, but a real record still tells
@@ -109,7 +109,7 @@ pub(crate) fn http_connection_status(
         // states as the credential paths; only a connection with no record at
         // all is unconditionally Connected (the kernel handshakes).
         return match record {
-            Some(record) => record_driven(Some(record)),
+            Some(record) => record_driven(Some(&record)),
             None => HttpStatusResult {
                 status: McpConnectionStatus::Connected,
                 login_pending: false,
@@ -124,8 +124,8 @@ pub(crate) fn http_connection_status(
     }
 }
 
-fn record_driven(record: Option<McpConnectionRecord>) -> HttpStatusResult {
-    match record.as_ref().map(|record| record.status) {
+fn record_driven(record: Option<&McpConnectionRecord>) -> HttpStatusResult {
+    match record.map(|record| record.status) {
         Some(RecordStatus::Connected) => HttpStatusResult {
             status: McpConnectionStatus::Connected,
             login_pending: false,
@@ -134,12 +134,12 @@ fn record_driven(record: Option<McpConnectionRecord>) -> HttpStatusResult {
         Some(RecordStatus::Pending) => HttpStatusResult {
             status: McpConnectionStatus::Pending,
             login_pending: false,
-            setup_hint: record.as_ref().and_then(|r| r.last_error.clone()),
+            setup_hint: record.and_then(|r| r.last_error.clone()),
         },
         Some(RecordStatus::Error) => HttpStatusResult {
             status: McpConnectionStatus::Error,
             login_pending: false,
-            setup_hint: record.as_ref().and_then(|r| r.last_error.clone()),
+            setup_hint: record.and_then(|r| r.last_error.clone()),
         },
         None => HttpStatusResult {
             status: McpConnectionStatus::Pending,
@@ -378,7 +378,7 @@ pub fn build_connection_views(
             transport: config.server_type().to_string(),
             login_pending: plugin.login_pending,
             source: ViewSource::User,
-            setup_hint: plugin.setup_hint.clone(),
+            setup_hint: plugin.setup_hint,
         });
     }
     for server in acp_servers {
@@ -509,6 +509,7 @@ mod tests {
         let mut user_servers = HashMap::new();
         user_servers.insert("beta".to_string(), http_config(true));
         let records: HashMap<String, McpConnectionRecord> = HashMap::new();
-        assert!(build_connection_views(&user_servers, &records, &[]).is_empty());
+        let views = build_connection_views(&user_servers, &records, &[]);
+        assert_eq!(views.len(), 0);
     }
 }
