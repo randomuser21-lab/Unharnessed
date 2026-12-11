@@ -466,20 +466,14 @@ fn chain(parts: &[(usize, bool)]) -> usize {
     joined.map_or(0, |(w, _)| w)
 }
 
-/// What stands in the bar for the model while no provider is connected: a
-/// click on it leads to the providers' screen.
+/// What stands in the bar for the model: its name in a chip, a click on
+/// which opens the models' menu.
 fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
     let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
     let over = |spot: Spot| ui.over == Some(spot);
-    let unconnected = chat.unconnected();
-    let models = ui.live && !unconnected && !chat.models.is_empty();
-    let efforts = ui.live && !unconnected && chat.efforts.len() > 1;
-    let model = if unconnected {
-        let over = over(Spot::Connect);
-        let mut ink = Ink::of(ACCENT, if over { 1.0 } else { 0.85 });
-        ink.underline = over;
-        glyphs(CONNECT, ink, 0)
-    } else {
+    let models = ui.live && !chat.models.is_empty();
+    let efforts = ui.live && chat.efforts.len() > 1;
+    let model = {
         let open = matches!(ui.pick, Some(Pick::Models(_)));
         let name = chat.model.as_deref().unwrap_or_default();
         chip(
@@ -487,9 +481,7 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
             models && (open || over(Spot::Model)),
         )
     };
-    let effort = if unconnected {
-        Vec::new()
-    } else {
+    let effort = {
         let open = matches!(ui.pick, Some(Pick::Effort));
         chip(effort(chat), efforts && (open || over(Spot::Effort)))
     };
@@ -566,9 +558,7 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
     // What the left part kept of the model and of the effort.
     let kept = width(&left);
     let mut links = Vec::new();
-    if unconnected {
-        links.push((0, kept.min(named), Spot::Connect));
-    } else if models && named > 0 {
+    if models && named > 0 {
         links.push((0, kept.min(named), Spot::Model));
     }
     if efforts && kept > named + 3 {
@@ -625,8 +615,6 @@ fn stop(chat: &Chat) -> Vec<Glyph> {
         Vec::new()
     }
 }
-
-const CONNECT: &str = "Connect a provider";
 
 /// A reasoning effort's name.
 #[must_use]

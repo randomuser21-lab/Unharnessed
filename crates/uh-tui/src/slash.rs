@@ -43,7 +43,7 @@ const TOLD: [(&str, &str, &str, &str); 1] = [(
 )];
 /// The screen's own commands: the name of each, the other names it goes
 /// by, and what it does.
-const OWN: [(&str, &[&str], &str); 8] = [
+const OWN: [(&str, &[&str], &str); 7] = [
     ("new", &[], "Starts a new conversation."),
     (
         "history",
@@ -58,7 +58,6 @@ const OWN: [(&str, &[&str], &str); 8] = [
         &["side"],
         "Asks a side question without adding it to the session.",
     ),
-    ("login", &[], "Connects a provider, or removes one."),
     ("quit", &["exit"], "Leaves Unharnessed."),
 ];
 /// What a skill takes after its name.
@@ -512,7 +511,6 @@ mod tests {
                 "effort",
                 "todo",
                 "btw",
-                "login",
                 "quit"
             ]
         );

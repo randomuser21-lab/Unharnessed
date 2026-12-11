@@ -35,7 +35,7 @@ pub(crate) struct Screen {
     pub(super) stop: Option<(u16, u16)>,
     /// The message's rows in its box: their first cell, how wide they run, how many they are.
     pub(super) field: Option<(u16, u16, u16, u16)>,
-    /// What else a click acts on: the providers' screen's rows and buttons, what leads to it.
+    /// What else a click acts on: a page screen's rows, what leads to one.
     pub(super) spots: Vec<Area>,
     /// The kernel's panel, while it shows: its first cell, and how many rows it can scroll.
     pub panel: Option<(u16, usize)>,

@@ -68,7 +68,7 @@ impl Session {
     }
 
     /// What was pasted goes where what is typed does. A field is one
-    /// line: a key copied with its line's end comes without it.
+    /// line: what is copied with its line's end comes without it.
     pub(super) fn paste(&mut self, text: &str) {
         let line = Cow::from(text);
         let line = if line.contains(['\r', '\n']) {
@@ -77,11 +77,7 @@ impl Session {
             line
         };
         let ui = &mut self.desk.ui;
-        if let Some(connect) = &mut ui.connect {
-            if let Some(field) = connect.field(&self.chat.providers) {
-                field.insert(&line);
-            }
-        } else if let Some(history) = &mut ui.history {
+        if let Some(history) = &mut ui.history {
             history.query.insert(&line);
             history.searched();
         } else if let Some(Pick::Models(models)) = &mut ui.pick {
@@ -142,7 +138,6 @@ impl Session {
                 || breathing
                 || reading
                 || self.chat.busy()
-                || self.chat.providers.signing_in()
                 || now - self.stirred < SETTLE;
             // No rebuild when nothing moved: the diff in `draw` already kept
             // unchanged frames off the terminal, now it also keeps the whole

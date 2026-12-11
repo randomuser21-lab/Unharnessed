@@ -1,5 +1,5 @@
-//! Reading the agent's JSON answers: the few accessors its settings and its
-//! providers screens share, so both read a field the same way.
+//! Reading the agent's JSON answers: the few accessors its settings
+//! screen and its providers list share, so both read a field the same way.
 
 use serde_json::Value;
 
@@ -28,8 +28,3 @@ pub(crate) fn why(frame: &Value, otherwise: &str) -> String {
     )
 }
 
-/// Why the agent refused: its own words, else the error's message.
-pub(crate) fn refused(frame: &Value) -> Option<String> {
-    frame.get("error")?;
-    Some(why(frame, "The agent refused, and did not say why."))
-}

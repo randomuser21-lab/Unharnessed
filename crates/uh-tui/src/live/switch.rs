@@ -79,12 +79,11 @@ impl Session {
     pub(super) fn turn_to(&mut self, saved: Option<(String, String)>) {
         self.unqueue();
         self.let_go();
-        self.leave();
+        self.desk.ui.over = None;
         self.desk.fresh();
         self.chat = Chat::default();
         self.said.clear();
         (self.next, self.owed) = (None, false);
-        self.offered = false;
         self.edit = None;
         self.pending_side = None;
         self.start.first = None;
@@ -124,7 +123,7 @@ impl Session {
                 );
             }
         } else {
-            self.leave();
+            self.desk.ui.over = None;
             (self.desk.ui.history, self.desk.ui.pick) = (None, None);
         }
     }
@@ -142,7 +141,7 @@ impl Session {
         if self.stage == Stage::Over {
             self.turn_to(None);
         }
-        self.leave();
+        self.desk.ui.over = None;
         self.desk.ui.pick = None;
         self.desk.ui.history = Some(History::default());
         self.relist();
