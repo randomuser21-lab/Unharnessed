@@ -22,7 +22,8 @@ use crate::kernel::live_kernels;
 use crate::kernel::orphan_journal;
 use crate::kernel::protocol::{parse_event, Event, Request, REPL_PROTOCOL_VERSION};
 use crate::kernel::shared::{
-    parse_attachment_display, parse_diff_display, ExecuteOptions, ExecuteResult, ExecuteStatus,
+    parse_attachment_display, parse_diff_display, AbortMode, ExecuteOptions, ExecuteResult,
+    ExecuteStatus,
     HostRequestPayload, KernelAttachment, KernelChange, KernelChangeListener, KernelDiffDisplay,
     KernelError, KernelManagerOptions, KernelShutdownOptions, StreamName, ATTACHMENT_DISPLAY_MIME,
     BASH_ACTIVITY_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS,
