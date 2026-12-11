@@ -80,12 +80,12 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     Ok(0)
 }
 
-/// The TS `formatNoModelsAvailableMessage`: guidance toward the API-key
-/// login or a models.json entry (the bundled providers.md/models.md docs
-/// it used to point at no longer ship).
+/// The TS `formatNoModelsAvailableMessage`: guidance toward a
+/// models.json entry (the bundled providers.md/models.md docs it used
+/// to point at no longer ship). There is no login surface anymore: the
+/// API key lives in that file.
 fn no_models_available_message() -> String {
-    "No models available. Use /login to log into a provider via API key, or add a provider with models to models.json."
-        .to_string()
+    "No models available. Add a provider with models to models.json.".to_string()
 }
 
 /// One table row's rendered columns.

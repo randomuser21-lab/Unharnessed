@@ -19,7 +19,6 @@ impl Session {
             self.desk.ui.draft.text().trim(),
             "/quit"
                 | "/exit"
-                | "/login"
                 | "/new"
                 | "/resume"
                 | "/history"
@@ -35,7 +34,6 @@ impl Session {
         let text = text.trim();
         match text {
             "/quit" | "/exit" => return false,
-            "/login" => self.connect(),
             "/new" => self.new_chat(),
             "/resume" | "/history" => self.history(),
             "/model" => self.models(),
@@ -262,7 +260,6 @@ mod tests {
             drawn_clock: None,
             said: Vec::new(),
             failed: None,
-            offered: true,
             tell: mpsc::sync_channel::<Came>(4).0,
             reading: Reading::default(),
             run: 1,

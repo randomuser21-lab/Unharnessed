@@ -23,7 +23,7 @@ use crate::mention::without_links;
 use crate::message::{Attached, Message, UNNAMED};
 use crate::models::{self, Model};
 use crate::motion::{Wave, THOUGHT_COOL, WAVE_FADE};
-use crate::providers::{self, Providers};
+use crate::providers::Providers;
 use crate::settings::Settings;
 use crate::slash::{self, Command};
 use crate::text::clean;

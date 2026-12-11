@@ -178,7 +178,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
         api_key: engine.api_key,
         agent_dir: config.agent_dir.clone(),
         provider_target: engine.provider_target,
-        provider_auth: std::sync::Arc::new(crate::provider_login::ProviderAuth::new(
+        provider_auth: std::sync::Arc::new(uh_daemon::provider_auth::ProviderCatalog::new(
             config.agent_dir.clone(),
         )),
         autonomous_config: options

@@ -1,6 +1,6 @@
 use super::{
-    chat, files, json, mention, providers, settings, slash, Arc, Attached, Came, Connect, Duration,
-    Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
+    chat, files, json, mention, providers, settings, slash, Arc, Attached, Came, Duration, Message,
+    Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
 };
 
 impl Session {
@@ -84,7 +84,6 @@ impl Session {
                 // What the turn did not take goes first of what waits.
                 let untaken = self.chat.returned();
                 self.desk.ui.wait_first(untaken);
-                self.follow();
             }
         }
     }
@@ -112,11 +111,6 @@ impl Session {
     /// them.
     pub(super) fn read_settings(&mut self) {
         self.ask(settings::GET, &json!({}));
-    }
-
-    /// An agent is there to ask.
-    pub(super) fn asks(&self) -> bool {
-        self.agent.is_some() && !matches!(self.stage, Stage::Over | Stage::Waiting)
     }
 
     /// The `/` menu offers what the agent now lists, and the screen's own:
@@ -178,8 +172,7 @@ impl Session {
         let now = self.now();
         self.chat.stopped(now, &how, &said);
         self.unqueue();
-        // Its providers went with it: the conversation says what happened.
-        self.leave();
+        self.desk.ui.over = None;
         true
     }
 
@@ -188,26 +181,11 @@ impl Session {
     pub(super) fn tick(&mut self) {
         let now = self.now();
         self.chat.tick(now);
-        // A server added, changed or removed changes their list.
-        if self.chat.settings.stale() && self.asks() {
-            self.ask(settings::MCP_LIST, &json!({}));
-        }
         let idle = self.open().is_some() && !self.chat.busy() && self.edit.is_none();
         self.desk.ui.editable = idle;
         let Some(session) = self.open().map(ToOwned::to_owned) else {
             return;
         };
-        if !self.offered && self.chat.providers.list.is_some() {
-            self.offered = true;
-            // A new conversation that nothing can answer yet starts on the providers.
-            let new = self.start.first.is_none()
-                && self.desk.ui.waiting.is_empty()
-                && self.chat.turns.is_empty()
-                && self.desk.ui.history.is_none();
-            if new && self.chat.unconnected() {
-                self.desk.ui.connect = Some(Connect::default());
-            }
-        }
         let ui = &mut self.desk.ui;
         // Once none waits, the next ones open on the message box, and go by themselves.
         if ui.waiting.is_empty() && ui.rushed.is_empty() && self.chat.steering().next().is_none() {

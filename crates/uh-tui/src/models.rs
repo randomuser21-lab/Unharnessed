@@ -195,12 +195,7 @@ mod tests {
                 id: id.to_string(),
             },
             name: name.to_string(),
-            browser: false,
             connected,
-            removable: connected,
-            note: None,
-            warning: None,
-            local: None,
         }
     }
 

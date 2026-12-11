@@ -314,10 +314,6 @@ impl Desk {
         let to = to.min(self.screen.most);
         // Several moves may come before the next frame: each starts from the last.
         self.screen.first = to;
-        if let Some(connect) = &mut self.ui.connect {
-            connect.show(to);
-            return;
-        }
         if let Some(history) = &mut self.ui.history {
             history.show(to);
             return;
