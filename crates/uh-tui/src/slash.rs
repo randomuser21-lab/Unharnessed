@@ -501,7 +501,6 @@ mod tests {
             all,
             [
                 "compact",
-                "goal",
                 "review",
                 "regoal",
                 "skill:tidy",
@@ -512,6 +511,7 @@ mod tests {
                 "model",
                 "effort",
                 "todo",
+                "btw",
                 "login",
                 "quit"
             ]
@@ -544,7 +544,11 @@ mod tests {
 
     #[test]
     fn what_is_typed_finds_the_names_that_start_with_it_first() {
-        assert_eq!(names("/GO").unwrap(), ["goal", "regoal"]);
+        // The agent's own commands but `compact` run typed: they are not
+        // offered, so `/GO` finds nothing (see `offered`).
+        // `goal` runs typed now; `regoal` still contains "go".
+        assert_eq!(names("/GO").unwrap(), ["regoal"]);
+        assert_eq!(names("/to").unwrap(), ["todo", "history"]);
         assert_eq!(
             names("/re").unwrap(),
             ["review", "regoal", "skill:review", "history"]
@@ -563,9 +567,9 @@ mod tests {
             assert_eq!(offer.found.len(), 1, "{text:?}");
             Some((offer.found[0].name.clone(), offer.written.unwrap()))
         };
-        assert_eq!(alone("/goal "), Some(("goal".to_string(), 0)));
-        assert_eq!(alone("/Goal ship it"), Some(("goal".to_string(), 7)));
-        assert_eq!(alone("/goal\nline\n日本"), Some(("goal".to_string(), 11)));
+        assert_eq!(alone("/todo "), Some(("todo".to_string(), 0)));
+        assert_eq!(alone("/compact do it"), Some(("compact".to_string(), 5)));
+        assert_eq!(alone("/todo\nline\n日本"), Some(("todo".to_string(), 11)));
         assert_eq!(alone("/tidy the docs"), Some(("skill:tidy".to_string(), 8)));
         assert_eq!(alone("/skill:tidy x"), Some(("skill:tidy".to_string(), 1)));
         // The prompt of that name, not the skill.
