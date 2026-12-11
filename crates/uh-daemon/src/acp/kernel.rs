@@ -317,7 +317,7 @@ fn activity_rows(listed: Option<&Value>, ports: &HashMap<i64, Vec<u16>>) -> Vec<
 /// slow.
 async fn listening_ports(groups: &[i64]) -> HashMap<i64, Vec<u16>> {
     let mut ports: HashMap<i64, Vec<u16>> = HashMap::new();
-    if groups.is_empty() || cfg!(windows) {
+    if groups.is_empty() {
         return ports;
     }
     let set = groups
