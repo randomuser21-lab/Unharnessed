@@ -116,7 +116,10 @@ impl DeferredStdinRead {
     /// This method joins the reader thread and releases the stdin lock on
     /// the first call. Subsequent calls return the cached result idempotently.
     /// A poisoned lock (from a panic in a previous call) is recovered via
-    /// `into_inner` so the read can still complete.
+    /// `into_inner` so the read can still complete. If a previous call
+    /// panicked after taking the receiver but before caching its result,
+    /// a later call returns `None` instead of panicking on the exhausted
+    /// slot.
     #[must_use]
     pub fn finish(&mut self) -> Option<String> {
         // Return cached result if available.
@@ -134,8 +137,18 @@ impl DeferredStdinRead {
             .receiver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .expect("deferred stdin read finished once");
+            .take();
+        let Some(receiver) = receiver else {
+            // A previous `finish()` took the receiver but panicked before
+            // caching its result, leaving the slot exhausted. There is
+            // nothing left to collect from: cache `None` and fail soft
+            // instead of panicking here on every later call.
+            *self
+                .cached_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(None);
+            return None;
+        };
         let (data, idle_expired) = collect_from(&receiver, idle_timeout_ms);
         // Join the reader thread to release the stdin lock.
         if let Some(handle) = self
@@ -265,6 +278,16 @@ mod tests {
         assert_eq!(deferred.finish(), None);
         // Idempotent second call.
         assert_eq!(deferred.finish(), None);
+        // A receiver already taken by an interrupted first call (exhausted
+        // slot, no cached result) must fail soft, not panic.
+        let mut exhausted = DeferredStdinRead {
+            receiver: Mutex::new(None),
+            join_handle: Mutex::new(None),
+            idle_timeout_ms: 5000,
+            cached_result: Mutex::new(None),
+        };
+        assert_eq!(exhausted.finish(), None);
+        assert_eq!(exhausted.finish(), None);
     }
 
     #[test]
