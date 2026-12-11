@@ -211,6 +211,9 @@ struct Session {
     commands: Arc<Vec<Command>>,
     /// The message that waits for the agent to go back to an earlier one.
     edit: Option<Edit>,
+    /// A side question (`/btw`) asked while the agent works: it goes by
+    /// itself once the agent is free again.
+    pending_side: Option<String>,
 }
 
 /// What the session reads on threads of their own, while it does.
@@ -391,6 +394,7 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui)
         owed: start.choose,
         commands: Arc::default(),
         edit: None,
+        pending_side: None,
         start,
         asked: 0,
         clock: Instant::now(),
