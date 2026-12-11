@@ -73,7 +73,8 @@ fn the_status_indicator_maps_the_ts_labels() {
 #[test]
 fn the_display_names_match_the_ts_map() {
     assert_eq!(display_name("openai"), "OpenAI");
-    assert_eq!(display_name("deepseek"), "DeepSeek");
+    assert_eq!(display_name("openai-compatible"), "OpenAI-Compatible");
+    assert_eq!(display_name("deepseek"), "deepseek");
     assert_eq!(display_name("a-custom-provider"), "a-custom-provider");
 }
 
