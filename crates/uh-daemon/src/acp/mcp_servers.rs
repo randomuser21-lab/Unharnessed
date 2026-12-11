@@ -3,21 +3,18 @@
 //! so they show what the agent will use when it next starts.
 //!
 //! - `_unharnessed/mcp/list` answers `{ servers }`: the `mcpServers`
-//!   servers and the services of Prime's catalog (the Marketplace,
+//!   servers and the services of the catalog (the Marketplace,
 //!   refreshed first when the last try is an hour old), connected first,
 //!   each `{ id, label, source, status, signIn, signedIn, description?,
-//!   hint?, category?, publisher?, aliases?, token? }`. `source` is
-//!   `catalog` or `user`; `status` is `connected`, `pending` (signed in,
-//!   not verified yet), `not_connected`, `setup_required`, `disabled` or
-//!   `error`, and `hint` says why. `signIn`: an OAuth sign-in can run now,
-//!   as the provider login `mcp:<id>` (`providers.rs`). `signedIn`: a
-//!   sign-in or token is stored. `token`: a catalog service connected by a
-//!   pasted token, what to paste.
-//! - `_unharnessed/mcp/set_token` `{ id, token }` stores a catalog
-//!   service's token once a handshake with it does not refuse it, and
-//!   answers like `list`.
+//!   hint?, category?, publisher?, aliases? }`. `source` is
+//!   `catalog` or `user`; `status` is `connected`, `pending`, `not_connected`,
+//!   `setup_required`, `disabled` or `error`, and `hint` says why.
+//!   `signIn` is always false and `signedIn` reports a stored credential:
+//!   MCP OAuth sign-in and token pasting were removed, so a service that
+//!   requires an auth credential is not configurable yet.
 //! - `_unharnessed/mcp/logout` `{ id }` removes the server's stored
-//!   sign-in or token and connection record, and answers like `list`.
+//!   credential and connection record, and answers like `list`.
+//!   (`_unharnessed/mcp/set_token` was removed with the paste flow.)
 //!
 //! Servers are added, changed and removed through the `mcpServers` setting
 //! (`settings.rs`). The running agent keeps the servers and sign-ins it
@@ -29,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use uh_core::auth::AuthStorage;
-use uh_core::mcp::{McpManager, ViewSource, PROBE_ERROR_UNAUTHORIZED};
+use uh_core::mcp::{McpManager, ViewSource};
 
 use super::jsonrpc;
 use super::producer::FrameSink;
@@ -41,12 +38,10 @@ use super::producer::FrameSink;
 const CATALOG_SNAPSHOT_FILE: &str = "mcp-service-catalog.v2.json";
 
 pub(super) const LIST: &str = "_unharnessed/mcp/list";
-pub(super) const SET_TOKEN: &str = "_unharnessed/mcp/set_token";
 pub(super) const LOGOUT: &str = "_unharnessed/mcp/logout";
 
 /// What a request changes before the list answers it.
 enum Change {
-    SetToken { server: String, token: String },
     Logout(String),
 }
 
@@ -61,7 +56,7 @@ pub(super) async fn handle_request(
 ) -> bool {
     let change = match method {
         LIST => None,
-        SET_TOKEN | LOGOUT => {
+        LOGOUT => {
             let Some(server) = super::mcp::string_param(params, "id").ok() else {
                 let _ = tx
                     .send(super::mcp::invalid_params(
@@ -71,19 +66,7 @@ pub(super) async fn handle_request(
                     .await;
                 return true;
             };
-            if method == LOGOUT {
-                Some(Change::Logout(server))
-            } else if let Ok(token) = super::mcp::string_param(params, "token") {
-                Some(Change::SetToken { server, token })
-            } else {
-                let _ = tx
-                    .send(super::mcp::invalid_params(
-                        id,
-                        "token must be a non-empty string",
-                    ))
-                    .await;
-                return true;
-            }
+            Some(Change::Logout(server))
         }
         _ => return false,
     };
@@ -102,28 +85,6 @@ async fn serve(
 ) -> Result<Vec<Value>, String> {
     match change {
         None => uh_core::mcp::refresh_plugins_catalog_for(&agent_dir).await,
-        Some(Change::SetToken { server, token }) => {
-            let (inputs, handles) = off_loop({
-                let (cwd, agent_dir) = (Arc::clone(&cwd), Arc::clone(&agent_dir));
-                move || {
-                    let manager = McpManager::from_settings(&cwd, &agent_dir);
-                    manager
-                        .paste_install_inputs(&server)
-                        .map(|inputs| (inputs, manager.connection_handles()))
-                }
-            })
-            .await??;
-            let (server, label) = (inputs.server.clone(), inputs.label.clone());
-            let installed = uh_core::mcp::install_static_token(inputs, &token).await?;
-            // A refused token is not kept: the service stays to add.
-            if installed.error.as_deref() == Some(PROBE_ERROR_UNAUTHORIZED) {
-                uh_core::mcp::remove_mcp_connection(&handles, &server).await?;
-                return Err(format!("{label} refused this token."));
-            }
-            // The token landed in `auth.json` / `mcp-connections.json`: drop
-            // any memoized list so the answer below reflects it.
-            invalidate_list_cache(&agent_dir);
-        }
         Some(Change::Logout(server)) => {
             let handles = off_loop({
                 let (cwd, agent_dir) = (Arc::clone(&cwd), Arc::clone(&agent_dir));
@@ -164,7 +125,7 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
                 "label": view.label,
                 "source": if view.source == ViewSource::User { "user" } else { "catalog" },
                 "status": view.connection_status.as_str(),
-                "signIn": view.connectable && view.uses_oauth,
+                "signIn": false,
                 "signedIn": signed_in,
             });
             if let Some(description) = view.description {
@@ -181,13 +142,6 @@ fn list(cwd: &Path, agent_dir: &Path) -> Vec<Value> {
             }
             if let Some(aliases) = view.aliases {
                 server["aliases"] = json!(aliases);
-            }
-            let catalog = view.source != ViewSource::User;
-            if let Some(token) = catalog
-                .then(|| manager.paste_token_label(&view.service_id))
-                .flatten()
-            {
-                server["token"] = json!(token);
             }
             server
         })
