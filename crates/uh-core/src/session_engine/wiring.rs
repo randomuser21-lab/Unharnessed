@@ -88,6 +88,16 @@ impl AgentSession {
         self.auxiliary_model = Some(context);
     }
 
+    /// Install the request-timing averages store the engine wiring owns
+    /// (the store its instrumented stream seam feeds at each completed
+    /// request), so the usage report reads the live session averages.
+    pub fn set_timing_stats(
+        &mut self,
+        stats: std::sync::Arc<super::request_timing::RequestTimingStats>,
+    ) {
+        self.timing_stats = stats;
+    }
+
     /// Install the skill inventory `/skill:<name>` submissions expand
     /// against (TS reads the resource loader at expansion time; the Rust
     /// session snapshots the engine's loaded list here).

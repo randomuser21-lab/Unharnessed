@@ -307,6 +307,7 @@ impl AgentSession {
         // cost and the cache reuse over a single pass, instead of the two
         // walks `branch_cost` + `branch_cache` each did.
         let (cost, (cache_reusable, cache_reused, cache_saved)) = session.branch_usage_totals();
+        let averages = self.timing_stats.snapshot();
         compaction::SessionUsage {
             tokens: compaction::measured_context_tokens(&context.messages),
             context_window: model.context_window,
@@ -315,6 +316,8 @@ impl AgentSession {
             cache_reusable,
             cache_reused,
             cache_saved,
+            avg_ttft_ms: averages.avg_ttft_ms,
+            avg_tokens_per_sec: averages.avg_tokens_per_sec,
         }
     }
 
