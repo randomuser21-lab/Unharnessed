@@ -13,6 +13,7 @@ use uh_types::ai::Model;
 
 use crate::mode::RunOptions;
 
+use std::sync::PoisonError;
 /// Assemble the in-process session engine for a headless run: model
 /// resolution, session persistence, and the engine facade. The faux-script
 /// seam (`UNHARNESSED_FAUX_SCRIPT`) drives the same assembly without the
@@ -239,13 +240,13 @@ fn route_authoritative_stream_fn(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target
                 .lock()
-                .expect("armed image target lock")
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             let target = armed
                 .or_else(|| {
                     provider_target
                         .read()
-                        .expect("provider target lock")
+                        .unwrap_or_else(PoisonError::into_inner)
                         .clone()
                 })
                 .expect("provider target set before the first stream");
