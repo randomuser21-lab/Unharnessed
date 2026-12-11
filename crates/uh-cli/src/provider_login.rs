@@ -17,22 +17,8 @@ use uh_core::models::ModelRegistry;
 /// TS `BUILT_IN_PROVIDER_DISPLAY_NAMES` (provider id -> display name):
 /// a known display name marks an API-key login provider.
 const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
-    ("cerebras", "Cerebras"),
-    ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
-    ("deepseek", "DeepSeek"),
-    ("fireworks", "Fireworks"),
-    ("groq", "Groq"),
-    ("huggingface", "Hugging Face"),
-    ("minimax", "MiniMax"),
-    ("moonshot", "Moonshot AI"),
-    ("opencode", "OpenCode Zen"),
     ("openai", "OpenAI"),
     ("openai-compatible", "OpenAI-Compatible"),
-    ("ovh-proxy", "OVH Proxy"),
-    ("together", "Together"),
-    ("vercel-ai-gateway", "Vercel AI Gateway"),
-    ("xai", "xAI (Grok)"),
-    ("zai", "ZAI"),
 ];
 
 /// The display name of a provider id (the TS map, else the id itself).
