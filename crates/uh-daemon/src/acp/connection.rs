@@ -1,7 +1,7 @@
 //! The connection lifecycle: the ordered write queue, the stdio entry point
 //! and the background watchers (idle wakes, model-catalog refresh, teardown).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use agent_client_protocol::Responder;
@@ -20,21 +20,46 @@ use super::{
 /// the SDK request a response frame belongs to. The response value was parked
 /// by [`producer::FrameSink::send_response`] under the frame's id before the
 /// frame was queued, so it is always here when the frame reaches the head.
+///
+/// Answering the SDK request makes the SDK serialize its own response frame
+/// into this same queue (see `transport::QueueSink`), so each id answered
+/// here is remembered and that second copy is dropped when it comes back
+/// through the queue: the frame written below is the only copy on the wire,
+/// in the publication order the queue gives it. (Before this, the SDK copy
+/// reached the peer whenever the writer happened to drain the handler's
+/// frame after the handler had parked the responder — a duplicate
+/// `session/new` response among the session's first updates.)
 async fn write_frames(
     mut rx: producer::FrameStream,
     pending: Arc<Mutex<HashMap<String, Value>>>,
     responders: Arc<Mutex<HashMap<String, Responder>>>,
 ) {
     let mut stdout = tokio::io::stdout();
+    // Ids whose SDK copy is still coming back through this queue.
+    let mut sdk_copies: HashSet<String> = HashSet::new();
     while let Some(frame) = rx.recv().await {
         // A response frame: answer the request whose responder the handler
         // parked under this id, with the value `send_response` parked.
         if frame.get("method").is_none() {
             if let Some(id) = frame.get("id") {
                 let key = jsonrpc::id_key(id);
-                let value = pending.lock().await.remove(&key);
+                let parked = pending.lock().await.remove(&key);
                 let responder = responders.lock().await.remove(&key);
-                if let (Some(value), Some(responder)) = (value, responder) {
+                if parked.is_none() && responder.is_none() && sdk_copies.remove(&key) {
+                    // The SDK's copy of a response this writer already
+                    // wrote: answering the request queued it behind that
+                    // frame, and it must not reach the peer a second time.
+                    continue;
+                }
+                if let Some(responder) = responder {
+                    // Complete the SDK request with the parked value — or,
+                    // for a frame queued with a plain `send`, the payload
+                    // the frame itself carries — and remember to drop the
+                    // copy the SDK sends back through the queue.
+                    let value = parked
+                        .or_else(|| frame.get("result").or_else(|| frame.get("error")).cloned())
+                        .unwrap_or(Value::Null);
+                    sdk_copies.insert(key);
                     let _ = responder.respond(value);
                 }
             }

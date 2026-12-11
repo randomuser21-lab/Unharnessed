@@ -31,8 +31,9 @@ use super::{
 /// A request is answered by queueing its response frame on the same bounded
 /// queue the session producers write to ([`FrameSink::send_response`]), so a
 /// response and the `session/update` notifications published around it keep
-/// publication order; the SDK connection's writer hands the parked value to
-/// the request's responder when the frame reaches the head of the queue.
+/// publication order; the writer answers the request's responder when the
+/// frame reaches the head of the queue and drops the copy the SDK sends
+/// back (see `connection::write_frames`).
 /// A notification is applied directly. A client's response to a
 /// server-initiated request carries no method and is ignored, exactly like
 /// the hand-rolled transport did.
@@ -60,6 +61,17 @@ impl AcpHandler {
                 let method = request.method().to_string();
                 let params = request.params().clone();
                 let id = jsonrpc::id_value(responder.raw_id());
+                // Park the responder BEFORE the handler runs: the writer
+                // must find it whenever it drains the response frame (a
+                // handler that detaches its turn, `session/prompt`, queues
+                // that frame when the turn settles). Parking it only after
+                // the handler returns made the writer's answer — and the
+                // duplicate response the SDK then sent back through the
+                // queue — depend on which task was scheduled first.
+                self.responders
+                    .lock()
+                    .await
+                    .insert(jsonrpc::id_key(&id), responder);
                 let began = std::time::Instant::now();
                 tracing::info!(event = "acp_request", method = %method, id = %id);
                 let handled = if self
@@ -85,17 +97,6 @@ impl AcpHandler {
                     duration_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
                     ok = handled
                 );
-                // The handler already queued the response frame on the shared
-                // write queue (`send_response`), which is what decides when the
-                // peer sees it; a handler that detaches its turn
-                // (`session/prompt`) queues it when the turn settles. Park the
-                // responder under the request id so the writer answers it —
-                // and only it — once that frame reaches the head of the queue.
-                // Answering here instead would send a second, empty reply.
-                self.responders
-                    .lock()
-                    .await
-                    .insert(jsonrpc::id_key(&id), responder);
             }
             agent_client_protocol::Dispatch::Notification(notification) => {
                 let method = notification.method().to_string();
