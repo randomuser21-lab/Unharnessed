@@ -166,6 +166,17 @@ fn normalize_limit(value: Option<u64>, default: u64) -> u64 {
     value.filter(|value| *value > 0).unwrap_or(default)
 }
 
+/// Drop empty/whitespace-only gate commands: `bash -c ""` passes vacuously,
+/// so keeping one would complete the run without checking anything. With
+/// none left the run has no gates (the continuation path), not a pass.
+fn normalize_gate_commands(commands: &[String]) -> Vec<String> {
+    commands
+        .iter()
+        .filter(|command| !command.trim().is_empty())
+        .cloned()
+        .collect()
+}
+
 pub fn create_autonomous_runtime_state(
     config: Option<&AgentAutonomousConfig>,
     default_limits: Option<&AgentAutonomousConfig>,
@@ -235,12 +246,16 @@ pub fn create_autonomous_runtime_state(
             commands: config
                 .gates
                 .as_ref()
-                .and_then(|gates| gates.commands.clone())
+                .and_then(|gates| gates.commands.as_deref())
+                .map(normalize_gate_commands)
                 .unwrap_or_default(),
-            max_retries: normalize_limit(
-                config.gates.as_ref().and_then(|gates| gates.max_retries),
-                DEFAULT_GATE_MAX_RETRIES,
-            ),
+            // Unlike the caps, `0` retries is a real value (fail once and
+            // stop); only an unset `maxRetries` falls back to the default.
+            max_retries: config
+                .gates
+                .as_ref()
+                .and_then(|gates| gates.max_retries)
+                .unwrap_or(DEFAULT_GATE_MAX_RETRIES),
             timeout_ms: normalize_limit(
                 config.gates.as_ref().and_then(|gates| gates.timeout_ms),
                 DEFAULT_GATE_TIMEOUT_MS,
@@ -296,9 +311,10 @@ pub fn set_autonomous_limits(state: &mut AutonomousRuntimeState, config: &AgentA
     }
     if let Some(gates) = &config.gates {
         if let Some(commands) = &gates.commands {
-            state.gates.commands.clone_from(commands);
+            state.gates.commands = normalize_gate_commands(commands);
         }
-        state.gates.max_retries = normalize_limit(gates.max_retries, state.gates.max_retries);
+        // `0` is a real retry budget here; only `None` keeps the old value.
+        state.gates.max_retries = gates.max_retries.unwrap_or(state.gates.max_retries);
         state.gates.timeout_ms = normalize_limit(gates.timeout_ms, state.gates.timeout_ms);
     }
 }
@@ -326,15 +342,17 @@ pub fn add_autonomous_usage(
     if !state.enabled {
         return;
     }
-    state.turns_used += 1;
-    state.tokens_used += autonomous_token_delta(usage);
+    state.turns_used = state.turns_used.saturating_add(1);
+    state.tokens_used = state
+        .tokens_used
+        .saturating_add(autonomous_token_delta(usage));
 }
 
 pub fn add_autonomous_continuation(state: &mut AutonomousRuntimeState) {
     if !state.enabled {
         return;
     }
-    state.continuations_used += 1;
+    state.continuations_used = state.continuations_used.saturating_add(1);
 }
 
 /// Cache-read tokens are repeated context served from the provider cache;
@@ -342,7 +360,12 @@ pub fn add_autonomous_continuation(state: &mut AutonomousRuntimeState) {
 #[must_use]
 fn autonomous_token_delta(usage: Option<&uh_types::ai::Usage>) -> u64 {
     match usage {
-        Some(usage) => usage.input + usage.output + usage.cache_write,
+        // Saturating: crafted/huge provider usage must trip the cap
+        // (`>=` comparisons), never wrap past it.
+        Some(usage) => usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_write),
         None => 0,
     }
 }
