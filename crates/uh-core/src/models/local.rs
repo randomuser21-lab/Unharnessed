@@ -1,10 +1,10 @@
 //! Local model servers: Ollama, LM Studio, llama.cpp, vLLM, or any server
 //! with the `OpenAI` chat completions API. [`scan`] finds the ones running at
 //! their usual addresses, [`probe`] reads what one serves, and
-//! [`save_server`] and [`remove_server`] keep its entry in models.json: one
+//! [`save_server`] and [`remove_server`] keep its entry in models.toml: one
 //! custom provider per server, with the models picked from it.
 //!
-//! models.json is written whole again: `//` comments in it do not survive a
+//! models.toml is written whole again: comments in it do not survive a
 //! save.
 
 use std::collections::HashMap;
@@ -13,9 +13,11 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-use super::custom::{load_custom_models, parse_models_config, strip_json_comments};
+use super::custom::{
+    load_custom_models, parse_models_config, resolve_models_toml_path,
+};
 
 /// What the servers speak.
 const API: &str = "openai-completions";
@@ -49,7 +51,7 @@ enum Kind {
 }
 
 impl Kind {
-    /// The provider id a new server of this kind gets in models.json.
+    /// The provider id a new server of this kind gets in models.toml.
     fn id(self) -> &'static str {
         match self {
             Kind::Ollama => "ollama",
@@ -75,7 +77,7 @@ impl Kind {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalServer {
-    /// The provider id it gets in models.json, when it is not there yet.
+    /// The provider id it gets in models.toml, when it is not there yet.
     pub id: String,
     /// What the server is (`Ollama`), else its address (`localhost:9000`).
     pub name: String,
@@ -407,7 +409,7 @@ async fn llama_cpp(
     }
 }
 
-/// A server added here or by hand: a custom provider of models.json with
+/// A server added here or by hand: a custom provider of models.toml with
 /// models of its own.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -418,10 +420,11 @@ pub struct LocalProvider {
     pub models: Vec<String>,
 }
 
-/// The local servers in `models_json`; none when it cannot be read.
+/// The local servers in `models_path`; none when it cannot be read.
 #[must_use]
-pub fn local_providers(models_json: &Path) -> Vec<LocalProvider> {
-    let Ok(content) = std::fs::read_to_string(models_json) else {
+pub fn local_providers(models_path: &Path) -> Vec<LocalProvider> {
+    let resolved = resolve_models_toml_path(models_path);
+    let Ok(content) = std::fs::read_to_string(&resolved) else {
         return Vec::new();
     };
     let Ok(config) = parse_models_config(&content) else {
@@ -445,11 +448,11 @@ pub fn local_providers(models_json: &Path) -> Vec<LocalProvider> {
         .collect()
 }
 
-/// A server to write into models.json, with the models picked from it.
+/// A server to write into models.toml, with the models picked from it.
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SaveServer {
-    /// The server's provider id, when it is in models.json already.
+    /// The server's provider id, when it is in models.toml already.
     pub provider_id: Option<String>,
     /// The id a new server gets ([`LocalServer::id`]), made unique.
     pub id: String,
@@ -475,7 +478,7 @@ impl std::fmt::Debug for SaveServer {
     }
 }
 
-/// Write the server into `models_json`: a new provider, or the one already
+/// Write the server into `models_path`: a new provider, or the one already
 /// there for its address, whose models become those picked. A model that
 /// was there keeps its definition; the others get what the server told of
 /// them. Answers the provider id.
@@ -483,9 +486,10 @@ impl std::fmt::Debug for SaveServer {
 /// # Errors
 ///
 /// When the address is not one, no model is picked, `provider_id` names no
-/// local server, models.json cannot be read or is not valid, or it cannot
+/// local server, models.toml cannot be read or is not valid, or it cannot
 /// be written.
-pub fn save_server(models_json: &Path, request: &SaveServer) -> Result<String, String> {
+pub fn save_server(models_path: &Path, request: &SaveServer) -> Result<String, String> {
+    let models_path = resolve_models_toml_path(models_path);
     let base_url = normalize(&request.base_url).map_err(|error| error.message)?;
     let mut picked: Vec<&LocalModel> = Vec::new();
     for model in &request.models {
@@ -501,29 +505,29 @@ pub fn save_server(models_json: &Path, request: &SaveServer) -> Result<String, S
         .as_deref()
         .map(str::trim)
         .filter(|key| !key.is_empty());
-    let mut document = read_document(models_json)?;
+    let mut document = read_document(&models_path)?;
     let providers = providers_of(&mut document)?;
     let existing = match &request.provider_id {
         Some(id) if is_local(providers.get(id)) => Some(id.clone()),
-        Some(id) => return Err(format!("No local server {id} in models.json.")),
+        Some(id) => return Err(format!("No local server {id} in models.toml.")),
         None => providers
             .iter()
             .find(|(_id, provider)| {
                 provider
-                        .get("baseUrl")
-                        .and_then(Value::as_str)
-                        .is_some_and(|url| url.trim_end_matches('/') == base_url)
+                    .get("base_url")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|url| url.trim_end_matches('/') == base_url)
             })
             .map(|(id, _)| id.clone()),
     };
     let id = if let Some(id) = existing {
         let provider = providers
             .get_mut(&id)
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| format!("models.json: provider {id} is not an object."))?;
-        let mut kept: HashMap<String, Value> = provider
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(|| format!("models.toml: provider {id} is not a table."))?;
+        let mut kept: HashMap<String, toml::Value> = provider
             .get("models")
-            .and_then(Value::as_array)
+            .and_then(toml::Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|model| Some((model.get("id")?.as_str()?.to_string(), model.clone())))
@@ -532,11 +536,14 @@ pub fn save_server(models_json: &Path, request: &SaveServer) -> Result<String, S
             .iter()
             .map(|model| kept.remove(&model.id).unwrap_or_else(|| definition(model)))
             .collect();
-        provider.insert("baseUrl".to_string(), json!(base_url));
+        provider.insert(
+            "base_url".to_string(),
+            toml::Value::String(base_url.clone()),
+        );
         if let Some(key) = api_key {
-            provider.insert("apiKey".to_string(), json!(key));
+            provider.insert("api_key".to_string(), toml::Value::String(key.to_string()));
         }
-        provider.insert("models".to_string(), Value::Array(models));
+        provider.insert("models".to_string(), toml::Value::Array(models));
         id
     } else {
         let id = unique_id(providers, &request.id);
@@ -544,70 +551,92 @@ pub fn save_server(models_json: &Path, request: &SaveServer) -> Result<String, S
             "" => host_of(&base_url),
             name => name.to_string(),
         };
-        let models: Vec<Value> = picked.iter().map(|model| definition(model)).collect();
-        providers.insert(
-            id.clone(),
-            json!({
-                "name": name,
-                "baseUrl": base_url,
-                "api": API,
-                "apiKey": api_key.unwrap_or(NO_KEY),
-                // What every local server takes: the system role, no
-                // `store`, and `max_tokens`.
-                "compat": {
-                    "supportsDeveloperRole": false,
-                    "supportsStore": false,
-                    "maxTokensField": "max_tokens",
-                },
-                "models": models,
-            }),
+        let models: Vec<toml::Value> = picked.iter().map(|model| definition(model)).collect();
+        let mut compat = toml::Table::new();
+        // What every local server takes: the system role, no `store`, and
+        // `max_tokens`. Keys stay camelCase: `compat` is an opaque map
+        // the provider reads by those names.
+        compat.insert(
+            "supportsDeveloperRole".to_string(),
+            toml::Value::Boolean(false),
         );
+        compat.insert("supportsStore".to_string(), toml::Value::Boolean(false));
+        compat.insert(
+            "maxTokensField".to_string(),
+            toml::Value::String("max_tokens".to_string()),
+        );
+        let mut entry = toml::Table::new();
+        entry.insert("name".to_string(), toml::Value::String(name));
+        entry.insert("base_url".to_string(), toml::Value::String(base_url));
+        entry.insert("api".to_string(), toml::Value::String(API.to_string()));
+        entry.insert(
+            "api_key".to_string(),
+            toml::Value::String(api_key.unwrap_or(NO_KEY).to_string()),
+        );
+        entry.insert("compat".to_string(), toml::Value::Table(compat));
+        entry.insert("models".to_string(), toml::Value::Array(models));
+        providers.insert(id.clone(), toml::Value::Table(entry));
         id
     };
-    write_document(models_json, &document)?;
+    write_document(&models_path, &document)?;
     Ok(id)
 }
 
-/// Take the server out of `models_json`, with its models.
+/// Take the server out of `models_path`, with its models.
 ///
 /// # Errors
 ///
-/// When `provider_id` names no local server, or models.json cannot be read,
+/// When `provider_id` names no local server, or models.toml cannot be read,
 /// is not valid, or cannot be written.
-pub fn remove_server(models_json: &Path, provider_id: &str) -> Result<(), String> {
-    let mut document = read_document(models_json)?;
+pub fn remove_server(models_path: &Path, provider_id: &str) -> Result<(), String> {
+    let models_path = resolve_models_toml_path(models_path);
+    let mut document = read_document(&models_path)?;
     let providers = providers_of(&mut document)?;
     if !is_local(providers.get(provider_id)) {
-        return Err(format!("No local server {provider_id} in models.json."));
+        return Err(format!("No local server {provider_id} in models.toml."));
     }
-    providers.shift_remove(provider_id);
-    write_document(models_json, &document)
+    providers.remove(provider_id);
+    write_document(&models_path, &document)
 }
 
-fn is_local(provider: Option<&Value>) -> bool {
+fn is_local(provider: Option<&toml::Value>) -> bool {
     provider
             .and_then(|provider| provider.get("models"))
-            .and_then(Value::as_array)
+            .and_then(toml::Value::as_array)
             .is_some_and(|models| !models.is_empty())
 }
 
-fn definition(model: &LocalModel) -> Value {
-    let mut definition = json!({ "id": model.id.trim() });
+fn definition(model: &LocalModel) -> toml::Value {
+    let mut definition = toml::Table::new();
+    definition.insert(
+        "id".to_string(),
+        toml::Value::String(model.id.trim().to_string()),
+    );
     if let Some(window) = model.context_window {
-        definition["contextWindow"] = json!(window);
-        definition["maxTokens"] = json!(MAX_TOKENS.min(window / 4).max(1));
+        let int = |value: u64| toml::Value::Integer(i64::try_from(value).unwrap_or(i64::MAX));
+        definition.insert("context_window".to_string(), int(window));
+        definition.insert(
+            "max_tokens".to_string(),
+            int(MAX_TOKENS.min(window / 4).max(1)),
+        );
     }
     if model.image {
-        definition["input"] = json!(["text", "image"]);
+        definition.insert(
+            "input".to_string(),
+            toml::Value::Array(vec![
+                toml::Value::String("text".to_string()),
+                toml::Value::String("image".to_string()),
+            ]),
+        );
     }
     if model.reasoning {
-        definition["reasoning"] = json!(true);
+        definition.insert("reasoning".to_string(), toml::Value::Boolean(true));
     }
-    definition
+    toml::Value::Table(definition)
 }
 
 /// `wanted` as an id no other entry has.
-fn unique_id(providers: &Map<String, Value>, wanted: &str) -> String {
+fn unique_id(providers: &toml::Table, wanted: &str) -> String {
     let slug: String = wanted
         .trim()
         .to_ascii_lowercase()
@@ -632,54 +661,102 @@ fn unique_id(providers: &Map<String, Value>, wanted: &str) -> String {
     }
 }
 
-fn read_document(path: &Path) -> Result<Value, String> {
-    let content = match std::fs::read_to_string(path) {
+fn read_document(path: &Path) -> Result<toml::Table, String> {
+    let path = resolve_models_toml_path(path);
+    let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("models.json could not be read: {error}")),
+        Err(error) => return Err(format!("models.toml could not be read: {error}")),
     };
     if content.trim().is_empty() {
-        return Ok(json!({ "providers": {} }));
+        let mut document = toml::Table::new();
+        document.insert("providers".to_string(), toml::Value::Table(toml::Table::new()));
+        return Ok(document);
     }
-    let document: Value =
-        serde_json::from_str(&strip_json_comments(&content)).map_err(|error| {
-            format!("models.json is not valid JSON ({error}). Fix it, then try again.")
-        })?;
-    if document.is_object() {
-        Ok(document)
-    } else {
-        Err("models.json is not a JSON object. Fix it, then try again.".to_string())
+    let document: toml::Value = content.parse().map_err(|error| {
+        format!("models.toml is not valid TOML ({error}). Fix it, then try again.")
+    })?;
+    match document {
+        toml::Value::Table(table) => Ok(table),
+        _ => Err("models.toml is not a table. Fix it, then try again.".to_string()),
     }
 }
 
-fn providers_of(document: &mut Value) -> Result<&mut Map<String, Value>, String> {
+fn providers_of(document: &mut toml::Table) -> Result<&mut toml::Table, String> {
     document
-        .as_object_mut()
-        .and_then(|object| {
-            object
-                .entry("providers")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-        })
+        .entry("providers".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
         .ok_or_else(|| {
-            "models.json: \"providers\" is not an object. Fix it, then try again.".to_string()
+            "models.toml: \"providers\" is not a table. Fix it, then try again.".to_string()
         })
 }
 
 /// Written only when the agent will load it: the whole file, checked as
 /// the model registry checks it.
-fn write_document(path: &Path, document: &Value) -> Result<(), String> {
-    let content = serde_json::to_string_pretty(document)
-        .map_err(|error| format!("models.json could not be written: {error}"))?;
-    let content = format!("{content}\n");
+fn write_document(path: &Path, document: &toml::Table) -> Result<(), String> {
+    let path = resolve_models_toml_path(path);
+    let content = toml::to_string_pretty(&toml::Value::Table(document.clone()))
+        .map_err(|error| format!("models.toml could not be written: {error}"))?;
     let loaded = load_custom_models(&content);
     if let Some(error) = loaded.error {
         return Err(error);
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|error| format!("models.json could not be written: {error}"))?;
+            .map_err(|error| format!("models.toml could not be written: {error}"))?;
     }
-    crate::settings::storage::atomic_write(path, &content)
-        .map_err(|error| format!("models.json could not be written: {error}"))
+    crate::settings::storage::atomic_write(&path, &content)
+        .map_err(|error| format!("models.toml could not be written: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_remove_and_list_round_trip_through_models_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        // A legacy models.json path resolves to the models.toml sibling.
+        let path = dir.path().join("models.json");
+        let request = SaveServer {
+            provider_id: None,
+            id: "ollama".to_string(),
+            name: "Ollama".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            api_key: None,
+            models: vec![LocalModel {
+                id: "llama3".to_string(),
+                context_window: Some(128_000),
+                image: false,
+                reasoning: true,
+            }],
+        };
+        let id = save_server(&path, &request).expect("save writes models.toml");
+        assert_eq!(id, "ollama");
+        let toml_path = dir.path().join("models.toml");
+        assert!(toml_path.is_file(), "the sibling models.toml was written");
+        assert!(!path.exists(), "no models.json is written");
+        let content = std::fs::read_to_string(&toml_path).unwrap();
+        let parsed = parse_models_config(&content).expect("written file parses");
+        let provider = &parsed.providers["ollama"];
+        assert_eq!(provider.api_key.as_deref(), Some(NO_KEY));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        // The compat table local servers need survives the TOML write.
+        let compat = provider.compat.as_ref().expect("compat written");
+        assert_eq!(compat["supportsDeveloperRole"], serde_json::json!(false));
+        assert_eq!(compat["maxTokensField"], serde_json::json!("max_tokens"));
+
+        let listed = local_providers(&path);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "ollama");
+        assert_eq!(listed[0].models, vec!["llama3".to_string()]);
+
+        remove_server(&path, "ollama").expect("remove works");
+        assert!(local_providers(&path).is_empty());
+        assert!(remove_server(&path, "ollama").is_err());
+    }
 }

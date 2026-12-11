@@ -310,7 +310,7 @@ mod tests {
     use crate::models::clamp_thinking_level;
     use crate::types::{Message, StreamOptions, UserMessage, UserMessageContent};
 
-    /// A models.json-shaped model: the built-in catalog is gone, so the
+    /// A models.toml-shaped model: the built-in catalog is gone, so the
     /// request-shaping tests build their fixture the way a custom entry does.
     fn test_model(provider: &str, id: &str) -> Model {
         serde_json::from_value(serde_json::json!({

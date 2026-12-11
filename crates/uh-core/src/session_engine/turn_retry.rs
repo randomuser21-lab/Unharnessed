@@ -540,7 +540,7 @@ async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
 fn model_registry(agent_dir: &Path) -> crate::models::ModelRegistry {
     crate::models::ModelRegistry::create(
         crate::auth::AuthStorage::create(agent_dir),
-        agent_dir.join("models.json"),
+        agent_dir.join("models.toml"),
     )
 }
 
