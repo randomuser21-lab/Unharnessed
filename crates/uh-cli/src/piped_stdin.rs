@@ -147,9 +147,9 @@ impl DeferredStdinRead {
             let _ = handle.join();
         }
         if idle_expired {
-            eprintln!(
+            crate::stderr_line(&format!(
                 "stdin did not close within {idle_timeout_ms}ms; continuing without waiting for more piped input"
-            );
+            ));
         }
         let data = String::from_utf8_lossy(&data);
         let trimmed = data.trim();

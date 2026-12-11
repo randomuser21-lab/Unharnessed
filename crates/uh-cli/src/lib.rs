@@ -73,13 +73,35 @@ pub fn init_logging() -> Option<PathBuf> {
     uh_log::init_with_agent_dir(&crate::config::get_agent_dir())
 }
 
+/// Write one line to stdout without panicking on a closed pipe: a reader
+/// that hung up early (`| head -1`) makes the write fail with `BrokenPipe`,
+/// which every oneshot surface maps to the exit code it had already
+/// decided (0 for help/list/prompt dumps) instead of a panic. Returns
+/// `false` when the line could not be written, so multi-line dumps can
+/// stop early rather than re-trying a dead pipe.
+pub(crate) fn stdout_line(text: &str) -> bool {
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    writeln!(lock, "{text}").is_ok()
+}
+
+/// Write one line to stderr, dropping the error when stderr is closed:
+/// diagnostics must never panic the process over a hung-up stream.
+pub(crate) fn stderr_line(text: &str) {
+    use std::io::Write as _;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{text}");
+}
+
 /// Entry point shared by the binary and the integration tests. Returns the
 /// process exit code.
 pub fn main_with_runtime(args: &[String]) -> i32 {
     let code = match main_impl(args) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("Error: {error}");
+            crate::stderr_line(&format!("Error: {error}"));
             1
         }
     };
@@ -130,7 +152,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             } else {
                 "Warning"
             };
-            eprintln!("{label}: {}", diagnostic.message);
+            crate::stderr_line(&format!("{label}: {}", diagnostic.message));
         }
         if parsed.diagnostics.iter().any(|d| d.is_error) {
             return Ok(1);
@@ -146,11 +168,11 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     }
 
     if parsed.version {
-        println!("{}", crate::config::version());
+        crate::stdout_line(&crate::config::version());
         return Ok(0);
     }
     if parsed.help {
-        println!("{}", command_registry::format_top_level_help());
+        crate::stdout_line(&command_registry::format_top_level_help());
         return Ok(0);
     }
 
@@ -249,7 +271,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             ),
             Err(error) => {
                 // TS prints the failure through chalk on stderr and exits.
-                eprintln!("{}", error.message);
+                crate::stderr_line(&error.message);
                 return Ok(1);
             }
         }
@@ -344,7 +366,7 @@ fn run_runtime_bootstrap() -> Result<i32, String> {
         uh_core::kernel::EnsureKernelPythonOptions::default(),
     )) {
         Ok(python) => {
-            println!("kernel python: {}", python.display());
+            crate::stdout_line(&format!("kernel python: {}", python.display()));
             Ok(0)
         }
         Err(error) => Err(format!("{error:#}")),

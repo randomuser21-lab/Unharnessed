@@ -32,9 +32,9 @@ fn continue_with(args: Vec<String>) -> PublicCommandResult {
 /// Print a routed command's error: `Error: <message>` (plus the optional hint)
 /// on stderr, yielding an exit-1 result.
 fn fail(message: impl AsRef<str>, hint: Option<String>) -> PublicCommandResult {
-    eprintln!("Error: {}", message.as_ref());
+    crate::stderr_line(&format!("Error: {}", message.as_ref()));
     if let Some(hint) = hint {
-        eprintln!("{hint}");
+        crate::stderr_line(&hint);
     }
     PublicCommandResult {
         handled: true,
@@ -126,7 +126,7 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
 
 fn print_requested_help(path: &[String]) -> PublicCommandResult {
     if path.is_empty() {
-        println!("{}", format_top_level_help());
+        crate::stdout_line(&format_top_level_help());
         return handled();
     }
     if REMOVED_COMMAND_NAMES.contains(&path[0].as_str()) {
@@ -134,7 +134,7 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
     }
     let path_ref: Vec<&str> = path.iter().map(String::as_str).collect();
     if let Some(help) = format_command_help(&path_ref) {
-        println!("{help}");
+        crate::stdout_line(&help);
         return handled();
     }
     let parent: Vec<&str> = path[..path.len() - 1].iter().map(String::as_str).collect();
@@ -183,7 +183,7 @@ fn reject_removed_command(args: &[String]) -> PublicCommandResult {
 fn run_mcp(args: &[String]) -> PublicCommandResult {
     match run_mcp_management_command(args) {
         Ok(message) => {
-            println!("{message}");
+            crate::stdout_line(&message);
             handled()
         }
         Err(error) => fail(error.to_string(), None),

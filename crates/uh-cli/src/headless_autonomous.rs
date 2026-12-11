@@ -152,10 +152,34 @@ impl HeadlessAutonomous {
                 return None;
             }
         };
-        let follow_up = {
+        // `after_turn` runs the shell gates (seconds to minutes): deciding
+        // against a clone keeps the state mutex free for the accounting
+        // subscription and live `/autonomous` rewrites meanwhile. Only the
+        // fields the driver owns are committed back, briefly, afterwards:
+        // the continuation delta and the gate counters/failure records it
+        // changed — turns/tokens accounted concurrently are preserved.
+        let snapshot = self.state.lock().await.clone();
+        let mut candidate = snapshot.clone();
+        let follow_up = self.driver.after_turn(&mut candidate, &message).await;
+        {
             let mut state = self.state.lock().await;
-            self.driver.after_turn(&mut state, &message).await
-        };
+            state.continuations_used += candidate
+                .continuations_used
+                .saturating_sub(snapshot.continuations_used);
+            for (command, attempts) in &candidate.gate_attempts {
+                if snapshot.gate_attempts.get(command) != Some(attempts) {
+                    state.gate_attempts.insert(command.clone(), *attempts);
+                }
+            }
+            if candidate.last_gate_failure != snapshot.last_gate_failure {
+                state.last_gate_failure.clone_from(&candidate.last_gate_failure);
+            }
+            if candidate.last_gate_failure_snapshot != snapshot.last_gate_failure_snapshot {
+                state
+                    .last_gate_failure_snapshot
+                    .clone_from(&candidate.last_gate_failure_snapshot);
+            }
+        }
         match follow_up {
             AutonomousFollowUp::Continue { text } => Some(text),
             AutonomousFollowUp::Inactive | AutonomousFollowUp::Stop { .. } => None,
