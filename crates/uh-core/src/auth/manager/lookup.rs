@@ -246,7 +246,7 @@ impl AuthStorage {
             Err(error) => {
                 tracing::warn!(
                     event = "auth_error",
-                    provider = provider_id,
+                    provider = provider_id.as_str(),
                     "storage read failed during oauth refresh re-check: {error:#}"
                 );
                 None
