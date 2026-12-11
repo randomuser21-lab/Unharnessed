@@ -150,16 +150,7 @@ pub struct ModelsConfig {
 #[derive(Debug, Default)]
 pub struct CustomModelsResult {
     pub models: Vec<Model>,
-    pub provider_overrides: HashMap<String, ProviderOverride>,
-    pub model_overrides: HashMap<String, BTreeMap<String, ModelOverride>>,
     pub error: Option<String>,
-}
-
-/// Provider override config (baseUrl, compat) without request auth.
-#[derive(Debug, Clone, Default)]
-pub struct ProviderOverride {
-    pub base_url: Option<String>,
-    pub compat: Option<ModelCompat>,
 }
 
 /// Parse the models.json document (comment/trailing-comma tolerant).
@@ -180,12 +171,8 @@ pub fn parse_models_config(content: &str) -> Result<ModelsConfig, String> {
 /// Returns a human-readable error string when a custom provider lacks the
 /// required base URL, API key, or API kind, or defines a model with a
 /// missing id or a zero `contextWindow`/`maxTokens`.
-pub fn validate_config(
-    config: &ModelsConfig,
-    built_in_providers: &dyn Fn(&str) -> bool,
-) -> Result<(), String> {
+pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
     for (provider_name, provider_config) in &config.providers {
-        let is_built_in = built_in_providers(provider_name);
         let models = provider_config.models.as_deref().unwrap_or_default();
         let has_model_overrides = provider_config
             .model_overrides
@@ -201,7 +188,7 @@ pub fn validate_config(
                     "Provider {provider_name}: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", or \"models\"."
                 ));
             }
-        } else if !is_built_in {
+        } else {
             if provider_config.base_url.is_none() {
                 return Err(format!(
                     "Provider {provider_name}: \"baseUrl\" is required when defining custom models."
@@ -215,7 +202,7 @@ pub fn validate_config(
         }
         for model in models {
             let has_model_api = model.api.is_some();
-            if provider_config.api.is_none() && !has_model_api && !is_built_in {
+            if provider_config.api.is_none() && !has_model_api {
                 return Err(format!(
                     "Provider {provider_name}, model {}: no \"api\" specified. Set at provider or model level.",
                     model.id
@@ -299,12 +286,8 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     Some(ModelCompat { raw: merged })
 }
 
-/// Parse models.json into custom models + override maps.
-pub fn load_custom_models(
-    content: &str,
-    built_in_providers: &dyn Fn(&str) -> bool,
-    built_in_defaults: &dyn Fn(&str) -> Option<(String, String)>,
-) -> CustomModelsResult {
+/// Parse models.json into custom models.
+pub fn load_custom_models(content: &str) -> CustomModelsResult {
     let config = match parse_models_config(content) {
         Ok(config) => config,
         Err(error) => {
@@ -314,19 +297,15 @@ pub fn load_custom_models(
             }
         }
     };
-    load_custom_models_from_config(&config, built_in_providers, built_in_defaults)
+    load_custom_models_from_config(&config)
 }
 
-/// Build custom models + override maps from an already-parsed
-/// [`ModelsConfig`]. Splitting the parse from the build lets a caller that
-/// also needs the raw config (provider request auth, per-model headers)
-/// parse models.json once instead of twice.
-pub fn load_custom_models_from_config(
-    config: &ModelsConfig,
-    built_in_providers: &dyn Fn(&str) -> bool,
-    built_in_defaults: &dyn Fn(&str) -> Option<(String, String)>,
-) -> CustomModelsResult {
-    if let Err(error) = validate_config(config, built_in_providers) {
+/// Build custom models from an already-parsed [`ModelsConfig`].
+/// Splitting the parse from the build lets a caller that also needs the
+/// raw config (provider request auth, per-model headers) parse
+/// models.json once instead of twice.
+pub fn load_custom_models_from_config(config: &ModelsConfig) -> CustomModelsResult {
+    if let Err(error) = validate_config(config) {
         return CustomModelsResult {
             error: Some(error),
             ..Default::default()
@@ -335,40 +314,18 @@ pub fn load_custom_models_from_config(
 
     let mut result = CustomModelsResult::default();
     for (provider_name, provider_config) in &config.providers {
-        // Provider-level override.
-        if provider_config.base_url.is_some() || provider_config.compat.is_some() {
-            result.provider_overrides.insert(
-                provider_name.clone(),
-                ProviderOverride {
-                    base_url: provider_config.base_url.clone(),
-                    compat: merge_compat(None, compat_from_value(provider_config.compat.as_ref())),
-                },
-            );
-        }
-        // Per-model overrides.
-        if let Some(overrides) = &provider_config.model_overrides {
-            result
-                .model_overrides
-                .insert(provider_name.clone(), overrides.clone());
-        }
         // Custom models.
         let model_defs = provider_config.models.as_deref().unwrap_or_default();
         if model_defs.is_empty() {
             continue;
         }
-        let defaults = built_in_defaults(provider_name);
         for model_def in model_defs {
-            let api = model_def
-                .api
-                .clone()
-                .or_else(|| provider_config.api.clone())
-                .or_else(|| defaults.as_ref().map(|(api, _)| api.clone()));
+            let api = model_def.api.clone().or_else(|| provider_config.api.clone());
             let Some(api) = api else { continue };
             let base_url = model_def
                 .base_url
                 .clone()
-                .or_else(|| provider_config.base_url.clone())
-                .or_else(|| defaults.as_ref().map(|(_, url)| url.clone()));
+                .or_else(|| provider_config.base_url.clone());
             let Some(base_url) = base_url else { continue };
             let compat = merge_compat(None, compat_from_value(provider_config.compat.as_ref()));
             result.models.push(Model {
@@ -429,11 +386,9 @@ mod tests {
             r#"{ "providers": { "custom": { "baseUrl": "http://x", "models": [ { "id": "m" } ] } } }"#,
         )
         .unwrap();
-        // Custom provider without apiKey fails.
-        let error = validate_config(&config, &|_| false).unwrap_err();
+        // A provider defining custom models without apiKey fails.
+        let error = validate_config(&config).unwrap_err();
         assert!(error.contains("apiKey"));
-        // Built-in providers are exempt.
-        assert!(validate_config(&config, &|p| p == "custom").is_ok());
     }
 
     #[test]
@@ -445,8 +400,6 @@ mod tests {
                 "api": "openai-completions",
                 "models": [ { "id": "llama3", "name": "Llama 3" } ]
             } } }"#,
-            &|_| false,
-            &|_| None,
         );
         assert!(result.error.is_none());
         assert_eq!(result.models.len(), 1);
@@ -472,8 +425,6 @@ mod tests {
                     "thinkingLevelMap": { "off": null, "xhigh": "xhigh" }
                 } ]
             } } }"#,
-            &|_| false,
-            &|_| None,
         );
         assert!(result.error.is_none());
         let map = result.models[0]

@@ -156,12 +156,10 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         () = &mut terminated => {}
     }
 
-    // Exit when the client disconnects or SIGTERM comes: stop a running
-    // login (it writes no credential), stop the resident work, release the
-    // subscription, fence the producer, and let the writer drain. The
-    // teardown is bounded: a turn that does not settle must not cost the
-    // kernel snapshot.
-    providers.cancel_login();
+    // Exit when the client disconnects or SIGTERM comes: stop the
+    // resident work, release the subscription, fence the producer, and
+    // let the writer drain. The teardown is bounded: a turn that does
+    // not settle must not cost the kernel snapshot.
     wake_watcher.abort();
     kernel_watcher.abort();
     models_watcher.abort();

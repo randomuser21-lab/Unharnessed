@@ -100,11 +100,7 @@ impl AcpHandler {
             agent_client_protocol::Dispatch::Notification(notification) => {
                 let method = notification.method().to_string();
                 let params = notification.params().clone();
-                if method == providers::LOGIN_CANCEL {
-                    self.providers.cancel_login();
-                } else {
-                    handle_notification(method, params, self.state.clone()).await;
-                }
+                handle_notification(method, params, self.state.clone()).await;
             }
             // A client's reply to a server-initiated request is not a
             // request: there is nothing to answer, silently ignore it.

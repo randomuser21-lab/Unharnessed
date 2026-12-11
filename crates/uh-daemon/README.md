@@ -31,9 +31,9 @@ its name so the ACP code stays where it was.
   waits for it to settle. The `_unharnessed/providers/*` ACP methods
   (`acp/providers.rs`) list the providers, save or remove an API key, and run
   saving an API key for the configured OpenAI-compatible endpoint.
-- `provider_auth`, `auth_panel` — the provider-login contract the ACP methods
-  drive: the `ProviderAuthCommands` trait (implemented by uh-cli, the
-  composition root) and the flow's request channel (`AuthPanelHandle`).
+- `provider_auth` — the provider-login contract the ACP methods drive:
+  the `ProviderAuthCommands` trait (implemented by uh-cli, the
+  composition root).
 - `lease` — the per-session-file runtime lease
   (`<agent-dir>/session-leases/<sha256(path)>.lock`, atomic acquisition, stale
   owner reclaim), so two processes never drive the same session file.
@@ -49,7 +49,7 @@ Background sessions, reattach, multi-session routing, scheduling, sub-agents.
 
 ## Public API
 
-`acp::run_acp_mode` with `acp::AcpOptions`; `provider_auth` and `auth_panel`
+`acp::run_acp_mode` with `acp::AcpOptions`; `provider_auth`
 (the login contract uh-cli implements); `lease`
 (`acquire_runtime_session_lease`, `SessionLease`, `SessionAlreadyActiveError`);
 `hold_refusal` (`refusal_message`, `HoldIdentity`). The other modules are

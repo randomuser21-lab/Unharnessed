@@ -21,7 +21,6 @@
 // API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(clippy::struct_excessive_bools)]
 pub mod acp;
-pub mod auth_panel;
 pub mod hold_refusal;
 pub mod lease;
 pub(crate) mod overflow_compaction;

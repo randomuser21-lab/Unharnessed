@@ -430,7 +430,6 @@ pub fn local_providers(models_json: &Path) -> Vec<LocalProvider> {
     config
         .providers
         .into_iter()
-        .filter(|(id, _)| !built_in(id))
         .filter_map(|(id, provider)| {
             let models: Vec<String> = provider.models?.into_iter().map(|model| model.id).collect();
             if models.is_empty() {
@@ -490,13 +489,12 @@ pub fn save_server(models_json: &Path, request: &SaveServer) -> Result<String, S
     let mut document = read_document(models_json)?;
     let providers = providers_of(&mut document)?;
     let existing = match &request.provider_id {
-        Some(id) if is_local(id, providers.get(id)) => Some(id.clone()),
+        Some(id) if is_local(providers.get(id)) => Some(id.clone()),
         Some(id) => return Err(format!("No local server {id} in models.json.")),
         None => providers
             .iter()
-            .find(|(id, provider)| {
-                !built_in(id)
-                    && provider
+            .find(|(_id, provider)| {
+                provider
                         .get("baseUrl")
                         .and_then(Value::as_str)
                         .is_some_and(|url| url.trim_end_matches('/') == base_url)
@@ -564,21 +562,15 @@ pub fn save_server(models_json: &Path, request: &SaveServer) -> Result<String, S
 pub fn remove_server(models_json: &Path, provider_id: &str) -> Result<(), String> {
     let mut document = read_document(models_json)?;
     let providers = providers_of(&mut document)?;
-    if !is_local(provider_id, providers.get(provider_id)) {
+    if !is_local(providers.get(provider_id)) {
         return Err(format!("No local server {provider_id} in models.json."));
     }
     providers.shift_remove(provider_id);
     write_document(models_json, &document)
 }
 
-fn built_in(_provider: &str) -> bool {
-    // No built-in providers remain: only models.json entries exist.
-    false
-}
-
-fn is_local(id: &str, provider: Option<&Value>) -> bool {
-    !built_in(id)
-        && provider
+fn is_local(provider: Option<&Value>) -> bool {
+    provider
             .and_then(|provider| provider.get("models"))
             .and_then(Value::as_array)
             .is_some_and(|models| !models.is_empty())
@@ -599,7 +591,7 @@ fn definition(model: &LocalModel) -> Value {
     definition
 }
 
-/// `wanted` as an id no built-in provider and no other entry has.
+/// `wanted` as an id no other entry has.
 fn unique_id(providers: &Map<String, Value>, wanted: &str) -> String {
     let slug: String = wanted
         .trim()
@@ -611,7 +603,7 @@ fn unique_id(providers: &Map<String, Value>, wanted: &str) -> String {
         "" => "local".to_string(),
         slug => slug.to_string(),
     };
-    let free = |id: &str| !built_in(id) && !providers.contains_key(id);
+    let free = |id: &str| !providers.contains_key(id);
     if free(&slug) {
         return slug;
     }
@@ -665,7 +657,7 @@ fn write_document(path: &Path, document: &Value) -> Result<(), String> {
     let content = serde_json::to_string_pretty(document)
         .map_err(|error| format!("models.json could not be written: {error}"))?;
     let content = format!("{content}\n");
-    let loaded = load_custom_models(&content, &built_in, &|_provider| None);
+    let loaded = load_custom_models(&content);
     if let Some(error) = loaded.error {
         return Err(error);
     }
