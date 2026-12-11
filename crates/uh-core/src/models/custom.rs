@@ -147,7 +147,7 @@ pub struct ModelsConfig {
 }
 
 /// Header names whose values must never appear in `Debug` output: they
-/// carry credentials by convention (mirrors the uh-ai StreamOptions rule).
+/// carry credentials by convention (mirrors the uh-ai `StreamOptions` rule).
 fn is_sensitive_header_name(name: &str) -> bool {
     ["authorization", "x-api-key", "cookie", "proxy-authorization"]
         .iter()
@@ -155,9 +155,9 @@ fn is_sensitive_header_name(name: &str) -> bool {
 }
 
 fn redacted_headers(
-    headers: &Option<BTreeMap<String, String>>,
+    headers: Option<&BTreeMap<String, String>>,
 ) -> Option<BTreeMap<String, String>> {
-    headers.as_ref().map(|headers| {
+    headers.map(|headers| {
         headers
             .iter()
             .map(|(name, value)| {
@@ -173,9 +173,9 @@ fn redacted_headers(
 }
 
 fn redacted_model_overrides(
-    overrides: &Option<BTreeMap<String, ModelOverride>>,
+    overrides: Option<&BTreeMap<String, ModelOverride>>,
 ) -> Option<BTreeMap<String, Vec<String>>> {
-    overrides.as_ref().map(|overrides| {
+    overrides.map(|overrides| {
         overrides
             .iter()
             .map(|(model_id, model_override)| {
@@ -207,7 +207,7 @@ impl std::fmt::Debug for ModelDefinition {
             .field("cost", &self.cost)
             .field("context_window", &self.context_window)
             .field("max_tokens", &self.max_tokens)
-            .field("headers", &redacted_headers(&self.headers))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
             .field("compat", &self.compat)
             .finish()
     }
@@ -216,7 +216,7 @@ impl std::fmt::Debug for ModelDefinition {
 impl std::fmt::Debug for ModelOverride {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModelOverride")
-            .field("headers", &redacted_headers(&self.headers))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
             .finish()
     }
 }
@@ -228,11 +228,11 @@ impl std::fmt::Debug for ProviderConfig {
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("api", &self.api)
-            .field("headers", &redacted_headers(&self.headers))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
             .field("compat", &self.compat)
             .field("auth_header", &self.auth_header)
             .field("models", &self.models)
-            .field("model_overrides", &redacted_model_overrides(&self.model_overrides))
+            .field("model_overrides", &redacted_model_overrides(self.model_overrides.as_ref()))
             .finish()
     }
 }

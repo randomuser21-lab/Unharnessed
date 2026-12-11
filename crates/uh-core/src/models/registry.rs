@@ -32,7 +32,7 @@ pub struct ResolvedRequestAuth {
 }
 
 /// Header names whose values must never appear in `Debug` output: they
-/// carry credentials by convention (mirrors the uh-ai StreamOptions rule).
+/// carry credentials by convention (mirrors the uh-ai `StreamOptions` rule).
 fn is_sensitive_header_name(name: &str) -> bool {
     ["authorization", "x-api-key", "cookie", "proxy-authorization"]
         .iter()
@@ -40,9 +40,9 @@ fn is_sensitive_header_name(name: &str) -> bool {
 }
 
 fn redacted_headers(
-    headers: &Option<BTreeMap<String, String>>,
+    headers: Option<&BTreeMap<String, String>>,
 ) -> Option<BTreeMap<String, String>> {
-    headers.as_ref().map(|headers| {
+    headers.map(|headers| {
         headers
             .iter()
             .map(|(name, value)| {
@@ -63,7 +63,7 @@ impl std::fmt::Debug for ProviderRequestConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderRequestConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .field("headers", &redacted_headers(&self.headers))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
             .field("auth_header", &self.auth_header)
             .finish()
     }
@@ -74,7 +74,7 @@ impl std::fmt::Debug for ResolvedRequestAuth {
         f.debug_struct("ResolvedRequestAuth")
             .field("ok", &self.ok)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .field("headers", &redacted_headers(&self.headers))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
             .field("error", &self.error)
             .finish()
     }

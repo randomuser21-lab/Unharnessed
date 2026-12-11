@@ -198,7 +198,7 @@ impl McpManager {
             integrations.insert(
                 server.clone(),
                 ResolvedIntegration {
-                    server: server.clone(),
+                    server,
                     uses_oauth: super::uses_oauth(&config),
                     config,
                 },
