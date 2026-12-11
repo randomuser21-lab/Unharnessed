@@ -8,7 +8,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::get_agent_dir;
-use uh_core::auth::AuthStorageBackend;
 use uh_core::settings::SettingsStorage;
 
 fn is_valid_server_name(name: &str) -> bool {
@@ -269,32 +268,6 @@ fn remove_global_mcp_server(name: &str) -> Result<RemoveOutcome> {
     })
 }
 
-/// Drop the `mcp:<name>` credential from auth.json under the auth storage
-/// lock, mirroring `AuthStorage.removeVerified`: the TS product serializes the
-/// current document and writes it back inside `withLock`, so a concurrent TS
-/// credential refresh and a Rust credential drop never race on the file.
-fn drop_server_credentials(name: &str) -> Result<()> {
-    let backend = uh_core::auth::FileAuthStorageBackend::new(get_agent_dir().join("auth.json"));
-    backend
-        .with_lock(&mut |current| {
-            let mut auth: serde_json::Value =
-                serde_json::from_str(current.as_deref().unwrap_or("{}"))
-                    .context("parsing auth.json")?;
-            let Some(object) = auth.as_object_mut() else {
-                bail!("auth.json must contain a JSON object");
-            };
-            if object.remove(&format!("mcp:{name}")).is_none() {
-                return Ok(((), None));
-            }
-            Ok((
-                (),
-                Some(serde_json::to_string_pretty(&auth).context("serializing auth.json")?),
-            ))
-        })
-        .context("updating auth.json")?;
-    Ok(())
-}
-
 /// Run an `mcp <add|list|get|remove>` command; the returned message is printed
 /// by the caller, and errors are printed as `Error: <message>` with exit 1.
 pub fn run_mcp_management_command(args: &[String]) -> Result<String> {
@@ -343,13 +316,8 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             if remove_global_mcp_server(name)? == RemoveOutcome::NotFound {
                 bail!("MCP server \"{name}\" was not found.");
             }
-            // The server is already gone. A stale credential is benign, so a
-            // credential-drop failure is a warning, not a failed command.
-            if let Err(error) = drop_server_credentials(name) {
-                crate::stderr_line(&format!(
-                    "Warning: could not remove the credential for MCP server \"{name}\": {error}"
-                ));
-            }
+            // No credential cleanup: the credential store is deleted and
+            // a removed server leaves nothing behind to drop.
             Ok(format!("Removed MCP server \"{name}\"."))
         }
         "add" => {
@@ -358,15 +326,8 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             // credential. `force` and the added/replaced decision are made
             // inside the same lock as the write.
             let outcome = set_global_mcp_server(name, &config, force)?;
-            if outcome == SetOutcome::Replaced {
-                // Only a replaced entry can carry a credential for the old
-                // transport; drop it now that the new config is on disk.
-                if let Err(error) = drop_server_credentials(name) {
-                    crate::stderr_line(&format!(
-                        "Warning: could not remove the old credential for MCP server \"{name}\": {error}"
-                    ));
-                }
-            }
+            // A replaced entry needs no credential cleanup: the credential
+            // store is deleted, so there is nothing to drop.
             Ok(format!(
                 "{} MCP server \"{name}\".",
                 match outcome {

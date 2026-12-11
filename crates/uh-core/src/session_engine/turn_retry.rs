@@ -27,7 +27,6 @@ use super::provider_park::{
     provider_park_decision, quota_failure_reset_ms, quota_parked_final_error, ParkFuture,
     ProviderParkDecision, ProviderParkOutcome,
 };
-use super::provider_retry::{provider_stream_failure_kind, provider_stream_failure_status};
 use super::TrailingAssistantFilter;
 
 /// What the host lends the retry chain.
@@ -355,7 +354,6 @@ impl SessionEngine {
             Some(&mut park),
         )
         .await?;
-        mark_auth_stale_on_permanent_failure(host, &message).await;
         let parked = parked.load(std::sync::atomic::Ordering::SeqCst);
         if message.stop_reason != StopReason::Error {
             self.wakes.end_quota_episode();
@@ -367,47 +365,6 @@ impl SessionEngine {
                 .await;
         }
         Ok(RetriedTurn { message, parked })
-    }
-}
-
-/// A credential that still fails after the retry loop's auth budget is not a
-/// transient refresh race: mark its source stale so later resolutions (which
-/// rebuild their registry) skip it instead of re-serving it forever. Only an
-/// `auth` provider-stream failure qualifies; every other failure keeps the
-/// credential configured. The marking is fingerprinted, so a re-login or a
-/// rotated key resolves without an explicit clear.
-async fn mark_auth_stale_on_permanent_failure(
-    host: &TurnRetryHost<'_>,
-    message: &AssistantMessage,
-) {
-    if message.stop_reason != StopReason::Error
-        || provider_stream_failure_kind(message).as_deref() != Some("auth")
-    {
-        return;
-    }
-    let status = provider_stream_failure_status(message);
-    if status.is_some_and(|status| status != 401 && status != 403) {
-        return;
-    }
-    let agent_dir = host.agent_dir.to_path_buf();
-    let provider = message.provider.clone();
-    // Tracked and awaited inline, never detached: this call returns only
-    // after the marking ran, so a later auth resolution (or shutdown of
-    // the settled turn) cannot outrun it, and a panic in the blocking
-    // closure surfaces here as a JoinError instead of being dropped.
-    let marking_handle = tokio::task::spawn_blocking(move || {
-        let mut registry = model_registry(&agent_dir);
-        registry.auth.mark_auth_stale(&provider);
-    });
-    if let Err(error) = marking_handle.await {
-        let kind = if error.is_panic() { "panic" } else { "cancelled" };
-        tracing::warn!(
-            event = "auth_stale_marking_task_failed",
-            provider = %message.provider,
-            failure = kind,
-            error = %error,
-            "auth stale marking task failed"
-        );
     }
 }
 
@@ -483,10 +440,11 @@ fn failover_chain(
     }
 }
 
-/// Point the run's provider target at the credential stored now, before a
-/// retry: a run resolves its key once, and another process sharing the login
-/// may have refreshed it since (an OAuth refresh revokes the access token the
-/// run holds). The model, tier and target stay.
+/// Point the run's provider target at the credential configured now,
+/// before a retry: a run resolves its key once, and another process
+/// may have edited `models.toml` since. The model, tier and target
+/// stay. (A rejected key is not marked anywhere: the failover chain
+/// is the only response to a 401.)
 async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
     let Some(current) = host
         .provider_target
@@ -511,12 +469,12 @@ async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
         Err(error) => {
             let kind = if error.is_panic() { "panic" } else { "cancelled" };
             tracing::warn!(
-                event = "stored_credential_reresolution_failed",
+                event = "configured_credential_reresolution_failed",
                 provider = %current.model.provider,
                 model = %current.model.id,
                 failure = kind,
                 error = %error,
-                "stored credential re-resolution failed"
+                "configured credential re-resolution failed"
             );
             return;
         }
@@ -540,7 +498,7 @@ async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
 fn model_registry(agent_dir: &Path) -> crate::models::ModelRegistry {
     crate::models::ModelRegistry::create(
         crate::auth::AuthStorage::create(agent_dir),
-        agent_dir.join("models.json"),
+        agent_dir.join("models.toml"),
     )
 }
 

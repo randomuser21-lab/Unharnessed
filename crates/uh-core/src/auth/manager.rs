@@ -1,187 +1,236 @@
-//! `AuthStorage`: credential resolution with runtime overrides, environment
-//! keys, stored credentials, fallback resolvers, and stale-marking. Port of
-//! the `AuthStorage` class.
+//! `AuthStorage`: a trivial in-memory shim kept until the merge that
+//! deletes the surfaces still holding one (provider login/logout flows,
+//! the MCP manager).
+//!
+//! There is no credential store anymore: nothing here reads or writes
+//! `auth.json` (a pre-existing file is ignored, warned once per
+//! process), there is no environment source, no fallback resolver and
+//! no stale-marking. The only key a production `AuthStorage` can
+//! resolve is none at all — real keys live as literals in
+//! `models.toml` and are read by `ModelRegistry` directly. The
+//! in-memory snapshot below exists for constructors that carry an
+//! `AuthStorageData` value in process (tests, embedded hosts); writes
+//! through [`AuthStorage::set`] mutate that snapshot only and persist
+//! nothing.
 
-use std::collections::HashMap;
-use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::Path;
 
-use super::resolve_config_value::{resolve_config_value, resolve_config_value_uncached};
-use super::storage::{parse_storage_data, AuthStorageBackend};
-use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStorageData, ProviderId};
+use super::types::{AuthCredential, AuthSource, AuthStatus, AuthStorageData};
 
-// The inline unit battery lives in the child module at the same tree
-// position (auth::manager::tests); its use-super glob keeps resolving
-// through the facade bindings and re-exports (the manager stage-1
-// precedent, #3039).
-#[cfg(test)]
-mod tests;
-
-// The API-key lookup arm (get_api_key_with_source_token, get_api_key)
-// lives in the child module at the same tree position
-// (auth::manager::lookup) as its own impl AuthStorage block - inherent
-// impls split freely; the pub methods stay on the facade-resident type
-// (external callers resolve through the type); the child's bare calls
-// into the facade's candidate/staleness machinery resolve through the
-// use-super glob (the descendant visibility rule). The former OAuth
-// refresh arm was removed with the OAuth credential shape.
-mod lookup;
-
-mod candidates;
-mod constructors;
-mod queries;
-
-pub(super) fn fingerprint(source: AuthSource, material: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{source:?}"));
-    hasher.update([0]);
-    hasher.update(material.as_bytes());
-    format!("{source:?}:{}", hex(&hasher.finalize()))
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut output, b| {
-        let _ = write!(output, "{b:02x}");
-        output
-    })
-}
-
-/// Stale markings are process-shared per auth document: production surfaces
-/// rebuild their registry (and `AuthStorage`) on each lookup, so an instance-
-/// local marking would never reach the next resolution. The fingerprinted
-/// token keeps the marking tied to one credential value — a rotated token is
-/// a different candidate and resolves without an explicit clear.
-type SharedStaleSources =
-    std::sync::Mutex<HashMap<(Option<PathBuf>, ProviderId), Vec<AuthSourceToken>>>;
-
-pub(super) fn shared_stale_sources() -> &'static SharedStaleSources {
-    static SHARED: std::sync::OnceLock<SharedStaleSources> = std::sync::OnceLock::new();
-    SHARED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-pub(super) fn shared_stale(provider: &ProviderId, namespace: &std::path::Path) -> Vec<AuthSourceToken> {
-    shared_stale_sources()
+/// Warn once per process (per agent dir) that a legacy `auth.json` is
+/// ignored: keys now live as literals in `models.toml`.
+fn warn_auth_json_ignored(agent_dir: &Path) {
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    let auth_path = agent_dir.join("auth.json");
+    if !auth_path.exists() {
+        return;
+    }
+    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let first = warned
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(Some(namespace.to_path_buf()), provider.clone()))
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// One candidate credential source.
-#[derive(Clone)]
-struct AuthSourceCandidate {
-    source: AuthSource,
-    configured: bool,
-    label: Option<String>,
-    identity_fingerprint: String,
-    value_fingerprint: Option<String>,
-    /// Deferred value material (commands that must run at read time).
-    resolve_value_fingerprint: Option<ValueFingerprintResolver>,
-}
-
-impl AuthSourceCandidate {
-    fn resolved_value_fingerprint(&self) -> Option<String> {
-        self.value_fingerprint
-            .clone()
-            .or_else(|| self.resolve_value_fingerprint.as_ref().and_then(|f| f()))
+        .insert(auth_path.clone());
+    if first {
+        tracing::warn!(
+            event = "auth_json_ignored",
+            path = %auth_path.display(),
+            "auth.json is ignored; API keys now live in models.toml (no automatic migration)"
+        );
     }
 }
 
-/// The result of an API-key lookup.
-#[derive(Default, Clone)]
-pub struct AuthApiKeyResult {
-    pub api_key: Option<String>,
-    pub source_token: Option<AuthSourceToken>,
-    pub credential_type: Option<&'static str>,
-}
-
-// Manual `Debug`: the derived impl would print the resolved API key
-// into logs and panics.
-impl std::fmt::Debug for AuthApiKeyResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthApiKeyResult")
-            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .field("source_token", &self.source_token)
-            .field("credential_type", &self.credential_type)
-            .finish()
-    }
-}
-
-// (The former OAuthIntegration seam was removed with the OAuth
-// credential shape: API keys need no refresh integration.)
-
-/// Environment credential source: the seam through which auth resolution
-/// reads ambient credentials (provider API-key variables). The
-/// production implementation reads the real process
-/// environment via the shared env-var table in `uh-ai`; tests inject a fixed
-/// mapping so resolution order is deterministic and hermetic against
-/// ambient variables and parallel-test env mutation.
-pub(crate) trait EnvCredentialSource: Send + Sync {
-    /// Env var names (priority order) currently set to non-empty values that
-    /// would supply the provider's API key, if any.
-    fn key_names(&self, provider: &str) -> Option<Vec<String>>;
-    /// The provider's API key from the environment, if any.
-    fn api_key(&self, provider: &str) -> Option<String>;
-}
-
-/// Process-environment credential source (production).
-struct ProcessEnvCredentials;
-
-/// No-op environment credential source: no ambient variable can supply a
-/// provider key. The hermetic seam behind
-/// [`AuthStorage::in_memory_without_env`].
-struct NoEnvCredentials;
-
-impl EnvCredentialSource for NoEnvCredentials {
-    fn key_names(&self, _provider: &str) -> Option<Vec<String>> {
-        None
-    }
-
-    fn api_key(&self, _provider: &str) -> Option<String> {
-        None
-    }
-
-}
-
-impl EnvCredentialSource for ProcessEnvCredentials {
-    fn key_names(&self, provider: &str) -> Option<Vec<String>> {
-        uh_ai::env_api_keys::find_env_keys(provider)
-    }
-
-    fn api_key(&self, provider: &str) -> Option<String> {
-        uh_ai::env_api_keys::get_env_api_key(provider)
-    }
-
-}
-
-/// Fallback key resolver (custom provider configs).
-pub type FallbackResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
-/// Deferred value-fingerprint resolver (command keys).
-type ValueFingerprintResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-
+/// Credential snapshot with no backing store (see module docs). The
+/// production constructor is [`AuthStorage::create`], which resolves
+/// nothing; [`AuthStorage::in_memory`] carries a caller-supplied
+/// in-process snapshot for tests and embedded hosts.
+#[derive(Clone, Default)]
 pub struct AuthStorage {
-    storage: Arc<dyn AuthStorageBackend>,
-    env_credentials: Arc<dyn EnvCredentialSource>,
     data: AuthStorageData,
-    runtime_overrides: HashMap<ProviderId, String>,
-    /// The auth document this storage serves, when one exists. Key for the
-    /// process-shared stale markings; `None` for in-memory/test storages.
-    stale_namespace: Option<PathBuf>,
-    stale_auth_sources: HashMap<ProviderId, Vec<AuthSourceToken>>,
-    fallback_resolver: Option<FallbackResolver>,
-    load_error: Option<String>,
-    errors: Vec<String>,
-    /// Memoized auth-source candidates (TS #2479's `authCandidateMemos`),
-    /// keyed by `source:provider`, superseded exactly when the candidate's
-    /// hashed material changes. Reuse skips only the SHA-256 work: the
-    /// material itself (env reads, stored-value resolution, the fallback
-    /// resolver) is recomputed on every call, and stale checks run against
-    /// the memoized candidate — candidates are immutable.
-    // Outer key is "source:provider"; the inner key is the SHA-256
-    // fingerprint of the candidate material (never the material itself).
-    candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>
+}
+
+/// Provider ids are non-empty ASCII alphanumerics plus `-`, `_`, `:`
+/// (the validation the deleted `ProviderId` type enforced; kept here
+/// because [`AuthStorage::set`] is still called by the surfaces with
+/// unchecked input).
+fn valid_provider_id(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
+}
+
+impl AuthStorage {
+    /// An empty storage for `agent_dir`. A legacy `auth.json` in that
+    /// directory is ignored (warned once per process), never read.
+    pub fn create(agent_dir: impl AsRef<Path>) -> Self {
+        warn_auth_json_ignored(agent_dir.as_ref());
+        Self::default()
+    }
+
+    /// A storage over an in-memory snapshot. The snapshot is
+    /// process-local: [`Self::set`]/[`Self::remove`] mutate it and
+    /// persist nothing.
+    #[must_use]
+    pub fn in_memory(data: &AuthStorageData) -> Self {
+        Self {
+            data: data.clone(),
+        }
+    }
+
+    /// Errors are never recorded (nothing is persisted). Kept for
+    /// callers built against the deleted file store.
+    pub fn drain_errors(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Provider ids present in the in-memory snapshot.
+    #[must_use]
+    pub fn list(&self) -> Vec<String> {
+        self.data.keys()
+    }
+
+    /// Whether the snapshot carries a usable API-key credential for
+    /// `provider`. Production snapshots are empty: configured
+    /// providers come from `models.toml`, not from here.
+    #[must_use]
+    pub fn has_auth(&self, provider: &str) -> bool {
+        self.data.credential(provider).is_some()
+    }
+
+    /// Status without credential values, from the snapshot only.
+    /// Never stale, never environment-sourced.
+    #[must_use]
+    pub fn get_auth_status(&self, provider: &str) -> AuthStatus {
+        if self.data.credential(provider).is_some() {
+            AuthStatus {
+                configured: true,
+                source: Some(AuthSource::Stored),
+                label: None,
+            }
+        } else {
+            AuthStatus::default()
+        }
+    }
+
+    /// The in-memory snapshot (usually empty in production).
+    #[must_use]
+    pub fn get_all(&self) -> AuthStorageData {
+        self.data.clone()
+    }
+
+    /// Insert into the in-memory snapshot only. Nothing is written to
+    /// disk: the deleted login flows that called this are removed
+    /// with the surfaces at the merge.
+    // By value for signature compatibility with the deleted store
+    // callers, which pass an owned credential.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set(&mut self, provider: &str, credential: AuthCredential) {
+        if valid_provider_id(provider) {
+            self.data.insert(provider, &credential);
+        }
+    }
+
+    /// Remove from the in-memory snapshot only (see [`Self::set`]).
+    pub fn remove(&mut self, provider: &str) {
+        self.data.remove(provider);
+    }
+
+    /// Alias of [`Self::remove`], kept for the not-yet-deleted
+    /// surfaces built against the file store.
+    pub fn logout(&mut self, provider: &str) {
+        self.remove(provider);
+    }
+
+    /// Resolve the snapshot credential for `provider`, if any. There
+    /// is no fallback, environment, runtime or stale arm anymore.
+    pub fn get_api_key(&mut self, provider_id: &str) -> Option<String> {
+        self.data
+            .credential(provider_id)
+            .map(|AuthCredential::ApiKey { key }| key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_ignores_a_legacy_auth_json_on_disk() {
+        // How it can fail: the shim reads the old store and resurrects
+        // a key that must now come from models.toml (or nothing).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{ "openai": { "type": "api_key", "key": "sk-legacy" } }"#,
+        )
+        .unwrap();
+        let mut auth = AuthStorage::create(dir.path());
+        assert_eq!(auth.get_api_key("openai"), None);
+        assert!(!auth.has_auth("openai"));
+        assert_eq!(auth.get_all().keys(), Vec::<String>::new());
+        assert_eq!(auth.get_auth_status("openai"), AuthStatus::default());
+    }
+
+    #[test]
+    fn in_memory_snapshot_resolves_and_writes_stay_instance_local() {
+        let mut data = AuthStorageData::default();
+        data.insert(
+            "openai",
+            &AuthCredential::ApiKey {
+                key: "sk-snap".to_string(),
+            },
+        );
+        let mut auth = AuthStorage::in_memory(&data);
+        assert_eq!(auth.get_api_key("openai").as_deref(), Some("sk-snap"));
+        assert!(auth.has_auth("openai"));
+        assert_eq!(
+            auth.get_auth_status("openai").source,
+            Some(AuthSource::Stored)
+        );
+        auth.set(
+            "custom",
+            AuthCredential::ApiKey {
+                key: "sk-new".to_string(),
+            },
+        );
+        let mut listed = auth.list();
+        listed.sort();
+        assert_eq!(listed, vec!["custom".to_string(), "openai".to_string()]);
+        auth.logout("openai");
+        assert_eq!(auth.get_api_key("openai"), None);
+        // A second instance over a legacy agent dir sees none of it:
+        // set/remove never persist.
+        let dir = tempfile::tempdir().unwrap();
+        let other = AuthStorage::create(dir.path());
+        assert_eq!(other.get_all().keys(), Vec::<String>::new());
+    }
+    #[test]
+    fn set_ignores_an_invalid_provider_id() {
+        // How it can fail: a surfaces caller passes unchecked input; a
+        // malformed id must not enter the snapshot.
+        let mut auth = AuthStorage::default();
+        auth.set(
+            "bad provider",
+            AuthCredential::ApiKey {
+                key: "sk".to_string(),
+            },
+        );
+        auth.set(
+            "",
+            AuthCredential::ApiKey {
+                key: "sk".to_string(),
+            },
+        );
+        assert_eq!(auth.list(), Vec::<String>::new());
+        auth.set(
+            "mcp:fixture-1_ok",
+            AuthCredential::ApiKey {
+                key: "sk".to_string(),
+            },
+        );
+        assert_eq!(auth.list(), vec!["mcp:fixture-1_ok".to_string()]);
+    }
+
 }

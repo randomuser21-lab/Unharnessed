@@ -1,6 +1,6 @@
-//! models.json: custom providers/models, provider and per-model overrides.
-//! Port of the config schema, `stripJsonComments`, `validateConfig`,
-//! `parseModels`, `applyModelOverride`, and `mergeCompat`.
+//! models.toml: custom providers/models, provider and per-model overrides.
+//! Port of the config schema, `validateConfig`, `parseModels`,
+//! `applyModelOverride`, and `mergeCompat`.
 
 use std::collections::BTreeMap;
 
@@ -9,93 +9,8 @@ use serde::{Deserialize, Serialize};
 use uh_types::ai::{Model, ModelCompat, ModelCost, ModelInput};
 use uh_types::JsNumber;
 
-/// Strip `//` line comments and trailing commas, leaving strings intact.
-#[must_use]
-pub fn strip_json_comments(input: &str) -> String {
-    // Pass 1: remove // comments. Pass 2: remove trailing commas before } or ].
-    let mut out = String::with_capacity(input.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let bytes: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
-            while i < bytes.len() && bytes[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    // Trailing commas: `,(\s*[}\]])` outside strings.
-    let mut cleaned = String::with_capacity(out.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let chars: Vec<char> = cleaned_with_positions(&out);
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_string {
-            cleaned.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            cleaned.push(c);
-            i += 1;
-            continue;
-        }
-        if c == ',' {
-            // Look ahead past whitespace: a closer means drop the comma.
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                i += 1;
-                continue;
-            }
-        }
-        cleaned.push(c);
-        i += 1;
-    }
-    cleaned
-}
-
-fn cleaned_with_positions(s: &str) -> Vec<char> {
-    s.chars().collect()
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "snake_case", default)]
 pub struct ModelCostConfig {
     pub input: Option<f64>,
     pub output: Option<f64>,
@@ -104,7 +19,7 @@ pub struct ModelCostConfig {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "snake_case", default)]
 pub struct ModelDefinition {
     pub id: String,
     pub name: Option<String>,
@@ -121,13 +36,13 @@ pub struct ModelDefinition {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "snake_case", default)]
 pub struct ModelOverride {
     pub headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "snake_case", default)]
 pub struct ProviderConfig {
     pub name: Option<String>,
     pub base_url: Option<String>,
@@ -191,7 +106,7 @@ fn redacted_model_overrides(
 }
 
 // Manual `Debug` impls: these config shapes carry `apiKey` and header
-// values (often `Authorization`) from models.json; the derived impls
+// values (often `Authorization`) from models.toml; the derived impls
 // would print them into logs and panics. Credential values are masked,
 // header names and non-sensitive values stay visible.
 impl std::fmt::Debug for ModelDefinition {
@@ -245,22 +160,56 @@ impl std::fmt::Debug for ModelsConfig {
     }
 }
 
-/// Result of loading models.json.
+/// Result of loading models.toml.
 #[derive(Debug, Default)]
 pub struct CustomModelsResult {
     pub models: Vec<Model>,
     pub error: Option<String>,
 }
 
-/// Parse the models.json document (comment/trailing-comma tolerant).
+/// Parse the models.toml document.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error string when the document is not valid
-/// JSON after comment and trailing-comma stripping.
+/// TOML or does not match the [`ModelsConfig`] schema.
 pub fn parse_models_config(content: &str) -> Result<ModelsConfig, String> {
-    let stripped = strip_json_comments(content);
-    serde_json::from_str(&stripped).map_err(|error| format!("Invalid models.json: {error}"))
+    toml::from_str(content).map_err(|error| format!("Invalid models.toml: {error}"))
+}
+
+/// The effective `models.toml` path for a caller-supplied models path.
+///
+/// Callers outside the models subsystem were migrated to pass
+/// `models.toml` directly; a legacy `models.json` path still resolves to
+/// its `.toml` sibling so those callers keep working until they are
+/// migrated, and a present `models.json` file is ignored with a
+/// one-time warning (there is no automatic migration: rename the file
+/// and convert its contents by hand).
+#[must_use]
+pub fn resolve_models_toml_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.extension().is_some_and(|ext| ext == "toml") {
+        return path.to_path_buf();
+    }
+    let toml_path = path.with_extension("toml");
+    if path.exists() {
+        static WARNED: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+        > = std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let first = warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf());
+        if first {
+            tracing::warn!(
+                event = "models_json_ignored",
+                path = %path.display(),
+                replacement = %toml_path.display(),
+                "models.json is ignored; providers now live in models.toml (no automatic migration)"
+            );
+        }
+    }
+    toml_path
 }
 
 /// Port of `validateConfig`: semantic checks beyond the schema.
@@ -269,7 +218,7 @@ pub fn parse_models_config(content: &str) -> Result<ModelsConfig, String> {
 ///
 /// Returns a human-readable error string when a custom provider lacks the
 /// required base URL, API key, or API kind, or defines a model with a
-/// missing id or a zero `contextWindow`/`maxTokens`.
+/// missing id or a zero `context_window`/`max_tokens`.
 pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
     for (provider_name, provider_config) in &config.providers {
         let models = provider_config.models.as_deref().unwrap_or_default();
@@ -290,12 +239,12 @@ pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
         } else {
             if provider_config.base_url.is_none() {
                 return Err(format!(
-                    "Provider {provider_name}: \"baseUrl\" is required when defining custom models."
+                    "Provider {provider_name}: \"base_url\" is required when defining custom models."
                 ));
             }
             if provider_config.api_key.is_none() {
                 return Err(format!(
-                    "Provider {provider_name}: \"apiKey\" is required when defining custom models."
+                    "Provider {provider_name}: \"api_key\" is required when defining custom models."
                 ));
             }
         }
@@ -313,7 +262,7 @@ pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
             if let Some(window) = model.context_window {
                 if window == 0 {
                     return Err(format!(
-                        "Provider {provider_name}, model {}: invalid contextWindow",
+                        "Provider {provider_name}, model {}: invalid context_window",
                         model.id
                     ));
                 }
@@ -321,7 +270,7 @@ pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
             if let Some(max_tokens) = model.max_tokens {
                 if max_tokens == 0 {
                     return Err(format!(
-                        "Provider {provider_name}, model {}: invalid maxTokens",
+                        "Provider {provider_name}, model {}: invalid max_tokens",
                         model.id
                     ));
                 }
@@ -385,7 +334,7 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     Some(ModelCompat { raw: merged })
 }
 
-/// Parse models.json into custom models.
+/// Parse models.toml into custom models.
 pub fn load_custom_models(content: &str) -> CustomModelsResult {
     let config = match parse_models_config(content) {
         Ok(config) => config,
@@ -402,7 +351,7 @@ pub fn load_custom_models(content: &str) -> CustomModelsResult {
 /// Build custom models from an already-parsed [`ModelsConfig`].
 /// Splitting the parse from the build lets a caller that also needs the
 /// raw config (provider request auth, per-model headers) parse
-/// models.json once instead of twice.
+/// models.toml once instead of twice.
 pub fn load_custom_models_from_config(config: &ModelsConfig) -> CustomModelsResult {
     if let Err(error) = validate_config(config) {
         return CustomModelsResult {
@@ -437,7 +386,7 @@ pub fn load_custom_models_from_config(config: &ModelsConfig) -> CustomModelsResu
                 provider: provider_name.clone(),
                 base_url,
                 reasoning: model_def.reasoning.unwrap_or(false),
-                // TS `thinkingLevelMap: modelDef.thinkingLevelMap`: the
+                // TS `thinkingLevelMap: modelDef.thinking_level_map`: the
                 // definition's map is the model's, parsed from the same
                 // wire names the override merge uses.
                 thinking_level_map: model_def.thinking_level_map.as_ref().and_then(|map| {
@@ -467,38 +416,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_comments_and_trailing_commas() {
-        let input = r#"{
-            // a comment
-            "providers": {
-                "ollama": { "baseUrl": "http://localhost", "apiKey": "x", }, // trailing
-            },
-        }"#;
-        let stripped = strip_json_comments(input);
-        let parsed: serde_json::Value = serde_json::from_str(&stripped).unwrap();
-        assert!(parsed["providers"]["ollama"]["baseUrl"].is_string());
+    fn parses_toml_comments() {
+        // TOML comments are native (# to end of line); a models.toml with
+        // comments parses unchanged.
+        let config = parse_models_config(
+            r#"
+            # a comment
+            [providers.ollama]
+            base_url = "http://localhost"
+            api_key = "x" # trailing
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.providers["ollama"].base_url.as_deref(),
+            Some("http://localhost")
+        );
+    }
+
+    #[test]
+    fn parses_a_toml_compat_table_into_the_opaque_json_map() {
+        // `compat` stays an opaque map read by camelCase keys downstream:
+        // a TOML table under it must land in the JSON value unchanged.
+        let config = parse_models_config(
+            r#"
+            [providers.custom]
+            base_url = "http://x"
+            api_key = "k"
+            [providers.custom.compat]
+            supportsDeveloperRole = false
+            maxTokensField = "max_tokens"
+            "#,
+        )
+        .unwrap();
+        let compat = config.providers["custom"]
+            .compat
+            .as_ref()
+            .expect("compat table parsed");
+        assert_eq!(compat["supportsDeveloperRole"], serde_json::json!(false));
+        assert_eq!(compat["maxTokensField"], serde_json::json!("max_tokens"));
     }
 
     #[test]
     fn validates_custom_provider_requirements() {
         let config = parse_models_config(
-            r#"{ "providers": { "custom": { "baseUrl": "http://x", "models": [ { "id": "m" } ] } } }"#,
+            r#"
+            [providers.custom]
+            base_url = "http://x"
+            [[providers.custom.models]]
+            id = "m"
+            "#,
         )
         .unwrap();
-        // A provider defining custom models without apiKey fails.
+        // A provider defining custom models without api_key fails.
         let error = validate_config(&config).unwrap_err();
-        assert!(error.contains("apiKey"));
+        assert!(error.contains("api_key"));
     }
 
     #[test]
     fn parses_custom_models_with_defaults() {
         let result = load_custom_models(
-            r#"{ "providers": { "ollama": {
-                "baseUrl": "http://localhost:11434",
-                "apiKey": "none",
-                "api": "openai-completions",
-                "models": [ { "id": "llama3", "name": "Llama 3" } ]
-            } } }"#,
+            r#"
+            [providers.ollama]
+            base_url = "http://localhost:11434"
+            api_key = "none"
+            api = "openai-completions"
+            [[providers.ollama.models]]
+            id = "llama3"
+            name = "Llama 3"
+            "#,
         );
         assert!(result.error.is_none());
         assert_eq!(result.models.len(), 1);
@@ -514,23 +500,25 @@ mod tests {
     #[test]
     fn parses_a_custom_model_definition_thinking_level_map() {
         let result = load_custom_models(
-            r#"{ "providers": { "battery": {
-                "baseUrl": "http://127.0.0.1:9",
-                "apiKey": "sk-local",
-                "api": "openai-completions",
-                "models": [ {
-                    "id": "chat-plus",
-                    "reasoning": false,
-                    "thinkingLevelMap": { "off": null, "xhigh": "xhigh" }
-                } ]
-            } } }"#,
+            r#"
+            [providers.battery]
+            base_url = "http://127.0.0.1:9"
+            api_key = "sk-local"
+            api = "openai-completions"
+            [[providers.battery.models]]
+            id = "chat-plus"
+            reasoning = false
+            [providers.battery.models.thinking_level_map]
+            xhigh = "xhigh"
+            "#,
         );
-        assert!(result.error.is_none());
+        // TOML has no null: a level mapped to None in JSON is simply
+        // absent here, which the thinking helpers treat identically.
+        assert!(result.error.is_none(), "error: {:?}", result.error);
         let map = result.models[0]
             .thinking_level_map
             .as_ref()
-            .expect("the definition's thinkingLevelMap is the model's");
-        assert_eq!(map.get(&uh_types::ai::ModelThinkingLevel::Off), Some(&None));
+            .expect("the definition's thinking_level_map is the model's");
         assert_eq!(
             map.get(&uh_types::ai::ModelThinkingLevel::Xhigh),
             Some(&Some("xhigh".to_string()))

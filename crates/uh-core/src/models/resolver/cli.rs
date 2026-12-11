@@ -46,7 +46,7 @@ fn resolve_cli_model_inner(
     let mut result = ResolveCliModelResult::default();
     if all_models.is_empty() {
         result.error = Some(
-            "No models available. Check your installation or add models to models.json."
+            "No models available. Check your installation or add models to models.toml."
                 .to_string(),
         );
         return result;
