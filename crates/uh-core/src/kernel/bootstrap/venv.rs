@@ -47,8 +47,6 @@ use skills::{
 };
 pub(crate) use skills::{normalize_python_skills, BootstrapPythonSkill};
 pub(crate) use uv::ensure_uv;
-#[cfg(test)]
-use uv::windows_executable_candidates;
 use version::{
     bootstrap_base_version_current, bootstrap_skill_key, bootstrap_version_current,
     read_bootstrap_version, read_bootstrap_version_raw, write_bootstrap_version,
@@ -83,8 +81,6 @@ async fn run_async(command: &str, args: &[String]) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut child = std::process::Command::new(&command);
         child.args(&args).stdin(Stdio::null());
-        // Hidden window on Windows (TS `spawnHidden`).
-        crate::platform::process::set_no_window(&mut child);
         let status = child
             .status()
             .with_context(|| format!("failed to spawn {command}"))?;

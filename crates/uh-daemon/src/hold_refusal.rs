@@ -69,10 +69,8 @@ fn holder_process(pid: Option<u32>) -> (HolderFlavor, Option<std::path::PathBuf>
 
 /// The classification core, factored for tests: `exe` is the holder's
 /// resolved process image, `own_exe` this process's own. The path checks
-/// match whole path COMPONENTS (platform separators, no raw substrings): an
-/// arbitrary parent directory named `target` claims nothing, and a Windows
-/// cargo build (`target\debug\unharnessed.exe`) classifies the same as a
-/// Unix one.
+/// match whole path COMPONENTS (no raw substrings): an arbitrary parent
+/// directory named `target` claims nothing.
 fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
     let Some(exe) = exe else {
         return HolderFlavor::AnotherProcess;
@@ -102,7 +100,7 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
     }
     if components
         .last()
-        .is_some_and(|name| name.strip_suffix(".exe").unwrap_or(name) == "unharnessed")
+        .is_some_and(|name| name == "unharnessed")
     {
         return HolderFlavor::ThisBuild;
     }
@@ -402,8 +400,8 @@ mod tests {
 
     /// The classification matrix: this build's own exe, an executable
     /// named `unharnessed` wherever it lives (also behind the procfs
-    /// " (deleted)" suffix and as a Windows `.exe`), a cargo dev build
-    /// under `/target/`, and the shapes that stay anonymous.
+    /// " (deleted)" suffix), a cargo dev build under `/target/`, and the
+    /// shapes that stay anonymous.
     #[test]
     fn the_holder_classification_matrix() {
         let own = Path::new("/Users/k/.cargo/bin/unharnessed");
@@ -419,10 +417,6 @@ mod tests {
                 Some(Path::new("/usr/local/bin/unharnessed (deleted)")),
                 Some(own)
             ),
-            HolderFlavor::ThisBuild
-        );
-        assert_eq!(
-            classify_from(Some(Path::new("/opt/uh/unharnessed.exe")), Some(own)),
             HolderFlavor::ThisBuild
         );
         // A cargo dev build: the /target/ shape names this product.

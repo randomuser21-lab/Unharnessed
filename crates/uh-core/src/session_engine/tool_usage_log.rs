@@ -191,8 +191,8 @@ fn rotate_if_needed(path: &std::path::Path) {
     if size <= MAX_BYTES {
         return;
     }
-    // The rename fails when the destination exists on Windows, so drop the
-    // previous `.1` first (only one generation is kept).
+    // Drop the previous `.1` first: any leftover generation is replaced
+    // rather than kept (only one generation is kept).
     let rotated = path.with_extension("jsonl.1");
     let _ = std::fs::remove_file(&rotated);
     let _ = std::fs::rename(path, &rotated);

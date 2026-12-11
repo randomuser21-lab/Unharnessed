@@ -94,17 +94,13 @@ pub fn kernel_provisioner(
         "UNHARNESSED_CODING_AGENT_DIR".to_string(),
         agent_dir.to_string_lossy().to_string(),
     );
-    let shells = crate::platform::KernelShells::resolve();
-    if let Some(powershell) = shells.powershell {
-        env.insert("UNHARNESSED_POWERSHELL".to_string(), powershell);
-    }
     Arc::new(KernelProvisioner::new(
         cwd,
         IpythonKernelProvisionerOptions {
             python: None,
             env,
             command_prefix: None,
-            shell_path: shells.git_bash.map(std::path::PathBuf::from),
+            shell_path: None,
             session_id: Some(session_id),
             host_handlers: handlers,
             python_skills,

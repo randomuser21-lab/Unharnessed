@@ -52,31 +52,3 @@ async fn custom_override_never_touches_the_disk_memo() {
         "the override path created no memo file: {found:?}"
     );
 }
-
-/// The Windows venv layout (`<venv>/Lib/site-packages/rlm`, no
-/// python-version layer) is a fingerprint input: mutations under it
-/// change the memo key, and removal drops to the missing marker.
-#[test]
-fn windows_layout_venv_rlm_is_witnessed() {
-    let dir = tempfile::tempdir().unwrap();
-    let venv = dir.path().join("venv");
-    let rlm = venv.join("lib/site-packages/rlm");
-    std::fs::create_dir_all(&rlm).unwrap();
-    std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
-
-    assert_eq!(installed_rlm_dir(&venv), Some(rlm.clone()));
-    let python = dir.path().join("python");
-    let id_before = installed_runtime_identity(&python, &venv);
-    std::fs::write(rlm.join("__init__.py"), "x = 2\n").unwrap();
-    let id_after_mutation = installed_runtime_identity(&python, &venv);
-    assert_ne!(
-        id_before, id_after_mutation,
-        "a mutation under the Windows layout changes the fingerprint"
-    );
-    std::fs::remove_dir_all(&rlm).unwrap();
-    let id_after_removal = installed_runtime_identity(&python, &venv);
-    assert_ne!(
-        id_after_removal, id_before,
-        "the out-of-band uninstall changes the fingerprint"
-    );
-}

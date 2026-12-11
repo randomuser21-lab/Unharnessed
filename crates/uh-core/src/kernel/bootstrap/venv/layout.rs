@@ -9,9 +9,8 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
     if path == "~" {
         return home_dir();
     }
-    // A Windows user writes `~\venvs\k`, a Unix user `~/venvs/k`. Accept
-    // both separators so neither becomes a literal relative dir named `~`.
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+    // `~/venvs/k` expands; a bare `~` above. Anything else is a path.
+    if let Some(rest) = path.strip_prefix("~/") {
         return home_dir().join(rest);
     }
     PathBuf::from(path)
@@ -112,9 +111,5 @@ pub(crate) fn resolve_writable_kernel_venv_dir() -> anyhow::Result<PathBuf> {
 /// Path of the venv's python interpreter.
 #[must_use]
 pub fn kernel_venv_python(venv: &Path) -> PathBuf {
-    if cfg!(windows) {
-        venv.join("Scripts").join("python.exe")
-    } else {
-        venv.join("bin").join("python")
-    }
+    venv.join("bin").join("python")
 }

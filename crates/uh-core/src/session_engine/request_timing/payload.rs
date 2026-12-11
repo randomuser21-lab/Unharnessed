@@ -22,16 +22,12 @@
 //! # The confidentiality boundary
 //!
 //! The captured bodies are complete request transcripts, so the capture
-//! refuses rather than leak: on Unix the ring's directory and files are
+//! refuses rather than leak: the ring's directory and files are
 //! owner-only through the platform wall (re-applied on every write, even
 //! onto a pre-existing permissive directory), and every path component
 //! from the agent dir down must be a real directory — a symlinked
 //! component would redirect the private-mode writes, so the capture
-//! disables itself instead of following it. On Windows the platform
-//! wall's restriction helpers are inherited-ACL no-ops: rather than
-//! write complete bodies through a possibly permissive inherited ACL,
-//! the capture is disabled there (a documented limitation until the
-//! platform wall gains a restrictive DACL).
+//! disables itself instead of following it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -126,44 +122,28 @@ static CAPTURE_WRITER: OnceLock<Option<CaptureWriter>> = OnceLock::new();
 fn capture_writer() -> Option<&'static CaptureWriter> {
     CAPTURE_WRITER
         .get_or_init(|| {
-            // The confidentiality boundary is only enforceable where the
-            // platform wall can enforce owner-only modes: the wall's
-            // Windows arms are inherited-ACL no-ops, so rather than write
-            // complete request bodies through a possibly permissive
-            // inherited ACL, the capture stays disabled there (see the
-            // module doc).
-            #[cfg(not(unix))]
-            {
-                tracing::debug!(
-                    "payload capture disabled: owner-only modes are not enforceable on this platform"
-                );
-                return None;
-            }
-            #[cfg(unix)]
-            {
-                let (sender, receiver) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY.max(1));
-                let queued = Arc::new(AtomicUsize::new(0));
-                let retained = Arc::new(AtomicU64::new(0));
-                let writer_queued = Arc::clone(&queued);
-                let writer_retained = Arc::clone(&retained);
-                std::thread::Builder::new()
-                    .name("request-payload-capture".to_string())
-                    .spawn(move || {
-                        let writer_queued = writer_queued;
-                        let writer_retained = writer_retained;
-                        let receiver = receiver;
-                        drain_writer(&writer_queued, &writer_retained, &receiver);
-                    })
-                    .map(|_| CaptureWriter {
-                        sender,
-                        queued,
-                        retained,
-                    })
-                    .map_err(|error| {
-                        tracing::debug!(%error, "payload capture writer thread failed to spawn");
-                    })
-                    .ok()
-            }
+            let (sender, receiver) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY.max(1));
+            let queued = Arc::new(AtomicUsize::new(0));
+            let retained = Arc::new(AtomicU64::new(0));
+            let writer_queued = Arc::clone(&queued);
+            let writer_retained = Arc::clone(&retained);
+            std::thread::Builder::new()
+                .name("request-payload-capture".to_string())
+                .spawn(move || {
+                    let writer_queued = writer_queued;
+                    let writer_retained = writer_retained;
+                    let receiver = receiver;
+                    drain_writer(&writer_queued, &writer_retained, &receiver);
+                })
+                .map(|_| CaptureWriter {
+                    sender,
+                    queued,
+                    retained,
+                })
+                .map_err(|error| {
+                    tracing::debug!(%error, "payload capture writer thread failed to spawn");
+                })
+                .ok()
         })
         .as_ref()
 }
@@ -400,7 +380,7 @@ fn write_capture(root: &Path, dir: &Path, keep: usize, job: &CaptureJob) -> std:
             file.flush()?;
         }
         perms::restrict_file(&temp)?;
-        crate::platform::rename_onto(&temp, &target)
+        std::fs::rename(&temp, &target)
     })();
     if write.is_err() {
         // The ring ages crash-leftover temps; a failed write cleans up
