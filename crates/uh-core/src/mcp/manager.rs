@@ -12,7 +12,6 @@ use serde_json::Value;
 use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
-use super::login::McpOAuth;
 use super::{
     catalog_views, connection_store, manager_catalog, probe, remote_source, service_catalog,
 };
@@ -141,7 +140,7 @@ impl McpManager {
         let (servers_cwd, servers_agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
         let (catalog_cwd, catalog_agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
         Self::new(McpManagerOptions {
-            auth_storage: AuthStorage::create_with_oauth(agent_dir, Arc::new(McpOAuth::new())),
+            auth_storage: AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || {
                 let settings =
                     crate::settings::SettingsManager::create(&servers_cwd, &servers_agent_dir);
@@ -283,10 +282,7 @@ impl McpManager {
         agent_dir: &std::path::Path,
     ) -> (Vec<String>, McpManager) {
         let manager = McpManager::new(McpManagerOptions {
-            auth_storage: crate::auth::AuthStorage::create_with_oauth(
-                agent_dir,
-                std::sync::Arc::new(McpOAuth::new()),
-            ),
+            auth_storage: crate::auth::AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || Some(user_servers.clone())),
             begin_login: None,
             agent_dir: Some(agent_dir.to_path_buf()),

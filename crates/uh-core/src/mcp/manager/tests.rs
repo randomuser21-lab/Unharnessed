@@ -9,10 +9,7 @@ use crate::mcp::config::{AcpMcpServerConfig, McpServerConfig};
 use super::{is_generic_server_name, McpManager, McpManagerOptions};
 
 fn test_auth_storage() -> AuthStorage {
-    AuthStorage::in_memory(
-        &crate::auth::types::AuthStorageData::default(),
-        std::sync::Arc::new(crate::auth::manager::NoOAuth),
-    )
+    AuthStorage::in_memory(&crate::auth::types::AuthStorageData::default())
 }
 
 fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpManager {
