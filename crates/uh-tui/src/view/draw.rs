@@ -109,17 +109,10 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         hits.retain(|hit| hit.y < covered);
         spots.extend(picks);
     }
-    // The plan the kernel mirrors on disk: read once for the panel that
-    // toggles it over the conversation and for its section in the kernel
-    // panel on the right, where a plan the agent made stands unprompted.
-    let plan = if ui.todo || panel > RAIL {
-        crate::todo::read(chat.saved.as_ref()).unwrap_or_default()
-    } else {
-        uh_core::todos::TodoState::default()
-    };
     // The read-only plan panel, over the conversation's last rows.
     if ui.todo {
-        if let Some(covered) = crate::todo::draw(canvas, &plan, area) {
+        let state = crate::todo::read(chat.saved.as_ref()).unwrap_or_default();
+        if let Some(covered) = crate::todo::draw(canvas, &state, area) {
             hits.retain(|hit| hit.y < covered);
         }
     }
@@ -144,7 +137,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
     if panel == RAIL {
         spots.extend(rail(canvas, &chat.kernel, ui, area, now));
     } else if panel > 0 {
-        let (rows, marks, most) = self::panel(canvas, &chat.kernel, &plan, ui, area, now);
+        let (rows, marks, most) = self::panel(canvas, &chat.kernel, ui, area, now);
         hits.extend(rows);
         spots.extend(marks);
         scrolls = Some((area.0, most));
@@ -1310,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_panel_shows_the_plan_without_anything_toggled() {
+    fn the_kernel_panel_does_not_show_the_plan_without_anything_toggled() {
         let (root, chat) = saved_with_plan("panel");
         let ui = Ui {
             live: true,
@@ -1320,10 +1313,9 @@ mod tests {
         let mut kept = Kept::default();
         draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
         let shown = canvas.text(0, 0, 139, 39);
-        assert!(shown.contains("Plan"), "{shown}");
-        assert!(shown.contains("[ ] (1) first step"), "{shown}");
-        assert!(shown.contains("[~] (2) second step"), "{shown}");
-        assert!(shown.contains("[x] (3) third step"), "{shown}");
+        assert!(!shown.contains("[ ] (1) first step"), "{shown}");
+        assert!(!shown.contains("[~] (2) second step"), "{shown}");
+        assert!(!shown.contains("[x] (3) third step"), "{shown}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

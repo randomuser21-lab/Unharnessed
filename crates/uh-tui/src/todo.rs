@@ -1,9 +1,7 @@
 //! The plan as a read-only panel over the conversation: the current thread
 //! plan (`crates/uh-core/src/todos`) grouped by phase, each step with its
 //! status. Toggled by Ctrl+Y or the `/todo` command; it only reads the
-//! on-disk `plan.md` mirror, so it never changes the model's state. The
-//! same steps also stand in the kernel's panel on the right (`panel_lines`),
-//! so a plan the agent made shows without anything being toggled.
+//! on-disk `plan.md` mirror, so it never changes the model's state.
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +9,7 @@ use uh_core::todos::{parse_plan_md, TodoItem, TodoState, TodoStatus, PLAN_FILE_N
 
 use crate::canvas::Canvas;
 use crate::line::{cells, Line};
-use crate::text::{fit, glyphs, wrap, Glyph, Ink};
+use crate::text::{fit, glyphs, Glyph, Ink};
 use crate::theme::{INK, RAISED_2};
 
 /// The widest the panel runs, and the narrowest.
@@ -92,44 +90,6 @@ fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
         }
     }
     rows
-}
-
-/// The plan as rows of the kernel panel on the right: a heading per phase
-/// in ascending order, then its steps in their kept order, each marked
-/// `[ ]`, `[~]` or `[x]` as it stands, wrapped to the panel's inner width
-/// so no step text is lost there. Empty when the plan is empty: the panel
-/// then has no section for it.
-pub(crate) fn panel_lines(state: &TodoState, inner: usize) -> Vec<Line> {
-    if state.items.is_empty() || inner == 0 {
-        return Vec::new();
-    }
-    let phase = |item: &TodoItem| item.phase.unwrap_or(1);
-    let mut phases: Vec<u32> = state.items.iter().map(phase).collect();
-    phases.sort_unstable();
-    phases.dedup();
-    let mut lines = Vec::new();
-    for number in phases {
-        lines.push(Line::of(glyphs(
-            &format!("Phase {number}"),
-            Ink::accent(),
-            0,
-        )));
-        for item in state.items.iter().filter(|item| phase(item) == number) {
-            let (mark, ink) = match item.status {
-                TodoStatus::Pending => ("[ ]", Ink::muted()),
-                TodoStatus::InProgress => ("[~]", Ink::accent()),
-                TodoStatus::Done => ("[x]", Ink::faint()),
-            };
-            let mut row = glyphs(&format!("{mark} "), ink, 0);
-            row.extend(glyphs(
-                &format!("({}) {}", item.id, item.text),
-                Ink::text(),
-                0,
-            ));
-            lines.extend(wrap(row, inner).into_iter().map(Line::of));
-        }
-    }
-    lines
 }
 
 /// Draws the plan over the last rows of the column `area` gives (its left,
@@ -228,46 +188,6 @@ mod tests {
         let rows = rows(&TodoState::default(), 40);
         let shown: Vec<String> = rows.iter().map(|row| glyphs_text(&row.glyphs)).collect();
         assert_eq!(shown, ["No plan yet."]);
-    }
-
-    #[test]
-    fn panel_lines_group_phases_and_wrap_long_steps() {
-        assert!(panel_lines(&TodoState::default(), 24).is_empty());
-        let words: Vec<String> = (0..20).map(|n| format!("w{n:02}")).collect();
-        let long = words.join(" ");
-        let state = TodoState {
-            items: vec![
-                item(1, &long, TodoStatus::Pending, None),
-                item(2, "second step", TodoStatus::InProgress, None),
-                item(3, "third step", TodoStatus::Done, Some(2)),
-            ],
-            next_id: 4,
-        };
-        let lines = panel_lines(&state, 24);
-        assert!(lines
-            .iter()
-            .all(|line| { crate::text::width(&line.glyphs) <= 24 }));
-        let joined: String = lines
-            .iter()
-            .map(|line| glyphs_text(&line.glyphs))
-            .collect::<Vec<String>>()
-            .join(" ");
-        let flat: Vec<&str> = joined.split_whitespace().collect();
-        for word in &words {
-            assert!(
-                flat.contains(&word.as_str()),
-                "lost word {word} in {joined:?}"
-            );
-        }
-        assert!(flat.contains(&"Phase"), "{joined:?}");
-        assert!(joined.contains("[ ] (1)"), "{joined:?}");
-        assert!(joined.contains("[~] (2) second step"), "{joined:?}");
-        assert!(joined.contains("[x] (3) third step"), "{joined:?}");
-        // Phases stand in ascending order, phase 1 first.
-        assert!(
-            joined.find("Phase 1").unwrap() < joined.find("Phase 2").unwrap(),
-            "{joined:?}"
-        );
     }
 
     /// A saved session laid out as `<root>/sessions/<id>.jsonl` with its
