@@ -50,7 +50,10 @@ for line in sys.stdin:
         time.sleep(30)
         break
     if req.get("code") == "big-frame":
-        sys.stdout.write(" " * (31 * 1024 * 1024) + "\n")
+        # 15 MiB: 1 MiB below MAX_PROTOCOL_LINE_BYTES (16 MiB,
+        # kernel/manager/mod.rs) - the largest legal blank frame must still
+        # stream through the bounded reader in linear time.
+        sys.stdout.write(" " * (15 * 1024 * 1024) + "\n")
         sys.stdout.write(json.dumps({"event": "stdout", "id": req.get("id"), "text": "big"}) + "\n")
     sys.stdout.write(json.dumps({"event": "done", "id": req.get("id"), "status": "ok"}) + "\n")
     sys.stdout.flush()
@@ -136,9 +139,10 @@ async fn normal_protocol_lines_still_stream_through_the_bounded_reader() {
 
 #[tokio::test]
 async fn multi_mib_blank_protocol_line_is_read_in_linear_time() {
-    // A 31 MiB blank line arrives in pipe reads of at most 64 KiB; rescanning
-    // the buffered prefix per read would scan >= 8 GB. Blank lines skip
-    // parse_event, so the fixed path pays only the one-pass scan.
+    // A 15 MiB blank line (1 MiB below the 16 MiB protocol line cap)
+    // arrives in pipe reads of at most 64 KiB; rescanning the buffered
+    // prefix per read would scan >= 4 GB. Blank lines skip parse_event, so
+    // the fixed path pays only the one-pass scan.
     let manager = manager(fake_runtime_path());
     manager
         .start(KernelStartOptions::default())
@@ -156,7 +160,7 @@ async fn multi_mib_blank_protocol_line_is_read_in_linear_time() {
     );
     assert!(
         elapsed < Duration::from_secs(3),
-        "31 MiB blank line took {elapsed:?}"
+        "15 MiB blank line took {elapsed:?}"
     );
     assert!(manager
         .shutdown(KernelShutdownOptions::default())
