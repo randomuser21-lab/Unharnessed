@@ -239,7 +239,7 @@ impl TodoDriver {
         // a best-effort mirror for humans and cross-session resume. A failed
         // artifact write must not roll back an already-committed list.
         if let Err(error) = write_plan_md(session, &self.state) {
-            tracing::warn!(
+            tracing::error!(
                 event = "plan_md_write_failed",
                 session_id = %session.get_session_id(),
                 error = %error,
