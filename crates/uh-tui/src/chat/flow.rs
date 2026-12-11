@@ -1,5 +1,5 @@
 use super::{
-    clean, history, image, message, providers, why, without_links, Asked, Chat, Kind, Message,
+    clean, history, image, message, why, without_links, Asked, Chat, Kind, Message,
     Tone, Turn, TurnState, Value, KILL, LONG_AGO, QUIET, REWIND, STEER, UNNAMED,
 };
 
@@ -129,15 +129,7 @@ impl Chat {
         if self.settings.sent(id, method, params) {
             return;
         }
-        self.providers.sent(id, method, params);
-        // A sign-in to an MCP server (`mcp:<id>`) goes by the server's name.
-        let sign_in = (self.providers.sign_in.as_mut()).filter(|_| method == providers::LOGIN);
-        if let Some(sign_in) = sign_in {
-            if let Some(id) = sign_in.provider.strip_prefix("mcp:") {
-                let server = self.settings.server(id);
-                sign_in.name = server.map_or_else(|| clean(id), |server| server.label.clone());
-            }
-        }
+        self.providers.sent(id, method);
     }
 
     /// The answer to `session/new` or `session/load`: the session, the
@@ -214,7 +206,6 @@ impl Chat {
                 // It lands now, also in a conversation coming back.
                 self.lines(now, vec![Kind::Kernel { restored }]);
             }
-            Some(providers::LOGIN_UPDATE) => self.providers.update(params),
             Some(_) => {}
             None => self.answered(now, frame),
         }

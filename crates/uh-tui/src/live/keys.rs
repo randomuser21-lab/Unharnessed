@@ -10,9 +10,6 @@ impl Session {
     /// on an empty box and Ctrl+Q always. While a menu of the files or of
     /// the commands is open, the arrows, Enter, Tab and Esc are its own.
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
-        if self.desk.ui.connect.is_some() {
-            return self.page_key(key);
-        }
         if self.desk.ui.history.is_some() {
             return self.history_key(key);
         }

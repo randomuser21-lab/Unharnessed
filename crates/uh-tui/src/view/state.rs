@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::connect::{Connect, Spot};
+use crate::connect::Spot;
 use crate::draft::Draft;
 use crate::fold::{Fold, Folds};
 use crate::history::History;
@@ -138,8 +138,6 @@ pub(crate) struct Ui {
     pub top: Option<usize>,
     /// The fold under the pointer.
     pub hover: Option<Fold>,
-    /// The providers' screen, while it takes the conversation's place.
-    pub connect: Option<Connect>,
     /// The saved conversations' screen, while it does.
     pub history: Option<History>,
     /// The menu open over the message box: the models, or the reasoning effort.
@@ -186,7 +184,6 @@ impl Default for Ui {
             panel_top: 0,
             top: None,
             hover: None,
-            connect: None,
             history: None,
             pick: None,
             todo: false,

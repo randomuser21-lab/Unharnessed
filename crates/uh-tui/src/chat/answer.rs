@@ -20,11 +20,6 @@ impl Chat {
                 Some(true) => {}
                 None => {
                     self.providers.answered(id, frame);
-                    // Signed in to an MCP server: its list shows it, a restart applies it.
-                    let signed = self.providers.signed.take();
-                    if signed.is_some_and(|provider| provider.starts_with("mcp:")) {
-                        self.settings.signed_in();
-                    }
                 }
             }
             return;
@@ -253,15 +248,6 @@ impl Chat {
         let mut all = std::mem::take(&mut self.back);
         all.extend(self.steering.drain(..).map(|(_, text)| text));
         all
-    }
-
-    /// No provider is connected, and the model the session opened on is
-    /// one of theirs: nothing can answer until one is.
-    #[must_use]
-    pub(crate) fn unconnected(&self) -> bool {
-        let listed =
-            |maker: &String| (self.providers.list.iter().flatten()).any(|row| row.key.id == *maker);
-        self.providers.none_connected() && self.maker.as_ref().is_none_or(listed)
     }
 
     /// The agent's process ended, `how` (and what it last wrote, `said`):

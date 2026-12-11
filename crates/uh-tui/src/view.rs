@@ -8,9 +8,8 @@
 //! (`pick`). The message box shows the images the message carries, and
 //! says when it holds an earlier message being changed; a message of the
 //! conversation shows its images by their names, and a click on it brings
-//! it back to be changed. The saved conversations (`history`) and the
-//! providers (`connect`) take the conversation's place while they are
-//! open. Everything drawn is a
+//! it back to be changed. The saved conversations (`history`) take
+//! the conversation's place while they are open. Everything drawn is a
 //! function of the conversation, what the user set on the screen, and the
 //! clocks.
 
