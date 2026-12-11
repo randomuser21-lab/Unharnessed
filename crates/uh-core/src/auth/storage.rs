@@ -1,10 +1,10 @@
 //! Auth storage backends: locked JSON file (0o600, atomic writes) and
 //! in-memory (tests, embedded hosts). Port of the auth-storage backends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 
@@ -175,6 +175,51 @@ fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// How many per-document process locks the registry retains before the
+/// least recently used path is evicted: a long-lived process walking
+/// many agent dirs must not grow the registry without bound.
+const PROCESS_LOCKS_LIMIT: usize = 32;
+
+/// The per-path process locks, in least-recently-used order (front is
+/// oldest): `Weak` handles, so an entry whose holders have all dropped
+/// their `Arc` is dead weight a later lookup prunes instead of a mutex
+/// kept for the life of the process.
+#[derive(Default)]
+struct ProcessLocks {
+    order: VecDeque<PathBuf>,
+    map: HashMap<PathBuf, Weak<Mutex<()>>>,
+}
+
+impl ProcessLocks {
+    fn get_or_insert(&mut self, path: &Path) -> Arc<Mutex<()>> {
+        // Prune entries no caller holds any more, from both halves.
+        self.map.retain(|_, lock| lock.upgrade().is_some());
+        self.order.retain(|seen| self.map.contains_key(seen));
+        if let Some(lock) = self.map.get(path).and_then(Weak::upgrade) {
+            self.touch(path);
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        self.map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+        self.order.push_back(path.to_path_buf());
+        while self.map.len() > PROCESS_LOCKS_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        lock
+    }
+
+    /// Mark `path` the newest, dropping the place it had.
+    fn touch(&mut self, path: &Path) {
+        if let Some(at) = self.order.iter().position(|seen| seen == path) {
+            self.order.remove(at);
+        }
+        self.order.push_back(path.to_path_buf());
+    }
+}
+
 /// Same-process serialization for one auth document.
 ///
 /// The TS product runs its synchronous auth lock on a single thread, so two
@@ -187,9 +232,13 @@ fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
 /// the microseconds the small read/modify/write holds; the file protocol
 /// and its retry semantics are untouched, so a foreign holder (another
 /// process) still surfaces `WouldBlock` and still takes the 10x20ms
-/// retry. Each path's mutex is created once and held in an
-/// `Arc<Mutex<()>>` in the registry for the life of the process
-/// (a handful of documents per process, a `Mutex<()>` each).
+/// retry. The registry is bounded ([`PROCESS_LOCKS_LIMIT`] entries,
+/// least-recently-used eviction, the session window cache's pattern):
+/// it holds only a `Weak` per path, entries whose last holder dropped
+/// are pruned on the next lookup, and evicting a still-held entry only
+/// loses this same-process pre-serialization for that path (the next
+/// caller mints a fresh mutex) - the file protocol above remains the
+/// correctness mechanism.
 ///
 /// The mutex is a leaf: the locked section performs only the document's
 /// own filesystem operations and the caller's `update` callback, and no
@@ -197,14 +246,12 @@ fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
 /// file protocol is the correctness mechanism, so a poisoned mutex is
 /// recovered instead of propagated.
 fn process_lock(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut registry = registry.lock().expect("auth process-lock registry");
-    Arc::clone(
-        registry
-            .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    static LOCKS: OnceLock<Mutex<ProcessLocks>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(ProcessLocks::default()));
+    locks
+        .lock()
+        .expect("auth process-lock registry")
+        .get_or_insert(path)
 }
 
 /// The stat identity a cached read is validated against: device, inode,
@@ -261,15 +308,55 @@ struct CachedRead {
 }
 
 /// Validated content per auth document, process-wide: the read-through
-/// cache for [`FileAuthStorageBackend::read`]. Entries live for the process
-/// (a handful of small documents per process, mirroring the process-lock
-/// registry's lifetime policy); a stat identity that no longer matches
-/// simply misses and re-reads, so entries never outlive their file.
-static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRead>>> = OnceLock::new();
+/// cache for [`FileAuthStorageBackend::read`], bounded to
+/// [`READ_CACHE_LIMIT`] entries with least-recently-used eviction (the
+/// same pattern as the process-lock registry above). A stat identity
+/// that no longer matches simply misses and re-reads, so an evicted
+/// entry costs one locked read, never correctness.
+static READ_CACHE: OnceLock<Mutex<ReadCache>> = OnceLock::new();
+
+/// How many validated documents the read-through cache retains.
+const READ_CACHE_LIMIT: usize = 16;
+
+/// The validated documents held in memory, in least-recently-used
+/// order: the front is the oldest, the back the newest.
+#[derive(Default)]
+struct ReadCache {
+    order: VecDeque<PathBuf>,
+    map: HashMap<PathBuf, CachedRead>,
+}
+
+impl ReadCache {
+    fn get(&mut self, path: &Path) -> Option<&CachedRead> {
+        if self.map.contains_key(path) {
+            self.touch(path);
+        }
+        self.map.get(path)
+    }
+
+    fn insert(&mut self, path: &Path, entry: CachedRead) {
+        self.map.insert(path.to_path_buf(), entry);
+        self.touch(path);
+        while self.map.len() > READ_CACHE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    /// Mark `path` the newest, dropping the place it had.
+    fn touch(&mut self, path: &Path) {
+        if let Some(at) = self.order.iter().position(|seen| seen == path) {
+            self.order.remove(at);
+        }
+        self.order.push_back(path.to_path_buf());
+    }
+}
 
 /// The process-wide read-through cache, created on first use.
-fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
-    READ_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn read_cache() -> &'static Mutex<ReadCache> {
+    READ_CACHE.get_or_init(|| Mutex::new(ReadCache::default()))
 }
 
 impl AuthStorageBackend for FileAuthStorageBackend {
@@ -290,7 +377,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
             .ok()
             .and_then(|metadata| stat_identity(&metadata));
         if let Some(identity) = now_identity {
-            let cache = read_cache()
+            let mut cache = read_cache()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get(&self.auth_path) {
@@ -316,7 +403,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
-                    self.auth_path.clone(),
+                    &self.auth_path,
                     CachedRead {
                         identity,
                         content: content.to_string(),
