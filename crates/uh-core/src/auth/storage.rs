@@ -118,9 +118,20 @@ impl FileAuthStorageBackend {
 
     /// TS `acquireLockSyncWithRetry`: 10 attempts, 20ms apart, retrying only
     /// contention (ELOCKED); other errors fail fast.
+    ///
+    /// The retry sleep is deliberately synchronous (TS parity, accepted):
+    /// the TS product's acquire is sync on its single thread, and an async
+    /// acquisition here would need an async trait threaded through every
+    /// sync caller for a worst case of 9 x 20ms. Same-process contention
+    /// never reaches this retry - [`process_lock`] serializes it first -
+    /// so the sleep only ever fires against another process's holder, and
+    /// [`crate::platform::retry_sleep`] hands the runtime worker back on a
+    /// multi-thread runtime instead of parking it. No sleep follows the
+    /// final attempt: it would hold the process lock for a retry that
+    /// never comes.
     fn acquire_lock(&self) -> Result<LockGuard> {
         let mut last_error: Option<std::io::Error> = None;
-        for _ in 1..=10 {
+        for attempt in 1..=10 {
             match LockGuard::acquire(&self.auth_path, STALE_AFTER) {
                 Ok(guard) => return Ok(guard),
                 // Only lock contention retries; open failures fail fast.
@@ -131,7 +142,9 @@ impl FileAuthStorageBackend {
                 }
                 Err(error) => return Err(error.into()),
             }
-            crate::platform::retry_sleep(std::time::Duration::from_millis(20));
+            if attempt < 10 {
+                crate::platform::retry_sleep(std::time::Duration::from_millis(20));
+            }
         }
         Err(anyhow::anyhow!(
             "Failed to acquire auth storage lock: {}",
