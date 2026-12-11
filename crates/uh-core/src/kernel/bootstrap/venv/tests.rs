@@ -1,8 +1,7 @@
-//! The venv module's unit battery (moved with its concern): the Windows
-//! executable candidates, the skill-manifest parsing, the version-file round
-//! trip, the two-layer probe memo oracles, the live-probe closure, and the
-//! skill-sync batching. The shared fixtures live here; each concern has its
-//! own submodule.
+//! The venv module's unit battery (moved with its concern): the skill-manifest
+//! parsing, the version-file round trip, the two-layer probe memo oracles,
+//! the live-probe closure, and the skill-sync batching. The shared fixtures
+//! live here; each concern has its own submodule.
 
 use super::*;
 
@@ -66,7 +65,6 @@ fn uv_invocations(dir: &Path) -> Vec<String> {
 }
 
 mod basics;
-mod candidates;
 mod env_and_layout;
 mod live;
 mod probe_memo;

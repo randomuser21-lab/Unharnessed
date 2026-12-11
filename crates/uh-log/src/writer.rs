@@ -109,8 +109,7 @@ impl Writer {
             let from = self.archive(index - 1);
             let to = self.archive(index);
             if index == self.keep {
-                // The oldest slot is dropped, not renamed onto: the rename
-                // fails on Windows when the destination exists.
+                // The oldest slot is dropped, not renamed onto.
                 let _ = std::fs::remove_file(&to);
             }
             if from.exists() && std::fs::rename(&from, &to).is_err() {

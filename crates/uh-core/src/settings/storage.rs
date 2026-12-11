@@ -232,10 +232,8 @@ struct FileIdentity {
     len: u64,
 }
 
-// The fallible non-Unix twin pins the Option shape across
-// platforms - unwrapping only this arm would split the contract.
+// The fallible Option shape is unwrapped by the one caller; keep it.
 #[allow(clippy::unnecessary_wraps)]
-#[cfg(unix)]
 fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     Some(FileIdentity {
@@ -245,24 +243,6 @@ fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
         mtime_nsec: metadata.mtime_nsec(),
         len: metadata.len(),
     })
-}
-
-#[cfg(windows)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
-    let modified = metadata.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(FileIdentity {
-        dev: 0,
-        ino: 0,
-        mtime_sec: since.as_secs() as i64,
-        mtime_nsec: since.subsec_nanos() as i64,
-        len: metadata.len(),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
-    None
 }
 
 /// One validated document read held in the process-wide read-through cache.
@@ -402,8 +382,7 @@ pub(crate) fn opt_in_fsync_calls() -> usize {
     OPT_IN_FSYNC.with(std::cell::Cell::get)
 }
 
-/// Atomic write: temp file + rename, private mode like `writeFileAtomicSync`
-/// (its win32-only destination-busy retry rides along in `rename_onto`).
+/// Atomic write: temp file + rename, private mode like `writeFileAtomicSync`.
 ///
 /// The TS default durability: NO fsync. `writeFileAtomicSync`'s `fsync` is
 /// opt-in (atomic-file.ts: `if (options.fsync) fsyncSync(descriptor)`) and
@@ -483,8 +462,6 @@ mod tests {
         let path = dir.path().join("agent").join("settings.json");
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("openai"));
-        // Owner-only mode is a Unix guarantee; Windows inherits ACLs.
-        #[cfg(unix)]
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
     }
 
@@ -498,7 +475,6 @@ mod tests {
         atomic_write(&path, "default bytes\n").unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "default bytes\n");
-        #[cfg(unix)]
         assert_eq!(crate::platform::perms::file_mode(&path), Some(0o600));
         // The temp never leaks: only the destination remains.
         let names: Vec<String> = fs::read_dir(path.parent().unwrap())
@@ -602,7 +578,6 @@ mod tests {
     /// paths against `AT_FDCWD`, and the settings document under it is
     /// read back under the same lock.
     #[test]
-    #[cfg(unix)]
     fn relative_agent_dir_locks_and_loads() {
         let cwd = tempfile::tempdir().unwrap();
         let previous = std::env::current_dir().unwrap();

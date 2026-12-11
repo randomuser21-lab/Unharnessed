@@ -198,9 +198,7 @@ fn auto_discovers_project_prompts_with_overrides() {
         .any(|r| r.path == prompt_path && !r.enabled));
 }
 
-/// Unix symlink layout; Windows needs `symlink_dir` and a privileged
-/// developer mode to create links, so the case runs on Unix only.
-#[cfg(unix)]
+/// Symlinked user and project resources resolve once, not twice.
 #[test]
 fn resolves_symlinked_user_and_project_resources_once() {
     use std::os::unix::fs::symlink;
