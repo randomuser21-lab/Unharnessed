@@ -174,7 +174,7 @@ fn parse_budget_int(flag: &str, value: &str, allow_unlimited: bool) -> Result<u6
             }
         ));
     }
-    digits.parse::<u64>().map_err(|_| {
+    let parsed = digits.parse::<u64>().map_err(|_| {
         format!(
             "--{flag} must be a positive integer{}. {AUTONOMOUS_BUDGET_USAGE}",
             if allow_unlimited {
@@ -183,7 +183,13 @@ fn parse_budget_int(flag: &str, value: &str, allow_unlimited: bool) -> Result<u6
                 ""
             }
         )
-    })
+    })?;
+    if parsed > UNLIMITED_AUTONOMOUS_LIMIT {
+        return Err(format!(
+            "--{flag} must not exceed {UNLIMITED_AUTONOMOUS_LIMIT}. {AUTONOMOUS_BUDGET_USAGE}"
+        ));
+    }
+    Ok(parsed)
 }
 
 /// `formatCount` for autonomous status values: unlimited or en-US grouping.
