@@ -12,6 +12,8 @@ use crate::theme::{ACCENT, BG, INK, RAISED, RAISED_2};
 
 use crate::view::{CLOSE_PANEL, END, OPEN_PANEL};
 
+use uh_core::todos::TodoState;
+
 use super::super::hit::Hit;
 use super::{folded, joined, lifted, took, Area, Ui};
 
@@ -22,14 +24,27 @@ struct Mark {
     spot: Spot,
 }
 
-/// The panel's rows, `inner` cells wide: the servers under their title,
-/// then the variables under theirs; or, while the kernel has nothing,
-/// what it will show. Answers them, and what a click acts on in them.
-fn panel_rows(kernel: &Kernel, ui: &Ui, inner: usize, now: f64) -> (Vec<Line>, Vec<Mark>) {
+/// The panel's rows, `inner` cells wide: the plan under its title, then
+/// the servers under theirs, then the variables under theirs; or, while
+/// the kernel and the plan both have nothing, what the panel will show.
+/// Answers them, and what a click acts on in them.
+fn panel_rows(
+    kernel: &Kernel,
+    plan: &TodoState,
+    ui: &Ui,
+    inner: usize,
+    now: f64,
+) -> (Vec<Line>, Vec<Mark>) {
     let title = |text: &str| Line::of(glyphs(text, Ink::text().bold(), 0));
     let mut lines = Vec::new();
     let mut marks = Vec::new();
-    if kernel.is_empty() {
+    if !plan.items.is_empty() {
+        lines.push(title("Plan"));
+        lines.push(Line::blank());
+        lines.extend(crate::todo::panel_lines(plan, inner));
+        lines.push(Line::blank());
+    }
+    if kernel.is_empty() && plan.items.is_empty() {
         lines.push(title("Kernel"));
         lines.push(Line::blank());
         let empty =
@@ -110,8 +125,8 @@ fn panel_rows(kernel: &Kernel, ui: &Ui, inner: usize, now: f64) -> (Vec<Line>, V
     (lines, marks)
 }
 
-/// The kernel's panel, a surface on the right: the servers the agent left
-/// running, then the variables of its REPL, each a row. A click on a row
+/// The kernel's panel, a surface on the right: the agent's plan, the
+/// servers it left running, then the variables of its REPL, each a row. A click on a row
 /// opens it: a server's last lines, the start of a variable's value. A
 /// server's row ends on what stops it, and a click on its port opens it in
 /// the browser. With more rows than the screen, it shows them from the row
@@ -120,6 +135,7 @@ fn panel_rows(kernel: &Kernel, ui: &Ui, inner: usize, now: f64) -> (Vec<Line>, V
 pub(super) fn panel(
     canvas: &mut Canvas,
     kernel: &Kernel,
+    plan: &TodoState,
     ui: &Ui,
     area: (u16, u16, u16, u16),
     now: f64,
@@ -128,7 +144,7 @@ pub(super) fn panel(
     if h < 4 || w < 12 {
         return (Vec::new(), Vec::new(), 0);
     }
-    let (lines, marks) = panel_rows(kernel, ui, usize::from(w - 4), now);
+    let (lines, marks) = panel_rows(kernel, plan, ui, usize::from(w - 4), now);
     // With more rows than the panel has, its last one is kept to say how
     // many there are under it: a row never gives its place to that.
     let whole = usize::from(h - 2);
