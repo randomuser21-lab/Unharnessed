@@ -268,17 +268,54 @@ impl Canvas {
         }
     }
 
-    /// The text in the rectangle `x1..=x2`, `y1..=y2`, row by row: trailing
-    /// spaces dropped, a wide glyph's second cell skipped, blank edge lines gone.
+    /// The rows a selection from `(x1, y1)` to `(x2, y2)` covers, in
+    /// reading order: each row `y`, and the cells `from..to` it covers,
+    /// clipped to a page of `width` by `height`. Linear, as a terminal
+    /// selects: from the anchor cell to the end of its row, the rows
+    /// between whole, then the last row from its start to the pointer
+    /// cell — whichever way the drag went.
+    fn selection_rows(
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        width: u16,
+        height: u16,
+    ) -> Vec<(u16, u16, u16)> {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let ((sx, sy), (ex, ey)) = if (y1, x1) <= (y2, x2) {
+            ((x1, y1), (x2, y2))
+        } else {
+            ((x2, y2), (x1, y1))
+        };
+        let last_y = height - 1;
+        if sy > last_y {
+            return Vec::new();
+        }
+        (sy..=ey.min(last_y))
+            .filter_map(|y| {
+                let from = if y == sy { sx.min(width) } else { 0 };
+                let to = if y == ey {
+                    ex.saturating_add(1).min(width)
+                } else {
+                    width
+                };
+                (from < to).then_some((y, from, to))
+            })
+            .collect()
+    }
+
+    /// The text a linear selection from `(x1, y1)` to `(x2, y2)` covers,
+    /// row by row: trailing spaces dropped, a wide glyph's second cell
+    /// skipped, blank edge lines gone.
     #[must_use]
     pub(crate) fn text(&self, x1: u16, y1: u16, x2: u16, y2: u16) -> String {
-        let (x1, x2) = (x1.min(x2), x1.max(x2));
-        let (y1, y2) = (y1.min(y2), y1.max(y2));
-        let (last_x, last_y) = (self.width.saturating_sub(1), self.height.saturating_sub(1));
         let mut lines: Vec<String> = Vec::new();
-        for y in y1..=y2.min(last_y) {
+        for (y, from, to) in Self::selection_rows(x1, y1, x2, y2, self.width, self.height) {
             let mut row = String::new();
-            for x in x1..=x2.min(last_x) {
+            for x in from..to {
                 if let Some(at) = self.at(x, y) {
                     let cell = &self.cells[at];
                     if !cell.tail {
@@ -303,14 +340,12 @@ impl Canvas {
         lines.join("\n")
     }
 
-    /// The rectangle `x1..=x2`, `y1..=y2` is marked as selected: each cell's
-    /// colours are swapped, so the text reads on a lit band.
+    /// The cells a linear selection from `(x1, y1)` to `(x2, y2)` covers
+    /// are marked as selected: each cell's colours are swapped, so the
+    /// text reads on a lit band.
     pub(crate) fn highlight(&mut self, x1: u16, y1: u16, x2: u16, y2: u16) {
-        let (x1, x2) = (x1.min(x2), x1.max(x2));
-        let (y1, y2) = (y1.min(y2), y1.max(y2));
-        let (last_x, last_y) = (self.width.saturating_sub(1), self.height.saturating_sub(1));
-        for y in y1..=y2.min(last_y) {
-            for x in x1..=x2.min(last_x) {
+        for (y, from, to) in Self::selection_rows(x1, y1, x2, y2, self.width, self.height) {
+            for x in from..to {
                 if let Some(at) = self.at(x, y) {
                     let before = cell_hash(at, &self.cells[at]);
                     let cell = &mut self.cells[at];
@@ -371,6 +406,59 @@ impl Canvas {
                         .add_modifier(modifier),
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Canvas, BG, INK};
+
+    fn page() -> Canvas {
+        let mut canvas = Canvas::new(8, 3);
+        for (y, row) in ["abcdefgh", "ijklmnop", "qrstuvwx"].iter().enumerate() {
+            for (x, ch) in row.chars().enumerate() {
+                let at = canvas.at(u16::try_from(x).unwrap_or(0), u16::try_from(y).unwrap_or(0));
+                if let Some(at) = at {
+                    canvas.cells[at].ch = ch;
+                }
+            }
+        }
+        canvas
+    }
+
+    fn swapped(canvas: &Canvas, x: u16, y: u16) -> bool {
+        canvas
+            .at(x, y)
+            .is_some_and(|at| canvas.cells[at].fg == BG && canvas.cells[at].bg == INK)
+    }
+
+    // How a linear selection can go wrong: a rectangle taken instead (the
+    // rows between cut at the anchor and pointer columns, the anchor's row
+    // not run to its end, the pointer's row not run from its start); a
+    // drag backwards read forwards; one row read as several; a pointer
+    // past the page taken unclipped.
+    #[test]
+    fn a_selection_runs_from_the_anchor_to_the_pointer() {
+        let canvas = page();
+        assert_eq!(canvas.text(2, 0, 5, 2), "cdefgh\nijklmnop\nqrstuv");
+        assert_eq!(canvas.text(5, 2, 2, 0), "cdefgh\nijklmnop\nqrstuv");
+        assert_eq!(canvas.text(2, 1, 5, 1), "klmn");
+        assert_eq!(canvas.text(5, 1, 2, 1), "klmn");
+        assert_eq!(canvas.text(3, 1, 3, 1), "l");
+        assert_eq!(canvas.text(6, 0, 99, 99), "gh\nijklmnop\nqrstuvwx");
+        assert_eq!(canvas.text(99, 99, 6, 0), "gh\nijklmnop\nqrstuvwx");
+    }
+
+    #[test]
+    fn the_highlight_covers_the_same_cells() {
+        let mut canvas = page();
+        canvas.highlight(2, 0, 5, 2);
+        for (x, y) in [(2, 0), (7, 0), (0, 1), (7, 1), (0, 2), (5, 2)] {
+            assert!(swapped(&canvas, x, y), "({x}, {y}) selected");
+        }
+        for (x, y) in [(0, 0), (1, 0), (6, 2), (7, 2)] {
+            assert!(!swapped(&canvas, x, y), "({x}, {y}) not selected");
         }
     }
 }
