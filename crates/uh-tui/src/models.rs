@@ -71,8 +71,7 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
     .collect()
 }
 
-/// The row of provider `id` that is in use: Anthropic and xAI have one
-/// for their subscription and one for their API key.
+/// The row of provider `id` that is in use.
 fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
     let of = || providers.iter().filter(|row| row.key.id == id);
     of().find(|row| row.connected).or_else(|| of().next())
@@ -82,12 +81,6 @@ fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
 #[must_use]
 pub(crate) fn maker(providers: &[Provider], id: &str) -> String {
     row(providers, id).map_or_else(|| clean(id), |row| row.name.clone())
-}
-
-/// A subscription pays for the provider's models: they have no price per token.
-#[must_use]
-pub(crate) fn subscribed(providers: &[Provider], id: &str) -> bool {
-    row(providers, id).is_some_and(|row| row.connected && row.key.subscription)
 }
 
 /// The models whose name, id or provider's name holds every word of
@@ -166,12 +159,12 @@ fn trimmed(value: f64, digits: usize) -> String {
 }
 
 /// What is said of a model beside its name, each in its column: its
-/// context window, then what a million tokens cost, in and out, unless a
-/// subscription pays (`priced`) or the price is unknown.
+/// context window, then what a million tokens cost, in and out, unless
+/// the price is unknown (zero on both sides).
 #[must_use]
-pub(crate) fn specs(model: &Model, priced: bool) -> [Option<String>; 3] {
+pub(crate) fn specs(model: &Model) -> [Option<String>; 3] {
     let window = (model.window > 0).then(|| tokens(model.window));
-    let cost = (model.cost).filter(|(input, output)| priced && (*input > 0.0 || *output > 0.0));
+    let cost = (model.cost).filter(|(input, output)| *input > 0.0 || *output > 0.0);
     let input = cost.map(|(input, _)| format!("{}/M in", dollars(input)));
     let output = cost.map(|(_, output)| format!("{}/M out", dollars(output)));
     [window, input, output]
@@ -196,14 +189,13 @@ mod tests {
         }
     }
 
-    fn provider(id: &str, name: &str, subscription: bool, connected: bool) -> Provider {
+    fn provider(id: &str, name: &str, connected: bool) -> Provider {
         Provider {
             key: Key {
                 id: id.to_string(),
-                subscription,
             },
             name: name.to_string(),
-            browser: subscription,
+            browser: false,
             connected,
             removable: connected,
             note: None,
@@ -225,10 +217,9 @@ mod tests {
     #[test]
     fn the_models_that_match_come_by_provider_the_one_in_use_first() {
         let providers = [
-            provider("zeta", "Alpha Labs", false, true),
-            provider("openai", "OpenAI", false, true),
-            provider("anthropic", "Anthropic", true, false),
-            provider("anthropic", "Anthropic", false, true),
+            provider("zeta", "Alpha Labs", true),
+            provider("openai", "OpenAI", true),
+            provider("anthropic", "Anthropic", true),
         ];
         let models = [
             model("openai", "gpt-5", "GPT-5"),
@@ -330,21 +321,20 @@ mod tests {
         );
     }
 
-    // How what is said of a model could mislead: a price shown where a
-    // subscription pays; `$0/M` for a model whose price is unknown; a
-    // window of 0 shown as `0`; a price without its window lost with it.
+    // How what is said of a model could mislead: `$0/M` for a model whose
+    // price is unknown; a window of 0 shown as `0`; a price without its
+    // window lost with it.
     #[test]
     fn a_model_says_its_window_and_its_price_when_it_has_one() {
-        let said = |model: &Model, priced| specs(model, priced).map(Option::unwrap_or_default);
+        let said = |model: &Model| specs(model).map(Option::unwrap_or_default);
         let mut one = model("a", "one", "One");
-        assert_eq!(said(&one, true), ["", "", ""]);
+        assert_eq!(said(&one), ["", "", ""]);
         one.window = 200_000;
         one.cost = Some((0.0, 0.0));
-        assert_eq!(said(&one, true), ["200K", "", ""]);
+        assert_eq!(said(&one), ["200K", "", ""]);
         one.cost = Some((3.0, 15.0));
-        assert_eq!(said(&one, true), ["200K", "$3/M in", "$15/M out"]);
-        assert_eq!(said(&one, false), ["200K", "", ""]);
+        assert_eq!(said(&one), ["200K", "$3/M in", "$15/M out"]);
         one.window = 0;
-        assert_eq!(said(&one, true), ["", "$3/M in", "$15/M out"]);
+        assert_eq!(said(&one), ["", "$3/M in", "$15/M out"]);
     }
 }

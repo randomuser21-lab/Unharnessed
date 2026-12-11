@@ -34,8 +34,6 @@ The `unharnessed` binary and composition root.
 - **Provider credentials**: API keys for OpenAI-compatible endpoints, read
   from `~/.unharnessed/models.json` or the provider's environment. No browser
   sign-ins, no provider-specific login flows.
-- **MCP login logic** kept for a future front-end (`mcp_login.rs`,
-  `client_auth.rs`): the MCP auth flows, driven through the same channel.
 - **Terminal UI**: a terminal launch without `-p`/`--mode` opens uh-tui's
   live session. It starts this binary again as its agent (`--mode acp`),
   with the launch's own options (`args::agent_args`: the arguments without

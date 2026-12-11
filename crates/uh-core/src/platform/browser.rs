@@ -1,6 +1,7 @@
-//! Browser launch for OAuth login URLs: the platform opener (the TS
-//! login dialog's command table — darwin `open`, Windows
-//! `rundll32 url.dll,FileProtocolHandler`, otherwise `xdg-open`).
+//! Browser launch for a URL: the platform opener (darwin `open`,
+//! Windows `rundll32 url.dll,FileProtocolHandler`, otherwise
+//! `xdg-open`). Print mode's `open_page` uses it when `$BROWSER` is
+//! unset (the former OAuth login dialog was its other caller).
 
 use std::process::{Command, Stdio};
 
@@ -37,7 +38,7 @@ fn opener(url: &str) -> (String, Vec<String>) {
 /// Open `url` in the user's browser. Fire-and-forget like the TS dialog
 /// (`execFileHidden` with a swallowed callback): the caller also shows the
 /// URL itself, so a failed launch (no desktop session, no opener) never
-/// fails the login. The spawn result is deliberately not an error surface.
+/// fails the caller. The spawn result is deliberately not an error surface.
 pub fn open_in_browser(url: &str) {
     let (program, args) = opener(url);
     let _ = Command::new(program)

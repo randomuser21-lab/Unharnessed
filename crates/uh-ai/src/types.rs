@@ -12,7 +12,7 @@ pub use uh_types::JsNumber;
 
 pub use uh_types::ai::{
     AssistantContentBlock as AssistantContent, AssistantMessage, AssistantMessageDiagnostic,
-    AssistantMessageEvent, CacheControlFormat, CacheRetention, CompatKind, Context, DiagnosticCode,
+    AssistantMessageEvent, CacheRetention, CompatKind, Context, DiagnosticCode,
     DiagnosticErrorInfo, DoneStopReason, ErrorStopReason, ImageContent, MaxTokensField, Message,
     Model, ModelCompat, ModelCost, ModelInput, ModelThinkingLevel, OpenAiCompletionsCompat,
     PartialAssistantMessage, Provider, ProviderResponse, ServiceTier, StopReason, TextContent,

@@ -2,7 +2,7 @@
 //! Port of the config schema, `stripJsonComments`, `validateConfig`,
 //! `parseModels`, `applyModelOverride`, and `mergeCompat`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +103,7 @@ pub struct ModelCostConfig {
     pub cache_write: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelDefinition {
     pub id: String,
@@ -120,13 +120,13 @@ pub struct ModelDefinition {
     pub compat: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelOverride {
     pub headers: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderConfig {
     pub name: Option<String>,
@@ -140,26 +140,116 @@ pub struct ProviderConfig {
     pub model_overrides: Option<BTreeMap<String, ModelOverride>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+/// Header names whose values must never appear in `Debug` output: they
+/// carry credentials by convention (mirrors the uh-ai `StreamOptions` rule).
+fn is_sensitive_header_name(name: &str) -> bool {
+    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+fn redacted_headers(
+    headers: Option<&BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    headers.map(|headers| {
+        headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if is_sensitive_header_name(name) {
+                    "[redacted]".to_string()
+                } else {
+                    value.clone()
+                };
+                (name.clone(), value)
+            })
+            .collect()
+    })
+}
+
+fn redacted_model_overrides(
+    overrides: Option<&BTreeMap<String, ModelOverride>>,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    overrides.map(|overrides| {
+        overrides
+            .iter()
+            .map(|(model_id, model_override)| {
+                let names = model_override
+                    .headers
+                    .as_ref()
+                    .map(|headers| headers.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (model_id.clone(), names)
+            })
+            .collect()
+    })
+}
+
+// Manual `Debug` impls: these config shapes carry `apiKey` and header
+// values (often `Authorization`) from models.json; the derived impls
+// would print them into logs and panics. Credential values are masked,
+// header names and non-sensitive values stay visible.
+impl std::fmt::Debug for ModelDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelDefinition")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("reasoning", &self.reasoning)
+            .field("thinking_level_map", &self.thinking_level_map)
+            .field("input", &self.input)
+            .field("cost", &self.cost)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("headers", &redacted_headers(self.headers.as_ref()))
+            .field("compat", &self.compat)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ModelOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelOverride")
+            .field("headers", &redacted_headers(self.headers.as_ref()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("api", &self.api)
+            .field("headers", &redacted_headers(self.headers.as_ref()))
+            .field("compat", &self.compat)
+            .field("auth_header", &self.auth_header)
+            .field("models", &self.models)
+            .field("model_overrides", &redacted_model_overrides(self.model_overrides.as_ref()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ModelsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelsConfig")
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// Result of loading models.json.
 #[derive(Debug, Default)]
 pub struct CustomModelsResult {
     pub models: Vec<Model>,
-    pub provider_overrides: HashMap<String, ProviderOverride>,
-    pub model_overrides: HashMap<String, BTreeMap<String, ModelOverride>>,
     pub error: Option<String>,
-}
-
-/// Provider override config (baseUrl, compat) without request auth.
-#[derive(Debug, Clone, Default)]
-pub struct ProviderOverride {
-    pub base_url: Option<String>,
-    pub compat: Option<ModelCompat>,
 }
 
 /// Parse the models.json document (comment/trailing-comma tolerant).
@@ -180,12 +270,8 @@ pub fn parse_models_config(content: &str) -> Result<ModelsConfig, String> {
 /// Returns a human-readable error string when a custom provider lacks the
 /// required base URL, API key, or API kind, or defines a model with a
 /// missing id or a zero `contextWindow`/`maxTokens`.
-pub fn validate_config(
-    config: &ModelsConfig,
-    built_in_providers: &dyn Fn(&str) -> bool,
-) -> Result<(), String> {
+pub fn validate_config(config: &ModelsConfig) -> Result<(), String> {
     for (provider_name, provider_config) in &config.providers {
-        let is_built_in = built_in_providers(provider_name);
         let models = provider_config.models.as_deref().unwrap_or_default();
         let has_model_overrides = provider_config
             .model_overrides
@@ -201,7 +287,7 @@ pub fn validate_config(
                     "Provider {provider_name}: must specify \"baseUrl\", \"headers\", \"compat\", \"modelOverrides\", or \"models\"."
                 ));
             }
-        } else if !is_built_in {
+        } else {
             if provider_config.base_url.is_none() {
                 return Err(format!(
                     "Provider {provider_name}: \"baseUrl\" is required when defining custom models."
@@ -215,7 +301,7 @@ pub fn validate_config(
         }
         for model in models {
             let has_model_api = model.api.is_some();
-            if provider_config.api.is_none() && !has_model_api && !is_built_in {
+            if provider_config.api.is_none() && !has_model_api {
                 return Err(format!(
                     "Provider {provider_name}, model {}: no \"api\" specified. Set at provider or model level.",
                     model.id
@@ -299,12 +385,8 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     Some(ModelCompat { raw: merged })
 }
 
-/// Parse models.json into custom models + override maps.
-pub fn load_custom_models(
-    content: &str,
-    built_in_providers: &dyn Fn(&str) -> bool,
-    built_in_defaults: &dyn Fn(&str) -> Option<(String, String)>,
-) -> CustomModelsResult {
+/// Parse models.json into custom models.
+pub fn load_custom_models(content: &str) -> CustomModelsResult {
     let config = match parse_models_config(content) {
         Ok(config) => config,
         Err(error) => {
@@ -314,19 +396,15 @@ pub fn load_custom_models(
             }
         }
     };
-    load_custom_models_from_config(&config, built_in_providers, built_in_defaults)
+    load_custom_models_from_config(&config)
 }
 
-/// Build custom models + override maps from an already-parsed
-/// [`ModelsConfig`]. Splitting the parse from the build lets a caller that
-/// also needs the raw config (provider request auth, per-model headers)
-/// parse models.json once instead of twice.
-pub fn load_custom_models_from_config(
-    config: &ModelsConfig,
-    built_in_providers: &dyn Fn(&str) -> bool,
-    built_in_defaults: &dyn Fn(&str) -> Option<(String, String)>,
-) -> CustomModelsResult {
-    if let Err(error) = validate_config(config, built_in_providers) {
+/// Build custom models from an already-parsed [`ModelsConfig`].
+/// Splitting the parse from the build lets a caller that also needs the
+/// raw config (provider request auth, per-model headers) parse
+/// models.json once instead of twice.
+pub fn load_custom_models_from_config(config: &ModelsConfig) -> CustomModelsResult {
+    if let Err(error) = validate_config(config) {
         return CustomModelsResult {
             error: Some(error),
             ..Default::default()
@@ -335,40 +413,18 @@ pub fn load_custom_models_from_config(
 
     let mut result = CustomModelsResult::default();
     for (provider_name, provider_config) in &config.providers {
-        // Provider-level override.
-        if provider_config.base_url.is_some() || provider_config.compat.is_some() {
-            result.provider_overrides.insert(
-                provider_name.clone(),
-                ProviderOverride {
-                    base_url: provider_config.base_url.clone(),
-                    compat: merge_compat(None, compat_from_value(provider_config.compat.as_ref())),
-                },
-            );
-        }
-        // Per-model overrides.
-        if let Some(overrides) = &provider_config.model_overrides {
-            result
-                .model_overrides
-                .insert(provider_name.clone(), overrides.clone());
-        }
         // Custom models.
         let model_defs = provider_config.models.as_deref().unwrap_or_default();
         if model_defs.is_empty() {
             continue;
         }
-        let defaults = built_in_defaults(provider_name);
         for model_def in model_defs {
-            let api = model_def
-                .api
-                .clone()
-                .or_else(|| provider_config.api.clone())
-                .or_else(|| defaults.as_ref().map(|(api, _)| api.clone()));
+            let api = model_def.api.clone().or_else(|| provider_config.api.clone());
             let Some(api) = api else { continue };
             let base_url = model_def
                 .base_url
                 .clone()
-                .or_else(|| provider_config.base_url.clone())
-                .or_else(|| defaults.as_ref().map(|(_, url)| url.clone()));
+                .or_else(|| provider_config.base_url.clone());
             let Some(base_url) = base_url else { continue };
             let compat = merge_compat(None, compat_from_value(provider_config.compat.as_ref()));
             result.models.push(Model {
@@ -429,11 +485,9 @@ mod tests {
             r#"{ "providers": { "custom": { "baseUrl": "http://x", "models": [ { "id": "m" } ] } } }"#,
         )
         .unwrap();
-        // Custom provider without apiKey fails.
-        let error = validate_config(&config, &|_| false).unwrap_err();
+        // A provider defining custom models without apiKey fails.
+        let error = validate_config(&config).unwrap_err();
         assert!(error.contains("apiKey"));
-        // Built-in providers are exempt.
-        assert!(validate_config(&config, &|p| p == "custom").is_ok());
     }
 
     #[test]
@@ -445,8 +499,6 @@ mod tests {
                 "api": "openai-completions",
                 "models": [ { "id": "llama3", "name": "Llama 3" } ]
             } } }"#,
-            &|_| false,
-            &|_| None,
         );
         assert!(result.error.is_none());
         assert_eq!(result.models.len(), 1);
@@ -472,8 +524,6 @@ mod tests {
                     "thinkingLevelMap": { "off": null, "xhigh": "xhigh" }
                 } ]
             } } }"#,
-            &|_| false,
-            &|_| None,
         );
         assert!(result.error.is_none());
         let map = result.models[0]

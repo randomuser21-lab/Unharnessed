@@ -319,15 +319,11 @@ def scenario_openrouter_thinking():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    catalog = json.loads((ROOT / "crates/uh-models/tests/fixtures/catalog.v1.json").read_text())
-    cache = {"url": "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json",
-             "scope": "public", "fetchedAt": int(time.time() * 1000), "payload": catalog}
     agent = Agent("openrouter-thinking", None,
                   settings={"defaultProvider": "openrouter", "defaultModel": "z-ai/glm-4.6"},
                   files={"agent/auth.json": json.dumps({"openrouter": {"type": "api_key", "key": "sk-or-e2e"}}),
                          "agent/models.json": json.dumps({"providers": {"openrouter": {
-                             "baseUrl": f"http://127.0.0.1:{server.server_port}/api/v1"}}}),
-                         "agent/models/provider-model-catalog.v1.json": json.dumps(cache)})
+                             "baseUrl": f"http://127.0.0.1:{server.server_port}/api/v1"}}})})
     answer = agent.prompt("how many r in strawberry?")
     check("openrouter: the prompt ends the turn", answer.get("result") == {"stopReason": "end_turn"}, answer)
     steps = []
@@ -524,7 +520,7 @@ def scenario_history():
     check("load: the answer comes with the pickers", "configOptions" in second.loaded.get("result", {}),
           second.loaded)
     answer_at = second.frames.index(second.loaded)
-    # The turns; a picker update (the catalog's refresh) may come in between, outside any turn.
+    # The turns; a picker update may come in between, outside any turn.
     replayed = [f["params"]["update"] for f in second.frames[:answer_at] if f.get("method") == "session/update"
                 and unharnessed(f["params"]["update"]).get("promptTurnId")]
     turns = {}

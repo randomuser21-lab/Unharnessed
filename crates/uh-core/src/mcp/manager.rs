@@ -1,7 +1,7 @@
 //! The manager body: options, the resolved-integration record, auth gating and
 //! the ACP/generic-server queries. The `mcp.*` host-request handlers live in
 //! [`host_requests`], the ACP session-server fence in [`acp`], and the
-//! catalog-driven resolution + install flows in [`super::manager_catalog`].
+//! cards/inventory views in [`super::plugin_views`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
-use super::{catalog_views, connection_store, manager_catalog, remote_source, service_catalog};
+use super::connection_store::{McpConnectionRecord, McpConnectionStore};
+use super::plugin_views::{build_connection_views, build_plugin_views, AcpServerRow};
 
 mod acp;
 mod host_requests;
@@ -18,7 +19,7 @@ mod host_requests;
 #[cfg(test)]
 mod tests;
 
-/// A resolved integration: catalog/user entry plus auth state.
+/// A resolved integration: a user-declared server entry plus auth state.
 #[derive(Debug, Clone)]
 // The mirrored TS API shape is deliberate (the booleans are the
 // product's own surface, not a refactor target).
@@ -27,11 +28,6 @@ pub(crate) struct ResolvedIntegration {
     pub(crate) server: String,
     pub(crate) config: McpServerConfig,
     pub(crate) uses_oauth: bool,
-    /// True when this came from the `mcpServers` setting.
-    pub(crate) user_declared: bool,
-    /// Catalog entries only: explicitly public no-auth AND setup-ready, so
-    /// credential-free dispatch is honest.
-    pub(crate) credential_free_eligible: bool,
 }
 
 /// Options for constructing an [`McpManager`].
@@ -39,17 +35,9 @@ pub struct McpManagerOptions {
     pub auth_storage: AuthStorage,
     /// Reads the current `mcpServers` setting; re-read on refresh.
     pub get_user_servers: Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
-    /// The agent dir: connection records (`mcp-connections.json`) and the
-    /// default local source (`mcp-services.json`) live here. `None` in
-    /// embedded hosts (in-memory records, no local source).
+    /// The agent dir: connection records (`mcp-connections.json`) live
+    /// here. `None` in embedded hosts (in-memory records).
     pub agent_dir: Option<std::path::PathBuf>,
-    /// Declared local service-catalog sources (settings
-    /// `mcpCatalogSources`, ~-relative allowed); re-read on refresh.
-    pub get_catalog_sources: Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
-    /// The remote plugins-catalog snapshot source; defaults to the disk
-    /// cache then the packaged bundled snapshot. Never fetches — the
-    /// fetch/cadence layer owns writing the cache.
-    pub remote_source: Option<manager_catalog::RemoteCatalogSourceFn>,
 }
 
 /// Host-side MCP manager: auth gating, config resolution, `mcp.*` host
@@ -58,20 +46,9 @@ pub struct McpManager {
     auth_storage: Arc<tokio::sync::Mutex<AuthStorage>>,
     pub(crate) get_user_servers:
         Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
-    pub(crate) agent_dir: Option<std::path::PathBuf>,
-    pub(crate) get_catalog_sources: Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
-    pub(crate) remote_source: Option<manager_catalog::RemoteCatalogSourceFn>,
     pub(crate) integrations: HashMap<String, ResolvedIntegration>,
-    /// The resolved service catalog (the SAME resolution feeds integrations
-    /// and the `/mcp` view).
-    pub(crate) service_catalog: service_catalog::McpCatalogResolution,
-    /// Whether the last resolution had a validated remote catalog snapshot
-    /// in hand (the fetch lane's last-good cache or the packaged bundle):
-    /// the pinned-definition hint claims a service left the catalog, so it
-    /// renders only when a snapshot can prove that.
-    pub(crate) catalog_available: bool,
     pub(crate) connection_store:
-        std::sync::Arc<std::sync::Mutex<connection_store::McpConnectionStore>>,
+        std::sync::Arc<std::sync::Mutex<McpConnectionStore>>,
     acp_servers: std::sync::Arc<std::sync::Mutex<HashMap<String, AcpMcpServerConfig>>>,
     acp_owner_id: std::sync::Mutex<Option<String>>,
 }
@@ -81,42 +58,29 @@ impl McpManager {
         let agent_dir = options.agent_dir;
         let connection_store = std::sync::Arc::new(std::sync::Mutex::new(match &agent_dir {
             Some(dir) => {
-                connection_store::McpConnectionStore::open(dir.join("mcp-connections.json"))
+                McpConnectionStore::open(dir.join("mcp-connections.json"))
             }
-            None => connection_store::McpConnectionStore::in_memory(),
+            None => McpConnectionStore::in_memory(),
         }));
-        let remote_source = options.remote_source.or_else(|| {
-            agent_dir.as_ref().map(|dir| {
-                let dir = dir.clone();
-                Box::new(move || remote_source::remote_plugins_snapshot(&dir))
-                    as manager_catalog::RemoteCatalogSourceFn
-            })
-        });
         let mut manager = Self {
             auth_storage: Arc::new(tokio::sync::Mutex::new(options.auth_storage)),
             get_user_servers: options.get_user_servers,
-            agent_dir,
-            get_catalog_sources: options.get_catalog_sources,
-            remote_source,
             integrations: HashMap::new(),
-            service_catalog: crate::mcp::service_catalog::McpCatalogResolution::default(),
-            catalog_available: false,
             connection_store,
             acp_servers: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_owner_id: std::sync::Mutex::new(None),
         };
-        manager.resolve_integrations_over_catalog();
+        manager.resolve_integrations();
         manager
     }
 
     /// The manager over an agent dir's files: its auth store, the
-    /// `mcpServers` and `mcpCatalogSources` settings of `cwd` (re-read on
-    /// each resolve), its connection records and local catalog. No
-    /// interactive login exists (MCP OAuth was removed).
+    /// `mcpServers` setting of `cwd` (re-read on each resolve), and its
+    /// connection records. No interactive login exists (MCP OAuth was
+    /// removed).
     #[must_use]
     pub fn from_settings(cwd: &std::path::Path, agent_dir: &std::path::Path) -> Self {
         let (servers_cwd, servers_agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
-        let (catalog_cwd, catalog_agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
         Self::new(McpManagerOptions {
             auth_storage: AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || {
@@ -146,26 +110,12 @@ impl McpManager {
                 )
             }),
             agent_dir: Some(agent_dir.to_path_buf()),
-            get_catalog_sources: Some(Box::new(move || {
-                crate::settings::SettingsManager::create(&catalog_cwd, &catalog_agent_dir)
-                    .settings()
-                    .mcp_catalog_sources
-                    .clone()
-                    .unwrap_or_default()
-            })),
-            remote_source: None,
         })
     }
 
     /// Re-read settings and re-resolve integrations; call after a reload.
     pub fn refresh(&mut self) {
-        self.resolve_integrations_over_catalog();
-    }
-
-    /// The resolved integrations (login resolution and status displays).
-    #[cfg(test)]
-    pub(crate) fn integrations(&self) -> &HashMap<String, ResolvedIntegration> {
-        &self.integrations
+        self.resolve_integrations();
     }
 
     /// The shared auth store the login flow persists into.
@@ -173,7 +123,7 @@ impl McpManager {
         Arc::clone(&self.auth_storage)
     }
 
-    /// enablement; TS `isAuthed` over the resolved catalog).
+    /// enablement; TS `isAuthed` over the declared servers).
     ///
     /// MCP OAuth was removed: a service that requires an OAuth
     /// credential has no credential shape left to authorize dispatch
@@ -194,12 +144,6 @@ impl McpManager {
             // the fail-closed answer is the safe one if it ever does.
             return false;
         };
-        if !integration.user_declared && !integration.uses_oauth {
-            // Catalog entry without OAuth: credential-free dispatch ONLY
-            // for an explicitly public no-auth, setup-ready descriptor.
-            // Everything else fails closed.
-            return integration.credential_free_eligible;
-        }
         if let Some(env_var) = bearer_token_env_var {
             // The configured env var is the ONLY credential source for this
             // server.
@@ -223,15 +167,12 @@ impl McpManager {
             auth_storage: crate::auth::AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || Some(user_servers.clone())),
             agent_dir: Some(agent_dir.to_path_buf()),
-            get_catalog_sources: None,
-            remote_source: None,
         });
         (manager.get_enabled_persistent_generic_servers(), manager)
     }
 
-    /// Enabled servers available through the generic kernel API: user-
-    /// declared servers plus connected catalog services (a pasted-token
-    /// install or an OAuth login).
+    /// Enabled servers available through the generic kernel API: the
+    /// user-declared servers that pass the auth gate.
     pub fn get_enabled_persistent_generic_servers(&self) -> Vec<String> {
         let mut servers: Vec<String> = self
             .integrations
@@ -247,6 +188,104 @@ impl McpManager {
         servers.sort();
         servers
     }
+
+    /// Resolve integrations from the user-declared servers only (the
+    /// external service catalog was removed).
+    pub(crate) fn resolve_integrations(&mut self) {
+        let user_servers = (self.get_user_servers)().unwrap_or_default();
+        let mut integrations: HashMap<String, ResolvedIntegration> = HashMap::new();
+        for (server, config) in user_servers {
+            integrations.insert(
+                server.clone(),
+                ResolvedIntegration {
+                    server,
+                    uses_oauth: super::uses_oauth(&config),
+                    config,
+                },
+            );
+        }
+        self.integrations = integrations;
+    }
+
+    /// Records keyed by connectionId (view + status computations).
+    pub(crate) fn records_by_id(&self) -> HashMap<String, McpConnectionRecord> {
+        self.connection_store
+            .lock()
+            .unwrap()
+            .records()
+            .into_iter()
+            .map(|record| (record.connection_id.clone(), record))
+            .collect()
+    }
+
+    /// The plugin views for the `/mcp` surface: the user-declared servers,
+    /// connected-first.
+    pub fn plugin_views(&self) -> Vec<super::plugin_views::McpPluginView> {
+        let records = self.records_by_id();
+        let user_servers = (self.get_user_servers)().unwrap_or_default();
+        build_plugin_views(&user_servers, &records)
+    }
+
+    /// The kernel connection inventory for `mcp.list_connections`: the
+    /// user-declared servers plus the session-scoped ACP servers, one row
+    /// per dispatchable account.
+    pub fn connection_views(
+        &self,
+        acp_servers: &[super::AcpMcpServerConfig],
+    ) -> Vec<super::plugin_views::McpConnectionView> {
+        let records = self.records_by_id();
+        let user_servers = (self.get_user_servers)().unwrap_or_default();
+        build_connection_views(
+            &user_servers,
+            &records,
+            &AcpServerRow::from_configs(acp_servers),
+        )
+    }
+
+    /// The async handles one connection acts through (credential store,
+    /// records): gathered under a short manager lock, used freely.
+    pub fn connection_handles(&self) -> McpConnectionHandles {
+        McpConnectionHandles {
+            auth_storage: self.auth_storage_handle(),
+            store: Arc::clone(&self.connection_store),
+        }
+    }
+}
+
+/// The async handles for one connection's install/remove flow.
+#[derive(Clone)]
+pub struct McpConnectionHandles {
+    auth_storage: Arc<tokio::sync::Mutex<crate::auth::AuthStorage>>,
+    store: Arc<std::sync::Mutex<McpConnectionStore>>,
+}
+
+/// Remove one connection: delete its credential and its connection record
+/// in one step — the view's remove-account action. Returns whether the
+/// credential was removed.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the connection record cannot be
+/// written.
+///
+/// # Panics
+///
+/// Panics if the connection store mutex is poisoned.
+pub async fn remove_mcp_connection(
+    handles: &McpConnectionHandles,
+    server: &str,
+) -> Result<bool, String> {
+    let provider_id = format!("mcp:{server}");
+    let credential_removed = {
+        let mut auth = handles.auth_storage.lock().await;
+        auth.remove(&provider_id);
+        auth.drain_errors().is_empty()
+    };
+    let mut store = handles.store.lock().unwrap();
+    store
+        .remove(server)
+        .map_err(|error| format!("connection record write failed: {error}"))?;
+    Ok(credential_removed)
 }
 
 fn is_generic_server_name(name: &str) -> bool {

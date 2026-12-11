@@ -9,9 +9,9 @@ methods, so the agent writes ordinary Python:
     issues = await linear.list_issues(team="Engineering")
 
 Credentials live in the host's ``auth.json`` (single store, survives kernel
-rebuilds). This module reads that file directly for the common case; on token
-expiry it asks the host to refresh via ``rlm.host_request("mcp.refresh", ...)``
-and re-reads. Interactive login runs host-side, never here.
+rebuilds). This module reads that file directly for the common case; an expired
+token is unavailable (no credential refresh exists). Interactive login
+runs host-side, never here.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
-
-from . import host_request
 
 __all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
 
@@ -299,26 +297,11 @@ class McpIntegration:
         return None  # signal: needs refresh
 
     async def _resolve_token(self) -> str:
+        # No credential refresh exists anymore (mcp.refresh removed): a
+        # missing or expired token means the integration is not enabled.
         token = self._token()
         if token:
             return token
-        # Expired or missing-access: ask the host to refresh, then re-validate via
-        # _token() (which re-checks expiry) rather than trusting any access value.
-        if _read_auth(self._provider_id) is not None:
-            refresh_error: Exception | None = None
-            try:
-                await host_request("mcp.refresh", {"server": self.server})
-            except RuntimeError as exc:
-                refresh_error = exc
-            token = self._token()
-            if token:
-                return token
-            # A refresh that failed (vs. genuinely-absent creds) is a recoverable
-            # error; don't mislabel it as "not enabled / re-login".
-            if refresh_error is not None:
-                raise RuntimeError(
-                    f"Failed to refresh credentials for '{self.server}': {refresh_error}"
-                ) from refresh_error
         raise NotEnabled(self.server)
 
     # -- connection ---------------------------------------------------------

@@ -119,12 +119,11 @@ async fn build_headless_engine_with(
     // The stream reads the provider target per call (the switchable seam
     // the ACP pickers swap on a model switch; image-model routing swaps it
     // per dispatched batch).
-    // The settings' service tier (the fast mode) rides the target where
-    // the model serves it (TS `clampServiceTier`); the default tier sends
-    // nothing.
-    let service_tier =
-        uh_types::ai::clamp_service_tier(Some(&model), Some(settings.get_default_service_tier()))
-            .filter(|tier| *tier != uh_types::ai::ServiceTier::Default);
+    // The settings' service tier rides the target unclamped (the
+    // completions params forward it only for the openai provider); the
+    // default tier sends nothing.
+    let service_tier = Some(settings.get_default_service_tier())
+        .filter(|tier| *tier != uh_types::ai::ServiceTier::Default);
     let provider_target: ProviderTargetSlot =
         std::sync::Arc::new(std::sync::RwLock::new(Some(ProviderTarget {
             api_key: resolved.api_key.clone(),
@@ -163,11 +162,9 @@ async fn build_headless_engine_with(
     let agent_model: AgentModel = uh_agent::types::Model::from(model.clone());
 
     // TS `createAgentSessionServices` builds every CLI session — print
-    // included — on a manager whose `getUserServers`/`getCatalogSources`
-    // closures re-read settings on every resolution (construction and
-    // each later `refresh()`: the API the remote-catalog change
-    // subscription drives mid-session), and whose declared local catalog
-    // sources resolve. The session's `mcp.config` host handler keeps
+    // included — on a manager whose `getUserServers` closure re-reads
+    // settings on every resolution (construction and each later
+    // `refresh()`). The session's `mcp.config` host handler keeps
     // serving the registration-time integrations (the uh-core handler
     // design, shared with the daemon worker). Auth construction blocks;
     // run it off the async runtime like the engine's own gating does.

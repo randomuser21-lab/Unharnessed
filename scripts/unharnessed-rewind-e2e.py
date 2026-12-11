@@ -113,14 +113,10 @@ class Agent:
         self.work = base / "work"
         for folder in (self.agent_dir, home, self.work):
             folder.mkdir(parents=True, exist_ok=True)
-        catalog = json.loads((ROOT / "crates/uh-models/tests/fixtures/catalog.v1.json").read_text())
-        cache = {"url": "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json",
-                 "scope": "public", "fetchedAt": int(time.time() * 1000), "payload": catalog}
         files = {
             "settings.json": {"defaultProvider": "openrouter", "defaultModel": MODEL},
             "auth.json": {"openrouter": {"type": "api_key", "key": "sk-or-e2e"}},
             "models.json": {"providers": {"openrouter": {"baseUrl": f"http://127.0.0.1:{model.server.server_port}/api/v1"}}},
-            "models/provider-model-catalog.v1.json": cache,
         }
         for path, value in files.items():
             target = self.agent_dir / path

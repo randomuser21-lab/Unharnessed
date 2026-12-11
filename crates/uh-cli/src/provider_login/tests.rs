@@ -16,7 +16,6 @@ fn the_status_indicator_maps_the_ts_labels() {
                 source: Some(AuthSource::Stored),
                 ..Default::default()
             },
-            AuthType::ApiKey
         ),
         Some(AuthStatusIndicator {
             style: AuthStatusStyle::Success,
@@ -32,26 +31,14 @@ fn the_status_indicator_maps_the_ts_labels() {
                 label: Some("OPENAI_API_KEY".to_string()),
                 ..Default::default()
             },
-            AuthType::ApiKey
         ),
         Some(AuthStatusIndicator {
             style: AuthStatusStyle::Success,
             label: "env: OPENAI_API_KEY".to_string()
         })
     );
-    // An unconfigured OAuth row stays muted.
-    assert_eq!(
-        status_indicator(None, &AuthStatus::default(), AuthType::Oauth),
-        Some(AuthStatusIndicator {
-            style: AuthStatusStyle::Muted,
-            label: "unconfigured".to_string()
-        })
-    );
     // An unconfigured api-key row hides its meta (TS inline rule).
-    assert_eq!(
-        status_indicator(None, &AuthStatus::default(), AuthType::ApiKey),
-        None
-    );
+    assert_eq!(status_indicator(None, &AuthStatus::default()), None);
     // A stale credential warns.
     assert_eq!(
         status_indicator(
@@ -61,7 +48,6 @@ fn the_status_indicator_maps_the_ts_labels() {
                 label: Some("expired".to_string()),
                 ..Default::default()
             },
-            AuthType::Oauth
         ),
         Some(AuthStatusIndicator {
             style: AuthStatusStyle::Warning,
@@ -73,7 +59,8 @@ fn the_status_indicator_maps_the_ts_labels() {
 #[test]
 fn the_display_names_match_the_ts_map() {
     assert_eq!(display_name("openai"), "OpenAI");
-    assert_eq!(display_name("deepseek"), "DeepSeek");
+    assert_eq!(display_name("openai-compatible"), "OpenAI-Compatible");
+    assert_eq!(display_name("deepseek"), "deepseek");
     assert_eq!(display_name("a-custom-provider"), "a-custom-provider");
 }
 
@@ -108,7 +95,7 @@ async fn login_options_list_providers_only() {
         r#"{"providers":{"openai":{"baseUrl":"http://localhost:9","apiKey":"k","api":"openai-completions","models":[{"id":"m","name":"M","contextWindow":128000}]}}}"#,
     )
     .expect("write models.json");
-    let auth = ProviderAuth::new(dir.path(), agent.clone());
+    let auth = ProviderAuth::new(agent.clone());
     let rows = auth.login_options().await;
     // The operator's 2026-09-24 directive: /login is providers only —
     // the service rows (MCP OAuth integrations, the web search
@@ -123,15 +110,12 @@ async fn login_stores_an_api_key_and_logout_removes_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(&agent).expect("agent dir");
-    let auth = ProviderAuth::new(dir.path(), agent);
+    let auth = ProviderAuth::new(agent);
     let row = ProviderRow {
         id: "openai".to_string(),
         name: "OpenAI".to_string(),
-        auth_type: AuthType::ApiKey,
         status: None,
-        flow: AuthFlow::ApiKeyPrompt,
         configured: false,
-        available: true,
     };
     match auth.login(&row, Some("sk-test")).await {
         ProviderAuthOutcome::Status(message) => {

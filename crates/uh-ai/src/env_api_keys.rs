@@ -7,24 +7,6 @@
 pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
     let env_var = match provider {
         "openai" => "OPENAI_API_KEY",
-        "deepseek" => "DEEPSEEK_API_KEY",
-        "groq" => "GROQ_API_KEY",
-        "cerebras" => "CEREBRAS_API_KEY",
-        "xai" => "XAI_API_KEY",
-        "vercel-ai-gateway" => "AI_GATEWAY_API_KEY",
-        "zai" => "ZAI_API_KEY",
-        "minimax" => "MINIMAX_API_KEY",
-        "minimax-cn" => "MINIMAX_CN_API_KEY",
-        "moonshotai" | "moonshotai-cn" => "MOONSHOT_API_KEY",
-        "huggingface" => "HF_TOKEN",
-        "fireworks" => "FIREWORKS_API_KEY",
-        "opencode" | "opencode-go" => "OPENCODE_API_KEY",
-        "kimi-coding" => "KIMI_API_KEY",
-        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => "CLOUDFLARE_API_KEY",
-        "xiaomi" => "XIAOMI_API_KEY",
-        "xiaomi-token-plan-cn" => "XIAOMI_TOKEN_PLAN_CN_API_KEY",
-        "xiaomi-token-plan-ams" => "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
-        "xiaomi-token-plan-sgp" => "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
         _ => return None,
     };
     Some(vec![env_var])
@@ -89,10 +71,9 @@ mod tests {
             get_api_key_env_vars("openai").unwrap(),
             vec!["OPENAI_API_KEY"]
         );
-        assert_eq!(
-            get_api_key_env_vars("deepseek").unwrap(),
-            vec!["DEEPSEEK_API_KEY"]
-        );
+        // Removed providers configure via models.json, not env vars.
+        assert!(get_api_key_env_vars("deepseek").is_none());
+        assert!(get_api_key_env_vars("openai-compatible").is_none());
         assert!(get_api_key_env_vars("unknown-provider").is_none());
     }
 }

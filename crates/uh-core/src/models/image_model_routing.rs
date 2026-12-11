@@ -10,7 +10,7 @@
 //! invokes it once per dispatched batch and applies the result as the
 //! per-run model override.
 
-use uh_types::ai::{clamp_thinking_level, supports_fast_mode, ServiceTier};
+use uh_types::ai::{clamp_thinking_level, ServiceTier};
 
 use super::resolver::find_exact_model_reference_match;
 use uh_types::ai::{Model, ModelInput, ModelThinkingLevel};
@@ -104,12 +104,9 @@ pub fn resolve_image_model_override(
     Ok(Some(ResolvedImageModel {
         model: image_model.clone(),
         thinking_level: clamp_thinking_level(image_model, inputs.thinking_level),
-        service_tier: match inputs.service_tier {
-            Some(ServiceTier::Priority) if !supports_fast_mode(image_model) => {
-                Some(ServiceTier::Default)
-            }
-            other => other,
-        },
+        // The requested tier passes through unclamped (the completions
+        // params forward it only for the openai provider).
+        service_tier: inputs.service_tier,
     }))
 }
 
@@ -173,9 +170,10 @@ mod tests {
         let inputs = inputs(&session, Some("gpt-5.4-mini"), &available, false);
         let resolved = resolve_image_model_override(&inputs).unwrap().unwrap();
         assert_eq!(resolved.model.id, "gpt-5.4-mini");
-        // Thinking level and tier clamp to what the routed model supports.
+        // Thinking level clamps to what the routed model supports; the
+        // requested tier passes through.
         assert_eq!(resolved.thinking_level, ModelThinkingLevel::High);
-        assert_eq!(resolved.service_tier, Some(ServiceTier::Default));
+        assert_eq!(resolved.service_tier, Some(ServiceTier::Priority));
     }
 
     #[test]
@@ -235,12 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn priority_tier_kept_on_fast_mode_models() {
+    fn priority_tier_passes_through_to_the_image_model() {
         let session = model("gpt-5.4-text-only", false);
-        let image_model = Model {
-            api: "openai-responses".to_string(),
-            ..model("gpt-5.4", true)
-        };
+        let image_model = model("gpt-5.4", true);
         let available = vec![session.clone(), image_model];
         let inputs = inputs(&session, Some("openai/gpt-5.4"), &available, false);
         let resolved = resolve_image_model_override(&inputs).unwrap().unwrap();

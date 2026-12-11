@@ -111,13 +111,6 @@ impl WindowedSessionStore {
     pub fn ledger_state(&self) -> Option<&crate::ledger::LedgerState> {
         self.snapshot.ledger.as_ref()
     }
-    /// Whether the active branch already carries the Anthropic subscription
-    /// warning's shown marker (the once-per-session-lifecycle gate's
-    /// hydrated read; [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`]).
-    #[must_use]
-    pub fn anthropic_warning_shown(&self) -> bool {
-        self.snapshot.anthropic_warning_shown
-    }
     #[must_use]
     pub fn has_thinking_level(&self) -> bool {
         self.snapshot.thinking_present

@@ -12,7 +12,6 @@ use std::sync::LazyLock;
 
 use serde_json::{json, Map, Value};
 
-use crate::env_api_keys::get_env_api_key;
 use crate::event_stream::{create_assistant_message_event_stream, AssistantMessageEventStream};
 use crate::models::clamp_thinking_level;
 use crate::providers::simple_options::build_base_options;
@@ -55,23 +54,6 @@ impl OpenAICompletionsOptions {
     }
 }
 
-/// Anthropic-style `cache_control` payload on OpenAI-compat proxies.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct OpenAICompatCacheControl {
-    ttl: Option<&'static str>, // Some("1h") or None (default 5m)
-}
-
-impl OpenAICompatCacheControl {
-    fn to_json(&self) -> Value {
-        let mut map = Map::new();
-        map.insert("type".into(), json!("ephemeral"));
-        if let Some(ttl) = self.ttl {
-            map.insert("ttl".into(), json!(ttl));
-        }
-        Value::Object(map)
-    }
-}
-
 /// Fully resolved compat settings (`ResolvedOpenAICompletionsCompat`).
 // A flat capability-flag contract mirroring the upstream compat table; reshaping is an API change.
 #[allow(clippy::struct_excessive_bools)]
@@ -88,7 +70,6 @@ pub(crate) struct ResolvedCompat {
     pub requires_reasoning_content_on_assistant_messages: bool,
     pub thinking_format: crate::types::ThinkingFormat,
     pub supports_strict_mode: bool,
-    pub cache_control_format: Option<crate::types::CacheControlFormat>,
     pub send_session_affinity_headers: bool,
     pub supports_long_cache_retention: bool,
     pub zai_tool_stream: bool,
@@ -152,7 +133,6 @@ fn detect_compat(model: &Model) -> ResolvedCompat {
         vercel_gateway_routing: None,
         zai_tool_stream: false,
         supports_strict_mode: !is_moonshot && !is_cloudflare_ai_gateway,
-        cache_control_format: None,
         send_session_affinity_headers: false,
         supports_long_cache_retention: !(is_cloudflare_workers_ai || is_cloudflare_ai_gateway),
     }
@@ -202,9 +182,6 @@ pub(crate) fn get_compat(model: &Model) -> ResolvedCompat {
         supports_strict_mode: compat
             .supports_strict_mode
             .unwrap_or(detected.supports_strict_mode),
-        cache_control_format: compat
-            .cache_control_format
-            .or(detected.cache_control_format),
         send_session_affinity_headers: compat
             .send_session_affinity_headers
             .unwrap_or(detected.send_session_affinity_headers),
@@ -226,23 +203,6 @@ pub(crate) fn resolve_cache_retention(cache_retention: Option<CacheRetention>) -
     cache_retention
         .or(*CACHE_RETENTION_OVERRIDE)
         .unwrap_or(CacheRetention::Short)
-}
-
-pub(crate) fn get_compat_cache_control(
-    compat: &ResolvedCompat,
-    cache_retention: CacheRetention,
-) -> Option<OpenAICompatCacheControl> {
-    if compat.cache_control_format != Some(crate::types::CacheControlFormat::Anthropic)
-        || cache_retention == CacheRetention::None
-    {
-        return None;
-    }
-    let ttl = if cache_retention == CacheRetention::Long && compat.supports_long_cache_retention {
-        Some("1h")
-    } else {
-        None
-    };
-    Some(OpenAICompatCacheControl { ttl })
 }
 
 pub(crate) fn has_tool_history(messages: &[crate::types::Message]) -> bool {
@@ -300,10 +260,11 @@ pub(crate) fn stream_simple_openai_completions(
     context: &Context,
     options: Option<&SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
+    // No direct env fallback here: credential resolution (env, stale and
+    // runtime sources included) is the caller's AuthStorage job.
     let api_key = options
         .and_then(|options| options.base.api_key.clone())
-        .filter(|key| !key.is_empty())
-        .or_else(|| get_env_api_key(&model.provider));
+        .filter(|key| !key.is_empty());
     let Some(api_key) = api_key else {
         let (writer, reader) = create_assistant_message_event_stream();
         let mut message = AssistantMessage {

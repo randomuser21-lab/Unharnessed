@@ -91,19 +91,31 @@ impl AuthSourceCandidate {
 }
 
 /// The result of an API-key lookup.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct AuthApiKeyResult {
     pub api_key: Option<String>,
     pub source_token: Option<AuthSourceToken>,
     pub credential_type: Option<&'static str>,
 }
 
+// Manual `Debug`: the derived impl would print the resolved API key
+// into logs and panics.
+impl std::fmt::Debug for AuthApiKeyResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthApiKeyResult")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("source_token", &self.source_token)
+            .field("credential_type", &self.credential_type)
+            .finish()
+    }
+}
+
 // (The former OAuthIntegration seam was removed with the OAuth
 // credential shape: API keys need no refresh integration.)
 
 /// Environment credential source: the seam through which auth resolution
-/// reads ambient credentials (provider API-key variables and
-/// multi-variable ambient identity material such as AWS profiles). The production implementation reads the real process
+/// reads ambient credentials (provider API-key variables). The
+/// production implementation reads the real process
 /// environment via the shared env-var table in `uh-ai`; tests inject a fixed
 /// mapping so resolution order is deterministic and hermetic against
 /// ambient variables and parallel-test env mutation.
@@ -113,9 +125,6 @@ pub(crate) trait EnvCredentialSource: Send + Sync {
     fn key_names(&self, provider: &str) -> Option<Vec<String>>;
     /// The provider's API key from the environment, if any.
     fn api_key(&self, provider: &str) -> Option<String>;
-    /// Identity material for ambient multi-variable credential sources
-    /// (AWS profiles, container credentials, Google ADC projects).
-    fn ambient_identity_material(&self, provider: &str) -> String;
 }
 
 /// Process-environment credential source (production).
@@ -135,9 +144,6 @@ impl EnvCredentialSource for NoEnvCredentials {
         None
     }
 
-    fn ambient_identity_material(&self, provider: &str) -> String {
-        provider.to_string()
-    }
 }
 
 impl EnvCredentialSource for ProcessEnvCredentials {
@@ -149,52 +155,6 @@ impl EnvCredentialSource for ProcessEnvCredentials {
         uh_ai::env_api_keys::get_env_api_key(provider)
     }
 
-    fn ambient_identity_material(&self, provider: &str) -> String {
-        let env = |name: &str| std::env::var(name).unwrap_or_default();
-        match provider {
-            "amazon-bedrock" => {
-                if !env("AWS_PROFILE").is_empty() {
-                    return format!("amazon-bedrock:profile:{}", env("AWS_PROFILE"));
-                }
-                if !env("AWS_ACCESS_KEY_ID").is_empty() {
-                    return format!(
-                        "amazon-bedrock:access-key:{}:{}:{}",
-                        env("AWS_ACCESS_KEY_ID"),
-                        env("AWS_SECRET_ACCESS_KEY"),
-                        env("AWS_SESSION_TOKEN")
-                    );
-                }
-                if !env("AWS_BEARER_TOKEN_BEDROCK").is_empty() {
-                    return format!("amazon-bedrock:bearer:{}", env("AWS_BEARER_TOKEN_BEDROCK"));
-                }
-                for (name, prefix) in [
-                    ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "ecs-relative"),
-                    ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "ecs-full"),
-                    ("AWS_WEB_IDENTITY_TOKEN_FILE", "web-identity"),
-                ] {
-                    if !env(name).is_empty() {
-                        return format!("amazon-bedrock:{prefix}:{}", env(name));
-                    }
-                }
-                provider.to_string()
-            }
-            "google-vertex" => format!(
-                "google-vertex:{}:{}:{}",
-                if env("GOOGLE_CLOUD_PROJECT").is_empty() {
-                    env("GCLOUD_PROJECT")
-                } else {
-                    env("GOOGLE_CLOUD_PROJECT")
-                },
-                env("GOOGLE_CLOUD_LOCATION"),
-                if env("GOOGLE_APPLICATION_CREDENTIALS").is_empty() {
-                    "application-default".to_string()
-                } else {
-                    env("GOOGLE_APPLICATION_CREDENTIALS")
-                }
-            ),
-            other => other.to_string(),
-        }
-    }
 }
 
 /// Fallback key resolver (custom provider configs).
@@ -221,5 +181,7 @@ pub struct AuthStorage {
     /// material itself (env reads, stored-value resolution, the fallback
     /// resolver) is recomputed on every call, and stale checks run against
     /// the memoized candidate — candidates are immutable.
-    candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>,  // key is "source:provider"
+    // Outer key is "source:provider"; the inner key is the SHA-256
+    // fingerprint of the candidate material (never the material itself).
+    candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>
 }

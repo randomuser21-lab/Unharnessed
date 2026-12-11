@@ -17,23 +17,6 @@ fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpMa
         auth_storage: test_auth_storage(),
         get_user_servers: Box::new(move || user_servers.clone()),
         agent_dir: None,
-        get_catalog_sources: None,
-        remote_source: None,
-    })
-}
-
-/// A manager whose remote catalog holds Linear and Notion (fixture).
-fn catalog_manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpManager {
-    McpManager::new(McpManagerOptions {
-        auth_storage: test_auth_storage(),
-        get_user_servers: Box::new(move || user_servers.clone()),
-        agent_dir: None,
-        get_catalog_sources: None,
-        remote_source: Some(Box::new(|| {
-            Some(crate::mcp::catalog_schema::fixture_catalog(&[
-                "linear", "notion",
-            ]))
-        })),
     })
 }
 
@@ -78,7 +61,8 @@ fn stdio_and_env_token_servers_are_enabled() {
     // The env-var server stays disabled until SEARCH_TOKEN is set in the
     // environment (bearer-token auth requires the token at hand).
     assert!(!generic.contains(&"search".to_string()));
-    // A user server sharing a catalog service's id owns it.
+    // A user-declared stdio server named like a formerly catalogued
+    // service is simply enabled.
     let mut override_servers = HashMap::new();
     override_servers.insert(
         "linear".to_string(),
@@ -94,7 +78,7 @@ fn stdio_and_env_token_servers_are_enabled() {
             call_timeout_ms: None,
         },
     );
-    let manager = catalog_manager_with(Some(override_servers));
+    let manager = manager_with(Some(override_servers));
     assert!(manager
         .get_enabled_persistent_generic_servers()
         .contains(&"linear".to_string()));
