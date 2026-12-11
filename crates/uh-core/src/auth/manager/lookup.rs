@@ -1,9 +1,9 @@
 //! The API-key lookup arm: resolution walk over the candidate sources
-//! (runtime override, stored, environment, fallback) with the staleness
+//! (runtime override, stored, fallback) with the staleness
 //! gate and the passthrough `get_api_key` (TS getApiKey). The former
 //! OAuth refresh arm was removed with the OAuth credential shape.
 
-use super::{resolve_config_value, resolve_config_value_uncached, AuthApiKeyResult, AuthCredential, AuthStorage, ProviderId};
+use super::{AuthApiKeyResult, AuthCredential, AuthStorage, ProviderId};
 
 impl AuthStorage {
     pub fn get_api_key_with_source_token(
@@ -28,9 +28,6 @@ impl AuthStorage {
             }
         }
 
-        let env_key = self.env_credentials.api_key(provider_id.as_str());
-        let env_candidate = self.environment_candidate(&provider_id);
-
         // 2. Stored credential (API keys only: legacy oauth /
         // mcp_static_token entries never reach here, they deserialize
         // to no credential in `AuthStorageData::credential`).
@@ -38,13 +35,8 @@ impl AuthStorage {
             if let Some(candidate) = self.stored_candidate(&provider_id) {
                 if !self.is_stale(&provider_id, &candidate) {
                     let AuthCredential::ApiKey { key } = &credential;
-                    let has_stale_record =
-                        !self.matching_stale(&provider_id, &candidate).is_empty();
-                    let api_key = if key.starts_with('!') && has_stale_record {
-                        resolve_config_value_uncached(key)
-                    } else {
-                        resolve_config_value(key)
-                    };
+                    // Literal only: no command execution, no env lookup.
+                    let api_key = Some(key.clone());
                     return AuthApiKeyResult {
                         api_key,
                         source_token: Self::token_for(&provider_id, &candidate),
@@ -54,18 +46,7 @@ impl AuthStorage {
             }
         }
 
-        // 3. Environment.
-        if let (Some(api_key), Some(candidate)) = (env_key, env_candidate) {
-            if !self.is_stale(&provider_id, &candidate) {
-                return AuthApiKeyResult {
-                    api_key: Some(api_key),
-                    source_token: Self::token_for(&provider_id, &candidate),
-                    credential_type: None,
-                };
-            }
-        }
-
-        // 4. Fallback resolver.
+        // 3. Fallback resolver.
         if include_fallback {
             if let Some(candidate) = self.fallback_candidate(&provider_id) {
                 if !self.is_stale(&provider_id, &candidate) {

@@ -7,7 +7,6 @@
 //! never a startup failure.
 
 pub(crate) mod manager;
-pub(crate) mod resolve_config_value;
 pub(crate) mod storage;
 pub(crate) mod types;
 

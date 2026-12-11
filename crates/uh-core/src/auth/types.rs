@@ -163,6 +163,10 @@ impl AuthStorageData {
 pub enum AuthSource {
     Stored,
     Runtime,
+    // No producer: environment-variable keys were deleted with
+    // the env-key resolution in uh-ai. The variant is retained only so the
+    // not-yet-deleted surfaces' exhaustive matches keep compiling
+    // until the merge that removes them; new code must not produce it.
     Environment,
     Fallback,
     /// Marked stale; kept for a later explicit re-login.

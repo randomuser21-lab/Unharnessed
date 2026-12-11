@@ -5,15 +5,12 @@ use super::*;
 use std::sync::Arc;
 
 use super::super::storage::FileAuthStorageBackend;
-use super::{
-    AuthStorage, EnvCredentialSource, FallbackResolver, NoEnvCredentials, ProcessEnvCredentials,
-};
+use super::{AuthStorage, FallbackResolver};
 
 impl AuthStorage {
     pub fn from_storage(storage: Arc<dyn AuthStorageBackend>) -> Self {
         let mut auth = Self {
             storage,
-            env_credentials: Arc::new(ProcessEnvCredentials),
             data: AuthStorageData::default(),
             runtime_overrides: HashMap::new(),
             stale_namespace: None,
@@ -38,32 +35,6 @@ impl AuthStorage {
     }
 
     pub fn in_memory(data: &AuthStorageData) -> Self {
-        Self::in_memory_with_env_source(data, Arc::new(ProcessEnvCredentials))
-    }
-
-    /// In-memory storage with no ambient environment source: hermetic
-    /// resolution for embedded hosts and test harnesses that must pin the
-    /// model catalog scope (an ambient provider credential variable
-    /// cannot make models available through this storage). Otherwise
-    /// behaves like [`AuthStorage::in_memory`].
-    pub fn in_memory_without_env(data: &AuthStorageData) -> Self {
-        Self::in_memory_with_env_source(data, Arc::new(NoEnvCredentials))
-    }
-
-    /// In-memory storage with an injected environment source: hermetic
-    /// resolution for tests and embedded hosts (no ambient env reads).
-    #[cfg(test)]
-    pub(crate) fn in_memory_with_env(
-        data: &AuthStorageData,
-        env_credentials: Arc<dyn EnvCredentialSource>,
-    ) -> Self {
-        Self::in_memory_with_env_source(data, env_credentials)
-    }
-
-    fn in_memory_with_env_source(
-        data: &AuthStorageData,
-        env_credentials: Arc<dyn EnvCredentialSource>,
-    ) -> Self {
         let backend: Arc<dyn AuthStorageBackend> =
             Arc::new(crate::auth::storage::InMemoryAuthStorageBackend::default());
         let content = serde_json::to_string_pretty(&data.0).unwrap_or_default();
@@ -75,7 +46,6 @@ impl AuthStorage {
             .ok();
         let mut auth = Self {
             storage: backend,
-            env_credentials,
             data: AuthStorageData::default(),
             runtime_overrides: HashMap::new(),
             stale_namespace: None,
