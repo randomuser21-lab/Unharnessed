@@ -1,10 +1,10 @@
 //! Auth storage backends: locked JSON file (0o600, atomic writes) and
 //! in-memory (tests, embedded hosts). Port of the auth-storage backends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 
@@ -118,9 +118,20 @@ impl FileAuthStorageBackend {
 
     /// TS `acquireLockSyncWithRetry`: 10 attempts, 20ms apart, retrying only
     /// contention (ELOCKED); other errors fail fast.
+    ///
+    /// The retry sleep is deliberately synchronous (TS parity, accepted):
+    /// the TS product's acquire is sync on its single thread, and an async
+    /// acquisition here would need an async trait threaded through every
+    /// sync caller for a worst case of 9 x 20ms. Same-process contention
+    /// never reaches this retry - [`process_lock`] serializes it first -
+    /// so the sleep only ever fires against another process's holder, and
+    /// [`crate::platform::retry_sleep`] hands the runtime worker back on a
+    /// multi-thread runtime instead of parking it. No sleep follows the
+    /// final attempt: it would hold the process lock for a retry that
+    /// never comes.
     fn acquire_lock(&self) -> Result<LockGuard> {
         let mut last_error: Option<std::io::Error> = None;
-        for _ in 1..=10 {
+        for attempt in 1..=10 {
             match LockGuard::acquire(&self.auth_path, STALE_AFTER) {
                 Ok(guard) => return Ok(guard),
                 // Only lock contention retries; open failures fail fast.
@@ -131,7 +142,9 @@ impl FileAuthStorageBackend {
                 }
                 Err(error) => return Err(error.into()),
             }
-            crate::platform::retry_sleep(std::time::Duration::from_millis(20));
+            if attempt < 10 {
+                crate::platform::retry_sleep(std::time::Duration::from_millis(20));
+            }
         }
         Err(anyhow::anyhow!(
             "Failed to acquire auth storage lock: {}",
@@ -162,6 +175,51 @@ fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// How many per-document process locks the registry retains before the
+/// least recently used path is evicted: a long-lived process walking
+/// many agent dirs must not grow the registry without bound.
+const PROCESS_LOCKS_LIMIT: usize = 32;
+
+/// The per-path process locks, in least-recently-used order (front is
+/// oldest): `Weak` handles, so an entry whose holders have all dropped
+/// their `Arc` is dead weight a later lookup prunes instead of a mutex
+/// kept for the life of the process.
+#[derive(Default)]
+struct ProcessLocks {
+    order: VecDeque<PathBuf>,
+    map: HashMap<PathBuf, Weak<Mutex<()>>>,
+}
+
+impl ProcessLocks {
+    fn get_or_insert(&mut self, path: &Path) -> Arc<Mutex<()>> {
+        // Prune entries no caller holds any more, from both halves.
+        self.map.retain(|_, lock| lock.upgrade().is_some());
+        self.order.retain(|seen| self.map.contains_key(seen));
+        if let Some(lock) = self.map.get(path).and_then(Weak::upgrade) {
+            self.touch(path);
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        self.map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+        self.order.push_back(path.to_path_buf());
+        while self.map.len() > PROCESS_LOCKS_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        lock
+    }
+
+    /// Mark `path` the newest, dropping the place it had.
+    fn touch(&mut self, path: &Path) {
+        if let Some(at) = self.order.iter().position(|seen| seen == path) {
+            self.order.remove(at);
+        }
+        self.order.push_back(path.to_path_buf());
+    }
+}
+
 /// Same-process serialization for one auth document.
 ///
 /// The TS product runs its synchronous auth lock on a single thread, so two
@@ -174,9 +232,13 @@ fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
 /// the microseconds the small read/modify/write holds; the file protocol
 /// and its retry semantics are untouched, so a foreign holder (another
 /// process) still surfaces `WouldBlock` and still takes the 10x20ms
-/// retry. Each path's mutex is created once and held in an
-/// `Arc<Mutex<()>>` in the registry for the life of the process
-/// (a handful of documents per process, a `Mutex<()>` each).
+/// retry. The registry is bounded ([`PROCESS_LOCKS_LIMIT`] entries,
+/// least-recently-used eviction, the session window cache's pattern):
+/// it holds only a `Weak` per path, entries whose last holder dropped
+/// are pruned on the next lookup, and evicting a still-held entry only
+/// loses this same-process pre-serialization for that path (the next
+/// caller mints a fresh mutex) - the file protocol above remains the
+/// correctness mechanism.
 ///
 /// The mutex is a leaf: the locked section performs only the document's
 /// own filesystem operations and the caller's `update` callback, and no
@@ -184,14 +246,12 @@ fn refresh_lock_path(auth_path: &Path, provider: &ProviderId) -> PathBuf {
 /// file protocol is the correctness mechanism, so a poisoned mutex is
 /// recovered instead of propagated.
 fn process_lock(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut registry = registry.lock().expect("auth process-lock registry");
-    Arc::clone(
-        registry
-            .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    static LOCKS: OnceLock<Mutex<ProcessLocks>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(ProcessLocks::default()));
+    locks
+        .lock()
+        .expect("auth process-lock registry")
+        .get_or_insert(path)
 }
 
 /// The stat identity a cached read is validated against: device, inode,
@@ -202,7 +262,9 @@ fn process_lock(path: &Path) -> Arc<Mutex<()>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     dev: u64,
-    ino: u64,
+    // u64 inode on Unix; the 128-bit Windows file ID (volume serial in
+    // `dev`) on Windows.
+    ino: u128,
     mtime_sec: i64,
     mtime_nsec: i64,
     len: u64,
@@ -212,11 +274,11 @@ struct FileIdentity {
 // platforms - unwrapping only this arm would split the contract.
 #[allow(clippy::unnecessary_wraps)]
 #[cfg(unix)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+fn stat_identity(_path: &Path, metadata: &fs::Metadata) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     Some(FileIdentity {
         dev: metadata.dev(),
-        ino: metadata.ino(),
+        ino: u128::from(metadata.ino()),
         mtime_sec: metadata.mtime(),
         mtime_nsec: metadata.mtime_nsec(),
         len: metadata.len(),
@@ -224,20 +286,124 @@ fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 #[cfg(windows)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+fn stat_identity(path: &Path, metadata: &fs::Metadata) -> Option<FileIdentity> {
     let modified = metadata.modified().ok()?;
     let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    // The stable identity: volume serial + 128-bit file ID, the Windows
+    // analogue of (dev, ino) - an atomic rename onto the path mints a
+    // new file ID even when the replacement lands within the same
+    // mtime tick at the same length. When the handle query is
+    // unavailable the identity degrades to mtime+length alone, which
+    // still catches every writer that rewrites in place.
+    let (dev, ino) = win32::file_id(path).unwrap_or((0, 0));
     Some(FileIdentity {
-        dev: 0,
-        ino: 0,
+        dev,
+        ino,
         mtime_sec: since.as_secs() as i64,
         mtime_nsec: since.subsec_nanos() as i64,
         len: metadata.len(),
     })
 }
 
+/// The kernel32 file-ID surface (`GetFileInformationByHandleEx` with
+/// `FileIdInfo`), hand-declared like the lock-dir probe (repo policy:
+/// pinned constants/externs, no windows-sys dependency).
+#[cfg(windows)]
+mod win32 {
+    #![allow(non_snake_case)]
+
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// `winnt.h`: read-only attribute access, enough for the query.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    /// `winnt.h` `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`:
+    /// a concurrent atomic rename onto the path must not be blocked.
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    /// `winbase.h`: `OPEN_EXISTING`.
+    const OPEN_EXISTING: u32 = 3;
+    /// `winbase.h`: `CreateFileW` returns this (not null) on failure.
+    const INVALID_HANDLE_VALUE: isize = -1;
+    /// `FILE_INFO_BY_HANDLE_CLASS`: `FileIdInfo` (volume serial + a
+    /// 128-bit file identifier that outlives renames of other files).
+    const FILE_ID_INFO: u32 = 21;
+
+    /// `FILE_FILE_ID_INFO`: `LARGE_INTEGER VolumeSerialNumber` followed
+    /// by the 16-byte `FILE_ID_128`.
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: i64,
+        file_id: [u8; 16],
+    }
+
+    type Handle = *mut c_void;
+
+    extern "system" {
+        fn CreateFileW(
+            filename: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandleEx(
+            handle: Handle,
+            info_class: u32,
+            info_buffer: *mut c_void,
+            info_buffer_size: u32,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    /// `(volume serial, file ID)` for the file at `path`, or `None` when
+    /// the handle cannot be opened or the query fails (a filesystem
+    /// without file IDs, a sharing violation) - the caller degrades to
+    /// its mtime+length identity.
+    pub(super) fn file_id(path: &Path) -> Option<(u64, u128)> {
+        let info_size = u32::try_from(std::mem::size_of::<FileIdInfo>()).ok()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info = FileIdInfo {
+            volume_serial_number: 0,
+            file_id: [0; 16],
+        };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ID_INFO,
+                (&mut info as *mut FileIdInfo).cast::<c_void>(),
+                info_size,
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            u64::from_ne_bytes(info.volume_serial_number.to_ne_bytes()),
+            u128::from_le_bytes(info.file_id),
+        ))
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
-fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
+fn stat_identity(_path: &Path, _metadata: &fs::Metadata) -> Option<FileIdentity> {
     None
 }
 
@@ -248,15 +414,55 @@ struct CachedRead {
 }
 
 /// Validated content per auth document, process-wide: the read-through
-/// cache for [`FileAuthStorageBackend::read`]. Entries live for the process
-/// (a handful of small documents per process, mirroring the process-lock
-/// registry's lifetime policy); a stat identity that no longer matches
-/// simply misses and re-reads, so entries never outlive their file.
-static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRead>>> = OnceLock::new();
+/// cache for [`FileAuthStorageBackend::read`], bounded to
+/// [`READ_CACHE_LIMIT`] entries with least-recently-used eviction (the
+/// same pattern as the process-lock registry above). A stat identity
+/// that no longer matches simply misses and re-reads, so an evicted
+/// entry costs one locked read, never correctness.
+static READ_CACHE: OnceLock<Mutex<ReadCache>> = OnceLock::new();
+
+/// How many validated documents the read-through cache retains.
+const READ_CACHE_LIMIT: usize = 16;
+
+/// The validated documents held in memory, in least-recently-used
+/// order: the front is the oldest, the back the newest.
+#[derive(Default)]
+struct ReadCache {
+    order: VecDeque<PathBuf>,
+    map: HashMap<PathBuf, CachedRead>,
+}
+
+impl ReadCache {
+    fn get(&mut self, path: &Path) -> Option<&CachedRead> {
+        if self.map.contains_key(path) {
+            self.touch(path);
+        }
+        self.map.get(path)
+    }
+
+    fn insert(&mut self, path: &Path, entry: CachedRead) {
+        self.map.insert(path.to_path_buf(), entry);
+        self.touch(path);
+        while self.map.len() > READ_CACHE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    /// Mark `path` the newest, dropping the place it had.
+    fn touch(&mut self, path: &Path) {
+        if let Some(at) = self.order.iter().position(|seen| seen == path) {
+            self.order.remove(at);
+        }
+        self.order.push_back(path.to_path_buf());
+    }
+}
 
 /// The process-wide read-through cache, created on first use.
-fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
-    READ_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn read_cache() -> &'static Mutex<ReadCache> {
+    READ_CACHE.get_or_init(|| Mutex::new(ReadCache::default()))
 }
 
 impl AuthStorageBackend for FileAuthStorageBackend {
@@ -275,9 +481,9 @@ impl AuthStorageBackend for FileAuthStorageBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_identity = fs::metadata(&self.auth_path)
             .ok()
-            .and_then(|metadata| stat_identity(&metadata));
+            .and_then(|metadata| stat_identity(&self.auth_path, &metadata));
         if let Some(identity) = now_identity {
-            let cache = read_cache()
+            let mut cache = read_cache()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get(&self.auth_path) {
@@ -294,7 +500,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         // with this read is the document as it now stands.
         let now_identity = fs::metadata(&self.auth_path)
             .ok()
-            .and_then(|metadata| stat_identity(&metadata));
+            .and_then(|metadata| stat_identity(&self.auth_path, &metadata));
         let guard = self.acquire_lock()?;
         let content = fs::read_to_string(&self.auth_path).ok();
         drop(guard);
@@ -303,7 +509,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
-                    self.auth_path.clone(),
+                    &self.auth_path,
                     CachedRead {
                         identity,
                         content: content.to_string(),
@@ -327,7 +533,8 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         let current = fs::read_to_string(&self.auth_path).ok();
         let ((), next) = update(current)?;
         if let Some(next) = next {
-            super::super::settings::storage::atomic_write(&self.auth_path, &next)?;
+            super::super::settings::storage::atomic_write(&self.auth_path, &next)
+                .with_context(|| format!("writing {}", self.auth_path.display()))?;
             // The rename landed the temp file's permissions in place of the
             // document's; re-assert owner-only on the final path so a
             // permissive parent cannot leave the saved credentials exposed
