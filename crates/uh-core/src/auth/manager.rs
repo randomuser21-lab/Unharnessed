@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::resolve_config_value::{resolve_config_value, resolve_config_value_uncached};
 use super::storage::{parse_storage_data, AuthStorageBackend};
-use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStorageData};
+use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStorageData, ProviderId};
 
 // The inline unit battery lives in the child module at the same tree
 // position (auth::manager::tests); its use-super glob keeps resolving
@@ -84,18 +84,18 @@ pub(super) fn refresh_flight(provider: &str) -> std::sync::MutexGuard<'static, (
 /// token keeps the marking tied to one credential value — a rotated token is
 /// a different candidate and resolves without an explicit clear.
 type SharedStaleSources =
-    std::sync::Mutex<HashMap<(Option<PathBuf>, String), Vec<AuthSourceToken>>>;
+    std::sync::Mutex<HashMap<(Option<PathBuf>, ProviderId), Vec<AuthSourceToken>>>;
 
 pub(super) fn shared_stale_sources() -> &'static SharedStaleSources {
     static SHARED: std::sync::OnceLock<SharedStaleSources> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-pub(super) fn shared_stale(provider: &str, namespace: &std::path::Path) -> Vec<AuthSourceToken> {
+pub(super) fn shared_stale(provider: &ProviderId, namespace: &std::path::Path) -> Vec<AuthSourceToken> {
     shared_stale_sources()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(Some(namespace.to_path_buf()), provider.to_string()))
+        .get(&(Some(namespace.to_path_buf()), provider.clone()))
         .cloned()
         .unwrap_or_default()
 }
@@ -280,11 +280,11 @@ pub struct AuthStorage {
     oauth: Arc<dyn OAuthIntegration>,
     env_credentials: Arc<dyn EnvCredentialSource>,
     data: AuthStorageData,
-    runtime_overrides: HashMap<String, String>,
+    runtime_overrides: HashMap<ProviderId, String>,
     /// The auth document this storage serves, when one exists. Key for the
     /// process-shared stale markings; `None` for in-memory/test storages.
     stale_namespace: Option<PathBuf>,
-    stale_auth_sources: HashMap<String, Vec<AuthSourceToken>>,
+    stale_auth_sources: HashMap<ProviderId, Vec<AuthSourceToken>>,
     fallback_resolver: Option<FallbackResolver>,
     load_error: Option<String>,
     errors: Vec<String>,
@@ -294,5 +294,5 @@ pub struct AuthStorage {
     /// material itself (env reads, stored-value resolution, the fallback
     /// resolver) is recomputed on every call, and stale checks run against
     /// the memoized candidate — candidates are immutable.
-    candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>,
+    candidate_memos: std::sync::Mutex<HashMap<String, (String, AuthSourceCandidate)>>,  // key is "source:provider"
 }
