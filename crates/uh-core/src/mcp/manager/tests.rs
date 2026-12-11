@@ -16,11 +16,9 @@ fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpMa
     McpManager::new(McpManagerOptions {
         auth_storage: test_auth_storage(),
         get_user_servers: Box::new(move || user_servers.clone()),
-        begin_login: None,
         agent_dir: None,
         get_catalog_sources: None,
         remote_source: None,
-        probe_override: None,
     })
 }
 
@@ -29,7 +27,6 @@ fn catalog_manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) 
     McpManager::new(McpManagerOptions {
         auth_storage: test_auth_storage(),
         get_user_servers: Box::new(move || user_servers.clone()),
-        begin_login: None,
         agent_dir: None,
         get_catalog_sources: None,
         remote_source: Some(Box::new(|| {
@@ -37,7 +34,6 @@ fn catalog_manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) 
                 "linear", "notion",
             ]))
         })),
-        probe_override: None,
     })
 }
 

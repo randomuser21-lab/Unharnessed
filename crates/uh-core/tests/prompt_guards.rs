@@ -151,7 +151,6 @@ const INTERNAL_HOST_REQUESTS: &[&str] = &[
     "model.info",
     "mcp.config",
     "mcp.refresh",
-    "mcp.begin_login",
     "bash.completed",
     "bash.consumed",
 ];
