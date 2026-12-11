@@ -3,7 +3,6 @@
 use super::*;
 use crate::auth::manager::AuthStorage;
 use crate::auth::types::AuthStorageData;
-use std::sync::Arc;
 
 fn auth_with(data: &serde_json::Value) -> AuthStorage {
     let data = AuthStorageData(data.as_object().cloned().unwrap_or_default());

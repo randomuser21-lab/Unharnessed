@@ -1,12 +1,11 @@
-//! The manager-catalog unit battery: the resolution order, the endpoint
-//! pinning, the paste install, and the demand-driven verification.
+//! The manager-catalog unit battery: the resolution order and the
+//! endpoint pinning. (The paste-install and OAuth-grant tests were
+//! removed with those credential flows.)
 use super::*;
 use crate::mcp::catalog_schema::{parse_plugins_catalog, McpServiceEntry};
-use crate::mcp::catalog_views::{fresh_mcp_login_allowed, is_pasteable_token_service};
+use crate::mcp::connection_store::new_pending_record;
 use crate::mcp::connection_store::McpRecordStatus as RecordStatus;
 use crate::mcp::now_ms;
-use crate::mcp::probe::McpEndpointProbeImpl;
-use crate::mcp::probe::ProbeOutcome;
 use crate::mcp::McpManagerOptions;
 use crate::mcp::McpServerConfig;
 use std::collections::HashMap;
@@ -32,25 +31,6 @@ fn entry_json(server: &str, url: &str) -> serde_json::Value {
     })
 }
 
-fn pasteable_entry_json(server: &str, url: &str) -> serde_json::Value {
-    serde_json::json!({
-        "server": server, "service": server, "label": server, "url": url,
-        "aliases": [],
-        "transport": { "type": "http", "url": url },
-        "auth": { "strategy": "api_key", "clientRegistration": "unknown" },
-        "setup": {
-            "status": "requires-setup",
-            "reason": "paste a token",
-            "fields": [
-                { "id": "SERVICE_PAT_TOKEN", "label": "SERVICE_PAT_TOKEN",
-                  "required": true, "kind": "bearer-token", "credentialSet": "pat" }
-            ]
-        },
-        "verification": { "status": "unverified" },
-        "legacyBuiltin": false, "provenance": [{ "source": "prime" }]
-    })
-}
-
 fn catalog_from_entries(entries: &[serde_json::Value]) -> Vec<McpServiceEntry> {
     let doc = serde_json::json!({ "version": 2, "counts": {}, "entries": entries });
     parse_plugins_catalog(doc.to_string().as_bytes())
@@ -68,7 +48,6 @@ fn manager_with_remote(agent_dir: PathBuf, remote: Vec<McpServiceEntry>) -> McpM
         // manager instances like the product paths.
         auth_storage: crate::auth::AuthStorage::create(&agent_dir),
         get_user_servers: no_user_servers(),
-        begin_login: None,
         agent_dir: Some(agent_dir),
         get_catalog_sources: None,
         remote_source: Some(Box::new(move || {
@@ -79,7 +58,6 @@ fn manager_with_remote(agent_dir: PathBuf, remote: Vec<McpServiceEntry>) -> McpM
                 entries,
             })
         })),
-        probe_override: None,
     })
 }
 
@@ -142,13 +120,14 @@ fn resolution_order_local_remote() {
         .any(|service| service.service_id == "remote-only"));
     // The remote-only entry is never connectable through a user server
     // shadow until the user owns the id (dead shadows are dropped in
-    // views) — and fresh login only runs on ready, oauth, concrete
-    // entries.
-    let remote_only = descriptors
+    // views).
+    assert!(descriptors
         .iter()
         .find(|service| service.service_id == "remote-only")
-        .expect("remote-only");
-    assert!(fresh_mcp_login_allowed(remote_only));
+        .expect("remote-only")
+        .transport
+        .endpoint()
+        .is_some());
 }
 
 /// ENDPOINT PINNING: an installed connection keeps its approved record
@@ -174,8 +153,7 @@ fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
         ))
         .map_err(|_| ())
         .unwrap();
-    // Make the record connected (a verified handshake in the past) and
-    // store the OAuth grant the handshake proved, bound to endpoint A.
+    // Make the record connected (a verified handshake in the past).
     {
         let mut record = store.get("pinned-service").cloned().unwrap();
         record.status = RecordStatus::Connected;
@@ -183,25 +161,6 @@ fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
         store.upsert(&record).map_err(|_| ()).unwrap();
     }
     drop(store);
-    {
-        let storage = manager.auth_storage_handle();
-        let mut auth = futures::executor::block_on(storage.lock());
-        auth.set(
-            "mcp:pinned-service",
-            AuthCredential::Oauth {
-                access: "pinned-access".to_string(),
-                refresh: Some("pinned-refresh".to_string()),
-                expires: (now_ms() as i64) + 3_600_000,
-                account_id: None,
-                endpoint: Some(endpoint_a.to_string()),
-                token_endpoint: None,
-                client_id: None,
-                resource: None,
-                issuer: None,
-                enterprise_url: None,
-            },
-        );
-    }
     // Re-resolve at endpoint A: the integration serves A.
     manager.refresh();
     assert_eq!(
@@ -225,12 +184,11 @@ fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
         "the pin survives the catalog URL change"
     );
     // And the record remains manageable: the live view still lists it.
-    let pinned_view = manager
+    let _pinned_view = manager
         .service_catalog_views()
         .into_iter()
         .find(|view| view.service_id == "pinned-service")
         .expect("the pinned connection stays manageable");
-    assert_eq!(pinned_view.connection_status.as_str(), "connected");
 }
 
 /// A vanished source keeps a durable pin built from the record: the
@@ -261,16 +219,13 @@ fn vanished_sources_pin_from_the_record_and_stay_manageable() {
         .expect("pinned from the record");
     assert!(pinned.pinned_from_record);
     assert_eq!(pinned.transport.endpoint(), Some(endpoint));
-    // Never one-click connectable, but still manageable (live view row).
-    assert!(!fresh_mcp_login_allowed(pinned));
+    // Still manageable (live view row below).
     let vanished_view = manager
         .service_catalog_views()
         .into_iter()
         .find(|view| view.service_id == "vanished-service")
         .expect("the pinned connection stays manageable (verify/disconnect)");
     assert_eq!(vanished_view.connection_status.as_str(), "not_connected");
-    // The pinned service is NOT offered as pasteable (it is ready-shaped).
-    assert!(!is_pasteable_token_service(pinned));
 }
 
 /// The pinned-definition hint needs PROOF: a record whose service is
@@ -324,11 +279,9 @@ fn pinned_hint_stays_silent_without_a_snapshot() {
     let mut manager = McpManager::new(McpManagerOptions {
         auth_storage: crate::auth::AuthStorage::create(agent_dir.path()),
         get_user_servers: no_user_servers(),
-        begin_login: None,
         agent_dir: Some(agent_dir.path().to_path_buf()),
         get_catalog_sources: None,
         remote_source: Some(Box::new(|| None)),
-        probe_override: None,
     });
     {
         let mut store = manager.connection_store.lock().unwrap();
@@ -389,197 +342,6 @@ fn pinned_hint_stays_hidden_when_the_snapshot_defines_the_service() {
         view.setup_hint.as_deref(),
         Some(crate::mcp::catalog_plugin_views::PINNED_FROM_RECORD_HINT),
         "a service the snapshot defines never renders the pin hint"
-    );
-}
-
-/// A fake probe: records the (url, token) pairs it verified in a shared
-/// log the test asserts over.
-struct FakeProbe {
-    log: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    tool_count: usize,
-}
-
-impl McpEndpointProbeImpl for FakeProbe {
-    fn probe_dyn(
-        &self,
-        url: &str,
-        token: &str,
-    ) -> futures::future::BoxFuture<'static, ProbeOutcome> {
-        self.log
-            .lock()
-            .unwrap()
-            .push((url.to_string(), token.to_string()));
-        let tool_count = self.tool_count;
-        Box::pin(async move { Ok(tool_count) })
-    }
-}
-
-/// The paste flow e2e (manager level): a bearer-token service installs
-/// end-to-end — credential stored bound to the endpoint, real handshake
-/// run, record persisted connected, and the views reflect it.
-#[tokio::test]
-async fn paste_flow_installs_a_bearer_token_service_end_to_end() {
-    let agent_dir = tempfile::tempdir().expect("tempdir");
-    let endpoint = "https://paste-service.example/mcp";
-    let remote = catalog_from_entries(&[pasteable_entry_json("paste-service", endpoint)]);
-    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let probe = McpEndpointProbe::new(std::sync::Arc::new(FakeProbe {
-        log: std::sync::Arc::clone(&log),
-        tool_count: 3,
-    }));
-    let probe_for_inputs = probe.clone();
-    let manager = std::sync::Arc::new(std::sync::Mutex::new(McpManager::new(McpManagerOptions {
-        auth_storage: crate::auth::AuthStorage::in_memory(
-            &crate::auth::types::AuthStorageData::default(),
-        ),
-        get_user_servers: no_user_servers(),
-        begin_login: None,
-        agent_dir: Some(agent_dir.path().to_path_buf()),
-        get_catalog_sources: None,
-        remote_source: Some(Box::new(move || {
-            let entries = remote.clone();
-            Some(crate::mcp::catalog_schema::PluginsCatalog {
-                version: 2,
-                counts: crate::mcp::catalog_schema::CatalogCounts::default(),
-                entries,
-            })
-        })),
-        probe_override: Some(probe_for_inputs),
-    })));
-    // The pre-install view: setup_required with the paste marker.
-    let views = {
-        let manager = std::sync::Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || manager.lock().unwrap().service_catalog_views())
-            .await
-            .expect("blocking view read")
-    };
-    let before = views
-        .iter()
-        .find(|view| view.service_id == "paste-service")
-        .expect("discovery row");
-    assert_eq!(
-        before.connection_status.as_str(),
-        crate::mcp::catalog_status_views::McpConnectionStatus::SetupRequired.as_str()
-    );
-    assert_eq!(before.paste_token, Some(true));
-    assert!(before
-        .setup_hint
-        .as_deref()
-        .is_some_and(|hint| hint.contains("paste")));
-    // Install: paste a token for the service.
-    let inputs = manager
-        .lock()
-        .unwrap()
-        .paste_install_inputs("paste-service")
-        .expect("the service is pasteable");
-    assert_eq!(inputs.endpoint, endpoint);
-    let install = install_static_token(inputs, "ghp_pasted-token-value")
-        .await
-        .expect("install completes");
-    assert!(install.verified, "verified: {:?}", install.error);
-    assert_eq!(
-        install.endpoint, endpoint,
-        "the token is pinned to the endpoint"
-    );
-    assert_eq!(install.tool_count, Some(3));
-    // The probe verified exactly the service endpoint with the token.
-    let probed = log.lock().unwrap().clone();
-    assert_eq!(
-        probed,
-        vec![(endpoint.to_string(), "ghp_pasted-token-value".to_string())]
-    );
-    // The post-install view: connected, with the record's verification.
-    // The view reads snapshot the auth store (blocking) — the daemon
-    let (views, credential) = {
-        let manager = std::sync::Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || {
-            manager.lock().unwrap().refresh();
-            let views = manager.lock().unwrap().service_catalog_views();
-            let credential = manager
-                .lock()
-                .unwrap()
-                .credential_snapshot()
-                .get("mcp:paste-service")
-                .cloned();
-            (views, credential)
-        })
-        .await
-        .expect("blocking view read")
-    };
-    let after = views
-        .iter()
-        .find(|view| view.service_id == "paste-service")
-        .expect("row after install");
-    assert_eq!(after.connection_status.as_str(), "connected");
-    assert_eq!(after.connection_ids, vec!["paste-service".to_string()]);
-    assert_eq!(after.tool_count, Some(3));
-    // The credential: typed, bound to the endpoint.
-    let credential = credential.expect("credential stored");
-    match credential {
-        AuthCredential::McpStaticToken {
-            bearer,
-            endpoint: bound,
-        } => {
-            assert_eq!(bearer, "ghp_pasted-token-value");
-            assert_eq!(bound.as_deref(), Some(endpoint));
-        }
-        other => panic!("wrong credential type: {other:?}"),
-    }
-    // A multi-credential service is NOT pasteable (fail closed).
-    let two_cred = serde_json::json!({
-        "server": "two-cred", "service": "two-cred", "label": "Two",
-        "url": "https://two.example/mcp", "aliases": [],
-        "transport": { "type": "http", "url": "https://two.example/mcp" },
-        "auth": { "strategy": "api_key", "clientRegistration": "unknown" },
-        "setup": {
-            "status": "requires-setup", "reason": "two secrets",
-            "fields": [
-                { "id": "A_KEY", "label": "A", "required": true,
-                  "kind": "bearer-token", "credentialSet": "cred-a" },
-                { "id": "B_KEY", "label": "B", "required": true,
-                  "kind": "api-key", "credentialSet": "cred-b" }
-            ]
-        },
-        "verification": { "status": "unverified" },
-        "legacyBuiltin": false, "provenance": [{ "source": "prime" }]
-    });
-    let entries = catalog_from_entries(&[two_cred]);
-    for entry in &entries {
-        let descriptor =
-            crate::mcp::service_catalog::McpServiceDescriptor::from_entry(entry, false);
-        assert!(
-            !is_pasteable_token_service(&descriptor),
-            "fail closed on two distinct credentials"
-        );
-    }
-}
-
-/// The GitHub alias pair from the REAL payload resolves to exactly ONE
-/// credential (credentialSet aliasing), and the derived prompt label
-/// reads "GitHub personal access token".
-#[test]
-fn real_github_entry_is_pasteable_with_one_aliased_credential() {
-    let catalog = real_catalog();
-    let github = catalog
-        .entries
-        .iter()
-        .find(|entry| entry.server == "github")
-        .expect("github");
-    let descriptor = crate::mcp::service_catalog::McpServiceDescriptor::from_entry(github, false);
-    assert!(is_pasteable_token_service(&descriptor));
-    let pasted =
-        crate::mcp::catalog_views::mcp_paste_credential(&descriptor).expect("one credential");
-    assert_eq!(pasted.field.id, "GITHUB_PAT_TOKEN");
-    assert_eq!(
-        pasted.field_ids,
-        vec![
-            "GITHUB_PAT_TOKEN".to_string(),
-            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string()
-        ]
-    );
-    assert_eq!(
-        crate::mcp::catalog_views::mcp_credential_field_prompt_label(&descriptor, &pasted.field),
-        "GitHub personal access token"
     );
 }
 

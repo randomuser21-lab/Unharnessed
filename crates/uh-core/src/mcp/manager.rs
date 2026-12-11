@@ -4,17 +4,13 @@
 //! catalog-driven resolution + install flows in [`super::manager_catalog`].
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
 
-use serde_json::Value;
 
 use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
-use super::{
-    catalog_views, connection_store, manager_catalog, probe, remote_source, service_catalog,
-};
+use super::{catalog_views, connection_store, manager_catalog, remote_source, service_catalog};
 
 mod acp;
 mod host_requests;
@@ -29,31 +25,20 @@ mod tests;
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ResolvedIntegration {
     pub(crate) server: String,
-    pub(crate) label: String,
     pub(crate) config: McpServerConfig,
     pub(crate) uses_oauth: bool,
     /// True when this came from the `mcpServers` setting.
     pub(crate) user_declared: bool,
-    /// Catalog token services only: the entry collects exactly ONE
-    /// credential (alternative field names collapse to one prompt), so a
-    /// stored `mcp_static_token` credential under this exact id is a valid
-    /// credential source — bound to this endpoint.
-    pub(crate) static_token_eligible: bool,
     /// Catalog entries only: explicitly public no-auth AND setup-ready, so
     /// credential-free dispatch is honest.
     pub(crate) credential_free_eligible: bool,
 }
 
 /// Options for constructing an [`McpManager`].
-pub type BeginLoginFuture = Box<dyn Future<Output = anyhow::Result<()>> + Send>;
-pub type BeginLoginFn = Arc<dyn Fn(String) -> BeginLoginFuture + Send + Sync>;
-
 pub struct McpManagerOptions {
     pub auth_storage: AuthStorage,
     /// Reads the current `mcpServers` setting; re-read on refresh.
     pub get_user_servers: Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
-    /// Start an interactive host-side login for a server (UI mode supplies it).
-    pub begin_login: Option<BeginLoginFn>,
     /// The agent dir: connection records (`mcp-connections.json`) and the
     /// default local source (`mcp-services.json`) live here. `None` in
     /// embedded hosts (in-memory records, no local source).
@@ -65,9 +50,6 @@ pub struct McpManagerOptions {
     /// cache then the packaged bundled snapshot. Never fetches — the
     /// fetch/cadence layer owns writing the cache.
     pub remote_source: Option<manager_catalog::RemoteCatalogSourceFn>,
-    /// Injectable verification probe (tests); the real streamable-HTTP
-    /// handshake by default.
-    pub probe_override: Option<probe::McpEndpointProbe>,
 }
 
 /// Host-side MCP manager: auth gating, config resolution, `mcp.*` host
@@ -76,11 +58,9 @@ pub struct McpManager {
     auth_storage: Arc<tokio::sync::Mutex<AuthStorage>>,
     pub(crate) get_user_servers:
         Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
-    pub(crate) begin_login: Option<BeginLoginFn>,
     pub(crate) agent_dir: Option<std::path::PathBuf>,
     pub(crate) get_catalog_sources: Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
     pub(crate) remote_source: Option<manager_catalog::RemoteCatalogSourceFn>,
-    pub(crate) probe_override: Option<probe::McpEndpointProbe>,
     pub(crate) integrations: HashMap<String, ResolvedIntegration>,
     /// The resolved service catalog (the SAME resolution feeds integrations
     /// and the `/mcp` view).
@@ -115,11 +95,9 @@ impl McpManager {
         let mut manager = Self {
             auth_storage: Arc::new(tokio::sync::Mutex::new(options.auth_storage)),
             get_user_servers: options.get_user_servers,
-            begin_login: options.begin_login,
             agent_dir,
             get_catalog_sources: options.get_catalog_sources,
             remote_source,
-            probe_override: options.probe_override,
             integrations: HashMap::new(),
             service_catalog: crate::mcp::service_catalog::McpCatalogResolution::default(),
             catalog_available: false,
@@ -134,7 +112,7 @@ impl McpManager {
     /// The manager over an agent dir's files: its auth store, the
     /// `mcpServers` and `mcpCatalogSources` settings of `cwd` (re-read on
     /// each resolve), its connection records and local catalog. No
-    /// interactive login: hosts with a login UI call `set_begin_login`.
+    /// interactive login exists (MCP OAuth was removed).
     #[must_use]
     pub fn from_settings(cwd: &std::path::Path, agent_dir: &std::path::Path) -> Self {
         let (servers_cwd, servers_agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
@@ -167,7 +145,6 @@ impl McpManager {
                         .collect(),
                 )
             }),
-            begin_login: None,
             agent_dir: Some(agent_dir.to_path_buf()),
             get_catalog_sources: Some(Box::new(move || {
                 crate::settings::SettingsManager::create(&catalog_cwd, &catalog_agent_dir)
@@ -177,7 +154,6 @@ impl McpManager {
                     .unwrap_or_default()
             })),
             remote_source: None,
-            probe_override: None,
         })
     }
 
@@ -187,6 +163,7 @@ impl McpManager {
     }
 
     /// The resolved integrations (login resolution and status displays).
+    #[cfg(test)]
     pub(crate) fn integrations(&self) -> &HashMap<String, ResolvedIntegration> {
         &self.integrations
     }
@@ -196,14 +173,11 @@ impl McpManager {
         Arc::clone(&self.auth_storage)
     }
 
-    /// Wire (or clear) the interactive login behind the
-    /// `mcp.begin_login` host request. Hosts with a login UI set it
-    /// before the session registers host handlers.
-    pub fn set_begin_login(&mut self, begin_login: Option<BeginLoginFn>) {
-        self.begin_login = begin_login;
-    }
-
     /// enablement; TS `isAuthed` over the resolved catalog).
+    ///
+    /// MCP OAuth was removed: a service that requires an OAuth
+    /// credential has no credential shape left to authorize dispatch
+    /// and stays gated until the MCP surface is reworked.
     fn is_authed(&self, integration: &ResolvedIntegration) -> bool {
         if !integration.config.is_enabled() {
             return false;
@@ -212,7 +186,6 @@ impl McpManager {
             return true;
         }
         let McpServerConfig::Http {
-            url,
             bearer_token_env_var,
             ..
         } = &integration.config
@@ -221,56 +194,21 @@ impl McpManager {
             // the fail-closed answer is the safe one if it ever does.
             return false;
         };
-        let all = self.auth_storage_blocking_snapshot();
-        let credential = all
-            .get(&catalog_views::mcp_credential_key(&integration.server))
-            .and_then(|value| {
-                serde_json::from_value::<crate::auth::types::AuthCredential>(value.clone()).ok()
-            });
         if !integration.user_declared && !integration.uses_oauth {
             // Catalog entry without OAuth: credential-free dispatch ONLY
-            // for an explicitly public no-auth, setup-ready descriptor. A
-            // token service additionally accepts its STORED pasted static
-            // token — bound to this exact id and endpoint. Everything else
-            // (no stored token, unbound token, or a non-token service with
-            // a stray credential) fails closed. Credential binding is never
-            // inferred from setup field ids: the env vars the fields NAME
-            // are never read as credential sources.
-            if integration.credential_free_eligible {
-                return true;
-            }
-            if integration.static_token_eligible {
-                return catalog_views::mcp_static_token_usable(credential.as_ref(), url).is_ok();
-            }
-            return false;
+            // for an explicitly public no-auth, setup-ready descriptor.
+            // Everything else fails closed.
+            return integration.credential_free_eligible;
         }
         if let Some(env_var) = bearer_token_env_var {
             // The configured env var is the ONLY credential source for this
-            // server: when it is unset, a stale OAuth credential stored
-            // under the same id must never authorize dispatch.
+            // server.
             return std::env::var(env_var).is_ok_and(|value| !value.trim().is_empty());
         }
         // A user server with neither OAuth nor a token env var is a
         // declared no-auth endpoint: nothing to hold, the kernel handshakes
         // (the views' `declared_no_auth` rule).
-        if !integration.uses_oauth {
-            return true;
-        }
-        // ONE shared grant-usability rule (with the view states): typed
-        // oauth, non-empty access, endpoint binding, and no
-        // expired-without-refresh state.
-        catalog_views::oauth_grant_usable(credential.as_ref(), url).is_ok()
-    }
-
-    pub(crate) fn auth_storage_blocking_snapshot(&self) -> serde_json::Map<String, Value> {
-        // The auth storage data map, read without refresh side effects.
-        let storage = self.auth_storage.clone();
-        let handle = storage.blocking_lock();
-        let all = handle.get_all();
-        match serde_json::to_value(&all) {
-            Ok(Value::Object(map)) => map,
-            _ => serde_json::Map::default(),
-        }
+        !integration.uses_oauth
     }
 
     /// The enabled persistent generic servers the system prompt's MCP
@@ -284,11 +222,9 @@ impl McpManager {
         let manager = McpManager::new(McpManagerOptions {
             auth_storage: crate::auth::AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || Some(user_servers.clone())),
-            begin_login: None,
             agent_dir: Some(agent_dir.to_path_buf()),
             get_catalog_sources: None,
             remote_source: None,
-            probe_override: None,
         });
         (manager.get_enabled_persistent_generic_servers(), manager)
     }
@@ -323,13 +259,4 @@ fn is_generic_server_name(name: &str) -> bool {
         return false;
     }
     chars.all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '-')
-}
-
-impl ResolvedIntegration {
-    pub(crate) fn config_url(&self) -> Option<&str> {
-        match &self.config {
-            McpServerConfig::Http { url, .. } => Some(url.as_str()),
-            McpServerConfig::Stdio { .. } => None,
-        }
-    }
 }
