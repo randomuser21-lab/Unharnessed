@@ -10,13 +10,6 @@ check:
 check-release:
 	cargo build --release --workspace
 
-# Warm-up: run it alone, once, before starting several agents.
-# Without it, N agents compile the same cold wave at the same time and sccache
-# can do nothing for them (it shares the past, not simultaneous misses).
-warm:
-	scripts/fast-cargo.sh warm
-
-
 # Supply-chain gates — local mirrors of the
 # ci.yml workflow jobs. They fail loudly when the tool is missing instead of
 # silently skipping the gate.
