@@ -223,9 +223,17 @@ impl Session {
                 self.ask(REWIND, &json!({ "sessionId": session, "to": to }));
             }
         } else if !self.chat.busy() {
-            // Nothing runs: what was for the turn goes first, as a prompt;
-            // then the first that waits, unless it is being changed.
-            if let Some(text) = self.start.first.take() {
+            // Nothing runs: a side question that waited while the agent
+            // worked goes first, unless the line is paused (the turn was
+            // stopped: nothing goes by itself then). Then what was for
+            // the turn, as a prompt; then the first that waits, unless
+            // it is being changed.
+            let queued_side = (!ui.queue.paused)
+                .then(|| self.pending_side.take())
+                .flatten();
+            if let Some(question) = queued_side {
+                self.send_side(&session, &question);
+            } else if let Some(text) = self.start.first.take() {
                 let images = std::mem::take(&mut self.start.images);
                 let images = images.into_iter().map(|image| Attached {
                     name: UNNAMED.to_string(),
