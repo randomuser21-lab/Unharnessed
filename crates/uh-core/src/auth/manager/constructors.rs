@@ -6,18 +6,13 @@ use std::sync::Arc;
 
 use super::super::storage::FileAuthStorageBackend;
 use super::{
-    AuthStorage, EnvCredentialSource, FallbackResolver, NoEnvCredentials, OAuthIntegration,
-    ProcessEnvCredentials,
+    AuthStorage, EnvCredentialSource, FallbackResolver, NoEnvCredentials, ProcessEnvCredentials,
 };
 
 impl AuthStorage {
-    pub fn from_storage(
-        storage: Arc<dyn AuthStorageBackend>,
-        oauth: Arc<dyn OAuthIntegration>,
-    ) -> Self {
+    pub fn from_storage(storage: Arc<dyn AuthStorageBackend>) -> Self {
         let mut auth = Self {
             storage,
-            oauth,
             env_credentials: Arc::new(ProcessEnvCredentials),
             data: AuthStorageData::default(),
             runtime_overrides: HashMap::new(),
@@ -33,40 +28,26 @@ impl AuthStorage {
     }
 
     /// File-backed storage at `agentDir/auth.json`.
-    ///
-    /// No subscription token refresh exists in this build: stored OAuth
-    /// credentials are only surfaced (as legacy wire data) and are never
-    /// used to sign requests. MCP integrations pass their own
-    /// [`OAuthIntegration`] via [`Self::create_with_oauth`].
     pub fn create(agent_dir: impl AsRef<std::path::Path>) -> Self {
-        Self::create_with_oauth(agent_dir, Arc::new(NoOAuth))
-    }
-
-    /// File-backed storage with an explicit OAuth integration (the MCP
-    /// manager uses this so stored `mcp:*` tokens refresh on expiry).
-    pub fn create_with_oauth(
-        agent_dir: impl AsRef<std::path::Path>,
-        oauth: Arc<dyn OAuthIntegration>,
-    ) -> Self {
         let backend: Arc<dyn AuthStorageBackend> = Arc::new(FileAuthStorageBackend::new(
             agent_dir.as_ref().join("auth.json"),
         ));
-        let mut auth = Self::from_storage(backend, oauth);
+        let mut auth = Self::from_storage(backend);
         auth.stale_namespace = Some(agent_dir.as_ref().to_path_buf());
         auth
     }
 
-    pub fn in_memory(data: &AuthStorageData, oauth: Arc<dyn OAuthIntegration>) -> Self {
-        Self::in_memory_with_env_source(data, oauth, Arc::new(ProcessEnvCredentials))
+    pub fn in_memory(data: &AuthStorageData) -> Self {
+        Self::in_memory_with_env_source(data, Arc::new(ProcessEnvCredentials))
     }
 
     /// In-memory storage with no ambient environment source: hermetic
     /// resolution for embedded hosts and test harnesses that must pin the
-    /// model catalog scope (an ambient provider credential variable such
-    /// as `PRIME_API_KEY` cannot make models available through this
-    /// storage). Otherwise behaves like [`AuthStorage::in_memory`].
-    pub fn in_memory_without_env(data: &AuthStorageData, oauth: Arc<dyn OAuthIntegration>) -> Self {
-        Self::in_memory_with_env_source(data, oauth, Arc::new(NoEnvCredentials))
+    /// model catalog scope (an ambient provider credential variable
+    /// cannot make models available through this storage). Otherwise
+    /// behaves like [`AuthStorage::in_memory`].
+    pub fn in_memory_without_env(data: &AuthStorageData) -> Self {
+        Self::in_memory_with_env_source(data, Arc::new(NoEnvCredentials))
     }
 
     /// In-memory storage with an injected environment source: hermetic
@@ -74,15 +55,13 @@ impl AuthStorage {
     #[cfg(test)]
     pub(crate) fn in_memory_with_env(
         data: &AuthStorageData,
-        oauth: Arc<dyn OAuthIntegration>,
         env_credentials: Arc<dyn EnvCredentialSource>,
     ) -> Self {
-        Self::in_memory_with_env_source(data, oauth, env_credentials)
+        Self::in_memory_with_env_source(data, env_credentials)
     }
 
     fn in_memory_with_env_source(
         data: &AuthStorageData,
-        oauth: Arc<dyn OAuthIntegration>,
         env_credentials: Arc<dyn EnvCredentialSource>,
     ) -> Self {
         let backend: Arc<dyn AuthStorageBackend> =
@@ -96,7 +75,6 @@ impl AuthStorage {
             .ok();
         let mut auth = Self {
             storage: backend,
-            oauth,
             env_credentials,
             data: AuthStorageData::default(),
             runtime_overrides: HashMap::new(),

@@ -18,16 +18,14 @@ use super::types::{AuthCredential, AuthSource, AuthSourceToken, AuthStorageData,
 #[cfg(test)]
 mod tests;
 
-// The API-key lookup + OAuth refresh arm (get_api_key_with_source_token,
-// get_api_key, refresh_oauth) lives in the child module at the same tree
-// position (auth::manager::lookup) as its own impl AuthStorage block -
-// inherent impls split freely; the pub methods stay on the facade-
-// resident type (external callers resolve through the type; the
-// agent_traces engine's get_api_key_with_source_token call checked);
-// refresh_oauth keeps its private level (the lookup child is its only
-// caller - zero pub(super) bumps, verified by the caller map); the
-// child's bare calls into the facade's candidate/staleness machinery
-// resolve through the use-super glob (the descendant visibility rule).
+// The API-key lookup arm (get_api_key_with_source_token, get_api_key)
+// lives in the child module at the same tree position
+// (auth::manager::lookup) as its own impl AuthStorage block - inherent
+// impls split freely; the pub methods stay on the facade-resident type
+// (external callers resolve through the type); the child's bare calls
+// into the facade's candidate/staleness machinery resolve through the
+// use-super glob (the descendant visibility rule). The former OAuth
+// refresh arm was removed with the OAuth credential shape.
 mod lookup;
 
 mod candidates;
@@ -50,34 +48,6 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// Wall-clock milliseconds since the epoch (auth expiry comparison).
-pub(super) fn now_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(i64::MAX, |d| d.as_millis() as i64)
-}
-
-/// One OAuth refresh in flight per provider: the token fetch in
-/// [`AuthStorage::refresh_oauth`] runs outside the document lock, so the
-/// in-process single-flight that TS gets from its single-threaded runtime
-/// needs its own gate. The registry mirrors the storage backend's
-/// process-lock registry (created once, lives for the process, recovered
-/// on poisoning).
-pub(super) fn refresh_flight(provider: &str) -> std::sync::MutexGuard<'static, ()> {
-    static FLIGHTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, &'static std::sync::Mutex<()>>>,
-    > = std::sync::OnceLock::new();
-    let registry = FLIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let lock = {
-        let mut registry = registry.lock().expect("auth refresh-flight registry");
-        *registry
-            .entry(provider.to_string())
-            .or_insert_with(|| Box::leak(Box::new(std::sync::Mutex::new(()))))
-    };
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Stale markings are process-shared per auth document: production surfaces
 /// rebuild their registry (and `AuthStorage`) on each lookup, so an instance-
 /// local marking would never reach the next resolution. The fingerprinted
@@ -98,22 +68,6 @@ pub(super) fn shared_stale(provider: &ProviderId, namespace: &std::path::Path) -
         .get(&(Some(namespace.to_path_buf()), provider.clone()))
         .cloned()
         .unwrap_or_default()
-}
-
-/// A failed OAuth refresh must not be re-attempted on every subsequent
-/// resolution: each attempt pays the token request's join plus the
-/// cross-process refresh lock. Cooldown is keyed by the credential's value
-/// fingerprint, so a rotated credential retries immediately. File-backed
-/// storages only — in-memory storages (tests, embedded hosts) keep their
-/// previous unthrottled behavior.
-const REFRESH_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn refresh_cooldowns() -> &'static std::sync::Mutex<HashMap<(PathBuf, String), std::time::Instant>>
-{
-    static COOLDOWNS: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(PathBuf, String), std::time::Instant>>,
-    > = std::sync::OnceLock::new();
-    COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 /// One candidate credential source.
@@ -144,38 +98,12 @@ pub struct AuthApiKeyResult {
     pub credential_type: Option<&'static str>,
 }
 
-/// OAuth integration seam: the uh-ai oauth provider registry implements this
-/// (login flow + token refresh). Kept as a trait so auth storage stays
-/// testable without network flows.
-pub trait OAuthIntegration: Send + Sync {
-    /// The resolved API key for stored OAuth credentials (bearer/token form).
-    fn api_key_for(&self, provider_id: &str, credential: &AuthCredential) -> Option<String>;
-    /// Refresh an expired credential; `None` = refresh failed.
-    fn refresh(&self, provider_id: &str, credentials: &AuthStorageData) -> Option<AuthCredential>;
-}
-
-/// No OAuth provider registry available (embedded hosts); stored OAuth
-/// credentials still serve their access token until expiry.
-#[derive(Default)]
-pub struct NoOAuth;
-
-impl OAuthIntegration for NoOAuth {
-    fn api_key_for(&self, _provider: &str, credential: &AuthCredential) -> Option<String> {
-        match credential {
-            AuthCredential::Oauth { access, .. } => Some(access.clone()),
-            _ => None,
-        }
-    }
-
-    fn refresh(&self, _provider: &str, _credentials: &AuthStorageData) -> Option<AuthCredential> {
-        None
-    }
-}
+// (The former OAuthIntegration seam was removed with the OAuth
+// credential shape: API keys need no refresh integration.)
 
 /// Environment credential source: the seam through which auth resolution
-/// reads ambient credentials (provider API-key variables, the prime team
-/// variable, and multi-variable ambient identity material such as AWS
-/// profiles). The production implementation reads the real process
+/// reads ambient credentials (provider API-key variables and
+/// multi-variable ambient identity material such as AWS profiles). The production implementation reads the real process
 /// environment via the shared env-var table in `uh-ai`; tests inject a fixed
 /// mapping so resolution order is deterministic and hermetic against
 /// ambient variables and parallel-test env mutation.
@@ -194,7 +122,7 @@ pub(crate) trait EnvCredentialSource: Send + Sync {
 struct ProcessEnvCredentials;
 
 /// No-op environment credential source: no ambient variable can supply a
-/// provider key or team id. The hermetic seam behind
+/// provider key. The hermetic seam behind
 /// [`AuthStorage::in_memory_without_env`].
 struct NoEnvCredentials;
 
@@ -277,7 +205,6 @@ type ValueFingerprintResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct AuthStorage {
     storage: Arc<dyn AuthStorageBackend>,
-    oauth: Arc<dyn OAuthIntegration>,
     env_credentials: Arc<dyn EnvCredentialSource>,
     data: AuthStorageData,
     runtime_overrides: HashMap<ProviderId, String>,

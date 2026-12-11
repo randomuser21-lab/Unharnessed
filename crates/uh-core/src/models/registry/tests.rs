@@ -1,13 +1,13 @@
 //! The model-registry unit battery: the in-memory catalog, the auth
 //! filters, and the provider headers.
 use super::*;
-use crate::auth::manager::{AuthStorage, NoOAuth};
+use crate::auth::manager::AuthStorage;
 use crate::auth::types::AuthStorageData;
 use std::sync::Arc;
 
 fn auth_with(data: &serde_json::Value) -> AuthStorage {
     let data = AuthStorageData(data.as_object().cloned().unwrap_or_default());
-    AuthStorage::in_memory(&data, Arc::new(NoOAuth))
+    AuthStorage::in_memory(&data)
 }
 
 fn model(id: &str, provider: &str) -> Model {

@@ -10,7 +10,7 @@ use std::sync::{Mutex, Weak};
 use anyhow::{anyhow, Context as _, Result};
 
 use crate::auth::types::AuthCredential;
-use crate::auth::{AuthStorage, OAuthIntegration};
+use crate::auth::AuthStorage;
 
 use super::oauth::{mcp_login, McpLoginUi, McpOAuthConfig};
 use super::oauth_http::OAuthHttp;
@@ -229,24 +229,6 @@ impl McpOAuth {
     }
 }
 
-impl OAuthIntegration for McpOAuth {
-    fn api_key_for(&self, _provider: &str, credential: &AuthCredential) -> Option<String> {
-        match credential {
-            AuthCredential::Oauth { access, .. } => Some(access.clone()),
-            AuthCredential::ApiKey { .. } | AuthCredential::McpStaticToken { .. } => None,
-        }
-    }
-
-    fn refresh(
-        &self,
-        provider_id: &str,
-        credentials: &crate::auth::AuthStorageData,
-    ) -> Option<AuthCredential> {
-        let credential = credentials.credential(provider_id)?;
-        self.refresh_blocking(provider_id, &credential)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,10 +291,7 @@ mod tests {
         http: Arc<dyn OAuthHttp>,
     ) -> Arc<Mutex<McpManager>> {
         let manager = McpManager::new(McpManagerOptions {
-            auth_storage: AuthStorage::create_with_oauth(
-                agent_dir,
-                Arc::new(McpOAuth::with_http(http)),
-            ),
+            auth_storage: AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || user_servers.clone()),
             begin_login: None,
             agent_dir: None,
@@ -546,7 +525,7 @@ mod tests {
         let agent = tempfile::tempdir().unwrap();
         let http = Arc::new(fixture_http());
         let mut auth =
-            AuthStorage::create_with_oauth(agent.path(), Arc::new(McpOAuth::with_http(http)));
+            AuthStorage::create(agent.path());
         auth.set(
             "mcp:fixture",
             AuthCredential::Oauth {
