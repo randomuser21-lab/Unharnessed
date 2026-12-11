@@ -5,6 +5,7 @@
 use super::{
     now_epoch_ms, parse_storage_data, refresh_flight, resolve_config_value,
     resolve_config_value_uncached, AuthApiKeyResult, AuthCredential, AuthStorage,
+    ProviderId,
 };
 
 impl AuthStorage {
@@ -13,30 +14,34 @@ impl AuthStorage {
         provider_id: &str,
         include_fallback: bool,
     ) -> AuthApiKeyResult {
+        let provider_id = match ProviderId::new(provider_id) {
+            Ok(p) => p,
+            Err(_) => return AuthApiKeyResult::default(),
+        };
         // 1. Runtime override.
-        if let Some(candidate) = self.runtime_candidate(provider_id) {
-            if !self.is_stale(provider_id, &candidate) {
-                if let Some(api_key) = self.runtime_overrides.get(provider_id).cloned() {
+        if let Some(candidate) = self.runtime_candidate(&provider_id) {
+            if !self.is_stale(&provider_id, &candidate) {
+                if let Some(api_key) = self.runtime_overrides.get(&provider_id).cloned() {
                     return AuthApiKeyResult {
                         api_key: Some(api_key),
-                        source_token: Self::token_for(provider_id, &candidate),
+                        source_token: Self::token_for(&provider_id, &candidate),
                         credential_type: Some("api_key"),
                     };
                 }
             }
         }
 
-        let env_key = self.env_credentials.api_key(provider_id);
-        let env_candidate = self.environment_candidate(provider_id);
+        let env_key = self.env_credentials.api_key(provider_id.as_str());
+        let env_candidate = self.environment_candidate(&provider_id);
 
         // 2. Stored credential.
-        if let Some(credential) = self.data.credential(provider_id) {
-            if let Some(candidate) = self.stored_candidate(provider_id) {
-                if !self.is_stale(provider_id, &candidate) {
+        if let Some(credential) = self.data.credential(provider_id.as_str()) {
+            if let Some(candidate) = self.stored_candidate(&provider_id) {
+                if !self.is_stale(&provider_id, &candidate) {
                     match &credential {
                         AuthCredential::ApiKey { key, .. } => {
                             let has_stale_record =
-                                !self.matching_stale(provider_id, &candidate).is_empty();
+                                !self.matching_stale(&provider_id, &candidate).is_empty();
                             let api_key = if key.starts_with('!') && has_stale_record {
                                 resolve_config_value_uncached(key)
                             } else {
@@ -44,7 +49,7 @@ impl AuthStorage {
                             };
                             return AuthApiKeyResult {
                                 api_key,
-                                source_token: Self::token_for(provider_id, &candidate),
+                                source_token: Self::token_for(&provider_id, &candidate),
                                 credential_type: Some("api_key"),
                             };
                         }
@@ -54,12 +59,12 @@ impl AuthStorage {
                                 .map_or(i64::MAX, |d| d.as_millis() as i64);
                             if now_ms >= *expires {
                                 // Refresh under the backend lock.
-                                if let Some(refreshed) = self.refresh_oauth(provider_id) {
-                                    let candidate = self.stored_candidate(provider_id);
+                                if let Some(refreshed) = self.refresh_oauth(&provider_id) {
+                                    let candidate = self.stored_candidate(&provider_id);
                                     return AuthApiKeyResult {
-                                        api_key: self.oauth.api_key_for(provider_id, &refreshed),
+                                        api_key: self.oauth.api_key_for(provider_id.as_str(), &refreshed),
                                         source_token: candidate
-                                            .and_then(|c| Self::token_for(provider_id, &c)),
+                                            .and_then(|c| Self::token_for(&provider_id, &c)),
                                         credential_type: Some("oauth"),
                                     };
                                 }
@@ -68,8 +73,8 @@ impl AuthStorage {
                                 return AuthApiKeyResult::default();
                             }
                             return AuthApiKeyResult {
-                                api_key: self.oauth.api_key_for(provider_id, &credential),
-                                source_token: Self::token_for(provider_id, &candidate),
+                                api_key: self.oauth.api_key_for(provider_id.as_str(), &credential),
+                                source_token: Self::token_for(&provider_id, &candidate),
                                 credential_type: Some("oauth"),
                             };
                         }
@@ -79,7 +84,7 @@ impl AuthStorage {
                         AuthCredential::McpStaticToken { bearer, .. } => {
                             return AuthApiKeyResult {
                                 api_key: Some(bearer.clone()),
-                                source_token: Self::token_for(provider_id, &candidate),
+                                source_token: Self::token_for(&provider_id, &candidate),
                                 credential_type: Some("mcp_static_token"),
                             };
                         }
@@ -90,10 +95,10 @@ impl AuthStorage {
 
         // 3. Environment.
         if let (Some(api_key), Some(candidate)) = (env_key, env_candidate) {
-            if !self.is_stale(provider_id, &candidate) {
+            if !self.is_stale(&provider_id, &candidate) {
                 return AuthApiKeyResult {
                     api_key: Some(api_key),
-                    source_token: Self::token_for(provider_id, &candidate),
+                    source_token: Self::token_for(&provider_id, &candidate),
                     credential_type: None,
                 };
             }
@@ -101,15 +106,15 @@ impl AuthStorage {
 
         // 4. Fallback resolver.
         if include_fallback {
-            if let Some(candidate) = self.fallback_candidate(provider_id) {
-                if !self.is_stale(provider_id, &candidate) {
+            if let Some(candidate) = self.fallback_candidate(&provider_id) {
+                if !self.is_stale(&provider_id, &candidate) {
                     let api_key = self
                         .fallback_resolver
                         .as_ref()
-                        .and_then(|resolver| resolver(provider_id));
+                        .and_then(|resolver| resolver(provider_id.as_str()));
                     return AuthApiKeyResult {
                         api_key,
-                        source_token: Self::token_for(provider_id, &candidate),
+                        source_token: Self::token_for(&provider_id, &candidate),
                         credential_type: None,
                     };
                 }
@@ -153,19 +158,19 @@ impl AuthStorage {
     ///    atomic write. A peer that refreshed while this fetch ran keeps
     ///    its fresher credential: this attempt writes nothing and serves
     ///    the peer's.
-    fn refresh_oauth(&mut self, provider_id: &str) -> Option<AuthCredential> {
+    fn refresh_oauth(&mut self, provider_id: &ProviderId) -> Option<AuthCredential> {
         let started = std::time::Instant::now();
         let refreshed = self.refresh_oauth_inner(provider_id);
         tracing::debug!(
             event = "auth_refresh",
-            provider = provider_id,
+            provider = provider_id.as_str(),
             outcome = if refreshed.is_some() { "ok" } else { "miss" },
             duration_ms = started.elapsed().as_millis() as u64
         );
         refreshed
     }
 
-    fn refresh_oauth_inner(&mut self, provider_id: &str) -> Option<AuthCredential> {
+    fn refresh_oauth_inner(&mut self, provider_id: &ProviderId) -> Option<AuthCredential> {
         // LOAD: no document lock.
         let Ok(content) = self.storage.read() else {
             // The locked run failed the way the old single-lock shape
@@ -173,17 +178,17 @@ impl AuthStorage {
             self.reload();
             return self
                 .data
-                .credential(provider_id)
+                .credential(provider_id.as_str())
                 .filter(|c| matches!(c, AuthCredential::Oauth { .. }));
         };
         let Ok(data) = parse_storage_data(content.as_deref()) else {
             self.reload();
             return self
                 .data
-                .credential(provider_id)
+                .credential(provider_id.as_str())
                 .filter(|c| matches!(c, AuthCredential::Oauth { .. }));
         };
-        let Some(credential) = data.credential(provider_id) else {
+        let Some(credential) = data.credential(provider_id.as_str()) else {
             self.reload();
             return None;
         };
@@ -198,7 +203,7 @@ impl AuthStorage {
         // A recent failure already paid the join + refresh-lock wait; keep
         // serving no key until the cooldown passes (rotated credentials
         // fingerprint differently and bypass it).
-        if self.refresh_cooling_down(provider_id, &credential) {
+        if self.refresh_cooling_down(&provider_id, &credential) {
             self.reload();
             return None;
         }
@@ -206,20 +211,20 @@ impl AuthStorage {
         // time, in this process and across the processes sharing the
         // document, held until the new credential is written: a waiter
         // then reads it instead of spending the used refresh token.
-        let _flight = refresh_flight(provider_id);
-        let _peers = match self.storage.hold_refresh(provider_id) {
+        let _flight = refresh_flight(provider_id.as_str());
+        let _peers = match self.storage.hold_refresh(&provider_id) {
             Ok(held) => held,
             Err(error) => {
                 // Unfenced, it could spend the token a peer is spending;
                 // a peer may have refreshed meanwhile.
                 tracing::warn!(
                     event = "auth_error",
-                    provider = provider_id,
+                    provider = provider_id.as_str(),
                     "not refreshing: {error:#}"
                 );
-                self.record_refresh_failure(provider_id, &credential);
+                self.record_refresh_failure(&provider_id, &credential);
                 self.reload();
-                return self.data.credential(provider_id).filter(|credential| {
+                return self.data.credential(provider_id.as_str()).filter(|credential| {
                     matches!(
                         credential,
                         AuthCredential::Oauth { expires, .. } if now_epoch_ms() < *expires
@@ -237,7 +242,7 @@ impl AuthStorage {
             .and_then(|content| parse_storage_data(content.as_deref()).ok());
         if let Some(credential) = current
             .as_ref()
-            .and_then(|data| data.credential(provider_id))
+            .and_then(|data| data.credential(provider_id.as_str()))
             .filter(|credential| {
                 matches!(
                     credential,
@@ -250,12 +255,12 @@ impl AuthStorage {
         }
         let fetched = self
             .oauth
-            .refresh(provider_id, current.as_ref().unwrap_or(&data));
+            .refresh(provider_id.as_str(), current.as_ref().unwrap_or(&data));
         let Some(new_credential) = fetched else {
             // Refresh failed: keep credentials for a later retry, but do not
             // pay the join/lock again on every subsequent lookup. A peer may
             // have refreshed meanwhile, so reload before failing.
-            self.record_refresh_failure(provider_id, &credential);
+            self.record_refresh_failure(&provider_id, &credential);
             self.reload();
             return None;
         };
@@ -264,7 +269,7 @@ impl AuthStorage {
         let mut refreshed: Option<AuthCredential> = Some(new_credential.clone());
         let result = self.storage.with_lock(&mut |current| {
             let mut data = parse_storage_data(current.as_deref())?;
-            if let Some(credential) = data.credential(provider_id).filter(|credential| {
+            if let Some(credential) = data.credential(provider_id.as_str()).filter(|credential| {
                 matches!(
                     credential,
                     AuthCredential::Oauth { expires, .. } if now_epoch_ms() < *expires
@@ -275,17 +280,17 @@ impl AuthStorage {
                 refreshed = Some(credential);
                 return Ok(((), None));
             }
-            data.insert(provider_id, &new_credential);
+            data.insert(provider_id.as_str(), &new_credential);
             let content = serde_json::to_string_pretty(&data.0)?;
             Ok(((), Some(content)))
         });
         if result.is_err() {
             // A peer may have refreshed successfully; reload before failing.
-            self.record_refresh_failure(provider_id, &credential);
+            self.record_refresh_failure(&provider_id, &credential);
             self.reload();
             return self
                 .data
-                .credential(provider_id)
+                .credential(provider_id.as_str())
                 .filter(|c| matches!(c, AuthCredential::Oauth { .. }));
         }
         // Reload from what we wrote: the in-memory snapshot must not

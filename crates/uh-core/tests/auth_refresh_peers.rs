@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use uh_core::auth::{
     AuthCredential, AuthStorage, AuthStorageBackend, AuthStorageData, FileAuthStorageBackend,
-    OAuthIntegration,
+    OAuthIntegration, ProviderId,
 };
 
 const PROVIDER: &str = "x-peers";
@@ -97,7 +97,7 @@ fn peer() {
     let backend = Arc::new(FileAuthStorageBackend::new(dir.join("auth.json")));
     if role == "die" {
         // Take the refresh lock, say so, and wait to be killed.
-        let _held = backend.hold_refresh(PROVIDER).expect("refresh lock");
+        let _held = backend.hold_refresh(&ProviderId::new(PROVIDER).expect("valid provider")).expect("refresh lock");
         std::fs::write(dir.join("held"), "").unwrap();
         std::thread::sleep(Duration::from_secs(120));
         return;
