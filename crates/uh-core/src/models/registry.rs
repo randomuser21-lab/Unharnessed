@@ -1,4 +1,4 @@
-//! `ModelRegistry`: holds the user custom (models.json) entries; resolves
+//! `ModelRegistry`: holds the user custom (models.toml) entries; resolves
 //! request auth per provider/model. Port of model-registry.ts.
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,7 +10,7 @@ use crate::auth::manager::AuthStorage;
 
 use super::custom::{load_custom_models_from_config, CustomModelsResult};
 
-/// Request-auth bits a provider can configure in models.json.
+/// Request-auth bits a provider can configure in models.toml.
 #[derive(Clone, Default)]
 pub struct ProviderRequestConfig {
     pub api_key: Option<String>,
@@ -83,7 +83,7 @@ impl std::fmt::Debug for ResolvedRequestAuth {
 /// Composed model catalog with auth-aware availability.
 pub struct ModelRegistry {
     pub auth: AuthStorage,
-    models_json_path: Option<PathBuf>,
+    models_toml_path: Option<PathBuf>,
     models: Vec<Model>,
     load_error: Option<String>,
     provider_request_configs: HashMap<String, ProviderRequestConfig>,
@@ -91,18 +91,18 @@ pub struct ModelRegistry {
 }
 
 impl ModelRegistry {
-    pub fn create(auth: AuthStorage, models_json_path: impl Into<PathBuf>) -> Self {
-        Self::new(auth, Some(models_json_path.into()))
+    pub fn create(auth: AuthStorage, models_toml_path: impl Into<PathBuf>) -> Self {
+        Self::new(auth, Some(models_toml_path.into()))
     }
 
     pub fn in_memory(auth: AuthStorage) -> Self {
         Self::new(auth, None)
     }
 
-    fn new(auth: AuthStorage, models_json_path: Option<PathBuf>) -> Self {
+    fn new(auth: AuthStorage, models_toml_path: Option<PathBuf>) -> Self {
         let mut registry = Self {
             auth,
-            models_json_path,
+            models_toml_path,
             models: Vec::new(),
             load_error: None,
             provider_request_configs: HashMap::new(),
@@ -112,7 +112,7 @@ impl ModelRegistry {
         registry
     }
 
-    /// Error from loading models.json, if any.
+    /// Error from loading models.toml, if any.
     pub fn get_error(&self) -> Option<&str> {
         self.load_error.as_deref()
     }
@@ -187,7 +187,7 @@ impl ModelRegistry {
     }
 
     fn load_models(&mut self) {
-        let path = self.models_json_path.clone();
+        let path = self.models_toml_path.clone();
         let result = match &path {
             Some(path) => self.load_custom_models_file(path),
             None => CustomModelsResult::default(),
@@ -199,19 +199,24 @@ impl ModelRegistry {
     }
 
     fn load_custom_models_file(&mut self, path: &Path) -> CustomModelsResult {
+        // A legacy `models.json` path resolves to its `models.toml`
+        // sibling (warned once in `resolve_models_toml_path`); the file
+        // actually read is always the TOML one.
+        let path_buf = super::custom::resolve_models_toml_path(path);
+        let path = path_buf.as_path();
         if !path.exists() {
             return CustomModelsResult::default();
         }
         let Ok(content) = std::fs::read_to_string(path) else {
             return CustomModelsResult {
                 error: Some(format!(
-                    "Failed to load models.json\n\nFile: {}",
+                    "Failed to load models.toml\n\nFile: {}",
                     path.display()
                 )),
                 ..Default::default()
             };
         };
-        // Parse models.json once: the same parsed document feeds both the
+        // Parse models.toml once: the same parsed document feeds both the
         // custom-model build and the provider/model request config below
         // (it used to be parsed twice per load).
         let config = super::custom::parse_models_config(&content);
@@ -264,7 +269,7 @@ impl ModelRegistry {
         }
         if let Some(error) = &result.error {
             // Keep built-ins only; message mirrors the TS load failure format.
-            if !error.contains("models.json") {
+            if !error.contains("models.toml") {
                 result.error = Some(format!("{error}\n\nFile: {}", path.display()));
             }
         }

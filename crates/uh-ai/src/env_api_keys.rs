@@ -71,7 +71,7 @@ mod tests {
             get_api_key_env_vars("openai").unwrap(),
             vec!["OPENAI_API_KEY"]
         );
-        // Removed providers configure via models.json, not env vars.
+        // Removed providers configure via models.toml, not env vars.
         assert!(get_api_key_env_vars("deepseek").is_none());
         assert!(get_api_key_env_vars("openai-compatible").is_none());
         assert!(get_api_key_env_vars("unknown-provider").is_none());

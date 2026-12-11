@@ -129,7 +129,7 @@ impl AuthStorage {
         }
     }
 
-    /// Fallback resolver for keys from custom provider configs (models.json).
+    /// Fallback resolver for keys from custom provider configs (models.toml).
     pub fn set_fallback_resolver(&mut self, resolver: FallbackResolver) {
         self.fallback_resolver = Some(resolver);
     }

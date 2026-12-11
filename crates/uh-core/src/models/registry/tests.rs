@@ -27,7 +27,7 @@ fn available_filters_by_configured_auth() {
     let registry = ModelRegistry::in_memory(auth);
     // Stored credential authorizes the provider.
     assert!(registry.has_configured_auth(&model("m", "anthropic")));
-    // An unconfigured provider (no stored cred, no env var, no models.json
+    // An unconfigured provider (no stored cred, no env var, no models.toml
     // key) is auth-gated out. The name is deliberately obscure so ambient
     // environment variables cannot authorize it.
     assert!(!registry.has_configured_auth(&model("m", "zz-no-provider")));
@@ -42,16 +42,20 @@ fn available_filters_by_configured_auth() {
 }
 
 #[test]
-fn models_json_custom_models_and_auth_header() {
+fn models_toml_custom_models_and_auth_header() {
     let dir = tempfile::tempdir().unwrap();
-    let models_path = dir.path().join("models.json");
+    let models_path = dir.path().join("models.toml");
     std::fs::write(
         &models_path,
-        r#"{ "providers": { "custom": {
-            "baseUrl": "https://custom.example", "apiKey": "custom-key",
-            "api": "openai-completions", "authHeader": true,
-            "models": [ { "id": "my-model" } ]
-        } } }"#,
+        r#"
+        [providers.custom]
+        base_url = "https://custom.example"
+        api_key = "custom-key"
+        api = "openai-completions"
+        auth_header = true
+        [[providers.custom.models]]
+        id = "my-model"
+        "#,
     )
     .unwrap();
     let auth = auth_with(&serde_json::json!({}));
@@ -64,7 +68,7 @@ fn models_json_custom_models_and_auth_header() {
         .expect("custom model merged")
         .clone();
     assert_eq!(custom.base_url, "https://custom.example");
-    // models.json apiKey makes the provider available.
+    // models.toml api_key makes the provider available.
     assert!(registry.get_available().iter().any(|m| m.id == "my-model"));
     let auth_result = registry.get_api_key_and_headers(&custom, None);
     assert!(auth_result.ok);
