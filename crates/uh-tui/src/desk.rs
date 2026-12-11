@@ -42,16 +42,18 @@ pub(crate) const FRAME: u64 = 100;
 pub(crate) const FRAME_LEAST: u64 = 16;
 
 /// Whether the application takes the mouse, for `UH_MOUSE`'s value:
-/// only `1` asks for it. Unset — the usual case, tmux included — the
-/// mouse stays the terminal's, and its selection copies by default.
+/// only `0` gives it back to the terminal. By default the mouse is
+/// taken (clicks, wheel, drag selection); to select and copy with the
+/// terminal or tmux instead, hold Shift while dragging — Shift bypasses
+/// the capture — or set `UH_MOUSE=0` to hand the mouse over for good.
 fn capture_mouse(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
 /// Takes the terminal: raw mode, the alternate screen and the pastes
-/// marked; the mouse reported only when `UH_MOUSE=1` asks for it — by
-/// default it is left to the terminal, so highlighting with the pointer
-/// to copy (tmux's own selection included) works as the user expects.
+/// marked; the mouse is taken by default (clicks, wheel, drag) and
+/// `UH_MOUSE=0` hands it back to the terminal — Shift+drag then stays
+/// available either way for the terminal's own selection to copy.
 /// A panic gives it back too (the process ends with the screen: the hook
 /// stays).
 ///
@@ -69,9 +71,8 @@ pub(crate) fn enter() -> io::Result<ratatui::DefaultTerminal> {
         restore(info);
     }));
     // A paste comes whole, its line ends not taken for Enter. The mouse
-    // is taken only when asked for: reported, it belongs to the
-    // application, and the terminal (or tmux around it) can no longer
-    // select to copy.
+    // is taken by default; `UH_MOUSE=0` hands it back to the terminal
+    // (or tmux around it), whose Shift+drag selection copies either way.
     let taken = if capture_mouse(std::env::var("UH_MOUSE").ok().as_deref()) {
         io::stdout()
             .execute(EnableMouseCapture)
