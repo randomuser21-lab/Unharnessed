@@ -72,15 +72,17 @@ pub(crate) async fn execute_prompt_session_command(
         }
         surface.emit_stream_event(&event);
     }
-    let execution = {
-        let mut autonomous = autonomous.lock().await;
-        let mut params = SessionCommandParams {
-            model,
-            api_key,
-            autonomous: &mut autonomous,
-        };
-        execute_session_command(engine, &mut params, command).await
+    // Take the autonomous state out under a short lock, run the executor
+    // unlocked, then lock and write the result back (clone-in/clone-out).
+    let mut autonomous_state = autonomous.lock().await.clone();
+    let mut params = SessionCommandParams {
+        model,
+        api_key,
+        autonomous: &mut autonomous_state,
     };
+    let execution = execute_session_command(engine, &mut params, command).await;
+    // Write the mutated state back.
+    *autonomous.lock().await = autonomous_state;
     // `/compact`: the settled `compaction_end` precedes any failure result
     // row; a skip stays silent beyond the event (TS `CompactionSkippedError`
     // catch arm records nothing).

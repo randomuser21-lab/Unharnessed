@@ -225,7 +225,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     // The reader starts now and is joined after the engine build (just
     // before the initial message), so the idle window overlaps startup
     // instead of blocking the first output on a silent pipe.
-    let deferred_stdin = if app_mode == mode::AppMode::Acp {
+    let mut deferred_stdin = if app_mode == mode::AppMode::Acp {
         None
     } else {
         piped_stdin::spawn_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
@@ -254,9 +254,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             }
         }
     };
-    let stdin_content = deferred_stdin
-        .as_ref()
-        .and_then(piped_stdin::DeferredStdinRead::finish);
+    let stdin_content = deferred_stdin.as_mut().and_then(|read| read.finish());
     let initial_message = initial_message::build_initial_message(
         &mut cli_messages,
         file_text.as_deref(),
