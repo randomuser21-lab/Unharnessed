@@ -18,7 +18,11 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 
+/// Bounded cache of successful `!command` resolutions: at most 128
+/// entries; when full it is cleared wholesale (commands simply re-run
+/// on the next lookup, so the bound never changes a resolved value).
 static COMMAND_RESULT_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+const COMMAND_RESULT_CACHE_MAX_ENTRIES: usize = 128;
 
 /// Resolve a config value: `!command` executes and caches successful
 /// results; otherwise the environment wins over the literal string
@@ -60,6 +64,9 @@ fn execute_command(cache_key: &str, command: &str) -> Option<String> {
     // the next lookup instead of pinning the failure for the lifetime of
     // the process (TS #2497).
     if let Some(value) = &value {
+        if cache.len() >= COMMAND_RESULT_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
         cache.insert(cache_key.to_string(), value.clone());
     }
     value
@@ -115,7 +122,6 @@ fn bash_stdin_script(command: &str) -> String {
 /// The script is written from a side thread so a shell that produces
 /// output while still reading stdin cannot deadlock on full pipes;
 /// the thread finishes on EOF or broken pipe, whichever comes first.
-#[cfg(unix)]
 fn run_via_stdin(
     mut command: std::process::Command,
     script: &str,
@@ -142,7 +148,6 @@ fn run_via_stdin(
 /// TS `resolve-config-value`: Unix runs the default shell. The command
 /// text never travels in argv: bash receives it over the stdin pipe
 /// ([`bash_stdin_script`]).
-#[cfg(unix)]
 fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
     use std::process::Command;
     let mut bash = Command::new("bash");
@@ -185,6 +190,28 @@ mod tests {
         let runs = std::fs::read_to_string(&counter).map_or(0, |text| text.lines().count());
         let _ = std::fs::remove_file(&counter);
         assert_eq!(runs, 3, "failed commands are re-run on each lookup");
+    }
+
+    #[test]
+    fn command_cache_is_bounded() {
+        // Failure case: successful resolutions accumulate one cache entry
+        // per distinct command for the process lifetime. At the bound the
+        // cache clears wholesale, so it never exceeds the max and a
+        // cleared command simply re-runs on its next lookup.
+        for i in 0..COMMAND_RESULT_CACHE_MAX_ENTRIES {
+            assert_eq!(execute_command(&format!("bound-{i}"), "echo v").as_deref(), Some("v"));
+        }
+        {
+            let cache = COMMAND_RESULT_CACHE.lock().unwrap();
+            assert_eq!(
+                cache.as_ref().map(HashMap::len),
+                Some(COMMAND_RESULT_CACHE_MAX_ENTRIES)
+            );
+        }
+        // The next distinct insert clears first, then inserts: size 1.
+        assert_eq!(execute_command("bound-overflow", "echo v").as_deref(), Some("v"));
+        let cache = COMMAND_RESULT_CACHE.lock().unwrap();
+        assert_eq!(cache.as_ref().map(HashMap::len), Some(1));
     }
 
     #[test]
