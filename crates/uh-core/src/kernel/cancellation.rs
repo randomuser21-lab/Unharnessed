@@ -8,17 +8,37 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-/// Retires the per-source relays of [`AbortSignal::any`] once the merged
-/// signal is dropped: an abandoned merge (nobody aborts it and no source
-/// ever fires) must not park one task per source forever.
+/// Owns the helper tasks behind a signal (the timer of
+/// [`AbortSignal::after`], the per-source relays of [`AbortSignal::any`])
+/// and retires them once the merged/timer signal is dropped: an abandoned
+/// signal (nobody aborts it and no source ever fires) must not park one
+/// task per helper forever. The tasks hold only cancellation tokens, never
+/// a clone of the signal, so this guard is the last owner and dropping it
+/// really does end them. Source guards are retained by a merged signal:
+/// `any` extracts the sources' tokens, and dropping a source signal must
+/// not abort the timer/relays its token is still being listened to.
 #[derive(Debug)]
-struct RelayGuard(tokio::sync::watch::Sender<bool>);
+struct RelayGuard {
+    /// `Some` only for the relays of `any`; `None` for a lone timer.
+    retired: Option<tokio::sync::watch::Sender<bool>>,
+    tasks: Vec<tokio::task::AbortHandle>,
+    sources: Vec<Arc<RelayGuard>>,
+}
 
 impl Drop for RelayGuard {
     fn drop(&mut self) {
-        // Level-triggered: a relay observes the retirement whenever it
-        // starts waiting, not only if it was already parked.
-        let _ = self.0.send(true);
+        if let Some(retired) = &self.retired {
+            // Level-triggered: a relay observes the retirement whenever it
+            // starts waiting, not only if it was already parked.
+            let _ = retired.send(true);
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
+        // Drop the retained source guards explicitly, after this signal's
+        // own tasks: aborting any source timer/relays whose last other
+        // owner is also gone.
+        drop(std::mem::take(&mut self.sources));
     }
 }
 
@@ -26,9 +46,9 @@ impl Drop for RelayGuard {
 #[derive(Debug, Clone, Default)]
 pub struct AbortSignal {
     token: CancellationToken,
-    /// Set by [`AbortSignal::any`]; the relays hold no clone of the signal,
-    /// so this is what retires them.
-    _relays: Option<Arc<RelayGuard>>,
+    /// Set by [`AbortSignal::after`]/[`AbortSignal::any`]; the helper tasks
+    /// hold no clone of the signal, so this is what retires them.
+    relays: Option<Arc<RelayGuard>>,
 }
 
 impl AbortSignal {
@@ -42,7 +62,7 @@ impl AbortSignal {
     pub fn from_token(token: tokio_util::sync::CancellationToken) -> Self {
         Self {
             token,
-            _relays: None,
+            relays: None,
         }
     }
 
@@ -55,19 +75,30 @@ impl AbortSignal {
     }
 
     /// A signal that fires after `delay`, and ends early if anyone aborts it.
-    /// One timer task per call; it exits as soon as either side fires, so a
-    /// caller that aborts the signal first leaves no task parked.
+    /// One timer task per call; it exits as soon as either side fires, and
+    /// the returned signal owns its abort handle (via [`RelayGuard`]), so a
+    /// caller that drops the signal first leaves no task parked either.
     #[must_use]
     pub fn after(delay: std::time::Duration) -> Self {
         let signal = Self::new();
-        let timer = signal.clone();
-        tokio::spawn(async move {
+        // The timer holds the bare token, not a clone of the signal: a
+        // signal clone would keep the guard (and its abort handle) alive
+        // from inside the task, defeating abort-on-drop.
+        let timer = signal.token.clone();
+        let task = tokio::spawn(async move {
             tokio::select! {
-                () = tokio::time::sleep(delay) => timer.abort(),
+                () = tokio::time::sleep(delay) => timer.cancel(),
                 () = timer.cancelled() => {}
             }
         });
-        signal
+        Self {
+            token: signal.token,
+            relays: Some(Arc::new(RelayGuard {
+                retired: None,
+                tasks: vec![task.abort_handle()],
+                sources: Vec::new(),
+            })),
+        }
     }
 
     /// Trigger the signal.
@@ -89,30 +120,47 @@ impl AbortSignal {
     /// Combine several signals: the merged signal fires when any source fires.
     #[must_use]
     pub fn any(sources: Vec<Option<AbortSignal>>) -> Option<AbortSignal> {
-        let live: Vec<CancellationToken> = sources.into_iter().flatten().map(|s| s.token).collect();
+        // Retain each source's guard alongside its token: dropping the
+        // source signal here must not abort a source timer (or retire a
+        // source merge's relays) while a relay below still listens to
+        // its token.
+        let mut live: Vec<CancellationToken> = Vec::new();
+        let mut source_guards: Vec<Arc<RelayGuard>> = Vec::new();
+        for source in sources.into_iter().flatten() {
+            if let Some(guard) = &source.relays {
+                source_guards.push(Arc::clone(guard));
+            }
+            live.push(source.token);
+        }
         if live.is_empty() {
             return None;
         }
         let merged = AbortSignal::new();
         let (retired, retirement) = tokio::sync::watch::channel(false);
         let merged_token = merged.token.clone();
+        let mut tasks: Vec<tokio::task::AbortHandle> = Vec::with_capacity(live.len());
         for token in live {
             let merged_token = merged_token.clone();
             let mut retirement = retirement.clone();
             // Each relay also ends once the merged signal fired (any source,
             // or the owner aborting it when done) or the merged signal was
             // dropped without firing: no task outlives it.
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 tokio::select! {
                     () = token.cancelled() => merged_token.cancel(),
                     () = merged_token.cancelled() => {}
                     () = async { let _ = retirement.changed().await; } => {}
                 }
             });
+            tasks.push(task.abort_handle());
         }
         Some(AbortSignal {
             token: merged.token,
-            _relays: Some(Arc::new(RelayGuard(retired))),
+            relays: Some(Arc::new(RelayGuard {
+                retired: Some(retired),
+                tasks,
+                sources: source_guards,
+            })),
         })
     }
 }
