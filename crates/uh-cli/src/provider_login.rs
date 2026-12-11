@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::provider_auth::{
-    AuthFlow, AuthStatusIndicator, AuthStatusStyle, AuthType, ProviderAuthCommands,
-    ProviderAuthFuture, ProviderAuthOutcome, ProviderRow, ProviderRowsFuture,
+    AuthStatusIndicator, AuthStatusStyle, ProviderAuthCommands, ProviderAuthFuture,
+    ProviderAuthOutcome, ProviderRow, ProviderRowsFuture,
 };
 use uh_core::auth::{AuthCredential, AuthSource, AuthStatus};
 use uh_core::models::ModelRegistry;
@@ -17,22 +17,8 @@ use uh_core::models::ModelRegistry;
 /// TS `BUILT_IN_PROVIDER_DISPLAY_NAMES` (provider id -> display name):
 /// a known display name marks an API-key login provider.
 const BUILT_IN_PROVIDER_DISPLAY_NAMES: &[(&str, &str)] = &[
-    ("cerebras", "Cerebras"),
-    ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
-    ("deepseek", "DeepSeek"),
-    ("fireworks", "Fireworks"),
-    ("groq", "Groq"),
-    ("huggingface", "Hugging Face"),
-    ("minimax", "MiniMax"),
-    ("moonshot", "Moonshot AI"),
-    ("opencode", "OpenCode Zen"),
     ("openai", "OpenAI"),
     ("openai-compatible", "OpenAI-Compatible"),
-    ("ovh-proxy", "OVH Proxy"),
-    ("together", "Together"),
-    ("vercel-ai-gateway", "Vercel AI Gateway"),
-    ("xai", "xAI (Grok)"),
-    ("zai", "ZAI"),
 ];
 
 /// The display name of a provider id (the TS map, else the id itself).
@@ -64,7 +50,6 @@ fn is_api_key_login_provider(
 fn status_indicator(
     credential: Option<&AuthCredential>,
     status: &AuthStatus,
-    auth_type: AuthType,
 ) -> Option<AuthStatusIndicator> {
     // A stale credential shows its warning label.
     if status.source == Some(AuthSource::Stale) {
@@ -76,40 +61,20 @@ fn status_indicator(
                 .unwrap_or_else(|| "expired".to_string()),
         });
     }
-    // A non-stored source: env keys and config mark api-key providers
-    // configured; OAuth rows stay "unconfigured".
+    // A non-stored source: env keys and config mark the provider configured.
     if let Some(source) = status.source {
         if source != AuthSource::Stored {
-            return match auth_type {
-                AuthType::ApiKey => Some(AuthStatusIndicator {
-                    style: AuthStatusStyle::Success,
-                    label: api_key_source_label(source, status.label.as_deref()),
-                }),
-                AuthType::Oauth => Some(AuthStatusIndicator {
-                    style: AuthStatusStyle::Muted,
-                    label: "unconfigured".to_string(),
-                }),
-            };
+            return Some(AuthStatusIndicator {
+                style: AuthStatusStyle::Success,
+                label: api_key_source_label(source, status.label.as_deref()),
+            });
         }
     }
     if credential.is_some() {
-        // The only stored credential shape left is an API key.
-        return Some(if auth_type == AuthType::ApiKey {
-            AuthStatusIndicator {
-                style: AuthStatusStyle::Success,
-                label: "configured".to_string(),
-            }
-        } else {
-            AuthStatusIndicator {
-                style: AuthStatusStyle::Warning,
-                label: "API key configured".to_string(),
-            }
-        });
-    }
-    if auth_type != AuthType::ApiKey {
+        // The only stored credential shape is an API key.
         return Some(AuthStatusIndicator {
-            style: AuthStatusStyle::Muted,
-            label: "unconfigured".to_string(),
+            style: AuthStatusStyle::Success,
+            label: "configured".to_string(),
         });
     }
     // An unconfigured api-key row hides its meta (TS inline rule).
@@ -131,14 +96,12 @@ fn api_key_source_label(source: AuthSource, label: Option<&str>) -> String {
 /// The provider auth surface against one daemon's shared directories.
 #[derive(Clone)]
 pub struct ProviderAuth {
-    cwd: PathBuf,
     agent_dir: PathBuf,
 }
 
 impl ProviderAuth {
-    pub fn new(cwd: impl Into<PathBuf>, agent_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(agent_dir: impl Into<PathBuf>) -> Self {
         ProviderAuth {
-            cwd: cwd.into(),
             agent_dir: agent_dir.into(),
         }
     }
@@ -204,8 +167,6 @@ impl ProviderAuthCommands for ProviderAuth {
     }
 
     /// TS `loginProvider`: the API-key store for prompted keys.
-    /// Panel-driven logins route through [`ProviderAuth::login_on_panel`]
-    /// (none remain: MCP OAuth was removed).
     fn login(&self, provider: &ProviderRow, api_key: Option<&str>) -> ProviderAuthFuture {
         let provider_row = provider.clone();
         let agent_dir = self.agent_dir.clone();
@@ -214,30 +175,6 @@ impl ProviderAuthCommands for ProviderAuth {
             // The auth-store writes and the MCP manager locks stay off
             // the async workers.
             match tokio::task::spawn_blocking(move || login_blocking(&provider_row, &agent_dir, api_key)).await {
-                Ok(outcome) => outcome,
-                Err(error) => ProviderAuthOutcome::Error(format!("login task failed: {error}")),
-            }
-        })
-    }
-
-    /// TS `loginProvider` for panel-driven flows. No panel flow remains
-    /// (MCP OAuth removed): every row answers the silent cancel in
-    /// `login_blocking_on_panel`; API-key rows use `login`.
-    fn login_on_panel(
-        &self,
-        provider: &ProviderRow,
-        panel: crate::auth_panel::AuthPanelHandle,
-    ) -> ProviderAuthFuture {
-        let provider_row = provider.clone();
-        let cwd = self.cwd.clone();
-        let agent_dir = self.agent_dir.clone();
-        Box::pin(async move {
-            // The auth-store writes, the MCP manager locks, and the
-            // panel round-trips stay off the async workers (a prompt's
-            // answer arrives from the TUI loop's thread).
-            match tokio::task::spawn_blocking(move || {
-                login_blocking_on_panel(&provider_row, cwd, agent_dir, panel)
-            }).await {
                 Ok(outcome) => outcome,
                 Err(error) => ProviderAuthOutcome::Error(format!("login task failed: {error}")),
             }
@@ -303,13 +240,10 @@ impl ProviderAuth {
             }
             let (credential, status) = provider.credential_status(&provider_id);
             rows.push(ProviderRow {
-                status: status_indicator(credential.as_ref(), &status, AuthType::ApiKey),
+                status: status_indicator(credential.as_ref(), &status),
                 id: provider_id.clone(),
                 name: display_name(&provider_id),
-                auth_type: AuthType::ApiKey,
-                flow: AuthFlow::ApiKeyPrompt,
                 configured: status.configured,
-                available: true,
             });
         }
 
@@ -336,24 +270,20 @@ impl ProviderAuth {
                 continue;
             };
             let _ = credential;
-            let auth_type = AuthType::ApiKey;
             let name = display_name(&provider_id);
             rows.push(ProviderRow {
                 id: provider_id,
                 name,
-                auth_type,
                 status: Some(AuthStatusIndicator {
                     style: AuthStatusStyle::Success,
                     label: "configured".to_string(),
                 }),
-                flow: AuthFlow::TerminalFlow,
                 // The stored-credential rows exist because the credential
                 // is there (TS `getProviderAuthStatus(id).configured`);
                 // credential removal always runs (an unavailable row's
                 // login never existed; its logout still removes the
                 // stored credential).
                 configured: true,
-                available: true,
             });
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -362,8 +292,7 @@ impl ProviderAuth {
 }
 
 /// The login flow body (blocking: the auth store stays off the async
-/// workers). This body serves the prompted-key store; a non-API-key row
-/// reaching it answers the silent cancel.
+/// workers): the prompted-key store.
 fn login_blocking(
     provider_row: &ProviderRow,
     agent_dir: &Path,
@@ -374,12 +303,6 @@ fn login_blocking(
         event = "provider_login",
         provider = provider_row.id,
     );
-    if provider_row.auth_type == AuthType::Oauth {
-        // No OAuth rows are produced anymore (the credential shape was
-        // removed); one reaching this body answers the silent cancel
-        // instead of an after-selection error wall.
-        return ProviderAuthOutcome::Cancelled;
-    }
     let Some(api_key) = api_key.filter(|key| !key.is_empty()) else {
         tracing::error!(
             target: "harness.cli",
@@ -416,18 +339,6 @@ fn login_blocking(
     ))
 }
 
-/// The panel-login body: no panel-driven flow remains (MCP OAuth was
-/// removed with `mcp_login`), so every row answering here is the silent
-/// cancel. Kept as the `login_on_panel` trait arm's body.
-fn login_blocking_on_panel(
-    _provider_row: &ProviderRow,
-    _cwd: PathBuf,
-    _agent_dir: PathBuf,
-    _panel: crate::auth_panel::AuthPanelHandle,
-) -> ProviderAuthOutcome {
-    ProviderAuthOutcome::Cancelled
-}
-
 /// The logout body (blocking: the auth store lock stays off the async
 /// workers).
 fn logout_blocking(provider_row: &ProviderRow, agent_dir: &Path) -> ProviderAuthOutcome {
@@ -439,16 +350,10 @@ fn logout_blocking(provider_row: &ProviderRow, agent_dir: &Path) -> ProviderAuth
     if let Some(error) = auth.drain_errors().pop() {
         return ProviderAuthOutcome::Error(format!("Logout failed: {error}"));
     }
-    match provider_row.auth_type {
-        AuthType::Oauth => ProviderAuthOutcome::Status(format!(
-            "Logged out of {}",
-            provider_row.name
-        )),
-        AuthType::ApiKey => ProviderAuthOutcome::Status(format!(
-            "Removed stored API key for {}. Environment variables and models.json config are unchanged.",
-            provider_row.name
-        )),
-    }
+    ProviderAuthOutcome::Status(format!(
+        "Removed stored API key for {}. Environment variables and models.json config are unchanged.",
+        provider_row.name
+    ))
 }
 
 #[cfg(test)]

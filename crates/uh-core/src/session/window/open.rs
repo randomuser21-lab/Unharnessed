@@ -10,7 +10,7 @@ use uh_types::session::{FileEntry, SessionHeader};
 use super::{
     entries::{
         apply_attributions, entry_assistant_model, entry_custom_type, entry_kind,
-        entry_message_is_user, fold_older_message, valid_warning_shown,
+        entry_message_is_user, fold_older_message,
     },
     older_path::{OlderPathUsage, WindowStats},
     read_stats::WindowReadStats,
@@ -96,10 +96,6 @@ impl WindowedSessionStore {
         let mut non_bootstrap = false;
         let mut todo = None;
         let mut ledger = None;
-        // The Anthropic subscription warning's once-per-session-lifecycle
-        // gate: set when the walk meets the marked-shown custom row (any
-        // position on the active branch hydrates it).
-        let mut anthropic_warning_shown = false;
         let mut window_done = false;
         let mut seen = HashSet::new();
         let mut thinking = None;
@@ -246,9 +242,6 @@ impl WindowedSessionStore {
                 if ledger.is_none() {
                     ledger = crate::ledger::persisted_ledger_state(&entry);
                 }
-                if !anthropic_warning_shown {
-                    anthropic_warning_shown = valid_warning_shown(&entry);
-                }
                 match &entry {
                     FileEntry::ThinkingLevelChange { payload, .. } if thinking.is_none() => {
                         thinking = Some(payload.thinking_level.clone());
@@ -375,7 +368,6 @@ impl WindowedSessionStore {
             first_user: first_user_message.clone(),
             todo,
             ledger,
-            anthropic_warning_shown,
             non_bootstrap,
         };
         if !generation.valid(&reader.file, path)? {

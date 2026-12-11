@@ -20,7 +20,6 @@ const KNOWN_FIELDS: &[&str] = &[
     "retry",
     "imageModel",
     "mcpServers",
-    "mcpCatalogSources",
     "skills",
     "prompts",
     "enableSkillCommands",
@@ -141,26 +140,6 @@ mod tests {
         );
         let settings = from_value_lenient(&serde_json::json!({ "requestTiming": true }));
         assert_eq!(settings.request_timing, Some(true));
-    }
-
-    /// A wrong-typed `mcpCatalogSources` behaves as unset (the known-field
-    /// registry entry), never a surviving raw value in `extra`.
-    #[test]
-    fn wrong_typed_mcp_catalog_sources_loads_as_none() {
-        let value: Value = serde_json::json!({ "mcpCatalogSources": "not-an-array" });
-        let settings = from_value_lenient(&value);
-        assert_eq!(settings.mcp_catalog_sources, None);
-        assert!(
-            settings.extra.get("mcpCatalogSources").is_none(),
-            "the wrong-typed known field drops out entirely: {:?}",
-            settings.extra
-        );
-        let settings =
-            from_value_lenient(&serde_json::json!({ "mcpCatalogSources": ["~/catalog.json"] }));
-        assert_eq!(
-            settings.mcp_catalog_sources,
-            Some(vec!["~/catalog.json".to_string()])
-        );
     }
 
     /// The known-field registry must match the serde shape: a field added to

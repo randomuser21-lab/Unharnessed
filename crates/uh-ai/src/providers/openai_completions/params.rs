@@ -9,9 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::models::supports_thinking;
 use crate::providers::openai_completions::convert::{convert_messages, convert_tools};
 use crate::providers::openai_completions::has_tool_history;
-use crate::providers::openai_completions::{
-    OpenAICompatCacheControl, OpenAICompletionsOptions, ResolvedCompat,
-};
+use crate::providers::openai_completions::{OpenAICompletionsOptions, ResolvedCompat};
 use crate::types::{CacheRetention, Context, Model, ModelExt, ModelThinkingLevel};
 use crate::utils_inner::stream_failure::ProviderError;
 
@@ -23,7 +21,6 @@ pub(crate) fn build_params(
     options: Option<&OpenAICompletionsOptions>,
     compat: &ResolvedCompat,
     cache_retention: CacheRetention,
-    cache_control: Option<&OpenAICompatCacheControl>,
 ) -> Value {
     let default_options = OpenAICompletionsOptions::default();
     let options = options.unwrap_or(&default_options);
@@ -84,10 +81,6 @@ pub(crate) fn build_params(
     }
     if let Some(tools) = &tools {
         params.insert("tools".into(), json!(tools));
-    }
-
-    if let Some(cache_control) = cache_control {
-        apply_anthropic_cache_control(&mut params, cache_control);
     }
 
     if supports_thinking(model) {
@@ -225,89 +218,6 @@ pub(crate) fn build_params(
     }
 
     Value::Object(params)
-}
-
-fn apply_anthropic_cache_control(
-    params: &mut Map<String, Value>,
-    cache_control: &OpenAICompatCacheControl,
-) {
-    // Last tool.
-    if let Some(tools) = params
-        .get_mut("tools")
-        .and_then(|value| value.as_array_mut())
-    {
-        if let Some(last_tool) = tools.last_mut() {
-            last_tool
-                .as_object_mut()
-                .expect("tools entries are objects")
-                .insert("cache_control".into(), cache_control.to_json());
-        }
-    }
-    let Some(messages) = params
-        .get_mut("messages")
-        .and_then(|value| value.as_array_mut())
-    else {
-        return;
-    };
-    // System prompt.
-    for message in messages.iter_mut() {
-        let role = message.get("role").and_then(|value| value.as_str());
-        if role == Some("system") || role == Some("developer") {
-            add_cache_control_to_message(message, cache_control);
-            break;
-        }
-    }
-    // Last conversation message (user/assistant/tool), from the end.
-    for message in messages.iter_mut().rev() {
-        let role = message
-            .get("role")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if (role == "user" || role == "assistant" || role == "tool")
-            && add_cache_control_to_message(message, cache_control)
-        {
-            break;
-        }
-    }
-}
-
-fn add_cache_control_to_message(
-    message: &mut Value,
-    cache_control: &OpenAICompatCacheControl,
-) -> bool {
-    let cache_json = cache_control.to_json();
-    match message.get_mut("content") {
-        Some(Value::String(content)) => {
-            if content.is_empty() {
-                return false;
-            }
-            let text = content.clone();
-            message
-                .as_object_mut()
-                .expect("messages are objects")
-                .insert(
-                    "content".into(),
-                    json!([{
-                        "type": "text",
-                        "text": text,
-                        "cache_control": cache_json,
-                    }]),
-                );
-            true
-        }
-        Some(Value::Array(content)) => {
-            for part in content.iter_mut().rev() {
-                if part.get("type").and_then(|value| value.as_str()) == Some("text") {
-                    part.as_object_mut()
-                        .expect("text parts are objects")
-                        .insert("cache_control".into(), cache_json);
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
-    }
 }
 
 /// Validate one header name/value pair and push it, replacing any earlier
@@ -480,7 +390,6 @@ mod tests {
             Some(&options),
             &crate::providers::openai_completions::get_compat(model),
             CacheRetention::None,
-            None,
         );
         match params {
             Value::Object(map) => map,
@@ -517,7 +426,6 @@ mod tests {
             Some(&options),
             &crate::providers::openai_completions::get_compat(&model),
             CacheRetention::None,
-            None,
         );
         match params {
             Value::Object(map) => map,

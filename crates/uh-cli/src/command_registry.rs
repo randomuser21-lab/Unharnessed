@@ -48,7 +48,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     ),
     CommandSpec::new(
         &["mcp", "add"],
-        "mcp add <name> --url <url> [--bearer-token-env-var <env>|--oauth] [--force]",
+        "mcp add <name> --url <url> [--bearer-token-env-var <env>] [--force]",
         "Add an HTTP or stdio MCP server",
     )
     .description("For stdio, use: mcp add <name> [--cwd <dir>] [--env CHILD=SOURCE] -- <command> [args...]"),

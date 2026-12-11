@@ -3,7 +3,6 @@
 use uh_types::session::FileEntry;
 
 use super::super::window_cache::Snapshot;
-use super::entries::valid_warning_shown;
 
 pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     if !matches!(
@@ -20,12 +19,6 @@ pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileE
     }
     if let Some(ledger) = crate::ledger::persisted_ledger_state(entry) {
         snapshot.ledger = Some(ledger);
-    }
-    // A live append of the warning marker folds into the retained window's
-    // snapshot the same way, so the sidecar the next reload serves stays
-    // current without a re-walk.
-    if valid_warning_shown(entry) {
-        snapshot.anthropic_warning_shown = true;
     }
     match entry {
         FileEntry::ThinkingLevelChange { payload, .. } => {

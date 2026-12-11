@@ -11,7 +11,7 @@ use crate::auth::manager::AuthStorage;
 use super::custom::{load_custom_models_from_config, CustomModelsResult};
 
 /// Request-auth bits a provider can configure in models.json.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ProviderRequestConfig {
     pub api_key: Option<String>,
     /// Ordered (`BTreeMap`): these headers merge into request-header maps
@@ -21,7 +21,7 @@ pub struct ProviderRequestConfig {
 }
 
 /// The result of `getApiKeyAndHeaders`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ResolvedRequestAuth {
     pub ok: bool,
     pub api_key: Option<String>,
@@ -29,6 +29,55 @@ pub struct ResolvedRequestAuth {
     /// request headers, and unordered iteration would order them randomly.
     pub headers: Option<BTreeMap<String, String>>,
     pub error: Option<String>,
+}
+
+/// Header names whose values must never appear in `Debug` output: they
+/// carry credentials by convention (mirrors the uh-ai `StreamOptions` rule).
+fn is_sensitive_header_name(name: &str) -> bool {
+    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+fn redacted_headers(
+    headers: Option<&BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    headers.map(|headers| {
+        headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if is_sensitive_header_name(name) {
+                    "[redacted]".to_string()
+                } else {
+                    value.clone()
+                };
+                (name.clone(), value)
+            })
+            .collect()
+    })
+}
+
+// Manual `Debug` impls: the derived impls would print resolved API keys
+// and credential-bearing header values into logs and panics.
+impl std::fmt::Debug for ProviderRequestConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderRequestConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
+            .field("auth_header", &self.auth_header)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ResolvedRequestAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedRequestAuth")
+            .field("ok", &self.ok)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("headers", &redacted_headers(self.headers.as_ref()))
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// Composed model catalog with auth-aware availability.
@@ -168,7 +217,7 @@ impl ModelRegistry {
         let config = super::custom::parse_models_config(&content);
         let mut result = match &config {
             Ok(config) => {
-                load_custom_models_from_config(config, &|_provider| false, &|_provider| None)
+                load_custom_models_from_config(config)
             }
             Err(error) => CustomModelsResult {
                 error: Some(error.clone()),

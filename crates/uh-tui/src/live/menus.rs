@@ -256,7 +256,7 @@ impl Session {
             connect.open(key, Mode::Leave, providers);
         } else if !row.browser {
             connect.open(key, Mode::Key, providers);
-        } else if row.connected || providers.other(&key).is_some() {
+        } else if row.connected {
             connect.open(key, Mode::SignIn, providers);
         } else {
             connect.chosen = Some(key.clone());

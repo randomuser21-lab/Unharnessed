@@ -8,13 +8,11 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use crate::env_api_keys::get_env_api_key;
 use crate::event_stream::{
     create_assistant_message_event_stream, AssistantMessageEventStream, AssistantMessageEventWriter,
 };
 use crate::providers::openai_completions::convert::{map_stop_reason, parse_chunk_usage};
 use crate::providers::openai_completions::errors::openai_http_error;
-use crate::providers::openai_completions::get_compat_cache_control;
 use crate::providers::openai_completions::params::{build_headers, build_params};
 use crate::providers::openai_completions::service_tier::apply_service_tier_pricing;
 use crate::providers::openai_completions::{
@@ -734,15 +732,14 @@ async fn run_stream(
     let base_options = options
         .map(|options| options.base.clone())
         .unwrap_or_default();
+    // No direct env fallback here either (see stream_simple above).
     let api_key = base_options
         .api_key
         .clone()
         .filter(|key| !key.is_empty())
-        .or_else(|| get_env_api_key(&model.provider))
         .unwrap_or_default();
     let compat = get_compat(model);
     let cache_retention = resolve_cache_retention(base_options.cache_retention);
-    let cache_control = get_compat_cache_control(&compat, cache_retention);
     let cache_session_id = if cache_retention == CacheRetention::None {
         None
     } else {
@@ -755,7 +752,6 @@ async fn run_stream(
         options,
         &compat,
         cache_retention,
-        cache_control.as_ref(),
     );
     if let Some(on_payload) = &base_options.on_payload {
         if let Some(next) = on_payload(params.clone(), model) {

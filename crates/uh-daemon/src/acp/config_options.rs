@@ -7,8 +7,7 @@
 //! `[provider, model-id]` pairs, exactly like the TS product (Zed
 //! round-trips the value it was handed); effort choices follow the
 //! selected model's supported levels. Each model value carries its
-//! details in `_meta` (context window, input kinds, price), and models
-//! with a priority tier add a `fast_mode` boolean option.
+//! details in `_meta` (context window, input kinds, price).
 //!
 //! Both transports serve the same computation: the in-process mode
 //! reads the live agent state (plus the switchable provider target), the
@@ -37,13 +36,11 @@ pub struct SessionConfigSelectOption {
     pub meta: Option<Value>,
 }
 
-/// An option's current value: a select's value id, or a boolean toggle's
-/// state.
+/// An option's current value: a select's value id.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ConfigValue {
     Select(String),
-    Boolean(bool),
 }
 
 impl From<String> for ConfigValue {
@@ -53,7 +50,7 @@ impl From<String> for ConfigValue {
 }
 
 /// One session configuration option (ACP `SessionConfigOption`): a
-/// `select` with its values, or a `boolean` toggle (no values).
+/// `select` with its values.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionConfigOption {
     pub id: String,
@@ -124,9 +121,9 @@ pub fn model_value(provider: &str, model_id: &str) -> String {
 /// gate's key): an unchanged turn (the `AgentEnd` common case) keeps the
 /// last published options without rebuilding, cloning or comparing the
 /// ~1334-element set. Every field the rendered options observe is here —
-/// the live model's `(provider, id)`, the thinking-level wire value, the
-/// discovered catalog's identity, and the `fast_mode` tier — so a change
-/// to any of them misses the memo and republishes.
+/// the live model's `(provider, id)`, the thinking-level wire value, and
+/// the discovered catalog's identity — so a change to any of them misses
+/// the memo and republishes.
 ///
 /// The catalog identity is the discovered slice's generation (its buffer
 /// address) and length: the same cheap identity [`ModelOptionsCache::discovered`]
@@ -141,24 +138,16 @@ pub(crate) struct RefreshKey {
     thinking_level: String,
     models_gen: u64,
     models_len: usize,
-    /// `None` when the model serves no `fast_mode` toggle, else its state.
-    fast: Option<bool>,
 }
 
 impl RefreshKey {
-    pub(crate) fn new(
-        model: &PickerModel,
-        thinking_level: &str,
-        models: &[Model],
-        fast: Option<&SessionConfigOption>,
-    ) -> RefreshKey {
+    pub(crate) fn new(model: &PickerModel, thinking_level: &str, models: &[Model]) -> RefreshKey {
         RefreshKey {
             provider: model.provider.clone(),
             id: model.id.clone(),
             thinking_level: thinking_level.to_string(),
             models_gen: models.as_ptr() as usize as u64,
             models_len: models.len(),
-            fast: fast.map(|option| matches!(option.current_value, ConfigValue::Boolean(true))),
         }
     }
 }
@@ -339,22 +328,6 @@ pub fn session_config_options(
     }
     options
 }
-
-/// The `fast_mode` toggle (TS `/fast`): the priority service tier, for the
-/// models that have one ([`uh_types::ai::supports_fast_mode`]).
-pub fn fast_mode_option(enabled: bool) -> SessionConfigOption {
-    SessionConfigOption {
-        id: FAST_MODE.to_string(),
-        name: "Fast mode".to_string(),
-        kind: "boolean",
-        category: "model_config".to_string(),
-        current_value: ConfigValue::Boolean(enabled),
-        options: Vec::new(),
-    }
-}
-
-/// The fast mode option's id.
-pub const FAST_MODE: &str = "fast_mode";
 
 /// Serialize the options for a response payload (`configOptions`).
 pub fn config_options_value(options: &[SessionConfigOption]) -> Value {

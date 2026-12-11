@@ -6,8 +6,8 @@ use crate::command_registry::pad_end;
 use crate::mode::RunOptions;
 
 /// Run the model-list runtime path: build the registry against the agent
-/// dir, refresh entitlements, and print the catalog table. The TS product
-/// exits 0 after listing (including the no-models message).
+/// dir, refresh available models, and print the models table. The TS
+/// product exits 0 after listing (including the no-models message).
 pub fn run(options: &RunOptions) -> Result<i32, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -80,15 +80,12 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     Ok(0)
 }
 
-/// The TS `formatNoModelsAvailableMessage`: guidance plus the bundled docs
-/// paths for providers and models.
+/// The TS `formatNoModelsAvailableMessage`: guidance toward the API-key
+/// login or a models.json entry (the bundled providers.md/models.md docs
+/// it used to point at no longer ship).
 fn no_models_available_message() -> String {
-    let docs = uh_core::resource_paths::docs_path();
-    format!(
-        "No models available. Use /login to log into a provider via API key. See:\n  {}\n  {}",
-        docs.join("providers.md").display(),
-        docs.join("models.md").display()
-    )
+    "No models available. Use /login to log into a provider via API key, or add a provider with models to models.json."
+        .to_string()
 }
 
 /// One table row's rendered columns.

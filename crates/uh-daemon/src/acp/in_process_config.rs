@@ -1,7 +1,7 @@
 //! The in-process ACP picker machinery (the TS #2455 port's engine side):
 //! the session's picker state and serialized config queue, the
 //! `session/set_config_option` handler over the session engine, the
-//! model/thinking-level/fast-mode application semantics, the agent-run
+//! model/thinking-level application semantics, the agent-run
 //! refresh that republishes `config_option_update` on change, and the
 //! re-discovery after a provider login or logout (or a catalog refresh).
 //!
@@ -15,9 +15,8 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::config_options::{
-    acp_model_registry, config_options_value, fast_mode_option, model_value,
-    publish_config_options, session_config_options, ModelOptionsCache, PickerModel, RefreshKey,
-    SessionConfigOption, FAST_MODE,
+    acp_model_registry, config_options_value, model_value, publish_config_options,
+    session_config_options, ModelOptionsCache, PickerModel, RefreshKey, SessionConfigOption,
 };
 use super::jsonrpc;
 use super::producer;
@@ -62,16 +61,13 @@ pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessCo
         .wire_name()
         .to_string();
         let levels = supported_levels(current.as_ref());
-        let mut options = session_config_options(
+        let options = session_config_options(
             current.as_ref().map(PickerModel::from_model),
             &thinking_level,
             &levels,
             &models,
             &mut ModelOptionsCache::default(),
         );
-        if let Some(fast) = fast_mode(current.as_ref(), mode).await {
-            options.push(fast);
-        }
         options
     };
     Arc::new(InProcessConfig {
@@ -189,13 +185,6 @@ async fn apply_in_process_config(
     config_id: &str,
     value: &Value,
 ) -> Result<Arc<[SessionConfigOption]>, ConfigOptionError> {
-    if config_id == FAST_MODE {
-        let enabled = value
-            .as_bool()
-            .ok_or_else(|| ConfigOptionError::invalid_params("Fast mode takes a boolean value"))?;
-        apply_fast_mode(mode, enabled).await?;
-        return Ok(refresh_in_process_config(session, config, mode).await);
-    }
     match (config_id, value.as_str()) {
         ("model", Some(value)) => {
             // The no-op check reads the agent's live model (TS
@@ -320,8 +309,8 @@ async fn apply_in_process_model_switch(
         .clone();
     let previous_model = mode.current_model().await;
     let previous_api_key = mode.current_api_key().await;
-    // The service-tier preference survives the switch, clamped to what the
-    // selected model serves.
+    // The service-tier preference survives the switch, passed through
+    // unclamped (the completions params forward it only for openai).
     let service_tier = request_service_tier(&model, *mode.service_tier.lock().await);
     // The stream target swaps in place: the next turn streams on the
     // selected model.
@@ -578,8 +567,8 @@ async fn refresh_in_process_config(
     let models = config.models.lock().await;
     let live_model = PickerModel::from_agent_model(&agent_model);
     // The full registry model behind the live identity (the discovered list
-    // or the tracked slot): it supplies the supported levels and the
-    // `fast_mode` capability, so it is resolved before the early-out key.
+    // or the tracked slot): it supplies the supported levels, so it is
+    // resolved before the early-out key.
     let full_model = models
         .iter()
         .find(|model| model.provider == live_model.provider && model.id == live_model.id)
@@ -590,13 +579,12 @@ async fn refresh_in_process_config(
                 .filter(|model| model.provider == live_model.provider && model.id == live_model.id)
                 .cloned()
         });
-    let fast = fast_mode(full_model.as_ref(), mode).await;
     // The no-change early-out (TS `refreshConfig`'s gate): an unchanged
     // turn (the `AgentEnd` common case) keeps the last published options —
     // no rebuild of the ~1334-element set, no deep clone, no compare. The
     // key covers every input the rendered options observe (see
     // [`RefreshKey`]).
-    let key = RefreshKey::new(&live_model, &thinking_level, &models, fast.as_ref());
+    let key = RefreshKey::new(&live_model, &thinking_level, &models);
     if let Some(options) = config.model_options.lock().await.memoized(&key) {
         return options;
     }
@@ -616,7 +604,7 @@ async fn refresh_in_process_config(
         .collect(),
         None => Vec::new(),
     };
-    let mut options = session_config_options(
+    let options = session_config_options(
         Some(live_model),
         &thinking_level,
         &levels,
@@ -624,9 +612,6 @@ async fn refresh_in_process_config(
         &mut *config.model_options.lock().await,
     );
     drop(models);
-    if let Some(fast) = fast {
-        options.push(fast);
-    }
     let options: Arc<[SessionConfigOption]> = Arc::from(options);
     publish_config_options(session.producer(), &config.published, &options).await;
     config
@@ -637,86 +622,16 @@ async fn refresh_in_process_config(
     options
 }
 
-/// The `fast_mode` toggle for `model`, when it has a priority tier: on
-/// while the preference is the priority tier.
-async fn fast_mode(
-    model: Option<&uh_types::ai::Model>,
-    mode: &AcpModeState,
-) -> Option<SessionConfigOption> {
-    model.filter(|model| uh_types::ai::supports_fast_mode(model))?;
-    let preference = *mode.service_tier.lock().await;
-    Some(fast_mode_option(
-        preference == uh_types::ai::ServiceTier::Priority,
-    ))
-}
-
-/// The tier a request on `model` carries for the `preference` (TS
-/// `clampServiceTier`): nothing for the default tier, so a request
-/// without a preference stays as it was.
+/// The tier a request carries for the `preference`: nothing for the
+/// default tier, so a request without a preference stays as it was. The
+/// `model` parameter is kept for the call shape; the tier is no longer
+/// clamped to model eligibility (the completions params forward it only
+/// for the openai provider).
 pub(crate) fn request_service_tier(
-    model: &uh_types::ai::Model,
+    _model: &uh_types::ai::Model,
     preference: uh_types::ai::ServiceTier,
 ) -> Option<uh_types::ai::ServiceTier> {
-    uh_types::ai::clamp_service_tier(Some(model), Some(preference))
-        .filter(|tier| *tier != uh_types::ai::ServiceTier::Default)
-}
-
-/// Apply a fast-mode toggle (TS `/fast`, `setServiceTier`): the priority
-/// tier when on, the default one when off. The preference reaches the
-/// live target, the durable `service_tier_change` row and the settings
-/// default (a fresh session starts on it); a model switch keeps it,
-/// clamped to what the selected model serves.
-async fn apply_fast_mode(mode: &AcpModeState, enabled: bool) -> Result<(), ConfigOptionError> {
-    use uh_types::ai::ServiceTier;
-    let model = mode
-        .current_model()
-        .await
-        .filter(uh_types::ai::supports_fast_mode)
-        .ok_or_else(|| {
-            ConfigOptionError::invalid_params("Fast mode is not available for this model")
-        })?;
-    let tier = if enabled {
-        ServiceTier::Priority
-    } else {
-        ServiceTier::Default
-    };
-    let previous = std::mem::replace(&mut *mode.service_tier.lock().await, tier);
-    let set_target = |tier| {
-        if let Some(target) = mode
-            .provider_target
-            .write()
-            .expect("provider target lock")
-            .as_mut()
-        {
-            target.service_tier = request_service_tier(&model, tier);
-        }
-    };
-    set_target(tier);
-    // A failed durable row rolls the live preference back: the client
-    // sees the refusal and the next turn keeps the tier it still reports.
-    if let Err(error) = mode.engine.session.set_service_tier(Some(tier)).await {
-        *mode.service_tier.lock().await = previous;
-        set_target(previous);
-        return Err(ConfigOptionError::Internal(format!(
-            "fast mode switch failed: {error:#}"
-        )));
-    }
-    // The file-backed settings write runs off the Tokio worker, like the
-    // other persists under the config queue.
-    let cwd = Arc::clone(&mode.actual_cwd);
-    let agent_dir = Arc::clone(&mode.agent_dir);
-    tokio::task::spawn_blocking(move || {
-        let mut settings =
-            uh_core::settings::SettingsManager::create(cwd.as_path(), agent_dir.as_path());
-        settings.set_default_service_tier(tier)
-    })
-    .await
-    .map_err(|error| {
-        ConfigOptionError::Internal(format!("the settings persist task failed: {error}"))
-    })?
-    .map_err(|error| {
-        ConfigOptionError::Internal(format!("fast mode default persist failed: {error:#}"))
-    })
+    Some(preference).filter(|tier| *tier != uh_types::ai::ServiceTier::Default)
 }
 
 /// Re-discover the models after a provider login or logout, or a catalog
