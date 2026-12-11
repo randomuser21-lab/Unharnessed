@@ -148,6 +148,11 @@ pub struct AgentSession {
     /// The full registry model the loop runs (the loop keeps a minimal
     /// one): the threshold stop hook reads its window and output budget.
     live_model: Arc<std::sync::RwLock<Option<uh_types::ai::Model>>>,
+    /// The session request-timing averages (TTFT and output throughput):
+    /// the engine wiring installs the store its instrumented stream seam
+    /// feeds; sessions built without the engine keep an empty one, so
+    /// their usage report carries no averages.
+    timing_stats: Arc<request_timing::RequestTimingStats>,
     /// The auxiliary-model routing context (TS `_resolveAuxiliaryModel`'s
     /// settings/registry access): compaction summaries resolve their model
     /// through the `auxiliaryModel` setting, falling back to the session
@@ -257,6 +262,7 @@ impl AgentSession {
             cost_cap: Arc::new(std::sync::RwLock::new(None)),
             threshold_stop: Arc::default(),
             live_model: Arc::default(),
+            timing_stats: Arc::new(request_timing::RequestTimingStats::new()),
             auxiliary_model: None,
             kernel_state: None,
             pending_next_turn_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),

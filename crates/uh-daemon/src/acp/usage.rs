@@ -65,6 +65,8 @@ impl UsageReporter {
             cache_reused: usage.cache_reused,
             cache_saved: usage.cache_saved,
             compacting: self.compacting.load(Ordering::SeqCst),
+            avg_ttft_ms: usage.avg_ttft_ms,
+            avg_tokens_per_sec: usage.avg_tokens_per_sec,
         };
         if last.as_ref() == Some(&report) {
             return;

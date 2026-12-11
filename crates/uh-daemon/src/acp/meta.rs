@@ -145,6 +145,14 @@ pub struct UnharnessedUsageMeta {
     pub cache_saved: f64,
     /// A compaction runs.
     pub compacting: bool,
+    /// Mean time-to-first-token over the session's completed requests,
+    /// in milliseconds; absent until one completes with a first token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_ttft_ms: Option<f64>,
+    /// Mean output throughput over the session, in tokens per second;
+    /// absent until a completed request produced output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_tokens_per_sec: Option<f64>,
 }
 
 /// How a turn of a loaded conversation ended (`session/load` replays it;

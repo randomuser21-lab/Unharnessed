@@ -594,6 +594,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     )
     .await?;
     session.set_live_model(config.model_info.clone());
+    // The usage report's TTFT/tok-s averages read the same store the
+    // instrumented stream seam (wired above) feeds at each summary.
+    session.set_timing_stats(request_timing_wiring.stats_handle());
     // Agent-driven adoption nudge (billion-context style): the turn boundary
     // reads this runtime to inject the gentle / emergency nudge.
     session.set_acp_runtime(acp_runtime.clone());

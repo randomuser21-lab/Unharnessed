@@ -82,6 +82,12 @@ pub struct SessionUsage {
     pub cache_reused: u64,
     /// Dollars the cache reads saved, at each reply's own prices.
     pub cache_saved: f64,
+    /// Mean time-to-first-token over the session's completed requests
+    /// (`None` until one completes with a first token).
+    pub avg_ttft_ms: Option<f64>,
+    /// Mean output throughput over the session, in tokens per second
+    /// (`None` until a completed request produced output).
+    pub avg_tokens_per_sec: Option<f64>,
 }
 
 // The concern children of this pure-decision module: the token estimate,
