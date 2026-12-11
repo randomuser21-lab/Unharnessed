@@ -89,12 +89,13 @@ impl AuthCredential {
     }
 }
 
-/// auth.json document: provider id -> credential. Entries that are not
-/// API-key credentials (legacy `oauth` / `mcp_static_token` shapes from
-/// earlier builds, or otherwise unrecognised) are ignored by
-/// [`AuthStorageData::credential`] with a one-time-per-provider warning:
-/// a legacy auth.json must never block startup, and removed credential
-/// shapes are never silently submitted as a credential.
+/// In-memory credential snapshot: provider id -> credential. This is
+/// no longer read from any file (the `auth.json` store is deleted);
+/// entries that are not API-key credentials (legacy `oauth` /
+/// `mcp_static_token` shapes from earlier builds, or otherwise
+/// unrecognised) are ignored by [`AuthStorageData::credential`] with a
+/// one-time-per-provider warning, and removed credential shapes are
+/// never silently submitted as a credential.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthStorageData(pub serde_json::Map<String, serde_json::Value>);
 
@@ -121,7 +122,7 @@ impl AuthStorageData {
         if let Ok(credential) = serde_json::from_value(value.clone()) {
             return Some(credential);
         }
-        // Warn once per provider per process: a legacy auth.json
+        // Warn once per provider per process: a legacy snapshot
         // full of removed `oauth` / `mcp_static_token` entries
         // must not spam the log on every lookup.
         static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -169,7 +170,9 @@ pub enum AuthSource {
     // until the merge that removes them; new code must not produce it.
     Environment,
     Fallback,
-    /// Marked stale; kept for a later explicit re-login.
+    /// Marked stale in the deleted store. No producer remains; the
+    /// variant is retained only so the not-yet-deleted surfaces'
+    /// exhaustive matches keep compiling until the merge.
     Stale,
 }
 

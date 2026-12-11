@@ -140,30 +140,18 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Models `rlm.find_models` may search: auth-configured, and not on a
-    /// stale or expired provider credential. The per-model status probe
-    /// is answered once per provider (the port of TS #2479's
-    /// `_authenticatedRlmModels` memo — same stability argument as
-    /// [`Self::get_available`]).
+    /// Models `rlm.find_models` may search: the auth-configured ones.
+    /// (Credentials no longer become stale or expire in a store: a
+    /// rejected key is handled by the provider failover chain only.)
     pub fn get_rlm_searchable_models(&self) -> Vec<&Model> {
-        let mut status_by_provider: HashMap<&str, bool> = HashMap::new();
         self.get_available()
-            .into_iter()
-            .filter(|model| {
-                *status_by_provider
-                    .entry(model.provider.as_str())
-                    .or_insert_with(|| {
-                        let status = self.auth.get_auth_status(&model.provider);
-                        status.source != Some(crate::auth::types::AuthSource::Stale)
-                            && status.label.as_deref() != Some("expired")
-                    })
-            })
-            .collect()
     }
 
+    /// Configured means `models.toml` carries request auth for the
+    /// provider (a literal `api_key`, `headers`, or `auth_header`).
+    /// There is no credential store to consult anymore.
     pub fn has_configured_auth(&self, model: &Model) -> bool {
-        self.auth.has_auth(&model.provider)
-            || self.has_configured_provider_request_auth(&model.provider)
+        self.has_configured_provider_request_auth(&model.provider)
     }
 
     fn has_configured_provider_request_auth(&self, provider: &str) -> bool {
@@ -184,7 +172,6 @@ impl ModelRegistry {
         self.provider_request_configs.clear();
         self.model_request_headers.clear();
         self.load_error = None;
-        self.auth.reload();
         self.load_models();
     }
 
@@ -309,22 +296,13 @@ impl ModelRegistry {
         model: &Model,
         request_headers: Option<&BTreeMap<String, String>>,
     ) -> ResolvedRequestAuth {
-        let stored = self
-            .auth
-            .get_api_key_with_source_token(&model.provider, false);
-        let mut api_key = stored.api_key;
+        // The `models.toml` literal is the only key source: no store,
+        // no environment, no command resolution.
         let provider_config = self.provider_request_configs.get(&model.provider).cloned();
-        if api_key.is_none() {
-            if let Some(config) = &provider_config {
-                if let Some(configured) = config
-                    .api_key
-                    .as_deref()
-                    .filter(|key| !key.trim().is_empty())
-                {
-                    api_key = Some(configured.to_string());
-                }
-            }
-        }
+        let api_key = provider_config
+            .as_ref()
+            .and_then(|config| config.api_key.clone())
+            .filter(|key| !key.trim().is_empty());
         let provider_headers = provider_config
             .as_ref()
             .and_then(|config| config.headers.clone());

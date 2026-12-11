@@ -116,9 +116,9 @@ pub fn resolve_auxiliary_model(
             return fallback();
         }
     }
-    // The TS find runs over the authenticated, non-stale catalog
+    // The TS find runs over the authenticated catalog
     // (`_authenticatedRlmModels`); the registry's searchable set is the
-    // same filter.
+    // same filter (credentials no longer go stale).
     let auth = crate::auth::AuthStorage::create(&context.agent_dir);
     let mut registry =
         crate::models::ModelRegistry::create(auth, context.agent_dir.join("models.toml"));
