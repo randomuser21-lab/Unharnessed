@@ -533,7 +533,8 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         let current = fs::read_to_string(&self.auth_path).ok();
         let ((), next) = update(current)?;
         if let Some(next) = next {
-            super::super::settings::storage::atomic_write(&self.auth_path, &next)?;
+            super::super::settings::storage::atomic_write(&self.auth_path, &next)
+                .with_context(|| format!("writing {}", self.auth_path.display()))?;
             // The rename landed the temp file's permissions in place of the
             // document's; re-assert owner-only on the final path so a
             // permissive parent cannot leave the saved credentials exposed
