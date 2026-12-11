@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
-use super::{catalog_views, connection_store, manager_catalog, remote_source, service_catalog};
+use super::{connection_store, manager_catalog, remote_source, service_catalog};
 
 mod acp;
 mod host_requests;

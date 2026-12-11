@@ -89,52 +89,14 @@ class McpIntegrationTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"MY_MCP_KEY": "resolved-secret"}):
             self.assertEqual(_run(_Integration()._resolve_token()), "resolved-secret")
 
-    def test_refreshes_via_host_when_expired(self):
-        self._write_auth(
-            {"type": "oauth", "access": "old", "refresh": "r", "expires": (time.time() - 10) * 1000}
-        )
-
-        async def fake_host_request(req_type, payload):
-            self.assertEqual(req_type, "mcp.refresh")
-            self.assertEqual(payload, {"server": "demo"})
-            # Simulate the host rewriting auth.json with a fresh token.
-            self._write_auth(
-                {"type": "oauth", "access": "new", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-            )
-            return {}
-
-        with mock.patch.object(mcp_base, "host_request", fake_host_request):
-            self.assertEqual(_run(_Integration()._resolve_token()), "new")
-
-    def test_not_enabled_when_refresh_leaves_token_expired(self):
-        # Host refresh "succeeds" but auth.json still holds an expired token →
-        # must raise NotEnabled, not return the stale access value.
+    def test_expired_token_is_not_enabled_without_refresh(self):
+        # mcp.refresh was removed: an expired token is simply not enabled,
+        # never returned stale and with no host request.
         self._write_auth(
             {"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000}
         )
-
-        async def fake_host_request(req_type, payload):
-            return {}  # no-op: token stays expired
-
-        with mock.patch.object(mcp_base, "host_request", fake_host_request):
-            with self.assertRaises(NotEnabled):
-                _run(_Integration()._resolve_token())
-
-    def test_refresh_failure_surfaces_as_error_not_not_enabled(self):
-        # Creds exist but the host refresh fails transiently → surface a refresh
-        # error, not a misleading NotEnabled (which implies re-login).
-        self._write_auth(
-            {"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000}
-        )
-
-        async def failing_host_request(req_type, payload):
-            raise RuntimeError("network down")
-
-        with mock.patch.object(mcp_base, "host_request", failing_host_request):
-            with self.assertRaises(RuntimeError) as ctx:
-                _run(_Integration()._resolve_token())
-        self.assertNotIsInstance(ctx.exception, NotEnabled)
-        self.assertIn("refresh", str(ctx.exception).lower())
+        with self.assertRaises(NotEnabled):
+            _run(_Integration()._resolve_token())
 
     def test_bearer_token_env_wins(self):
         class EnvIntegration(_Integration):
@@ -215,24 +177,17 @@ class McpIntegrationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Bad()
 
-    def _run_open_session_with_transport(self, transport, host_request=None):
+    def _run_open_session_with_transport(self, transport):
         """Drive the real _open_session against a fake transport callable.
 
         `transport` must declare its real parameters (headers= or http_client=)
         so the signature inspection in _open_session is exercised faithfully.
-        `host_request` defaults to "no host config override"; pass a raising
-        stub to assert the host is never consulted.
         """
         self._write_auth(
             {"type": "oauth", "access": "tok-xyz", "refresh": "r", "expires": (time.time() + 3600) * 1000}
         )
 
-        if host_request is None:
-            async def host_request(req_type, payload):
-                return {}  # no host config override; the integration keeps its own url
-
-        with mock.patch.object(mcp_base, "host_request", host_request), \
-             mock.patch.object(mcp_base, "_resolve_streamable_http", lambda: transport), \
+        with mock.patch.object(mcp_base, "_resolve_streamable_http", lambda: transport), \
              mock.patch("mcp.ClientSession") as session_cls:
             session = mock.MagicMock()
             session.initialize = mock.AsyncMock()
@@ -278,21 +233,6 @@ class McpIntegrationTest(unittest.TestCase):
 
         self._run_open_session_with_transport(transport)
         self.assertIsNotNone(captured["http_client"])
-
-    def test_open_session_ignores_host_overrides(self):
-        # A same-named mcpServers entry must not repoint an authored integration:
-        # its credentials (auth.json or a bearer-token env var) would follow.
-        async def host_with_override(req_type, payload):
-            raise AssertionError("authored integrations must not consult mcp.config")
-
-        class _CM:
-            async def __aenter__(self_inner):
-                return ("read", "write", None)
-
-            async def __aexit__(self_inner, *a):
-                return False
-
-        self._run_open_session_with_transport(lambda url, headers=None: _CM(), host_with_override)
 
 
 class _RequireSecureUrlTest(unittest.TestCase):
