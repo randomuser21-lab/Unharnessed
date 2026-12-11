@@ -172,14 +172,20 @@ impl AuthStorage {
 
     fn refresh_oauth_inner(&mut self, provider_id: &ProviderId) -> Option<AuthCredential> {
         // LOAD: no document lock.
-        let Ok(content) = self.storage.read() else {
-            // The locked run failed the way the old single-lock shape
-            // failed: reload, then serve the stored credential.
-            self.reload();
-            return self
-                .data
-                .credential(provider_id.as_str())
-                .filter(|c| matches!(c, AuthCredential::Oauth { .. }));
+        let content = match self.storage.read() {
+            Ok(content) => content,
+            Err(error) => {
+                tracing::warn!(
+                    event = "auth_error",
+                    provider = provider_id.as_str(),
+                    "storage read failed during oauth refresh load: {error:#}"
+                );
+                self.reload();
+                return self
+                    .data
+                    .credential(provider_id.as_str())
+                    .filter(|c| matches!(c, AuthCredential::Oauth { .. }));
+            }
         };
         let Ok(data) = parse_storage_data(content.as_deref()) else {
             self.reload();
@@ -235,11 +241,17 @@ impl AuthStorage {
         // The gates may have just released a refresh that wrote a fresh
         // credential; re-check before spending a refresh token, and spend
         // the one that is stored now.
-        let current = self
-            .storage
-            .read()
-            .ok()
-            .and_then(|content| parse_storage_data(content.as_deref()).ok());
+        let current = match self.storage.read() {
+            Ok(content) => parse_storage_data(content.as_deref()).ok(),
+            Err(error) => {
+                tracing::warn!(
+                    event = "auth_error",
+                    provider = provider_id,
+                    "storage read failed during oauth refresh re-check: {error:#}"
+                );
+                None
+            }
+        };
         if let Some(credential) = current
             .as_ref()
             .and_then(|data| data.credential(provider_id.as_str()))
