@@ -21,7 +21,13 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
     // `unharnessed help` stays a prompt like any other word.
     disable_help_subcommand = true,
     args_override_self = true,
-    after_help = "Run \"unharnessed <command> --help\" for command details."
+    // The man page's SYNOPSIS prints the subcommand placeholder from this;
+    // without it, it printed the literal `[subcommands]`.
+    subcommand_value_name = "COMMAND",
+    // `help` looks like a verb and is not one: the flag is the only way to
+    // ask for a page, so the page says so where it is read.
+    after_help = "Run \"unharnessed <command> --help\" for command details.\n\
+                  Every other word is a message to the agent: \"unharnessed help\" asks it for help."
 )]
 pub(super) struct Cli {
     // ---- Run options ----

@@ -76,6 +76,16 @@ pub fn init_logging() -> Option<PathBuf> {
 /// decided (0 for help/list/prompt dumps) instead of a panic. Returns
 /// `false` when the line could not be written, so multi-line dumps can
 /// stop early rather than re-trying a dead pipe.
+/// Write one rendered page. clap's `render_help` already ends with a newline,
+/// so a page is written as-is: [`stdout_line`] would leave a blank line under
+/// every page.
+pub(crate) fn stdout_page(text: &str) -> bool {
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(text.as_bytes()).is_ok()
+}
+
 pub(crate) fn stdout_line(text: &str) -> bool {
     use std::io::Write as _;
     let stdout = std::io::stdout();

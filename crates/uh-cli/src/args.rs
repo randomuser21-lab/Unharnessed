@@ -8,6 +8,7 @@
 //! Derived helper, not a second flag list: [`agent_args`] rebuilds the child
 //! agent's command line from these parsed values.
 
+use crate::config::APP_NAME;
 use uh_types::ai::ModelThinkingLevel;
 
 /// Output mode selected by `--mode`.
@@ -165,11 +166,18 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
                 format!("Missing required argument: {name}")
             }
         }
-        // A token clap could not place. Flags (`--bogus`, or a value given to
-        // a flag that takes none such as `--print=1`) are options; a bare word
-        // is an argument that arrived where the command takes none — calling
-        // it an option sends the user looking for a flag they never typed.
-        ErrorKind::UnknownArgument | ErrorKind::TooManyValues => {
+        // A value given to a flag that takes none (`--print=1`): the option
+        // exists, so calling it unknown sends the user looking for a misspelt
+        // flag when the offending part is the value.
+        ErrorKind::TooManyValues => {
+            let token = invalid_arg().unwrap_or_default();
+            format!("Option {token} takes no value")
+        }
+        // A token clap could not place. A flag (`--bogus`) is an option; a bare
+        // word is an argument that arrived where the command takes none —
+        // calling it an option sends the user looking for a flag they never
+        // typed.
+        ErrorKind::UnknownArgument => {
             let token = invalid_arg().unwrap_or_default();
             if token.starts_with('-') {
                 format!("Unknown option: {token}")
@@ -446,11 +454,18 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
             .cloned()?;
         command = next;
     }
-    let mut found = command
+    let found = command
         .get_subcommands()
         .find(|sub| sub.get_name() == *last)
         .cloned()?;
-    Some(found.render_help().to_string())
+    // A sub-page's usage line names the binary too (`Usage: unharnessed mcp
+    // <COMMAND>`), instead of starting at the subcommand as if it were the
+    // program.
+    let bin = std::iter::once(APP_NAME)
+        .chain(path.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(found.bin_name(bin).render_help().to_string())
 }
 
 /// The help page the argv asks for, read once by clap: the command path the

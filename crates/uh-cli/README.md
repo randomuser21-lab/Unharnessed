@@ -62,18 +62,22 @@ their public APIs.
 
 ## Public API
 
-The `unharnessed` executable surface (flags, subcommands, exit codes);
-`print_runtime` is the crate's public module; everything else is `pub(crate)`.
+`init_logging()`, the binary's one call before anything else, and
+`main_with_runtime(args)`, the whole argv-to-exit-code path; then the
+`print_runtime` module and its `run(&RunOptions)`. Everything else — `args`,
+`mode`, `public_command`, `mcp_command`, the surface renderers — is
+`pub(crate)`: this crate is a composition root, not a library.
 
 ## Depends on
 
 uh-types, uh-ai, uh-agent, uh-core, uh-daemon, uh-tui (one-way, composition root).
 Verifiers (binary-level E2E, each driven against the real executable):
 `tests/acp_agent_driven_e2e.rs`, `tests/acp_config_option_e2e.rs`,
-`tests/acp_mode_e2e.rs`, `tests/context_fold_e2e.rs`,
+`tests/acp_mode_e2e.rs`, `tests/cli_surface_e2e.rs`,
+`tests/context_fold_e2e.rs`,
 `tests/large_tool_result_e2e.rs`, `tests/lock_compat_e2e.rs`,
 `tests/packaged_layout_e2e.rs`, `tests/print_runtime_e2e.rs`,
-`tests/tool_usage_log_rotate_e2e.rs`.
+`tests/session_selection_e2e.rs`, `tests/tool_usage_log_rotate_e2e.rs`.
 
 ## A note on `TS` references
 

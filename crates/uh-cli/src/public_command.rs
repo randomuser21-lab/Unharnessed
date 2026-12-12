@@ -74,12 +74,12 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
 
 fn print_requested_help(path: &[String]) -> PublicCommandResult {
     if path.is_empty() {
-        crate::stdout_line(&crate::args::render_top_level_help());
+        crate::stdout_page(&crate::args::render_top_level_help());
         return handled();
     }
     let path_ref: Vec<&str> = path.iter().map(String::as_str).collect();
     if let Some(help) = crate::args::render_command_help(&path_ref) {
-        crate::stdout_line(&help);
+        crate::stdout_page(&help);
         return handled();
     }
     // Unreachable today: `args::help_request` only ever names a command clap

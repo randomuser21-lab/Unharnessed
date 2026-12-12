@@ -154,10 +154,13 @@ fn clap_value_forms_and_multi_char_shorts() {
         parse(&["--model=gpt-5", "hi"]).model.as_deref(),
         Some("gpt-5")
     );
-    // A value given to a boolean flag is an unknown option, not a clap dump.
+    // A value given to a boolean flag is not a clap dump, and not an unknown
+    // option either: `--print` exists, the value is what it cannot take.
+    // (This expectation changed on purpose with the surface review; the
+    // previous message sent readers looking for a misspelt flag.)
     assert_eq!(
         last_error(&parse(&["--print=1"])),
-        "Unknown option: --print"
+        "Option --print takes no value"
     );
     // A multi-character single-dash token is an unknown option, not a
     // positional message (clap names the first short it cannot resolve).

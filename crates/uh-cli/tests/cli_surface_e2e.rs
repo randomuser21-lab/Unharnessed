@@ -212,3 +212,64 @@ fn a_silent_open_stdin_pipe_does_not_block_the_launch() {
     // `_held_open` drops here, after the process already exited.
     let _ = child.wait();
 }
+
+// The generated documents are part of the surface too: they were the only
+// place that mentioned `completions` and `man` while `--help` did not, and the
+// man page pointed readers at pages this ships nothing for.
+#[test]
+fn the_generated_documents_describe_commands_a_reader_can_run() {
+    let (man, _, code) = run(&["man"]);
+    assert_eq!(code, 0);
+    for command in ["mcp", "model", "completions", "man"] {
+        assert!(
+            man.contains(&format!("unharnessed {command}")),
+            "the man page lists `unharnessed {command}`, got:\n{man}"
+        );
+    }
+    assert!(
+        !man.contains("unharnessed\\-mcp(1)"),
+        "the man page must not cite a page it does not produce, got:\n{man}"
+    );
+    assert!(
+        !man.contains("[subcommands]"),
+        "the SYNOPSIS must name its placeholder, got:\n{man}"
+    );
+
+    let (completions, _, code) = run(&["completions", "bash"]);
+    assert_eq!(code, 0);
+    for command in ["mcp", "model", "completions", "man"] {
+        assert!(
+            completions.contains(command),
+            "the completion script offers `{command}`"
+        );
+    }
+}
+
+// A sub-page's usage line names the binary, like every other page.
+#[test]
+fn a_sub_page_usage_line_names_the_binary() {
+    for (args, expected) in [
+        (vec!["mcp", "--help"], "Usage: unharnessed mcp <COMMAND>"),
+        (vec!["mcp", "list", "--help"], "Usage: unharnessed mcp list"),
+        (vec!["model", "--help"], "Usage: unharnessed model <COMMAND>"),
+    ] {
+        let (stdout, _, code) = run(&args);
+        assert_eq!(code, 0, "{args:?} exits 0");
+        assert!(
+            stdout.contains(expected),
+            "{args:?} should print `{expected}`, got:\n{stdout}"
+        );
+    }
+}
+
+// A page ends with one newline, not two.
+#[test]
+fn a_page_does_not_end_with_a_blank_line() {
+    for args in [vec!["--help"], vec!["mcp", "--help"]] {
+        let (stdout, _, _) = run(&args);
+        assert!(
+            !stdout.ends_with("\n\n"),
+            "{args:?} must not end with a blank line, got: {stdout:?}"
+        );
+    }
+}
