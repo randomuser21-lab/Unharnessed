@@ -43,6 +43,8 @@ pub enum SessionSelectorError {
         selector: String,
         matches: Vec<String>,
     },
+    /// The selector was path-like and the file it names cannot be a session.
+    NotASession { selector: String, reason: &'static str },
 }
 
 impl SessionSelectorError {
@@ -58,6 +60,9 @@ impl SessionSelectorError {
                     "Ambiguous saved session \"{selector}\": matches {}",
                     matches.join(", ")
                 )
+            }
+            SessionSelectorError::NotASession { selector, reason } => {
+                format!("Not a session file: '{selector}' ({reason})")
             }
         }
     }
@@ -202,7 +207,31 @@ pub fn resolve_session_path(
     session_dir: &Path,
 ) -> Result<ResolvedSession, SessionSelectorError> {
     if looks_like_session_path(selector) {
-        return Ok(ResolvedSession::Path(PathBuf::from(selector)));
+        let path = PathBuf::from(selector);
+        // A path-like selector is used as-is, and opening a session file
+        // re-terminates and repairs it. An arbitrary text file named on the
+        // command line would therefore be rewritten (truncated, then given a
+        // session header), and a FIFO would block the open forever: both are
+        // refused before the file is touched.
+        match std::fs::metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(SessionSelectorError::NotASession {
+                    selector: selector.to_string(),
+                    reason: "not a regular file",
+                })
+            }
+            Ok(metadata)
+                if metadata.len() > 0 && read_session_header(&path).is_none() =>
+            {
+                return Err(SessionSelectorError::NotASession {
+                    selector: selector.to_string(),
+                    reason: "it does not start with a session header",
+                });
+            }
+            // Absent (a fork target is created) or empty: nothing to refuse.
+            _ => {}
+        }
+        return Ok(ResolvedSession::Path(path));
     }
 
     let headers = scan_session_headers(session_dir);
@@ -400,7 +429,8 @@ mod tests {
                 sorted.sort();
                 assert_eq!(sorted, vec!["aaaa0001".to_string(), "aaaa0002".to_string()]);
             }
-            other @ SessionSelectorError::NotFound { .. } => {
+            other @ (SessionSelectorError::NotFound { .. }
+            | SessionSelectorError::NotASession { .. }) => {
                 panic!("expected an ambiguous error, got {other:?}")
             }
         }

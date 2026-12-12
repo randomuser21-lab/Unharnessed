@@ -165,3 +165,67 @@ fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
         "the refusal must hand over the command that ends it; got: {stderr}"
     );
 }
+
+// A path-like selector is used as-is, and opening a session file re-terminates
+// and repairs it: pointed at any other text file, a resume rewrote that file
+// (truncated, then given a session header) and exited 0.
+#[test]
+fn a_selector_naming_a_plain_file_neither_opens_nor_rewrites_it() {
+    let sandbox = sandbox();
+    let notes = sandbox.path().join("notes.txt");
+    std::fs::write(&notes, "my own notes\nsecond line\n").expect("write the file");
+    let selector = notes.to_string_lossy().into_owned();
+
+    let (code, _, stderr) = run(
+        Path::new(env!("CARGO_BIN_EXE_unharnessed")),
+        sandbox.path(),
+        &["--unharnessed-resume", &selector, "-p", "hello"],
+        &script("unused"),
+    );
+
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Not a session file"),
+        "the refusal names what the file is not; got: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&notes).expect("the file is still readable"),
+        "my own notes\nsecond line\n",
+        "the file must be untouched"
+    );
+}
+
+// The same path check keeps a FIFO from blocking the open forever.
+#[test]
+fn a_selector_naming_a_fifo_is_refused_instead_of_blocking() {
+    let sandbox = sandbox();
+    let pipe = sandbox.path().join("pipe.jsonl");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo")
+            .success(),
+        "the test needs mkfifo for its fixture"
+    );
+    let selector = pipe.to_string_lossy().into_owned();
+    let started = Instant::now();
+
+    let (code, _, stderr) = run(
+        Path::new(env!("CARGO_BIN_EXE_unharnessed")),
+        sandbox.path(),
+        &["--unharnessed-resume", &selector, "-p", "hello"],
+        &script("unused"),
+    );
+
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("not a regular file"),
+        "the refusal says why; got: {stderr}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a FIFO must not be opened: took {:?}",
+        started.elapsed()
+    );
+}
