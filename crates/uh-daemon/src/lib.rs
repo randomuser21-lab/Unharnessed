@@ -24,7 +24,6 @@ pub mod acp;
 pub mod hold_refusal;
 pub mod lease;
 pub(crate) mod overflow_compaction;
-pub(crate) mod paths;
 pub mod provider_auth;
 pub(crate) mod util;
 
