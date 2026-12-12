@@ -15,6 +15,16 @@ pub(crate) struct Fill {
     pub to: u16,
 }
 
+/// How a row takes the pointer resting on the fold it heads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Lift {
+    /// Its first `n` glyphs, brighter: a head line can end in a rule that
+    /// nothing lifts.
+    Words(usize),
+    /// Its surface, lighter: the colour it turns under the pointer.
+    Surface(Rgb),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Line {
     /// Where the glyphs start.
@@ -25,6 +35,8 @@ pub(crate) struct Line {
     pub alpha: f32,
     /// The fold this row heads.
     pub fold: Option<Fold>,
+    /// What the pointer on that fold does to the row, when it does anything.
+    pub lift: Option<Lift>,
 }
 
 impl Line {
@@ -46,6 +58,7 @@ impl Line {
             fill: None,
             alpha: 1.0,
             fold: None,
+            lift: None,
         }
     }
 
@@ -76,6 +89,39 @@ impl Line {
     pub(crate) fn heads(mut self, fold: Fold) -> Line {
         self.fold = Some(fold);
         self
+    }
+
+    /// The pointer resting on this row's fold lifts it this much; which fold
+    /// it is is [`heads`](Line::heads)'s, and where the pointer is is the
+    /// paint's, so the rows a turn drew do not depend on it.
+    #[must_use]
+    pub(crate) fn lifts(mut self, lift: Lift) -> Line {
+        self.lift = Some(lift);
+        self
+    }
+
+    /// The row as the pointer leaves it: the same glyphs and surface, lifted
+    /// when it heads the fold the pointer rests on.
+    #[must_use]
+    pub(crate) fn under(&self, hover: Option<Fold>) -> Line {
+        let mut line = self.clone();
+        if line.fold.is_none() || line.fold != hover {
+            return line;
+        }
+        match line.lift {
+            None => {}
+            Some(Lift::Words(n)) => {
+                for glyph in line.glyphs.iter_mut().take(n) {
+                    glyph.ink.alpha += (1.0 - glyph.ink.alpha) * 0.7;
+                }
+            }
+            Some(Lift::Surface(rgb)) => {
+                if let Some(fill) = &mut line.fill {
+                    fill.rgb = rgb;
+                }
+            }
+        }
+        line
     }
 
     /// The row moved `by` cells to the right.

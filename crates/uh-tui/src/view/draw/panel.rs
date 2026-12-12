@@ -5,7 +5,7 @@ use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::fold::Fold;
 use crate::kernel::{Command, Job, Kernel, Phase, Variable, LEAVE};
-use crate::line::{cells, Line};
+use crate::line::{cells, Lift, Line};
 use crate::motion::{breathe, progress, FADE_IN};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{ACCENT, BG, INK, RAISED, RAISED_2};
@@ -13,7 +13,7 @@ use crate::theme::{ACCENT, BG, INK, RAISED, RAISED_2};
 use crate::view::{CLOSE_PANEL, END, OPEN_PANEL};
 
 use super::super::hit::Hit;
-use super::{folded, joined, lifted, took, Area, Ui};
+use super::{folded, joined, lifted_row, took, Area, Head, Ui};
 
 struct Mark {
     row: usize,
@@ -129,10 +129,10 @@ pub(super) fn panel(
     ui: &Ui,
     area: (u16, u16, u16, u16),
     now: f64,
-) -> (Vec<Hit>, Vec<Area>, usize) {
+) -> (Vec<Hit>, Vec<Area>, usize, Vec<Head>) {
     let (x, y, w, h) = area;
     if h < 4 || w < 12 {
-        return (Vec::new(), Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0, Vec::new());
     }
     let (lines, marks) = panel_rows(kernel, ui, usize::from(w - 4), now);
     // With more rows than the panel has, its last one is kept to say how
@@ -169,6 +169,7 @@ pub(super) fn panel(
         canvas.line(x + 2, y + 1 + cells(rows), w - 4, &more.faded(shown));
     }
     let mut hits = Vec::new();
+    let mut heads: Vec<Head> = Vec::new();
     for (row, line) in lines.into_iter().enumerate().skip(top).take(rows) {
         let y = y + 1 + cells(row - top);
         if let Some(fold) = line.fold {
@@ -179,7 +180,14 @@ pub(super) fn panel(
                 fold,
             });
         }
-        canvas.line(x + 2, y, w - 4, &line.faded(shown));
+        // The pointer resting on a row lifts it as it is painted, so a row is
+        // the same whether it is under the pointer or not.
+        let line = line.faded(shown);
+        let lifted = lifted_row(&line, ui.hover);
+        canvas.line(x + 2, y, w - 4, lifted.as_ref().unwrap_or(&line));
+        if line.fold.is_some() {
+            heads.push((x + 2, y, w - 4, line));
+        }
     }
     let mut spots: Vec<Area> = (marks.into_iter())
         .filter(|mark| (top..top + rows).contains(&mark.row))
@@ -196,7 +204,7 @@ pub(super) fn panel(
         to: x + w,
         spot: close,
     });
-    (hits, spots, most)
+    (hits, spots, most, heads)
 }
 
 /// The kernel's panel, closed: a rail at the screen's edge, with on top
@@ -376,9 +384,11 @@ fn command_lines(
         glyphs(&" ".repeat(gap), Ink::faint(), 0),
         right,
     ]);
-    let head = Line::of(lifted(row, ui.hover == Some(fold)))
+    let words = row.len();
+    let head = Line::of(row)
         .faded(alpha)
-        .heads(fold);
+        .heads(fold)
+        .lifts(Lift::Words(words));
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open <= 0.0 {
         return (vec![head], spots);
@@ -424,9 +434,11 @@ fn variable_lines(variable: &Variable, ui: &Ui, inner: usize, now: f64) -> Vec<L
     let name = fit(name, room);
     let gap = inner.saturating_sub(width(&name) + width(&kind));
     let row = joined([name, glyphs(&" ".repeat(gap), Ink::faint(), 0), kind]);
-    let head = Line::of(lifted(row, ui.hover == Some(fold)))
+    let words = row.len();
+    let head = Line::of(row)
         .faded(alpha)
-        .heads(fold);
+        .heads(fold)
+        .lifts(Lift::Words(words));
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open <= 0.0 {
         return vec![head];
