@@ -450,8 +450,28 @@ fn diagnostic_error_to_value(error: &ai::DiagnosticErrorInfo) -> Value {
 }
 
 fn diagnostic_error_from_value(value: &Value) -> Option<ai::DiagnosticErrorInfo> {
+    // The wire's diagnostic error is a typed object, while the loop's own
+    // helper (`assistant_message_diagnostic`) writes the formatted error as a
+    // plain string. Read the string (and any other scalar) through `message`
+    // instead of dropping the only text the diagnostic carries.
     let Value::Object(map) = value else {
-        return None;
+        return match value {
+            Value::Null => None,
+            Value::String(text) => Some(ai::DiagnosticErrorInfo {
+                name: None,
+                message: text.clone(),
+                stack: None,
+                code: None,
+                rest: JsonMap::new(),
+            }),
+            other => Some(ai::DiagnosticErrorInfo {
+                name: None,
+                message: other.to_string(),
+                stack: None,
+                code: None,
+                rest: JsonMap::new(),
+            }),
+        };
     };
     let message = map.get("message")?.as_str()?.to_owned();
     let name = map.get("name").and_then(Value::as_str).map(str::to_owned);
@@ -806,4 +826,25 @@ pub fn stream_event_from_ai_ref(
     event: &ai::AssistantMessageEvent,
 ) -> Option<AssistantMessageEvent> {
     stream_event_from_ai(event.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::assistant_message_diagnostic;
+
+    /// The loop's own diagnostic helper (`assistant_message_diagnostic`)
+    /// stores the formatted error as a plain JSON string, while the wire
+    /// diagnostic error is a typed object. The text must cross as that
+    /// object's `message` instead of being dropped by the conversion.
+    #[test]
+    fn a_string_diagnostic_error_reaches_the_wire() {
+        let error = anyhow::anyhow!("provider exploded");
+        let diagnostic = assistant_message_diagnostic("provider_stream_failure", &error, None);
+        let wire = ai::AssistantMessageDiagnostic::from(&diagnostic);
+        assert_eq!(
+            wire.error.as_ref().map(|error| error.message.as_str()),
+            Some("provider exploded")
+        );
+    }
 }
