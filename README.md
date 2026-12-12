@@ -379,9 +379,22 @@ unharnessed -c -p "..."                           # continue the last session
 unharnessed -p --goal "Port the test suite to pytest" --goal-token-budget 2000000
 unharnessed model list                            # every model you have credentials for
 unharnessed --model <id> --thinking high -p "..."
+unharnessed completions bash                      # completion script on stdout
+unharnessed man                                   # the manual page (roff) on stdout
 ```
 
 `--mode json` streams every event: message deltas, tool calls, `compaction_start`/`compaction_end`, `goal_update`. Built for benchmarks and scripts.
+
+`completions` takes `bash`, `zsh`, `fish`, `elvish` or `powershell`; an unknown or missing shell is an error naming them. Both documents are generated from the same clap declaration the flags come from, so they never drift: a new flag (or subcommand) is in the script and the man page without a list to keep in sync.
+
+```bash
+unharnessed completions bash > "$(brew --prefix)/etc/bash_completion.d/unharnessed"
+unharnessed completions zsh  > "${fpath[1]}/_unharnessed"
+unharnessed man | man -l -                        # read it without installing it
+unharnessed man > /usr/local/share/man/man1/unharnessed.1
+```
+
+They are verbs only as the first word: `unharnessed -p "my completions are broken"` still talks to the agent. The generated files are meant to be written next to the shell, never committed.
 
 ### ACP
 
