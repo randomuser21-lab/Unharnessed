@@ -260,7 +260,6 @@ pub(crate) fn headless_image_model_router(
             // pair is the fallback only when both are somehow empty.
             let armed_capture = decide_armed_from
                 .lock()
-
                 .as_ref()
                 .map(
                     |target: &uh_core::session_engine::provider_adapter::ProviderTarget| {
@@ -320,13 +319,18 @@ pub(crate) fn headless_image_model_router(
         let armed_to = std::sync::Arc::clone(&armed_to);
         std::sync::Arc::new(move |route: Option<&uh_core::models::ResolvedImageModel>| {
             if let Some(resolved) = route {
-                // The first swap of the episode captures the session
-                // target it replaces (the later arms re-write the slot,
-                // so only the arm preceding them holds it).
-                let mut armed_from = armed_from.lock();
-                if armed_from.is_none() {
-                    armed_from.clone_from(&*provider_target.read().expect("provider target lock"));
-                }
+                // The first swap of the episode captures the session target
+                // it replaces (the later arms re-write the slot, so only the
+                // arm preceding them holds it). The capture is read with no
+                // other lock held, and `armed_from` is taken again only to
+                // store it: the auth resolution below reaches the catalog
+                // memo, which does I/O, and no lock may be held across that.
+                let captured = armed_from.lock().is_none().then(|| {
+                    provider_target
+                        .read()
+                        .expect("provider target lock")
+                        .clone()
+                });
                 // The routed model's request auth comes from the same memo
                 // `decide()` filled (agent dir + auth.json/models.toml stat
                 // identity): the arm reuses that resolution instead of
@@ -337,6 +341,12 @@ pub(crate) fn headless_image_model_router(
                 // same as a failed resolution.
                 let resolved_auth =
                     image_route_resolved_auth(&agent_dir, &resolved.model).unwrap_or_default();
+                if let Some(session_target) = captured {
+                    let mut armed_from = armed_from.lock();
+                    if armed_from.is_none() {
+                        *armed_from = session_target;
+                    }
+                }
                 let target = uh_core::session_engine::provider_adapter::ProviderTarget {
                     api_key: resolved_auth.api_key,
                     headers: resolved_auth.headers,
