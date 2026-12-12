@@ -112,7 +112,7 @@ impl Filter {
                 best = Some((prefix.len(), *max));
             }
         }
-        level_filter(level) <= best.map_or(self.default, |(_, max)| max)
+        LevelFilter::from(level) <= best.map_or(self.default, |(_, max)| max)
     }
 }
 
@@ -126,15 +126,5 @@ fn parse_level(value: &str) -> Option<LevelFilter> {
         "debug" | "4" => Some(LevelFilter::DEBUG),
         "trace" | "5" => Some(LevelFilter::TRACE),
         _ => None,
-    }
-}
-
-fn level_filter(level: tracing::Level) -> LevelFilter {
-    match level {
-        tracing::Level::ERROR => LevelFilter::ERROR,
-        tracing::Level::WARN => LevelFilter::WARN,
-        tracing::Level::INFO => LevelFilter::INFO,
-        tracing::Level::DEBUG => LevelFilter::DEBUG,
-        tracing::Level::TRACE => LevelFilter::TRACE,
     }
 }
