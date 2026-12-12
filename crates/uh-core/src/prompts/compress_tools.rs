@@ -1,12 +1,11 @@
 //! The model-facing prose of agent-driven dynamic compaction: the `<acp>` tag
-//! section, the compression philosophy, the when-not-to gate, the short how-to,
-//! the guard that keeps a summary from being read as a live instruction, the
-//! one-call hint and the four tool descriptions.
+//! section, the compression philosophy, the when-not-to gate, the guard that
+//! keeps a summary from being read as a live instruction, the one-call hint and
+//! the four tool descriptions.
 //!
 //! Copied VERBATIM from billion-context (commit 935d3ae, MIT —
 //! <https://github.com/ranxianglei/billion-context>): `COMPRESS_PHILOSOPHY`
-//! (`kernel/src/compression-rules.ts`), `LEAN_HOW_TO_COMPRESS`
-//! (`kernel/src/packs.ts`), `ONE_CALL_HINT` (`kernel/src/nudge-text.ts`),
+//! (`kernel/src/compression-rules.ts`), `ONE_CALL_HINT` (`kernel/src/nudge-text.ts`),
 //! `FUNCTION_ACP_TAGS_DEFAULT`, `WHEN_NOT_TO_COMPRESS` and
 //! `COMPRESSION SUMMARIES IN CONTEXT` (`kernel/src/compress-tools.ts`), and the
 //! tool descriptions (`kernel/src/compress-tools.ts`).
@@ -48,11 +47,13 @@
 //!
 //! # Cost
 //!
-//! This text is paid on EVERY request, so it is measured (chars/4) rather than
-//! felt: see `tests/prompt_guards.rs::acp_section_stays_cheap`. The four tool
-//! descriptions live in the tool schemas (the provider sends them) and are NOT
-//! copied into the system section any more; `HOW_TO_COMPRESS_SHORT` is still
-//! here and its move into the nudge belongs to the next slice.
+//! Every text here is paid on EVERY request, so it is measured (chars/4) rather
+//! than felt: see `tests/prompt_guards.rs::acp_section_stays_cheap`. The four
+//! tool descriptions live in the tool schemas (the provider sends them) and are
+//! NOT copied into the system section. The writing rules (`LEAN_HOW_TO_COMPRESS`)
+//! are NOT here either: they are read at the moment of a fold, so they live in
+//! the nudge that asks for one (`compact_session::nudge::NUDGE_HOW_TO_COMPRESS`),
+//! and `ONE_CALL_HINT` is likewise only reachable from that nudge.
 
 /// The ACP tag section (billion-context `FUNCTION_ACP_TAGS_DEFAULT`,
 /// `kernel/src/compress-tools.ts:196-204`, MIT), adapted as declared above:
@@ -72,34 +73,12 @@ pub const COMPRESS_PHILOSOPHY: &str = "Compression Philosophy:
 - Context capacity is precious: save it by compressing consumed outputs, not by avoiding tools, and compress by need, not by percentage.
 - Work from summaries, not raw tool outputs. All listed ranges (user prompts, tool outputs, code, logs, exploration, intermediate steps) fold to summary format — the ONLY exceptions are protected content, content the current step is actively using, or critical content you cannot reconstruct.";
 
-/// The short how-to (billion-context `LEAN_HOW_TO_COMPRESS`, MIT): the
-/// distillation of `HOW_TO_COMPRESS_RULES` that keeps every load-bearing
-/// class, the DROP rules and the five PRIORITY rules.
-pub const HOW_TO_COMPRESS_SHORT: &str = "HOW TO COMPRESS
-
-Your summary is the ONLY record of the replaced conversation — a later reader must continue without the original. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.
-
-INTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.
-
-KEEP VERBATIM — never paraphrase or abbreviate:
-- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.
-- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).
-- Error messages and stack traces (exact text — needed to grep later).
-- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").
-- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").
-- Exact values: versions, config keys, thresholds, magic numbers.
-- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.
-- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").
-- Purpose behind significant actions (hypothesis, question, goal — not just what was done).
-- Open questions and unresolved TODOs.
-- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.
-- Message refs of key anchors (m00420, m00510–m00520) for decompress.
-
-DROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.
-
-PRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).
-
-Format: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
+// The writing rules billion-context calls `LEAN_HOW_TO_COMPRESS` are NOT a
+// constant here: they are read at the moment of a fold, so they live in the
+// nudge that asks for one —
+// [`crate::session_engine::compact_session::nudge::NUDGE_HOW_TO_COMPRESS`].
+// Paying them on every request for a moment WHEN_NOT_TO_COMPRESS forbids is a
+// cost with no reader; a copy here is how the two paths drifted apart once.
 
 /// The "when not to compress" gate (billion-context `WHEN_NOT_TO_COMPRESS`,
 /// `kernel/src/compress-tools.ts:232-241`, MIT), adapted as declared above: the

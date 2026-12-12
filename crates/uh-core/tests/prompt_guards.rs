@@ -33,6 +33,9 @@ use uh_core::prompts::layers::{self, CORE_LAYER};
 use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
 };
+use uh_core::session_engine::compact_session::nudge::{
+    render_nudge, NudgeVoice, NUDGE_HOW_TO_COMPRESS,
+};
 use uh_core::skills::load_skills_from_dir;
 
 /// The workspace bundled skills directory (source-checkout layout):
@@ -566,12 +569,13 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
 // ---------------------------------------------------------------------
 
 /// The prose the model reads about dynamic compaction, all of it: the `<acp>`
-/// tag section, the philosophy and how-to, and the four tool descriptions.
+/// tag section, the philosophy, the writing rules a nudge carries, and the four
+/// tool descriptions.
 fn acp_prose() -> String {
     [
         compress_tools::ACP_TAGS,
         compress_tools::COMPRESS_PHILOSOPHY,
-        compress_tools::HOW_TO_COMPRESS_SHORT,
+        uh_core::session_engine::compact_session::nudge::NUDGE_HOW_TO_COMPRESS,
         compress_tools::WHEN_NOT_TO_COMPRESS,
         compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
         compress_tools::ONE_CALL_HINT,
@@ -1158,7 +1162,9 @@ fn acp_prose_names_the_engine_fallback_and_bans_a_forged_marker() {
 /// T11: the ACP section is paid on EVERY request, so its cost is pinned in
 /// tokens (chars/4) by the real assembly, not by a transcription:
 /// 2 672 tokens before the prose pass (four tool descriptions recited on top
-/// of the schemas that already carry them), 2 054 after.
+/// of the schemas that already carry them), 2 054 after it, 1 253 once the
+/// writing rules stopped being paid here to be read at a fold (they moved into
+/// the nudge, which `acp_writing_rules_reach_the_model_at_the_fold` pins).
 #[test]
 fn acp_section_stays_cheap() {
     let options = BuildSystemPromptOptions {
@@ -1187,9 +1193,23 @@ fn acp_section_stays_cheap() {
         !section.contains(COMPRESS_DESCRIPTION),
         "the compress description is recited in the system prompt AND sent with the schema"
     );
+    // Neither of the two texts that left may creep back in: the tool
+    // descriptions the schemas already carry, and the writing rules of a fold.
     assert!(
-        tokens <= 2_100,
-        "the ACP prose costs {tokens} tokens/request; the budget is 2 100 (it was 2 672)"
+        !section.contains(uh_core::session_engine::compact_session::nudge::NUDGE_HOW_TO_COMPRESS),
+        "the fold's writing rules are recited in the system prompt AND carried by the nudge"
+    );
+    assert!(
+        !section.contains(compress_tools::ONE_CALL_HINT),
+        "the one-call hint is recited in the system prompt AND carried by the nudge"
+    );
+    assert!(
+        !section.contains("INTEGRITY") && !section.contains("PRIORITY when compacting"),
+        "the fold's writing rules are back in the section: they belong to the nudge"
+    );
+    assert!(
+        tokens <= 1_400,
+        "the ACP prose costs {tokens} tokens/request; the budget is 1 400 (it was 2 054)"
     );
 }
 
@@ -1241,4 +1261,157 @@ fn the_repl_byte_utility_does_not_use_the_compaction_names() {
         init.contains("stash"),
         "rlm must expose the stash module"
     );
+}
+// ---------------------------------------------------------------------
+// ACP: the writing rules of a fold reach the model WHEREVER they live
+//
+// They used to be paid twice (system section + nudge); they are paid once now,
+// in the nudge, because `WHEN NOT TO COMPRESS` forbids a spontaneous fold. That
+// move makes one failure possible that no other test can catch: a simplification
+// drops a rule from the text it moved to, and nothing asks for it again. This
+// region is pinned HERE, at the end of the file, so the `TS_PACKAGED_SKILL_SET`
+// edit next door merges cleanly.
+// ---------------------------------------------------------------------
+
+/// The rendered ACP section of the real assembly, with `compress` selected.
+fn acp_section_prose() -> String {
+    let options = BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        messages_path: Some("/log.jsonl".to_string()),
+        model: Some("mock/mock-1"),
+        skills: sorted_bundled_skills(),
+        selected_tools: Some(vec!["ipython", "compress"]),
+        ..Default::default()
+    };
+    let breakdown = system_prompt_breakdown(&options);
+    breakdown
+        .segments
+        .iter()
+        .find(|segment| segment.name == "acp")
+        .expect("the ACP section renders when compress is selected")
+        .text
+        .clone()
+}
+
+/// One nudge as a boundary renders it: the raw window (never the estimate), no
+/// compressible range, no folded block. That is the text a request tail carries
+/// when the engine asks the model to fold.
+fn rendered_nudge(voice: NudgeVoice) -> String {
+    render_nudge(voice, "Context window: 200000 tokens", Vec::new(), "")
+}
+
+/// A rewrite fails silently if a rule leaves every text at once. Each entry is
+/// `(rule, needle)`: the needle is the rule's load-bearing wording, and the rule
+/// must be present in what the model is given — the system section OR a nudge.
+const ACP_FOLD_RULES: [(&str, &str); 6] = [
+    (
+        "INTEGRITY (no simulated transcript, unmade answers are PENDING)",
+        "INTEGRITY — record facts and state only",
+    ),
+    (
+        "Format (dense bullets, not narrative)",
+        "Format: dense scannable bullets",
+    ),
+    ("PRIORITY order 1..5", "PRIORITY when compacting: 1."),
+    (
+        "KEEP VERBATIM (the summary's fidelity contract)",
+        "KEEP VERBATIM",
+    ),
+    (
+        "the ban on a hand-written <context-fold> line",
+        "Never write such a line yourself",
+    ),
+    (
+        "the fold floor / summary budget (ranges under 1 250 tokens)",
+        "under 1 250 tokens",
+    ),
+];
+
+/// The rules that must reach the model AT THE MOMENT a fold is asked for: a
+/// nudge asks for a summary, so each nudge voice has to carry them (or the
+/// system section has to, if they are ever moved back).
+const ACP_WRITING_RULES: [(&str, &str); 4] = [
+    ("INTEGRITY", "INTEGRITY — record facts and state only"),
+    ("Format", "Format: dense scannable bullets"),
+    ("PRIORITY order", "PRIORITY when compacting: 1."),
+    ("KEEP VERBATIM", "KEEP VERBATIM"),
+];
+
+#[test]
+fn acp_writing_rules_reach_the_model_at_the_fold() {
+    let section = acp_section_prose();
+    let gentle = rendered_nudge(NudgeVoice::Gentle);
+    let emergency = rendered_nudge(NudgeVoice::Emergency);
+    // Failure list, one check each:
+    // 1. a rule disappears from the section AND from both nudges;
+    // 2. a rule only survives in a nudge voice this request will not send;
+    // 3. the system section is not where a rule lives any more and the nudge
+    //    does not carry it either.
+    for (rule, needle) in ACP_FOLD_RULES {
+        let found =
+            section.contains(needle) || gentle.contains(needle) || emergency.contains(needle);
+        assert!(
+            found,
+            "the ACP rule `{rule}` (needle {needle:?}) reaches the model in NO text: \
+             neither the system section nor either nudge voice"
+        );
+    }
+    for voice in [&gentle, &emergency] {
+        for (rule, needle) in ACP_WRITING_RULES {
+            assert!(
+                section.contains(needle) || voice.contains(needle),
+                "a nudge asks for a summary WITHOUT the `{rule}` rule (needle {needle:?}): \
+                 the fold would be written blind. Nudge text:\n{voice}"
+            );
+            assert!(
+                voice.contains(NUDGE_HOW_TO_COMPRESS),
+                "the nudge no longer carries the writing rules at all"
+            );
+        }
+    }
+    // The merged text is the single copy: paying it in the section again is the
+    // regression `acp_section_stays_cheap` catches, so state it here too.
+    assert!(
+        !section.contains(NUDGE_HOW_TO_COMPRESS),
+        "the fold's writing rules are paid on every request AND carried by the nudge"
+    );
+}
+
+/// The other half of the same contract: the rules that were NOT moved are still
+/// where the model reads them on every request, and the moved ones are gone —
+/// a rewrite that empties the section would otherwise pass the guard above
+/// through the nudge alone.
+#[test]
+fn the_acp_section_keeps_its_own_rules() {
+    let section = acp_section_prose();
+    for (rule, needle) in [
+        (
+            "the <acp> tag contract",
+            "NEVER echo, repeat, or reference these XML tags",
+        ),
+        (
+            "the ban on a hand-written fold line",
+            "a hand-written one folds nothing",
+        ),
+        ("the when-not-to gate", "WHEN NOT TO COMPRESS"),
+        ("the fold floor", "under 1 250 tokens"),
+        (
+            "the summary-is-history guard",
+            "COMPRESSION SUMMARIES IN CONTEXT",
+        ),
+        ("the engine-fallback warning", "compacted by the engine"),
+        (
+            "the four-tool roster",
+            "`search_context` finds a block by keyword",
+        ),
+    ] {
+        assert!(
+            section.contains(needle),
+            "the ACP section lost `{rule}` (needle {needle:?}): it is paid on every \
+             request because it is read then"
+        );
+    }
+    for tool in ["compress", "decompress", "search_context", "acp_status"] {
+        assert!(section.contains(tool), "the roster must name {tool}");
+    }
 }

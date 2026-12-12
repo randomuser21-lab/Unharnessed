@@ -342,36 +342,43 @@ fn os_name() -> &'static str {
 }
 
 /// The agent-driven compaction section: the `<acp>` history tags, the
-/// compression rules, the guard against reading a summary as a live
-/// instruction, and the four tools. Every borrowed text lives in
-/// [`super::compress_tools`] (billion-context, MIT); this function only
+/// compression philosophy, the when-not-to gate, the guard against reading a
+/// summary as a live instruction, and the four tools. Every borrowed text lives
+/// in [`super::compress_tools`] (billion-context, MIT); this function only
 /// assembles it.
 ///
-/// The four tool DESCRIPTIONS are deliberately NOT copied here: the provider
-/// already sends each tool's description with its schema, so reciting them in
-/// the system prompt charged the same ~370 tokens twice per request (measured
-/// in `tests/prompt_guards.rs::acp_section_stays_cheap`). The roster names the
-/// four tools and points at their descriptions; every literal argument form
-/// lives in the one description that owns it.
+/// Two texts are deliberately NOT here, and they are the reason this section got
+/// cheap:
+///
+/// * the four tool DESCRIPTIONS — the provider already sends each one with its
+///   schema, so reciting them charged the same ~370 tokens twice per request;
+///   the roster names the four tools and points at their descriptions, and every
+///   literal argument form lives in the one description that owns it;
+/// * the WRITING RULES of a fold (`LEAN_HOW_TO_COMPRESS`) and the one-call hint
+///   — `WHEN NOT TO COMPRESS` forbids a spontaneous fold, so the only moment a
+///   summary gets written is a nudge, and the nudge is where those rules are now
+///   read (`compact_session::nudge::NUDGE_HOW_TO_COMPRESS`, which also carries
+///   the hint). They cost ~800 tokens per request here to be read at a moment
+///   the section itself says will not come.
+///
+/// Both are pinned by `tests/prompt_guards.rs::acp_section_stays_cheap`, and the
+/// rules that must not vanish are pinned wherever they end up by
+/// `acp_writing_rules_reach_the_model_at_the_fold`.
 fn acp_section() -> String {
     format!(
         "# Dynamic Context Compaction (ACP)\n\n\
 {tags}\n\n\
 {philosophy}\n\n\
 {when_not}\n\n\
-{how_to}\n\n\
 TOOLS\n\n\
 Four context-management tools — `compress` folds consumed ranges into a summary \
 (its description holds the content form), `decompress` brings content back, \
 `search_context` finds a block by keyword, `acp_status` reads context usage and \
 what is still foldable.\n\n\
-{one_call}\n\n\
 {summaries}\n",
         tags = compress_tools::ACP_TAGS,
         philosophy = compress_tools::COMPRESS_PHILOSOPHY,
         when_not = compress_tools::WHEN_NOT_TO_COMPRESS,
-        how_to = compress_tools::HOW_TO_COMPRESS_SHORT,
-        one_call = compress_tools::ONE_CALL_HINT,
         summaries = compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
     )
 }
