@@ -32,9 +32,6 @@ use crate::text::clean;
 pub(crate) const STEER: &str = "_unharnessed/session/steer";
 /// What stops a command the agent left running (`crates/uh-daemon/src/acp/kernel.rs`).
 pub(crate) const KILL: &str = "_unharnessed/kernel/kill";
-/// Where a prompt says, for this screen, that the user did not write it
-/// (a button sent it): it shows no message.
-pub(crate) const QUIET: &str = "/params/_meta/unharnessedTui/quiet";
 /// Takes the conversation back to before a prompt, to send it again
 /// changed (`crates/uh-daemon/src/acp/rewind.rs`).
 pub(crate) const REWIND: &str = "_unharnessed/session/rewind";
