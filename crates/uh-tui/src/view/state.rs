@@ -148,7 +148,7 @@ pub(crate) struct Ui {
     pub skills: Option<skills::Sheet>,
     /// The menu open over the message box: the models, or the reasoning effort.
     pub pick: Option<Pick>,
-    /// The read-only plan panel is open over the conversation (`/todo`, Ctrl+Y).
+    /// The read-only plan panel is open over the conversation (`/todo`).
     pub todo: bool,
     /// When the effort's track last moved, and the level it moved from
     /// (`None`: it opened, and fills from nothing).

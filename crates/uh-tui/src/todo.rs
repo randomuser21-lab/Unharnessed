@@ -1,6 +1,6 @@
 //! The plan as a read-only panel over the conversation: the current thread
 //! plan (`crates/uh-core/src/todos`) grouped by phase, each step with its
-//! status. Toggled by Ctrl+Y or the `/todo` command; it only reads the
+//! status. Toggled by the `/todo` command; it only reads the
 //! on-disk `plan.md` mirror, so it never changes the model's state.
 
 use std::path::{Path, PathBuf};

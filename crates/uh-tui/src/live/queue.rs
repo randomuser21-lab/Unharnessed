@@ -21,7 +21,7 @@ impl Session {
             let ui = &mut self.desk.ui;
             ui.said = Some((
                 ui.wall,
-                "The agent is gone: nothing can be sent. Ctrl+N starts a new chat.".to_string(),
+                "The agent is gone: nothing can be sent. /new starts a new chat.".to_string(),
             ));
             return true;
         }

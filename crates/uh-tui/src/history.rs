@@ -328,7 +328,7 @@ pub(crate) fn draw(
         // would hold no row and no way forward.
         if saved.is_none() {
             rows.extend(words(
-                "Esc closes this screen; Ctrl+R opens it again and reads them.",
+                "Esc closes this screen; /history opens it again and reads them.",
                 Ink::muted(),
                 0,
                 inner,

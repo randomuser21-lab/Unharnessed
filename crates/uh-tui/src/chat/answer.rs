@@ -318,9 +318,9 @@ impl Chat {
         // the one action that works is a new chat's.
         let how = clean(how);
         let how = if how.ends_with(['.', '!', '?']) {
-            format!("{how} Ctrl+N starts a new chat.")
+            format!("{how} /new starts a new chat.")
         } else {
-            format!("{how}. Ctrl+N starts a new chat.")
+            format!("{how}. /new starts a new chat.")
         };
         let mut notices = vec![(Tone::Error, how)];
         if !said.is_empty() {
