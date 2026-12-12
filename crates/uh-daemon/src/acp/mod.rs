@@ -85,8 +85,6 @@ pub struct AcpOptions {
     pub api_key: Option<String>,
     /// The agent dir (auth, settings, model catalog).
     pub agent_dir: PathBuf,
-    /// The autonomous runtime configuration from the CLI flags.
-    pub autonomous_config: Option<uh_core::autonomous::AgentAutonomousConfig>,
     /// The switchable provider target the session's stream reads per call
     /// (the composition's create-time output): a picker model switch swaps
     /// it so the next turn streams on the selected model (TS `setModel`'s

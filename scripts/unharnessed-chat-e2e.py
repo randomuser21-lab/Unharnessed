@@ -408,7 +408,7 @@ def scenario_commands():
     agent = Agent("commands", ["ok", "ok"], files=PROMPTS)
     commands = advertised(agent)
     check("commands: the session commands are advertised",
-          commands.get("compact", ("",))[0] == "command" and commands.get("autonomous", ("",))[0] == "command",
+          commands.get("compact", ("",))[0] == "command",
           commands)
     check("commands: a prompt template, with its description and hint",
           commands.get("review") == ("prompt", "Review the changes", "[focus]"), commands.get("review"))

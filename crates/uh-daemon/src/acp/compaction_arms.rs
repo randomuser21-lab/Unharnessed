@@ -50,7 +50,7 @@ pub(super) enum CompactionCheckRun {
     /// consumed the boundary without a retry): the turn loop applies the
     /// turn's own semantics
     /// (a failed turn ends the run with its error, a settled turn
-    /// reaches the autonomous decision).
+    /// settles the prompt).
     Proceed,
     /// The overflow arm compacted and the turn re-issues (TS
     /// `willRetry`: the model turn re-runs on the compacted context

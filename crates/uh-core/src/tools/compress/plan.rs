@@ -1,0 +1,1723 @@
+//! The pure folding decision that sits between `range.rs` (what the model
+//! asked for) and the executor (what the session actually folds): protection,
+//! tool-pair integrity, media, and the size gates, all decided on a snapshot
+//! with no session access, no clock, no I/O.
+//!
+//! Design from billion-context (MIT,
+//! <https://github.com/ranxianglei/billion-context> @935d3ae); no code is
+//! ported. The rules come from `kernel/src/compress.ts`,
+//! `kernel/src/tool-pairs.ts`, `kernel/src/protected.ts` and
+//! `kernel/src/unit-projection.ts`.
+//!
+//! V0 decisions this module owns (objective D6, D7 and refinements A, B, E,
+//! F, G, H):
+//! - the recent tail is untouchable: the last [`RECENT_MESSAGES`] entries and
+//!   the last [`RECENT_TOKENS`] tokens. A range that reaches into it is
+//!   TRIMMED, not refused: the rest of the batch still folds;
+//! - a `compress`/`decompress` exchange is protected metadata — except the
+//!   [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest, which stay visible while older
+//!   ones become ordinary foldable content (refinement E), and except a
+//!   failed exchange, which is not metadata at all (objective rule 7);
+//! - a tool call and its result are never split: pairing is by `toolCallId`
+//!   over the whole branch, at a fixed point, and never by distance
+//!   (refinement F);
+//! - media folds only when its bytes are recoverable: a re-access handle
+//!   rides the summary, locally archived inline bytes fold like text, and
+//!   media with no handle is never foldable (refinement G);
+//! - the thresholds are the reference's, in TOKENS (chars/4; refinement A),
+//!   the summary floor/cap judge the whole batch (refinement B), and the net
+//!   gain is measured before any commit.
+//!
+//! Deliberate difference with `range.rs`: that module's `AlreadyFolded` note
+//! folds the fresh part of a partially covered range. V0's anti-double-use
+//! rule is stricter — a batch that would fold part of an active block's
+//! coverage is refused by name ([`Refusal::AlreadyFolded`]), because a range
+//! that straddles a block is a stale-ref error, not a smaller fold. A range
+//! whose content is ENTIRELY covered stays `range.rs`'s success no-op.
+//!
+//! # Failure list (written BEFORE the code; one test per family below)
+//!
+//! Tool pairs (refinement F, reference list 2 #3):
+//! 1.  a call inside the range and its result outside: the range is widened
+//!     and the receipt names the pair;
+//! 2.  a result inside and its call outside: widened the same way;
+//! 3.  interleaved pairs widen to a FIXED POINT (pulling one mate exposes
+//!     another call whose mate sits further out), never one pass;
+//! 4.  a `compress` CALL inside never drags its result in (the call is not
+//!     pulled by, nor pulls through, the pair rule);
+//! 5.  an aged `compress` RESULT inside does drag its call in — the result
+//!     half carries no tool name, so it participates;
+//! 6.  pairing is by id, never by distance: an unrelated result-shaped entry
+//!     between the two halves is not pulled;
+//! 7.  a mate at the first / last branch entry still widens (bounds);
+//! 8.  block-bounded ranges are never widened — V0's `range.rs` refuses `bN`
+//!     outright, so the exception is unreachable here (documented, untested);
+//! 9.  a range whose mate is protected is DROPPED with a note instead of
+//!     folding half a pair (reference issue2886 recent-pair integrity).
+//!
+//! Protection (decision D7, reference list 2 #5/#6):
+//! 10. the last 3 entries are never folded, even when the range names them;
+//! 11. the last 5 000 tokens are protected even when that is more than 3
+//!     entries (suffix window, not a count);
+//! 12. an entry older than both windows folds normally;
+//! 13. protection trims the range and leaves a HOLE: the coverage lists only
+//!     the entries that stay;
+//! 14. a batch entirely inside the protected zone is refused by name, never
+//!     reported as a success no-op;
+//! 15. the newest 3 compress/decompress exchanges are protected, the 4th
+//!     older one folds;
+//! 16. a failed compress exchange is NOT protected (it is not metadata);
+//! 17. `decompress` counts toward the same recency clock as `compress`.
+//!
+//! Nested blocks (decision 5, objective rule 7):
+//! 18. a range that would fold part of an active block's coverage is refused
+//!     with the block id named;
+//! 19. a range entirely covered by an active block is `range.rs`'s success
+//!     no-op and never reaches this gate;
+//! 20. a fully covered range in a mixed batch does not kill the fresh range.
+//!
+//! Media (refinement G, reference list 2 #7):
+//! 21. media with no re-access handle inside a range: the range is dropped by
+//!     name, never folded blindly;
+//! 22. media with a handle folds and the handle is listed in the plan and in
+//!     the receipt note;
+//! 23. locally archived inline media folds as text and contributes no handle;
+//! 24. two handled entries list both handles, in branch order, deduped.
+//!
+//! Thresholds (decision D6, refinements A and B):
+//! 25. coverage under 1 250 tokens AFTER the trims is refused as too small;
+//! 26. a summary as large as what is left is refused (net gain <= 0);
+//! 27. a summary under the floor / over the cap is refused here too (the
+//!     caller already asked `range.rs`, so this only catches a dropped
+//!     coverage whose summary no longer pays for itself);
+//! 28. coverage trimmed below the floor is refused, never padded.
+//!
+//! Integrity of the input:
+//! 29. a plan id that is not on the branch is a caller bug, refused as
+//!     inconsistent — never silently folded against a wrong entry;
+//! 30. ranges widened into each other fold once: the earlier range keeps the
+//!     entries and the later one is noted, never double-covered.
+
+use std::collections::{HashMap, HashSet};
+
+use super::range::{
+    Decision, Note, Plan, MAX_SUMMARY_TOKENS, MIN_COVERAGE_TOKENS, MIN_SUMMARY_TOKENS,
+};
+
+/// How many of the NEWEST `compress`/`decompress` exchanges keep the metadata
+/// exemption; older ones become foldable (refinement E, reference #4348).
+pub const COMPRESS_EXCHANGE_KEEP_RECENT: usize = 3;
+
+/// How many trailing entries the recent zone always protects (decision D7).
+pub const RECENT_MESSAGES: usize = 3;
+
+/// How many trailing tokens the recent zone protects (decision D7).
+pub const RECENT_TOKENS: u32 = 5_000;
+
+/// The ACP tools whose exchanges are load-bearing metadata.
+pub const ACP_TOOLS: [&str; 2] = ["compress", "decompress"];
+
+// ---------------------------------------------------------------------
+// The snapshot the planner reads
+// ---------------------------------------------------------------------
+
+/// Which half of a tool exchange an entry is, or a plain message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A plain user message.
+    User,
+    /// A plain assistant message.
+    Assistant,
+    /// The tool-call half of an exchange.
+    ToolCall,
+    /// The tool-result half of an exchange.
+    ToolResult,
+}
+
+/// What folding an entry would do to media it carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Media {
+    /// The bytes are archived locally (an inline data URL spilled to disk):
+    /// folding loses nothing, this entry folds as text.
+    Archived,
+    /// A re-access handle (remote URL, file id): the entry folds and the
+    /// handle is appended to the summary mechanically.
+    Handle(String),
+    /// No handle and no local archive: folding would destroy the payload.
+    /// The entry is BLOCKED and the range that names it is dropped.
+    Unrecoverable,
+}
+
+/// One addressable entry of the served branch, root-first.
+///
+/// This is the executor's view reduced to what the decision needs; the
+/// `id` is the persisted `mNNNNN` ref, the same identifier `range.rs`
+/// indexes and the model names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedEntry<'a> {
+    /// The persisted ref, `mNNNNN`.
+    pub id: &'a str,
+    /// The entry's size, in tokens (chars/4), as the rebuild measured it.
+    pub tokens: u32,
+    /// Which half of a tool exchange this is, or a plain message.
+    pub role: Role,
+    /// The exchange id shared by the call and its result.
+    pub tool_call_id: Option<&'a str>,
+    /// The tool name, when the entry carries one (a result half often does
+    /// not).
+    pub tool_name: Option<&'a str>,
+    /// Set on a tool-result half whose ACP call applied ZERO ranges (the
+    /// caller reads its receipt prefix). A failed exchange is not metadata:
+    /// it stays foldable (objective rule 7, reference #4289).
+    pub tool_failed: bool,
+    /// Media the entry carries, if any.
+    pub media: Option<Media>,
+    /// The active compression block whose coverage already contains this
+    /// entry, if any (the executor's block masks).
+    pub covered_by: Option<&'a str>,
+}
+
+impl ServedEntry<'_> {
+    /// True when this is the call half of a `compress`/`decompress` exchange.
+    fn is_acp_call(&self) -> bool {
+        self.role == Role::ToolCall && self.tool_name.is_some_and(is_acp_tool)
+    }
+}
+
+/// Case-insensitive ACP tool name match (hosts disagree on casing).
+fn is_acp_tool(name: &str) -> bool {
+    ACP_TOOLS.iter().any(|tool| name.eq_ignore_ascii_case(tool))
+}
+
+// ---------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------
+
+/// One resolved coverage: the fresh entries one block will mask, in branch
+/// order. Their refs need not be contiguous (protection leaves holes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    /// First ref of the requested range, `mNNNNN`.
+    pub start_ref: String,
+    /// Last ref of the requested range, `mNNNNN`.
+    pub end_ref: String,
+    /// The entries this block covers, in branch order, holes allowed.
+    pub ids: Vec<String>,
+    /// Tokens of those entries.
+    pub tokens: u32,
+}
+
+/// One media handle the executor must append to the stored summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaHandle {
+    /// The entry the handle belongs to, `mNNNNN`.
+    pub reference: String,
+    /// The handle itself (URL, file id), verbatim.
+    pub handle: String,
+}
+
+/// Why a range was adjusted, and how the receipt says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    /// The refs were written descending and `range.rs` normalised them
+    /// (list 2, #2).
+    Reversed {
+        /// The pair as written, `m00020→m00012`.
+        given: String,
+        /// The pair as resolved, `m00012–m00020`.
+        normalized: String,
+    },
+    /// The range had to grow to keep a tool call and its result together.
+    Widened {
+        /// The range as requested.
+        range: String,
+        /// The range as it will fold.
+        widened: String,
+        /// The exchange ids that forced the widening.
+        tool_calls: Vec<String>,
+    },
+    /// Entries were removed because the requested range reached into the
+    /// protected tail.
+    TrimmedRecent {
+        /// The range as requested.
+        range: String,
+        /// The protected entries that stay visible.
+        references: Vec<String>,
+    },
+    /// Entries were removed because they belong to a live ACP exchange.
+    TrimmedExchange {
+        /// The range as requested.
+        range: String,
+        /// The protected entries that stay visible.
+        references: Vec<String>,
+    },
+    /// The range was dropped: half of a tool pair is protected, and folding
+    /// the visible half would split the pair.
+    PairStraddlesProtection {
+        /// The range as requested.
+        range: String,
+        /// The visible half that would have been folded.
+        reference: String,
+    },
+    /// The range was dropped: it names media whose bytes no handle can
+    /// restore.
+    MediaBlocked {
+        /// The range as requested.
+        range: String,
+        /// The blocked entries.
+        references: Vec<String>,
+    },
+    /// The range folds handled media; these handles ride the summary.
+    MediaHandles {
+        /// The range as requested.
+        range: String,
+        /// The handles the executor appends.
+        handles: Vec<MediaHandle>,
+    },
+    /// The range folded nothing because every entry in it is already covered
+    /// by an active block (`range.rs`'s success no-op, carried through).
+    FoldedNothing {
+        /// The range as requested.
+        range: String,
+    },
+    /// A widened range reached into an earlier one; the earlier one keeps
+    /// those entries.
+    OverlapsEarlier {
+        /// The later range as it would fold.
+        range: String,
+        /// The earlier range that keeps the shared entries.
+        earlier: String,
+    },
+}
+
+impl Adjustment {
+    /// Carry a note `range.rs` already decided (reversed refs, overlap
+    /// precedence, a fully covered range).
+    fn from_range_note(note: &Note) -> Self {
+        match note {
+            Note::Reversed { given, normalized } => Self::Reversed {
+                given: given.clone(),
+                normalized: normalized.clone(),
+            },
+            Note::OverlapsEarlier { range, earlier } => Self::OverlapsEarlier {
+                range: range.clone(),
+                earlier: earlier.clone(),
+            },
+            Note::AlreadyFolded { range, .. } => Self::FoldedNothing {
+                range: range.clone(),
+            },
+        }
+    }
+
+    /// The model-facing line for this adjustment.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Reversed { given, normalized } => format!(
+                "note: refs were given reversed ({given}), normalized to {normalized}"
+            ),
+            Self::Widened {
+                range,
+                widened,
+                tool_calls,
+            } => format!(
+                "Range {range} was widened to {widened} so no tool call is separated from its \
+                 result ({}).",
+                quoted(tool_calls)
+            ),
+            Self::TrimmedRecent { range, references } => format!(
+                "Range {range}: {} stays visible outside the block (the last {RECENT_MESSAGES} \
+                 messages and {RECENT_TOKENS} tokens are never folded). Do not target them again.",
+                quoted(references)
+            ),
+            Self::TrimmedExchange { range, references } => format!(
+                "Range {range}: {} stays visible outside the block (a compress/decompress \
+                 exchange is load-bearing metadata while it is recent). Do not target it again.",
+                quoted(references)
+            ),
+            Self::PairStraddlesProtection { range, reference } => format!(
+                "Range {range} folds nothing: its tool pair straddles the protected zone at \
+                 {reference}, and half a tool exchange is never folded. Target older ranges."
+            ),
+            Self::MediaBlocked { range, references } => format!(
+                "Range {range} folds nothing: {} carries media with no re-access handle, so \
+                 folding it would destroy the payload. Keep it visible, or re-attach it by URL or \
+                 file id first.",
+                quoted(references)
+            ),
+            Self::MediaHandles { range, handles } => format!(
+                "Range {range}: the media re-access handles were appended to the summary ({}).",
+                quoted(
+                    &handles
+                        .iter()
+                        .map(|handle| format!("{} → {}", handle.reference, handle.handle))
+                        .collect::<Vec<_>>()
+                )
+            ),
+            Self::FoldedNothing { range } => format!(
+                "Range {range} folded nothing — every message in it is already covered by an \
+                 active block. Nothing failed and nothing needed redoing; do not resend this range."
+            ),
+            Self::OverlapsEarlier { range, earlier } => format!(
+                "Skipped range ({range}) — widening it overlapped an earlier range in the batch \
+                 ({earlier}); the earlier range takes precedence. Keep ranges disjoint."
+            ),
+        }
+    }
+}
+
+/// One executable fold: what to mask, what it costs, what to append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldPlan {
+    /// Coverage per block, in branch order, disjoint.
+    pub coverage: Vec<Coverage>,
+    /// Every covered entry id, in branch order.
+    pub covered_ids: Vec<String>,
+    /// Tokens of those entries.
+    pub covered_tokens: u32,
+    /// The summary's size, as the caller counted it.
+    pub summary_tokens: u32,
+    /// `covered_tokens - summary_tokens`, always > 0 in a plan.
+    pub net_gain: i64,
+    /// Adjustments the receipt must mention, in the order they happened.
+    pub adjustments: Vec<Adjustment>,
+    /// Handles the executor appends to the summary verbatim.
+    pub media_handles: Vec<MediaHandle>,
+}
+
+/// What one `compress` call amounts to after protection and widening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Fold this plan.
+    Fold(FoldPlan),
+    /// Every requested entry is already folded: the caller's success no-op,
+    /// passed through untouched.
+    NothingToDo {
+        /// What stayed folded.
+        notes: Vec<Note>,
+    },
+}
+
+/// One named refusal. Like `range.rs`, a refusal rejects the WHOLE batch:
+/// nothing is half-applied and the context stays untouched (decision 5).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// A range would fold part of an active block's coverage.
+    #[error(
+        "Range {range} spans messages already covered by active block {block} ({reference}) — a \
+         range that straddles a block is a stale-ref error, and folding it would double-use that \
+         coverage. Nothing was folded. Target only messages outside every block, or decompress \
+         {block} first"
+    )]
+    AlreadyFolded {
+        /// The requested range.
+        range: String,
+        /// The first entry inside an active block.
+        reference: String,
+        /// The block covering it.
+        block: String,
+    },
+    /// Protection left nothing to fold.
+    #[error(
+        "Nothing foldable in this call — every requested message is protected or already folded: \
+         the last {RECENT_MESSAGES} messages and {RECENT_TOKENS} tokens stay visible, and a \
+         compress/decompress exchange stays visible while it is recent. Nothing was folded. \
+         Target older content, or continue your task without compressing"
+    )]
+    FullyProtected,
+    /// Blocked media left nothing to fold.
+    #[error(
+        "Nothing foldable in this call — {refs} carries media with no re-access handle, and \
+         folding it would destroy the payload permanently. Nothing was folded. Keep it visible, \
+         or re-attach it by URL or file id first"
+    )]
+    AllMediaBlocked {
+        /// The blocked entries, named.
+        refs: String,
+    },
+    /// The summary is empty.
+    #[error(
+        "Summary is empty — provide a meaningful summary of the compressed range, then resend \
+         the whole batch"
+    )]
+    SummaryEmpty,
+    /// The summary is under the batch floor.
+    #[error(
+        "Batch summary too short ({tokens} tokens, min {min}). Expand it — do not shorten it — \
+         then resend the whole batch"
+    )]
+    SummaryTooShort {
+        /// Tokens the caller measured.
+        tokens: u32,
+        /// The floor that failed.
+        min: u32,
+    },
+    /// The summary is over the batch cap.
+    #[error("Summary too long ({tokens} tokens, max {max}). Strip noise, then resend the batch")]
+    SummaryTooLong {
+        /// Tokens the caller measured.
+        tokens: u32,
+        /// The cap that failed.
+        max: u32,
+    },
+    /// What is left after the trims is too small to pay for a summary.
+    #[error(
+        "Total compressible content too small after protection ({tokens} tokens across \
+         {ranges} range(s), min {min}). Nothing was folded. Combine more messages, or continue \
+         your task without compressing"
+    )]
+    TooSmall {
+        /// Fresh tokens the batch covers.
+        tokens: u32,
+        /// Folding ranges in the batch.
+        ranges: usize,
+        /// The floor that failed.
+        min: u32,
+    },
+    /// The summary is not smaller than what is left to replace.
+    #[error(
+        "Compression refused: no net shrink — the summary ({summary} tokens) is not smaller than \
+         the range it replaces ({covered} tokens). Nothing was folded. Supply a much shorter \
+         summary or target a larger span"
+    )]
+    NoNetGain {
+        /// Fresh tokens the batch covers.
+        covered: u32,
+        /// Tokens the caller measured.
+        summary: u32,
+    },
+    /// The caller's plan does not match the branch it says it resolved.
+    #[error("the compress plan does not match the served branch: {detail} — refusing to fold a \
+             coverage this planner cannot place")]
+    Inconsistent {
+        /// What does not line up.
+        detail: String,
+    },
+}
+
+// ---------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------
+
+/// Plan one `compress` call over one served branch.
+///
+/// `request` is what `range.rs` decided for the same branch (same order, same
+/// ids): a pure resubmission passes straight through as
+/// [`Outcome::NothingToDo`]. Everything else is decided here: protection,
+/// tool-pair widening, media, and the size gates, in that order.
+///
+/// The function is pure: no session, no clock, no I/O. Applying a
+/// [`FoldPlan`] is the executor's job.
+///
+/// # Errors
+/// [`Refusal`] — one named refusal covering every range of the call.
+pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Refusal> {
+    let plan = match request {
+        Decision::Fold(plan) => plan,
+        Decision::NothingToDo { notes } => return Ok(Outcome::NothingToDo { notes }),
+    };
+    let index = index_branch(branch)?;
+    check_plan_fits(&plan, &index)?;
+
+    let tail = protected_tail(branch);
+    let exchanges = protected_exchanges(branch);
+    let mut protected = tail.clone();
+    protected.extend(exchanges.iter().copied());
+
+    let mut adjustments: Vec<Adjustment> =
+        plan.notes.iter().map(Adjustment::from_range_note).collect();
+    let mut coverage: Vec<Coverage> = Vec::new();
+    let mut covered_ids: Vec<String> = Vec::new();
+    let mut covered_tokens = 0u32;
+    let mut media_handles: Vec<MediaHandle> = Vec::new();
+    let mut claimed: HashSet<usize> = HashSet::new();
+    let mut dropped_for_media: Vec<String> = Vec::new();
+
+    for range in &plan.ranges {
+        let requested = span(range.start_ref.as_str(), range.end_ref.as_str());
+        if range.ids.is_empty() {
+            // `range.rs` reports a fully covered range as a note and leaves it
+            // out of the plan; the note is already in `adjustments`.
+            continue;
+        }
+        let start = index[range.start_ref.as_str()];
+        let end = index[range.end_ref.as_str()];
+        let widened = widen(branch, start, end);
+
+        // Protection: trim the tail, then the live ACP exchanges. A trim can
+        // only remove entries, so one pass per zone is enough.
+        let mut kept: Vec<usize> = (widened.start..=widened.end).collect();
+        let (trimmed_recent, trimmed_exchange) = take_protected(&mut kept, &tail, &exchanges);
+        if !trimmed_recent.is_empty() {
+            adjustments.push(Adjustment::TrimmedRecent {
+                range: requested.clone(),
+                references: refs(branch, &trimmed_recent),
+            });
+        }
+        if !trimmed_exchange.is_empty() {
+            adjustments.push(Adjustment::TrimmedExchange {
+                range: requested.clone(),
+                references: refs(branch, &trimmed_exchange),
+            });
+        }
+        if kept.is_empty() {
+            // Nothing left in this range: the trims above already said why.
+            continue;
+        }
+
+        // Anti-double-use: a range that straddles an active block is a
+        // stale-ref error (decision 5, objective rule 7).
+        if let Some(at) = kept.iter().find(|at| branch[**at].covered_by.is_some()) {
+            let entry = &branch[*at];
+            return Err(Refusal::AlreadyFolded {
+                range: requested,
+                reference: entry.id.to_string(),
+                block: entry.covered_by.unwrap_or_default().to_string(),
+            });
+        }
+
+        // Recent-pair integrity: folding the visible half of a pair whose
+        // other half is protected would split the exchange.
+        if let Some(reference) = split_by_protection(branch, &kept, &protected) {
+            adjustments.push(Adjustment::PairStraddlesProtection {
+                range: requested,
+                reference,
+            });
+            continue;
+        }
+
+        // Media: an entry whose bytes no handle can restore never folds.
+        let blocked: Vec<usize> = kept
+            .iter()
+            .copied()
+            .filter(|at| matches!(branch[*at].media, Some(Media::Unrecoverable)))
+            .collect();
+        if !blocked.is_empty() {
+            let references = refs(branch, &blocked);
+            dropped_for_media.extend(references.iter().cloned());
+            adjustments.push(Adjustment::MediaBlocked {
+                range: requested,
+                references,
+            });
+            continue;
+        }
+
+        // Widening can reach into an earlier range; the earlier one wins.
+        let before = kept.len();
+        kept.retain(|at| !claimed.contains(at));
+        if kept.is_empty() {
+            adjustments.push(Adjustment::OverlapsEarlier {
+                range: requested,
+                earlier: coverage.last().map_or_else(String::new, |kept| {
+                    span(kept.start_ref.as_str(), kept.end_ref.as_str())
+                }),
+            });
+            continue;
+        }
+        if kept.len() < before {
+            let earlier = coverage.last().map_or_else(String::new, |kept| {
+                span(kept.start_ref.as_str(), kept.end_ref.as_str())
+            });
+            adjustments.push(Adjustment::OverlapsEarlier {
+                range: requested.clone(),
+                earlier,
+            });
+        }
+
+        if widened.start != start || widened.end != end {
+            let widened_label = span(
+                branch[widened.start].id,
+                branch[widened.end].id,
+            );
+            adjustments.push(Adjustment::Widened {
+                range: requested.clone(),
+                widened: widened_label,
+                tool_calls: widened.tool_calls.clone(),
+            });
+        }
+
+        let handles = media_handles_of(branch, &kept);
+        if !handles.is_empty() {
+            adjustments.push(Adjustment::MediaHandles {
+                range: requested,
+                handles: handles.clone(),
+            });
+            media_handles.extend(handles);
+        }
+
+        let mut tokens = 0u32;
+        let mut ids = Vec::with_capacity(kept.len());
+        for at in &kept {
+            claimed.insert(*at);
+            tokens = tokens.saturating_add(branch[*at].tokens);
+            ids.push(branch[*at].id.to_string());
+        }
+        covered_tokens = covered_tokens.saturating_add(tokens);
+        covered_ids.extend(ids.iter().cloned());
+        coverage.push(Coverage {
+            start_ref: branch[widened.start].id.to_string(),
+            end_ref: branch[widened.end].id.to_string(),
+            ids,
+            tokens,
+        });
+    }
+
+    if coverage.is_empty() {
+        if dropped_for_media.is_empty() {
+            return Err(Refusal::FullyProtected);
+        }
+        return Err(Refusal::AllMediaBlocked {
+            refs: quoted(&dropped_for_media),
+        });
+    }
+
+    check_summary(plan.summary_tokens)?;
+    if covered_tokens < MIN_COVERAGE_TOKENS {
+        return Err(Refusal::TooSmall {
+            tokens: covered_tokens,
+            ranges: coverage.len(),
+            min: MIN_COVERAGE_TOKENS,
+        });
+    }
+    let net_gain = i64::from(covered_tokens) - i64::from(plan.summary_tokens);
+    if net_gain <= 0 {
+        return Err(Refusal::NoNetGain {
+            covered: covered_tokens,
+            summary: plan.summary_tokens,
+        });
+    }
+
+    let mut seen_handles: HashSet<(String, String)> = HashSet::new();
+    media_handles.retain(|handle| {
+        seen_handles.insert((handle.reference.clone(), handle.handle.clone()))
+    });
+    Ok(Outcome::Fold(FoldPlan {
+        coverage,
+        covered_ids,
+        covered_tokens,
+        summary_tokens: plan.summary_tokens,
+        net_gain,
+        adjustments,
+        media_handles,
+    }))
+}
+
+/// The batch-wide summary pre-control, restated here so a plan trimmed below
+/// its own summary is refused by the same names as in `range.rs` (list 3
+/// #14; refinement B).
+fn check_summary(tokens: u32) -> Result<(), Refusal> {
+    if tokens == 0 {
+        return Err(Refusal::SummaryEmpty);
+    }
+    if tokens < MIN_SUMMARY_TOKENS {
+        return Err(Refusal::SummaryTooShort {
+            tokens,
+            min: MIN_SUMMARY_TOKENS,
+        });
+    }
+    if tokens > MAX_SUMMARY_TOKENS {
+        return Err(Refusal::SummaryTooLong {
+            tokens,
+            max: MAX_SUMMARY_TOKENS,
+        });
+    }
+    Ok(())
+}
+
+/// Branch id -> position, refusing duplicates (the rebuild serves each ref
+/// once; a duplicate means the caller handed over a different view).
+fn index_branch<'a>(branch: &[ServedEntry<'a>]) -> Result<HashMap<&'a str, usize>, Refusal> {
+    let mut index = HashMap::with_capacity(branch.len());
+    for (at, entry) in branch.iter().enumerate() {
+        if index.insert(entry.id, at).is_some() {
+            return Err(Refusal::Inconsistent {
+                detail: format!("entry {} appears twice on the branch", entry.id),
+            });
+        }
+    }
+    Ok(index)
+}
+
+/// Every id the caller's plan names must be placeable on the branch, in
+/// branch order, and still fresh.
+fn check_plan_fits(plan: &Plan, index: &HashMap<&str, usize>) -> Result<(), Refusal> {
+    let mut last = 0usize;
+    for range in &plan.ranges {
+        let start = index.get(range.start_ref.as_str()).copied().ok_or_else(|| {
+            Refusal::Inconsistent {
+                detail: format!("range start {} is not on the branch", range.start_ref),
+            }
+        })?;
+        let end = index.get(range.end_ref.as_str()).copied().ok_or_else(|| {
+            Refusal::Inconsistent {
+                detail: format!("range end {} is not on the branch", range.end_ref),
+            }
+        })?;
+        if start > end {
+            return Err(Refusal::Inconsistent {
+                detail: format!("range {} descends", span(&range.start_ref, &range.end_ref)),
+            });
+        }
+        if start < last {
+            return Err(Refusal::Inconsistent {
+                detail: format!("range {} is out of branch order", span(&range.start_ref, &range.end_ref)),
+            });
+        }
+        last = start;
+        let mut previous: Option<usize> = None;
+        for id in &range.ids {
+            let at = index.get(id.as_str()).copied().ok_or_else(|| {
+                Refusal::Inconsistent {
+                    detail: format!("covered id {id} is not on the branch"),
+                }
+            })?;
+            if at < start || at > end {
+                return Err(Refusal::Inconsistent {
+                    detail: format!("covered id {id} sits outside its range"),
+                });
+            }
+            if previous.is_some_and(|was| was >= at) {
+                return Err(Refusal::Inconsistent {
+                    detail: format!("covered ids are not ascending at {id}"),
+                });
+            }
+            // A covered id here means the caller built `range.rs`'s branch
+            // without the block masks; the in-loop check below then refuses
+            // the batch by block name (`AlreadyFolded`) instead of folding a
+            // double-claimed entry.
+            previous = Some(at);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Protection
+// ---------------------------------------------------------------------
+
+/// The tail that is never folded: the last [`RECENT_MESSAGES`] entries plus
+/// every entry that leaves fewer than [`RECENT_TOKENS`] tokens behind it.
+fn protected_tail(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
+    let mut tail = HashSet::new();
+    for at in branch.len().saturating_sub(RECENT_MESSAGES)..branch.len() {
+        tail.insert(at);
+    }
+    let mut suffix = 0u32;
+    for at in (0..branch.len()).rev() {
+        if suffix < RECENT_TOKENS {
+            tail.insert(at);
+        }
+        suffix = suffix.saturating_add(branch[at].tokens);
+    }
+    tail
+}
+
+/// Entries of the [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live
+/// `compress`/`decompress` exchanges. A failed exchange is never protected
+/// (it is refuse, not metadata), whichever of its halves is asked about.
+fn protected_exchanges(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
+    let mut order: Vec<&str> = Vec::new();
+    let mut failed: HashSet<&str> = HashSet::new();
+    for entry in branch {
+        if let Some(id) = entry.tool_call_id {
+            if entry.tool_failed {
+                failed.insert(id);
+            }
+        }
+    }
+    for entry in branch {
+        if !entry.is_acp_call() {
+            continue;
+        }
+        let Some(id) = entry.tool_call_id else {
+            continue;
+        };
+        if failed.contains(id) {
+            continue;
+        }
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    let recent: HashSet<&str> = order
+        .iter()
+        .rev()
+        .take(COMPRESS_EXCHANGE_KEEP_RECENT)
+        .copied()
+        .collect();
+    let mut protected = HashSet::new();
+    if recent.is_empty() {
+        return protected;
+    }
+    for (at, entry) in branch.iter().enumerate() {
+        let Some(id) = entry.tool_call_id else {
+            continue;
+        };
+        if recent.contains(id) {
+            protected.insert(at);
+        }
+    }
+    protected
+}
+
+/// Remove every protected entry from `kept`, returning what was removed from
+/// each zone (branch order), for the receipt.
+fn take_protected(
+    kept: &mut Vec<usize>,
+    tail: &HashSet<usize>,
+    exchanges: &HashSet<usize>,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut recent = Vec::new();
+    let mut exchange = Vec::new();
+    kept.retain(|at| {
+        let is_recent = tail.contains(at);
+        let is_exchange = exchanges.contains(at);
+        if is_recent {
+            recent.push(*at);
+        }
+        if is_exchange && !is_recent {
+            exchange.push(*at);
+        }
+        !is_recent && !is_exchange
+    });
+    (recent, exchange)
+}
+
+/// The reference of the first kept entry whose tool mate exists on the branch
+/// but is protected: folding it alone would split the exchange.
+fn split_by_protection(
+    branch: &[ServedEntry<'_>],
+    kept: &[usize],
+    protected: &HashSet<usize>,
+) -> Option<String> {
+    let inside: HashSet<usize> = kept.iter().copied().collect();
+    let mut mates: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, entry) in branch.iter().enumerate() {
+        if let Some(id) = entry.tool_call_id {
+            mates.entry(id).or_default().push(at);
+        }
+    }
+    for at in kept {
+        let Some(id) = branch[*at].tool_call_id else {
+            continue;
+        };
+        if let Some(positions) = mates.get(id) {
+            if positions
+                .iter()
+                .any(|mate| !inside.contains(mate) && protected.contains(mate))
+            {
+                return Some(branch[*at].id.to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------
+// Tool pairs
+// ---------------------------------------------------------------------
+
+/// A widened span, plus the exchange ids that forced it.
+struct Widened {
+    start: usize,
+    end: usize,
+    tool_calls: Vec<String>,
+}
+
+/// Grow a range until every tool exchange it touches is whole (reference
+/// `adjustBoundariesForToolPairs`): pairing is by `toolCallId` over the WHOLE
+/// branch, at a fixed point, never by distance. A `compress`/`decompress` CALL
+/// is never pulled by the pair rule (decision F); an aged result half has no
+/// tool name and does seed, which is how a spent exchange gets foldable.
+fn widen(branch: &[ServedEntry<'_>], start: usize, end: usize) -> Widened {
+    let extremes = pair_extremes(branch);
+    let mut start = start;
+    let mut end = end;
+    let mut settled: HashSet<&str> = HashSet::new();
+    let mut tool_calls: Vec<String> = Vec::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut at = start;
+        while at <= end && at < branch.len() {
+            let entry = &branch[at];
+            if let Some(id) = entry.tool_call_id {
+                if entry.is_acp_call() {
+                    // Decision F: a compress/decompress call never drags its
+                    // own result into a range.
+                    settled.insert(id);
+                } else if !settled.contains(id) {
+                    settled.insert(id);
+                    if let Some((low, high)) = extremes.get(id).copied() {
+                        if low < start {
+                            start = low;
+                            changed = true;
+                        }
+                        if high > end {
+                            end = high;
+                            changed = true;
+                        }
+                        if low < at || high > at {
+                            tool_calls.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+    tool_calls.sort_unstable();
+    tool_calls.dedup();
+    Widened {
+        start,
+        end,
+        tool_calls,
+    }
+}
+
+/// Per `toolCallId`, the [lowest, highest] position over the whole branch.
+/// Indexing EVERY message that carries the id widens to both extremes, so a
+/// host that echoes a result twice cannot leave one copy behind a boundary.
+fn pair_extremes<'a>(branch: &[ServedEntry<'a>]) -> HashMap<&'a str, (usize, usize)> {
+    let mut extremes: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (at, entry) in branch.iter().enumerate() {
+        let Some(id) = entry.tool_call_id else {
+            continue;
+        };
+        extremes
+            .entry(id)
+            .and_modify(|(low, high)| {
+                *low = (*low).min(at);
+                *high = (*high).max(at);
+            })
+            .or_insert((at, at));
+    }
+    extremes
+}
+
+// ---------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------
+
+/// The handles of the kept entries carrying recoverable media, in branch
+/// order.
+fn media_handles_of(branch: &[ServedEntry<'_>], kept: &[usize]) -> Vec<MediaHandle> {
+    kept.iter()
+        .filter_map(|at| match &branch[*at].media {
+            Some(Media::Handle(handle)) => Some(MediaHandle {
+                reference: branch[*at].id.to_string(),
+                handle: handle.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `m00012–m00019`.
+fn span(start: &str, end: &str) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}–{end}")
+    }
+}
+
+/// The refs of these positions, in branch order.
+fn refs(branch: &[ServedEntry<'_>], at: &[usize]) -> Vec<String> {
+    at.iter().map(|at| branch[*at].id.to_string()).collect()
+}
+
+/// A comma-separated, quoted list for a receipt line.
+fn quoted(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("\"{item}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        plan, Adjustment, Coverage, FoldPlan, Media, MediaHandle, Outcome, Refusal, Role,
+        ServedEntry,
+    };
+    use crate::tools::compress::range;
+
+    /// One entry of a fake branch, before it is borrowed into a `ServedEntry`.
+    #[derive(Clone)]
+    struct Spec {
+        id: String,
+        tokens: u32,
+        role: Role,
+        call: Option<String>,
+        name: Option<&'static str>,
+        failed: bool,
+        media: Option<Media>,
+        covered: Option<String>,
+    }
+
+    impl Spec {
+        fn new(id: impl Into<String>, tokens: u32) -> Self {
+            Self {
+                id: id.into(),
+                tokens,
+                role: Role::Assistant,
+                call: None,
+                name: None,
+                failed: false,
+                media: None,
+                covered: None,
+            }
+        }
+
+        fn call(mut self, call_id: &str, name: &'static str) -> Self {
+            self.role = Role::ToolCall;
+            self.call = Some(call_id.to_string());
+            self.name = Some(name);
+            self
+        }
+
+        fn result(mut self, call_id: &str) -> Self {
+            self.role = Role::ToolResult;
+            self.call = Some(call_id.to_string());
+            self
+        }
+
+        fn failed(mut self) -> Self {
+            self.failed = true;
+            self
+        }
+
+        fn media(mut self, media: Media) -> Self {
+            self.media = Some(media);
+            self
+        }
+
+        fn covered(mut self, block: &str) -> Self {
+            self.covered = Some(block.to_string());
+            self
+        }
+    }
+
+    /// `count` plain entries, one per ref, `tokens` each.
+    fn plain(count: usize, tokens: u32) -> Vec<Spec> {
+        (1..=count)
+            .map(|number| Spec::new(format!("m{number:05}"), tokens))
+            .collect()
+    }
+
+    /// Four ACP compress exchanges: the calls sit at 2/10/12/14 and their
+    /// results at 30/32/34/36. Only the oldest call (index 2) is aged, so the
+    /// newest three are protected and the oldest is foldable, whatever the
+    /// tail does.
+    fn aged_compresses() -> Vec<Spec> {
+        let mut specs = plain(60, 300);
+        for (call_at, name) in [(2, "compress"), (10, "compress"), (12, "compress"), (14, "compress")]
+        {
+            let id = format!("c{call_at}");
+            specs[call_at] = Spec::new(specs[call_at].id.clone(), 300).call(&id, name);
+        }
+        for (result_at, call_at) in [(30, 2), (32, 10), (34, 12), (36, 14)] {
+            let id = format!("c{call_at}");
+            specs[result_at] = Spec::new(specs[result_at].id.clone(), 300).result(&id);
+        }
+        specs
+    }
+
+    fn view(specs: &[Spec]) -> Vec<ServedEntry<'_>> {
+        specs
+            .iter()
+            .map(|spec| ServedEntry {
+                id: &spec.id,
+                tokens: spec.tokens,
+                role: spec.role,
+                tool_call_id: spec.call.as_deref(),
+                tool_name: spec.name,
+                tool_failed: spec.failed,
+                media: spec.media.clone(),
+                covered_by: spec.covered.as_deref(),
+            })
+            .collect()
+    }
+
+    /// What `range.rs` decides for the same branch (the executor's first
+    /// stage), or `None` when it refuses the batch.
+    fn ranges(specs: &[Spec], request: &str, summary: u32) -> Option<range::Decision> {
+        let entries = specs
+            .iter()
+            .map(|spec| range::BranchEntry {
+                id: spec.id.clone(),
+                tokens: spec.tokens,
+            })
+            .collect();
+        // `range.rs` masks by ENTRY id, while `Spec::covered` names the block
+        // that owns the entry.
+        let masked = specs
+            .iter()
+            .filter(|spec| spec.covered.is_some())
+            .map(|spec| spec.id.clone())
+            .collect();
+        let branch = range::Branch::new(entries, masked);
+        range::plan(&branch, request, summary).ok()
+    }
+
+    fn decide(specs: &[Spec], request: &str, summary: u32) -> Result<Outcome, Refusal> {
+        let decision = ranges(specs, request, summary).expect("range.rs accepts the batch");
+        plan(&view(specs), decision)
+    }
+
+    fn fold(specs: &[Spec], request: &str, summary: u32) -> FoldPlan {
+        match decide(specs, request, summary) {
+            Ok(Outcome::Fold(plan)) => plan,
+            other => panic!("expected a fold plan, got {other:?}"),
+        }
+    }
+
+    fn ids(plan: &FoldPlan) -> Vec<&str> {
+        plan.covered_ids.iter().map(String::as_str).collect()
+    }
+
+    fn coverage(plan: &FoldPlan) -> &[Coverage] {
+        &plan.coverage
+    }
+
+    // 1: a call inside the range and its result outside widens the range.
+    #[test]
+    fn f01_call_inside_result_outside_widens() {
+        let mut specs = plain(60, 300);
+        specs[4] = Spec::new("m00005", 300).call("c1", "bash");
+        specs[9] = Spec::new("m00010", 300).result("c1");
+        let plan = fold(&specs, "m00005–m00009", 20);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00005", "m00006", "m00007", "m00008", "m00009", "m00010"]
+        );
+        assert_eq!(plan.covered_tokens, 1_800);
+        assert_eq!(
+            plan.adjustments[0],
+            Adjustment::Widened {
+                range: "m00005–m00009".to_string(),
+                widened: "m00005–m00010".to_string(),
+                tool_calls: vec!["c1".to_string()],
+            }
+        );
+        assert!(plan.adjustments[0]
+            .message()
+            .contains("widened to m00005–m00010"));
+    }
+
+    // 2: a result inside and its call outside widens the same way.
+    #[test]
+    fn f02_result_inside_call_outside_widens() {
+        let mut specs = plain(60, 300);
+        specs[9] = Spec::new("m00010", 300).call("c1", "bash");
+        specs[4] = Spec::new("m00005", 300).result("c1");
+        let plan = fold(&specs, "m00005–m00009", 20);
+        assert_eq!(plan.coverage[0].start_ref, "m00005");
+        assert_eq!(plan.coverage[0].end_ref, "m00010");
+        assert_eq!(ids(&plan).len(), 6);
+    }
+
+    // 3: interleaved pairs widen to a fixed point, not one pass.
+    #[test]
+    fn f03_fixed_point_widening() {
+        let mut specs = plain(60, 300);
+        specs[4] = Spec::new("m00005", 300).call("c1", "bash");
+        specs[6] = Spec::new("m00007", 300).call("c2", "bash");
+        specs[8] = Spec::new("m00009", 300).result("c1");
+        specs[12] = Spec::new("m00013", 300).result("c2");
+        let plan = fold(&specs, "m00005–m00009", 20);
+        assert_eq!(plan.coverage[0].end_ref, "m00013");
+        assert_eq!(ids(&plan).len(), 9);
+        assert_eq!(
+            plan.adjustments[0],
+            Adjustment::Widened {
+                range: "m00005–m00009".to_string(),
+                widened: "m00005–m00013".to_string(),
+                tool_calls: vec!["c1".to_string(), "c2".to_string()],
+            }
+        );
+    }
+
+    // 4: a compress CALL inside never drags its own result in.
+    #[test]
+    fn f04_compress_call_never_pulled() {
+        let mut specs = aged_compresses();
+        // The oldest exchange's result moves outside the protected tail so
+        // the only thing at stake is the pair rule.
+        specs[30] = Spec::new("m00031", 300).result("c2");
+        let plan = fold(&specs, "m00003–m00007", 20);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00003", "m00004", "m00005", "m00006", "m00007"]
+        );
+        assert!(
+            !plan
+                .adjustments
+                .iter()
+                .any(|adjustment| matches!(adjustment, Adjustment::Widened { .. })),
+            "a compress call is never pulled: {:?}",
+            plan.adjustments
+        );
+    }
+
+    // 5: an aged compress RESULT inside does drag its call in (the result half
+    // carries no tool name, so it seeds the pairing).
+    #[test]
+    fn f05_aged_compress_result_pulls_its_call() {
+        let specs = aged_compresses();
+        let plan = fold(&specs, "m00029–m00033", 20);
+        assert_eq!(plan.coverage[0].start_ref, "m00003");
+        assert!(ids(&plan).contains(&"m00003"), "the call was pulled in");
+        assert!(
+            plan.adjustments.iter().any(|adjustment| matches!(
+                adjustment,
+                Adjustment::Widened { widened, .. } if widened == "m00003–m00033"
+            )),
+            "{:?}",
+            plan.adjustments
+        );
+        // The three newest exchanges stay protected, so their halves are gone.
+        for gone in ["m00011", "m00013", "m00015", "m00033"] {
+            assert!(!ids(&plan).contains(&gone), "{gone} stays protected");
+        }
+    }
+
+    // 6: pairing is by id, never by distance — a result-SHAPED entry with no
+    // toolCallId between the halves is not pulled.
+    #[test]
+    fn f06_never_pair_by_distance() {
+        let mut specs = plain(60, 300);
+        specs[4] = Spec::new("m00005", 300).call("c1", "bash");
+        specs[6] = Spec::new("m00007", 300);
+        specs[6].role = Role::ToolResult;
+        specs[9] = Spec::new("m00010", 300).result("c1");
+        let plan = fold(&specs, "m00005–m00009", 20);
+        assert_eq!(plan.coverage[0].end_ref, "m00010");
+        assert_eq!(ids(&plan).len(), 6);
+    }
+
+    // 7: a mate at the first branch entry still widens (bounds).
+    #[test]
+    fn f07_widening_reaches_branch_bounds() {
+        let mut specs = plain(60, 300);
+        specs[0] = Spec::new("m00001", 300).call("c1", "bash");
+        specs[22] = Spec::new("m00023", 300).result("c1");
+        let plan = fold(&specs, "m00001–m00005", 20);
+        assert_eq!(plan.coverage[0].start_ref, "m00001");
+        assert_eq!(plan.coverage[0].end_ref, "m00023");
+        assert_eq!(plan.covered_tokens, 23 * 300);
+    }
+
+    // 8: block-bounded ranges are never widened — unreachable in V0 because
+    // `range.rs` refuses `bN` outright (see parse family 4 of `range.rs`).
+
+    // 9: folding half a pair whose mate is protected is refused instead of
+    // splitting the exchange.
+    #[test]
+    fn f09_protected_mate_drops_the_range() {
+        let mut specs = plain(60, 300);
+        specs[20] = Spec::new("m00021", 300).call("c1", "bash");
+        specs[50] = Spec::new("m00051", 300).result("c1");
+        let plan = fold(&specs, "m00019–m00024, m00001–m00005", 20);
+        assert_eq!(plan.coverage.len(), 1);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00001", "m00002", "m00003", "m00004", "m00005"]
+        );
+        assert!(
+            plan.adjustments.iter().any(|adjustment| matches!(
+                adjustment,
+                Adjustment::PairStraddlesProtection { range, reference }
+                    if range == "m00019–m00024" && reference == "m00021"
+            )),
+            "{:?}",
+            plan.adjustments
+        );
+    }
+
+    // 10: the last three MESSAGES are protected even when the token window is
+    // already satisfied by them alone.
+    #[test]
+    fn f10_last_three_messages_are_protected() {
+        let mut specs = plain(40, 200);
+        for spec in &mut specs[37..40] {
+            spec.tokens = 5_000;
+        }
+        let plan = fold(&specs, "m00029–m00040", 20);
+        assert_eq!(
+            plan.adjustments.iter().find_map(|adjustment| match adjustment {
+                Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
+                _ => None,
+            }),
+            Some(vec![
+                "m00038".to_string(),
+                "m00039".to_string(),
+                "m00040".to_string()
+            ])
+        );
+        assert_eq!(ids(&plan).last().copied(), Some("m00037"));
+    }
+
+    // 11: the last 5 000 tokens are protected by SIZE, not by count.
+    #[test]
+    fn f11_token_window_protects_more_than_three() {
+        let specs = plain(40, 1_000);
+        let plan = fold(&specs, "m00015–m00040", 20);
+        assert_eq!(
+            plan.adjustments.iter().find_map(|adjustment| match adjustment {
+                Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
+                _ => None,
+            }),
+            Some(vec![
+                "m00036".to_string(),
+                "m00037".to_string(),
+                "m00038".to_string(),
+                "m00039".to_string(),
+                "m00040".to_string()
+            ])
+        );
+        assert_eq!(plan.covered_tokens, 21_000);
+    }
+
+    // 12: an entry older than both windows folds normally, with no note.
+    #[test]
+    fn f12_old_entry_folds_without_note() {
+        let specs = plain(40, 300);
+        let plan = fold(&specs, "m00002–m00006", 20);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00002", "m00003", "m00004", "m00005", "m00006"]
+        );
+        assert!(plan.adjustments.is_empty(), "{:?}", plan.adjustments);
+    }
+
+    // 13: protection leaves a HOLE: coverage lists only what stays.
+    #[test]
+    fn f13_protection_leaves_a_hole() {
+        let specs = aged_compresses();
+        let plan = fold(&specs, "m00009–m00017", 20);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00009", "m00010", "m00012", "m00014", "m00016", "m00017"]
+        );
+        assert_eq!(
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedExchange { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
+            Some(vec![
+                "m00011".to_string(),
+                "m00013".to_string(),
+                "m00015".to_string()
+            ])
+        );
+    }
+
+    // 14: a batch entirely inside the protected zone is refused by name, never
+    // reported as a success no-op.
+    #[test]
+    fn f14_fully_protected_is_a_refusal() {
+        let specs = plain(40, 1_000);
+        assert_eq!(
+            decide(&specs, "m00038–m00040", 20),
+            Err(Refusal::FullyProtected)
+        );
+    }
+
+    // 15: the newest three compress exchanges stay protected, an older one
+    // folds.
+    #[test]
+    fn f15_only_the_newest_three_exchanges_are_protected() {
+        let specs = aged_compresses();
+        let plan = fold(&specs, "m00003–m00017", 20);
+        assert!(ids(&plan).contains(&"m00003"), "the aged call folds");
+        for gone in ["m00011", "m00013", "m00015"] {
+            assert!(!ids(&plan).contains(&gone), "{gone} stays protected");
+        }
+    }
+
+    // 16: a failed compress exchange is refuse, not metadata: it folds.
+    #[test]
+    fn f16_failed_exchange_is_not_protected() {
+        let mut specs = plain(60, 300);
+        specs[4] = Spec::new("m00005", 300).call("cX", "compress");
+        specs[9] = Spec::new("m00010", 300).result("cX").failed();
+        let plan = fold(&specs, "m00003–m00010", 20);
+        assert_eq!(ids(&plan).len(), 8);
+        assert!(plan.adjustments.is_empty(), "{:?}", plan.adjustments);
+    }
+
+    // 17: a decompress exchange occupies the same recency slot as compress.
+    #[test]
+    fn f17_decompress_counts_toward_the_recency_clock() {
+        let mut specs = plain(60, 300);
+        specs[2] = Spec::new("m00003", 300).call("d1", "decompress");
+        specs[10] = Spec::new("m00011", 300).call("c2", "compress");
+        specs[12] = Spec::new("m00013", 300).call("c3", "compress");
+        specs[30] = Spec::new("m00031", 300).result("d1");
+        specs[32] = Spec::new("m00033", 300).result("c2");
+        specs[34] = Spec::new("m00035", 300).result("c3");
+        let plan = fold(&specs, "m00003–m00013", 20);
+        assert!(
+            !ids(&plan).contains(&"m00003"),
+            "decompress holds one of the three slots: {:?}",
+            ids(&plan)
+        );
+    }
+
+    // 18: a range that straddles an active block is refused with the block id.
+    #[test]
+    fn f18_already_folded_refusal_names_the_block() {
+        let mut specs = plain(40, 300);
+        specs[5] = Spec::new("m00006", 300).covered("b2");
+        assert_eq!(
+            decide(&specs, "m00004–m00012", 20),
+            Err(Refusal::AlreadyFolded {
+                range: "m00004–m00012".to_string(),
+                reference: "m00006".to_string(),
+                block: "b2".to_string(),
+            })
+        );
+    }
+
+    // 19: a fully covered batch is range.rs's no-op, passed through.
+    #[test]
+    fn f19_fully_covered_batch_passes_through() {
+        let mut specs = plain(40, 300);
+        for (offset, spec) in specs[2..=4].iter_mut().enumerate() {
+            *spec = Spec::new(format!("m{:05}", offset + 3), 300).covered("b1");
+        }
+        match decide(&specs, "m00003–m00005", 20) {
+            Ok(Outcome::NothingToDo { notes }) => {
+                assert!(!notes.is_empty(), "range.rs's note is carried through");
+            }
+            other => panic!("expected the no-op pass-through, got {other:?}"),
+        }
+    }
+
+    // 20: a fully covered range in a mixed batch does not kill the fresh one.
+    #[test]
+    fn f20_mixed_batch_keeps_the_fresh_range() {
+        let mut specs = plain(40, 300);
+        for (offset, spec) in specs[2..=4].iter_mut().enumerate() {
+            *spec = Spec::new(format!("m{:05}", offset + 3), 300).covered("b1");
+        }
+        let plan = fold(&specs, "m00003–m00005, m00016–m00020", 20);
+        assert_eq!(plan.coverage.len(), 1);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00016", "m00017", "m00018", "m00019", "m00020"]
+        );
+        assert!(plan
+            .adjustments
+            .contains(&Adjustment::FoldedNothing {
+                range: "m00003–m00005".to_string()
+            }));
+    }
+
+    // 21: media with no re-access handle drops its range by name.
+    #[test]
+    fn f21_unrecoverable_media_drops_the_range() {
+        let mut specs = plain(40, 300);
+        specs[5] = Spec::new("m00006", 300).media(Media::Unrecoverable);
+        let plan = fold(&specs, "m00004–m00008, m00016–m00020", 20);
+        assert_eq!(plan.coverage.len(), 1);
+        assert_eq!(
+            ids(&plan),
+            vec!["m00016", "m00017", "m00018", "m00019", "m00020"]
+        );
+        assert!(plan.adjustments.contains(&Adjustment::MediaBlocked {
+            range: "m00004–m00008".to_string(),
+            references: vec!["m00006".to_string()],
+        }));
+        assert_eq!(plan.media_handles, Vec::<MediaHandle>::new());
+    }
+
+    // 22: media with a handle folds and the handle is named in plan and note.
+    #[test]
+    fn f22_handled_media_folds_and_names_its_handle() {
+        let mut specs = plain(40, 300);
+        specs[5] = Spec::new("m00006", 300)
+            .media(Media::Handle("https://example.test/a.png".to_string()));
+        let plan = fold(&specs, "m00004–m00008", 20);
+        assert!(ids(&plan).contains(&"m00006"));
+        assert_eq!(
+            plan.media_handles,
+            vec![MediaHandle {
+                reference: "m00006".to_string(),
+                handle: "https://example.test/a.png".to_string(),
+            }]
+        );
+        assert!(plan.adjustments.contains(&Adjustment::MediaHandles {
+            range: "m00004–m00008".to_string(),
+            handles: plan.media_handles.clone(),
+        }));
+        assert!(plan.adjustments.iter().any(|adjustment| adjustment
+            .message()
+            .contains("m00006 → https://example.test/a.png")));
+    }
+
+    // 23: locally archived inline media folds as text and carries no handle.
+    #[test]
+    fn f23_archived_media_folds_as_text() {
+        let mut specs = plain(40, 300);
+        specs[5] = Spec::new("m00006", 300).media(Media::Archived);
+        let plan = fold(&specs, "m00004–m00008", 20);
+        assert!(ids(&plan).contains(&"m00006"));
+        assert_eq!(plan.media_handles, Vec::<MediaHandle>::new());
+        assert!(!plan
+            .adjustments
+            .iter()
+            .any(|adjustment| matches!(adjustment, Adjustment::MediaHandles { .. })));
+    }
+
+    // 24: two handled entries list both handles, in branch order, deduped.
+    #[test]
+    fn f24_handles_are_ordered_and_deduped() {
+        let mut specs = plain(40, 300);
+        specs[5] = Spec::new("m00006", 300).media(Media::Handle("u1".to_string()));
+        specs[7] = Spec::new("m00008", 300).media(Media::Handle("u2".to_string()));
+        specs[6] = Spec::new("m00007", 300).media(Media::Handle("u1".to_string()));
+        let plan = fold(&specs, "m00004–m00010", 20);
+        assert_eq!(
+            plan.media_handles
+                .iter()
+                .map(|handle| (handle.reference.as_str(), handle.handle.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("m00006", "u1"), ("m00007", "u1"), ("m00008", "u2")]
+        );
+        // Same reference + same handle never repeats.
+        assert_eq!(
+            plan.media_handles
+                .iter()
+                .filter(|handle| handle.reference == "m00006")
+                .count(),
+            1
+        );
+    }
+
+    // 25: coverage trimmed under the floor is refused, never padded.
+    #[test]
+    fn f25_too_small_after_trim() {
+        let specs = plain(40, 300);
+        assert_eq!(
+            decide(&specs, "m00022–m00030", 20),
+            Err(Refusal::TooSmall {
+                tokens: 600,
+                ranges: 1,
+                min: 1_250,
+            })
+        );
+    }
+
+    // 26: a summary as large as what is LEFT after the trims is refused.
+    #[test]
+    fn f26_no_net_gain_after_trim() {
+        let specs = plain(40, 300);
+        assert_eq!(
+            decide(&specs, "m00019–m00025", 1_600),
+            Err(Refusal::NoNetGain {
+                covered: 1_500,
+                summary: 1_600,
+            })
+        );
+    }
+
+    // 27: the summary cap is re-checked here, for a caller-built plan.
+    #[test]
+    fn f27_summary_cap() {
+        let specs = plain(40, 300);
+        let decision = built_plan(&specs, 3, 9, &["m00004", "m00005"], 6_000);
+        assert_eq!(
+            plan(&view(&specs), decision),
+            Err(Refusal::SummaryTooLong {
+                tokens: 6_000,
+                max: 5_000,
+            })
+        );
+    }
+
+    // 28: an id the branch does not carry is a caller bug, never a wrong fold.
+    #[test]
+    fn f28_inconsistent_plan_is_refused() {
+        let specs = plain(40, 300);
+        let decision = built_plan(&specs, 3, 9, &["m00099"], 20);
+        match plan(&view(&specs), decision) {
+            Err(Refusal::Inconsistent { detail }) => {
+                assert!(detail.contains("m00099"), "{detail}");
+            }
+            other => panic!("expected an inconsistency refusal, got {other:?}"),
+        }
+    }
+
+    // 29: ranges widened into each other fold once; the earlier keeps them.
+    #[test]
+    fn f29_widened_overlap_folds_once() {
+        let mut specs = plain(60, 300);
+        specs[4] = Spec::new("m00005", 300).call("c1", "bash");
+        specs[10] = Spec::new("m00011", 300).result("c1");
+        let plan = fold(&specs, "m00005–m00009, m00010–m00014", 20);
+        assert_eq!(plan.coverage.len(), 2);
+        assert_eq!(plan.coverage[0].end_ref, "m00011");
+        assert_eq!(
+            ids(&plan),
+            vec![
+                "m00005", "m00006", "m00007", "m00008", "m00009", "m00010", "m00011", "m00012",
+                "m00013", "m00014"
+            ]
+        );
+        assert!(plan.adjustments.contains(&Adjustment::OverlapsEarlier {
+            range: "m00010–m00014".to_string(),
+            earlier: "m00005–m00011".to_string(),
+        }));
+    }
+
+    // 30: a coverage emptied by its trims is noted, and the rest still folds.
+    #[test]
+    fn f30_emptied_range_does_not_kill_the_batch() {
+        let mut specs = plain(60, 300);
+        specs[4] = Spec::new("m00005", 300).call("c1", "bash");
+        specs[50] = Spec::new("m00051", 300).result("c1");
+        let plan = fold(&specs, "m00019–m00024, m00001–m00005", 20);
+        assert_eq!(plan.coverage.len(), 1);
+        assert!(ids(&plan).len() >= 5);
+    }
+
+    /// A hand-built `range.rs` plan, for the defensive checks the real parser
+    /// cannot reach.
+    fn built_plan(
+        specs: &[Spec],
+        start: usize,
+        end: usize,
+        ids: &[&str],
+        summary: u32,
+    ) -> range::Decision {
+        let tokens = ids
+            .iter()
+            .map(|id| {
+                specs
+                    .iter()
+                    .find(|spec| spec.id == *id)
+                    .map_or(0, |spec| spec.tokens)
+            })
+            .sum();
+        range::Decision::Fold(range::Plan {
+            ranges: vec![range::ResolvedRange {
+                start_ref: specs[start].id.clone(),
+                end_ref: specs[end].id.clone(),
+                ids: ids.iter().map(|id| (*id).to_string()).collect(),
+                tokens,
+            }],
+            covered_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            covered_tokens: tokens,
+            summary_tokens: summary,
+            net_gain: i64::from(tokens) - i64::from(summary),
+            notes: Vec::new(),
+        })
+    }
+}

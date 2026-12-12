@@ -579,7 +579,6 @@ mod tests {
         for text in [
             "/new and more",
             "/go ",
-            "/autonomous on",
             "/zzz x",
             "/goa l",
         ] {

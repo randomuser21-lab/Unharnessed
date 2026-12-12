@@ -7,9 +7,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use uh_core::autonomous::{AgentAutonomousStatus, AutonomousStopReason};
-
-use super::super::meta::{self, UnharnessedOutcome};
+use super::super::meta::UnharnessedOutcome;
 use super::super::session::{self, AcpSession};
 use super::super::ConnectionState;
 use super::super::{internal_error, jsonrpc, producer, stop_reason_response, AcpStopReason};
@@ -41,17 +39,13 @@ pub(super) async fn cancelled_before_start(
         generation,
         config_refresh_pending,
         None,
-        None,
         tx,
     )
     .await;
 }
 
 /// Settle one finished turn: the correlated boundary envelope, the response,
-/// and the slot bookkeeping. The autonomous status rides the completion
-/// update while a run is enabled, and the stop reason maps the driver's
-/// stop outcome (`max_tokens` for token exhaustion, `max_turn_requests`
-/// for every other limit, `end_turn` otherwise).
+/// and the slot bookkeeping.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn settle_turn(
     state: &Arc<Mutex<ConnectionState>>,
@@ -62,10 +56,6 @@ pub(super) async fn settle_turn(
     generation: u64,
     config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     turn_failure: Option<String>,
-    autonomous_stop: Option<(
-        uh_core::autonomous::AutonomousStopReason,
-        Box<AgentAutonomousStatus>,
-    )>,
     tx: producer::FrameSink,
 ) {
     // The agent_end picker refresh is fire-and-forget. Wait for every
@@ -141,34 +131,9 @@ pub(super) async fn settle_turn(
         return;
     }
 
-    // The completion update carries the autonomous accounting while a run
-    // is enabled (the stop status when the driver stopped the run, the live
-    // snapshot otherwise).
-    let autonomous_status = if let Some((_, status)) = &autonomous_stop {
-        Some((**status).clone())
-    } else {
-        let status = session.autonomous_status().await;
-        status.enabled.then_some(status)
-    };
-    let autonomous_meta = autonomous_status.as_ref().map(meta::autonomous_meta);
-    // The remaining continuation slots the quiescence observation reports:
-    // the configured budget minus what the run consumed (zero when no
-    // autonomous run is active).
-    let remaining_continuations = autonomous_status.as_ref().map_or(0, |status| {
-        status
-            .limits
-            .max_continuations
-            .saturating_sub(status.continuations_used)
-    });
-    if session::publish_completion_envelope(
-        session,
-        turn_id,
-        outcome,
-        autonomous_meta.as_ref(),
-        remaining_continuations,
-    )
-    .await
-    .is_err()
+    if session::publish_completion_envelope(session, turn_id, outcome)
+        .await
+        .is_err()
     {
         session.producer().finish_prompt(turn_id).await;
         if let Some(id) = id {
@@ -185,20 +150,10 @@ pub(super) async fn settle_turn(
     }
 
     session.producer().finish_prompt(turn_id).await;
-    let stop_reason = match autonomous_stop.as_ref().map(|(reason, _)| reason) {
-        None => AcpStopReason::EndTurn,
-        Some(AutonomousStopReason::Limit(
-            uh_core::autonomous::AutonomousLimitReason::MaxTokens,
-        )) => AcpStopReason::MaxTokens,
-        Some(AutonomousStopReason::Limit(_)) => AcpStopReason::MaxTurnRequests,
-        Some(AutonomousStopReason::GatePassed | AutonomousStopReason::GateRetryExhausted) => {
-            AcpStopReason::EndTurn
-        }
-    };
     if let Some(id) = id {
         let response = match turn_failure {
             Some(failure) => internal_error(id, &format!("unharnessed turn failed: {failure}")),
-            None => jsonrpc::response(id, &stop_reason_response(stop_reason)),
+            None => jsonrpc::response(id, &stop_reason_response(AcpStopReason::EndTurn)),
         };
         let _ = tx.send_response(response).await;
     }

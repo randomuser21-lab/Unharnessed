@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::args::{Args, AutonomousConfig, Mode};
+use crate::args::{Args, Mode};
 
 /// The process-level execution mode, mirroring `AppMode` in main.ts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +51,6 @@ pub struct RuntimeConfig {
     pub thinking: Option<uh_types::ai::ModelThinkingLevel>,
     pub skills: Vec<PathBuf>,
     pub prompt_templates: Vec<PathBuf>,
-    pub autonomous: Option<AutonomousConfig>,
     /// `--background-wait-ms` (`None`: the 10-minute default).
     pub background_wait_ms: Option<u64>,
 }
@@ -172,7 +171,6 @@ pub fn runtime_config_from_args(
         thinking: parsed.thinking,
         skills,
         prompt_templates,
-        autonomous: AutonomousConfig::from_args(parsed),
         background_wait_ms: parsed.background_wait_ms,
     }
 }

@@ -92,19 +92,12 @@ async fn acp_test_bed(
     let (tx, frames) = producer::frame_channel();
     let session_id = "acp-test-session".to_string();
     let producer = UpdateProducer::new(session_id.clone(), tx.clone());
-    let autonomous = std::sync::Arc::new(Mutex::new(
-        uh_core::autonomous::create_autonomous_runtime_state(None, None),
-    ));
-    let driver: std::sync::Arc<dyn uh_core::autonomous::AutonomousDriver> =
-        std::sync::Arc::new(uh_core::autonomous::ShellAutonomousDriver::new(dir.path()));
     let session = std::sync::Arc::new(
         AcpSession::new(
             session_id.clone(),
             engine.clone(),
             std::sync::Arc::new(Mutex::new(None)),
             producer.clone(),
-            autonomous,
-            driver,
         )
         .await,
     );
@@ -138,7 +131,6 @@ async fn acp_test_bed(
         agent_dir: std::sync::Arc::new(agent_dir),
         provider_target: std::sync::Arc::new(std::sync::RwLock::new(None)),
         service_tier: std::sync::Arc::new(Mutex::new(uh_types::ai::ServiceTier::Default)),
-        autonomous_config: None,
         mcp: engine.mcp_manager.clone(),
         mcp_owner_id: std::sync::Arc::new("acp-test-owner".to_string()),
         mcp_server_names: std::sync::Arc::new(Mutex::new(Vec::new())),

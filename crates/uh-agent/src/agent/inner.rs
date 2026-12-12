@@ -135,9 +135,8 @@ pub(crate) struct AgentInner {
     pub(crate) should_stop_after_turn: Mutex<Option<ShouldStopAfterTurnFn>>,
     pub(crate) should_stop_before_turn: Option<ShouldStopBeforeTurnFn>,
     /// The natural-turn-end continuation hook (TS `agent.getContinuationMessages`):
-    /// settable after construction so embeddings that assemble the session
-    /// engine first (the autonomous continuation arms) can install it once
-    /// their own state exists. A plain mutex: cloned at run-config build, never
+    /// settable after construction so an embedding that assembles the
+    /// session engine first can install it once its own state exists. A plain mutex: cloned at run-config build, never
     /// held across an await.
     pub(crate) get_continuation_messages: Mutex<Option<GetContinuationMessagesFn>>,
     pub(crate) output_limit_message: Option<OutputLimitMessageFn>,

@@ -10,8 +10,6 @@ use agent_client_protocol::Responder;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use uh_core::autonomous::create_autonomous_runtime_state;
-
 use super::connection::{TEARDOWN_TIMEOUT, TURN_ABORT_TIMEOUT};
 use super::in_process_config::admit_session_config;
 use super::meta::UnharnessedSessionMeta;
@@ -511,22 +509,12 @@ async fn session_new(
     let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let producer =
         UpdateProducer::with_counters(session_id.clone(), tx.clone(), Arc::clone(&mode.counters));
-    // Autonomous state is session-scoped, like the TS session it backs.
-    let autonomous = Arc::new(tokio::sync::Mutex::new(create_autonomous_runtime_state(
-        mode.autonomous_config.as_ref(),
-        None,
-    )));
-    let driver: Arc<dyn uh_core::autonomous::AutonomousDriver> = Arc::new(
-        uh_core::autonomous::ShellAutonomousDriver::new(mode.actual_cwd.as_path()),
-    );
     let session = Arc::new(
         AcpSession::new(
             session_id.clone(),
             mode.engine.clone(),
             mode.model.clone(),
             producer.clone(),
-            autonomous,
-            driver,
         )
         .await,
     );

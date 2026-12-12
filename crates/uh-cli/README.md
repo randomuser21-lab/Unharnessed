@@ -23,12 +23,9 @@ The `unharnessed` binary and composition root.
   time. The kernel shuts down before the process exits: a persisted
   session flushes its snapshot, so `-c`/`-r` revive the Python namespace, and
   the background commands still running die with it.
-- **Autonomous mode** (`print_autonomous.rs`): the in-loop continuation hook
-  runs the autonomous run's natural continuations inside one agent run, with
-  the threshold-held continuation drained as a follow-up run.
 - **Session slash commands** (`print_session_command.rs`): prompts that are
-  `/compact` or `/autonomous` run through the uh-core session-command
-  executor instead of reaching the model.
+  `/compact` run through the uh-core session-command executor instead of
+  reaching the model.
 - **ACP** (`--mode acp`): wires uh-daemon's ACP transport to the same headless
   engine builder, and hands it the provider catalog reader.
 - **Provider credentials**: API keys for OpenAI-compatible endpoints, read

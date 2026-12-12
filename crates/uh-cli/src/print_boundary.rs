@@ -20,13 +20,6 @@
 //! admitted prompt. A pre-turn compaction never re-issues: the admitted
 //! prompt continues the loop on the compacted context.
 //!
-//! Every turn the print loop issues crosses the boundary pair, not just
-//! the CLI prompts: the autonomous continuation loop admits its follow-up
-//! turns through [`TurnBoundary::admit_continuation`] (TS: the session
-//! admits an owed continuation through its own turn loop, so the arms
-//! fire on continuation turns exactly like on prompt turns — #229's
-//! print flag was reconciled here).
-//!
 //! The settled boundary first re-issues a turn that failed with a
 //! retryable provider error ([`PrintRetry`], TS `_handleRetryableError`
 //! runs before `_checkCompaction` at `agent_end`); json mode streams its
@@ -149,7 +142,7 @@ impl TurnBoundary {
 
     /// The pre-turn check before an admitted prompt: the full TS
     /// `_runPreTurnCompaction` -> `_checkCompaction(lastAssistant,
-    /// skipAbortedCheck=false, queueAutonomousContinuation=false)`: the
+    /// skipAbortedCheck=false, queueContinuation=false)`: the
     /// same arm order as the settled boundary — the overflow recovery
     /// first (a stale overflow error from a previous run gets its
     /// compact-and-retry attempt here), and — only when Case 1 stayed
@@ -304,36 +297,6 @@ impl TurnBoundary {
         Ok(())
     }
 
-    /// Admit one autonomous continuation turn through the same boundary
-    /// pair the CLI prompts run (TS: the session admits an owed
-    /// continuation through `_createPreparedTurnAction("followUp", ...)`,
-    /// so it crosses `_prepareForCommit` -> `_runPreTurnCompaction` before
-    /// the prompt and the `agent_end` checks after it — the arms are part
-    /// of the session loop, not the CLI prompt loop). The `followUp`
-    /// streaming behavior and the queue-if-busy admission match the
-    /// autonomous driver seam the print loop calls.
-    pub(crate) async fn admit_continuation(
-        &mut self,
-        engine: &SessionEngine,
-        model: &Model,
-        api_key: Option<String>,
-        prompt: &str,
-    ) -> Result<(), String> {
-        self.run_pre_turn(engine, model, api_key.clone()).await?;
-        engine
-            .session
-            .prompt(
-                prompt,
-                uh_core::session_engine::PromptOptions {
-                    streaming_behavior: Some(uh_core::session_engine::StreamingBehavior::FollowUp),
-                    queue_if_busy: true,
-                },
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        engine.session.agent().wait_for_idle().await;
-        self.run_at_settled_turn(engine, model, api_key).await
-    }
 }
 
 // The test mass (the faux harness and the boundary battery) moved to the

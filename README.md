@@ -58,7 +58,7 @@ Several `ipython` tool calls emitted in the same assistant message are coalesced
   - [`bash()`: async by default](#bash-async-by-default)
   - [Variables instead of context](#variables-instead-of-context)
   - [Functions instead of tools](#functions-instead-of-tools)
-- [Three ways to run](#three-ways-to-run): Turn, Goal, Autonomous
+- [Two ways to run](#two-ways-to-run): Turn, Goal
 - [Wake-ups](#wake-ups): the session starts its own turns
 - [Compaction](#compaction): the context is summarised, the kernel is not
 - [Sessions](#sessions): JSONL, resume, kernel snapshots
@@ -176,15 +176,14 @@ This is the difference with *code mode*: there, the model's script can only call
 
 ---
 
-## Three ways to run
+## Two ways to run
 
-Unharnessed has three ways to drive the model. They differ on one question: **who decides that the work is done?**
+Unharnessed has two ways to drive the model. They differ on one question: **who decides that the work is done?**
 
 | Mode | Who decides it's done | Start it with | Use it for |
 |---|---|---|---|
 | **Turn** | the model, once | a message | questions, focused changes, back and forth |
 | **Goal** | the model, *after auditing its work* | `/goal <objective>` or `--goal` | long tasks that take many turns |
-| **Autonomous** | your gates (`cargo test`, `npm run lint`, ...) | `/autonomous on` or `--autonomous` | unattended runs with a hard definition of done |
 
 ### Turn
 
@@ -231,30 +230,6 @@ await ledger.list()
 ```
 
 Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled_out`, `exact_string`, `open_question`, `artifact`) and verbatim `text`. Ids are never reused; at most 24 entries of 300 characters each. The ledger is written from the kernel like `todo`, survives compaction, `--resume` and a rewind to the current branch, and an explicit `/compact <instructions>` still takes precedence over its compaction guidance.
-
-### Autonomous
-
-Autonomous mode replaces the model's judgement with **yours**: after each turn, the harness runs your gate commands, and the run ends only when they all pass or a limit is hit. A failing gate's output (up to 6,000 characters) is sent back as the next continuation.
-
-```bash
-unharnessed -p --autonomous \
-  --autonomous-gate "cargo test" \
-  --autonomous-gate "cargo clippy -- -D warnings" \
-  "Make the parser accept trailing commas"
-```
-
-| Limit | Flag | Default |
-|---|---|---|
-| Follow-up continuations | `--autonomous-max-continuations` | 3 |
-| Assistant turns | `--autonomous-max-turns` | 12 |
-| Tokens | `--autonomous-max-tokens` | 80,000 |
-| Wall clock | `--autonomous-timeout-ms` | 30 min |
-| Retries per failed gate | `--autonomous-gate-retries` | 3 |
-| Timeout per gate | `--autonomous-gate-timeout-ms` | 5 min |
-
-The harness snapshots the git worktree before each gate run: a gate that failed is not re-run over an unchanged workspace, so a model that changes nothing can't burn retries.
-
----
 
 ## Wake-ups
 
@@ -441,7 +416,7 @@ unharnessed prompt                                # the assembled system prompt
 | [`crates/uh-log`](crates/uh-log) | the process-wide JSONL diagnostic sink (`<agentDir>/logs/harness.jsonl`) and the `tracing` subscriber behind it |
 | [`crates/uh-ai`](crates/uh-ai) | the OpenAI-compatible `openai-completions` client and a faux provider for tests, usage accounting, overflow detection |
 | [`crates/uh-agent`](crates/uh-agent) | the turn loop: provider stream, tool dispatch, aborts. Tool-agnostic |
-| [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, goals, autonomous mode, retry/failover, wakes, sessions, skills, MCP, system prompt |
+| [`crates/uh-core`](crates/uh-core) | the session engine: kernel, compaction, goals, retry/failover, wakes, sessions, skills, MCP, system prompt |
 | [`crates/uh-daemon`](crates/uh-daemon) | the ACP transport and the session leases (no daemon, despite the name) |
 | [`crates/uh-tui`](crates/uh-tui) | the terminal UI: `unharnessed` in a terminal, an ACP client over its own agent process |
 | [`crates/uh-cli`](crates/uh-cli) | the `unharnessed` binary: flags, `-p` runtime, provider sign-ins |

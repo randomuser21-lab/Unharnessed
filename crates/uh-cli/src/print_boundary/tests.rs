@@ -186,6 +186,5 @@ fn capture_sink() -> (EventSink, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
 
 // The boundary batteries are split by concern into the child modules; the
 // shared faux harness (the engine builder and the row readers) stays here.
-mod autonomous;
 mod overflow;
 mod threshold;

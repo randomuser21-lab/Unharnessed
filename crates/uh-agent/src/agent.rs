@@ -268,7 +268,7 @@ impl Agent {
 
     /// Install or replace the natural-turn-end continuation hook (TS
     /// `_installAgentContinuationHook`'s seam: the embedding that owns the
-    /// autonomous continuation policy wires it after the agent exists).
+    /// continuation policy wires it after the agent exists).
     /// `None` uninstalls the hook; the loop's natural stop returns.
     ///
     /// # Panics

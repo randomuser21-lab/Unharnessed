@@ -22,9 +22,8 @@ its name so the ACP code stays where it was.
   and `session/update` notifications interleave in publication order, with
   namespaced `_meta` (`unharnessed`). The transport hosts the
   automatic compaction arms at its turn boundaries (`acp/compaction_arms.rs`:
-  overflow compact-and-retry, threshold) and the
-  goal/autonomous continuation loop (`acp/goal_continuation.rs`). A failed turn
-  goes through the provider retry/failover chain first. When a background
+  overflow compact-and-retry, threshold). A failed turn goes through the
+  provider retry/failover chain first. When a background
   `bash()` finishes, a goal backoff or its wait on a command ends, or a quota resets while no prompt
   runs, the agent starts the turn itself (`acp/prompt.rs`, `start_wake_turn`):
   it streams like a prompt turn but answers no request, and a client prompt
