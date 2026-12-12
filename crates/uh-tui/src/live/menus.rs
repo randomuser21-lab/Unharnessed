@@ -136,7 +136,6 @@ impl Session {
             Spot::Keep => {
                 self.desk.keep();
             }
-            Spot::Queue => self.desk.ui.toggle_queue(),
             Spot::Resume => self.desk.ui.queue.paused = false,
             Spot::Waiting(id) | Spot::Hold(id) => self.hold(id),
             Spot::Rush(id) => self.rush(id),
@@ -164,8 +163,8 @@ impl Session {
                 }
             }
             Spot::Port(port) => (self.start.open)(&format!("http://localhost:{port}/")),
-            // The desk opens and closes the panel itself.
-            Spot::Panel => self.desk.toggle_panel(),
+            // The desk's click runs these itself, before it asks here.
+            Spot::Queue | Spot::Panel => {}
         }
         true
     }
