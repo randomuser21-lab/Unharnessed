@@ -113,6 +113,10 @@ def _allows_plaintext_http(host: str) -> bool:
 def _require_secure_url(url: str) -> None:
     """Reject endpoints that would put a bearer on the wire in cleartext."""
     parsed = urlsplit(url)
+    # Userinfo is never a credential source here (the bearer comes from the
+    # environment) and the URL can reach logs: name the rule, never the URL.
+    if parsed.username or parsed.password:
+        raise ValueError("MCP endpoint must not embed credentials")
     scheme = parsed.scheme.lower()
     if scheme == "https":
         return
