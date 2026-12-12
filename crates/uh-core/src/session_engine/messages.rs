@@ -1,7 +1,9 @@
 //! LLM-facing message conversion. Port of convertToLlm and the message
 //! presentation constants in core/messages.ts.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use uh_types::ai::{TextContent, UserContent, UserContentBlock, UserMessage};
 use uh_types::session::AgentMessage;
 
@@ -777,13 +779,17 @@ pub fn boundary_needs_rows(
 /// The refs come from ONE rebuild ([`crate::session::SessionContext::rows`]),
 /// which is also the space the `compress` tool resolves against: nothing is
 /// renumbered per request, so a ref names the same row before and after a
-/// restart. A row and its wire message are paired by INPUT index (a loop
-/// message that converts to nothing consumes its own row and shifts nothing),
-/// and the pairing is verified on the row's role — and on the `toolCallId` for
-/// a tool result, the case where a wrong ref would make `decompress` return
-/// another entry. On a mismatch the row is left UNTAGGED and the refusal is
-/// logged: a ref that is missing is honest, a ref that names the wrong row is
-/// silent corruption.
+/// restart.
+///
+/// The loop list is NOT a parallel array of the served rows: it is a
+/// SUPERSET. A header message the session never wrote, and — after an in-run
+/// fold — the covered messages the loop still carries, sit in it with no
+/// served row; conversely a served row can exist without a loop message
+/// (the drop rules). Pairing by input index therefore tags the wrong row as
+/// soon as the two lists differ by one, and the role check alone does not
+/// catch it (user against user). The pairing is a subsequence merge on the
+/// message identity (role, `toolCallId`, content digest), which is the only
+/// thing both lists actually share.
 #[must_use]
 pub fn loop_convert_to_llm_ai_with_context(
     messages: Vec<uh_agent::types::AgentMessage>,
@@ -791,8 +797,12 @@ pub fn loop_convert_to_llm_ai_with_context(
     tag_acp: bool,
 ) -> Vec<uh_types::ai::Message> {
     let mut out = Vec::new();
+    let mut served = context.map(ServedRows::new);
+    let mut cursor = 0usize;
     for (index, message) in messages.into_iter().enumerate() {
-        let reference = context.and_then(|context| served_reference(context, index, &message));
+        let reference = served
+            .as_mut()
+            .and_then(|served| served.take(&message, &mut cursor, index));
         let mut produced: Vec<uh_types::ai::Message> = Vec::new();
         match message {
             uh_agent::types::AgentMessage::Standard(message) => {
@@ -857,61 +867,315 @@ pub fn loop_convert_to_llm_ai_with_context(
     out
 }
 
-/// The served row at `index` and its stable ref, when the pairing checks out.
-fn served_reference(
-    context: &crate::session::SessionContext,
-    index: usize,
-    message: &uh_agent::types::AgentMessage,
-) -> Option<(String, u64)> {
-    let row = context.rows.get(index)?;
-    let reference = row.reference.clone()?;
-    let session_message = context.messages.get(row.message_index)?;
-    if !row_agrees_with(session_message, message) {
+/// The identity of one conversation row, shared by the served row's session
+/// message and the loop message built from it. The digest covers the
+/// model-visible content (text, thinking, tool-call name and arguments, image
+/// bytes) and nothing ephemeral — no timestamp, no id, no position. Two
+/// messages with the same key are the same row; the ORDER of equal keys is
+/// what tells two identical consecutive messages apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MessageKey {
+    role: WireRole,
+    tool_call_id: Option<String>,
+    digest: u64,
+}
+
+/// The served rows indexed by message identity. The loop list is a superset of
+/// these rows, in order, so a message consumes the earliest served row with its
+/// own identity that the cursor has not passed; anything else consumes nothing.
+struct ServedRows<'a> {
+    context: &'a crate::session::SessionContext,
+    by_key: HashMap<MessageKey, VecDeque<usize>>,
+}
+
+impl<'a> ServedRows<'a> {
+    fn new(context: &'a crate::session::SessionContext) -> Self {
+        let mut by_key: HashMap<MessageKey, VecDeque<usize>> = HashMap::new();
+        for (position, row) in context.rows.iter().enumerate() {
+            let Some(message) = context.messages.get(row.message_index) else {
+                continue;
+            };
+            by_key
+                .entry(session_message_key(message))
+                .or_default()
+                .push_back(position);
+        }
+        Self { context, by_key }
+    }
+
+    /// The row this loop message IS, with its stable ref and size figure, when
+    /// the served rows still carry it; `None` when they do not (a header
+    /// message, or a message an active block has folded away). A matched row
+    /// with no ref (the compaction rendering, the inline fold line) is consumed
+    /// and yields no tag: consuming it is what keeps the following messages on
+    /// their own rows.
+    fn take(
+        &mut self,
+        message: &uh_agent::types::AgentMessage,
+        cursor: &mut usize,
+        index: usize,
+    ) -> Option<(String, u64)> {
+        let key = loop_message_key(message)?;
+        let queue = self.by_key.get_mut(&key)?;
+        while let Some(position) = queue.pop_front() {
+            if position < *cursor {
+                continue;
+            }
+            *cursor = position + 1;
+            let row = self.context.rows.get(position)?;
+            let reference = row.reference.clone()?;
+            // The tag's size figure: the same chars/4 estimate compaction uses.
+            let tokens = self
+                .context
+                .messages
+                .get(row.message_index)
+                .map_or(0, crate::session_engine::compaction::estimate_tokens);
+            return Some((reference, tokens));
+        }
+        self.warn_disagreement(*cursor, index, &key);
+        None
+    }
+
+    /// A message that found no row still dates the row at the cursor when the
+    /// two are DIFFERENT messages of the same role (or two tool results of
+    /// different calls): the case where the old index pairing named a ref that
+    /// pointed at another entry. A header message that merely sits ahead of an
+    /// unrelated row is not a disagreement and stays quiet.
+    fn warn_disagreement(&self, cursor: usize, index: usize, key: &MessageKey) {
+        let Some(row) = self.context.rows.get(cursor) else {
+            return;
+        };
+        let Some(session_message) = self.context.messages.get(row.message_index) else {
+            return;
+        };
+        let row_key = session_message_key(session_message);
+        if row_key.role == key.role && row_key.tool_call_id == key.tool_call_id {
+            return;
+        }
         tracing::warn!(
             event = "acp_ref_row_mismatch",
-            reference = %reference,
+            reference = %row.reference.as_deref().unwrap_or("<no ref>"),
             entry_id = %row.entry_id,
             index,
             "served row and model message disagree: leaving this message untagged \
              rather than naming the wrong row"
         );
-        return None;
     }
-    // The tag's size figure: the same chars/4 estimate compaction uses.
-    let tokens = crate::session_engine::compaction::estimate_tokens(session_message);
-    Some((reference, tokens))
 }
 
-/// Whether a served row and the loop message built from it are the same row:
-/// same role, and the same `toolCallId` when both are tool results. An
-/// unmodeled loop row (a custom agent message) cannot be checked and is given
-/// the benefit of the doubt — its ref is still the row's own persisted one.
-fn row_agrees_with(session: &AgentMessage, message: &uh_agent::types::AgentMessage) -> bool {
-    let uh_agent::types::AgentMessage::Standard(message) = message else {
-        return true;
-    };
-    let (wire_role, wire_tool_call_id) = match message {
-        uh_agent::types::Message::User(_) => (WireRole::User, None),
-        uh_agent::types::Message::Assistant(_) => (WireRole::Assistant, None),
-        uh_agent::types::Message::ToolResult(result) => {
-            (WireRole::ToolResult, Some(result.tool_call_id.as_str()))
+/// The identity of a served session message.
+fn session_message_key(message: &AgentMessage) -> MessageKey {
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    let (role, tool_call_id) = match message {
+        AgentMessage::User(user) => {
+            hash_session_user_content(&user.content, &mut digest);
+            (WireRole::User, None)
         }
-    };
-    let (row_role, row_tool_call_id) = match session {
-        AgentMessage::User(_)
-        | AgentMessage::Custom(_)
-        | AgentMessage::BashExecution(_)
-        | AgentMessage::CompactionSummary(_) => (WireRole::User, None),
-        AgentMessage::Assistant(_) => (WireRole::Assistant, None),
+        AgentMessage::Assistant(assistant) => {
+            hash_session_assistant_content(&assistant.content, &mut digest);
+            (WireRole::Assistant, None)
+        }
         AgentMessage::ToolResult(result) => {
-            (WireRole::ToolResult, Some(result.tool_call_id.as_str()))
+            hash_session_user_blocks(&result.content, &mut digest);
+            (WireRole::ToolResult, Some(result.tool_call_id.clone()))
+        }
+        AgentMessage::BashExecution(bash) => {
+            bash.command.hash(&mut digest);
+            bash.output.hash(&mut digest);
+            (WireRole::User, None)
+        }
+        AgentMessage::Custom(custom) => {
+            custom.custom_type.hash(&mut digest);
+            hash_session_user_content(&custom.content, &mut digest);
+            (WireRole::User, None)
+        }
+        AgentMessage::CompactionSummary(summary) => {
+            summary.summary.hash(&mut digest);
+            (WireRole::User, None)
         }
     };
-    row_role == wire_role && row_tool_call_id == wire_tool_call_id
+    MessageKey {
+        role,
+        tool_call_id,
+        digest: digest.finish(),
+    }
+}
+
+/// The identity of a loop message, in the same vocabulary as
+/// [`session_message_key`]: a custom loop row crosses to the session shape it
+/// was persisted as before it is fingerprinted.
+fn loop_message_key(message: &uh_agent::types::AgentMessage) -> Option<MessageKey> {
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    let (role, tool_call_id) = match message {
+        uh_agent::types::AgentMessage::Standard(standard) => match standard {
+            uh_agent::types::Message::User(user) => {
+                hash_loop_user_content(&user.content, &mut digest);
+                (WireRole::User, None)
+            }
+            uh_agent::types::Message::Assistant(assistant) => {
+                hash_loop_assistant_content(&assistant.content, &mut digest);
+                (WireRole::Assistant, None)
+            }
+            uh_agent::types::Message::ToolResult(result) => {
+                hash_loop_tool_result_content(&result.content, &mut digest);
+                (WireRole::ToolResult, Some(result.tool_call_id.clone()))
+            }
+        },
+        uh_agent::types::AgentMessage::Custom(custom) => {
+            return Some(session_message_key(&custom_message_to_session(custom)?));
+        }
+    };
+    Some(MessageKey {
+        role,
+        tool_call_id,
+        digest: digest.finish(),
+    })
+}
+
+/// Hash a JSON-valued field (tool-call arguments, an unmodeled block) through
+/// its wire text, so both sides of the uh-core/uh-agent boundary agree.
+fn hash_json<T: serde::Serialize>(value: &T, digest: &mut DefaultHasher) {
+    match serde_json::to_string(value) {
+        Ok(text) => text.hash(digest),
+        Err(_) => "unserializable".hash(digest),
+    }
+}
+
+fn hash_session_user_content(content: &UserContent, digest: &mut DefaultHasher) {
+    match content {
+        UserContent::Text(text) => {
+            "text".hash(digest);
+            text.hash(digest);
+        }
+        UserContent::Blocks(blocks) => hash_session_user_blocks(blocks, digest),
+    }
+}
+
+fn hash_session_user_blocks(blocks: &[UserContentBlock], digest: &mut DefaultHasher) {
+    for block in blocks {
+        match block {
+            UserContentBlock::Text(text) => {
+                "text".hash(digest);
+                text.text.hash(digest);
+            }
+            UserContentBlock::Image(image) => {
+                "image".hash(digest);
+                image.mime_type.hash(digest);
+                image.data.hash(digest);
+            }
+            UserContentBlock::Raw(value) => {
+                "raw".hash(digest);
+                hash_json(value, digest);
+            }
+        }
+    }
+}
+
+fn hash_session_assistant_content(
+    blocks: &[uh_types::ai::AssistantContentBlock],
+    digest: &mut DefaultHasher,
+) {
+    for block in blocks {
+        match block {
+            uh_types::ai::AssistantContentBlock::Text(text) => {
+                "text".hash(digest);
+                text.text.hash(digest);
+            }
+            uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
+                "thinking".hash(digest);
+                thinking.thinking.hash(digest);
+            }
+            uh_types::ai::AssistantContentBlock::ToolCall(call) => {
+                "call".hash(digest);
+                call.id.hash(digest);
+                call.name.hash(digest);
+                hash_json(&call.arguments, digest);
+            }
+            uh_types::ai::AssistantContentBlock::Raw(value) => {
+                "raw".hash(digest);
+                hash_json(value, digest);
+            }
+        }
+    }
+}
+
+fn hash_loop_user_content(content: &uh_agent::types::UserContent, digest: &mut DefaultHasher) {
+    match content {
+        uh_agent::types::UserContent::Text(text) => {
+            "text".hash(digest);
+            text.hash(digest);
+        }
+        uh_agent::types::UserContent::Parts(parts) => {
+            for part in parts {
+                match part {
+                    uh_agent::types::UserPart::Text(text) => {
+                        "text".hash(digest);
+                        text.text.hash(digest);
+                    }
+                    uh_agent::types::UserPart::Image(image) => {
+                        "image".hash(digest);
+                        image.mime_type.hash(digest);
+                        image.data.hash(digest);
+                    }
+                    uh_agent::types::UserPart::Raw(value) => {
+                        "raw".hash(digest);
+                        hash_json(value, digest);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hash_loop_assistant_content(
+    blocks: &[uh_agent::types::AssistantContent],
+    digest: &mut DefaultHasher,
+) {
+    for block in blocks {
+        match block {
+            uh_agent::types::AssistantContent::Text(text) => {
+                "text".hash(digest);
+                text.text.hash(digest);
+            }
+            uh_agent::types::AssistantContent::Thinking(thinking) => {
+                "thinking".hash(digest);
+                thinking.thinking.hash(digest);
+            }
+            uh_agent::types::AssistantContent::ToolCall(call) => {
+                "call".hash(digest);
+                call.id.hash(digest);
+                call.name.hash(digest);
+                hash_json(&call.arguments, digest);
+            }
+        }
+    }
+}
+
+fn hash_loop_tool_result_content(
+    blocks: &[uh_agent::types::ToolResultContent],
+    digest: &mut DefaultHasher,
+) {
+    for block in blocks {
+        match block {
+            uh_agent::types::ToolResultContent::Text(text) => {
+                "text".hash(digest);
+                text.text.hash(digest);
+            }
+            uh_agent::types::ToolResultContent::Image(image) => {
+                "image".hash(digest);
+                image.mime_type.hash(digest);
+                image.data.hash(digest);
+            }
+            uh_agent::types::ToolResultContent::Raw(value) => {
+                "raw".hash(digest);
+                hash_json(value, digest);
+            }
+        }
+    }
 }
 
 /// The three roles an addressable message plays on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WireRole {
     User,
     Assistant,
@@ -1625,5 +1889,277 @@ state
         let text = wire_text(&converted[0]);
         assert!(!text.contains("m00042"), "a wrong ref was named: {text}");
         assert!(!text.contains("<acp"), "an unverified row was tagged: {text}");
+    }
+
+    // -- Subsequence pairing (v0-refalign) ---------------------------------
+    //
+    // Failure list written BEFORE the code:
+    // M1 4 header messages at the head => the rows keep their own refs;
+    // M2 header messages interleaved => no shift;
+    // M3 a loop message that converts to nothing => no shift;
+    // M4 two identical consecutive messages => two distinct refs, in order;
+    // M5 a tool result whose toolCallId differs => untagged, and the next
+    //    correct one still gets its ref;
+    // M6 a served row with no loop message => skipped, no shift;
+    // M7 a loop message with no served row (header / stale pre-fold) =>
+    //    ignored, consumes nothing, the next real message is tagged right;
+    // M8 same role, different content => the row is NOT consumed;
+    // M9 the same state annotated twice is byte-identical.
+
+    fn session_user(text: &str) -> AgentMessage {
+        AgentMessage::User(uh_types::ai::UserMessage {
+            content: UserContent::Text(text.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn session_assistant(text: &str) -> AgentMessage {
+        AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+            content: vec![uh_types::ai::AssistantContentBlock::Text(TextContent {
+                text: text.to_string(),
+                text_signature: None,
+                rest: serde_json::Map::default(),
+            })],
+            ..serde_json::from_value(serde_json::json!({
+                "role": "assistant",
+                "content": [],
+                "api": "openai-completions",
+                "provider": "openai",
+                "model": "test",
+                "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+                "stopReason": "stop",
+                "timestamp": 0
+            }))
+            .expect("assistant")
+        })
+    }
+
+    fn session_tool_result(tool_call_id: &str, text: &str) -> AgentMessage {
+        AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+            tool_call_id: tool_call_id.to_string(),
+            tool_name: "ipython".to_string(),
+            content: vec![text_block(text.to_string())],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn session_custom(custom_type: &str, text: &str) -> AgentMessage {
+        AgentMessage::Custom(uh_types::session::CustomMessage {
+            custom_type: custom_type.to_string(),
+            content: UserContent::Text(text.to_string()),
+            display: false,
+            details: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn loop_custom(custom_type: &str, text: &str) -> uh_agent::types::AgentMessage {
+        serde_json::from_value(serde_json::json!({
+            "role": "custom",
+            "customType": custom_type,
+            "content": text,
+            "display": false,
+            "timestamp": 0
+        }))
+        .expect("loop custom message")
+    }
+
+    fn loop_assistant(text: &str) -> uh_agent::types::AgentMessage {
+        serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": [ { "type": "text", "text": text } ],
+            "api": "openai-completions",
+            "provider": "openai",
+            "model": "test",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+            "stopReason": "stop",
+            "timestamp": 0
+        }))
+        .expect("loop assistant message")
+    }
+
+    /// A context whose served rows are exactly `messages` (paired 1:1), the
+    /// shape the rebuild produces when nothing is folded: tests that need the
+    /// two lists to differ build their own.
+    fn context_for(messages: &[uh_agent::types::AgentMessage]) -> crate::session::SessionContext {
+        let session_messages: Vec<AgentMessage> = messages
+            .iter()
+            .filter_map(|message| match message {
+                uh_agent::types::AgentMessage::Custom(custom) => {
+                    custom_message_to_session(custom)
+                }
+                uh_agent::types::AgentMessage::Standard(standard) => {
+                    serde_json::from_value(serde_json::to_value(standard).ok()?).ok()
+                }
+            })
+            .collect();
+        let rows = session_messages
+            .iter()
+            .enumerate()
+            .map(|(index, _)| served_row(Some(&format!("m{:05}", index + 1)), "row", index))
+            .collect();
+        context(session_messages, rows)
+    }
+
+    /// M1/M2: headers the session never wrote do not shift anything, wherever
+    /// they sit.
+    #[test]
+    fn header_messages_do_not_shift_the_refs() {
+        let context = context(
+            vec![session_user("one"), session_assistant("two")],
+            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+        );
+        // M1: four headers ahead of the first real message.
+        let mut loop_messages = vec![loop_custom("agent_nudge", "notice"); 4];
+        loop_messages.push(loop_user("one"));
+        loop_messages.push(loop_assistant("two"));
+        let converted = loop_convert_to_llm_ai_with_context(loop_messages, Some(&context), true);
+        // The four headers still render as four user turns, all untagged.
+        assert_eq!(converted.len(), 6);
+        assert!(!wire_text(&converted[3]).contains("m0000"), "{}", wire_text(&converted[3]));
+        assert!(wire_text(&converted[4]).contains(">m00001</acp>"));
+        assert!(wire_text(&converted[5]).contains(">m00002</acp>"));
+
+        // M2: the same headers interleaved.
+        let loop_messages = vec![
+            loop_user("one"),
+            loop_custom("ipython_state", "restored"),
+            loop_assistant("two"),
+        ];
+        let converted = loop_convert_to_llm_ai_with_context(loop_messages, Some(&context), true);
+        assert!(wire_text(&converted[0]).contains(">m00001</acp>"));
+        assert!(!wire_text(&converted[1]).contains("m0000"));
+        assert!(wire_text(&converted[2]).contains(">m00002</acp>"));
+    }
+
+    /// M3: a bookkeeping row present in BOTH lists converts to nothing and
+    /// consumes its own row — the message after it keeps its own ref.
+    #[test]
+    fn a_message_that_converts_to_nothing_does_not_shift_the_next_one() {
+        let context = context(
+            vec![
+                session_user("one"),
+                session_custom(SESSION_SLASH_COMMAND_CUSTOM_TYPE, "/status"),
+                session_user("two"),
+            ],
+            vec![
+                served_row(Some("m00001"), "r1", 0),
+                served_row(Some("m00002"), "r2", 1),
+                served_row(Some("m00003"), "r3", 2),
+            ],
+        );
+        let loop_messages = vec![
+            loop_user("one"),
+            loop_custom(SESSION_SLASH_COMMAND_CUSTOM_TYPE, "/status"),
+            loop_user("two"),
+        ];
+        let converted = loop_convert_to_llm_ai_with_context(loop_messages, Some(&context), true);
+        assert_eq!(converted.len(), 2, "the bookkeeping row renders nothing");
+        assert!(wire_text(&converted[0]).contains(">m00001</acp>"));
+        assert!(wire_text(&converted[1]).contains(">m00003</acp>"));
+    }
+
+    /// M4: identical consecutive messages take the rows in order.
+    #[test]
+    fn identical_messages_take_distinct_refs_in_order() {
+        let context = context(
+            vec![session_user("same"), session_user("same")],
+            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+        );
+        let converted = loop_convert_to_llm_ai_with_context(
+            vec![loop_user("same"), loop_user("same")],
+            Some(&context),
+            true,
+        );
+        assert!(wire_text(&converted[0]).contains(">m00001</acp>"));
+        assert!(wire_text(&converted[1]).contains(">m00002</acp>"));
+    }
+
+    /// M5: a tool result the rows do not describe is untagged, and it does not
+    /// steal the following result's row.
+    #[test]
+    fn a_mismatched_tool_call_id_does_not_steal_the_next_row() {
+        let context = context(
+            vec![
+                session_tool_result("call-A", "first body"),
+                session_tool_result("call-B", "second body"),
+            ],
+            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+        );
+        let converted = loop_convert_to_llm_ai_with_context(
+            vec![
+                loop_tool_result("call-C", "first body"),
+                loop_tool_result("call-B", "second body"),
+            ],
+            Some(&context),
+            true,
+        );
+        assert!(!wire_text(&converted[0]).contains("m00001"), "{}", wire_text(&converted[0]));
+        assert!(wire_text(&converted[1]).contains(">m00002</acp>"), "{}", wire_text(&converted[1]));
+    }
+
+    /// M6: a served row with no loop message is skipped, not matched by the
+    /// message that follows it.
+    #[test]
+    fn a_row_without_a_loop_message_is_skipped() {
+        let context = context(
+            vec![session_user("hidden"), session_user("shown")],
+            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+        );
+        let converted =
+            loop_convert_to_llm_ai_with_context(vec![loop_user("shown")], Some(&context), true);
+        assert!(wire_text(&converted[0]).contains(">m00002</acp>"), "{}", wire_text(&converted[0]));
+    }
+
+    /// M7/M8: the reported corruption. After an in-run fold the loop still
+    /// carries the covered messages; a message with no row consumes nothing,
+    /// and a same-role message of different content never inherits a ref.
+    #[test]
+    fn a_stale_or_unknown_message_never_inherits_a_ref() {
+        let context = context(
+            vec![session_user("kept")],
+            vec![served_row(Some("m00008"), "r8", 0)],
+        );
+        let converted = loop_convert_to_llm_ai_with_context(
+            vec![loop_user("folded away"), loop_user("kept")],
+            Some(&context),
+            true,
+        );
+        assert!(
+            !wire_text(&converted[0]).contains("m00008"),
+            "a folded-away message was named by a retained row's ref: {}",
+            wire_text(&converted[0])
+        );
+        assert!(wire_text(&converted[1]).contains(">m00008</acp>"));
+    }
+
+    /// M9: the same state annotates byte-identically on a second pass.
+    #[test]
+    fn the_pairing_is_deterministic() {
+        let messages = || {
+            vec![
+                loop_custom("agent_nudge", "notice"),
+                loop_user("one"),
+                loop_user("two"),
+                loop_assistant("three"),
+            ]
+        };
+        let context = context_for(&messages()[1..]);
+        let first = loop_convert_to_llm_ai_with_context(messages(), Some(&context), true);
+        let second = loop_convert_to_llm_ai_with_context(messages(), Some(&context), true);
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+        assert_eq!(first.len(), 4);
+        assert!(!wire_text(&first[0]).contains("m0000"), "{}", wire_text(&first[0]));
+        for message in &first[1..] {
+            assert!(wire_text(message).contains("<acp"), "{}", wire_text(message));
+        }
     }
 }
