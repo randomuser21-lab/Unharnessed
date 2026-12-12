@@ -487,6 +487,10 @@ async fn session_new(
     // `session/close` released: this connection keeps the same backing
     // session and must not admit a second writer over a live foreign hold.
     if let Err(error) = mode.reacquire_session_lease().await {
+        // The MCP servers were admitted before the lease: every failing
+        // exit past admission must release them, or a refused session
+        // leaves its servers configured on the connection.
+        mcp::release_session_servers(mode).await;
         let _ = tx.send_response(internal_error(id, &error)).await;
         return Err(());
     }
@@ -614,6 +618,11 @@ async fn handle_session_close(
         entry.session.abort_auto_compaction();
         entry.session.agent().abort();
         entry.session.agent().clear_all_queues();
+        // Release the session's MCP servers before the first await that can
+        // stall: the timeout path never reaches the rest of this block, so a
+        // release in the tail would leak the servers of a close that timed
+        // out. The aborted agent can start no new MCP call past here.
+        mcp::release_session_servers(&mode).await;
         entry.session.agent().wait_for_idle().await;
         // The cancelled prompt resolves before the close response: the
         // turn task is awaited first and its frames already sit in the
@@ -633,7 +642,6 @@ async fn handle_session_close(
         // Keep the backing session fenced until a replacement ACP session
         // is admitted.
         entry.session.close_producer().await;
-        mcp::release_session_servers(&mode).await;
         // Flush the namespace snapshot and release the kernel, revivable:
         // a replacement session on this connection boots a fresh kernel
         // that revives it, and so does a later process resuming it.

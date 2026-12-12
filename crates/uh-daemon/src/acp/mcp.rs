@@ -168,8 +168,10 @@ fn pair_list(object: &serde_json::Map<String, Value>, key: &str) -> Option<Vec<(
 
 /// Validate an http(s) URL without embedded credentials (TS `new URL`
 /// parsing plus the protocol/username/password checks), using the WHATWG
-/// parser of the `url` crate.
-fn validate_http_url(server: &str, raw: &str) -> Result<(), String> {
+/// parser of the `url` crate. Returns the parser's serialization (TS
+/// `new URL(url).toString()`), the stored form: lowercase scheme/host, no
+/// default port, resolved dot segments, encoded space.
+fn validate_http_url(server: &str, raw: &str) -> Result<String, String> {
     // `Url::parse` fails on a missing or malformed scheme exactly where the
     // hand-rolled split used to return `None`.
     let invalid = || format!("MCP server {server} has an invalid HTTP URL");
@@ -182,7 +184,7 @@ fn validate_http_url(server: &str, raw: &str) -> Result<(), String> {
             "MCP server {server} must use an HTTP(S) URL without embedded credentials"
         ));
     }
-    Ok(())
+    Ok(parsed.to_string())
 }
 
 /// The pieces of a URL the admission checks need, as the settings-file
@@ -276,26 +278,17 @@ pub fn resolve_acp_mcp_servers(
                 });
             }
             WireServer::Http { name, url, headers } => {
-                validate_http_url(&name, &url)?;
+                let url = validate_http_url(&name, &url)?;
                 let headers = entries(&name, "header", &headers)?;
                 resolved.push(AcpMcpServerConfig::Http {
                     name,
-                    url: normalize_url(&url),
+                    url,
                     headers: headers.into_iter().collect(),
                 });
             }
         }
     }
     Ok(resolved)
-}
-
-/// TS `new URL(url).toString()` lowercases the scheme; admission echoes
-/// nothing back on the wire, so the port mirrors just that normalization.
-fn normalize_url(url: &str) -> String {
-    match url.split_once(':') {
-        Some((scheme, rest)) if !scheme.is_empty() => format!("{}:{}", scheme.to_lowercase(), rest),
-        _ => url.to_string(),
-    }
 }
 
 /// The tool names an ACP MCP server adds (TS `acpMcpToolNames`):
@@ -566,6 +559,25 @@ mod tests {
         let err = resolve_acp_mcp_servers(&[http("h", "not a url", &json!([]))], Path::new("/tmp"))
             .unwrap_err();
         assert_eq!(err, "MCP server h has an invalid HTTP URL");
+    }
+
+    #[test]
+    fn http_urls_are_stored_in_whatwg_form() {
+        // The CLI stores `new URL(url).toString()`; admission must agree,
+        // not just lowercase the scheme.
+        let only = |raw: &str| {
+            resolve_acp_mcp_servers(&[http("u", raw, &json!([]))], Path::new("/tmp"))
+                .unwrap()
+                .remove(0)
+        };
+        let AcpMcpServerConfig::Http { url, .. } = only("HTTP://Example.COM:80/a/../MCP") else {
+            panic!("expected http config");
+        };
+        assert_eq!(url, "http://example.com/MCP");
+        let AcpMcpServerConfig::Http { url, .. } = only("http://localhost:8080") else {
+            panic!("expected http config");
+        };
+        assert_eq!(url, "http://localhost:8080/");
     }
 
     #[test]
