@@ -29,6 +29,14 @@ pub(crate) use helpers::rebuilt_loop_messages_typed;
 use helpers::{compaction_summary_timestamp, early_growth_due, threshold_due};
 use nudge::ForcingPolicy;
 
+/// How many completed model turns the IN-RUN compaction boundary skips between
+/// two evaluations. The boundary rebuilds the served context (the fold masking
+/// and the token estimate), so running it on every turn of a 300-tool-call run
+/// would pay that walk 300 times; running it only at host boundaries (the old
+/// shape) never runs it at all inside such a run, which is the case the nudge
+/// is written for.
+const IN_RUN_BOUNDARY_TURNS: u64 = 2;
+
 /// One turn-boundary decision over the session's served context, shared by the
 /// two seams that can ask (the host turn boundary in [`AgentSession::auto_compaction_due`]
 /// and the in-loop continuation seam the forced turn rides): ONE read of the
@@ -77,13 +85,11 @@ async fn boundary_decision(
         },
     );
     if let Some(band) = outcome.nudge {
-        // The tokens and the window, never a percentage: the model is asked to
-        // fold, not told how full it is.
-        let breakdown = format!(
-            "Context breakdown: ~{} tokens in the request context, window {}",
-            view.estimate_tokens, window
-        );
-        let text = nudge::render_nudge(band.voice(), &breakdown, view.ranges, "");
+        // The window alone, never the anchored estimate: with BOTH numbers in
+        // the text the model computes the consumed ratio at every crossing,
+        // which "never reveal the percentage" forbids.
+        let breakdown = format!("Context window: {window} tokens");
+        let text = nudge::render_nudge(band.voice(), &breakdown, view.ranges, &view.block_map);
         if let Some(runtime) = runtime {
             // One event per crossing (the crossing state above is what makes
             // this fire once), and the window the model may fold in opens
@@ -396,22 +402,23 @@ impl AgentSession {
 
     /// `/compact` in agent-driven mode: the base summarizer does not run;
     /// instead the engine admits the same `context_compaction_request` turn the
-    /// escalation uses (one row, one journey), and awaits it. The escalation
-    /// state is marked first, so a following automatic escalation does not
-    /// issue a second turn for the same band. Returns `true` when the folding
-    /// turn ran.
+    /// escalation uses (one row, one journey), and awaits it. Returns what
+    /// actually happened, so the command's receipt can say it.
     ///
     /// # Errors
     ///
     /// Returns the prompt-admission error when the forced turn cannot start.
-    pub async fn start_forced_compaction_turn(&self) -> anyhow::Result<bool> {
+    pub async fn start_forced_compaction_turn(
+        &self,
+    ) -> anyhow::Result<super::compact_session::nudge::ForcedTurnStart> {
+        use super::compact_session::nudge::ForcedTurnStart;
         if !self.agent_driven() {
-            return Ok(false);
+            return Ok(ForcedTurnStart::NotAgentDriven);
         }
         // An in-flight run already owns the turn (the escalation rides its own
-        // seam): nothing to start here.
+        // seam): nothing to start here, and nothing to consume either.
         if self.agent.is_streaming().await {
-            return Ok(false);
+            return Ok(ForcedTurnStart::RunInFlight);
         }
         let settings = self.compaction_settings();
         let window = self
@@ -420,34 +427,28 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |model| model.context_window);
-        // Mark the escalation as issued so the automatic seam does not repeat
-        // it inside this band.
-        let band = {
+        let (band, folds) = {
             let view = {
                 let session = self.session.lock().await;
                 helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
             };
-            let band = nudge::band_for(view.estimate_tokens, window);
             let mut state = self.nudge.lock().await;
-            if let Some(band) = band {
-                state.last_band = Some(band);
-                state.forced = Some(nudge::ForcedTurn {
-                    band,
-                    folds: view.folds,
-                    honored: false,
-                });
-            }
-            band
+            // The queued nudge belongs to the context the user just overrode:
+            // serving it after the folding turn would name ranges the command
+            // already handed to the model as a request.
+            state.pending = None;
+            (nudge::band_for(view.estimate_tokens, window), view.folds)
         };
         let row = crate::session_engine::messages::create_context_compaction_request_message();
         let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) else {
-            return Ok(false);
+            anyhow::bail!("the folding request row could not be built");
         };
         if let Some(runtime) = self.acp.as_deref() {
             // `/compact` admits the same turn the escalation does, and the
             // event says which one this is: a user command, not an escalation.
             // It opens the window like a nudge does — the user asked for
-            // exactly that fold.
+            // exactly that fold, and the folding turn's own `compress` calls
+            // need the credit while it runs.
             runtime.notifications().push(AcpNotification::CompactionRequest {
                 band,
                 escalation: false,
@@ -459,7 +460,20 @@ impl AgentSession {
         // awaited (like `/compact`'s summarizer always was): the command ends
         // when the model has folded, so nothing races the host's settle.
         self.agent.prompt(message).await?;
-        Ok(true)
+        // Consumed only NOW: had the prompt been refused, the band would have
+        // been spent without a single turn going out, and the automatic
+        // escalation could never fire for it again.
+        let mut state = self.nudge.lock().await;
+        if let Some(band) = band {
+            state.last_band = Some(band);
+            state.forced = Some(nudge::ForcedTurn {
+                band,
+                folds,
+                honored: false,
+            });
+        }
+        drop(state);
+        Ok(ForcedTurnStart::Ran)
     }
 
     /// Install the loop's after-turn stop (TS `_shouldStopAfterTurn`): a
@@ -476,6 +490,14 @@ impl AgentSession {
         // The compress window's clock: this hook runs exactly once per
         // completed model turn, so it is where a turn of the credit is spent.
         let window = self.acp.as_ref().map(|runtime| Arc::clone(runtime.window_credit()));
+        // The in-run boundary's own handles (see the hook body): the same
+        // session state the host boundary reads, plus the turn clock that
+        // throttles it.
+        let in_run = self.acp.clone();
+        let in_run_nudge = Arc::clone(&self.nudge);
+        let in_run_session = Arc::clone(&self.session);
+        let in_run_forcing = Arc::clone(&self.forcing);
+        let in_run_turns = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let hook: uh_agent::agent_loop::ShouldStopAfterTurnFn = Arc::new(move |context| {
             let (agent, settings, live_model, stopped, steering) = (
                 agent.clone(),
@@ -485,6 +507,11 @@ impl AgentSession {
                 steering.clone(),
             );
             let window = window.clone();
+            let in_run = in_run.clone();
+            let in_run_nudge = Arc::clone(&in_run_nudge);
+            let in_run_session = Arc::clone(&in_run_session);
+            let in_run_forcing = Arc::clone(&in_run_forcing);
+            let in_run_turns = Arc::clone(&in_run_turns);
             Box::pin(async move {
                 if let Some(window) = window.as_deref() {
                     window.tick();
@@ -505,10 +532,37 @@ impl AgentSession {
                 let (Some(model), Some(agent)) = (model, agent.upgrade()) else {
                     return Ok(false);
                 };
-                let thinking_level = agent.thinking_level().await;
                 let settings = *settings
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The IN-RUN nudge boundary. A single prompt can carry hundreds
+                // of tool turns with no host boundary between them (the ACP
+                // case), and the nudge is written for exactly that run: it rides
+                // the next request's tail through the same seam a host boundary
+                // arms. Throttled, because the decision rebuilds the served
+                // context.
+                if let Some(runtime) = in_run.as_deref() {
+                    let policy = *in_run_forcing
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let turn = in_run_turns.fetch_add(1, Ordering::Relaxed) + 1;
+                    if policy.agent_driven
+                        && settings.enabled
+                        && model.context_window > 0
+                        && turn.is_multiple_of(IN_RUN_BOUNDARY_TURNS)
+                    {
+                        let _ = boundary_decision(
+                            &in_run_nudge,
+                            &in_run_session,
+                            model.context_window,
+                            policy,
+                            &settings,
+                            Some(runtime),
+                        )
+                        .await;
+                    }
+                }
+                let thinking_level = agent.thinking_level().await;
                 let due =
                     threshold_due(&context.context.messages, &model, thinking_level, &settings);
                 stopped.store(due, Ordering::SeqCst);
@@ -821,6 +875,11 @@ impl AgentSession {
         self.agent
             .set_messages(rebuilt_loop_messages(rebuilt))
             .await;
+        // The nudge queued for the next request describes the context the user
+        // just rewound AWAY from: its refs may no longer be served, and its
+        // ranges may name rows that are gone. Drop it with the band it belonged
+        // to; the next crossing re-arms it from the rebuilt context.
+        self.nudge.lock().await.pending = None;
         Ok(())
     }
 }
@@ -830,3 +889,6 @@ mod typed_conversion_tests;
 
 #[cfg(test)]
 mod early_growth_tests;
+
+#[cfg(test)]
+mod nudge_view_tests;

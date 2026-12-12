@@ -137,6 +137,19 @@ impl Default for ForcingPolicy {
     }
 }
 
+/// What `/compact`'s forced folding turn actually did. The command's receipt
+/// reads this instead of announcing a fold it never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcedTurnStart {
+    /// The folding turn was admitted and ran to its end.
+    Ran,
+    /// Agent-driven compaction is off: `/compact` takes the base summarizer.
+    NotAgentDriven,
+    /// A run already owns the turn, so nothing was started and nothing was
+    /// consumed: the automatic escalation can still fire for this band.
+    RunInFlight,
+}
+
 /// One forced turn the engine issued: the band it was issued in, the active
 /// fold count at issue (the honor baseline), and whether it was honored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,11 +294,21 @@ pub fn decide_boundary(
 ///
 /// The base engine owns two arms: the early-growth arm (the 45 % band, grown by
 /// [`crate::session_engine::compaction::compact_growth_floor`]) and the
-/// threshold backstop (the 0.95 band or the combined input+output ceiling).
-/// With agent-driven compaction ON the model owns the decision: the 45 % and
-/// 75 % work is the nudge's, never a compaction's, so only the 95 % backstop
-/// survives — together with the overflow recovery, which is a different arm
-/// entirely. With it OFF nothing changes.
+/// threshold backstop (the effective threshold: the 0.95 ratio ceiling OR the
+/// combined input+output ceiling, whichever comes first). With agent-driven
+/// compaction ON the model owns the decision: the 45 % and 75 % work is the
+/// nudge's, never a compaction's, so only the effective threshold survives —
+/// together with the overflow recovery, which is a different arm entirely.
+/// With it OFF nothing changes.
+///
+/// The threshold is NOT re-keyed on a nudge band. It already carries the
+/// combined input+output ceiling
+/// ([`crate::session_engine::compaction::compaction_threshold`]), which on a
+/// big window sits BELOW the 95 % raw-window band: a 262 144/32 768 model
+/// triggers at 81,5 % of its window. Gating it on `band == Critical` (95 % of
+/// the RAW window) left a 35 276-token hole in which no compaction ran at all,
+/// while the threshold stop kept re-issuing the turn and the request output
+/// budget was clamped to nothing.
 #[must_use]
 pub fn automatic_arm_due(
     agent_driven: bool,
@@ -341,11 +364,14 @@ fn format_k(n: u64) -> String {
 
 /// Render the model-visible nudge text for `voice`.
 ///
-/// `breakdown` is the `Context breakdown: ...` line (the anchored estimate
-/// against the raw window, plus the growth since the last nudge);
+/// `breakdown` is the `Context window: ...` line: the RAW window only, never
+/// the anchored estimate (with the two numbers in one text the model computes
+/// the consumed ratio at every crossing, which the design forbids);
 /// `compressible_ranges` are the `(startRef, endRef, msgs, tokens)` spans the
 /// served context exposes (oldest first, refs are the rows' PERSISTED
-/// `mNNNNN`); `block_map` is the active-block line (may be empty).
+/// `mNNNNN`); `block_map` is the active-block line
+/// ([`super::super::compaction_arms::active_block_map`]), empty when nothing is
+/// folded.
 ///
 /// The text never states a percentage: the model is asked to fold, not told
 /// how full it is.

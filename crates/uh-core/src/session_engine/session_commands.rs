@@ -49,6 +49,7 @@ use uh_types::session::CustomMessage;
 
 use super::compact_session::acp::{acp_decompress, acp_status, AcpRuntime};
 use super::compact_session::nudge;
+use super::compact_session::nudge::ForcedTurnStart;
 use super::compact_session::CompactOutcome;
 use super::compaction::estimate_tokens;
 use super::engine::SessionEngine;
@@ -209,21 +210,56 @@ pub async fn execute_session_command(
     sync_live_context(engine).await;
     // `/compact` in agent-driven mode: the folding turn is a real turn
     // (`context_compaction_request`), admitted only now that the command's rows
-    // and the live context agree.
+    // and the live context agree. Its receipt is written AFTER the attempt and
+    // says what actually happened: the command used to promise "asking the
+    // model to fold" before it knew whether the turn could start at all, and
+    // even when the prompt failed.
     if execution.force_turn {
-        match engine.session.start_forced_compaction_turn().await {
-            Ok(true) => {}
-            Ok(false) => tracing::info!(
-                event = "dynamic_compact_deferred",
-                "the folding turn could not start (no agent-driven runtime, or a run \
-                 already owns the turn); the next request carries the escalation seam"
+        let receipt = match engine.session.start_forced_compaction_turn().await {
+            Ok(ForcedTurnStart::Ran) => slash_command_result(
+                command,
+                "Dynamic compaction: the folding turn ran (agent-driven mode); the base \
+                 summarizer did not run."
+                    .to_string(),
+                true,
+                "info",
+                None,
+                true,
             ),
+            Ok(ForcedTurnStart::NotAgentDriven | ForcedTurnStart::RunInFlight) => {
+                // No turn started, so no fold happened and nothing was spent:
+                // the band stays available for the automatic escalation.
+                tracing::info!(
+                    event = "dynamic_compact_deferred",
+                    "the folding turn could not start; nothing was folded and the \
+                     escalation is not consumed"
+                );
+                slash_command_result(
+                    command,
+                    "Dynamic compaction: the folding turn did NOT start (a run already \
+                     owns the turn). Nothing was folded and nothing was consumed; the \
+                     automatic escalation still applies to this band."
+                        .to_string(),
+                    false,
+                    "info",
+                    None,
+                    true,
+                )
+            }
             Err(error) => {
                 let message = format!("Dynamic compaction turn failed to start: {error:#}");
                 tracing::warn!(event = "dynamic_compact_failed", error = %error);
-                execution.error = Some(message);
+                execution.error = Some(message.clone());
+                slash_command_result(command, message, false, "error", None, true)
             }
+        };
+        // The row is durable like every other command row, and it lands AFTER
+        // the folding turn's own rows: a receipt that claims a fold comes after
+        // the turn it describes, never before.
+        if let Err(error) = persist_rows(engine, std::iter::once(&receipt)).await {
+            execution.error = Some(error);
         }
+        execution.messages.push(receipt);
     }
     execution
 }
@@ -261,16 +297,8 @@ async fn execute_compact(
     execution: &mut SessionCommandExecution,
 ) -> Result<(), String> {
     if engine.session.agent_driven() {
-        execution.messages.push(slash_command_result(
-            command,
-            "Dynamic compaction: asking the model to fold consumed ranges now \
-             (agent-driven mode); the base summarizer did not run."
-                .to_string(),
-            true,
-            "info",
-            None,
-            true,
-        ));
+        // No receipt here: it is written after the forced turn, once the engine
+        // knows whether that turn started (see `execute_session_command`).
         execution.force_turn = true;
         return Ok(());
     }
