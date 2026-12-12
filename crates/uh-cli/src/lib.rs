@@ -34,6 +34,7 @@ pub(crate) mod list_models;
 pub(crate) mod mcp_command;
 pub(crate) mod mode;
 pub(crate) mod public_command;
+pub(crate) mod runtime;
 pub(crate) mod timed;
 use std::path::PathBuf;
 
@@ -373,19 +374,15 @@ impl AgentLaunchArgs {
 /// the bootstrap error text and exit 1 (the installer surfaces them and the
 /// retry happens on first Python use).
 fn run_runtime_bootstrap() -> Result<i32, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    match runtime.block_on(uh_core::kernel::ensure_kernel_python(
-        uh_core::kernel::EnsureKernelPythonOptions::default(),
-    )) {
-        Ok(python) => {
-            crate::stdout_line(&format!("kernel python: {}", python.display()));
-            Ok(0)
-        }
-        Err(error) => Err(format!("{error:#}")),
-    }
+    let python = crate::runtime::block_on(async {
+        uh_core::kernel::ensure_kernel_python(
+            uh_core::kernel::EnsureKernelPythonOptions::default(),
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))
+    })?;
+    crate::stdout_line(&format!("kernel python: {}", python.display()));
+    Ok(0)
 }
 
 /// Format an io error the way Node.js prints it for the same syscall, so the

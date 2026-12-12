@@ -8,11 +8,7 @@ use crate::mode::RunOptions;
 /// dir, refresh available models, and print the models table. The TS
 /// product exits 0 after listing (including the no-models message).
 pub fn run(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    rt.block_on(list(options))
+    crate::runtime::block_on(list(options))
 }
 
 async fn list(options: &RunOptions) -> Result<i32, String> {
