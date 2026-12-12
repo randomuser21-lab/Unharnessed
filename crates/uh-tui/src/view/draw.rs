@@ -890,7 +890,10 @@ fn item_lines(
             // not kept: the copy of the page would never be looked up.
             markdown::kept(pages, &text, width, Ink::text(), !streaming)
         }
-        Kind::Tool { .. } => tool(item, Fold::Item(index, at), running, ui, width, now),
+        // A cell is drawn by `run_lines`, which `pieces` gathers every one of
+        // into a run: none reaches here. Spelled out rather than wildcarded, so
+        // a kind added later still has to be drawn.
+        Kind::Tool { .. } => unreachable!("a cell is drawn by run_lines"),
         Kind::Notice { tone, text } => {
             let ink = match tone {
                 Tone::Info => Ink::muted(),
