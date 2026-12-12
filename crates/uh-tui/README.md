@@ -55,7 +55,7 @@ over an agent process of its own.
   shows its messages without the links the agent kept under them.
 - **The commands** (`slash.rs`): in a live session a `/` first in the
   message opens, over the message box, what the agent lists
-  (`available_commands_update`): `/compact` and `/goal`, the prompt
+  (`available_commands_update`): `/compact`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
   screen's own (`/new`, `/history`, `/model`, `/effort`, `/quit`). A row each: the name, what it takes, what it does. What is
@@ -251,8 +251,7 @@ does not go on working in the background: its
 turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
-conversations bring it back. The `/` menu leaves out the agent's
-`/goal` (it runs typed), and shows a dozen
+conversations bring it back. The `/` menu shows a dozen
 rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the
