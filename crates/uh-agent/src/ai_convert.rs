@@ -164,6 +164,12 @@ impl From<ai::StopReason> for StopReason {
             ai::StopReason::ToolUse => Self::ToolUse,
             ai::StopReason::Error => Self::Error,
             ai::StopReason::Aborted => Self::Aborted,
+            // Un-modeled provider reason (uh-types keeps it lenient so a
+            // foreign session row never fails): the turn still ended, so map
+            // to the neutral completed form rather than inventing a failure
+            // - the raw string rides in the assistant row's
+            // `stop_reason_raw` when the producer set it.
+            ai::StopReason::Unknown => Self::Stop,
         }
     }
 }
@@ -331,6 +337,17 @@ impl From<ai::AssistantContentBlock> for AssistantContent {
             ai::AssistantContentBlock::Text(text) => Self::Text(text.into()),
             ai::AssistantContentBlock::Thinking(thinking) => Self::Thinking(thinking.into()),
             ai::AssistantContentBlock::ToolCall(call) => Self::ToolCall(call.into()),
+            // Un-modeled block (uh-types keeps it lenient so a foreign
+            // session row never fails): the runtime surface only models
+            // text/thinking/tool-call, so degrade to a text block carrying
+            // the block's verbatim JSON - lossy in shape, lossless in
+            // payload; the original block survives in the session store
+            // (uh-types is the storage surface, this the runtime surface).
+            ai::AssistantContentBlock::Raw(value) => Self::Text(crate::types::TextContent {
+                text: value.to_string(),
+                text_signature: None,
+                rest: JsonMap::new(),
+            }),
         }
     }
 }
@@ -646,6 +663,19 @@ impl From<ai::Message> for Message {
             ai::Message::User(user) => Self::User(user.into()),
             ai::Message::Assistant(assistant) => Self::Assistant(assistant.into()),
             ai::Message::ToolResult(result) => Self::ToolResult(result.into()),
+            // Un-modeled role row (uh-types keeps it lenient so a foreign
+            // session file never fails): the runtime Message surface only
+            // models user/assistant/tool-result, so carry the row verbatim
+            // as user text - visible in the transcript, payload lossless;
+            // the original row survives in the session store.
+            ai::Message::Raw(value) => Self::User(crate::types::UserMessage {
+                content: crate::types::UserContent::Text(value.to_string()),
+                timestamp: value
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+                rest: JsonMap::new(),
+            }),
         }
     }
 }
