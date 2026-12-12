@@ -319,6 +319,23 @@ class _RequireSecureUrlTest(unittest.TestCase):
     def test_https_is_always_allowed(self):
         mcp_base._require_secure_url("https://api.example.com/mcp")
 
+    def test_embedded_credentials_are_rejected_without_echoing_the_url(self):
+        for url in (
+            "https://user:s3cret-pw@host/mcp",
+            "https://user@host/mcp",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as ctx:
+                    mcp_base._require_secure_url(url)
+                message = str(ctx.exception)
+                self.assertNotIn("s3cret-pw", message)
+                self.assertNotIn(url, message)
+                self.assertIn("must not embed credentials", message)
+
+    def test_credential_free_urls_still_follow_the_scheme_rule(self):
+        mcp_base._require_secure_url("https://host/mcp")
+        mcp_base._require_secure_url("http://127.0.0.1")
+
 
 if __name__ == "__main__":
     unittest.main()
