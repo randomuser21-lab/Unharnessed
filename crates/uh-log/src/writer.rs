@@ -14,6 +14,10 @@ use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES, MAX_KEEP};
 /// between our `open()` and our lock.
 const LOCK_ATTEMPTS: u32 = 4;
 
+/// Appends skipped before an `open()` that failed is retried: a read-only or
+/// missing log directory must not cost `create_dir_all` + `open` per event.
+const OPEN_BACKOFF: u32 = 64;
+
 /// Appends skipped before a rotation that failed is retried: a rotation that
 /// cannot rename (a directory in the way, a read-only archive) used to pay the
 /// whole chain per line.
@@ -28,6 +32,8 @@ struct Sink {
     /// The live file, `None` until the first append, after a write failure and
     /// after every rotation.
     live: Option<File>,
+    /// Appends left before a failed `open()` is attempted again.
+    open_backoff: u32,
     /// Appends left before a failed rotation is attempted again.
     rotate_backoff: u32,
 }
@@ -61,6 +67,7 @@ impl Writer {
             path,
             state: Mutex::new(Sink {
                 live: None,
+                open_backoff: 0,
                 rotate_backoff: 0,
             }),
             max_bytes,
@@ -84,10 +91,18 @@ impl Writer {
     /// One append under the process mutex and the advisory file lock. `false`
     /// when the line was dropped.
     fn append_locked(&self, sink: &mut Sink, line: &str) -> bool {
+        if sink.live.is_none() && sink.open_backoff > 0 {
+            // The last `open()` failed: skip the retry for a while instead of
+            // paying a `create_dir_all` plus an `open` on every event.
+            sink.open_backoff -= 1;
+            return false;
+        }
         for _ in 0..LOCK_ATTEMPTS {
             if !self.open(sink) {
+                sink.open_backoff = OPEN_BACKOFF;
                 return false;
             }
+            sink.open_backoff = 0;
             // The TUI and the ACP child it spawns are the same binary with the
             // same agent directory, so two processes append here: the lock
             // keeps their writes and their rotations apart.
