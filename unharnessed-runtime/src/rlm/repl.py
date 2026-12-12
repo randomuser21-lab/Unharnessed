@@ -1403,15 +1403,54 @@ def _snapshot_state(
         # committed snapshot: park SIGINT until the end; it is consumed, see below.
         previous = signal.signal(signal.SIGINT, lambda signum, frame: parked.append(signum))
         handler_installed = True
+        # Commit payload+manifest as a pair: the old payload is hard-linked aside
+        # before the new one is published, and put back when the manifest rename
+        # fails, so the disk never holds a new payload with the old manifest. A
+        # crash (SIGKILL) between the two renames can still leave a mismatch plus a
+        # stray .bak; a failed rename is rolled back.
+        payload_backup: str | None = None
+        pair_committed = False
+        payload_published = False
+        commit_error: str | None = None
+        commit_stage = "write"
+        if os.path.exists(path):
+            try:
+                fd, candidate = tempfile.mkstemp(
+                    dir=os.path.dirname(path) or ".", prefix=os.path.basename(path) + ".", suffix=".bak"
+                )
+                os.close(fd)
+                os.remove(candidate)
+                os.link(path, candidate)
+                payload_backup = candidate
+            except OSError:
+                # No hard links on this filesystem: keep the old window rather than fail the snapshot.
+                payload_backup = None
         try:
             os.replace(tmp, path)
-        except OSError as err:
-            return {"error": f"write failed: {err}"}
-        try:
+            payload_published = True
+            commit_stage = "manifest write"
             os.replace(manifest_tmp, manifest_path)
+            pair_committed = True
         except OSError as err:
             # Fail before the prune deletions so a bad manifest path never destroys state.
-            return {"error": f"manifest write failed: {err}"}
+            commit_error = f"{commit_stage} failed: {err}"
+        finally:
+            if payload_backup is not None:
+                if pair_committed or not payload_published:
+                    # Committed, or the payload rename failed leaving the old file in
+                    # place: the backup is a redundant hard link, drop it.
+                    try:
+                        os.remove(payload_backup)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        os.replace(payload_backup, path)
+                    except OSError as err:
+                        detail = f"payload rollback failed: {err}"
+                        commit_error = f"{commit_error}; {detail}" if commit_error else detail
+        if commit_error is not None:
+            return {"error": commit_error}
         for name in pruned:
             ns.pop(name, None)
         result = {"saved": saved, "skipped": skipped, "pruned": pruned, "bytes": total}
@@ -1572,12 +1611,13 @@ def _revive_with_live_globals(
 def _clear_user_namespace(ns: dict[str, Any]) -> None:
     """Drop every user-defined top-level name, keeping the injected surface.
 
-    A restore replaces the namespace wholesale (the Rust manager's
-    ``restores_namespace`` contract): names a prior session left behind but
-    the snapshot never saved must not survive into this one (#12 phantom
-    namespace variables). The filter mirrors the snapshot's own skip rule so
-    the injected surface (``_ALWAYS_SKIP``) and ``_``-prefixed names
-    (``__builtins__``, dunders, bootstrap stand-ins) are preserved.
+    Used by a replacing restore (``replace=true``, the Rust manager's rewind/fork
+    contract): names a prior session left behind but the snapshot never saved
+    must not survive, so the namespace matches the target exactly (#12 phantom
+    namespace variables). A merging restore (``replace=false``) keeps them.
+    The filter mirrors the snapshot's own skip rule so the injected surface
+    (``_ALWAYS_SKIP``) and ``_``-prefixed names (``__builtins__``, dunders,
+    bootstrap stand-ins) are preserved.
     """
     stale = [
         name
@@ -1660,6 +1700,7 @@ def _restore_loaded(
     cloudpickle: Any | None = None,
     replace: bool = False,
 ) -> dict[str, Any]:
+    legacy = False
     try:
         with open(path, "rb") as fh:
             if fh.read(len(_SNAPSHOT_MAGIC)) == _SNAPSHOT_MAGIC:
@@ -1674,6 +1715,16 @@ def _restore_loaded(
                 )
             else:
                 # Legacy: one dill-pickled dict; old snapshot files must keep restoring.
+                # The per-variable cap cannot apply here: the whole namespace is a
+                # single pickle stream, so a variable's size is only known after the
+                # dict has been decoded. The aggregate cap is still enforced on the
+                # file size before any decode, so a huge or sparse legacy file cannot
+                # OOM the kernel.
+                legacy = True
+                cap = max_bytes if max_bytes is not None else DEFAULT_SNAPSHOT_MAX_BYTES
+                size = os.fstat(fh.fileno()).st_size
+                if size > cap:
+                    raise ValueError(f"legacy snapshot is {size} bytes, over the {cap}-byte aggregate cap")
                 fh.seek(0)
                 payload = dill.load(fh)
     except Exception as err:  # noqa: BLE001 - a corrupt snapshot yields an empty restore
@@ -1693,7 +1744,13 @@ def _restore_loaded(
         # and the backfill merge order depend on it (popitem() reverses it).
         blob = payload.pop(name)
         try:
-            if name in _RESTORE_SKIP:
+            # Same filter as the snapshot writer: the injected surface and _-prefixed
+            # names are never restored, so a crafted or legacy payload cannot mask
+            # open/bash/rlm/mcp or __builtins__. Legacy files also skip the
+            # IPython-injected names.
+            if isinstance(name, str) and (name.startswith("_") or name in _ALWAYS_SKIP):
+                continue
+            if legacy and name in _RESTORE_SKIP:
                 continue
             saved_globals.clear()
             try:
@@ -1740,11 +1797,19 @@ def _restore_loaded(
     result = {"restored": sorted(prepared), "failed": failed + revive_failed}
     # Park SIGINT across the whole apply so it is all-or-nothing; the parked interrupt is consumed by the commit (as in snapshot).
     previous = signal.signal(signal.SIGINT, lambda signum, frame: None)
+    # The mapping half of the apply is reversible: keep the pre-apply bindings and
+    # reinstall them on any BaseException (MemoryError, a namespace hook raising).
+    # The revived objects themselves were already mutated in place by the revive
+    # walk (closure cells, containers): that part cannot be rolled back, so the
+    # mapping is atomic but the objects it points at are not.
+    before = dict(ns)
     try:
-        # Wholesale replace: drop user vars the snapshot does not carry so a
-        # new session starts clean (#12) AND a rewind/fork (replace=true) matches
-        # the target exactly; then apply the revived snapshot.
-        _clear_user_namespace(ns)
+        # replace=true (rewind/fork): drop user vars the snapshot does not carry so
+        # the namespace matches the target exactly (#12). replace=false (startup,
+        # repair): merge, restored names overwrite while names created since the
+        # snapshot survive.
+        if replace:
+            _clear_user_namespace(ns)
         for name, value in prepared.items():
             ns[name] = value
         for name, value in backfill:
@@ -1754,6 +1819,12 @@ def _restore_loaded(
         # Publish while still parked: a later KeyboardInterrupt into this task finds the committed result (see _handle_state).
         if committed is not None:
             committed.append(result)
+    except BaseException:
+        # dict.clear/update bypass an overridden __setitem__/__delitem__: the rollback
+        # itself must not fail the way the apply just did.
+        dict.clear(ns)
+        dict.update(ns, before)
+        raise
     finally:
         signal.signal(signal.SIGINT, previous)
     return result
