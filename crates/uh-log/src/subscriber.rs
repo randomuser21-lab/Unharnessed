@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -50,6 +51,15 @@ impl HarnessSubscriber {
     pub(crate) fn path(&self) -> PathBuf {
         self.writer.path.clone()
     }
+
+    /// The open spans. A panic under the lock (a caller's `Debug` that
+    /// panicked while its fields were being recorded) poisons the mutex; the
+    /// map is still consistent — only the entry being filled is partial — so
+    /// the poison is recovered instead of turning every later span operation
+    /// into a panic of its own.
+    fn spans(&self) -> MutexGuard<'_, HashMap<u64, SpanData>> {
+        self.spans.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Subscriber for HarnessSubscriber {
@@ -65,9 +75,8 @@ impl Subscriber for HarnessSubscriber {
         // Mint a unique id and remember the span so `try_close` can emit its
         // latency: the `#[tracing::instrument]` sites are otherwise lost.
         let id = self.next_span_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut fields = Map::new();
-        span.record(&mut Visitor(&mut fields));
-        self.spans.lock().unwrap().insert(
+        let fields = visit(|visitor| span.record(visitor));
+        self.spans().insert(
             id,
             SpanData {
                 name: span.metadata().name().to_string(),
@@ -79,12 +88,15 @@ impl Subscriber for HarnessSubscriber {
     }
 
     fn record(&self, span: &Id, values: &Record<'_>) {
-        // Parameter values arrive here after `new_span`; fold them in.
-        let mut spans = self.spans.lock().unwrap();
-        let Some(data) = spans.get_mut(&span.into_u64()) else {
-            return;
-        };
-        values.record(&mut Visitor(&mut data.fields));
+        // Parameter values arrive here after `new_span`; fold them in. The
+        // caller's `Debug` impls run before the lock is taken: they are
+        // arbitrary code (slow, re-entrant, panicking) and the sink is shared
+        // by the whole process.
+        let recorded = visit(|visitor| values.record(visitor));
+        let mut spans = self.spans();
+        if let Some(data) = spans.get_mut(&span.into_u64()) {
+            data.fields.extend(recorded);
+        }
     }
 
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
@@ -96,7 +108,7 @@ impl Subscriber for HarnessSubscriber {
     fn try_close(&self, id: Id) -> bool {
         // The span's last reference is gone: emit one `span_end` line with
         // its duration, then report the span as closed.
-        let Some(data) = self.spans.lock().unwrap().remove(&id.into_u64()) else {
+        let Some(data) = self.spans().remove(&id.into_u64()) else {
             return false;
         };
         let mut entry = Map::new();
@@ -124,8 +136,7 @@ impl Subscriber for HarnessSubscriber {
         if !self.filter.enabled(metadata) {
             return;
         }
-        let mut fields = Map::new();
-        event.record(&mut Visitor(&mut fields));
+        let fields = visit(|visitor| event.record(visitor));
         let mut entry = Map::new();
         entry.insert("ts".to_string(), Value::String(timestamp()));
         entry.insert(
@@ -169,6 +180,20 @@ fn is_reserved(key: &str) -> bool {
         key,
         "ts" | "level" | "target" | "msg" | "pid" | "file" | "line"
     )
+}
+
+/// Record one set of fields under a panic guard. Every value goes through the
+/// caller's `Debug` impl, so a debug that panics must not take the emitting
+/// thread (or the rest of the record) down with it: the fields visited before
+/// the panic are kept and the rest are dropped. The mutex is not held here, so
+/// no poison reaches the sink from this path.
+///
+/// The panic message itself still reaches stderr through the default hook; the
+/// sink cannot suppress another thread's hook without a global, racy swap.
+fn visit(record: impl FnOnce(&mut Visitor<'_>)) -> Map<String, Value> {
+    let mut fields = Map::new();
+    let _ = catch_unwind(AssertUnwindSafe(|| record(&mut Visitor(&mut fields))));
+    fields
 }
 
 fn render(value: &Value) -> String {
