@@ -2517,6 +2517,28 @@ class RestoreApplyShieldTest(unittest.TestCase):
             result = _restore_state(ns, self._write_snapshot(tmp, {"reader": source["reader"]}))
         self.assertEqual((result["restored"], ns["SECRET"]), (["reader"], 42))
 
+    def test_apply_failure_restores_the_previous_mapping(self):
+        from rlm.repl import _restore_state
+
+        class MemoryErrorOnSecondSet(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.sets = 0
+
+            def __setitem__(self, key, value):
+                self.sets += 1
+                if self.sets == 2:
+                    raise MemoryError("boom")
+                super().__setitem__(key, value)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_snapshot(tmp, {"a": 1, "b": 2})
+            ns = MemoryErrorOnSecondSet(old=0)
+            with self.assertRaises(MemoryError):
+                _restore_state(ns, path, replace=True)
+        # The mapping is back to its pre-apply content: no half old/half new namespace.
+        self.assertEqual(dict(ns), {"old": 0})
+
     def _restore_with_sigint_at_unpark(self):
         """Real unparking swap, then the newly restored handler fires immediately."""
         from rlm.repl import _restore_state
@@ -2667,6 +2689,14 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
             + blob
         )
 
+    def _write_legacy(self, source: dict[str, object]) -> str:
+        import dill
+
+        path = os.path.join(self.dir, "legacy-state.dill")
+        with open(path, "wb") as fh:
+            dill.dump({name: dill.dumps(value) for name, value in source.items()}, fh)
+        return path
+
     def test_oversized_record_declared_length_is_capped_before_reading(self):
         import dill
 
@@ -2715,6 +2745,46 @@ class SnapshotRestoreBoundsTest(unittest.TestCase):
         with open(path, "rb") as fh:
             with self.assertRaises(ValueError):
                 self.repl_module._read_snapshot_records(fh, 256 * 1024 * 1024, 16 * 1024 * 1024)
+
+    def test_legacy_snapshot_over_aggregate_cap_is_rejected_before_load(self):
+        path = self._write_legacy({"x": b"y" * 4096})
+        ns = {"keep": 1}
+        result = self.repl_module._restore_state(ns, path, max_bytes=64, max_variable_bytes=64)
+        self.assertTrue(result["error"].startswith("load failed"))
+        self.assertEqual(ns, {"keep": 1})
+
+    def test_legacy_restore_reapplies_the_snapshot_skip_filter(self):
+        path = self._write_legacy(
+            {
+                "kept": 7,
+                "open": "masked",
+                "bash": "masked",
+                "rlm": "masked",
+                "mcp": "masked",
+                "__builtins__": "masked",
+            }
+        )
+        ns = {"open": "<live>", "kept": 0}
+        result = self.repl_module._restore_state(ns, path)
+        self.assertEqual(result["restored"], ["kept"])
+        self.assertEqual(ns["open"], "<live>")
+        self.assertEqual(ns["kept"], 7)
+        self.assertNotIn("bash", ns)
+        self.assertNotIn("__builtins__", ns)
+
+    def test_replace_true_drops_names_created_after_the_snapshot(self):
+        path = self._write_legacy({"kept": 1})
+        ns = {"kept": 0, "post": 2}
+        result = self.repl_module._restore_state(ns, path, replace=True)
+        self.assertEqual(result["restored"], ["kept"])
+        self.assertEqual(ns, {"kept": 1})
+
+    def test_replace_false_keeps_names_created_after_the_snapshot(self):
+        path = self._write_legacy({"kept": 1})
+        ns = {"kept": 0, "post": 2}
+        result = self.repl_module._restore_state(ns, path)
+        self.assertEqual(result["restored"], ["kept"])
+        self.assertEqual(ns, {"kept": 1, "post": 2})
 
     def test_failed_revival_merges_no_backfill(self):
         import dill
@@ -2955,6 +3025,23 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
             self.assertEqual(fh.read(), old_manifest)  # old manifest intact
         self._assert_only_pair_files()
         self.assertIn("big", ns)  # not pruned
+
+    def test_manifest_replace_failure_rolls_back_the_payload(self):
+        # The manifest rename fails after the payload was published: the old
+        # payload must be put back so the pair stays consistent.
+        old_payload, old_manifest = self._old_pair()
+        real_replace = os.replace
+
+        def failing_manifest_replace(src, dst):
+            if dst == self.manifest_path:
+                raise OSError("rename failed")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", failing_manifest_replace):
+            result = self._snap({"keep": 2})
+        self.assertTrue(result["error"].startswith("manifest write failed"))
+        self._assert_pair(old_payload, old_manifest)
+        self._assert_only_pair_files()
 
     def test_sigint_during_final_temp_cleanup_is_parked_and_consumed(self):
         # The handler must stay parked through discard_temps and restore last.
