@@ -17,7 +17,6 @@ use super::{AgentSession, SessionEngine, SessionEngineConfig};
 /// servers (prompt `mcp` guidance).
 async fn mcp_gating(
     settings: &crate::settings::SettingsManager,
-    agent_dir: std::path::PathBuf,
 ) -> anyhow::Result<(Vec<String>, crate::mcp::McpManager)> {
     let user_servers =
         crate::mcp::McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
@@ -35,7 +34,7 @@ async fn mcp_gating(
     // here, where the task is spawned.
     let mut gating_tasks = tokio::task::JoinSet::new();
     gating_tasks
-        .spawn_blocking(move || crate::mcp::McpManager::prompt_gating(user_servers, &agent_dir));
+        .spawn_blocking(move || crate::mcp::McpManager::prompt_gating(user_servers));
     let joined = gating_tasks.join_next().await;
     gating_tasks.shutdown().await;
     let (generic_servers, manager) = joined
@@ -129,7 +128,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             .get_enabled_persistent_generic_servers();
         (manager, servers)
     } else {
-        let (servers, manager) = mcp_gating(&settings, config.agent_dir.clone()).await?;
+        let (servers, manager) = mcp_gating(&settings).await?;
         (std::sync::Arc::new(std::sync::Mutex::new(manager)), servers)
     };
     let extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();

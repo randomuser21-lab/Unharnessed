@@ -97,15 +97,14 @@ fn headless_image_router_settle_preserves_a_mid_run_model_switch() {
 
 /// The print session's MCP manager serves a settings-declared server
 /// through the `mcp.config` host request the kernel dispatches
-/// (`rlm/mcp.py` resolution), and resolves its settings LIVE: a
-/// settings rewrite reaches the next `refresh()` — the re-resolver
-/// the remote-catalog change subscription drives mid-session. The
-/// `mcp.config` handler itself keeps the registration-time
+/// (`rlm/mcp.py` resolution), and keeps the settings SNAPSHOT it was built
+/// with: a mid-session settings rewrite is not re-resolved, and the
+/// registered `mcp.config` handler keeps its registration-time
 /// integrations (the uh-core handler design, shared with the daemon
-/// worker), so the pre-refresh handler still answers the old roster —
-/// asserted here so the test states the real production behavior.
+/// worker). Both are asserted here so the test states the real production
+/// behavior.
 #[tokio::test]
-async fn print_mode_mcp_manager_serves_settings_servers_and_resolves_live() {
+async fn print_mode_mcp_manager_serves_the_construction_snapshot() {
     let home = tempfile::TempDir::new().unwrap();
     let cwd = home.path().to_path_buf();
     let agent_dir = home.path().join("agent");
@@ -144,8 +143,9 @@ async fn print_mode_mcp_manager_serves_settings_servers_and_resolves_live() {
     assert_eq!(result["type"], "stdio");
     assert_eq!(result["command"], "python3");
     assert_eq!(result["args"], serde_json::json!(["echo.py"]));
-    // A settings rewrite reaches the same manager on the next refresh:
-    // the closures re-read settings per resolution.
+    // A settings rewrite is NOT re-resolved: the manager snapshots the
+    // `mcpServers` setting at construction, so a change applies when the
+    // session restarts, not mid-session.
     std::fs::write(
         agent_dir.join("settings.json"),
         serde_json::json!({
@@ -160,14 +160,14 @@ async fn print_mode_mcp_manager_serves_settings_servers_and_resolves_live() {
         .to_string(),
     )
     .unwrap();
-    {
-        let mut manager = manager.lock().unwrap();
-        manager.refresh();
-        assert_eq!(
-            manager.get_enabled_persistent_generic_servers(),
-            vec!["second-echo".to_string()]
-        );
-    }
+    assert_eq!(
+        manager
+            .lock()
+            .unwrap()
+            .get_enabled_persistent_generic_servers(),
+        vec!["fixture-echo".to_string()],
+        "the built manager keeps its construction snapshot"
+    );
     // The already-registered handler keeps its registration-time
     // integrations — the registration shape a live session dispatches.
     let result = config(uh_core::kernel::shared::HostRequestPayload {
@@ -188,6 +188,6 @@ async fn print_mode_mcp_manager_serves_settings_servers_and_resolves_live() {
     .unwrap();
     assert!(
         missing.as_object().unwrap().is_empty(),
-        "the pre-refresh handler does not know the new server"
+        "the registered handler does not know the new server"
     );
 }

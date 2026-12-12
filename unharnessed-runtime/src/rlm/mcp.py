@@ -720,8 +720,9 @@ async def search_tools(
     candidates = [
         entry["connectionId"]
         for entry in await list_connections()
-        # A bearer-authenticated HTTP connection stays "pending" for life
-        # (there is no login flow to complete), so it must still be searched.
+        # Older hosts reported a bearer-authenticated HTTP connection as
+        # "pending" (there is no login flow to complete), so it is still
+        # accepted here; current hosts report it "connected".
         if entry.get("status") in ("connected", "pending")
     ]
     scoped = candidates[:_MAX_TOOL_SEARCH_SERVERS]
@@ -803,8 +804,8 @@ def _sanitize_inventory_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """Copy one inventory entry, dropping secret-looking keys defensively.
 
     The host must already whitelist safe metadata; this is a second line of
-    defense for catalog and connection records only. Never applied to live tool
-    schemas or tool results.
+    defense for inventory entries only. Never applied to live tool schemas or
+    tool results.
     """
     cleaned: dict[str, Any] = {}
     for key, value in entry.items():

@@ -103,8 +103,7 @@ fn assemble_breakdown(
     )
     .into_iter()
     .collect::<std::collections::HashMap<String, uh_core::mcp::McpServerConfig>>();
-    let (generic_servers, _manager) =
-        uh_core::mcp::McpManager::prompt_gating(user_servers, &agent_dir);
+    let (generic_servers, _manager) = uh_core::mcp::McpManager::prompt_gating(user_servers);
     let model_instructions = settings
         .settings()
         .model_instructions
