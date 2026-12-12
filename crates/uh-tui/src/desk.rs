@@ -1,7 +1,8 @@
 //! The terminal as the conversation's screen for a live session: raw mode,
-//! the alternate screen and the pastes; the mouse only when asked for
-//! (`UH_MOUSE=1`), so the terminal's own selection — tmux's included —
-//! copies by default;
+//! the alternate screen and the pastes; the mouse, unless it is handed back
+//! (`UH_MOUSE=0`: only `0` gives it up, so unset, empty, `1`, `yes` all keep
+//! it), and the terminal's own selection — tmux's included — reached by
+//! Shift+drag either way;
 //! what the user writes in the message box (with the files an `@` offers,
 //! the commands a `/` offers, the messages sent before, and an earlier
 //! message brought back to be changed), what they scroll (the conversation, or
