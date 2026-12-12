@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES};
+use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES, MAX_KEEP};
 
 /// Appends skipped before a rotation that failed is retried: a rotation that
 /// cannot rename (a directory in the way, a read-only archive) used to pay the
@@ -43,7 +43,10 @@ pub(crate) struct Writer {
 impl Writer {
     /// The sink with the env-configured cap and archive count.
     pub(crate) fn new(path: PathBuf) -> Self {
-        let keep = u32::try_from(env_u64(ENV_LOG_KEEP, u64::from(KEEP))).unwrap_or(u32::MAX);
+        // An out-of-range value falls back to the default, and a huge one is
+        // clamped: the rotation loop must stay bounded whatever the env says.
+        let keep = u32::try_from(env_u64(ENV_LOG_KEEP, u64::from(KEEP)))
+            .map_or(KEEP, |keep| keep.min(MAX_KEEP));
         Self::with_limits(path, env_u64(ENV_LOG_MAX_BYTES, MAX_BYTES), keep)
     }
 
@@ -56,7 +59,7 @@ impl Writer {
                 rotate_backoff: 0,
             }),
             max_bytes,
-            keep,
+            keep: keep.min(MAX_KEEP),
             lost: AtomicU64::new(0),
         }
     }
