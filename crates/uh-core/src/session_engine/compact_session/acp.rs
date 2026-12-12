@@ -700,6 +700,11 @@ fn char_boundary_at(text: &str, index: usize) -> usize {
 
 /// The text an entry holds, exactly as the row stores it.
 ///
+/// A tool CALL renders its name, its id and its arguments: the arguments are
+/// what the row stores, and a restore path that dropped them served a
+/// `[tool call: bash toolu_x]` placeholder where the promise is `the exact
+/// bytes of entries`.
+///
 /// A tool result that was truncated AT THE SOURCE keeps its
 /// `[... N chars omitted ...]` note: nothing here can recover bytes the
 /// session never held, and pretending otherwise is the one lie a restore path
@@ -852,9 +857,19 @@ fn entry_text(message: &SessionAgentMessage) -> String {
             .iter()
             .filter_map(|block| match block {
                 AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                AssistantContentBlock::ToolCall(call) => {
-                    Some(format!("[tool call: {} {}]", call.name, call.id))
-                }
+                // The call's ARGUMENTS are the bytes that produced the
+                // result next to it, and they are in the row: rendering the
+                // name alone hid the command from every read surface while
+                // `DECOMPRESS_DESCRIPTION` promised the exact bytes of the
+                // entry. Compact JSON, so the render is the row's own bytes and
+                // every escape (quotes, newlines, NUL, CJK) survives verbatim.
+                AssistantContentBlock::ToolCall(call) => Some(format!(
+                    "[tool call: {} {}] {}",
+                    call.name,
+                    call.id,
+                    serde_json::to_string(&call.arguments)
+                        .unwrap_or_else(|_| "{}".to_string())
+                )),
                 _ => None,
             })
             .collect::<Vec<_>>()

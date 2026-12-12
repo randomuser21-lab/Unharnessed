@@ -340,6 +340,95 @@ mod tests {
         assert_eq!(state_rows(&session), 0, "a ref never unmasks a block");
     }
 
+    /// An assistant row that CALLS a tool.
+    fn tool_call_message(
+        call_id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> AgentMessage {
+        AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+            content: vec![uh_types::ai::AssistantContentBlock::ToolCall(
+                uh_types::ai::ToolCall {
+                    id: call_id.to_string(),
+                    name: name.to_string(),
+                    arguments: arguments.as_object().cloned().unwrap_or_default(),
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            api: "openai-completions".to_string(),
+            provider: "test".to_string(),
+            model: "m".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: uh_types::ai::Usage::default(),
+            stop_reason: uh_types::ai::StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    // 6b: a CALL renders its arguments. The failure list, written before the
+    // fix: (a) `[tool call: bash toolu_x]` carried the name and id only, so the
+    // command that produced a result was gone from every read surface while
+    // `DECOMPRESS_DESCRIPTION` promised "the exact bytes of entries"; (b) the
+    // arguments lost their escaping (quotes, newlines, NUL, CJK) on the way
+    // out; (c) the identity (name + id) disappeared, so a search by tool name
+    // stopped matching; (d) a row with empty arguments rendered nothing at all.
+    #[tokio::test]
+    async fn t06b_a_tool_call_ref_renders_its_arguments_verbatim() {
+        let mut session = session();
+        session
+            .append_message(row("the task statement"))
+            .expect("append");
+        let arguments = serde_json::json!({
+            "command": "git rebase -i HEAD~3",
+            "note": "a \"quoted\" line\nsecond line\ttab \u{0} 漢字 \\ backslash",
+        });
+        session
+            .append_message(tool_call_message("toolu_01ABC", "bash", arguments.clone()))
+            .expect("append");
+        session
+            .append_message(tool_call_message(
+                "toolu_empty",
+                "noop",
+                serde_json::json!({}),
+            ))
+            .expect("append");
+        let refs = refs(&session);
+        let rt = test_runtime(session);
+
+        let out = acp_decompress(&rt, &[], &[refs[1].clone()], None)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("[tool call: bash toolu_01ABC]"),
+            "the identity still names the call, for a search by tool: {out}"
+        );
+        assert!(
+            out.contains("git rebase -i HEAD~3"),
+            "the command a fold hid comes back: {out}"
+        );
+        // Verbatim: the arguments render as the JSON the row stores, so every
+        // escape survives unchanged.
+        let stored = serde_json::to_string(&arguments).expect("arguments serialize");
+        assert!(
+            out.contains(&stored),
+            "the arguments are rendered verbatim ({stored}): {out}"
+        );
+
+        let empty = acp_decompress(&rt, &[], &[refs[2].clone()], None)
+            .await
+            .unwrap();
+        assert!(
+            empty.contains("[tool call: noop toolu_empty] {}"),
+            "empty arguments render as {{}}, never as an empty body: {empty}"
+        );
+    }
+
     // 7: an unknown ref is a named error, not an empty body.
     #[tokio::test]
     async fn t07_an_unknown_ref_is_a_named_error() {
