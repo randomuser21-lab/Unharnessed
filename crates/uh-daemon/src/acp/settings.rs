@@ -45,6 +45,8 @@ enum Kind {
     McpServers,
     /// The `modelInstructions` list: groups of models and their text.
     ModelInstructions,
+    /// One of a fixed set of strings.
+    Choice { values: &'static [&'static str] },
 }
 
 struct Key {
@@ -57,6 +59,7 @@ struct Key {
 const HOUR_MS: u64 = 3_600_000;
 
 const KEYS: &[Key] = &[
+    // Whether compaction runs at all.
     Key {
         name: "compaction.enabled",
         kind: Kind::Bool,
@@ -70,6 +73,28 @@ const KEYS: &[Key] = &[
     Key {
         name: "compaction.keepRecentTokens",
         kind: Kind::Count { max: 2_000_000 },
+        restart: true,
+    },
+    // Agent-driven dynamic compaction: `<acp>` history tags and the
+    // `compress` / `decompress` / `search_context` / `acp_status` tools.
+    Key {
+        name: "compaction.agentDriven",
+        kind: Kind::Bool,
+        restart: true,
+    },
+    // The folding balance: `balanced` (default), `aggressive` or
+    // `conservative`.
+    Key {
+        name: "compaction.preset",
+        kind: Kind::Choice {
+            values: &["balanced", "aggressive", "conservative"],
+        },
+        restart: true,
+    },
+    // Whether crossing the threshold may force a turn to fold ranges.
+    Key {
+        name: "compaction.forceTurn",
+        kind: Kind::Bool,
         restart: true,
     },
     Key {
@@ -238,6 +263,10 @@ fn parse_set(params: &Value) -> Result<(&'static str, Option<Value>), String> {
         },
         Kind::McpServers => check_mcp_servers(value)?,
         Kind::ModelInstructions => check_model_instructions(value)?,
+        Kind::Choice { values } => match value.as_str() {
+            Some(choice) if values.contains(&choice) => json!(choice),
+            _ => return Err(format!("{name} takes one of: {}", values.join(", "))),
+        },
     };
     Ok((key.name, Some(checked)))
 }
@@ -485,6 +514,9 @@ fn defaults() -> Value {
         "compaction.enabled": true,
         "compaction.reserveTokens": compaction::DEFAULT_RESERVE_TOKENS,
         "compaction.keepRecentTokens": compaction::DEFAULT_KEEP_RECENT_TOKENS,
+        "compaction.agentDriven": false,
+        "compaction.preset": "balanced",
+        "compaction.forceTurn": true,
         "auxiliaryModel": null,
         "retry.enabled": retry.enabled,
         "retry.maxRetries": retry.max_retries,
