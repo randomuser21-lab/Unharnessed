@@ -1,3 +1,6 @@
+use uh_types::acp::types::SetConfigOptionParams;
+
+use super::wire;
 use super::{
     clean, history, image, message, why, without_links, Asked, Chat, Kind, Message, Tone, Turn,
     TurnState, Value, KILL, LONG_AGO, REWIND, STEER, UNNAMED,
@@ -30,11 +33,11 @@ impl Chat {
 
     /// A frame the client sent at `now`.
     pub(crate) fn sent(&mut self, now: f64, frame: &Value) {
-        let method = frame.get("method").and_then(Value::as_str);
+        let method = wire::field(frame, "method");
         let Some(id) = frame.get("id").and_then(Value::as_i64) else {
             // A turn the agent started answers no request: stopped, it ends here.
-            if let (Some("session/cancel"), Some(live)) = (method, self.live) {
-                if Some(live) != self.sent_turn {
+            if method == Some(wire::SESSION_CANCEL) {
+                if let Some(live) = self.live.filter(|live| Some(*live) != self.sent_turn) {
                     self.end(now, live, TurnState::Cancelled);
                 }
             }
@@ -47,11 +50,12 @@ impl Chat {
                 .and_then(Value::as_str)
         };
         match method {
-            Some("session/set_config_option") => {
+            Some(wire::SET_CONFIG_OPTION) => {
+                let set = SetConfigOptionParams::parse(params.unwrap_or(&Value::Null));
                 let before = self.set();
-                match (said("configId"), said("value")) {
-                    (Some("model"), Some(value)) => self.choose(value),
-                    (Some("thought_level"), Some(level)) => self.effort = Some(clean(level)),
+                match (set.config_id.as_str(), set.value.as_str()) {
+                    (wire::OPTION_MODEL, Some(value)) => self.choose(value),
+                    (wire::OPTION_THOUGHT_LEVEL, Some(level)) => self.effort = Some(clean(level)),
                     _ => {}
                 }
                 self.asked.insert(id, Asked::Option(Box::new(before)));
@@ -61,30 +65,27 @@ impl Chat {
                     self.asked.insert(id, Asked::Forget(session.to_string()));
                 }
             }
-            Some(method @ ("session/new" | "session/load")) => {
+            Some(method @ (wire::SESSION_NEW | wire::SESSION_LOAD)) => {
                 // A conversation begins here, on the frame that opens one, and
                 // not on the handshake that said hello: what the screen held of
                 // another one goes before the turns a loaded session replays
                 // (which come before its answer, and must start from nothing).
                 self.anew();
-                self.loading = method == "session/load";
+                self.loading = method == wire::SESSION_LOAD;
                 self.asked.insert(id, Asked::Session);
             }
             Some(STEER) => {
                 self.steering.push((id, message(params)));
                 self.asked.insert(id, Asked::Steer);
             }
-            Some("session/prompt") => {
+            Some(wire::SESSION_PROMPT) => {
                 // A side question said so when it was sent (`Chat::siding`):
                 // the frame's `_meta` is what the agent reads, not the screen.
                 let side = matches!(self.asked.remove(&id), Some(Asked::Side));
                 self.prompted(now, id, side, params);
             }
-            Some("_unharnessed/kernel/tail") => {
-                if let Some(command) = params
-                    .and_then(|params| params.get("id"))
-                    .and_then(Value::as_str)
-                {
+            Some(wire::KERNEL_TAIL) => {
+                if let Some(command) = params.and_then(|params| wire::field(params, "id")) {
                     self.asked.insert(id, Asked::Tail(command.to_string()));
                 }
             }
@@ -94,11 +95,8 @@ impl Chat {
                     self.asked.insert(id, Asked::Kill(command.to_string()));
                 }
             }
-            Some("_unharnessed/kernel/preview") => {
-                if let Some(name) = params
-                    .and_then(|params| params.get("name"))
-                    .and_then(Value::as_str)
-                {
+            Some(wire::KERNEL_PREVIEW) => {
+                if let Some(name) = params.and_then(|params| wire::field(params, "name")) {
                     self.asked.insert(id, Asked::Preview(clean(name)));
                 }
             }
@@ -120,7 +118,7 @@ impl Chat {
             // says no more than its fields do: each caller records what its own
             // request means with the id it was given (`Chat::holding`,
             // `Chat::listing`), and the answer is routed by that record alone.
-            Some("initialize" | "session/list") | None => {}
+            Some(wire::INITIALIZE | wire::SESSION_LIST) | None => {}
             Some(method) => self.other(id, method, params.unwrap_or(&Value::Null)),
         }
     }
@@ -167,35 +165,30 @@ impl Chat {
             self.line(now, vec![(Tone::Error, text)]);
             return;
         };
-        self.session = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let saved = |key: &str| {
-            result
-                .pointer(&format!("/_meta/unharnessed/saved/{key}"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        self.saved = saved("sessionId").zip(saved("path"));
-        if let Some(options) = result.get("configOptions") {
-            self.options(options);
+        self.session = wire::field(result, "sessionId").map(str::to_string);
+        self.saved = wire::saved(wire::raw_meta(result))
+            .and_then(|saved| saved.path.map(|path| (saved.session_id, path)));
+        if let Some(options) = result.get("configOptions").and_then(wire::config_options) {
+            self.options(&options);
         }
     }
 
     /// A block of a replayed prompt: its text, or one of its images.
-    pub(super) fn replayed(&mut self, turn: usize, update: &Value) {
+    pub(super) fn replayed(&mut self, turn: usize, content: &Value) {
         let Some(turn) = self.turns.get_mut(turn) else {
             return;
         };
-        if let Some(image) = (update.get("content")).and_then(|block| image(block, UNNAMED)) {
+        // A prompt block is the user's own JSON (`UserMessageChunk.content` is
+        // a raw value in the contract), so it is read as it came.
+        let content = Some(content);
+        if let Some(image) = content.and_then(|block| image(block, UNNAMED)) {
             // A message of images alone is one all the same.
             turn.prompt.get_or_insert_with(String::new);
             turn.images.push(image);
         }
-        if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
+        if let Some(text) = wire::text(content) {
             // As it was written: the links of its mentions are the agent's.
-            let text = clean(without_links(text));
+            let text = clean(without_links(&text));
             match &mut turn.prompt {
                 Some(prompt) if !prompt.is_empty() => {
                     prompt.push('\n');
@@ -209,13 +202,13 @@ impl Chat {
     /// A frame the agent sent at `now`.
     pub(crate) fn received(&mut self, now: f64, frame: &Value) {
         let params = frame.get("params").unwrap_or(&Value::Null);
-        match frame.get("method").and_then(Value::as_str) {
-            Some("session/update") => {
+        match wire::field(frame, "method") {
+            Some(wire::SESSION_UPDATE) => {
                 if let Some(update) = params.get("update") {
                     self.update(now, update);
                 }
             }
-            Some("_unharnessed/kernel/changed") => {
+            Some(wire::KERNEL_CHANGED) => {
                 // The variables a restored kernel came back with were there before.
                 let listed = params.get("variables").is_some();
                 let at = if listed && std::mem::take(&mut self.restored) {
@@ -225,7 +218,7 @@ impl Chat {
                 };
                 self.kernel.changed(at, params);
             }
-            Some("_unharnessed/kernel/restored") => {
+            Some(wire::KERNEL_RESTORED) => {
                 let restored = params.get("restored").and_then(Value::as_bool) == Some(true);
                 self.restored = restored;
                 // It lands now, also in a conversation coming back.

@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use uh_types::acp::meta::{UnharnessedTuiMeta, UNHARNESSED_TUI_NAMESPACE};
+
 use crate::history::{self, Saved};
 use crate::json::why;
 use crate::kernel::{Kernel, Preview};
@@ -38,15 +40,17 @@ pub(crate) const KILL: &str = "_unharnessed/kernel/kill";
 /// Takes the conversation back to before a prompt, to send it again
 /// changed (`crates/uh-daemon/src/acp/rewind.rs`).
 pub(crate) const REWIND: &str = "_unharnessed/session/rewind";
-/// Where a prompt names its images, for this screen: the agent takes their
-/// bytes only.
-const NAMES: &str = "/_meta/unharnessedTui/images";
-
-/// What a prompt with images carries beside its blocks (`_meta`): their names.
+/// What a prompt with images carries beside its blocks (`_meta`): their names,
+/// in the client's own namespace.
 #[must_use]
 pub(crate) fn named(images: &[Attached]) -> Value {
-    let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
-    serde_json::json!({ "unharnessedTui": { "images": names } })
+    let names: Vec<String> = images.iter().map(|image| image.name.clone()).collect();
+    serde_json::json!({
+        UNHARNESSED_TUI_NAMESPACE: UnharnessedTuiMeta {
+            images: Some(names),
+            side: None,
+        }
+    })
 }
 
 /// How long before it came a saved conversation is dated: it happened
@@ -377,6 +381,7 @@ mod answer;
 mod flow;
 mod tools;
 mod update;
+mod wire;
 
 impl Chat {
     /// The active side question (`/btw`): the last turn, while it is one.
@@ -461,6 +466,10 @@ fn compacts(turn: &Turn) -> bool {
 /// What a prompt's blocks say, as the user wrote it: its text, without
 /// the links that go with it, and its images, each by the name the
 /// prompt gives it beside its blocks.
+///
+/// The blocks are the user's own JSON (`parse_prompt_blocks` in the contract
+/// splits them for the agent's side, and drops the per-image names this screen
+/// shows), so they are read as they came.
 fn message(params: Option<&Value>) -> Message {
     let blocks = || {
         (params.and_then(|params| params.get("prompt")))
@@ -472,8 +481,10 @@ fn message(params: Option<&Value>) -> Message {
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect();
-    let names = params.and_then(|params| params.pointer(NAMES));
-    let name = |at: usize| names?.get(at)?.as_str();
+    let names = params.map_or_else(Vec::new, |params| {
+        wire::tui_meta(params).images.unwrap_or_default()
+    });
+    let name = |at: usize| names.get(at).map(String::as_str);
     let images = blocks()
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
         .enumerate()

@@ -1,3 +1,7 @@
+use uh_types::acp::config_options::{ConfigValue, SessionConfigOption};
+use uh_types::acp::types::AcpStopReason;
+
+use super::wire;
 use super::{
     clean, history, models, why, Asked, Chat, Item, Kind, Message, Preview, Set, Tone, Turn,
     TurnState, Value, LONG_AGO,
@@ -25,13 +29,13 @@ impl Chat {
                 let turn = self.sent_turn.unwrap_or(turn);
                 let state = match frame.get("error") {
                     Some(_) => TurnState::Failed(why(frame, "The turn failed.")),
-                    None => match result
-                        .and_then(|result| result.get("stopReason"))
-                        .and_then(Value::as_str)
-                    {
-                        Some("cancelled") => TurnState::Cancelled,
-                        _ => TurnState::Done,
-                    },
+                    None => {
+                        match wire::stop_reason(result.and_then(|result| result.get("stopReason")))
+                        {
+                            Some(AcpStopReason::Cancelled) => TurnState::Cancelled,
+                            _ => TurnState::Done,
+                        }
+                    }
                 };
                 self.end(now, turn, state);
             }
@@ -130,37 +134,43 @@ impl Chat {
     /// The session's pickers, as the agent gives them whole: the models
     /// and the one in use, the reasoning efforts and the one in use (a
     /// model that takes none has no such option).
-    pub(super) fn options(&mut self, options: &Value) {
-        let option = |id: &str| {
-            (options.as_array().into_iter().flatten())
-                .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
-        };
-        if let Some(model) = option("model") {
-            if model.get("options").is_some() {
-                self.models = models::listed(model, &self.models);
+    pub(super) fn options(&mut self, options: &[SessionConfigOption]) {
+        let option = |id: &str| options.iter().find(|option| option.id == id);
+        if let Some(model) = option(wire::OPTION_MODEL) {
+            if !model.options.is_empty() {
+                // `models::listed` is the menu's own module and still reads its
+                // option as JSON; the typed option serializes back to the wire
+                // shape it came from.
+                let wire = serde_json::to_value(model).unwrap_or(Value::Null);
+                self.models = models::listed(&wire, &self.models);
             }
-            if let Some(current) = model.get("currentValue").and_then(Value::as_str) {
-                self.choose(current);
-            }
+            let ConfigValue::Select(current) = &model.current_value;
+            self.choose(current);
         }
-        let effort = option("thought_level");
-        let current = effort.and_then(|effort| effort.get("currentValue"));
-        self.effort = current.and_then(Value::as_str).map(clean);
-        self.efforts = (effort.and_then(|effort| effort.get("options")))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|level| level.get("value").and_then(Value::as_str))
-            .map(clean)
-            .collect();
+        let effort = option(wire::OPTION_THOUGHT_LEVEL);
+        self.effort = effort.map(|effort| {
+            let ConfigValue::Select(current) = &effort.current_value;
+            clean(current)
+        });
+        self.efforts = effort.map_or_else(Vec::new, |effort| {
+            effort
+                .options
+                .iter()
+                .map(|level| clean(&level.value))
+                .collect()
+        });
     }
 
     /// The agent's answer to an option set: what they all are now; or,
     /// refused, the screen shows again what is still in use (`before`),
     /// and why.
     pub(super) fn set_to(&mut self, now: f64, frame: &Value, before: Set) {
-        if let Some(options) = frame.pointer("/result/configOptions") {
-            return self.options(options);
+        if let Some(options) = frame
+            .get("result")
+            .and_then(|result| result.get("configOptions"))
+            .and_then(wire::config_options)
+        {
+            return self.options(&options);
         }
         let Set {
             chosen,
