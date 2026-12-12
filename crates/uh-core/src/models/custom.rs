@@ -64,9 +64,14 @@ pub struct ModelsConfig {
 /// Header names whose values must never appear in `Debug` output: they
 /// carry credentials by convention (mirrors the uh-ai `StreamOptions` rule).
 fn is_sensitive_header_name(name: &str) -> bool {
-    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
-        .iter()
-        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+    [
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
 fn redacted_headers(
@@ -147,7 +152,10 @@ impl std::fmt::Debug for ProviderConfig {
             .field("compat", &self.compat)
             .field("auth_header", &self.auth_header)
             .field("models", &self.models)
-            .field("model_overrides", &redacted_model_overrides(self.model_overrides.as_ref()))
+            .field(
+                "model_overrides",
+                &redacted_model_overrides(self.model_overrides.as_ref()),
+            )
             .finish()
     }
 }
@@ -348,6 +356,7 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
 }
 
 /// Parse models.toml into custom models.
+#[must_use]
 pub fn load_custom_models(content: &str) -> CustomModelsResult {
     let config = match parse_models_config(content) {
         Ok(config) => config,
@@ -381,7 +390,10 @@ pub fn load_custom_models_from_config(config: &ModelsConfig) -> CustomModelsResu
             continue;
         }
         for model_def in model_defs {
-            let api = model_def.api.clone().or_else(|| provider_config.api.clone());
+            let api = model_def
+                .api
+                .clone()
+                .or_else(|| provider_config.api.clone());
             let Some(api) = api else { continue };
             let base_url = model_def
                 .base_url

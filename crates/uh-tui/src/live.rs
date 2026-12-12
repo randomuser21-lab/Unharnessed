@@ -508,4 +508,3 @@ fn merge_images(mut head: Vec<Attached>, ui: &mut Ui) {
     head.truncate(MOST);
     ui.images = head;
 }
-

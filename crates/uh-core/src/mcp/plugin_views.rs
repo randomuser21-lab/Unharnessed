@@ -90,7 +90,7 @@ pub(crate) fn http_connection_status(
                     setup_hint: Some(format!(
                         "The {env_var} environment variable is no longer set. Reconnect required."
                     )),
-                        };
+                };
             }
             return HttpStatusResult {
                 status: McpConnectionStatus::NotConnected,
@@ -98,7 +98,7 @@ pub(crate) fn http_connection_status(
                 setup_hint: Some(format!(
                     "Set the {env_var} environment variable to use this server."
                 )),
-                };
+            };
         }
         return record_driven(record.as_ref());
     }
@@ -114,7 +114,7 @@ pub(crate) fn http_connection_status(
                 status: McpConnectionStatus::Connected,
                 login_pending: false,
                 setup_hint: None,
-                },
+            },
         };
     }
     HttpStatusResult {

@@ -74,9 +74,7 @@ impl AuthStorage {
     /// persist nothing.
     #[must_use]
     pub fn in_memory(data: &AuthStorageData) -> Self {
-        Self {
-            data: data.clone(),
-        }
+        Self { data: data.clone() }
     }
 
     /// Errors are never recorded (nothing is persisted). Kept for
@@ -232,5 +230,4 @@ mod tests {
         );
         assert_eq!(auth.list(), vec!["mcp:fixture-1_ok".to_string()]);
     }
-
 }

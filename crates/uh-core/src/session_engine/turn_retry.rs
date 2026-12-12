@@ -286,7 +286,11 @@ impl SessionEngine {
                     let auth = match auth_handle.await {
                         Ok(auth) => auth,
                         Err(error) => {
-                            let kind = if error.is_panic() { "panic" } else { "cancelled" };
+                            let kind = if error.is_panic() {
+                                "panic"
+                            } else {
+                                "cancelled"
+                            };
                             tracing::warn!(
                                 event = "auth_resolution_task_failed",
                                 provider = %next.provider,
@@ -467,7 +471,11 @@ async fn resend_with_stored_credentials(host: &TurnRetryHost<'_>) {
     let auth = match auth_handle.await {
         Ok(auth) => auth,
         Err(error) => {
-            let kind = if error.is_panic() { "panic" } else { "cancelled" };
+            let kind = if error.is_panic() {
+                "panic"
+            } else {
+                "cancelled"
+            };
             tracing::warn!(
                 event = "configured_credential_reresolution_failed",
                 provider = %current.model.provider,

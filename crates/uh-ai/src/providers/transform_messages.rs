@@ -54,8 +54,9 @@ fn downgrade_unsupported_images<'a>(
     messages
         .iter()
         .map(|msg| match msg {
-            // Un-modeled row: no images to downgrade - pass it through.
-            Message::Raw(_) => Cow::Borrowed(msg),
+            // Un-modeled and assistant rows carry no user/tool image blocks
+            // to downgrade - pass them through.
+            Message::Raw(_) | Message::Assistant(_) => Cow::Borrowed(msg),
             Message::User(user) => {
                 let UserMessageContent::Blocks(blocks) = &user.content else {
                     return Cow::Borrowed(msg);
@@ -100,7 +101,6 @@ fn downgrade_unsupported_images<'a>(
                     }))
                 }
             }
-            Message::Assistant(_) => Cow::Borrowed(msg),
         })
         .collect()
 }
@@ -173,15 +173,9 @@ fn transformed_assistant_content(
                     }));
                 }
             }
-            AssistantContent::Text(_) => {
-                if let Some(out) = &mut owned {
-                    out.push(block.clone());
-                }
-            }
-            // Un-modeled block: preserved verbatim, same as modeled
-            // non-thinking blocks - this pass only rewrites thinking
-            // redactions and tool-call IDs.
-            AssistantContent::Raw(_) => {
+            // Modeled text and un-modeled blocks: preserved verbatim - this
+            // pass only rewrites thinking redactions and tool-call IDs.
+            AssistantContent::Text(_) | AssistantContent::Raw(_) => {
                 if let Some(out) = &mut owned {
                     out.push(block.clone());
                 }
@@ -253,9 +247,8 @@ pub fn transform_messages_with_normalizer<'a>(
     for msg in image_aware {
         transformed.push(match msg {
             Cow::Borrowed(msg) => match msg {
-                Message::User(_) => Cow::Borrowed(msg),
-                // Un-modeled row: nothing to normalize - pass it through.
-                Message::Raw(_) => Cow::Borrowed(msg),
+                // User rows and un-modeled rows have nothing to normalize.
+                Message::User(_) | Message::Raw(_) => Cow::Borrowed(msg),
                 Message::ToolResult(tool_result) => {
                     if let Some(normalized) = tool_call_id_map.get(&tool_result.tool_call_id) {
                         if normalized == &tool_result.tool_call_id {

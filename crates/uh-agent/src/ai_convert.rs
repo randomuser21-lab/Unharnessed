@@ -159,17 +159,16 @@ impl From<&Usage> for ai::Usage {
 impl From<ai::StopReason> for StopReason {
     fn from(value: ai::StopReason) -> Self {
         match value {
-            ai::StopReason::Stop => Self::Stop,
             ai::StopReason::Length => Self::Length,
             ai::StopReason::ToolUse => Self::ToolUse,
             ai::StopReason::Error => Self::Error,
             ai::StopReason::Aborted => Self::Aborted,
-            // Un-modeled provider reason (uh-types keeps it lenient so a
-            // foreign session row never fails): the turn still ended, so map
-            // to the neutral completed form rather than inventing a failure
-            // - the raw string rides in the assistant row's
-            // `stop_reason_raw` when the producer set it.
-            ai::StopReason::Unknown => Self::Stop,
+            // `Unknown` is the un-modeled provider reason (uh-types keeps it
+            // lenient so a foreign session row never fails): the turn still
+            // ended, so it maps to the neutral completed form rather than
+            // inventing a failure - the raw string rides in the assistant
+            // row's `stop_reason_raw` when the producer set it.
+            ai::StopReason::Stop | ai::StopReason::Unknown => Self::Stop,
         }
     }
 }

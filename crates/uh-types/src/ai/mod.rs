@@ -41,8 +41,8 @@ pub use usage::{DoneStopReason, ErrorStopReason, StopReason, Usage, UsageCost};
 // external ai:: path stable. ZERO bumps.
 mod compat;
 pub use compat::{
-    CompatKind, MaxTokensField, ModelCompat,
-    OpenAiCompletionsCompat, OpenAiResponsesCompat, ThinkingFormat,
+    CompatKind, MaxTokensField, ModelCompat, OpenAiCompletionsCompat, OpenAiResponsesCompat,
+    ThinkingFormat,
 };
 
 // The routing family (the Vercel gateway routing) lives in the child

@@ -191,9 +191,7 @@ mod tests {
 
     fn provider(id: &str, name: &str, connected: bool) -> Provider {
         Provider {
-            key: Key {
-                id: id.to_string(),
-            },
+            key: Key { id: id.to_string() },
             name: name.to_string(),
             connected,
         }

@@ -63,6 +63,9 @@ fn boolean_flag_spellings() -> &'static HashSet<String> {
 /// `Some(Some(value))` = an attached `-r<value>`/`-r=<value>`).
 struct ShortCluster {
     bool_shorts: Vec<char>,
+    /// Three states, all load-bearing (absent / bare / attached value), so the
+    /// nested `Option` is the model rather than an accident.
+    #[allow(clippy::option_option)]
     resume: Option<Option<String>>,
 }
 
@@ -423,16 +426,13 @@ pub fn rotate_global_flags_before_command(
     {
         return args.to_vec();
     }
-    if args[..positional.index]
-        .iter()
-        .any(|arg| {
-            PROMPT_RUN_FLAGS.contains(&arg.as_str())
-                || arg == "--version"
-                || arg == "-v"
-                || short_cluster_has(arg, 'p')
-                || short_cluster_has(arg, 'v')
-        })
-    {
+    if args[..positional.index].iter().any(|arg| {
+        PROMPT_RUN_FLAGS.contains(&arg.as_str())
+            || arg == "--version"
+            || arg == "-v"
+            || short_cluster_has(arg, 'p')
+            || short_cluster_has(arg, 'v')
+    }) {
         return args.to_vec();
     }
     // `mcp` parses its own argv strictly (`require_count` /

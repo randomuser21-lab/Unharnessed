@@ -15,9 +15,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::custom::{
-    load_custom_models, parse_models_config, resolve_models_toml_path,
-};
+use super::custom::{load_custom_models, parse_models_config, resolve_models_toml_path};
 
 /// What the servers speak.
 const API: &str = "openai-completions";
@@ -536,10 +534,7 @@ pub fn save_server(models_path: &Path, request: &SaveServer) -> Result<String, S
             .iter()
             .map(|model| kept.remove(&model.id).unwrap_or_else(|| definition(model)))
             .collect();
-        provider.insert(
-            "base_url".to_string(),
-            toml::Value::String(base_url),
-        );
+        provider.insert("base_url".to_string(), toml::Value::String(base_url));
         if let Some(key) = api_key {
             provider.insert("api_key".to_string(), toml::Value::String(key.to_string()));
         }
@@ -601,9 +596,9 @@ pub fn remove_server(models_path: &Path, provider_id: &str) -> Result<(), String
 
 fn is_local(provider: Option<&toml::Value>) -> bool {
     provider
-            .and_then(|provider| provider.get("models"))
-            .and_then(toml::Value::as_array)
-            .is_some_and(|models| !models.is_empty())
+        .and_then(|provider| provider.get("models"))
+        .and_then(toml::Value::as_array)
+        .is_some_and(|models| !models.is_empty())
 }
 
 fn definition(model: &LocalModel) -> toml::Value {
@@ -670,7 +665,10 @@ fn read_document(path: &Path) -> Result<toml::Table, String> {
     };
     if content.trim().is_empty() {
         let mut document = toml::Table::new();
-        document.insert("providers".to_string(), toml::Value::Table(toml::Table::new()));
+        document.insert(
+            "providers".to_string(),
+            toml::Value::Table(toml::Table::new()),
+        );
         return Ok(document);
     }
     let document: toml::Value = content.parse().map_err(|error| {

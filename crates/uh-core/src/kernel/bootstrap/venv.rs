@@ -296,13 +296,15 @@ async fn probe_ready_blocking<F>(name: &'static str, probe: F) -> bool
 where
     F: FnOnce() -> bool + Send + 'static,
 {
-    tokio::task::spawn_blocking(probe).await.unwrap_or_else(|error| {
-        tracing::warn!(
-            target: "kernel::bootstrap",
-            "{name} probe task failed, treating venv as not ready: {error}"
-        );
-        false
-    })
+    tokio::task::spawn_blocking(probe)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                target: "kernel::bootstrap",
+                "{name} probe task failed, treating venv as not ready: {error}"
+            );
+            false
+        })
 }
 
 pub(crate) async fn kernel_base_ready_async(

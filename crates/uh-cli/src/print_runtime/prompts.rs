@@ -13,7 +13,7 @@ use crate::headless_autonomous::HeadlessAutonomous;
 use crate::mode::{AppMode, RunOptions};
 use crate::print_runtime::ProviderTargetSlot;
 
-use std::io::{self, Write, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 /// The session header line: the session file's `type: "session"` entry in
@@ -184,13 +184,15 @@ pub(super) async fn run_prompts_and_emit(
             if !stdout_dead.load(Ordering::Relaxed) {
                 let mut stdout = io::stdout().lock();
                 match writeln!(stdout, "{header}") {
-                    Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                         stdout_dead.store(true, Ordering::Relaxed);
                     }
-                    Err(_) => {}
+                    // Success and any other write error are the same here:
+                    // the header is best-effort and has no second attempt.
+                    Ok(()) | Err(_) => {}
                 }
-            }        }
+            }
+        }
         let stdout_dead_cb = Arc::clone(&stdout_dead);
         unsubscribe = Some(
             engine
@@ -203,13 +205,16 @@ pub(super) async fn run_prompts_and_emit(
                             if !stdout_dead.load(Ordering::Relaxed) {
                                 let mut stdout = io::stdout().lock();
                                 match writeln!(stdout, "{json}") {
-                                    Ok(()) => {}
                                     Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                                         stdout_dead.store(true, Ordering::Relaxed);
                                     }
-                                    Err(_) => {}
+                                    // As for the header: a successful or
+                                    // otherwise failed event write ends the
+                                    // same way.
+                                    Ok(()) | Err(_) => {}
                                 }
-                            }                        }
+                            }
+                        }
                         Ok(())
                     })
                 })

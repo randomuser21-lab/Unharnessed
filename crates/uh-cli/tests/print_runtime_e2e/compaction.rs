@@ -596,4 +596,3 @@ fn print_mode_text_prints_the_answer_after_a_too_short_skip() {
         "the skip is disclosed on stderr: {stderr}"
     );
 }
-

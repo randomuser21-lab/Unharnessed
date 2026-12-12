@@ -186,7 +186,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     }
 
     if parsed.version {
-        crate::stdout_line(&crate::config::version());
+        crate::stdout_line(crate::config::version());
         return Ok(0);
     }
     if parsed.help {
@@ -294,7 +294,9 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             }
         }
     };
-    let stdin_content = deferred_stdin.as_mut().and_then(|read| read.finish());
+    let stdin_content = deferred_stdin
+        .as_mut()
+        .and_then(piped_stdin::DeferredStdinRead::finish);
     let initial_message = initial_message::build_initial_message(
         &mut cli_messages,
         file_text.as_deref(),

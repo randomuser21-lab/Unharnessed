@@ -125,7 +125,9 @@ fn with_image_route_catalog<R>(
     if still_stale {
         *guard = Some(catalog);
     }
-    f(guard.as_ref().expect("image route catalog just built or already present"))
+    f(guard
+        .as_ref()
+        .expect("image route catalog just built or already present"))
 }
 
 /// The full catalog resolution over `agent_dir` (the memo's slow path): the

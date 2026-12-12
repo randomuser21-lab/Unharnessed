@@ -861,7 +861,8 @@ mod tests {
     #[test]
     fn accumulator_caps_runaway_argument_text() {
         // Construction past the cap truncates with a marker and stays capped.
-        let mut acc = StreamingJsonAccumulator::new("x".repeat(MAX_ACCUMULATED_ARGUMENT_BYTES + 16));
+        let mut acc =
+            StreamingJsonAccumulator::new("x".repeat(MAX_ACCUMULATED_ARGUMENT_BYTES + 16));
         assert!(acc.text().len() <= MAX_ACCUMULATED_ARGUMENT_BYTES);
         assert!(acc.text().ends_with(ARGUMENT_TRUNCATION_MARKER));
         let capped = acc.text().to_string();

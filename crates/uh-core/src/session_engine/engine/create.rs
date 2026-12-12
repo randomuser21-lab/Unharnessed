@@ -44,9 +44,8 @@ async fn mcp_gating(
     // so the join cannot wait for engine shutdown — the handle is tracked
     // here, where the task is spawned.
     let mut gating_tasks = tokio::task::JoinSet::new();
-    gating_tasks.spawn_blocking(move || {
-        crate::mcp::McpManager::prompt_gating(user_servers, &agent_dir)
-    });
+    gating_tasks
+        .spawn_blocking(move || crate::mcp::McpManager::prompt_gating(user_servers, &agent_dir));
     let joined = gating_tasks.join_next().await;
     gating_tasks.shutdown().await;
     let (generic_servers, manager) = joined

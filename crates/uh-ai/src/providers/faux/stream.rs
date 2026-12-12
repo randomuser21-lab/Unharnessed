@@ -61,20 +61,18 @@ pub(super) async fn stream_with_deltas(
         partial: PartialAssistantMessage::new(partial.clone()),
     });
 
-    for index in 0..message.content.len() {
+    for (index, block) in message.content.iter().cloned().enumerate() {
         if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             abort_or(writer, &partial);
             return;
         }
-
-        let block = message.content[index].clone();
 
         match block {
             // Un-modeled block: kept verbatim in the streamed message (no
             // modeled streaming event exists for it), so foreign block shapes
             // still round-trip through the faux provider.
             AssistantContent::Raw(value) => {
-                partial.content.push(AssistantContent::Raw(value.clone()));
+                partial.content.push(AssistantContent::Raw(value));
             }
             AssistantContent::Thinking(thinking_block) => {
                 partial

@@ -190,8 +190,7 @@ async fn ensure_kernel_python_uncached(
             // One interpreter for the runtime check and every import: the
             // separate probes each paid a cold interpreter start. The probe
             // is direct — the managed venv's disk memo is never touched.
-            let probe =
-                has_unharnessed_runtime_async(&python_str, &options.python_skills).await;
+            let probe = has_unharnessed_runtime_async(&python_str, &options.python_skills).await;
             if probe.ready {
                 let missing_extras = missing_rlm_extra_import_labels(&probe);
                 if !missing_extras.is_empty() {

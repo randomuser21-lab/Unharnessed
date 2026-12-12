@@ -280,10 +280,10 @@ impl Replay {
                 }
                 let end = match assistant.stop_reason {
                     StopReason::ToolUse => return,
-                    StopReason::Stop | StopReason::Length => ("done", None),
-                    // Un-modeled stop reason: the turn still completed, which
-                    // is the repo-wide convention (uh-agent maps it to Stop).
-                    StopReason::Unknown => ("done", None),
+                    // `Unknown` is the un-modeled stop reason: the turn still
+                    // completed, which is the repo-wide convention (uh-agent
+                    // maps it to Stop).
+                    StopReason::Stop | StopReason::Length | StopReason::Unknown => ("done", None),
                     StopReason::Aborted => ("cancelled", None),
                     StopReason::Error => (
                         "failed",

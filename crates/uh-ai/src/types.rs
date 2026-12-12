@@ -92,9 +92,14 @@ pub struct StreamOptions {
 /// Header names whose values must never appear in `Debug` output (logs,
 /// panic messages): they carry credentials by convention.
 fn is_sensitive_header_name(name: &str) -> bool {
-    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
-        .iter()
-        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+    [
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
 /// Whether a metadata key looks like it carries a credential (an api key or
@@ -211,9 +216,8 @@ pub trait ModelExt {
 /// raw compat is never logged - only the model's identity and the decode
 /// error. The dedup set is keyed by model identity, so it stays catalog-sized.
 fn warn_compat_parse_failed_once(model: &Model, error: &serde_json::Error) {
-    static LOGGED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<String>>,
-    > = std::sync::OnceLock::new();
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
     let logged = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     let key = format!(
         "{}\u{0}{}\u{0}{}\u{0}{error}",

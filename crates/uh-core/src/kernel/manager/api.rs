@@ -15,8 +15,8 @@ use crate::kernel::cancellation::AbortSignal;
 use crate::kernel::live_kernels;
 use crate::kernel::protocol::Request;
 use crate::kernel::shared::{
-    AbortMode, ExecuteOptions, ExecuteResult, ExecuteStatus, KernelChange,
-    KernelShutdownOptions, SNAPSHOT_EXECUTION_TIMEOUT_MS,
+    AbortMode, ExecuteOptions, ExecuteResult, ExecuteStatus, KernelChange, KernelShutdownOptions,
+    SNAPSHOT_EXECUTION_TIMEOUT_MS,
 };
 use crate::kernel::state_snapshot::{RestoreResult, SnapshotResult};
 use crate::platform::process::Signal;

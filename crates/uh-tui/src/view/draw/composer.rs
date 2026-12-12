@@ -523,15 +523,23 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
     let named = width(&model);
     let (stop_w, num_w, word_w, speed_w) =
         (width(&stop), width(&numbers), width(&word), width(&speed));
-    let (stop_e, num_e, word_e, speed_e) =
-        (stop.is_empty(), numbers.is_empty(), word.is_empty(), speed.is_empty());
+    let (stop_e, num_e, word_e, speed_e) = (
+        stop.is_empty(),
+        numbers.is_empty(),
+        word.is_empty(),
+        speed.is_empty(),
+    );
     // The candidate rows, in order: the left part, and the parts the right one
     // joins. The stop mark stands before the numbers, so they stay where they
     // are when it comes and goes; the averages stand after them.
     let candidates = [
         (
             both_w,
-            chain(&[(stop_w, stop_e), (num_w + word_w, num_e && word_e), (speed_w, speed_e)]),
+            chain(&[
+                (stop_w, stop_e),
+                (num_w + word_w, num_e && word_e),
+                (speed_w, speed_e),
+            ]),
             0u8,
         ),
         (

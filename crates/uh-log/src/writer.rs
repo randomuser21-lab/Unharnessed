@@ -243,8 +243,10 @@ impl Writer {
             // No archive wanted: the live file itself is the generation that
             // goes, otherwise the empty rename range below makes the rotation
             // a no-op and the live file grows without bound after the cap.
-            return std::fs::remove_file(&self.path)
-                .map_or_else(|error| error.kind() == std::io::ErrorKind::NotFound, |()| true);
+            return std::fs::remove_file(&self.path).map_or_else(
+                |error| error.kind() == std::io::ErrorKind::NotFound,
+                |()| true,
+            );
         }
         for index in (1..=self.keep).rev() {
             let from = self.archive(index - 1);

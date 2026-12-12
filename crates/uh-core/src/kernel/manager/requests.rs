@@ -3,8 +3,8 @@
 
 use super::host_requests::cap_cell_source;
 use super::{
-    anyhow, lock, merge_signals, oneshot, AbortSignal, ActiveExecution, Arc, AsyncWriteExt,
-    AbortMode, Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus, Instant,
+    anyhow, lock, merge_signals, oneshot, AbortMode, AbortSignal, ActiveExecution, Arc,
+    AsyncWriteExt, Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus, Instant,
     InternalExecuteResult, KernelStartOptions, KernelState, Mutex, ReplKernelManager, Request,
     DEFAULT_MAX_OUTPUT_CHARS, KERNEL_ABORT_GRACE_MS,
 };

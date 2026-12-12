@@ -567,7 +567,10 @@ mod tests {
         };
         assert_eq!(alone("/todo "), Some(("todo".to_string(), 0)));
         assert_eq!(alone("/compact do it"), Some(("compact".to_string(), 5)));
-        assert_eq!(alone("/compact\nline\n日本"), Some(("compact".to_string(), 11)));
+        assert_eq!(
+            alone("/compact\nline\n日本"),
+            Some(("compact".to_string(), 11))
+        );
         assert_eq!(alone("/tidy the docs"), Some(("skill:tidy".to_string(), 8)));
         assert_eq!(alone("/skill:tidy x"), Some(("skill:tidy".to_string(), 1)));
         // The prompt of that name, not the skill.

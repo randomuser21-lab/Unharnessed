@@ -30,10 +30,7 @@ impl McpManager {
     ) {
         let (acp_servers_for_config, integrations) = {
             let manager = manager.lock().unwrap();
-            (
-                manager.acp_servers.clone(),
-                manager.integrations.clone(),
-            )
+            (manager.acp_servers.clone(), manager.integrations.clone())
         };
         handlers.register(
             "mcp.config",

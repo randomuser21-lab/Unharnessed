@@ -40,7 +40,7 @@ const DISCOVERY_API: &str = "openai-completions";
 
 /// Parse a `GET {base_url}/models` response body into discovered models.
 ///
-/// The wire shape is the OpenAI catalog object — `{"object": "list",
+/// The wire shape is the `OpenAI` catalog object — `{"object": "list",
 /// "data": [{"id": ...}, ...]}` — with a bare entry array tolerated, since
 /// several OpenAI-compatible servers serve one. Entries without an `id` are
 /// skipped, never fail the pass.
@@ -56,8 +56,7 @@ pub fn models_from_v1_response(provider: &str, base_url: &str, body: &str) -> Di
             }
         }
     };
-    let entries: &[Value] = if let Some(entries) = parsed.get("data").and_then(Value::as_array)
-    {
+    let entries: &[Value] = if let Some(entries) = parsed.get("data").and_then(Value::as_array) {
         entries
     } else if let Some(entries) = parsed.as_array() {
         // A bare entry array (several OpenAI-compatible servers serve one)
@@ -97,12 +96,9 @@ pub fn model_from_v1_entry(provider: &str, base_url: &str, entry: &Value) -> Opt
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(id);
-    let context_window = first_u64(
-        entry,
-        &["context_length", "context_window", "context_size"],
-    )
-    .filter(|window| *window > 0)
-    .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let context_window = first_u64(entry, &["context_length", "context_window", "context_size"])
+        .filter(|window| *window > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
     let max_tokens = first_u64(entry, &["max_completion_tokens", "max_output_tokens"])
         .filter(|max| *max > 0)
         .unwrap_or(DEFAULT_MAX_TOKENS);
@@ -153,7 +149,7 @@ fn price_per_million(entry: &Value, key: &str) -> Option<f64> {
         Value::String(string) => string.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    per_token.is_finite().then(|| per_token * 1_000_000.0)
+    per_token.is_finite().then_some(per_token * 1_000_000.0)
 }
 
 /// Input modalities from `architecture.input_modalities`: image support is
@@ -194,7 +190,7 @@ fn client() -> Result<&'static reqwest::Client, String> {
                 .map_err(|error| format!("reqwest client initialization failed: {error}"))
         })
         .as_ref()
-        .map_err(|error| error.clone())
+        .map_err(std::clone::Clone::clone)
 }
 
 /// Fetch `{base_url}/models` and parse the catalog. Request auth mirrors

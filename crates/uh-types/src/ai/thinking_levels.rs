@@ -97,10 +97,7 @@ pub fn clamp_thinking_level(model: &Model, level: ModelThinkingLevel) -> ModelTh
     // clamp against. The requested level passes through unchanged instead of
     // silently becoming `Off`, a level `get_supported_thinking_levels` does
     // not list for such a model.
-    available
-        .first()
-        .copied()
-        .unwrap_or(level)
+    available.first().copied().unwrap_or(level)
 }
 
 /// Identity compare (`modelsAreEqual`): provider plus id.
@@ -255,7 +252,7 @@ mod tests {
         );
         assert!(!supports_thinking(&non_thinking));
         let reasoning = model(true, Some(all_null));
-        assert!(get_supported_thinking_levels(&reasoning).is_empty());
+        assert_eq!(get_supported_thinking_levels(&reasoning), Vec::new());
     }
 
     #[test]

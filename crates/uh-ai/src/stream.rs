@@ -348,9 +348,7 @@ fn message_chars(message: &crate::types::Message) -> u64 {
                 }
                 // Un-modeled block: its verbatim JSON counts toward the
                 // context estimate like any other payload.
-                crate::types::AssistantContent::Raw(value) => {
-                    text_chars(&value.to_string())
-                }
+                crate::types::AssistantContent::Raw(value) => text_chars(&value.to_string()),
                 crate::types::AssistantContent::ToolCall(call) => {
                     text_chars(&call.name)
                         + json_chars(

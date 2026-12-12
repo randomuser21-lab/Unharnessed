@@ -90,25 +90,23 @@ pub fn process_file_arguments(
         // is never pulled whole into RAM just to be dropped. With
         // auto-resize off the raw payload attaches regardless of size, so
         // the read stays unbounded on that arm.
-        let image_cap = auto_resize_images.then(|| (DEFAULT_MAX_BYTES / 4) * 3);
+        let image_cap = auto_resize_images.then_some((DEFAULT_MAX_BYTES / 4) * 3);
         match crate::image_load::load_image_from_file_capped(&mut file, image_cap) {
             // An image: attach the payload (the same sniff the paste path
             // uses), with the auto-resize setting gating the size limit.
             Ok(crate::image_load::ImageLoadOutcome::Image(image)) => {
                 if auto_resize_images && image.data.len() > DEFAULT_MAX_BYTES {
                     let _ = writeln!(
-                    processed.text,
-                    "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
-                );
+                        processed.text,
+                        "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
+                    );
                     continue;
                 }
-                if auto_resize_images
-                    && embedded_bytes + image.data.len() > AGGREGATE_MAX_BYTES
-                {
+                if auto_resize_images && embedded_bytes + image.data.len() > AGGREGATE_MAX_BYTES {
                     let _ = writeln!(
-                    processed.text,
-                    "<file name=\"{resolved}\">[Image omitted: aggregate @file size limit reached.]</file>"
-                );
+                        processed.text,
+                        "<file name=\"{resolved}\">[Image omitted: aggregate @file size limit reached.]</file>"
+                    );
                     continue;
                 }
                 embedded_bytes += image.data.len();
@@ -127,7 +125,6 @@ pub fn process_file_arguments(
                     processed.text,
                     "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
                 );
-                continue;
             }
             Ok(crate::image_load::ImageLoadOutcome::NotImage) => {
                 // Bounded read: a multi-GB non-image `@file` must not be
@@ -135,8 +132,8 @@ pub fn process_file_arguments(
                 // Read at most the per-file cap and at most what remains of
                 // the aggregate budget, and note the truncation, keeping
                 // this expansion O(cap) instead of O(file size).
-                let read_limit = DEFAULT_MAX_BYTES
-                    .min(AGGREGATE_MAX_BYTES.saturating_sub(embedded_bytes));
+                let read_limit =
+                    DEFAULT_MAX_BYTES.min(AGGREGATE_MAX_BYTES.saturating_sub(embedded_bytes));
                 // The sniff read a prefix of this same handle; rewind it
                 // instead of reopening the path for the text arm.
                 file.seek(SeekFrom::Start(0))

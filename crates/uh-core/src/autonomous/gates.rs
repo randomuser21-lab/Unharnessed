@@ -490,15 +490,15 @@ fn hash_untracked_path(path: &Path) -> String {
             // large and only its digest is kept.
             let mut hasher = Sha256::new();
             let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
-            let mut hashed: u64 = 0;
+            let mut streamed: u64 = 0;
             loop {
                 let read = match file.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => read,
                     Err(error) => return format!("error:{error}"),
                 };
-                hashed = hashed.saturating_add(read as u64);
-                if hashed > MAX_HASH_BYTES_PER_FILE {
+                streamed = streamed.saturating_add(read as u64);
+                if streamed > MAX_HASH_BYTES_PER_FILE {
                     return format!("file-overflow:{:x}", overflow_stamp());
                 }
                 hasher.update(&buffer[..read]);
@@ -562,21 +562,19 @@ async fn run_child_process(
             tokio::time::timeout(grace, &mut stdout),
             tokio::time::timeout(grace, &mut stderr),
         );
-        let (stdout, stdout_truncated) = match out {
-            Ok(joined) => joined.unwrap_or_else(|_| (String::new(), true)),
-            Err(_) => {
-                stdout.abort();
-                let _ = (&mut stdout).await;
-                (String::new(), true)
-            }
+        let (stdout, stdout_truncated) = if let Ok(joined) = out {
+            joined.unwrap_or_else(|_| (String::new(), true))
+        } else {
+            stdout.abort();
+            let _ = (&mut stdout).await;
+            (String::new(), true)
         };
-        let (stderr, stderr_truncated) = match err {
-            Ok(joined) => joined.unwrap_or_else(|_| (String::new(), true)),
-            Err(_) => {
-                stderr.abort();
-                let _ = (&mut stderr).await;
-                (String::new(), true)
-            }
+        let (stderr, stderr_truncated) = if let Ok(joined) = err {
+            joined.unwrap_or_else(|_| (String::new(), true))
+        } else {
+            stderr.abort();
+            let _ = (&mut stderr).await;
+            (String::new(), true)
         };
         (stdout, stdout_truncated, stderr, stderr_truncated)
     } else {

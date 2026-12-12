@@ -94,6 +94,10 @@ fn rows_blocking(agent_dir: &std::path::Path) -> Vec<ProviderRow> {
         })
         .collect();
     // Connected first, then by name.
-    rows.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+    rows.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     rows
 }

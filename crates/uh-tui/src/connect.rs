@@ -86,7 +86,11 @@ pub(crate) fn page(
     let (top_row, reveal) = place;
     let mut spots = Vec::new();
     let back = ui.over == Some(Spot::Back);
-    let mut title = glyphs("\u{2190} ", if back { Ink::text() } else { Ink::muted() }, 0);
+    let mut title = glyphs(
+        "\u{2190} ",
+        if back { Ink::text() } else { Ink::muted() },
+        0,
+    );
     title.extend(glyphs(name, Ink::text().bold(), 0));
     let title = fit(title, inner);
     canvas.put(MARGIN, 2, MARGIN + column, &title, 1.0);
@@ -122,4 +126,3 @@ pub(crate) fn page(
     }
     Screen::page(most, first, spots)
 }
-

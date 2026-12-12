@@ -98,10 +98,7 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
             .to_string();
         *components.last_mut().unwrap() = stripped;
     }
-    if components
-        .last()
-        .is_some_and(|name| name == "unharnessed")
-    {
+    if components.last().is_some_and(|name| name == "unharnessed") {
         return HolderFlavor::ThisBuild;
     }
     if let Some(index) = components

@@ -63,7 +63,10 @@ fn iso_stamp_uses_the_js_extended_year_outside_four_digits() {
     // Finding #33: `{year:04}` emitted "10000-01-01" where
     // `Date.prototype.toISOString` emits "+010000-01-01".
     assert_eq!(format_iso(253_402_300_799_999), "9999-12-31T23:59:59.999Z");
-    assert_eq!(format_iso(253_402_300_800_000), "+010000-01-01T00:00:00.000Z");
+    assert_eq!(
+        format_iso(253_402_300_800_000),
+        "+010000-01-01T00:00:00.000Z"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -89,7 +92,8 @@ impl LogDir {
     }
 
     fn archive(&self, index: u32) -> PathBuf {
-        self.live().with_file_name(format!("{}.{index}", crate::LOG_FILE))
+        self.live()
+            .with_file_name(format!("{}.{index}", crate::LOG_FILE))
     }
 
     fn write(into: &std::path::Path, bytes: usize) {
@@ -153,7 +157,10 @@ fn keep_zero_drops_the_live_file_instead_of_growing_it() {
     }
     assert_eq!(writer.lost_lines(), 0);
     assert!(!log.archive(1).exists(), "no archive is wanted");
-    assert!(LogDir::size(&log.live()) <= 130, "the cap applies to the live file");
+    assert!(
+        LogDir::size(&log.live()) <= 130,
+        "the cap applies to the live file"
+    );
 }
 
 #[test]
@@ -170,9 +177,17 @@ fn restart_over_a_full_live_file_rotates_once() {
         writer.append(&line(index, 30));
     }
     assert_eq!(writer.lost_lines(), 0);
-    assert_eq!(LogDir::size(&log.archive(1)), 100, "the old live file is the archive");
+    assert_eq!(
+        LogDir::size(&log.archive(1)),
+        100,
+        "the old live file is the archive"
+    );
     assert!(!log.archive(2).exists(), "one rotation, not one per line");
-    assert_eq!(LogDir::size(&log.live()), 60, "the live file restarted small");
+    assert_eq!(
+        LogDir::size(&log.live()),
+        60,
+        "the live file restarted small"
+    );
 }
 
 #[test]
@@ -184,8 +199,16 @@ fn a_line_longer_than_the_cap_does_not_evict_an_archive() {
     let writer = Writer::with_limits(log.live(), 100, 2);
     writer.append(&line(0, 500));
     assert_eq!(writer.lost_lines(), 0);
-    assert_eq!(LogDir::size(&log.archive(1)), 40, "the archive is untouched");
-    assert_eq!(LogDir::size(&log.live()), 500, "the oversized line is written whole");
+    assert_eq!(
+        LogDir::size(&log.archive(1)),
+        40,
+        "the archive is untouched"
+    );
+    assert_eq!(
+        LogDir::size(&log.live()),
+        500,
+        "the oversized line is written whole"
+    );
 }
 
 #[test]
