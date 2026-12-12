@@ -456,6 +456,56 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
     Some(found.render_help().to_string())
 }
 
+/// The command path the leading words name: the longest prefix of `words`
+/// that clap declares as commands (`["mcp", "list"]` for `mcp list --help`,
+/// `["mcp"]` for `mcp bogus --help`), walked over the tree once.
+#[must_use]
+pub(crate) fn command_path(words: &[String]) -> Vec<String> {
+    let mut command = command_tree();
+    let mut path = Vec::new();
+    for word in words {
+        let next = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == word.as_str())
+            .cloned();
+        let Some(next) = next else { break };
+        path.push(word.clone());
+        command = next;
+    }
+    path
+}
+
+/// Whether `name` is a command clap declares, plus the `help` verb (which a
+/// message may also start with, so only the help router treats it as one).
+fn is_declared_command(name: &str) -> bool {
+    name == "help" || command_names().iter().any(|known| known == name)
+}
+
+/// The help page the argv asks for, read once: `help <command...>`, or a
+/// `--help`/`-h` before the `--` separator in a command's own words. `None`
+/// when the argv asks for no page: `help me fix the tests` is a message, and
+/// the tree's own `--help` stays clap's (its parse reports a malformed flag
+/// before any help is rendered).
+#[must_use]
+pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
+    if args.first().map(String::as_str) == Some("help") {
+        let words = help_words(&args[1..])?;
+        // `help <word clap does not own>` asks about nothing.
+        if words.is_empty() || is_declared_command(&words[0]) {
+            return Some(words);
+        }
+        return None;
+    }
+    if !is_declared_command(args.first()?) {
+        return None;
+    }
+    let separator = args.iter().position(|arg| arg == "--");
+    let flag = args.iter().enumerate().position(|(index, arg)| {
+        index > 0 && (arg == "--help" || arg == "-h") && separator.is_none_or(|sep| index < sep)
+    })?;
+    Some(command_path(&args[..flag]))
+}
+
 /// Every top-level command name clap declares.
 #[must_use]
 pub fn command_names() -> Vec<String> {
