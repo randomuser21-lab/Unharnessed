@@ -3,11 +3,12 @@
 //!
 //! - `session/list` `{ cwd? }` answers `{ sessions }`, the newest first, the
 //!   ones started in `cwd` only when it is given. Each is `{ sessionId, cwd,
-//!   title?, updatedAt, _meta.unharnessed: { path, current? } }`: `title` is
-//!   the start of its first prompt; `updatedAt` its file's last write;
-//!   `path` its file, which `--resume` opens; `current` marks this process's
-//!   own. A session nothing was asked in has no file yet, so it is not
-//!   listed.
+//!   title?, updatedAt, _meta.unharnessed: { path, current?, format } }`:
+//!   `title` is the start of its first prompt; `updatedAt` its file's last
+//!   write; `path` its file, which `--resume` opens; `current` marks this
+//!   process's own; `format` its header version and whether this build loads
+//!   it (a session an older build wrote is listed, and cannot be opened). A
+//!   session nothing was asked in has no file yet, so it is not listed.
 //! - `session/load` (`mod.rs`) replays the session this process was started
 //!   on (`--resume`) as `session/update`s, one turn after the other: what
 //!   started it (`turnStart`, then the prompt's `user_message_chunk`s), what
@@ -83,6 +84,7 @@ pub(super) fn list(
                     unharnessed: uh_types::acp::types::SessionListEntryMetaInner {
                         path: path.display().to_string(),
                         current: session_is_current,
+                        format: Some(session.format),
                     },
                 }),
             };
@@ -99,6 +101,7 @@ struct Saved {
     cwd: String,
     title: Option<String>,
     modified: SystemTime,
+    format: uh_types::acp::types::SessionFormat,
 }
 
 /// The header and the first prompt of a session file; `None` when it is
@@ -136,6 +139,12 @@ fn read_saved(path: &Path) -> Option<Saved> {
         cwd: header.cwd,
         title: title_of(&prompt),
         modified,
+        // The same check the `--continue` selection makes, so a row the list
+        // calls loadable is a row the selection will actually take.
+        format: uh_types::acp::types::SessionFormat {
+            version: header.version,
+            loadable: uh_core::session::discovery::session_file_loadable(path),
+        },
     })
 }
 
