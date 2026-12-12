@@ -104,6 +104,8 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                             .saturating_add(counted_chars(&call.name))
                             .saturating_add(arguments);
                     }
+                    // Un-modeled block: no estimate beats rejecting the row.
+                    uh_types::ai::AssistantContentBlock::Raw(_) => {}
                 }
             }
             div4(total)

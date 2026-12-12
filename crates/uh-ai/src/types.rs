@@ -276,7 +276,10 @@ pub fn done_reason(reason: StopReason) -> Option<DoneStopReason> {
         StopReason::Stop => Some(DoneStopReason::Stop),
         StopReason::Length => Some(DoneStopReason::Length),
         StopReason::ToolUse => Some(DoneStopReason::ToolUse),
-        StopReason::Error | StopReason::Aborted => None,
+        // Un-modeled reason: not a modeled done form - route to the
+        // error-event arm like error/aborted so the unexpected value
+        // surfaces instead of masquerading as a clean stop.
+        StopReason::Error | StopReason::Aborted | StopReason::Unknown => None,
     }
 }
 
@@ -300,6 +303,9 @@ impl MessageExt for Message {
             Message::User(_) => "user",
             Message::Assistant(_) => "assistant",
             Message::ToolResult(_) => "toolResult",
+            // Un-modeled row: the original role string lives in the raw
+            // value; the static tag keeps the trait's wire vocabulary.
+            Message::Raw(_) => "unknown",
         }
     }
 }

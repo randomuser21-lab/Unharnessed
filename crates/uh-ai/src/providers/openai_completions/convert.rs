@@ -57,6 +57,10 @@ pub(crate) fn convert_messages(
         }
 
         match msg {
+            // Un-modeled row: the OpenAI wire has no shape for it - drop it
+            // from the request (it survives in the session store) rather
+            // than sending an API-invalid role.
+            Message::Raw(_) => {}
             Message::User(user) => match &user.content {
                 UserMessageContent::Text(text) => params.push(json!({
                     "role": "user",

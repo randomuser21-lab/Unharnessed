@@ -101,6 +101,9 @@ fn message_timestamp(message: &crate::types::Message) -> u64 {
         crate::types::Message::User(user) => user.timestamp,
         crate::types::Message::Assistant(assistant) => assistant.timestamp,
         crate::types::Message::ToolResult(result) => result.timestamp,
+        // Un-modeled row: no modeled timestamp - 0 keeps the estimator's
+        // contract (the raw row's own field survives in the session store).
+        crate::types::Message::Raw(_) => 0,
     }
 }
 
@@ -328,6 +331,9 @@ fn whole_request_tokens(context: &Context) -> u64 {
 
 fn message_chars(message: &crate::types::Message) -> u64 {
     match message {
+        // Un-modeled row: its verbatim JSON counts toward the context
+        // estimate like any other payload.
+        crate::types::Message::Raw(value) => text_chars(&value.to_string()),
         crate::types::Message::User(user) => match &user.content {
             crate::types::UserMessageContent::Text(text) => text_chars(text),
             crate::types::UserMessageContent::Blocks(blocks) => user_content_block_chars(blocks),
@@ -339,6 +345,11 @@ fn message_chars(message: &crate::types::Message) -> u64 {
                 crate::types::AssistantContent::Text(text) => text_chars(&text.text),
                 crate::types::AssistantContent::Thinking(thinking) => {
                     text_chars(&thinking.thinking)
+                }
+                // Un-modeled block: its verbatim JSON counts toward the
+                // context estimate like any other payload.
+                crate::types::AssistantContent::Raw(value) => {
+                    text_chars(&value.to_string())
                 }
                 crate::types::AssistantContent::ToolCall(call) => {
                     text_chars(&call.name)

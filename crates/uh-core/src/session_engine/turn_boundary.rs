@@ -89,6 +89,9 @@ impl TurnBoundaryRequests {
                         "input": model_info.input.iter().map(|input| match input {
                             uh_types::ai::ModelInput::Text => "text",
                             uh_types::ai::ModelInput::Image => "image",
+                            // Un-modeled modality: its own wire name, so a
+                            // newer catalog value is surfaced not lost.
+                            uh_types::ai::ModelInput::Other => "other",
                         }).collect::<Vec<&str>>(),
                     }))
                 })
