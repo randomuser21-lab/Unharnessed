@@ -123,17 +123,22 @@ pub fn init_in_with(dir: &Path, max_bytes: u64, keep: u32) -> Option<PathBuf> {
     )))
 }
 
-/// Publish the subscriber, unless one is already installed. A second global
-/// default is impossible; keep the first sink and report its path so the
-/// caller's diagnostics stay truthful.
+/// Install the global default, then publish the sink. A second global default
+/// is impossible, so the first call wins; the path is only reported once the
+/// subscriber `tracing` dispatches to is the one it names.
 fn install(subscriber: Arc<HarnessSubscriber>) -> Option<PathBuf> {
-    if SUBSCRIBER.set(Arc::clone(&subscriber)).is_err() {
-        return SUBSCRIBER.get().map(|installed| installed.path());
+    if let Some(installed) = SUBSCRIBER.get() {
+        return Some(installed.path());
     }
-    // A test harness that installed its own subscriber keeps it: the global
-    // default is a one-shot slot and must never panic here.
-    let _ = tracing::subscriber::set_global_default(subscriber);
-    SUBSCRIBER.get().map(|installed| installed.path())
+    // The global default is a one-shot slot owned by `tracing`: when another
+    // subscriber already holds it (an embedding host, a test harness), ours
+    // is unreachable through the API and no path may be reported for it — a
+    // `log = <path>` diagnostic for a file nobody writes is worse than none.
+    if tracing::subscriber::set_global_default(Arc::clone(&subscriber)).is_err() {
+        return None;
+    }
+    let _ = SUBSCRIBER.set(subscriber);
+    log_path()
 }
 
 /// The log file the process writes to, once the sink is installed.
