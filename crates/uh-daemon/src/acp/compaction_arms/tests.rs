@@ -411,8 +411,17 @@ async fn overflow_retry_that_overflows_again_reports_once() {
     );
     let metas = AcpTestBed::compaction_metas(&notifications);
     assert_eq!(metas.len(), 2, "the run + the report: {metas:?}");
+    assert_eq!(metas[0]["outcome"], "ran", "{metas:?}");
     assert_eq!(metas[0]["summary"], "the summary");
-    assert_eq!(metas[1], json!({}));
+    // This assertion used to be `metas[1] == json!({})`: it pinned the very
+    // frame errors C3 is about, where a FAILED recovery and a SKIPPED one were
+    // the same payload and the reason existed only in a `stderr` line.
+    assert_eq!(metas[1]["outcome"], "failed", "{metas:?}");
+    assert_eq!(
+        metas[1]["error"],
+        "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+        "the failure's reason rides the frame: {metas:?}"
+    );
     // The durable disclosure row carries the TS report text.
     let entries = bed.entries().await;
     let rows = entries

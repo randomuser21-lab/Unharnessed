@@ -840,7 +840,7 @@ impl AgentSession {
         let row = crate::session_engine::messages::create_compaction_outcome_message(
             content, reason, outcome,
         );
-        {
+        let write_error = {
             let mut session = self.session.lock().await;
             let (_, write_error) = session.append_custom_message_retained(
                 &row.custom_type,
@@ -848,10 +848,8 @@ impl AgentSession {
                 row.display,
                 row.details.clone(),
             );
-            if let Some(error) = write_error {
-                eprintln!("uh-core: compaction outcome row not persisted: {error}");
-            }
-        }
+            write_error
+        };
         // TS pushes the row onto `agent.state.messages` after the append:
         // the live context owns the disclosure; the loop's converter filters
         // custom rows out of the provider request.
@@ -862,7 +860,16 @@ impl AgentSession {
             // and no window where a concurrent writer's rows are dropped.
             self.agent.append_messages(vec![loop_message]).await;
         }
-        Ok(row)
+        // The row is retained in memory either way (that is the point of the
+        // retained append), but a failed disk write is RETURNED instead of
+        // printed: the caller's frame is the only surface a client reads, and
+        // the disclosure was promised to be durable.
+        match write_error {
+            Some(error) => Err(anyhow::anyhow!(
+                "the compaction outcome row was retained in memory but not persisted: {error}"
+            )),
+            None => Ok(row),
+        }
     }
 
     /// Move the session back to `entry_id`, an entry on its current

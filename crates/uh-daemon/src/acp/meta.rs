@@ -284,14 +284,30 @@ pub struct UnharnessedCommandMeta {
     pub severity: String,
 }
 
-/// One compaction that ran during the session.
+/// One compaction that ended during the session: what ran, or — when nothing
+/// ran — WHICH way it did not.
+///
+/// `outcome` is the discriminator that makes the frame readable. Before it,
+/// a failed auto-compaction, a skipped one and a cancelled one published the
+/// same `{tokensBefore: null, summary: null}` payload, so a client could not
+/// tell "nothing to do" from "the summarizer returned 429", nor show why. The
+/// three used to be distinguishable only in the durable `compaction_outcome`
+/// row — which a client never sees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedCompactionMeta {
+    /// `ran`, `skipped`, `cancelled` or `failed`, the same vocabulary as the
+    /// durable `compaction_outcome` row's `outcome`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Why an unsuccessful run ended the way it did (the disclosure text the
+    /// durable row carries), so the reason survives the frame too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Wrap an unharnessed payload in its namespaced `_meta` envelope.

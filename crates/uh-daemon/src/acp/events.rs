@@ -6,6 +6,8 @@
 
 use serde_json::{json, Value};
 
+use uh_core::session_engine::messages::CompactionOutcomeKind;
+
 use super::meta::UnharnessedSessionMeta;
 use super::types::{AcpSessionUpdate, TextBlock, ToolCallContent};
 use super::types::{AcpToolKind, AcpToolStatus};
@@ -86,10 +88,18 @@ pub enum AcpEngineEvent {
         result: Value,
         is_error: bool,
     },
-    /// A compaction ran (session `/compact` or an auto-compaction cut).
+    /// A compaction ended (session `/compact` or an auto-compaction cut): what
+    /// ran, or which way it did not.
     CompactionEnd {
+        /// The result, present only when `outcome` is `Ran`.
         tokens_before: Option<u64>,
         summary: Option<String>,
+        /// How it ended. Without it, a failed auto-compaction, a skipped one
+        /// and a cancelled one published one indistinguishable frame.
+        outcome: CompactionEndOutcome,
+        /// Why an unsuccessful run ended that way (the same text the durable
+        /// `compaction_outcome` row carries), so the client can show it.
+        error: Option<String>,
     },
     /// One compression block was journaled (the dynamic compaction's fold).
     ContextFold {
@@ -106,6 +116,46 @@ pub enum AcpEngineEvent {
         band: Option<u64>,
         escalation: bool,
     },
+}
+
+/// Which way a `compaction_end` ended.
+///
+/// The vocabulary is the durable `compaction_outcome` row's
+/// ([`CompactionOutcomeKind::wire`]): `skipped` / `cancelled` / `failed`, plus
+/// `ran` for the one case that carries the compaction's own result. Three of
+/// those used to render the SAME `compaction_end` payload
+/// (`{tokensBefore: null, summary: null}`), so a client could not tell "nothing
+/// to do" from "the summarizer failed" — and the reason lived only in a
+/// `stderr` line that a restart erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionEndOutcome {
+    Ran,
+    Skipped,
+    Cancelled,
+    Failed,
+}
+
+impl CompactionEndOutcome {
+    /// The wire string (`_meta.unharnessed.compaction.outcome`).
+    #[must_use]
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::Skipped => CompactionOutcomeKind::Skipped.wire(),
+            Self::Cancelled => CompactionOutcomeKind::Cancelled.wire(),
+            Self::Failed => CompactionOutcomeKind::Failed.wire(),
+        }
+    }
+
+    /// The outcome of a run that did not happen.
+    #[must_use]
+    pub fn of_kind(kind: CompactionOutcomeKind) -> Self {
+        match kind {
+            CompactionOutcomeKind::Skipped => Self::Skipped,
+            CompactionOutcomeKind::Cancelled => Self::Cancelled,
+            CompactionOutcomeKind::Failed => Self::Failed,
+        }
+    }
 }
 
 impl AcpEngineEvent {
@@ -226,11 +276,15 @@ pub fn acp_updates_for_event(
         AcpEngineEvent::CompactionEnd {
             tokens_before,
             summary,
+            outcome,
+            error,
         } => {
             vec![session_info_update(&UnharnessedSessionMeta {
                 compaction: Some(super::meta::UnharnessedCompactionMeta {
+                    outcome: Some(outcome.wire().to_string()),
                     tokens_before: *tokens_before,
                     summary: summary.clone(),
+                    error: error.clone(),
                 }),
                 ..Default::default()
             })]
@@ -575,6 +629,8 @@ mod tests {
             &AcpEngineEvent::CompactionEnd {
                 tokens_before: Some(1234),
                 summary: Some("a summary".into()),
+                outcome: CompactionEndOutcome::Ran,
+                error: None,
             },
             &mut state,
         );
@@ -582,21 +638,96 @@ mod tests {
         assert_eq!(value["sessionUpdate"], "session_info_update");
         assert_eq!(
             meta_of(&value)["compaction"],
-            json!({ "tokensBefore": 1234, "summary": "a summary" })
+            json!({ "outcome": "ran", "tokensBefore": 1234, "summary": "a summary" })
         );
-        // A skipped compaction still publishes the empty payload, matching
-        // the TS compaction_end with result undefined.
+        // A skipped compaction publishes its own outcome (this test used to
+        // assert the bare `{}` — it pinned the very frame errors C3 is about,
+        // where skipped, cancelled and failed were indistinguishable).
         let updates = acp_updates_for_event(
             &AcpEngineEvent::CompactionEnd {
                 tokens_before: None,
                 summary: None,
+                outcome: CompactionEndOutcome::Skipped,
+                error: Some("Auto-compaction skipped: nothing to summarize".into()),
             },
             &mut state,
         );
         assert_eq!(
             meta_of(&updates[0].to_bare_value())["compaction"],
-            json!({})
+            json!({
+                "outcome": "skipped",
+                "error": "Auto-compaction skipped: nothing to summarize",
+            })
         );
+    }
+
+    /// errors C3, the frame half: a FAILED auto-compaction and a SKIPPED one
+    /// are two different frames, and the failure carries its reason.
+    ///
+    /// Failure list (before the code):
+    ///  1. the two payloads are byte-identical (`{tokensBefore: null,
+    ///     summary: null}`), so no client can tell them apart — the state at
+    ///     HEAD;
+    ///  2. the failure's reason exists only in the durable outcome row and a
+    ///     `stderr` line, so the frame says "something ended" and nothing else;
+    ///  3. a `ran` compaction loses its result fields (the discriminator
+    ///     replaces them instead of joining them);
+    ///  4. `cancelled` collides with either of the other two.
+    #[test]
+    fn a_failed_compaction_is_distinguishable_from_a_skipped_one() {
+        let mut state = MappingState::default();
+        let failed = acp_updates_for_event(
+            &AcpEngineEvent::CompactionEnd {
+                tokens_before: None,
+                summary: None,
+                outcome: CompactionEndOutcome::Failed,
+                error: Some("Auto-compaction failed: HTTP 429".into()),
+            },
+            &mut state,
+        );
+        let skipped = acp_updates_for_event(
+            &AcpEngineEvent::CompactionEnd {
+                tokens_before: None,
+                summary: None,
+                outcome: CompactionEndOutcome::Skipped,
+                error: Some("Auto-compaction skipped: nothing to do".into()),
+            },
+            &mut state,
+        );
+        let cancelled = acp_updates_for_event(
+            &AcpEngineEvent::CompactionEnd {
+                tokens_before: None,
+                summary: None,
+                outcome: CompactionEndOutcome::Cancelled,
+                error: Some("Compaction cancelled".into()),
+            },
+            &mut state,
+        );
+        let failed = meta_of(&failed[0].to_bare_value())["compaction"].clone();
+        let skipped = meta_of(&skipped[0].to_bare_value())["compaction"].clone();
+        let cancelled = meta_of(&cancelled[0].to_bare_value())["compaction"].clone();
+        assert_ne!(failed, skipped, "a failure still renders a skip: {failed}");
+        assert_ne!(failed, cancelled, "a failure still renders a cancel: {failed}");
+        assert_ne!(skipped, cancelled, "{skipped} vs {cancelled}");
+        assert_eq!(failed["outcome"], "failed", "{failed}");
+        assert_eq!(failed["error"], "Auto-compaction failed: HTTP 429", "{failed}");
+        assert_eq!(skipped["outcome"], "skipped", "{skipped}");
+        assert_eq!(cancelled["outcome"], "cancelled", "{cancelled}");
+        // 3: a ran compaction keeps its result AND its outcome.
+        let ran = acp_updates_for_event(
+            &AcpEngineEvent::CompactionEnd {
+                tokens_before: Some(9),
+                summary: Some("s".into()),
+                outcome: CompactionEndOutcome::Ran,
+                error: None,
+            },
+            &mut state,
+        );
+        let ran = meta_of(&ran[0].to_bare_value())["compaction"].clone();
+        assert_eq!(ran["outcome"], "ran", "{ran}");
+        assert_eq!(ran["tokensBefore"], 9, "{ran}");
+        assert_eq!(ran["summary"], "s", "{ran}");
+        assert!(ran.get("error").is_none(), "{ran}");
     }
 
     // D2a: the three dynamic-compaction events, once each, with their fields

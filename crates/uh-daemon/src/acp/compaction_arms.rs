@@ -14,10 +14,14 @@
 //! (`agent_engine.rs` / `auto_compaction.rs` / `overflow_compaction.rs`).
 //!
 //! Wire shapes: every arm outcome publishes the ACP `compaction_end`
-//! mapping — a ran compaction carries `tokensBefore`/`summary`, every
-//! skipped, failed, or cancelled run carries the empty payload (TS
-//! `compaction_end` with `result: undefined`). `compaction_start` has no
-//! ACP mapping (the TS adapter drops it), so no start frame goes out.
+//! mapping — a ran compaction carries `tokensBefore`/`summary` and
+//! `outcome: ran`; a skipped, failed or cancelled run carries its own
+//! `outcome` (`skipped` / `failed` / `cancelled`) plus the reason in
+//! `error`. The three unsuccessful outcomes used to publish one identical
+//! empty payload (TS `compaction_end` with `result: undefined`), which no
+//! client could tell apart; the durable `compaction_outcome` row still
+//! records the same vocabulary. `compaction_start` has no ACP mapping (the
+//! TS adapter drops it), so no start frame goes out.
 //! The durable `compaction_outcome` disclosure row for unsuccessful runs
 //! is persisted through the uh-core session seam, exactly like the
 //! daemon arms.
@@ -37,7 +41,7 @@ use uh_types::ai::{AssistantMessage, Model};
 
 use crate::overflow_compaction::{OverflowRecovery, OVERFLOW_RECOVERY_FAILED_MESSAGE};
 
-use super::events::AcpEngineEvent;
+use super::events::{AcpEngineEvent, CompactionEndOutcome};
 use super::session::AcpSession;
 use super::AcpModeState;
 
@@ -235,7 +239,8 @@ impl AcpSession {
         let reason = CompactionOutcomeReason::Threshold;
         match outcome {
             Ok(CompactOutcome::Ran(run)) => {
-                publish_compaction_end(self, Some(&run.result)).await;
+                publish_compaction_end(self, Some(&run.result), CompactionEndOutcome::Ran, None)
+                    .await;
             }
             Ok(CompactOutcome::Skipped(message)) => {
                 let text = format!("Auto-compaction skipped: {message}");
@@ -349,7 +354,8 @@ impl AcpSession {
         let outcome = run_compaction(self, engine, model, api_key).await;
         match outcome {
             Ok(CompactOutcome::Ran(run)) => {
-                publish_compaction_end(self, Some(&run.result)).await;
+                publish_compaction_end(self, Some(&run.result), CompactionEndOutcome::Ran, None)
+                    .await;
                 // The compaction rebuild re-adds the error turn from the
                 // kept tail: drop it again so the retried request is
                 // free of it (TS will-retry branch).
@@ -429,18 +435,22 @@ async fn run_compaction(
 }
 
 /// Publish the ACP `compaction_end` mapping for one arm outcome: a ran
-/// compaction carries its result, every other outcome carries the empty
-/// payload (TS `compaction_end` with `result: undefined`).
-async fn publish_compaction_end(session: &AcpSession, ran: Option<&CompactionResult>) {
-    let event = match ran {
-        Some(result) => AcpEngineEvent::CompactionEnd {
-            tokens_before: Some(result.tokens_before),
-            summary: Some(result.summary.clone()),
-        },
-        None => AcpEngineEvent::CompactionEnd {
-            tokens_before: None,
-            summary: None,
-        },
+/// compaction carries its result, and every other outcome carries WHICH way it
+/// did not run plus the reason (errors C3: `skipped`, `cancelled` and `failed`
+/// used to publish one identical empty payload, so a client could not tell
+/// "nothing to do" from "the summarizer failed", and the reason existed only
+/// as a `stderr` line).
+async fn publish_compaction_end(
+    session: &AcpSession,
+    ran: Option<&CompactionResult>,
+    outcome: CompactionEndOutcome,
+    error: Option<String>,
+) {
+    let event = AcpEngineEvent::CompactionEnd {
+        tokens_before: ran.map(|result| result.tokens_before),
+        summary: ran.map(|result| result.summary.clone()),
+        outcome,
+        error,
     };
     session.publish_engine_event(&event).await;
 }
@@ -455,15 +465,29 @@ async fn end_compaction_unsuccessfully(
     outcome: CompactionOutcomeKind,
     message: &str,
 ) {
-    engine
+    // The disclosure row is best-effort by nature (the write can fail), but the
+    // FRAME is not: the reason the arm ended this way rides it either way, and
+    // a failed write is reported in the same text instead of being printed to a
+    // stream no client reads.
+    let write_error = engine
         .session
         .record_compaction_outcome(reason, outcome, message)
         .await
-        .inspect_err(|error| {
-            eprintln!("uh-daemon: compaction outcome persistence failed: {error:#}");
-        })
-        .ok();
-    publish_compaction_end(session, None).await;
+        .err()
+        .map(|error| format!("{error:#}"));
+    let error = match write_error {
+        Some(write_error) => format!(
+            "{message} (the disclosure row was not persisted: {write_error})"
+        ),
+        None => message.to_string(),
+    };
+    publish_compaction_end(
+        session,
+        None,
+        CompactionEndOutcome::of_kind(outcome),
+        Some(error),
+    )
+    .await;
 }
 // The unit battery lives in the child module (compaction_arms::tests);
 // the faux-provider std lock note moves with it (the async tests hold
