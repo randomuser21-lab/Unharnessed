@@ -15,7 +15,7 @@ use crate::draft::Laid;
 use crate::float::{self, Row};
 use crate::fold::Fold;
 use crate::history;
-use crate::line::{cells, Line};
+use crate::line::{cells, Lift, Line};
 use crate::markdown;
 use crate::markdown::Pages;
 use crate::mention::{mentions, name_of, Paths};
@@ -27,7 +27,7 @@ use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{sunk, ACCENT, INK, PYTHON_BLUE, RAISED, RAISED_2};
 
 use super::hit::{Area, Hit, Screen};
-use super::kept::{key, still, Kept, KeptTurn};
+use super::kept::{key, still, Head, Kept, KeptTurn, Key};
 use super::state::{Edited, Editing, Menu, Ui, Waiting};
 use super::{
     CODE_ROWS, GONE, LEAD, LEAVES, MARGIN, MENU_MAX, MENU_MIN, MENU_ROWS, OUTPUT_ROWS,
@@ -62,6 +62,9 @@ pub(crate) fn draw(
         header(canvas, ui, false);
         return history::draw(canvas, chat, ui, history, now);
     }
+    // The rows the pointer can lift are taken again as this page is painted.
+    kept.heads.clear();
+    kept.covered = None;
     let mut spots = header(canvas, ui, true);
     let panel = match (w >= PANEL_FROM, ui.panel) {
         (false, _) => 0,
@@ -79,19 +82,24 @@ pub(crate) fn draw(
     let (composer, box_rows) = (plan.composer, plan.box_rows);
     // A row of the page stays between the conversation and the message box.
     let area = (top, composer - 1 - top, column);
-    let (most, first, length, mut hits, turns) = conversation(canvas, chat, ui, area, now, kept);
+    let mut heads = Vec::new();
+    let (most, first, length, mut hits, turns) =
+        conversation(canvas, chat, ui, area, now, kept, &mut heads);
     let rows = usize::from(area.1);
     // Over the conversation's last rows; a row of the page stays under it.
     let area = (MARGIN, top, composer - 1, column);
-    over(canvas, chat, ui, area, &mut hits, &mut spots);
+    kept.covered = over(canvas, chat, ui, area, &mut hits, &mut spots);
     let area = (MARGIN, composer, column, box_rows);
     let boxed = boxed(canvas, chat, ui, &plan, area);
     spots.extend(boxed.links);
     let mut scrolls = None;
     if panel > 0 {
         let area = (w - panel - 1, top, panel, composer + box_rows - top);
-        scrolls = glass(canvas, chat, ui, area, now, &mut hits, &mut spots);
+        let (scrolled, rows) = glass(canvas, chat, ui, area, now, &mut hits, &mut spots);
+        scrolls = scrolled;
+        heads.extend(rows);
     }
+    kept.heads.append(&mut heads);
     Screen {
         most,
         first,
@@ -166,32 +174,37 @@ fn over(
     area: (u16, u16, u16, u16),
     hits: &mut Vec<Hit>,
     spots: &mut Vec<Area>,
-) {
+) -> Option<u16> {
+    let mut covered = None;
     let menu = match (&ui.pick, &ui.slash, &ui.menu) {
         (Some(pick), ..) => pick::draw(canvas, pick, chat, ui, area),
         (None, Some(slash), _) => slash::draw(canvas, slash, ui, area),
         (None, None, Some(menu)) => self::menu(canvas, menu, ui, area),
         (None, None, None) => None,
     };
-    if let Some((covered, picks)) = menu {
+    if let Some((first, picks)) = menu {
         // A click on it is not one on the line it covers.
-        hits.retain(|hit| hit.y < covered);
+        hits.retain(|hit| hit.y < first);
         spots.extend(picks);
+        covered = Some(first);
     }
     // The read-only plan panel, over the conversation's last rows: the plan
     // the session holds, read when a signal said it may have changed and
     // never here, on the frame path.
     if ui.todo {
         chat.plan.refresh(chat.saved.as_ref());
-        if let Some(covered) = crate::todo::draw(canvas, chat.plan.state(), area) {
-            hits.retain(|hit| hit.y < covered);
+        if let Some(first) = crate::todo::draw(canvas, chat.plan.state(), area) {
+            hits.retain(|hit| hit.y < first);
+            covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
         }
     } else if let Some(index) = chat.side_turn() {
         // The side question (`/btw`) as a transient follow-up over the last rows.
-        if let Some(covered) = side(canvas, &chat.turns[index], area) {
-            hits.retain(|hit| hit.y < covered);
+        if let Some(first) = side(canvas, &chat.turns[index], area) {
+            hits.retain(|hit| hit.y < first);
+            covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
         }
     }
+    covered
 }
 
 /// The message box as it was drawn.
@@ -235,15 +248,15 @@ fn glass(
     now: f64,
     hits: &mut Vec<Hit>,
     spots: &mut Vec<Area>,
-) -> Option<(u16, usize)> {
+) -> (Option<(u16, usize)>, Vec<Head>) {
     if area.2 == RAIL {
         spots.extend(rail(canvas, &chat.kernel, ui, area, now));
-        return None;
+        return (None, Vec::new());
     }
-    let (rows, marks, most) = panel(canvas, &chat.kernel, ui, area, now);
+    let (rows, marks, most, heads) = panel(canvas, &chat.kernel, ui, area, now);
     hits.extend(rows);
     spots.extend(marks);
-    Some((area.0, most))
+    (Some((area.0, most)), heads)
 }
 
 /// What stands over the message in its box, a row each: the message being
@@ -296,6 +309,7 @@ fn conversation(
     area: (u16, u16, u16),
     now: f64,
     kept: &mut Kept,
+    heads: &mut Vec<Head>,
 ) -> (usize, usize, usize, Vec<Hit>, Vec<(usize, usize)>) {
     let (top, rows, text) = area;
     let rows = usize::from(rows);
@@ -312,11 +326,16 @@ fn conversation(
         let seen = part.from < first + rows && part.from + part.rows > first;
         let lines: &[Line] = match (&part.lines, part.turn) {
             (Some(lines), _) => lines,
-            (None, Some(index)) if seen => kept.lines(
-                index,
-                key(&chat.turns[index], index, ui, usize::from(text)),
-                |pages| turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages),
-            ),
+            (None, Some(index)) if seen => {
+                // The key was taken once, in `transcript`; only a part that is
+                // no turn has none, and it is never reached here.
+                let from = part
+                    .key
+                    .unwrap_or_else(|| key(&chat.turns[index], index, ui, usize::from(text)));
+                kept.lines(index, from, |pages| {
+                    turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages)
+                })
+            }
             (None, Some(index)) => {
                 kept.rest(index);
                 continue;
@@ -331,8 +350,14 @@ fn conversation(
                 continue;
             };
             let y = top + cells(row);
-            canvas.line(MARGIN, y, text, line);
+            // The pointer resting on a fold lifts its row as it is painted, so
+            // the rows a turn drew are the same whether it is on them or not.
+            let lifted = lifted_row(line, ui.hover);
+            canvas.line(MARGIN, y, text, lifted.as_ref().unwrap_or(line));
             if let Some(fold) = line.fold {
+                // What this row would be lifted from, for a frame that only
+                // moves the pointer: the row, its width, and itself unlifted.
+                heads.push((MARGIN, y, text, line.clone()));
                 // A message is clicked on its card; a line that folds, anywhere on its row.
                 let (from, to) = match (fold, &line.fill) {
                     (Fold::Prompt(_), Some(fill)) => (fill.from, fill.to.min(text)),
@@ -567,13 +592,11 @@ fn mark(python: bool, shell: bool, failed: bool) -> Vec<Glyph> {
 }
 
 /// The line under the pointer comes up: what is dim on it nears the ink.
-fn lifted(mut glyphs: Vec<Glyph>, hover: bool) -> Vec<Glyph> {
-    if hover {
-        for glyph in &mut glyphs {
-            glyph.ink.alpha += (1.0 - glyph.ink.alpha) * 0.7;
-        }
-    }
-    glyphs
+/// `line` as the pointer leaves it, when that is another row at all: `None`
+/// while nothing about it changes, which is every row without a lift.
+fn lifted_row(line: &Line, hover: Option<Fold>) -> Option<Line> {
+    let lifts = line.lift.is_some() && line.fold.is_some() && line.fold == hover;
+    lifts.then(|| line.under(hover))
 }
 
 /// The side question (`/btw`) as a transient follow-up, over the last rows of
@@ -623,6 +646,9 @@ struct Part {
     turn: Option<usize>,
     /// Its rows; a turn that no longer moves has them kept instead.
     lines: Option<Vec<Line>>,
+    /// What a still turn's kept rows were drawn from, taken once here and used
+    /// again below: the key is not worked out twice for one frame.
+    key: Option<Key>,
 }
 
 /// The rows of the page between two turns: one more than between the
@@ -644,13 +670,14 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         kept.with = drawn;
     }
     let mut parts: Vec<Part> = Vec::new();
-    let mut place = |rows: usize, turn: Option<usize>, lines: Option<Vec<Line>>| {
+    let mut place = |rows: usize, turn: Option<usize>, lines: Option<Vec<Line>>, key: Option<Key>| {
         let end = parts.last().map_or(0, |part| part.from + part.rows);
         parts.push(Part {
             from: if end > 0 { end + BETWEEN } else { 0 },
             rows,
             turn,
             lines,
+            key,
         });
     };
     // Whether any fold is on its way, looked at once for the whole frame: a turn
@@ -665,7 +692,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         if !still(turn, index, ui, now, folds_moving) {
             kept.turns.remove(&index);
             let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
-            place(lines.len(), Some(index), Some(lines));
+            place(lines.len(), Some(index), Some(lines), None);
             continue;
         }
         let from = key(turn, index, ui, width);
@@ -679,7 +706,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
                 rows
             }
         };
-        place(rows, Some(index), None);
+        place(rows, Some(index), None, Some(from));
     }
     parts
 }
@@ -730,7 +757,7 @@ fn opening(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec<Li
         let card = Card {
             alpha: progress(now, turn.at, FADE_IN),
             fold: opens.then_some(fold),
-            lit: opens && ui.hover == Some(fold),
+            lift: opens,
             changed: editing == Some(index),
         };
         return bubble(prompt, &turn.images, width, ui.files.as_deref(), card);
@@ -854,7 +881,7 @@ fn worked(
         .iter()
         .filter(|item| matches!(item.kind, Kind::Tool { .. }))
         .count();
-    let head = joined([
+    let mut head = joined([
         lead(glyphs("≡", Ink::faint(), 0)),
         glyphs("Worked", Ink::muted(), 0),
         // A conversation that came back shows it without its time.
@@ -873,13 +900,14 @@ fn worked(
             0,
         ),
     ]);
-    let mut head = lifted(head, ui.hover == Some(fold));
+    let words = head.len();
     let rule = width.saturating_sub(self::width(&head));
     head.extend(glyphs(&"─".repeat(rule), Ink::of(INK, 0.1), 0));
     let closing = 1.0 - progress(now, ended, FOLD);
     let mut out = vec![Line::of(head)
         .faded(progress(now, ended, FADE_IN))
-        .heads(fold)];
+        .heads(fold)
+        .lifts(Lift::Words(words))];
     // A fold closed on nothing keeps its row alone: no blank row under it.
     let rows = folded(work, ui.folds.amount(fold, ui.wall, closing));
     if !rows.is_empty() {
@@ -938,10 +966,10 @@ fn bubble(
     }
     let widest = rows.iter().map(|row| self::width(row)).max().unwrap_or(0);
     let to = widest + 4;
-    let surface = match (card.changed, card.lit) {
-        (true, _) => RAISED_2.mix(ACCENT, 0.14),
-        (false, true) => RAISED_2.mix(INK, 0.06),
-        (false, false) => RAISED_2,
+    let surface = if card.changed {
+        RAISED_2.mix(ACCENT, 0.14)
+    } else {
+        RAISED_2
     };
     let mut out = vec![Line::surface(surface, 0, to)];
     for row in rows {
@@ -952,6 +980,9 @@ fn bubble(
         .map(|line| {
             let line = line.faded(card.alpha);
             match card.fold {
+                Some(fold) if card.lift && !card.changed => line
+                    .heads(fold)
+                    .lifts(Lift::Surface(RAISED_2.mix(INK, 0.06))),
                 Some(fold) => line.heads(fold),
                 None => line,
             }
@@ -960,13 +991,13 @@ fn bubble(
 }
 
 /// How a message's card shows: how far in it is; the fold a click on it
-/// stands for, when the message can be changed; whether the pointer is on
-/// it; whether it is the one being changed.
+/// stands for, when the message can be changed; whether that fold takes the
+/// pointer's lift; whether it is the one being changed.
 #[derive(Clone, Copy)]
 struct Card {
     alpha: f64,
     fold: Option<Fold>,
-    lit: bool,
+    lift: bool,
     changed: bool,
 }
 
@@ -1112,13 +1143,12 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
         Ink::faint(),
         0,
     ));
-    let opens = summary.is_some();
-    let words = lifted(words, opens && ui.hover == Some(fold));
     let line = Line::of(centred(words, progress(now, *ended, SEAMS)));
     let Some(summary) = summary else {
         return vec![line];
     };
-    let mut out = vec![line.heads(fold)];
+    let words = line.glyphs.len();
+    let mut out = vec![line.heads(fold).lifts(Lift::Words(words))];
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open > 0.0 {
         out.extend(summary_fold(summary, width, open));
@@ -1178,10 +1208,10 @@ fn context_fold(item: &Item, fold: Fold, ui: &Ui, width: usize) -> Vec<Line> {
         }
     };
     words.extend(glyphs(&format!(" {detail}"), Ink::faint(), 0));
-    let words = lifted(fit(words, width), clickable && ui.hover == Some(fold));
-    let mut first = Line::of(words);
+    let mut first = Line::of(fit(words, width));
     if clickable {
-        first = first.heads(fold);
+        let words = first.glyphs.len();
+        first = first.heads(fold).lifts(Lift::Words(words));
     }
     let mut out = vec![first];
     let Some(summary) = summary else {
@@ -1238,9 +1268,10 @@ fn thought(
             ),
         ])
     };
-    let mut head = Line::of(lifted(head, opens && ui.hover == Some(fold)));
+    let mut head = Line::of(head);
     if opens {
-        head = head.heads(fold);
+        let words = head.glyphs.len();
+        head = head.heads(fold).lifts(Lift::Words(words));
     }
     let mut out = vec![head];
     let mut rows: Vec<Line> = wrap(glyphs(text, Ink::muted(), 0), width.saturating_sub(LEAD))
@@ -1345,12 +1376,12 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
         meta,
         end,
     ]);
-    let head = Line::of(lifted(head, opens && ui.hover == Some(fold)))
-        .faded(progress(now, item.at, FADE_IN));
+    let head = Line::of(head).faded(progress(now, item.at, FADE_IN));
     if !opens {
         return vec![head];
     }
-    let mut out = vec![head.heads(fold)];
+    let words = head.glyphs.len();
+    let mut out = vec![head.heads(fold).lifts(Lift::Words(words))];
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open > 0.0 {
         // A row of the page between the line and what it opens on.
@@ -1463,9 +1494,11 @@ fn run_lines(
         glyphs(&words, Ink::of(INK, 0.82), 0),
         chevron(ui.folds.open(fold)),
     ]);
-    let head = Line::of(lifted(head, ui.hover == Some(fold)))
+    let words = head.len();
+    let head = Line::of(head)
         .faded(progress(now, since, FADE_IN))
-        .heads(fold);
+        .heads(fold)
+        .lifts(Lift::Words(words));
     let mut out = vec![head];
     let closing = 1.0 - progress(now, since, FOLD);
     // A row of the page between the line and the cells under it.
