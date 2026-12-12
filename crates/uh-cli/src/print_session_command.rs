@@ -68,7 +68,7 @@ pub(crate) async fn execute_prompt_session_command(
         if let Some(instructions) = &custom_instructions {
             event["customInstructions"] = json!(instructions);
         }
-        surface.emit_stream_event(&event);
+        surface.emit(&event);
     }
     let mut params = SessionCommandParams { model, api_key };
     let execution = execute_session_command(engine, &mut params, command).await;
@@ -110,7 +110,7 @@ pub(crate) async fn execute_prompt_session_command(
                 custom_instructions.as_deref(),
             )
         };
-        surface.emit_stream_event(&end);
+        surface.emit(&end);
     }
     // The executor's first row is the echo (already streamed); the rest —
     // result rows, the failure row — follow in order.

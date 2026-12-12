@@ -44,7 +44,8 @@ impl PrintSurface {
         }
     }
 
-    fn emit(&self, event: &Value) {
+    /// One JSON event, written only when the surface is in JSON mode.
+    pub(crate) fn emit(&self, event: &Value) {
         if self.json_mode {
             (self.sink)(event);
         }
@@ -94,11 +95,5 @@ impl PrintSurface {
         for event_type in ["message_start", "message_end"] {
             self.emit(&json!({ "type": event_type, "message": value }));
         }
-    }
-
-    /// One raw stream event (the session-command events:
-    /// `compaction_start`, `compaction_end`).
-    pub(crate) fn emit_stream_event(&self, event: &Value) {
-        self.emit(event);
     }
 }

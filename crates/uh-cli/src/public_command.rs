@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 
-
 use crate::config::APP_NAME;
 
 /// The outcome of routing the argv through the public command layer.
@@ -154,6 +153,3 @@ fn get_command_path(args: &[String]) -> Vec<String> {
     }
     path
 }
-
-
-

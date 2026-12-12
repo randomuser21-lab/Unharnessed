@@ -21,14 +21,6 @@ const COMPLETIONS_VERB: &str = "completions";
 /// The argv verb that prints the roff man page.
 const MAN_VERB: &str = "man";
 
-/// The one thing this module needs from the clap declaration: the built command
-/// tree. `args::cli` implements it for `Args` (right under the derive), so the
-/// surface is reachable from here without `args.rs` exposing anything.
-pub(crate) trait ClapSurface {
-    /// The full clap command tree, as the derive declares it.
-    fn clap_command() -> clap::Command;
-}
-
 /// Answer the argv when it asks for a generated completion script or man page,
 /// `None` when it does not (the launch then parses it as usual: `completions`
 /// and `man` are verbs, not prompts, only as the first argument).
@@ -42,7 +34,7 @@ pub(crate) fn handle(args: &[String]) -> Option<Result<i32, String>> {
 
 /// The generated command tree, the single source of both outputs.
 fn command() -> clap::Command {
-    <crate::args::Args as ClapSurface>::clap_command()
+    crate::args::command_tree()
 }
 
 /// Every shell a script can be written for, in `clap_complete`'s own order.

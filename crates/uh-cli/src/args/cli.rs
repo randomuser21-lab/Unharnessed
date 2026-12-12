@@ -217,13 +217,3 @@ pub(super) enum ModelCommand {
         search: Option<String>,
     },
 }
-
-// The completion scripts and the man page (`crate::completions`) render this
-// tree: the trait so that the generation reads the surface from here, without
-// a flag or a subcommand ever being listed a second time, and without `args.rs`
-// carrying generation code.
-impl crate::completions::ClapSurface for super::Args {
-    fn clap_command() -> clap::Command {
-        <Cli as clap::CommandFactory>::command()
-    }
-}

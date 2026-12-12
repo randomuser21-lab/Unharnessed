@@ -18,15 +18,23 @@ use std::path::{Path, PathBuf};
 use uh_agent::types::ImageContent;
 
 /// TS `DEFAULT_MAX_BYTES`: 4.5MB of base64 payload, headroom below the
-/// provider's 5MB limit.
+/// provider's 5MB limit. It is also the aggregate budget for one `@file`
+/// expansion: the payload summed across every argument (text bytes plus
+/// base64 image bytes) never exceeds it, however many files are named.
 const DEFAULT_MAX_BYTES: usize = 4_500_000;
 
-/// Aggregate budget for one `@file` expansion: the embedded payload summed
-/// across every argument (text bytes, plus base64 image bytes) never
-/// exceeds this, however many files are named. A single file at or below
-/// the budget keeps the exact per-file behavior above; past it, embedding
-/// stops with the same truncation note the per-file cap emits.
-const AGGREGATE_MAX_BYTES: usize = DEFAULT_MAX_BYTES;
+/// Why an image was left out of the expanded prompt.
+const OMITTED_UNRESIZED: &str = "could not be resized below the inline image size limit.";
+const OMITTED_AGGREGATE: &str = "aggregate @file size limit reached.";
+
+/// Replace an omitted image with the note that says why, in the `<file>`
+/// block the model reads.
+fn note_omitted_image(processed: &mut ProcessedFiles, resolved: &str, reason: &str) {
+    let _ = writeln!(
+        processed.text,
+        "<file name=\"{resolved}\">[Image omitted: {reason}]</file>"
+    );
+}
 
 /// The expanded first prompt: @file text blocks joined into one string,
 /// plus the image attachments.
@@ -96,17 +104,11 @@ pub fn process_file_arguments(
             // uses), with the auto-resize setting gating the size limit.
             Ok(crate::image_load::ImageLoadOutcome::Image(image)) => {
                 if auto_resize_images && image.data.len() > DEFAULT_MAX_BYTES {
-                    let _ = writeln!(
-                        processed.text,
-                        "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
-                    );
+                    note_omitted_image(&mut processed, &resolved, OMITTED_UNRESIZED);
                     continue;
                 }
-                if auto_resize_images && embedded_bytes + image.data.len() > AGGREGATE_MAX_BYTES {
-                    let _ = writeln!(
-                        processed.text,
-                        "<file name=\"{resolved}\">[Image omitted: aggregate @file size limit reached.]</file>"
-                    );
+                if auto_resize_images && embedded_bytes + image.data.len() > DEFAULT_MAX_BYTES {
+                    note_omitted_image(&mut processed, &resolved, OMITTED_AGGREGATE);
                     continue;
                 }
                 embedded_bytes += image.data.len();
@@ -117,15 +119,12 @@ pub fn process_file_arguments(
                 });
                 let _ = writeln!(processed.text, "<file name=\"{resolved}\"></file>");
             }
+            Ok(crate::image_load::ImageLoadOutcome::OversizedImage) => {
+                note_omitted_image(&mut processed, &resolved, OMITTED_UNRESIZED);
+            }
             // Not an image: embed the content in a file block. Node's
             // utf-8 read decodes invalid sequences lossily (U+FFFD), so
             // binary non-image files embed instead of failing the run.
-            Ok(crate::image_load::ImageLoadOutcome::OversizedImage) => {
-                let _ = writeln!(
-                    processed.text,
-                    "<file name=\"{resolved}\">[Image omitted: could not be resized below the inline image size limit.]</file>"
-                );
-            }
             Ok(crate::image_load::ImageLoadOutcome::NotImage) => {
                 // Bounded read: a multi-GB non-image `@file` must not be
                 // pulled whole into RAM (the old `std::fs::read` OOMed).
@@ -133,7 +132,7 @@ pub fn process_file_arguments(
                 // the aggregate budget, and note the truncation, keeping
                 // this expansion O(cap) instead of O(file size).
                 let read_limit =
-                    DEFAULT_MAX_BYTES.min(AGGREGATE_MAX_BYTES.saturating_sub(embedded_bytes));
+                    DEFAULT_MAX_BYTES.min(DEFAULT_MAX_BYTES.saturating_sub(embedded_bytes));
                 // The sniff read a prefix of this same handle; rewind it
                 // instead of reopening the path for the text arm.
                 file.seek(SeekFrom::Start(0))

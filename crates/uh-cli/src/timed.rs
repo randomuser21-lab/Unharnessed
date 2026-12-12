@@ -1,8 +1,7 @@
 //! The print runtime's wall-clock run telemetry: one `run_start`, then one
 //! `run_end` (or `run_error`) carrying the duration and the exit code.
-//! Shared by every run wrapper that emits that shape (the turn boundary's
-//! two arms, the runtime's mode dispatch, the continuation-hook
-//! installation).
+//! Every run wrapper that emits that shape goes through it (the turn
+//! boundary's two arms and the runtime's mode dispatch).
 
 /// The exit code a successful run reports in its `run_end` event.
 pub(crate) trait RunExit {

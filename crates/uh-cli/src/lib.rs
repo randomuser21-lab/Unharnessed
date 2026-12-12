@@ -197,7 +197,8 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
 
-    if parsed.mode == Some(args::Mode::Acp) && !parsed.file_args.is_empty() {
+    // `app_mode` was resolved just above: one decision, not a second test.
+    if app_mode == mode::AppMode::Acp && !parsed.file_args.is_empty() {
         return Err("@file arguments are not supported in ACP mode".to_string());
     }
 

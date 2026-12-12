@@ -296,7 +296,6 @@ impl TurnBoundary {
             .map_err(|error| format!("{error:#}"))?;
         Ok(())
     }
-
 }
 
 // The test mass (the faux harness and the boundary battery) moved to the

@@ -1,9 +1,13 @@
 //! CLI argument parsing with `clap` v4 derive. `Cli` (in the `cli` submodule)
-//! declares the full argv surface and clap does the real parsing (flag recognition, values, `--`,
-//! positionals, unknown/missing-value errors). `parse_args` maps the typed
-//! matches onto the legacy `Args`, adding only the argv-index bookkeeping the
-//! agent rewrite needs (`global_flags::scan_arg_indices`) and the value
-//! validation the TS product performed (`runtimeConfigFromArgs`).
+//! declares the full argv surface and clap does the real parsing (flag
+//! recognition, values, `--`, positionals, unknown/missing-value errors).
+//! `parse_args` maps the typed matches onto [`Args`], adding only the value
+//! validation clap cannot express (the numbers, the `--mode`/`--thinking`
+//! enumerations, the EOF marker on `--background-wait-ms`).
+//!
+//! Derived helper, not a second flag list: [`agent_args`] rebuilds the child
+//! agent's command line from these parsed values, and [`help_words`] lets clap
+//! read the words after `help` through the same flag definitions.
 
 use uh_types::ai::ModelThinkingLevel;
 
@@ -381,7 +385,7 @@ pub fn agent_args(parsed: &Args, on: AgentOn) -> Vec<String> {
 
 /// The command tree clap declares: the same surface that parses the argv and
 /// generates the completions, so help cannot drift from it.
-fn command_tree() -> clap::Command {
+pub(crate) fn command_tree() -> clap::Command {
     use clap::CommandFactory;
     Cli::command()
 }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::args::cli::McpCommand;
 use crate::config::get_agent_dir;
-use uh_core::settings::SettingsStorage;
+use uh_core::settings::{without_nulls, SettingsStorage};
 
 fn is_valid_server_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -159,21 +159,6 @@ fn mutate_global_settings<T>(
         return Err(error);
     }
     outcome.ok_or_else(|| anyhow!("settings lock did not run the mutation"))
-}
-
-/// Remove every `null` member, at any depth, before writing — the same
-/// normalization `SettingsManager::save_global` and `set_global_value` apply,
-/// so `mcp add` never re-emits keys the loader treats as unset.
-fn without_nulls(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .filter(|(_, value)| !value.is_null())
-                .map(|(key, value)| (key, without_nulls(value)))
-                .collect(),
-        ),
-        other => other,
-    }
 }
 
 /// Decode the `mcpServers` container. A *present but non-object* container is
