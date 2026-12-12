@@ -233,6 +233,14 @@ pub(crate) struct Usage {
     pub tokens: Option<u64>,
     /// The model's context window; 0 when unknown.
     pub window: u64,
+    /// The context's tokens past which a compaction runs on its own; absent
+    /// when automatic compaction is off. Nothing else on the screen says it.
+    pub compact_at: Option<u64>,
+    /// What the conversation has cost so far, in dollars, at the catalog's
+    /// prices (the replies and the compaction summaries).
+    pub cost: f64,
+    /// Dollars the provider's cache reads saved.
+    pub cache_saved: f64,
     /// The session's mean time-to-first-token, in ms; absent until a
     /// completed request measured it.
     pub avg_ttft_ms: Option<f64>,
@@ -337,6 +345,11 @@ pub(crate) struct Chat {
     thinking: Option<(usize, usize)>,
     /// The compaction under way: its turn and its place there.
     compacting: Option<(usize, usize)>,
+    /// The last nudge the agent published, and the last forced compaction
+    /// turn: both are published as they stand, so only a change in them is
+    /// news in the conversation.
+    nudged: Option<(u64, String)>,
+    forced: Option<(Option<u64>, bool)>,
 }
 
 mod answer;

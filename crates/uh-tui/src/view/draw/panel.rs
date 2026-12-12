@@ -4,7 +4,7 @@
 use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::fold::Fold;
-use crate::kernel::{Command, Kernel, Phase, Variable, LEAVE};
+use crate::kernel::{Command, Job, Kernel, Phase, Variable, LEAVE};
 use crate::line::{cells, Line};
 use crate::motion::{breathe, progress, FADE_IN};
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
@@ -69,11 +69,17 @@ fn panel_rows(kernel: &Kernel, ui: &Ui, inner: usize, now: f64) -> (Vec<Line>, V
         lines.push(title("Background Python jobs"));
         lines.push(Line::blank());
         for job in &kernel.jobs {
-            let label = format!(
-                "{}  {}  #{}  {}ms",
-                job.id, job.status, job.source_index, job.duration_ms
-            );
-            lines.push(Line::of(glyphs(&label, Ink::faint(), 0)));
+            let (row, spot) = job_line(job, ui, inner, now);
+            let at = lines.len();
+            if let Some((from, to, spot)) = spot {
+                marks.push(Mark {
+                    row: at,
+                    from,
+                    to,
+                    spot,
+                });
+            }
+            lines.push(Line::of(row));
         }
         lines.push(Line::blank());
     }
@@ -240,6 +246,56 @@ fn inset(rows: impl IntoIterator<Item = Vec<Glyph>>, inner: usize) -> impl Itera
         .into_iter()
         .map(move |row| Line::at(1, fit(row, inner.saturating_sub(2))).on(BG, 0, inner));
     std::iter::once(Line::blank()).chain(rows)
+}
+
+/// A background Python job: its mark, its handle, its state, where it came
+/// from and how long it has run; while it can still be stopped, what stops it
+/// at the row's end. `_unharnessed/kernel/kill` takes its `bg:<n>` handle
+/// (`crates/uh-daemon/src/acp/kernel.rs:411`), the same id the list carries, so
+/// the row is one click from the stop — the row is what the user means.
+fn job_line(
+    job: &Job,
+    ui: &Ui,
+    inner: usize,
+    now: f64,
+) -> (Vec<Glyph>, Option<(usize, usize, Spot)>) {
+    let live = matches!(job.status.as_str(), "queued" | "running");
+    let mark = if live {
+        glyphs("●", Ink::accent().alpha(0.4 + 0.6 * breathe(now)), 0)
+    } else {
+        glyphs("●", Ink::faint(), 0)
+    };
+    let kill = Spot::Kill(job.id.clone());
+    let end = if live {
+        let ink = if ui.over.as_ref() == Some(&kill) {
+            Ink::text()
+        } else {
+            Ink::faint()
+        };
+        joined([glyphs(" ", Ink::faint(), 0), glyphs(END, ink, 0)])
+    } else {
+        Vec::new()
+    };
+    let label = format!(
+        "{}  {}  #{}  {}ms",
+        job.id, job.status, job.source_index, job.duration_ms
+    );
+    let end_w = width(&end);
+    let room = inner.saturating_sub(2 + end_w);
+    let text = fit(glyphs(&label, Ink::of(INK, 0.7), 0), room);
+    let gap = inner.saturating_sub(2 + width(&text) + end_w);
+    let at = 2 + width(&text) + gap;
+    let row = joined([
+        mark,
+        glyphs(" ", Ink::faint(), 0),
+        text,
+        glyphs(&" ".repeat(gap), Ink::faint(), 0),
+        end,
+    ]);
+    // The cell before the mark and the one after take the click too, as a
+    // command's do.
+    let spot = live.then(|| (at.saturating_sub(2), (at + end_w).min(inner), kill));
+    (row, spot)
 }
 
 /// The cells a command's text keeps before a second port shows beside it.

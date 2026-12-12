@@ -269,6 +269,8 @@ mod tests {
             commands: std::sync::Arc::default(),
             edit: None,
             pending_side: None,
+            comes: mpsc::sync_channel::<Came>(4).1,
+            closing: false,
         }
     }
 

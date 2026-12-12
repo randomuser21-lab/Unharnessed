@@ -1,7 +1,7 @@
 use super::{
     io, message, Came, Click, Cow, Duration, Event, Instant, KeyEventKind, MouseEvent,
-    MouseEventKind, PathBuf, Phase, Pick, Receiver, RecvTimeoutError, Session, SystemTime, Told,
-    TryRecvError, BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
+    MouseEventKind, PathBuf, Phase, Pick, RecvTimeoutError, Session, SystemTime, Told, TryRecvError,
+    BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
 };
 
 impl Session {
@@ -102,11 +102,7 @@ impl Session {
     }
 
     /// The session on the screen, until the user leaves.
-    pub(super) fn play(
-        &mut self,
-        terminal: &mut ratatui::DefaultTerminal,
-        comes: &Receiver<Came>,
-    ) -> io::Result<()> {
+    pub(super) fn play(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         loop {
             self.tick();
             let now = self.now();
@@ -160,7 +156,7 @@ impl Session {
             } else {
                 Self::next_tick(wall)
             };
-            match comes.recv_timeout(wait) {
+            match self.comes.recv_timeout(wait) {
                 Ok(came) => {
                     if !self.take(came) {
                         return Ok(());
@@ -177,14 +173,14 @@ impl Session {
             // drains without a syscall per frame.
             let deadline = drawn + Duration::from_millis(FRAME_LEAST);
             for _ in 0..BATCH {
-                let came = match comes.try_recv() {
+                let came = match self.comes.try_recv() {
                     Ok(came) => came,
                     Err(TryRecvError::Empty) => {
                         let left = deadline.saturating_duration_since(Instant::now());
                         if left.is_zero() {
                             break;
                         }
-                        match comes.recv_timeout(left) {
+                        match self.comes.recv_timeout(left) {
                             Ok(came) => came,
                             Err(_) => break,
                         }

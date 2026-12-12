@@ -69,6 +69,11 @@ const BATCH: usize = 2000;
 /// closed, and after how long the wait is told.
 const EXIT_WAIT: Duration = Duration::from_secs(40);
 const EXIT_QUIET: Duration = Duration::from_millis(1200);
+/// How long the agent has to answer `session/close` on a deliberate leave
+/// before its input is closed on it as before: the request flushes the kernel
+/// snapshot and fences the session, and the answer says it is written. Bounded
+/// well under the daemon's own teardown, so leaving never parks on it.
+const CLOSE_WAIT: Duration = Duration::from_millis(3000);
 /// How many of the agent's last error lines are kept, to show if it stops.
 const SAID: usize = 20;
 /// How long a letter of what the terminal writes at once waits for the
@@ -210,6 +215,12 @@ struct Session {
     /// A side question (`/btw`) asked while the agent works: it goes by
     /// itself once the agent is free again.
     pending_side: Option<String>,
+    /// What comes from the agent and the threads around it: the screen's
+    /// loop reads it, and so does the bounded wait for `session/close`.
+    comes: Receiver<Came>,
+    /// `session/close` is under way: a leave asked of the same session while
+    /// its answer is waited for does not ask it again.
+    closing: bool,
 }
 
 /// What the session reads on threads of their own, while it does.
@@ -381,7 +392,13 @@ fn at_once(keys: &mut Vec<Event>, home: Option<&Path>) -> Option<Event> {
 
 /// Builds the session the live loop drives: the UI it was handed, the agent
 /// it started, all in the state `run` seeds.
-fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui) -> Session {
+fn new_session(
+    start: Start,
+    agent: Agent,
+    tell: mpsc::SyncSender<Came>,
+    comes: Receiver<Came>,
+    ui: Ui,
+) -> Session {
     Session {
         desk: Desk::new(ui),
         chat: Chat::default(),
@@ -391,6 +408,8 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui)
         commands: Arc::default(),
         edit: None,
         pending_side: None,
+        comes,
+        closing: false,
         start,
         asked: 0,
         clock: Instant::now(),
@@ -451,10 +470,10 @@ pub fn run(start: Start) -> i32 {
     for text in &start.then {
         ui.wait(Message::of(text));
     }
-    let mut session = new_session(start, agent, tell, ui);
+    let mut session = new_session(start, agent, tell, comes, ui);
     session.begin();
     session.list();
-    let played = session.play(&mut terminal, &comes);
+    let played = session.play(&mut terminal);
     // The terminal is the shell's again before the agent is waited for.
     left.store(true, Ordering::Relaxed);
     let _ = reader.join();

@@ -166,10 +166,13 @@ over an agent process of its own.
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
   another agent.
-- **The providers** (`providers.rs`): only their list, read over the
+- **The providers** (`providers.rs`): their list, read over the
   agent's `_unharnessed/providers/list` for the model pickers (each
   provider's name, whether a credential is configured for it, and a local
-  server's models). There is no providers' screen and no `/login`: the API
+  server's models). The list is read again with
+  `_unharnessed/providers/reload` each time the models menu opens, so a
+  `models.json` edited by hand is picked up without leaving the
+  conversation. There is no providers' screen and no `/login`: the API
   key lives in the user's `models.json`, edited by hand.
 - **The settings** (`settings.rs`), from the agent's `_unharnessed/settings/get`:
   the effective settings and their defaults, read where they are used (the
@@ -200,7 +203,9 @@ over an agent process of its own.
   the row, then deletes it with its kernel's saved state
   (`_unharnessed/sessions/delete`). "New chat", `Ctrl+N` or `/new` starts
   a new conversation (not from one nothing was asked in). There is one
-  conversation at a time: leaving one lets go of its agent, which stops
+  conversation at a time: leaving one closes its conversation on purpose
+  (`session/close`, its answer waited for up to three seconds) and then
+  lets go of its agent, which stops
   its turn, saves its kernel and exits on its own while another starts
   (with the launch's options, without what chose the launch's
   conversation); what waited to be sent comes back to the message box.
@@ -212,7 +217,12 @@ over an agent process of its own.
   `_unharnessed/kernel/tail`, `kill` and `preview`), a
   part of what the conversation handles, its compactions with it (the
   usage's `compacting`, then `_meta.unharnessed.compaction`: one that did
-  not run leaves). A conversation that comes back shows settled: nothing of it
+  not run leaves; a nudge armed for the next request and a compaction
+  turn that started on its own say so once, over `context_nudge` and
+  `context_compaction_request`). The usage carries what the conversation
+  spent, what the cache saved and the threshold automatic compaction
+  waits for, beside the tokens, the window and the averages.
+  A conversation that comes back shows settled: nothing of it
   moves in but the kernel's line, and its turns carry no time (how long
   they took was not kept).
   A new agent is a new conversation (`initialize` starts it from nothing).
