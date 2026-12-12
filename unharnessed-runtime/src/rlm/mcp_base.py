@@ -31,6 +31,9 @@ __all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
 # integration surface, mirroring mcp.py's startup/call deadlines.
 _SESSION_TIMEOUT = 60.0
 
+# tools/list pagination: a server that paginates must not wedge discovery.
+_MAX_TOOL_PAGES = 25
+
 # Plaintext is tolerable for a local or private-network server; a remote bearer
 # must not be handed to the public internet in the clear.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -59,6 +62,14 @@ class NotEnabled(RuntimeError):
 
 class McpToolError(RuntimeError):
     """Raised when an MCP tool call returns a result flagged as an error."""
+
+
+class McpDiscoveryError(RuntimeError):
+    """Raised when a server's tools/list pagination cannot complete honestly.
+
+    A repeated or malformed pagination cursor, a duplicate tool name, or more
+    pages than allowed means the inventory cannot be trusted - a partial tool
+    map is never published as if complete."""
 
 
 def _bearer_headers(headers: dict[str, str], token: str) -> dict[str, str]:
@@ -111,40 +122,21 @@ def _require_secure_url(url: str) -> None:
 
 
 def _resolve_streamable_http():
-    """Return an SDK streamable-HTTP transport callable.
+    """Return the SDK's streamable-HTTP transport callable.
 
-    SDK versions vary: some expose ``streamablehttp_client(url, headers=...)``,
-    others ``streamable_http_client(url, *, http_client=...)``, and some expose
-    both with *different* signatures. Imported lazily so importing an integration
-    package never hard-fails when ``mcp`` is absent.
+    Imported lazily so importing an integration package never hard-fails when
+    ``mcp`` is absent.
     """
-    from mcp.client import streamable_http as mod  # noqa: PLC0415
+    from mcp.client.streamable_http import streamable_http_client  # noqa: PLC0415
 
-    for name in ("streamablehttp_client", "streamable_http_client"):
-        fn = getattr(mod, name, None)
-        if fn is not None:
-            return fn
-    raise ImportError(
-        "the installed `mcp` SDK exposes no streamable-HTTP client; upgrade `mcp`"
-    )
+    return streamable_http_client
 
 
 def _open_http_transport(
     stack: AsyncExitStack, transport: Any, url: str, headers: dict[str, str], read_timeout: float
 ) -> Any:
-    """Awaitable returning the SDK's (read, write, *rest) streams for ``url``.
-
-    SDK signatures vary: some take headers=, others only http_client=.
-    """
-    import inspect  # noqa: PLC0415
-
-    if "headers" in inspect.signature(transport).parameters:
-        return stack.enter_async_context(transport(url, headers=headers))
-    if "http_client" not in inspect.signature(transport).parameters:
-        raise RuntimeError(
-            f"unsupported mcp streamable-HTTP client signature: {tuple(inspect.signature(transport).parameters)}"
-        )
-    # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
+    """Awaitable returning the SDK's (read, write, *rest) streams for ``url``."""
+    # The transport needs its companion httpx2 client (it calls client.sse()).
     import httpx2  # noqa: PLC0415
 
     # SDK-factory timeouts; the read cap must outlast the caller's own deadline.
@@ -165,15 +157,74 @@ def _open_http_transport(
 
 def _tool_row(tool: Any) -> dict[str, Any]:
     """Normalize one SDK tool into the ``{name, description, inputSchema}`` row."""
-    # mcp>=2 exposes the pydantic field input_schema; inputSchema is the wire alias.
     schema = getattr(tool, "input_schema", None)
-    if schema is None:
-        schema = getattr(tool, "inputSchema", None)
     return {
         "name": tool.name,
         "description": getattr(tool, "description", "") or "",
         "inputSchema": schema if isinstance(schema, dict) else {},
     }
+
+
+async def _collect_tools(session: Any, server: str, *, max_pages: int = _MAX_TOOL_PAGES) -> list[Any]:
+    """Fetch a complete tools/list inventory, following pagination honestly.
+
+    Returns ``[]`` when the server does not advertise the tools capability.
+    Raises :class:`McpDiscoveryError` on a repeated or malformed cursor, a
+    duplicate tool name, or more pages than ``max_pages``: a partial inventory
+    is never returned as if complete.
+    """
+    capabilities = getattr(session, "server_capabilities", None)
+    if capabilities is not None and getattr(capabilities, "tools", None) is None:
+        # A resources-only (or prompts-only) server has no tools to list;
+        # asking anyway turns a normal server into a startup error.
+        return []
+    tools: list[Any] = []
+    names: set[str] = set()
+    cursors: set[str] = set()
+    cursor: str | None = None
+    pages = 0
+    while True:
+        if cursor is None:
+            response = await session.list_tools()
+        else:
+            from mcp.types import PaginatedRequestParams  # noqa: PLC0415
+
+            response = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+        pages += 1
+        # Validate the continuation cursor before trusting this page's payload:
+        # a repeated cursor means the same page again, which is more precisely
+        # reported as such than as duplicate tools.
+        cursor = getattr(response, "next_cursor", None)
+        if cursor is not None:
+            if not isinstance(cursor, str) or not cursor:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' returned a malformed tools/list pagination cursor"
+                )
+            if cursor in cursors:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' repeated a tools/list pagination cursor; "
+                    "its tool inventory cannot be completed"
+                )
+            if pages >= max_pages:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' paginated tools/list beyond {max_pages} pages; "
+                    "refusing to publish a partial tool inventory"
+                )
+        for tool in getattr(response, "tools", None) or []:
+            name = getattr(tool, "name", None)
+            if not isinstance(name, str) or not name:
+                continue
+            if name in names:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' returned duplicate tool '{name}' in tools/list; "
+                    "refusing to overwrite it"
+                )
+            names.add(name)
+            tools.append(tool)
+        if cursor is None:
+            break
+        cursors.add(cursor)
+    return tools
 
 
 class McpIntegration:
@@ -268,13 +319,12 @@ class McpIntegration:
             if self._tools is not None:
                 return
             async with AsyncExitStack() as stack:
-                session = await self._open_session(stack)
+                # One deadline covers connecting *and* listing: a server that
+                # accepts the connection then stalls must not wedge the cell.
                 async with asyncio.timeout(_SESSION_TIMEOUT):
-                    resp = await session.list_tools()
-                tools: dict[str, Any] = {}
-                for t in resp.tools:
-                    tools[t.name] = _tool_row(t)
-                self._tools = tools
+                    session = await self._open_session(stack)
+                    discovered = await _collect_tools(session, self.server, max_pages=_MAX_TOOL_PAGES)
+                self._tools = {tool.name: _tool_row(tool) for tool in discovered}
 
     async def call_tool(self, tool: str, arguments: dict[str, Any] | None = None) -> Any:
         """Call ``tool`` on the server and return its parsed result.
@@ -318,24 +368,22 @@ def _parse_result(result: Any) -> Any:
     Raises McpToolError when the server flags the result as an error, so a failed
     tool call doesn't look like a successful one to the caller.
     """
-    texts: list[str] = []
-    for block in getattr(result, "content", None) or []:
-        text = getattr(block, "text", None)
-        if text is not None:
-            texts.append(text)
-    is_error = getattr(result, "is_error", getattr(result, "isError", False))
-    if is_error:
-        raise McpToolError("\n".join(texts) or "MCP tool returned an error")
+    blocks = list(getattr(result, "content", None) or [])
+    texts = [block.text for block in blocks if isinstance(getattr(block, "text", None), str)]
+    structured = getattr(result, "structured_content", None)
+    if getattr(result, "is_error", False):
+        details = list(texts)
+        if structured is not None:
+            details.append(json.dumps(structured, ensure_ascii=False, default=str))
+        raise McpToolError("\n".join(details) or "MCP tool returned an error")
 
-    structured = getattr(result, "structured_content", getattr(result, "structuredContent", None))
     if structured is not None:  # falsy-but-valid payloads ({} / []) are real results
         return structured
-    if texts:
+    if blocks and len(texts) == len(blocks):
         return "\n".join(texts)
 
-    # Non-text content (images, embedded resources): return them as plain dicts
-    # rather than the opaque SDK object so callers get usable data.
-    blocks = getattr(result, "content", None) or []
+    # Mixed or non-text content (images, embedded resources): return every block
+    # as a plain dict rather than silently dropping the non-text ones.
     if blocks:
         return [b.model_dump(mode="json") if hasattr(b, "model_dump") else b for b in blocks]
     return result
