@@ -18,8 +18,10 @@
 //!     same context byte for byte as the second (whole echoes compared, not a
 //!     prefix);
 //! (d) a rewind after a fold keeps the refs and no block masks by mistake:
-//!     rewound inside the block's branch the coverage stays masked; rewound
-//!     before the block it masks nothing and the receipt says why;
+//!     rewound inside the block's branch the coverage stays masked and the block
+//!     expands there; rewound to the intermediate position (after the block row,
+//!     before its transition) it expands again, so the decision is the BRANCH's;
+//!     rewound before the block it masks nothing and the receipt says why;
 //! (e) two processes starting from ONE session file render exactly the same
 //!     context (whole echoes compared, two independent `HOME`s);
 //! (f) three invalid `compress` calls write NO journal row and leave every
