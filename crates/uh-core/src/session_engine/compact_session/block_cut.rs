@@ -100,7 +100,7 @@ pub(super) fn resolve_cut_around_blocks(
         .filter_map(|block| {
             block
                 .block
-                .coverage
+                .direct_coverage()
                 .iter()
                 .filter_map(|id| by_id.get(id.as_str()).copied())
                 .min()

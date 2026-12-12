@@ -84,16 +84,15 @@ fn folded_then_grown(session: &mut SessionManager, range: std::ops::Range<usize>
     let ids = message_ids(session);
     let coverage = ids[range].to_vec();
     session
-        .append_compression_block(&crate::context::CompressionBlock {
-            block_id: "b1".to_string(),
-            run_id: "run-1".to_string(),
-            tier: 0,
-            topic: "the folded turns".to_string(),
-            summary: "The user asked for the folded turns and every marker came back.".to_string(),
-            coverage: coverage.clone(),
-            compressed_tokens: 40,
-            created_at: "2026-01-01T00:00:00.000Z".to_string(),
-        })
+        .append_compression_block(&crate::context::CompressionBlock::new(
+            "b1",
+            "run-1",
+            0,
+            "the folded turns",
+            "The user asked for the folded turns and every marker came back.",
+            coverage.clone(),
+            40,
+        ))
         .unwrap();
     grow(session, 4, 6);
     coverage[0].clone()

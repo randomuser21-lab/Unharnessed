@@ -431,16 +431,15 @@ mod tests {
 
         // The summary is searched too, and the hit names the block.
         session
-            .append_compression_block(&crate::context::CompressionBlock {
-                block_id: "b2".to_string(),
-                run_id: "call-2".to_string(),
-                tier: 0,
-                topic: "second".to_string(),
-                summary: "a summary mentioning xylophone-unique".to_string(),
-                coverage: Vec::new(),
-                compressed_tokens: 0,
-                created_at: "2026-01-01T00:00:00.000Z".to_string(),
-            })
+            .append_compression_block(&crate::context::CompressionBlock::new(
+                "b2",
+                "call-2",
+                0,
+                "second",
+                "a summary mentioning xylophone-unique",
+                Vec::new(),
+                0,
+            ))
             .unwrap();
         let out = acp_search(&session, "xylophone-unique", None);
         assert!(out.contains("block b2"), "{out}");
@@ -814,17 +813,15 @@ mod tests {
         let (mut session, refs) = foldable_big();
         fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
         let b1_row = block_row_id(&session, "b1");
-        let outer = crate::context::CompressionBlock {
-            block_id: "b2".to_string(),
-            run_id: "call-2".to_string(),
-            tier: 0,
-            topic: "the block".to_string(),
-            summary: "The opening rows were folded into a block of their own, and this says so."
-                .to_string(),
-            coverage: vec![b1_row.clone()],
-            compressed_tokens: 4_001,
-            created_at: "2024-01-01T00:00:00.000Z".to_string(),
-        };
+        let outer = crate::context::CompressionBlock::new(
+            "b2",
+            "call-2",
+            0,
+            "the block",
+            "The opening rows were folded into a block of their own, and this says so.",
+            vec![b1_row.clone()],
+            4_001,
+        );
         session.append_compression_block(&outer).expect("append b2");
         let b2_row = block_row_id(&session, "b2");
         let context = session.active_context();

@@ -547,17 +547,17 @@ impl BlockMasks {
         // The rebuild's own id index (entry id -> row) is the one this pass
         // resolves coverage with; it used to build a second, identical map.
         let mut masks = Self::none();
-        let serving = journal.serving_on(served);
-        // Which serving block masks a given rank. The overlap refusal above
-        // already guarantees at most one active block per rank, so the first
-        // writer wins and no rank is attributed twice.
-        let mut masked_by: HashMap<&str, &crate::context::Block> = HashMap::new();
-        for block in &serving {
-            for id in block.masked_on(served) {
-                masked_by.entry(id).or_insert(block);
-            }
-        }
-        for block in serving {
+        // Every CLAIMING block, not only the served ones: a block whose own
+        // line another block covers still owns the ranks it covers — they must
+        // stay masked (the parent's summary stands in for them, §2.6) and they
+        // are attributed to the block whose fold line the model can see, so no
+        // refusal ever names a block with no line on the branch.
+        let claiming: Vec<&crate::context::Block> = journal
+            .blocks()
+            .iter()
+            .filter(|block| block.claims_on(served))
+            .collect();
+        for block in claiming {
             // One walk of the coverage, not two: the first loop used to collect
             // the ranks, and the second repeated it to record the mask.
             let mut masked: Vec<&str> = Vec::new();
@@ -582,49 +582,22 @@ impl BlockMasks {
                 }
                 masked.push(id);
             }
-            // The outermost block that owns this rank: a fold line is served
-            // at the block row's position, so a block whose own row another
-            // active block covers has no position left — its summary is not a
-            // rank of the branch and the parent's header never names it.
-            // Serving it anyway put a summary inside the parent's coverage and
-            // left every `covered_by` echo pointing at an invisible block.
-            let root = outermost(block, &masked_by);
-            if !masked_by.contains_key(block.entry_id.as_str()) {
+            // One fold line per rank set: only a block whose own row the branch
+            // still serves gets one, at that row's position.
+            if journal.is_served_on(&block.block.block_id, served) {
                 let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
                 masks.folds.insert(
                     block.entry_id.clone(),
                     crate::context::fold_line(&header, &block.block.summary, true),
                 );
             }
+            let root = journal.root_block(&block.block.block_id, served).to_string();
             for id in masked {
-                masks
-                    .covered
-                    .insert(id.to_string(), root.block.block_id.clone());
+                masks.covered.insert(id.to_string(), root.clone());
             }
         }
         masks
     }
-}
-
-/// The outermost serving block that owns `block`: itself when no active block
-/// masks its own row, else the top of the chain that does.
-///
-/// The walk is depth-bounded by the `visited` set, not by the journal: a
-/// hand-edited file can make two blocks mask each other's row, and the rebuild
-/// is infallible by contract, so it must terminate on any journal it folded.
-fn outermost<'a>(
-    block: &'a crate::context::Block,
-    masked_by: &HashMap<&str, &'a crate::context::Block>,
-) -> &'a crate::context::Block {
-    let mut root = block;
-    let mut visited: HashSet<&str> = HashSet::new();
-    while visited.insert(root.entry_id.as_str()) {
-        match masked_by.get(root.entry_id.as_str()) {
-            Some(parent) => root = parent,
-            None => break,
-        }
-    }
-    root
 }
 
 /// The index positions of `path` a rebuild renders, in served order.
@@ -942,7 +915,7 @@ pub fn blocks_stranded_by_cut(entries: &[FileEntry], first_kept_entry_id: &str) 
             // branch while the block still claims them.
             let mut before = false;
             let mut after = false;
-            for id in &block.block.coverage {
+            for id in block.block.direct_coverage() {
                 match by_id.get(id.as_str()).map(|&index| index < cut) {
                     Some(true) => before = true,
                     Some(false) => after = true,

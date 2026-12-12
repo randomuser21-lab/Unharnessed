@@ -77,7 +77,7 @@ use super::content::{self, Request};
 use super::plan::{self, Outcome, OwnedEntry, ServedEntry};
 use super::range::{self, NOTHING_TO_DO};
 use crate::context::{BlockJournal, CompressionBlock};
-use crate::session::manager::{format_iso_now, SessionManager};
+use crate::session::manager::SessionManager;
 use crate::session_engine::compaction_arms::WindowCredit;
 
 /// What one `compress` call did to the session.
@@ -192,12 +192,13 @@ pub fn execute(
     // instead of silently inheriting its semantics. (Rebuilding a session that
     // already holds such a block lives in `session::`, outside this file: this
     // closes the fold side, and a reader of the format now gets the truth.)
-    if let Some(unsupported) = journal.blocks().iter().find(|block| block.block.tier != 0) {
+    if let Some(unsupported) = journal.blocks().iter().find(|block| block.block.tier() != 0) {
         return Ok(Receipt::refused(format!(
             "this session's journal holds block {} at tier {}, and this build implements tier 0 \
              only: folding into it would hide rows behind a summary with semantics it cannot \
              serve. Nothing was folded.",
-            unsupported.block.block_id, unsupported.block.tier
+            unsupported.block.block_id,
+            unsupported.block.tier()
         )));
     }
     // `compressed_tokens` stays in the payload: it is the covered stretch's own
@@ -279,18 +280,18 @@ pub fn execute(
         true,
     );
     let served_tokens = u64::from(content::tokens(&served_line));
-    let block = CompressionBlock {
-        block_id: block_id.clone(),
-        run_id: call_id.to_string(),
-        // One tier in V0: no tiered compaction exists yet, so the field is
-        // written as 0 and read as 0 (see `CompressionBlock`).
-        tier: 0,
-        topic: request.topic,
-        summary,
+    // The only writer of a block row, and therefore the only place a depth is
+    // derived instead of received. One tier exists while no block may cover a
+    // block row: nothing this build folds can sit above depth 0.
+    let block = CompressionBlock::new(
+        &block_id,
+        call_id,
+        0,
+        &request.topic,
+        &summary,
         coverage,
-        compressed_tokens: u64::from(plan.covered_tokens),
-        created_at: format_iso_now(),
-    };
+        u64::from(plan.covered_tokens),
+    );
     session.append_compression_block(&block)?;
     // The fold LANDED: the window is refreshed, never spent — folding is what
     // the window asked for, so the next consumed range is as legitimate as
@@ -597,12 +598,12 @@ mod tests {
         let block = &blocks[0];
         assert_eq!(block.block_id, "b1");
         assert_eq!(block.run_id, "call-1");
-        assert_eq!(block.tier, 0);
-        assert_eq!(block.coverage.len(), 2);
+        assert_eq!(block.tier(), 0);
+        assert_eq!(block.direct_coverage().len(), 2);
         assert!(
-            block.coverage.iter().all(|id| !id.starts_with('m')),
+            block.direct_coverage().iter().all(|id| !id.starts_with('m')),
             "entry ids, not refs: {:?}",
-            block.coverage
+            block.direct_coverage()
         );
         assert_eq!(block.compressed_tokens, 1_400);
         assert_eq!(block.topic, "folded");
@@ -716,7 +717,7 @@ mod tests {
         let block = blocks(&session).remove(0);
         // `ids[0]` is the task statement: the planner keeps it out of the block
         // (fidelity C7), so the coverage is the three rows below it.
-        assert_eq!(block.coverage, ids[1..4].to_vec());
+        assert_eq!(block.direct_coverage(), ids[1..4].to_vec());
     }
 
     // 7 + 10: the receipt carries every note, the block, the refs and the gain.
@@ -1155,16 +1156,15 @@ mod tests {
         let (mut session, refs) = foldable();
         for _ in 0..2 {
             session
-                .append_compression_block(&CompressionBlock {
-                    block_id: "b1".to_string(),
-                    run_id: "run".to_string(),
-                    tier: 0,
-                    topic: "t".to_string(),
-                    summary: "s".to_string(),
-                    coverage: Vec::new(),
-                    compressed_tokens: 0,
-                    created_at: "1970-01-01T00:00:00Z".to_string(),
-                })
+                .append_compression_block(&CompressionBlock::new(
+                    "b1",
+                    "run",
+                    0,
+                    "t",
+                    "s",
+                    Vec::new(),
+                    0,
+                ))
                 .expect("append the duplicate block row");
         }
         let before = block_rows(&session);
@@ -1207,16 +1207,15 @@ mod tests {
     fn e23_an_unimplemented_tier_refuses_the_fold() {
         let (mut session, refs) = foldable();
         session
-            .append_compression_block(&CompressionBlock {
-                block_id: "b1".to_string(),
-                run_id: "run-from-a-later-build".to_string(),
-                tier: 7,
-                topic: "future".to_string(),
-                summary: "a summary this build must not pretend to understand".to_string(),
-                coverage: Vec::new(),
-                compressed_tokens: 0,
-                created_at: "1970-01-01T00:00:00Z".to_string(),
-            })
+            .append_compression_block(&CompressionBlock::new(
+                "b1",
+                "run-from-a-later-build",
+                7,
+                "future",
+                "a summary this build must not pretend to understand",
+                Vec::new(),
+                0,
+            ))
             .expect("append the tier-7 row");
         let before = block_rows(&session);
         let receipt = fold(

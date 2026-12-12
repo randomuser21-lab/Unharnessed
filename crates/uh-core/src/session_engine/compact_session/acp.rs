@@ -563,8 +563,8 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
                 label: format!(
                     "block {} ({state}, {} covered entr{}, {} chars)",
                     block.block.block_id,
-                    block.block.coverage.len(),
-                    if block.block.coverage.len() == 1 {
+                    block.block.direct_coverage().len(),
+                    if block.block.direct_coverage().len() == 1 {
                         "y"
                     } else {
                         "ies"
@@ -950,7 +950,7 @@ pub async fn acp_decompress(
                 block_id.as_str(),
                 block
                     .block
-                    .coverage
+                    .direct_coverage()
                     .iter()
                     .map(String::as_str)
                     .collect::<HashSet<&str>>(),
@@ -1027,7 +1027,7 @@ pub async fn acp_decompress(
         for (block_id, outcome) in &outcomes {
             let coverage = journal
                 .get(block_id)
-                .map_or(0, |block| block.block.coverage.len());
+                .map_or(0, |block| block.block.direct_coverage().len());
             if matches!(outcome, BlockOutcome::Expand { maskable: true }) {
                 let _ = writeln!(
                     receipt,
@@ -1088,7 +1088,7 @@ pub async fn acp_decompress(
     for (block_id, outcome) in &outcomes {
         let coverage = journal
             .get(block_id)
-            .map_or(0, |block| block.block.coverage.len());
+            .map_or(0, |block| block.block.direct_coverage().len());
         lines.push(outcome.line(block_id, coverage));
     }
     // The rebuild only runs when a transition actually landed, and the receipt
