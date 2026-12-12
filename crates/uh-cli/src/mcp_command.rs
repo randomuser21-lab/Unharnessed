@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Serialize};
 
 use crate::config::get_agent_dir;
+use uh_core::mcp::{EnvRef, McpServerConfig};
 use uh_core::settings::SettingsStorage;
 
 fn is_valid_server_name(name: &str) -> bool {
@@ -27,43 +27,6 @@ fn is_valid_env_name(value: &str) -> bool {
     let mut chars = value.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// A user-configured MCP server entry, matching the TS `McpServerConfig`
-/// wire shape (camelCase keys).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum McpServerConfig {
-    #[serde(rename = "http")]
-    Http {
-        url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bearer_token_env_var: Option<String>,
-    },
-    #[serde(rename = "stdio")]
-    Stdio {
-        command: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        args: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        env: Option<BTreeMap<String, EnvRef>>,
-    },
-}
-
-impl McpServerConfig {
-    fn type_name(&self) -> &'static str {
-        match self {
-            McpServerConfig::Http { .. } => "http",
-            McpServerConfig::Stdio { .. } => "stdio",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct EnvRef {
-    pub env: String,
 }
 
 fn settings_path() -> PathBuf {
@@ -166,8 +129,8 @@ fn without_nulls(value: serde_json::Value) -> serde_json::Value {
 
 /// Decode the `mcpServers` container. A *present but non-object* container is
 /// an error, exactly as on the write path; an absent container is an empty
-/// map. Malformed individual entries are dropped like the daemon's
-/// `from_settings` reader does.
+/// map. Malformed individual entries are skipped with a warning, exactly like
+/// the daemon's `from_settings` reader: one bad entry never hides the others.
 fn parse_global_mcp_servers(
     settings: &serde_json::Value,
 ) -> Result<BTreeMap<String, McpServerConfig>> {
@@ -177,10 +140,25 @@ fn parse_global_mcp_servers(
     let Some(value) = settings.get("mcpServers") else {
         return Ok(BTreeMap::new());
     };
-    if !value.is_object() {
+    let Some(entries) = value.as_object() else {
         bail!("the mcpServers setting must be a JSON object");
-    }
-    Ok(serde_json::from_value(value.clone()).unwrap_or_default())
+    };
+    Ok(entries
+        .iter()
+        .filter_map(
+            |(name, config)| match serde_json::from_value(config.clone()) {
+                Ok(parsed) => Some((name.clone(), parsed)),
+                Err(error) => {
+                    tracing::warn!(
+                        event = "mcp_error",
+                        server = %name,
+                        "ignoring invalid MCP server config: {error}"
+                    );
+                    None
+                }
+            },
+        )
+        .collect())
 }
 
 fn get_global_mcp_servers() -> Result<BTreeMap<String, McpServerConfig>> {
@@ -197,6 +175,26 @@ enum SetOutcome {
 enum RemoveOutcome {
     Removed,
     NotFound,
+}
+
+/// The entry a `--force` write leaves in place: with the same transport the
+/// existing object is the base, so settings-only fields (`headers`, `oauth`,
+/// `enabled`, tool filters, timeouts) survive and only the keys the command
+/// sets are overwritten; a different transport replaces the entry wholesale,
+/// dropping the keys that belong to the old one.
+fn merge_server_entry(
+    existing: &serde_json::Value,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    let (Some(old), Some(new)) = (existing.as_object(), value.as_object()) else {
+        return value.clone();
+    };
+    if old.get("type") != new.get("type") {
+        return value.clone();
+    }
+    let mut merged = old.clone();
+    merged.extend(new.iter().map(|(key, value)| (key.clone(), value.clone())));
+    serde_json::Value::Object(merged)
 }
 
 /// The pure transform behind `set_global_mcp_server`. Kept separate from the
@@ -217,16 +215,16 @@ fn apply_set(
     let Some(map) = servers.as_object_mut() else {
         bail!("the mcpServers setting must be a JSON object");
     };
-    let present = map.contains_key(name);
-    if present && !force {
+    let Some(existing) = map.get(name) else {
+        map.insert(name.to_string(), value.clone());
+        return Ok(SetOutcome::Added);
+    };
+    if !force {
         bail!("MCP server \"{name}\" already exists. Use --force to replace it.");
     }
-    map.insert(name.to_string(), value.clone());
-    Ok(if present {
-        SetOutcome::Replaced
-    } else {
-        SetOutcome::Added
-    })
+    let merged = merge_server_entry(existing, value);
+    map.insert(name.to_string(), merged);
+    Ok(SetOutcome::Replaced)
 }
 
 fn set_global_mcp_server(name: &str, config: &McpServerConfig, force: bool) -> Result<SetOutcome> {
@@ -303,7 +301,7 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             let config = servers
                 .get(name)
                 .ok_or_else(|| anyhow!("MCP server \"{name}\" was not found."))?;
-            Ok(format!("{name}: {}", config.type_name()))
+            Ok(format!("{name}: {}", config.server_type()))
         }
         "remove" => {
             require_count(args, 2, "mcp remove <name>")?;
@@ -313,8 +311,8 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             if remove_global_mcp_server(name)? == RemoveOutcome::NotFound {
                 bail!("MCP server \"{name}\" was not found.");
             }
-            // No credential cleanup: the credential store is deleted and
-            // a removed server leaves nothing behind to drop.
+            // No credential cleanup: a bound `mcp:<name>` credential in the
+            // auth store is left in place, not revoked by removing the entry.
             Ok(format!("Removed MCP server \"{name}\"."))
         }
         "add" => {
@@ -323,8 +321,8 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             // credential. `force` and the added/replaced decision are made
             // inside the same lock as the write.
             let outcome = set_global_mcp_server(name, &config, force)?;
-            // A replaced entry needs no credential cleanup: the credential
-            // store is deleted, so there is nothing to drop.
+            // A replaced entry keeps its bound `mcp:<name>` credential: the
+            // stored token is reused, not dropped.
             Ok(format!(
                 "{} MCP server \"{name}\".",
                 match outcome {
@@ -343,7 +341,7 @@ fn format_mcp_server_list(servers: &BTreeMap<String, McpServerConfig>) -> String
     }
     servers
         .iter()
-        .map(|(name, config)| format!("{name}: {}", config.type_name()))
+        .map(|(name, config)| format!("{name}: {}", config.server_type()))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -413,7 +411,7 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
                 if env.contains_key(child.as_str()) {
                     bail!("Duplicate child environment variable: {child}");
                 }
-                env.insert(child, EnvRef { env: source });
+                env.insert(child, EnvRef { env: Some(source) });
             }
         }
         index += 2;
@@ -433,7 +431,12 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
                 command: command.clone(),
                 args: (!command_args[1..].is_empty()).then(|| command_args[1..].to_vec()),
                 cwd,
-                env: (!env.is_empty()).then_some(env),
+                env: (!env.is_empty()).then(|| env.into_iter().collect()),
+                enabled: None,
+                enabled_tools: None,
+                disabled_tools: None,
+                startup_timeout_ms: None,
+                call_timeout_ms: None,
             },
             force,
         ));
@@ -449,7 +452,14 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
         name,
         McpServerConfig::Http {
             url: validate_http_url(&url)?,
+            headers: None,
             bearer_token_env_var,
+            oauth: None,
+            enabled: None,
+            enabled_tools: None,
+            disabled_tools: None,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
         },
         force,
     ))
@@ -491,17 +501,105 @@ mod tests {
             "y": {"type": "http", "url": "https://example.com/mcp"}
         }))
         .unwrap();
-        assert_eq!(
+        assert!(matches!(
             value.get("y"),
-            Some(&McpServerConfig::Http {
-                url: "https://example.com/mcp".to_string(),
-                bearer_token_env_var: None
-            })
-        );
+            Some(McpServerConfig::Http { url, .. }) if url == "https://example.com/mcp"
+        ));
         let serialized = serde_json::to_value(&value).unwrap();
         assert_eq!(
             serialized,
             serde_json::json!({"y": {"type": "http", "url": "https://example.com/mcp"}})
+        );
+    }
+
+    /// The CLI write path and the daemon read path share one type: the JSON
+    /// `mcp add` produces must round-trip through `uh_core` with the runtime's
+    /// camelCase key (a local snake_case copy wrote `bearer_token_env_var`,
+    /// which the daemon silently ignored).
+    #[test]
+    fn added_http_config_roundtrips_through_the_core_type() {
+        let args = [
+            "demo",
+            "--url",
+            "https://example.test/mcp",
+            "--bearer-token-env-var",
+            "TOKEN",
+        ]
+        .map(String::from);
+        let (_, config, _) = parse_mcp_add_args(&args).unwrap();
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["bearerTokenEnvVar"], "TOKEN");
+        let parsed: McpServerConfig = serde_json::from_value(value).unwrap();
+        let McpServerConfig::Http {
+            bearer_token_env_var,
+            ..
+        } = parsed
+        else {
+            panic!("expected an http config");
+        };
+        assert_eq!(bearer_token_env_var, Some("TOKEN".to_string()));
+    }
+
+    /// One malformed entry must not hide the valid ones: the daemon skips it
+    /// with a warning, so `mcp list`/`mcp get` must agree.
+    #[test]
+    fn invalid_entries_are_skipped_one_by_one() {
+        let servers = parse_global_mcp_servers(&serde_json::json!({
+            "mcpServers": {
+                "valid": {"type": "http", "url": "https://e.example/mcp"},
+                "invalid": {"type": "http"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["valid"].server_type(), "http");
+        assert!(!servers.contains_key("invalid"));
+    }
+
+    /// `mcp add --force` updates the entry instead of replacing it: fields the
+    /// command line cannot express survive, including `enabled: false`.
+    #[test]
+    fn force_keeps_fields_the_command_does_not_set() {
+        let mut settings = serde_json::json!({
+            "mcpServers": {
+                "s": {
+                    "type": "http",
+                    "url": "https://old.example/mcp",
+                    "headers": {"X-Test": "1"},
+                    "oauth": true,
+                    "enabled": false,
+                    "enabledTools": ["tool"]
+                }
+            }
+        });
+        let value = serde_json::json!({"type": "http", "url": "https://new.example/mcp"});
+        assert_eq!(
+            apply_set(&mut settings, "s", &value, true).unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(
+            settings["mcpServers"]["s"],
+            serde_json::json!({
+                "type": "http",
+                "url": "https://new.example/mcp",
+                "headers": {"X-Test": "1"},
+                "oauth": true,
+                "enabled": false,
+                "enabledTools": ["tool"]
+            })
+        );
+
+        // A transport change replaces the entry: stdio keys do not leak into http.
+        let mut settings = serde_json::json!({
+            "mcpServers": {"s": {"type": "stdio", "command": "old", "args": ["a"]}}
+        });
+        assert_eq!(
+            apply_set(&mut settings, "s", &value, true).unwrap(),
+            SetOutcome::Replaced
+        );
+        assert_eq!(
+            settings["mcpServers"]["s"],
+            serde_json::json!({"type": "http", "url": "https://new.example/mcp"})
         );
     }
 
