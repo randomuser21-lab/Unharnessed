@@ -1,14 +1,14 @@
 //! The append concern (moved with its concern): the append family -
-//! messages, retained variants, changes, compactions, customs,
-//! attributions, session info/state - and the leaf/label mutators.
+//! messages, retained variants, changes, compactions, customs and
+//! state - and the leaf mutator.
 //!
 //! `append_compression_block` (the journaled compression-block row) follows the
 //! design of billion-context (MIT, github.com/ranxianglei/billion-context
 //! @935d3ae); no code is ported.
 
 use super::{
-    format_iso_now, generate_id, load_entries_from_file, AgentMessage, ChildUsageOrigin, EntryBase,
-    FileEntry, SessionManager, SEQ_WATERMARK,
+    format_iso_now, generate_id, load_entries_from_file, AgentMessage, EntryBase, FileEntry,
+    SessionManager, SEQ_WATERMARK,
 };
 
 /// How many entry ordinals one [`SEQ_WATERMARK`] row reserves.
@@ -550,81 +550,6 @@ impl SessionManager {
         (id, write_error)
     }
 
-    /// Fold child usage into the target assistant message and record the
-    /// attribution entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns an invalid-input error when the target assistant message
-    /// entry is missing, or the underlying I/O error when the durable
-    /// append fails.
-    pub fn append_child_usage_attribution(
-        &mut self,
-        target_id: &str,
-        child_usage: uh_types::ai::Usage,
-        aggregate_usage: uh_types::ai::Usage,
-        origin: Option<ChildUsageOrigin>,
-    ) -> std::io::Result<String> {
-        let target_index = self.by_id.get(target_id).copied().filter(|&index| {
-            matches!(
-                self.file_entries[index],
-                FileEntry::Message {
-                    message: AgentMessage::Assistant(_),
-                    ..
-                }
-            )
-        });
-        let target_index = target_index.ok_or_else(|| {
-            // TS `appendChildUsageAttribution` throws the same text; the
-            // caller treats a failed append as recoverable bookkeeping.
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Assistant message entry {target_id} not found"),
-            )
-        })?;
-        let base = self.next_base()?;
-        let id = base.id.clone().unwrap_or_default();
-        self.append_entry(FileEntry::ChildUsageAttributed {
-            payload: uh_types::session::ChildUsageAttributionEntry {
-                target_id: target_id.to_string(),
-                child_usage,
-                aggregate_usage,
-                origin,
-            },
-            base,
-        })?;
-        // The fold rewrites the target assistant row's usage, which the
-        // context estimate reads: drop the memoized context.
-        self.invalidate_context_cache();
-        // Fold only after the durable append: a failed write must not leave
-        // phantom usage for a later rewrite to persist.
-        if let FileEntry::Message {
-            message: AgentMessage::Assistant(assistant),
-            ..
-        } = &mut self.file_entries[target_index]
-        {
-            assistant.usage = aggregate_usage;
-        }
-        Ok(id)
-    }
-
-    /// Append a session-info row (the session name); returns the new entry
-    /// id.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying I/O error when the durable append fails.
-    pub fn append_session_info(&mut self, name: &str) -> std::io::Result<String> {
-        let base = self.next_base()?;
-        let id = base.id.clone().unwrap_or_default();
-        self.append_entry(FileEntry::SessionInfo {
-            payload: uh_types::session::SessionInfoEntry {
-                name: Some(name.trim().to_string()),
-            },
-            base,
-        })?;
-        Ok(id)
-    }
     /// Move the leaf (used by branch/branchWithSummary).
     ///
     /// # Panics
@@ -639,15 +564,5 @@ impl SessionManager {
         );
         self.leaf_id = leaf_id.map(str::to_string);
         self.unpersisted_leaf_id = None;
-    }
-
-    /// Apply a label entry to the label index (last label wins).
-    pub(crate) fn apply_label_entry(&mut self, target_id: &str, label: Option<&str>) {
-        if let Some(label) = label {
-            self.labels_by_id
-                .insert(target_id.to_string(), label.to_string());
-        } else {
-            self.labels_by_id.remove(target_id);
-        }
     }
 }

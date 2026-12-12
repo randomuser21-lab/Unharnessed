@@ -215,17 +215,6 @@ fn open_repairs_and_resumes() {
 }
 
 #[test]
-fn flush_now_durability_without_assistant() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("sessions");
-    let mut manager = SessionManager::persisted(tmp.path(), &dir);
-    manager.append_session_info("my session").unwrap();
-    // session_info persists even without an assistant message.
-    assert!(manager.get_session_file().unwrap().exists());
-    assert_eq!(manager.get_session_name().as_deref(), Some("my session"));
-}
-
-#[test]
 fn iso_format_round_trips() {
     let stamp = format_iso(1_704_067_200_012);
     assert_eq!(stamp, "2024-01-01T00:00:00.012Z");
@@ -530,7 +519,7 @@ fn appends_attribute_distinct_increasing_seqs() {
     let mut manager = SessionManager::persisted(tmp.path(), &dir);
     let first = manager.append_message(ref_user("one")).unwrap();
     let second = manager.append_message(ref_user("two")).unwrap();
-    manager.append_session_info("named").unwrap();
+    manager.append_model_change("openai", "m").unwrap();
     // The writer journals its ordinal reservation before the first content
     // row (W17 J1), so the file opens with a `seq_watermark` row that owns a
     // bookkeeping ordinal. It is not content: the payload refs are still dense

@@ -1,9 +1,7 @@
 //! Whole-branch accounting older than the retained suffix.
 
-/// One older-path assistant row's spend-relevant usage: the walk records
-/// raw rows, and an attribution targeting the row replaces it with the
-/// cumulative aggregate before the totals sum (TS
-/// `applyChildUsageAttributions` over the discarded prefix).
+/// One older-path assistant row's spend-relevant usage, as the walk
+/// records it for the discarded prefix's totals.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct OlderPathUsage {
     pub(super) input: u64,

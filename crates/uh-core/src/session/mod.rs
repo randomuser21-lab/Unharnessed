@@ -21,15 +21,13 @@ use uh_types::JsonMap;
 pub const CURRENT_SESSION_VERSION: u32 = 3;
 
 /// Entry types that can represent user intent (vs. daemon bookkeeping).
-pub const CONTENT_ENTRY_TYPES: [&str; 9] = [
+pub const CONTENT_ENTRY_TYPES: [&str; 7] = [
     "message",
     "custom_message",
     "custom",
     "model_change",
     "thinking_level_change",
     "service_tier_change",
-    "session_info",
-    "label",
     "compaction",
 ];
 
@@ -47,10 +45,7 @@ pub(crate) fn entry_type(entry: &FileEntry) -> &'static str {
         FileEntry::ModelChange { .. } => "model_change",
         FileEntry::Compaction { .. } => "compaction",
         FileEntry::Custom { .. } => "custom",
-        FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
         FileEntry::CustomMessage { .. } => "custom_message",
-        FileEntry::Label { .. } => "label",
-        FileEntry::SessionInfo { .. } => "session_info",
         FileEntry::GitState { .. } => "git_state",
         FileEntry::Unknown { .. } => "unknown",
     }
@@ -203,7 +198,6 @@ pub fn parse_session_entries_reporting(content: &str) -> (Vec<FileEntry>, Vec<Sk
             }),
         }
     }
-    apply_child_usage_attributions(&mut entries);
     (entries, skipped)
 }
 
@@ -214,42 +208,6 @@ pub fn parse_session_entries_reporting(content: &str) -> (Vec<FileEntry>, Vec<Sk
 #[must_use]
 pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
     parse_session_entries_reporting(content).0
-}
-
-/// Fold `child_usage_attributed` aggregates into their target assistant
-/// messages so replayed sessions see the same usage the live turn did.
-fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
-    let mut assistant_index: HashMap<String, usize> = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if let FileEntry::Message {
-            message: AgentMessage::Assistant(_assistant),
-            ..
-        } = entry
-        {
-            if let Some(id) = entry.id().map(str::to_string) {
-                assistant_index.insert(id, index);
-            }
-        }
-    }
-    let mut updates: Vec<(usize, uh_types::ai::Usage)> = Vec::new();
-    for entry in entries.iter() {
-        if let FileEntry::ChildUsageAttributed { payload, .. } = entry {
-            if let Some(&target_index) =
-                Some(payload.target_id.as_str()).and_then(|id| assistant_index.get(id))
-            {
-                updates.push((target_index, payload.aggregate_usage));
-            }
-        }
-    }
-    for (index, usage) in updates {
-        if let FileEntry::Message {
-            message: AgentMessage::Assistant(assistant),
-            ..
-        } = &mut entries[index]
-        {
-            assistant.usage = usage;
-        }
-    }
 }
 
 /// `customType` of the entry-ordinal watermark row (see
@@ -1230,28 +1188,6 @@ mod context_tests {
         assert_eq!(broken, None);
     }
 
-    #[test]
-    fn child_usage_attribution_folds_into_assistant() {
-        let content = format!(
-            r#"
-{{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}}
-{assistant}
-{{"type":"child_usage_attributed","id":"c1","parentId":"a1","timestamp":"2024-01-01T00:00:02.000Z","targetId":"a1","origin":"spawn_task","childUsage":{{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55,"cost":{{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"total":55}}}},"aggregateUsage":{{"input":100,"output":10,"cacheRead":0,"cacheWrite":0,"totalTokens":110,"cost":{{"input":100,"output":10,"cacheRead":0,"cacheWrite":0,"total":110}}}}}}
-"#,
-            assistant = assistant_json("a1", "null", "m", 10),
-        );
-        let entries = parse_session_entries(&content);
-        // The folded usage replaces the stored one on replay.
-        if let Some(uh_types::session::FileEntry::Message {
-            message: AgentMessage::Assistant(assistant),
-            ..
-        }) = entries.iter().find(|entry| entry.id() == Some("a1"))
-        {
-            assert_eq!(assistant.usage.input, 100);
-        } else {
-            panic!("assistant entry missing");
-        }
-    }
 }
 
 #[cfg(test)]

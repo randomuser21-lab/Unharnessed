@@ -305,6 +305,7 @@ pub(crate) fn sync_call_count(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Record one `sync_data` for the test-only call counter.
 #[cfg(test)]
 fn note_sync(path: &Path) {
     *sync_counts()
@@ -313,9 +314,6 @@ fn note_sync(path: &Path) {
         .entry(path.to_owned())
         .or_insert(0) += 1;
 }
-
-#[cfg(not(test))]
-fn note_sync(_path: &Path) {}
 
 /// Make every row appended to `path` durable with one `sync_data` call.
 /// A path with no pending rows is a no-op, so turn boundaries can call this
@@ -334,6 +332,7 @@ pub fn sync_pending(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let file = std::fs::OpenOptions::new().append(true).open(path)?;
+    #[cfg(test)]
     note_sync(path);
     file.sync_data()?;
     unsynced()
@@ -463,11 +462,7 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
             return Ok(());
         };
         if entry.parent_id() != Some(snapshot.leaf.as_str())
-            || matches!(
-                entry,
-                uh_types::session::FileEntry::Compaction { .. }
-                    | uh_types::session::FileEntry::ChildUsageAttributed { .. }
-            )
+            || matches!(entry, uh_types::session::FileEntry::Compaction { .. })
         {
             snapshots.remove(path);
             return Ok(());

@@ -473,39 +473,6 @@ impl SessionManager {
         })
     }
 
-    #[must_use]
-    pub fn get_session_name(&self) -> Option<String> {
-        if let Some(window) = &self.window {
-            return self
-                .file_entries
-                .iter()
-                .rev()
-                .find_map(|entry| match entry {
-                    FileEntry::SessionInfo { payload, .. } => Some(payload.name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    window
-                        .metadata_entries()
-                        .iter()
-                        .rev()
-                        .find_map(|raw| match serde_json::from_str::<FileEntry>(raw).ok()? {
-                            FileEntry::SessionInfo { payload, .. } => Some(payload.name),
-                            _ => None,
-                        })
-                        .flatten()
-                });
-        }
-        self.file_entries
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                FileEntry::SessionInfo { payload, .. } => Some(payload.name.clone()),
-                _ => None,
-            })
-            .flatten()
-    }
-
     /// Look up an entry by id (file position index).
     ///
     /// # Panics
@@ -519,20 +486,5 @@ impl SessionManager {
             "hydrate full session history before this operation"
         );
         self.by_id.get(id).map(|&index| &self.file_entries[index])
-    }
-
-    /// The active label for a target entry id.
-    ///
-    /// # Panics
-    ///
-    /// Asserts that the manager holds no windowed store: hydrate the full
-    /// session history first.
-    #[must_use]
-    pub fn get_label(&self, target_id: &str) -> Option<String> {
-        assert!(
-            self.window.is_none(),
-            "hydrate full session history before this operation"
-        );
-        self.labels_by_id.get(target_id).cloned()
     }
 }

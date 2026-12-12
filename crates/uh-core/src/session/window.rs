@@ -120,28 +120,6 @@ impl WindowedSessionStore {
     /// full 32KiB message body would otherwise be cloned into a value that is
     /// immediately dropped. An attached window still keeps its own copy.
     pub fn append_entry(&mut self, entry: &FileEntry) {
-        if !self.detached {
-            if let FileEntry::ChildUsageAttributed { payload, .. } = entry {
-                // The full reader folds attributions at parse time; a live
-                // append must fold into the retained assistant copy too, or
-                // `context()` serves stale usage until reopen. A detached
-                // window holds no bodies: the owning manager's own append
-                // folds its copy (the manager is the one-copy authority
-                // after `take_retained`).
-                for retained in self.entries.iter_mut().rev() {
-                    if retained.id() == Some(payload.target_id.as_str()) {
-                        if let FileEntry::Message {
-                            message: uh_types::session::AgentMessage::Assistant(assistant),
-                            ..
-                        } = retained
-                        {
-                            assistant.usage = payload.aggregate_usage;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
         update_snapshot(&mut self.snapshot, entry);
         self.settings
             .thinking_level

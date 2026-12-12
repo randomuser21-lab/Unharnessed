@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use uh_types::session::{
-    AgentMessage, ChildUsageOrigin, EntryBase, FileEntry, GitContext, SessionHeader,
-};
+use uh_types::session::{AgentMessage, EntryBase, FileEntry, GitContext, SessionHeader};
 
 use super::{validate_entry_refs, validate_session_id, CURRENT_SESSION_VERSION, SEQ_WATERMARK};
 
@@ -123,7 +121,6 @@ pub struct SessionManager {
     file_entries: Vec<FileEntry>,
     window: Option<super::window::WindowedSessionStore>,
     by_id: HashMap<String, usize>,
-    labels_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
     /// A retained row whose durable write failed: it stays in `file_entries`
     /// and must stay in the served context, but it is not the durable tip

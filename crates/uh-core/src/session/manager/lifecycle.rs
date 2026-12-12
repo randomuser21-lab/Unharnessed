@@ -147,7 +147,6 @@ impl SessionManager {
             file_entries: Vec::new(),
             window: None,
             by_id: HashMap::new(),
-            labels_by_id: HashMap::new(),
             leaf_id: None,
             unpersisted_leaf_id: None,
             next_seq: 1,
@@ -534,7 +533,6 @@ impl SessionManager {
         self.window = None;
         self.has_assistant_entry = false;
         self.by_id.clear();
-        self.labels_by_id.clear();
         self.leaf_id = None;
         self.unpersisted_leaf_id = None;
         self.flushed = false;

@@ -201,44 +201,6 @@ pub struct CustomEntry {
     pub rest: JsonMap,
 }
 
-/// Origin of a child-usage attribution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChildUsageOrigin {
-    SpawnTask,
-    AgentMessage,
-    DirectUser,
-}
-
-/// `type: "child_usage_attributed"`: RLM child usage folded into a parent
-/// assistant message, kept separately for audit/UI.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChildUsageAttributionEntry {
-    pub target_id: String,
-    pub child_usage: Usage,
-    pub aggregate_usage: Usage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<ChildUsageOrigin>,
-}
-
-/// `type: "label"`: a tree-node label set from the UI.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelEntry {
-    pub target_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-
-/// `type: "session_info"`: session display name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionInfoEntry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
 /// `type: "git_state"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -323,24 +285,6 @@ pub enum FileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
-    ChildUsageAttributed {
-        #[serde(flatten)]
-        payload: ChildUsageAttributionEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
-    Label {
-        #[serde(flatten)]
-        payload: LabelEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
-    SessionInfo {
-        #[serde(flatten)]
-        payload: SessionInfoEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
     GitState {
         #[serde(flatten)]
         payload: GitStateEntry,
@@ -411,24 +355,6 @@ enum KnownFileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
-    ChildUsageAttributed {
-        #[serde(flatten)]
-        payload: ChildUsageAttributionEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
-    Label {
-        #[serde(flatten)]
-        payload: LabelEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
-    SessionInfo {
-        #[serde(flatten)]
-        payload: SessionInfoEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
     GitState {
         #[serde(flatten)]
         payload: GitStateEntry,
@@ -457,11 +383,6 @@ impl From<KnownFileEntry> for FileEntry {
             KnownFileEntry::ModelChange { payload, base } => Self::ModelChange { payload, base },
             KnownFileEntry::Compaction { payload, base } => Self::Compaction { payload, base },
             KnownFileEntry::Custom { payload, base } => Self::Custom { payload, base },
-            KnownFileEntry::ChildUsageAttributed { payload, base } => {
-                Self::ChildUsageAttributed { payload, base }
-            }
-            KnownFileEntry::Label { payload, base } => Self::Label { payload, base },
-            KnownFileEntry::SessionInfo { payload, base } => Self::SessionInfo { payload, base },
             KnownFileEntry::GitState { payload, base } => Self::GitState { payload, base },
             KnownFileEntry::CustomMessage { payload, base } => {
                 Self::CustomMessage { payload, base }
@@ -499,9 +420,6 @@ impl FileEntry {
             | FileEntry::ModelChange { base, .. }
             | FileEntry::Compaction { base, .. }
             | FileEntry::Custom { base, .. }
-            | FileEntry::ChildUsageAttributed { base, .. }
-            | FileEntry::Label { base, .. }
-            | FileEntry::SessionInfo { base, .. }
             | FileEntry::GitState { base, .. }
             | FileEntry::CustomMessage { base, .. } => Some(base),
         }

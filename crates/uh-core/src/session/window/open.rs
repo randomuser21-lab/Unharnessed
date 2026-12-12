@@ -13,8 +13,8 @@ use uh_types::session::{FileEntry, SessionHeader};
 
 use super::{
     entries::{
-        apply_attributions, entry_assistant_model, entry_custom_type, entry_kind,
-        entry_message_is_user, fold_older_message,
+        entry_assistant_model, entry_custom_type, entry_kind, entry_message_is_user,
+        fold_older_message,
     },
     older_path::OlderPathUsage,
     reverse_lines::ReverseLines,
@@ -81,7 +81,6 @@ impl WindowedSessionStore {
         let mut message_count = 0;
         let mut older_path_stats = WindowStats::default();
         let mut older_usage: Vec<(String, OlderPathUsage)> = Vec::new();
-        let mut older_aggregates: HashMap<String, OlderPathUsage> = HashMap::new();
         let mut first_user_line = None;
         let mut expected: Option<String> = None;
         let mut leaf_id = None;
@@ -153,58 +152,23 @@ impl WindowedSessionStore {
                     first_user_line = Some(reader.scratch.clone());
                 }
             } else if window_done
-                && (matches!(
-                    kind,
-                    "session_info" | "agent_status" | "git_state" | "child_usage_attributed"
-                ) || matches!(
-                    (kind, entry_custom_type(&entry)),
-                    (
-                        "custom",
-                        Some(
-                            "provider_quota_park"
-                                | "provider_quota_resume"
-                                | crate::todos::TODO_STATE_CUSTOM_TYPE
+                && (matches!(kind, "agent_status" | "git_state")
+                    || matches!(
+                        (kind, entry_custom_type(&entry)),
+                        (
+                            "custom",
+                            Some(
+                                "provider_quota_park"
+                                    | "provider_quota_resume"
+                                    | crate::todos::TODO_STATE_CUSTOM_TYPE
+                            )
                         )
-                    )
-                ))
+                    ))
             {
                 metadata_entries.push(
                     String::from_utf8(reader.scratch.clone())
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 );
-            }
-            if kind == "child_usage_attributed" {
-                // Capture the aggregate wherever the row sits (retained or
-                // discarded region): an attribution targeting an older-path
-                // assistant is dropped from the retained metadata (its target
-                // never loads), and only this capture keeps the older stats
-                // from losing the attributed spend. The walk runs
-                // newest-first, so the FIRST aggregate seen per target is the
-                // last in file order — the cumulative aggregate the TS fold
-                // ends with. A malformed aggregate (null, a scalar) must not
-                // replace a valid row usage with zeros, so only an object
-                // aggregate is captured (the typed variant always carries
-                // one; a degraded `Unknown` row keeps the raw check).
-                let (target, aggregate) = match &entry {
-                    FileEntry::ChildUsageAttributed { payload, .. } => (
-                        Some(payload.target_id.as_str()),
-                        Some(OlderPathUsage::from_usage_struct(&payload.aggregate_usage)),
-                    ),
-                    FileEntry::Unknown { rest } => {
-                        let target = rest.get("targetId").and_then(serde_json::Value::as_str);
-                        let aggregate = rest
-                            .get("aggregateUsage")
-                            .filter(|aggregate| aggregate.is_object())
-                            .map(OlderPathUsage::from_usage);
-                        (target, aggregate)
-                    }
-                    _ => (None, None),
-                };
-                if let (Some(target), Some(aggregate)) = (target, aggregate) {
-                    older_aggregates
-                        .entry(target.to_owned())
-                        .or_insert(aggregate);
-                }
             }
             let Some(id) = entry.id() else {
                 return Ok(None);
@@ -277,22 +241,14 @@ impl WindowedSessionStore {
         retained.push(header.expect("header checked"));
         retained.reverse();
         metadata_entries.reverse();
-        let retained_ids: HashSet<&str> = retained.iter().filter_map(FileEntry::id).collect();
-        let mut latest = std::collections::HashMap::new();
+        let mut latest = HashMap::new();
         let mut keep = HashSet::new();
         for (index, row) in metadata_entries.iter().enumerate() {
             let value: serde_json::Value = serde_json::from_str(row)?;
             let kind = value["type"].as_str().unwrap_or("");
             match kind {
-                "session_info" | "git_state" => {
+                "git_state" => {
                     latest.insert(kind.to_owned(), index);
-                }
-                "child_usage_attributed"
-                    if value["targetId"]
-                        .as_str()
-                        .is_some_and(|id| retained_ids.contains(id)) =>
-                {
-                    latest.insert(format!("attribution:{}", value["targetId"]), index);
                 }
                 // The quota-park chain is scanned newest-first with resume
                 // entries ending episodes, so every park/resume row must
@@ -322,19 +278,12 @@ impl WindowedSessionStore {
             .enumerate()
             .filter_map(|(index, row)| keep.contains(&index).then_some(row))
             .collect();
-        // Fold the older path before summing, oldest-first (the cost sum's
-        // float order matches the pre-fold walk): an attributed assistant
-        // reports its cumulative aggregate — the same fold the retained
-        // window applies at load — so the windowed stats carry the child
-        // spend attributed to pre-window assistants instead of losing it
-        // (`get_session_stats` sums these rows with the in-window walk).
-        for (id, usage) in older_usage.iter().rev() {
-            let folded = older_aggregates.get(id).unwrap_or(usage);
-            older_path_stats.input += folded.input;
-            older_path_stats.output += folded.output;
-            older_path_stats.cache_read += folded.cache_read;
-            older_path_stats.cache_write += folded.cache_write;
-            older_path_stats.cost += folded.cost;
+        for usage in older_usage.iter().rev().map(|(_, usage)| usage) {
+            older_path_stats.input += usage.input;
+            older_path_stats.output += usage.output;
+            older_path_stats.cache_read += usage.cache_read;
+            older_path_stats.cache_write += usage.cache_write;
+            older_path_stats.cost += usage.cost;
         }
         let first_user_message = first_user_line
             .and_then(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
@@ -368,8 +317,6 @@ impl WindowedSessionStore {
         }
         // A disposable sidecar failure must never prevent opening the source.
         let _ = window_cache::save(path, &snapshot);
-        apply_attributions(&mut retained, &metadata_entries);
-        super::super::apply_child_usage_attributions(&mut retained);
         tracing::debug!(
             event = "session_window",
             path = %path.display(),
@@ -387,7 +334,7 @@ impl WindowedSessionStore {
                 messages: Vec::new(),
                 rows: Vec::new(),
                 folded: Vec::new(),
-                branch: std::collections::HashSet::new(),
+                branch: HashSet::new(),
                 thinking_level: thinking.unwrap_or_else(|| "off".to_owned()),
                 service_tier: tier.flatten(),
                 model,
@@ -462,8 +409,6 @@ impl WindowedSessionStore {
         {
             return Ok(None);
         }
-        apply_attributions(&mut entries, &snapshot.metadata);
-        super::super::apply_child_usage_attributions(&mut entries);
         reads.cache_hit = true;
         Ok(Some(Self {
             path: path.to_owned(),
@@ -476,7 +421,7 @@ impl WindowedSessionStore {
                 messages: Vec::new(),
                 rows: Vec::new(),
                 folded: Vec::new(),
-                branch: std::collections::HashSet::new(),
+                branch: HashSet::new(),
                 thinking_level: snapshot.thinking.clone(),
                 service_tier: snapshot.tier,
                 model: snapshot.model.clone(),

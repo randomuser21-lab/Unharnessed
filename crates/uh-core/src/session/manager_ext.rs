@@ -1,9 +1,9 @@
-//! `SessionManager` part 2: queries, branches, labels, status entries.
+//! `SessionManager` part 2: queries, branches, status entries.
 //! Port of the tail of core/session-manager.ts (getBranch/getTree/branch*).
 
 use std::collections::HashSet;
 
-use uh_types::session::{CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry};
+use uh_types::session::{CustomMessageEntry, FileEntry, GitContext, GitStateEntry};
 
 use super::manager::SessionManager;
 use super::{entry_type, CONTENT_ENTRY_TYPES};
@@ -128,37 +128,6 @@ impl SessionManager {
             },
             base,
         })?;
-        Ok(id)
-    }
-
-    /// Append a label change for a target entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying I/O error when the durable append fails.
-    ///
-    /// # Panics
-    ///
-    /// Asserts that the target entry exists.
-    pub fn append_label_change(
-        &mut self,
-        target_id: &str,
-        label: Option<&str>,
-    ) -> std::io::Result<String> {
-        assert!(
-            self.get_entry_by_id(target_id).is_some(),
-            "Entry {target_id} not found"
-        );
-        let base = self.next_base()?;
-        let id = base.id.clone().unwrap_or_default();
-        self.append_entry(FileEntry::Label {
-            payload: LabelEntry {
-                target_id: target_id.to_string(),
-                label: label.map(str::to_string),
-            },
-            base,
-        })?;
-        self.apply_label_entry(target_id, label);
         Ok(id)
     }
 
@@ -290,18 +259,5 @@ mod tests {
         assert!(!manager.has_user_content());
         manager.append_message(user("real content")).unwrap();
         assert!(manager.has_user_content());
-    }
-
-    #[test]
-    fn labels_on_active_branch() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut manager = SessionManager::in_memory(tmp.path());
-        let a = manager.append_message(user("first")).unwrap();
-        let label_entry = manager.append_label_change(&a, Some("checkpoint")).unwrap();
-        assert!(manager.get_entry_by_id(&label_entry).is_some());
-        assert_eq!(manager.get_label(&a).as_deref(), Some("checkpoint"));
-        // Clear the label.
-        manager.append_label_change(&a, None).unwrap();
-        assert_eq!(manager.get_label(&a), None);
     }
 }
