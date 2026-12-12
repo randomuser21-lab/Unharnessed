@@ -1,7 +1,13 @@
+// The compaction arms of the session, plus the agent-driven FORCING tranche
+// (nudge bands, escalation, forced turn). The band / escalation design is
+// adapted from billion-context (<https://github.com/ranxianglei/billion-context>,
+// MIT); no code is ported: the bands are measured on the raw window, the nudge
+// is an ephemeral request-tail row, and the forced turn is a journaled row the
+// loop admits itself.
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::compact_session::nudge::{self, NudgeVoice};
+use super::compact_session::nudge::{self, NudgeBand, NudgeState};
 use super::compact_session::CompactOutcome;
 use super::{
     compaction, compaction_trace, ipython_state, provider_adapter, rebuilt_loop_messages,
@@ -17,6 +23,95 @@ mod helpers;
 // path by `compact_session::acp` and `session_commands`.
 pub(crate) use helpers::rebuilt_loop_messages_typed;
 use helpers::{compaction_summary_timestamp, early_growth_due, threshold_due};
+use nudge::ForcingPolicy;
+
+/// One turn-boundary decision over the session's served context, shared by the
+/// two seams that can ask (the host turn boundary in [`AgentSession::auto_compaction_due`]
+/// and the in-loop continuation seam the forced turn rides): ONE read of the
+/// session, ONE decision, ONE place where the nudge's text is rendered.
+async fn boundary_decision(
+    nudge_state: &tokio::sync::Mutex<NudgeState>,
+    session: &tokio::sync::Mutex<crate::session::manager::SessionManager>,
+    window: u64,
+    policy: ForcingPolicy,
+    settings: &compaction::CompactionSettings,
+) -> nudge::BoundaryOutcome {
+    let view = {
+        let session = session.lock().await;
+        helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
+    };
+    let mut state = nudge_state.lock().await;
+    if !state.seeded {
+        // A resumed session recovers the escalation its branch journaled: the
+        // request row's own position and the fold lines after it say whether a
+        // forced turn went out and whether the model honored it. Without this,
+        // every process restart would re-issue the escalation for the same
+        // band.
+        if state.forced.is_none() {
+            if let Some((at_issue, honored)) = view.journaled_forced {
+                if let Some(band) = nudge::band_for(at_issue, window)
+                    .or_else(|| nudge::band_for(view.estimate_tokens, window))
+                {
+                    state.forced = Some(nudge::ForcedTurn {
+                        band,
+                        folds: view.folds,
+                        honored,
+                    });
+                }
+            }
+        }
+        state.seeded = true;
+    }
+    let (mut next, outcome) = nudge::decide_boundary(
+        state.clone(),
+        nudge::BoundaryInput {
+            estimate_tokens: view.estimate_tokens,
+            window,
+            folds: view.folds,
+            force_turn: policy.force_turn,
+        },
+    );
+    if let Some(band) = outcome.nudge {
+        // The tokens and the window, never a percentage: the model is asked to
+        // fold, not told how full it is.
+        let breakdown = format!(
+            "Context breakdown: ~{} tokens in the request context, window {}",
+            view.estimate_tokens, window
+        );
+        next.pending = Some(nudge::render_nudge(
+            band.voice(),
+            &breakdown,
+            view.ranges,
+            "",
+        ));
+    }
+    *state = next;
+    outcome
+}
+
+/// The request-build seam of the passive nudge: the pending nudge (if any) is
+/// taken and appended to the OUTGOING request's tail only. The loop context,
+/// the session file and the served refs never see it, and it is removed from
+/// the shared state by the take, so one nudge reaches exactly one request.
+#[must_use]
+pub fn with_ephemeral_nudge(
+    state: Arc<tokio::sync::Mutex<NudgeState>>,
+) -> uh_agent::agent_loop::TransformContextFn {
+    Arc::new(move |mut messages, _signal| {
+        let state = Arc::clone(&state);
+        Box::pin(async move {
+            let pending = { state.lock().await.pending.take() };
+            if let Some(text) = pending {
+                let row = crate::session_engine::messages::create_agent_nudge_message(text);
+                if let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row))
+                {
+                    messages.push(message);
+                }
+            }
+            Ok(messages)
+        })
+    })
+}
 
 impl AgentSession {
     /// The latest compaction boundary in the live loop context, if any
@@ -38,11 +133,20 @@ impl AgentSession {
     /// (`compaction::compaction_threshold`: the percentage ceiling or the
     /// combined input+output ceiling, whichever comes first). Usage
     /// from before the latest compaction never re-triggers.
+    ///
+    /// The same boundary is where the agent-driven dynamics run: the raw-window
+    /// band decides whether a nudge is armed for the next request's tail
+    /// (passive, ephemeral) — and, with agent-driven compaction ON, the base
+    /// engine's 45 % / 75 % arms are switched off here
+    /// ([`nudge::automatic_arm_due`]): only the 95 % backstop (and the overflow
+    /// recovery, a different arm) keeps compacting on its own.
     pub async fn auto_compaction_due(&self, model: &uh_types::ai::Model) -> bool {
-        // Agent-driven adoption nudge (billion-context style): at this turn
-        // boundary, inject the gentle / emergency nudge into the live loop
-        // context when agent-driven compaction is on (a no-op otherwise).
-        self.maybe_inject_agent_nudge().await;
+        let agent_driven = self.agent_driven();
+        let band = if agent_driven {
+            self.acp_turn_boundary(model).await
+        } else {
+            None
+        };
         // Read the live loop context under its own state lock instead of the
         // `state()` snapshot, which deep-clones the whole transcript (and the
         // tools, prompt and streaming row) for a read-only threshold check.
@@ -53,16 +157,31 @@ impl AgentSession {
         self.agent
             .mutate_messages(|messages| {
                 // The 0.95 backstop (combined input+output ceiling included).
-                due = threshold_due(messages.as_slice(), model, thinking_level, &settings);
+                let threshold = threshold_due(messages.as_slice(), model, thinking_level, &settings);
                 // Early trigger: past COMPACT_TRIGGER_RATIO of the window AND
                 // grown by at least COMPACT_GROWTH_FLOOR_TOKENS since the last
                 // compaction. The 0.95 backstop above stays as the net.
-                if !due {
-                    due = early_growth_due(messages.as_slice(), model, &settings);
-                }
+                let early = !threshold && early_growth_due(messages.as_slice(), model, &settings);
+                due = nudge::automatic_arm_due(agent_driven, band, threshold, early);
             })
             .await;
         due
+    }
+
+    /// The session's forcing policy (`compaction.agentDriven` / `forceTurn`).
+    #[must_use]
+    pub fn forcing_policy(&self) -> ForcingPolicy {
+        *self
+            .forcing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether agent-driven dynamic compaction is on for this session (the
+    /// runtime installed by the engine wiring AND the policy's flag).
+    #[must_use]
+    pub fn agent_driven(&self) -> bool {
+        self.acp.is_some() && self.forcing_policy().agent_driven
     }
 
     /// Record the full model the loop now runs (engine build and every
@@ -137,80 +256,162 @@ impl AgentSession {
         self.acp = runtime;
     }
 
-    /// The agent-driven adoption nudge (billion-context style): at a turn
-    /// boundary, when agent-driven compaction is on, decide whether the context
-    /// is due for a gentle efficiency reminder (well before the limit) or an
-    /// emergency alert (at the limit), and — when it fires — inject the rendered
-    /// text as a `display:false` custom message into the live loop context so the
-    /// model sees it and humans do not. Gated to at most once per
-    /// [`nudge::NUDGE_MIN_TURNS`] turns and per growth floor (the emergency voice
-    /// bypasses the turn gate). A no-op when no runtime is installed.
-    pub async fn maybe_inject_agent_nudge(&self) {
-        let Some(runtime) = self.acp.as_ref() else {
-            return;
-        };
-        let (estimate, spans) = {
-            let session = self.session.lock().await;
-            super::compact_session::acp::nudge_inputs(runtime, &session)
-        };
-        let window = runtime.window;
-        let mut state = self.nudge.lock().await;
-        let growth = estimate.saturating_sub(state.last_nudge_tokens);
-        let last_ratio = if window > 0 {
-            state.last_nudge_tokens as f64 / window as f64
-        } else {
-            0.0
-        };
-        // The turn gate: a gentle nudge waits at least NUDGE_MIN_TURNS turns;
-        // the emergency voice is never gated (the limit is here).
-        let decision = match nudge::decide_nudge(estimate, window, growth, last_ratio) {
-            Some(NudgeVoice::Gentle) if state.turns_since_nudge < nudge::NUDGE_MIN_TURNS => None,
-            other => other,
-        };
-        state.turns_since_nudge = state.turns_since_nudge.saturating_add(1);
-        let Some(voice) = decision else {
-            return;
-        };
-        let ranges = spans
-            .iter()
-            .map(|span| {
-                (
-                    format!("m{:05}", span.start),
-                    format!("m{:05}", span.end),
-                    span.msgs,
-                    span.tokens,
-                )
-            })
-            .collect();
-        let breakdown = format!(
-            "Context breakdown: ~{} tokens / window {}{}",
-            estimate,
-            window,
-            if growth > 0 {
-                format!(" (+{growth} since last nudge)")
-            } else {
-                String::new()
-            }
-        );
-        let text = nudge::render_nudge(voice, &breakdown, ranges, "");
-        state.last_nudge_tokens = estimate;
-        state.turns_since_nudge = 0;
-        drop(state);
-        let custom = uh_types::session::CustomMessage {
-            custom_type: "agent_nudge".to_string(),
-            content: uh_types::ai::UserContent::Text(text),
-            display: false,
-            details: None,
-            timestamp: super::messages::now_millis(),
-            rest: serde_json::Map::default(),
-        };
-        if let Some(loop_message) =
-            super::session_message_to_loop(&SessionAgentMessage::Custom(custom))
-        {
-            self.agent
-                .mutate_messages(|messages| messages.push(loop_message))
-                .await;
+    /// The agent-driven turn boundary (billion-context style): over the RAW
+    /// window, decide whether this boundary crosses a nudge band, and — when it
+    /// does — arm the rendered text for the next request's tail. The text is
+    /// never injected into the live loop context: it is ephemeral, so the
+    /// session file, the served context and the `mNNNNN` refs never see it, and
+    /// the next request simply does not carry it. A no-op returning `None` when
+    /// no runtime is installed. Returns the band the context sits in.
+    pub async fn acp_turn_boundary(&self, model: &uh_types::ai::Model) -> Option<NudgeBand> {
+        self.acp.as_ref()?;
+        let settings = self.compaction_settings();
+        if !settings.enabled {
+            return None;
         }
+        let outcome = boundary_decision(
+            &self.nudge,
+            &self.session,
+            model.context_window,
+            self.forcing_policy(),
+            &settings,
+        )
+        .await;
+        compaction_trace::trace(
+            "acp.turn_boundary",
+            &serde_json::json!({
+                "band": outcome.band.map(nudge::NudgeBand::ratio),
+                "nudge": outcome.nudge.is_some(),
+            }),
+        );
+        outcome.band
+    }
+
+    /// Install the in-loop continuation seam (TS
+    /// `_installAgentContinuationHook`'s counterpart): when the loop would
+    /// naturally end a turn and the agent-driven contract says a forced turn is
+    /// due, the seam returns the `context_compaction_request` row as the next
+    /// turn's input. The loop admits it as a normal message (so its OWN
+    /// `message_end` persistence writes the visible row exactly once) and asks
+    /// the model again — a real forced turn, inside the run, without the host
+    /// loop having to know anything. A no-op unless agent-driven compaction is
+    /// on and `compaction.forceTurn` allows the escalation.
+    pub fn install_continuation_hook(&self) {
+        let settings = Arc::clone(&self.compaction);
+        let live_model = Arc::clone(&self.live_model);
+        let forcing = Arc::clone(&self.forcing);
+        let nudge_state = Arc::clone(&self.nudge);
+        let session = Arc::clone(&self.session);
+        let hook: uh_agent::agent_loop::GetContinuationMessagesFn =
+            Arc::new(move |_context, _signal| {
+                let settings = Arc::clone(&settings);
+                let live_model = Arc::clone(&live_model);
+                let forcing = Arc::clone(&forcing);
+                let nudge_state = Arc::clone(&nudge_state);
+                let session = Arc::clone(&session);
+                Box::pin(async move {
+                    let policy = *forcing
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !policy.agent_driven || !policy.force_turn {
+                        return Ok(Vec::new());
+                    }
+                    let settings = *settings
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !settings.enabled {
+                        return Ok(Vec::new());
+                    }
+                    let Some(model) = live_model
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    if model.context_window == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let outcome = boundary_decision(
+                        &nudge_state,
+                        &session,
+                        model.context_window,
+                        policy,
+                        &settings,
+                    )
+                    .await;
+                    if !outcome.force {
+                        return Ok(Vec::new());
+                    }
+                    compaction_trace::trace(
+                        "acp.forced_turn",
+                        &serde_json::json!({
+                            "band": outcome.band.map(nudge::NudgeBand::ratio),
+                        }),
+                    );
+                    let row = crate::session_engine::messages::
+                        create_context_compaction_request_message();
+                    Ok(session_message_to_loop(&SessionAgentMessage::Custom(row))
+                        .into_iter()
+                        .collect())
+                })
+            });
+        self.agent.set_continuation_hook(Some(hook));
+    }
+
+    /// `/compact` in agent-driven mode: the base summarizer does not run;
+    /// instead the engine admits the same `context_compaction_request` turn the
+    /// escalation uses (one row, one journey), and awaits it. The escalation
+    /// state is marked first, so a following automatic escalation does not
+    /// issue a second turn for the same band. Returns `true` when the folding
+    /// turn ran.
+    ///
+    /// # Errors
+    ///
+    /// Returns the prompt-admission error when the forced turn cannot start.
+    pub async fn start_forced_compaction_turn(&self) -> anyhow::Result<bool> {
+        if !self.agent_driven() {
+            return Ok(false);
+        }
+        // An in-flight run already owns the turn (the escalation rides its own
+        // seam): nothing to start here.
+        if self.agent.is_streaming().await {
+            return Ok(false);
+        }
+        let settings = self.compaction_settings();
+        let window = self
+            .live_model
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |model| model.context_window);
+        // Mark the escalation as issued so the automatic seam does not repeat
+        // it inside this band.
+        {
+            let view = {
+                let session = self.session.lock().await;
+                helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
+            };
+            let mut state = self.nudge.lock().await;
+            if let Some(band) = nudge::band_for(view.estimate_tokens, window) {
+                state.last_band = Some(band);
+                state.forced = Some(nudge::ForcedTurn {
+                    band,
+                    folds: view.folds,
+                    honored: false,
+                });
+            }
+        }
+        let row = crate::session_engine::messages::create_context_compaction_request_message();
+        let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) else {
+            return Ok(false);
+        };
+        // The explicit command is not an escalation: `forceTurn = false`
+        // silences the automatic turn, not the user's own request. The turn is
+        // awaited (like `/compact`'s summarizer always was): the command ends
+        // when the model has folded, so nothing races the host's settle.
+        self.agent.prompt(message).await?;
+        Ok(true)
     }
 
     /// Install the loop's after-turn stop (TS `_shouldStopAfterTurn`): a

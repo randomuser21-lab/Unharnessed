@@ -32,6 +32,15 @@ pub const IPYTHON_DONE_CUSTOM_TYPE: &str = "ipython_done";
 /// The row the agent loop adds when the provider cut a response at the
 /// output limit: the model reads it as the user's turn and goes on.
 pub const OUTPUT_LIMIT_CUSTOM_TYPE: &str = "output_limit";
+/// The engine's forced compaction turn (agent-driven compaction): a VISIBLE,
+/// PERSISTED row asking the model to fold consumed ranges now. It is the
+/// turn's own input (model context) and it never names the consumed fraction.
+pub const CONTEXT_COMPACTION_REQUEST_CUSTOM_TYPE: &str = "context_compaction_request";
+/// The passive adoption nudge (agent-driven compaction): an EPHEMERAL row the
+/// request-build seam appends to the outgoing request's tail. It owns no
+/// session row, no entry id and no `mNNNNN` ref — nothing ever persists it,
+/// and the next request simply does not carry it.
+pub const AGENT_NUDGE_CUSTOM_TYPE: &str = "agent_nudge";
 
 /// Why an unsuccessful compaction ran (TS `CompactionOutcomeReason`): the
 /// automatic threshold trigger or the overflow recovery.
@@ -258,6 +267,39 @@ pub fn create_output_limit_message() -> uh_types::session::CustomMessage {
                 .to_string(),
         ),
         display: true,
+        details: None,
+        timestamp: now_millis(),
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// The forced compaction turn's row (see
+/// [`CONTEXT_COMPACTION_REQUEST_CUSTOM_TYPE`]): the engine-issued request the
+/// model reads as its own turn. Visible, persisted once by the loop's own
+/// `message_end` persistence — never written by the escalation seam itself.
+#[must_use]
+pub fn create_context_compaction_request_message() -> uh_types::session::CustomMessage {
+    uh_types::session::CustomMessage {
+        custom_type: CONTEXT_COMPACTION_REQUEST_CUSTOM_TYPE.to_string(),
+        content: UserContent::Text(
+            crate::session_engine::compact_session::nudge::FORCED_TURN_REQUEST.to_string(),
+        ),
+        display: true,
+        details: None,
+        timestamp: now_millis(),
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// The passive adoption nudge's row (see [`AGENT_NUDGE_CUSTOM_TYPE`]): built
+/// for the outgoing request's tail only, `display: false` because it is engine
+/// talk, not a conversation row.
+#[must_use]
+pub fn create_agent_nudge_message(text: String) -> uh_types::session::CustomMessage {
+    uh_types::session::CustomMessage {
+        custom_type: AGENT_NUDGE_CUSTOM_TYPE.to_string(),
+        content: UserContent::Text(text),
+        display: false,
         details: None,
         timestamp: now_millis(),
         rest: serde_json::Map::default(),

@@ -1,88 +1,303 @@
-//! Agent-driven compaction NUDGE: a gentle efficiency reminder well before the
-//! context limit, and an emergency alert at the limit, that drive the model to
-//! adopt agent-driven (range-based) compaction on its own.
+//! Agent-driven compaction NUDGE + ESCALATION: the passive reminder that makes
+//! the model fold its consumed context, and the one forced turn the engine
+//! issues when the reminder was not enough.
 //!
 //! Agent-driven compaction + nudge adapted from billion-context
-//! (<https://github.com/ranxianglei/billion-context>, MIT).
+//! (<https://github.com/ranxianglei/billion-context>, MIT). No code is ported:
+//! the bands below are measured on the RAW window (the model's
+//! `contextWindow`, before any output reserve), the nudge is an ephemeral
+//! request-tail row (never a session row), and the escalation is a journaled
+//! turn rather than a proxy rewrite.
 //!
-//! The nudge is pure text: [`decide_nudge`] turns the live context estimate /
-//! window / growth since the last nudge into an optional [`NudgeVoice`], and
-//! [`render_nudge`] renders the model-visible text (billion-context gentle /
-//! emergency headers + the compression philosophy + a condensed how-to + the
-//! compressible `mNNNNN-mNNNNN` ranges). The caller injects the text as a
-//! `display:false` custom message so the model sees it and humans do not.
+//! Three bands, one nudge per band per crossing:
+//!
+//! * [`NudgeBand::EarlyGrowth`] (45 %) — a gentle efficiency reminder, gated by
+//!   an adaptive growth floor so a session that merely sits at 45 % is never
+//!   nagged: [`growth_floor`] = `max(20 000, 5 % of the window)`.
+//! * [`NudgeBand::Eager`] (75 %) — the same gentle voice, no growth gate.
+//! * [`NudgeBand::Critical`] (95 %) — the emergency alert.
+//!
+//! "Per crossing" is the whole anti-loop contract: the crossing state
+//! ([`NudgeState::last_band`]) only moves when the context enters a band it was
+//! not in, so two consecutive turn boundaries inside one band decide nothing.
+//! A context that drops out of a band and re-enters it is a NEW crossing.
+//!
+//! The escalation ([`decide_boundary`]'s `force`) is one forced turn per band
+//! per crossing, and never a second one while the previous was not honored
+//! (honored = the model folded a block, or the context left that band). The
+//! texts ([`render_nudge`]) never reveal the consumed percentage.
 
 /// Which nudge voice fired: a gentle efficiency reminder, or the emergency
 /// limit-reached alert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NudgeVoice {
-    /// Past `GENTLE_RATIO` of the window and grown by at least the floor since
-    /// the last nudge: compress early, keep context lean.
+    /// [`NudgeBand::EarlyGrowth`] / [`NudgeBand::Eager`]: compress early, keep
+    /// context lean.
     Gentle,
-    /// Past `EMERGENCY_RATIO` of the window: the limit is here, compress now.
+    /// [`NudgeBand::Critical`]: the limit is here, compress now.
     Emergency,
 }
 
-/// The adoption-nudge throttle state (one per session): the live estimate at
-/// the last nudge and the turns since it. The gentle nudge fires at most once
-/// per [`NUDGE_MIN_TURNS`] turns and per growth floor; the emergency nudge
-/// bypasses the turn gate (the limit is here).
-#[derive(Debug, Clone, Default)]
-pub struct NudgeState {
-    /// The context estimate (tokens) when the last nudge fired.
-    pub last_nudge_tokens: u64,
-    /// The turns since the last nudge.
-    pub turns_since_nudge: u32,
+/// The three bands, measured on the raw context window. `Ord` is the band's
+/// rank (a lower band is a smaller context), which is what "left the band"
+/// tests against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NudgeBand {
+    /// 45 %: the early-growth band (growth floor applies).
+    EarlyGrowth,
+    /// 75 %: the eager band.
+    Eager,
+    /// 95 %: the critical band, where the base engine's backstop sits too.
+    Critical,
 }
 
-/// The minimum turns between two gentle nudges (the emergency voice ignores it).
-pub const NUDGE_MIN_TURNS: u32 = 4;
+impl NudgeBand {
+    /// The fraction of the raw window this band starts at.
+    pub const EARLY_GROWTH_RATIO: f64 = 0.45;
+    /// The fraction of the raw window the eager band starts at.
+    pub const EAGER_RATIO: f64 = 0.75;
+    /// The fraction of the raw window the critical band starts at.
+    pub const CRITICAL_RATIO: f64 = 0.95;
 
-/// The fraction of the window past which the gentle nudge may fire.
-pub const GENTLE_RATIO: f64 = 0.5;
-/// The fraction of the window past which the emergency nudge fires.
-pub const EMERGENCY_RATIO: f64 = 0.8;
-/// The minimum context growth (tokens) since the last nudge before the gentle
-/// nudge fires: small bumps never nag. Scaled to the window by
-/// [`gentle_growth_floor`] so a small window can reach it before the limit.
-pub const GENTLE_GROWTH_FLOOR_TOKENS: u64 = 8_000;
+    /// The fraction of the raw window this band starts at.
+    #[must_use]
+    pub fn ratio(self) -> f64 {
+        match self {
+            Self::EarlyGrowth => Self::EARLY_GROWTH_RATIO,
+            Self::Eager => Self::EAGER_RATIO,
+            Self::Critical => Self::CRITICAL_RATIO,
+        }
+    }
 
-/// The gentle growth floor on a window of `context_window` tokens: the fixed
-/// [`GENTLE_GROWTH_FLOOR_TOKENS`] capped at [`GENTLE_RATIO`] of the window, so
-/// a small window can grow enough to earn a gentle nudge before the limit.
-#[must_use]
-pub fn gentle_growth_floor(context_window: u64) -> u64 {
-    let scaled = (context_window as f64 * GENTLE_RATIO) as u64;
-    GENTLE_GROWTH_FLOOR_TOKENS.min(scaled)
+    /// The voice this band speaks with.
+    #[must_use]
+    pub fn voice(self) -> NudgeVoice {
+        match self {
+            Self::EarlyGrowth | Self::Eager => NudgeVoice::Gentle,
+            Self::Critical => NudgeVoice::Emergency,
+        }
+    }
 }
 
-/// Decide whether a nudge fires, and which voice.
-///
-/// * `Emergency` when `estimate_tokens / window > EMERGENCY_RATIO` (the limit
-///   is here) — it fires regardless of growth, so a context that is already
-///   full always hears it.
-/// * `Gentle` when `estimate_tokens / window > GENTLE_RATIO` AND
-///   `growth_since_last_nudge >= gentle_growth_floor(window)` (grown enough
-///   since the last nudge to be worth a reminder).
-/// * `None` otherwise, and when `window == 0` (no window to measure against).
+/// The band a context of `estimate_tokens` sits in on a raw window of `window`
+/// tokens, or `None` below the first band (and for an unknown window).
 #[must_use]
-pub fn decide_nudge(
-    estimate_tokens: u64,
-    window: u64,
-    growth_since_last_nudge: u64,
-    _last_nudge_ratio: f64,
-) -> Option<NudgeVoice> {
+pub fn band_for(estimate_tokens: u64, window: u64) -> Option<NudgeBand> {
     if window == 0 {
         return None;
     }
     let ratio = estimate_tokens as f64 / window as f64;
-    if ratio > EMERGENCY_RATIO {
-        return Some(NudgeVoice::Emergency);
+    if ratio >= NudgeBand::CRITICAL_RATIO {
+        Some(NudgeBand::Critical)
+    } else if ratio >= NudgeBand::EAGER_RATIO {
+        Some(NudgeBand::Eager)
+    } else if ratio >= NudgeBand::EARLY_GROWTH_RATIO {
+        Some(NudgeBand::EarlyGrowth)
+    } else {
+        None
     }
-    if ratio > GENTLE_RATIO && growth_since_last_nudge >= gentle_growth_floor(window) {
-        return Some(NudgeVoice::Gentle);
+}
+
+/// The fixed floor of the early-growth band's growth gate (tokens).
+pub const GROWTH_FLOOR_TOKENS: u64 = 20_000;
+/// The window-relative part of the early-growth growth gate (5 %).
+pub const GROWTH_FLOOR_RATIO: f64 = 0.05;
+
+/// The adaptive growth floor of the early-growth band:
+/// `max(GROWTH_FLOOR_TOKENS, 5 % of the window)`. A small window never reaches
+/// a 20 000-token growth inside the band, so the floor would silence the
+/// reminder there; a huge window would hear it for a rounding error. Neither
+/// is an error: the band is only a gentle reminder, and the eager and critical
+/// bands carry the real pressure.
+#[must_use]
+pub fn growth_floor(window: u64) -> u64 {
+    GROWTH_FLOOR_TOKENS.max((window as f64 * GROWTH_FLOOR_RATIO) as u64)
+}
+
+/// The session's forcing policy, resolved once from the settings
+/// (`compaction.agentDriven` / `compaction.forceTurn`) and read at every
+/// boundary: agent-driven mode owns the nudge and the escalation, and
+/// `forceTurn` decides whether the escalation may exist at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForcingPolicy {
+    /// `compaction.agentDriven`: the model drives compaction.
+    pub agent_driven: bool,
+    /// `compaction.forceTurn`: a crossed band may escalate to a forced turn.
+    pub force_turn: bool,
+}
+
+impl Default for ForcingPolicy {
+    /// Compaction off (no ACP runtime, the pre-agent-driven shape) with the
+    /// escalation allowed, exactly like the settings' own defaults.
+    fn default() -> Self {
+        Self {
+            agent_driven: false,
+            force_turn: true,
+        }
     }
-    None
+}
+
+/// One forced turn the engine issued: the band it was issued in, the active
+/// fold count at issue (the honor baseline), and whether it was honored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForcedTurn {
+    /// The band the forced turn was issued in.
+    pub band: NudgeBand,
+    /// Active compression blocks when it was issued: a fold that landed since
+    /// is exactly `folds > this`.
+    pub folds: usize,
+    /// The model folded (or the context left the band) after the issue.
+    pub honored: bool,
+}
+
+/// The per-session crossing state. Everything here is engine state, never
+/// model context: nothing in this struct is ever persisted.
+#[derive(Debug, Clone, Default)]
+pub struct NudgeState {
+    /// The band of the last nudge, i.e. the crossing the state belongs to.
+    pub last_band: Option<NudgeBand>,
+    /// The growth baseline of the early-growth band: the anchored estimate at
+    /// the last nudge, and (before any nudge) at the last boundary that sat
+    /// below every band. A re-entry only a rounding error above the band after
+    /// a dip is therefore not a reason to nag.
+    pub last_nudge_tokens: u64,
+    /// The rendered nudge waiting for the next request's tail. Taken by the
+    /// request-build seam, so one nudge reaches exactly one request.
+    pub pending: Option<String>,
+    /// The last forced turn of this crossing, when any.
+    pub forced: Option<ForcedTurn>,
+    /// Whether the journal seed already ran (see
+    /// [`crate::session_engine::compaction_arms`]): a resumed session recovers
+    /// the forced turn its branch journaled, so a process restart cannot
+    /// re-issue an escalation the model has not honored yet.
+    pub seeded: bool,
+}
+
+/// What one turn boundary knows: the anchored estimate on the raw window, the
+/// active fold count, and whether `compaction.forceTurn` allows escalation.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundaryInput {
+    /// The anchored context estimate (tokens), the nudge's own measure.
+    pub estimate_tokens: u64,
+    /// The model's RAW context window (no output reserve).
+    pub window: u64,
+    /// Active compression blocks now.
+    pub folds: usize,
+    /// `compaction.forceTurn`.
+    pub force_turn: bool,
+}
+
+/// What one turn boundary decided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundaryOutcome {
+    /// The band the context sits in (the caller renders the nudge from it).
+    pub band: Option<NudgeBand>,
+    /// The band whose nudge fired at this boundary, if any.
+    pub nudge: Option<NudgeBand>,
+    /// Whether this boundary issues the forced turn.
+    pub force: bool,
+}
+
+/// Decide one turn boundary: update the crossing state and report whether a
+/// nudge fires and whether the forced turn is issued.
+///
+/// The rules, in order:
+///
+/// 1. Below every band the crossing is over: the state resets (a later
+///    re-entry is a new crossing) and nothing fires.
+/// 2. Leaving a band downward without leaving every band marks the forced turn
+///    honored (the context fell out of it) and spends the crossing: no nudge on
+///    the way down.
+/// 3. Entering a band the state was not in is a crossing: the nudge fires,
+///    except in the early-growth band where it waits for [`growth_floor`].
+/// 4. Still in the same band the nudge already served: no second nudge; the
+///    escalation gets its one shot — unless a forced turn already went out in
+///    this band, or one went out in a lower band and was never honored.
+#[must_use]
+pub fn decide_boundary(
+    mut state: NudgeState,
+    input: BoundaryInput,
+) -> (NudgeState, BoundaryOutcome) {
+    let Some(band) = band_for(input.estimate_tokens, input.window) else {
+        state.last_band = None;
+        state.forced = None;
+        state.pending = None;
+        // The growth baseline follows the context back under the bands, so a
+        // re-entry has to earn its nudge against the size it left at.
+        state.last_nudge_tokens = input.estimate_tokens;
+        return (state, BoundaryOutcome::default());
+    };
+    // Honor the last forced turn: the model folded, or the context dropped out
+    // of the band the turn was issued in.
+    if let Some(forced) = state.forced.as_mut() {
+        if !forced.honored && (input.folds > forced.folds || band < forced.band) {
+            forced.honored = true;
+        }
+    }
+    let mut outcome = BoundaryOutcome {
+        band: Some(band),
+        ..BoundaryOutcome::default()
+    };
+    match state.last_band {
+        // The same crossing: the nudge already fired here.
+        Some(last) if band == last => {
+            let blocked = match state.forced {
+                // Already forced in this band (one per band per crossing).
+                Some(forced) if forced.band == band => true,
+                // Forced lower and never honored: no second forced turn.
+                Some(forced) => !forced.honored,
+                None => false,
+            };
+            if input.force_turn && !blocked {
+                outcome.force = true;
+                state.forced = Some(ForcedTurn {
+                    band,
+                    folds: input.folds,
+                    honored: false,
+                });
+            }
+        }
+        // Dropped into a lower band: a downward move, never a crossing.
+        Some(last) if band < last => {
+            state.last_band = Some(band);
+            state.forced = None;
+            state.pending = None;
+        }
+        // A fresh crossing (no band yet, or one below this one).
+        _ => {
+            let growth = input.estimate_tokens.saturating_sub(state.last_nudge_tokens);
+            let fire = band != NudgeBand::EarlyGrowth || growth >= growth_floor(input.window);
+            if fire {
+                outcome.nudge = Some(band);
+                state.last_band = Some(band);
+                state.last_nudge_tokens = input.estimate_tokens;
+            }
+        }
+    }
+    (state, outcome)
+}
+
+/// Which automatic compaction arm may fire at a turn boundary.
+///
+/// The base engine owns two arms: the early-growth arm (the 45 % band, grown by
+/// [`crate::session_engine::compaction::compact_growth_floor`]) and the
+/// threshold backstop (the 0.95 band or the combined input+output ceiling).
+/// With agent-driven compaction ON the model owns the decision: the 45 % and
+/// 75 % work is the nudge's, never a compaction's, so only the 95 % backstop
+/// survives — together with the overflow recovery, which is a different arm
+/// entirely. With it OFF nothing changes.
+#[must_use]
+pub fn automatic_arm_due(
+    agent_driven: bool,
+    band: Option<NudgeBand>,
+    threshold: bool,
+    early_growth: bool,
+) -> bool {
+    if !agent_driven {
+        return threshold || early_growth;
+    }
+    // Agent-driven: the base engine only keeps the critical-band backstop.
+    threshold && band == Some(NudgeBand::Critical)
 }
 
 // The two texts the nudge shares with the system-prompt ACP section are
@@ -97,8 +312,8 @@ pub use crate::prompts::compress_tools::{COMPRESS_PHILOSOPHY, ONE_CALL_HINT};
 /// This is NOT the system-prompt `HOW_TO_COMPRESS_SHORT` (the LEAN text, 2 894
 /// chars, with the INTEGRITY rule): it is a 792-char digest, and both paths are
 /// live in the same session (the system section rides every request, the nudge
-/// fires the turn after >50 % of the window is used). The name says so; which
-/// text the nudge should carry is a phase-B decision, so the text is unchanged.
+/// fires on a band crossing). The name says so; which text the nudge should
+/// carry is a phase-B decision, so the text is unchanged.
 pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n- Write a self-contained summary: every user request, purpose and task in the range must be captured so a later reader can continue without the original.\n- KEEP VERBATIM: file paths with line numbers, signatures, error/stack text, exact values, decisions with their rationale, and constraints.\n- Quote a user message verbatim ONLY with its ref (User said (m00132): \"...\"); otherwise paraphrase and mark it. Recorded task state is history, not a live instruction.\n- Carry open objectives forward: any still-open user goal gets a one-line `Open objectives:` entry with its ref. Preserve media URLs / file ids verbatim.\n- DROP the vessel, keep the signal: verbose logs, duplicate reads, consumed exploration and dead-ends (keep the lesson in one line); add a one-line CONTENT description per dropped item.";
 
 /// The gentle efficiency header (billion-context `efficiencyNote`, MIT): a
@@ -108,6 +323,12 @@ pub const GENTLE_HEADER: &str = "This is an efficiency nudge to compress early a
 /// The emergency header (billion-context `emergencyHeader`, MIT).
 pub const EMERGENCY_HEADER: &str =
     "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.";
+
+/// The forced turn's request text: the engine's one escalation when a nudge was
+/// ignored. It is a NORMAL model-facing turn (journaled as a visible
+/// `context_compaction_request` row), so it repeats the actionable contract and
+/// nothing about the consumed percentage.
+pub const FORCED_TURN_REQUEST: &str = "Context compaction request (engine-issued, not a new task): the conversation has grown enough that consumed work should be folded now. Use the compress tool on the oldest consumed ranges you are done with — a self-contained summary plus the refs it covers — and keep recent work unfolded. If nothing can be folded safely, say so in one line and continue the task; do not answer this request with a summary of it.";
 
 /// Format a token count the billion-context way (`1.2K`).
 fn format_k(n: u64) -> String {
@@ -120,10 +341,14 @@ fn format_k(n: u64) -> String {
 
 /// Render the model-visible nudge text for `voice`.
 ///
-/// `breakdown` is the `Context breakdown: ...` line (system / tool / summaries
-/// / code / text, plus the growth since the last nudge); `compressible_ranges`
-/// are the `(startRef, endRef, msgs, tokens)` spans the `acp_status` logic
-/// found (oldest first); `block_map` is the active-block line (may be empty).
+/// `breakdown` is the `Context breakdown: ...` line (the anchored estimate
+/// against the raw window, plus the growth since the last nudge);
+/// `compressible_ranges` are the `(startRef, endRef, msgs, tokens)` spans the
+/// served context exposes (oldest first, refs are the rows' PERSISTED
+/// `mNNNNN`); `block_map` is the active-block line (may be empty).
+///
+/// The text never states a percentage: the model is asked to fold, not told
+/// how full it is.
 #[must_use]
 #[allow(clippy::needless_pass_by_value)]
 pub fn render_nudge(
@@ -178,56 +403,213 @@ pub fn render_nudge(
 mod tests {
     use super::*;
 
-    // Failure list for decide_nudge (each case is a way the decision can go
-    // wrong), then the assertions that pin it.
+    // Failure list for the band / crossing / escalation logic (each entry is a
+    // way the decision can go wrong). The tests below pin them; the cases come
+    // from the contract, never from the implementation.
+    //
     //  1. window == 0 must never nudge (no window to measure against).
-    //  2. ratio at/below the gentle ratio must stay None.
-    //  3. gentle ratio crossed but growth under the floor must stay None.
-    //  4. gentle ratio crossed and growth at/over the floor must be Gentle.
-    //  5. emergency ratio crossed must be Emergency regardless of growth.
-    //  6. emergency must win over gentle when both conditions hold.
+    //  2. A nudge below 45 % must never fire.
+    //  3. Crossing 45 % with growth under max(20k, 5 % window) must not nudge.
+    //  4. Crossing 45 % with growth at/over the floor must nudge, exactly once.
+    //  5. A second boundary in the same band must not nudge again.
+    //  6. 75 % fires on crossing regardless of growth.
+    //  7. 95 % is the emergency voice.
+    //  8. A context that drops out of every band and re-enters nudges again.
+    //  9. The forced turn fires at most once per band per crossing.
+    // 10. No second forced turn at a higher band while the previous was not
+    //     honored.
+    // 11. A forced turn whose model folded (folds grew) may escalate again at a
+    //     higher band.
+    // 12. force_turn = false never forces (the nudge still fires).
+    // 13. Dropping a band kills the pending nudge (it belonged to the band
+    //     behind us).
 
-    #[test]
-    fn decide_nudge_zero_window_is_none() {
-        assert_eq!(decide_nudge(1_000_000, 0, 1_000_000, 0.0), None);
+    fn input(estimate_tokens: u64, window: u64, folds: usize, force_turn: bool) -> BoundaryInput {
+        BoundaryInput {
+            estimate_tokens,
+            window,
+            folds,
+            force_turn,
+        }
     }
 
     #[test]
-    fn decide_nudge_below_gentle_ratio_is_none() {
-        // 40% of the window, huge growth: still under the gentle ratio.
-        assert_eq!(decide_nudge(40_000, 100_000, 90_000, 0.0), None);
+    fn automatic_arms_keep_their_shape_when_agent_driven_is_off() {
+        // Four combinations: agentDriven × (arms firing, band).
+        assert!(automatic_arm_due(false, Some(NudgeBand::Eager), false, true));
+        assert!(automatic_arm_due(false, Some(NudgeBand::Critical), true, false));
+        assert!(!automatic_arm_due(false, None, false, false));
     }
 
     #[test]
-    fn decide_nudge_gentle_ratio_but_growth_under_floor_is_none() {
-        // 60% of the window but only 1k growth (< 8k floor).
-        assert_eq!(decide_nudge(60_000, 100_000, 1_000, 0.0), None);
+    fn agent_driven_drops_the_45_and_75_arms_but_keeps_the_95_backstop() {
+        // The 45 % early arm is off even when it says it is due.
+        assert!(!automatic_arm_due(
+            true,
+            Some(NudgeBand::EarlyGrowth),
+            false,
+            true
+        ));
+        // The 75 % band never compacts on its own either.
+        assert!(!automatic_arm_due(true, Some(NudgeBand::Eager), true, true));
+        // The 95 % backstop stays.
+        assert!(automatic_arm_due(true, Some(NudgeBand::Critical), true, false));
+        // Below every band nothing fires.
+        assert!(!automatic_arm_due(true, None, false, false));
     }
 
     #[test]
-    fn decide_nudge_gentle_ratio_and_growth_at_floor_is_gentle() {
+    fn unknown_window_never_nudges() {
+        let (state, outcome) = decide_boundary(NudgeState::default(), input(1_000_000, 0, 0, true));
+        assert_eq!(outcome, BoundaryOutcome::default());
+        assert_eq!(state.last_band, None);
+    }
+
+    #[test]
+    fn below_the_first_band_is_silent() {
+        let (_, outcome) = decide_boundary(NudgeState::default(), input(44_000, 100_000, 0, true));
+        assert_eq!(outcome.band, None);
+        assert_eq!(outcome.nudge, None);
+        assert!(!outcome.force);
+    }
+
+    #[test]
+    fn early_growth_waits_for_its_growth_floor() {
+        // The context dipped under every band at 440 000 (the baseline); the
+        // 5 % floor of a 1M window is 50 000 tokens, so a 46 % re-entry is not
+        // yet worth a reminder.
+        let dipped = NudgeState {
+            last_nudge_tokens: 440_000,
+            ..NudgeState::default()
+        };
+        let (state, outcome) = decide_boundary(dipped, input(460_000, 1_000_000, 0, true));
+        assert_eq!(outcome.nudge, None);
+        assert_eq!(state.last_band, None);
+
+        // The same crossing once the context grew past the floor nudges.
+        let (state, outcome) = decide_boundary(state, input(500_000, 1_000_000, 0, true));
+        assert_eq!(outcome.nudge, Some(NudgeBand::EarlyGrowth));
+        assert_eq!(state.last_band, Some(NudgeBand::EarlyGrowth));
+    }
+
+    #[test]
+    fn early_growth_floor_is_max_of_absolute_and_relative() {
+        // A small window keeps the 20 000 absolute floor.
+        assert_eq!(growth_floor(128_000), GROWTH_FLOOR_TOKENS);
+        // A huge window scales the floor to 5 % of it.
+        assert_eq!(growth_floor(1_000_000), 50_000);
+    }
+
+    #[test]
+    fn a_second_boundary_in_the_same_band_does_not_nudge_again() {
+        let (state, first) =
+            decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        assert_eq!(first.nudge, Some(NudgeBand::EarlyGrowth));
+        let (_, second) =
+            decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        assert_eq!(second.nudge, None);
+        assert_eq!(second.band, Some(NudgeBand::EarlyGrowth));
+    }
+
+    #[test]
+    fn eager_band_fires_on_crossing_regardless_of_growth() {
+        let (state, _) =
+            decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        let (_, second) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
+        // No fold, 1 token of growth: the crossing itself is the trigger.
+        assert_eq!(second.nudge, Some(NudgeBand::Eager));
+        assert_eq!(second.band, Some(NudgeBand::Eager));
+    }
+
+    #[test]
+    fn critical_band_is_the_emergency_voice() {
+        assert_eq!(NudgeBand::Critical.voice(), NudgeVoice::Emergency);
+        assert_eq!(NudgeBand::Eager.voice(), NudgeVoice::Gentle);
+        assert_eq!(NudgeBand::EarlyGrowth.voice(), NudgeVoice::Gentle);
+    }
+
+    #[test]
+    fn leaving_every_band_and_re_entering_is_a_new_crossing() {
+        let (state, first) =
+            decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, true));
+        assert_eq!(first.nudge, Some(NudgeBand::Eager));
+        // The model folded enough to leave the bands entirely.
+        let (state, dropped) = decide_boundary(state, input(100_000, 1_000_000, 1, true));
+        assert_eq!(dropped.band, None);
+        assert_eq!(dropped.nudge, None);
+        // Re-entering the early-growth band is a fresh crossing, and the
+        // growth baseline was the last nudge's estimate (the floor is met).
+        let (_, again) = decide_boundary(state, input(480_000, 1_000_000, 1, true));
+        assert_eq!(again.nudge, Some(NudgeBand::EarlyGrowth));
+    }
+
+    #[test]
+    fn forced_turn_fires_once_per_band_per_crossing() {
+        let (state, first) =
+            decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        assert_eq!(first.nudge, Some(NudgeBand::EarlyGrowth));
+        assert!(!first.force, "the crossing itself only nudges");
+        // The model ignored the nudge: the same band escalates once.
+        let (state, forced) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        // Still the same band and no fold: no second forced turn.
+        let (state, again) = decide_boundary(state, input(540_000, 1_000_000, 0, true));
+        assert!(!again.force);
         assert_eq!(
-            decide_nudge(60_000, 100_000, GENTLE_GROWTH_FLOOR_TOKENS, 0.0),
-            Some(NudgeVoice::Gentle)
+            state.forced,
+            Some(ForcedTurn {
+                band: NudgeBand::EarlyGrowth,
+                folds: 0,
+                honored: false
+            })
         );
     }
 
     #[test]
-    fn decide_nudge_emergency_ratio_is_emergency_regardless_of_growth() {
-        // 90% of the window, zero growth: emergency still fires.
-        assert_eq!(
-            decide_nudge(90_000, 100_000, 0, 0.0),
-            Some(NudgeVoice::Emergency)
-        );
+    fn no_second_forced_turn_at_a_higher_band_when_the_first_was_not_honored() {
+        let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        let (state, forced) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        // The context crossed into the eager band without any fold.
+        let (state, eager) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
+        assert_eq!(eager.nudge, Some(NudgeBand::Eager));
+        let (_, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(!settled.force, "the unhonored forced turn blocks a second one");
     }
 
     #[test]
-    fn decide_nudge_emergency_wins_over_gentle() {
-        // 90% of the window with ample growth: emergency, not gentle.
-        assert_eq!(
-            decide_nudge(90_000, 100_000, 50_000, 0.0),
-            Some(NudgeVoice::Emergency)
-        );
+    fn an_honored_forced_turn_allows_the_next_band_to_escalate() {
+        let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        let (state, forced) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        // A block landed (fold count grew) and the context crossed into the
+        // eager band: the forced turn was honored.
+        let (state, eager) = decide_boundary(state, input(760_000, 1_000_000, 1, true));
+        assert_eq!(eager.nudge, Some(NudgeBand::Eager));
+        let (_, settled) = decide_boundary(state, input(790_000, 1_000_000, 1, true));
+        assert!(settled.force);
+    }
+
+    #[test]
+    fn force_turn_off_keeps_the_nudge_and_drops_the_escalation() {
+        let (state, first) =
+            decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, false));
+        assert_eq!(first.nudge, Some(NudgeBand::Eager));
+        let (state, second) = decide_boundary(state, input(780_000, 1_000_000, 0, false));
+        assert!(!second.force);
+        assert_eq!(state.forced, None);
+    }
+
+    #[test]
+    fn dropping_a_band_clears_the_pending_nudge() {
+        let (mut state, first) =
+            decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, true));
+        assert_eq!(first.nudge, Some(NudgeBand::Eager));
+        state.pending = Some("rendered".to_string());
+        let (state, dropped) = decide_boundary(state, input(500_000, 1_000_000, 0, true));
+        assert!(dropped.band.is_some());
+        assert_eq!(dropped.nudge, None);
+        assert_eq!(state.pending, None);
     }
 
     #[test]
@@ -243,6 +625,7 @@ mod tests {
         assert!(text.contains("m00001–m00042  42 msgs  12.0K"));
         assert!(text.contains(ONE_CALL_HINT));
         assert!(!text.contains(EMERGENCY_HEADER));
+        assert!(!text.contains('%'));
     }
 
     #[test]
@@ -268,5 +651,11 @@ mod tests {
             "",
         );
         assert!(text.contains("[No specific ranges detected"));
+    }
+
+    #[test]
+    fn the_forced_request_is_percentage_free_and_names_the_tool() {
+        assert!(FORCED_TURN_REQUEST.contains("compress"));
+        assert!(!FORCED_TURN_REQUEST.contains('%'));
     }
 }

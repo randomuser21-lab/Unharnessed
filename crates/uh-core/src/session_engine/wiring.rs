@@ -79,6 +79,28 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
     }
 
+    /// Install the forcing policy (`compaction.agentDriven` / `forceTurn`) the
+    /// turn boundaries read: agent-driven mode owns the nudges and the forced
+    /// turn, `forceTurn = false` keeps the nudges and cuts the escalation.
+    pub fn set_forcing_policy(&self, policy: super::compact_session::nudge::ForcingPolicy) {
+        *self
+            .forcing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Adopt the nudge / escalation state the request-build seam already holds:
+    /// the engine wiring builds it before the session exists (the transform
+    /// closure needs it at agent construction), so the session takes that very
+    /// `Arc` instead of its own. Both sides must share ONE state: the seam takes
+    /// the pending nudge, the boundaries write it.
+    pub fn adopt_nudge_state(
+        &mut self,
+        state: std::sync::Arc<tokio::sync::Mutex<super::compact_session::nudge::NudgeState>>,
+    ) {
+        self.nudge = state;
+    }
+
     /// Install the auxiliary-model routing context (TS #2411's
     /// `_resolveAuxiliaryModel` settings/registry access); the engine
     /// wiring calls this so compaction summaries resolve through the

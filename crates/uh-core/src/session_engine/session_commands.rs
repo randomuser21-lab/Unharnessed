@@ -51,6 +51,11 @@ pub struct SessionCommandExecution {
     /// (the durable transcript itself records nothing, matching the TS
     /// queued-command catch arm that returns silently).
     pub compaction_skipped: Option<&'static str>,
+    /// `/compact` in agent-driven mode: the base summarizer did not run and the
+    /// engine must admit the forced folding turn once the command's own rows
+    /// are durable and the live context is synced (the run must not start
+    /// before that sync, which would wipe its in-flight context).
+    pub force_turn: bool,
     /// An injected custom row the follow-up turn runs on: the loop
     /// admission carries the row itself, so the
     /// transcript holds ONE representation of the turn (the custom row),
@@ -160,6 +165,24 @@ pub async fn execute_session_command(
         execution.error = Some(error);
     }
     sync_live_context(engine).await;
+    // `/compact` in agent-driven mode: the folding turn is a real turn
+    // (`context_compaction_request`), admitted only now that the command's rows
+    // and the live context agree.
+    if execution.force_turn {
+        match engine.session.start_forced_compaction_turn().await {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(
+                event = "dynamic_compact_deferred",
+                "the folding turn could not start (no agent-driven runtime, or a run \
+                 already owns the turn); the next request carries the escalation seam"
+            ),
+            Err(error) => {
+                let message = format!("Dynamic compaction turn failed to start: {error:#}");
+                tracing::warn!(event = "dynamic_compact_failed", error = %error);
+                execution.error = Some(message);
+            }
+        }
+    }
     execution
 }
 
@@ -182,12 +205,33 @@ async fn sync_live_context(engine: &SessionEngine) {
 }
 
 /// `/compact`: summarize and cut, or skip silently (TS `CompactionSkippedError`).
+///
+/// With agent-driven compaction on it does NOT summarize: the base summarizer
+/// would throw away the very refs the model folds, so the command becomes the
+/// explicit trigger of the forced folding turn (the same
+/// `context_compaction_request` row the automatic escalation issues). Without
+/// agent-driven compaction nothing changes — that is the non-regression
+/// guarantee.
 async fn execute_compact(
     engine: &SessionEngine,
     params: &SessionCommandParams<'_>,
     command: &SessionSlashCommand,
     execution: &mut SessionCommandExecution,
 ) -> Result<(), String> {
+    if engine.session.agent_driven() {
+        execution.messages.push(slash_command_result(
+            command,
+            "Dynamic compaction: asking the model to fold consumed ranges now \
+             (agent-driven mode); the base summarizer did not run."
+                .to_string(),
+            true,
+            "info",
+            None,
+            true,
+        ));
+        execution.force_turn = true;
+        return Ok(());
+    }
     let instructions = (!command.args.is_empty()).then_some(command.args.as_str());
     let outcome = engine
         .session
