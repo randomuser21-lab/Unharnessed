@@ -827,3 +827,186 @@ fn the_end_of_the_ref_space_is_refused() {
     assert!(retained_error.is_some());
     assert_eq!(manager.get_entries().len(), rows);
 }
+
+// ---------------------------------------------------------------------------
+// P1-A: a row lost at load must be NAMED, never merely counted.
+//
+// Failure list:
+// (1) the crash repair drops an interior torn row (the one a child's
+//     `parent_id` points at) and says nothing, so the branch walk below
+//     serves a context shorter than the journal with no trace of why;
+// (2) a torn row that the next append re-terminated in place slides out of
+//     the 1 MiB suspicion window behind a large row, so the repair never sees
+//     it and the load skips it silently — the served context then loses every
+//     row above it (the exact P1: window_cache::append_cached + repair.rs);
+// (3) the walk that follows the skip reports the dead `parent_id` by name and
+//     id.
+// ---------------------------------------------------------------------------
+
+const TORN_SESSION_HEADER: &str = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}\n";
+const TORN_FIRST_ROW: &str = "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"seq\":1,\"timestamp\":\"2024-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"the first turn\",\"timestamp\":0}}\n";
+// The row that never lands whole: `a1` is the id its child still names.
+const TORN_ROW: &str =
+    "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"seq\":2,\"times\n";
+
+fn torn_tail_session(id: &str) -> String {
+    format!(
+        "{TORN_SESSION_HEADER}{TORN_FIRST_ROW}{TORN_ROW}{{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"{id}\",\"seq\":3,\"timestamp\":\"2024-01-01T00:00:03.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"the second turn\",\"timestamp\":0}}}}\n"
+    )
+}
+
+/// `..` resolved lexically: `Path::starts_with` compares components, so a
+/// joined `/a/session-artifacts/../../evil` still "starts with" the artifact
+/// directory while naming a file two levels above it.
+fn lexical_parents_removed(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn logged(events: &[String], needle: &str) -> bool {
+    events.iter().any(|event| event.contains(needle))
+}
+
+#[test]
+fn the_crash_repair_names_the_row_it_drops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("torn.jsonl");
+    std::fs::write(&file, torn_tail_session("a1")).unwrap();
+    let ((entries, damaged), events) = crate::session::trace_capture::capture(|| {
+        super::load_entries_reporting_damage(&file, true).expect("a repairable file loads")
+    });
+    assert!(damaged, "the interior torn row made the file damaged");
+    assert!(
+        entries.iter().all(|entry| entry.id() != Some("a1")),
+        "the torn row is out of the tree: its child keeps a dead parent_id"
+    );
+    assert!(
+        logged(&events, "session_repair") && logged(&events, "a1"),
+        "the repair names the dropped row by id: {events:?}"
+    );
+    // …and the rebuild that follows reports the hole that drop left behind.
+    let (context, broken) = super::super::build_session_context_reporting(&entries, None);
+    assert_eq!(context.messages.len(), 1, "only the orphan tail is served");
+    let broken = broken.expect("the walk reports the hole");
+    assert_eq!(broken.child_id, "u2");
+    assert_eq!(broken.missing_parent_id, "a1");
+}
+
+#[test]
+fn a_torn_row_past_the_suspicion_window_is_named_at_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("outside-window.jsonl");
+    // A large valid row appended behind the torn one is what hides it: the
+    // suspicion window only reads the last 1 MiB, so the repair sees a clean
+    // tail and never runs. This is the P1's precondition (an append that
+    // re-terminated the torn tail in place, then wrote a big row).
+    let big = "x".repeat(1_200_000);
+    let body = format!(
+        "{TORN_SESSION_HEADER}{TORN_FIRST_ROW}{TORN_ROW}{{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"a1\",\"seq\":3,\"timestamp\":\"2024-01-01T00:00:03.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"{big}\",\"timestamp\":0}}}}\n"
+    );
+    std::fs::write(&file, &body).unwrap();
+    assert!(
+        body.len() > 1024 * 1024,
+        "the torn row is outside the window"
+    );
+    let ((entries, damaged), events) = crate::session::trace_capture::capture(|| {
+        super::load_entries_reporting_damage(&file, true).expect("the file still loads")
+    });
+    assert!(
+        !damaged,
+        "the window is clean, so the repair does NOT run: the torn row survives to the parse"
+    );
+    assert!(
+        entries.iter().all(|entry| entry.id() != Some("a1")),
+        "the skipped row is out of the tree"
+    );
+    assert!(
+        logged(&events, "session_load_skipped_line") && logged(&events, "(a1,"),
+        "the load names the row it skipped: {events:?}"
+    );
+    let (context, broken) = super::super::build_session_context_reporting(&entries, None);
+    assert_eq!(
+        context.messages.len(),
+        1,
+        "the served context lost the row above"
+    );
+    assert_eq!(
+        broken.expect("the walk reports the hole").missing_parent_id,
+        "a1",
+        "the skipped row is named as the dead parent"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-B: the id in a session header is a path component.
+//
+// Failure list:
+// (1) `../../evil` is adopted, so `session-artifacts/<id>/plan.md` resolves
+//     outside the artifact tree (an arbitrary write);
+// (2) the refusal has to be the same door as the format refusal (a panic with
+//     an actionable message), not a silently ignored row.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_session_header_id_that_is_a_path_segment_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("evil.jsonl");
+    std::fs::write(
+        &file,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"../../evil\",\"cwd\":\"/tmp\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}\n",
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"seq\":1,\"timestamp\":\"2024-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}\n"
+        ),
+    )
+    .unwrap();
+    // What the load itself hands back: the traversal id, unvalidated. This is
+    // the value the adoption gate exists to refuse, and the artifact path it
+    // would build escapes the artifact tree.
+    let entries = super::load_entries_from_file(&file, false).expect("the rows themselves load");
+    let header_id = entries
+        .iter()
+        .find_map(|entry| match entry {
+            super::FileEntry::Header { header } => Some(header.id.clone()),
+            _ => None,
+        })
+        .expect("a header carries the id");
+    assert_eq!(header_id, "../../evil");
+    let artifacts = dir.parent().unwrap().join("session-artifacts");
+    let escaped = lexical_parents_removed(&artifacts.join(&header_id).join("plan.md"));
+    assert!(
+        !escaped.starts_with(&artifacts),
+        "the id walks out of the artifact tree: {}",
+        escaped.display()
+    );
+    // The gate: adoption refuses the session, with an actionable message.
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        manager.set_session_file(file.clone(), None);
+    }));
+    let payload = refused.expect_err("an id that leaves session-artifacts/ is refused");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("refusing to open session") && message.contains("../../evil"),
+        "the refusal names the file and the id: {message}"
+    );
+    assert!(
+        message.contains("start a new session"),
+        "the refusal is actionable: {message}"
+    );
+    // Nothing was adopted, so no artifact path was ever built from the id.
+    assert_ne!(manager.get_session_id(), "../../evil");
+}

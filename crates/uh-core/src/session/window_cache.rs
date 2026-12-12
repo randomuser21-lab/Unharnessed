@@ -347,24 +347,32 @@ pub fn sync_pending(path: &Path) -> io::Result<()> {
 /// its own line. A file that already ends in a newline (or is empty) is left
 /// untouched — one `read` of the final byte, no write.
 ///
+/// Returns whether a torn tail was re-terminated. The caller warns when it was:
+/// the fragment is now a terminated, unparseable row that only the open-time
+/// repair can remove, and the suspicion window it scans is the last 1 MiB — a
+/// large row appended right behind the fragment pushes it out of that window,
+/// so the loss would otherwise become invisible. Naming it here, at the moment
+/// it is made invisible, is the only chance to.
+///
 /// # Errors
 ///
 /// Returns the seek/read/write error when the tail cannot be inspected or
 /// re-terminated.
-fn terminate_torn_tail(file: &mut File) -> io::Result<()> {
+fn terminate_torn_tail(file: &mut File) -> io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let len = file.metadata()?.len();
     if len == 0 {
-        return Ok(());
+        return Ok(false);
     }
     file.seek(SeekFrom::End(-1))?;
     let mut last = [0u8; 1];
     file.read_exact(&mut last)?;
     if last[0] == b'\n' {
-        return Ok(());
+        return Ok(false);
     }
     // `O_APPEND` puts the write at the end; the read offset is irrelevant.
-    file.write_all(b"\n")
+    file.write_all(b"\n")?;
+    Ok(true)
 }
 
 /// Cut the file back to `offset`, dropping the fragment of a row whose write
@@ -410,7 +418,15 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
         .read(true)
         .append(true)
         .open(path)?;
-    terminate_torn_tail(&mut file)?;
+    if terminate_torn_tail(&mut file)? {
+        tracing::warn!(
+            event = "session_torn_tail_terminated",
+            path = %path.display(),
+            "a torn row was re-terminated before this append: the row it held is unreadable \
+             and only the open-time repair drops it (past the 1 MiB suspicion window it is just \
+             skipped at load, and the rows above it lose their parent link)"
+        );
+    }
     // Never default this to 0 on a failed `metadata`: `offset` is what a failed
     // write truncates back to, and 0 would throw the whole journal away.
     let offset = file.metadata()?.len();

@@ -5,6 +5,11 @@ pub mod manager_ext;
 pub mod window;
 mod window_cache;
 
+// Test-only: capture the events a lossy path logs, so a test can assert the
+// loss is named and not only counted (`session/trace_capture.rs`).
+#[cfg(test)]
+pub(crate) mod trace_capture;
+
 use std::collections::{HashMap, HashSet};
 
 use uh_types::session::{
@@ -121,20 +126,94 @@ fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// Parse a session file body into entries; malformed lines are skipped.
+/// One line the load could not read as a session row.
+///
+/// Dropping such a line is not a cosmetic loss: the row it held is gone from
+/// the tree, so its children keep a `parent_id` no entry answers and the
+/// branch walk stops there (see [`BrokenParent`]). Naming the skipped line is
+/// therefore the difference between a named, recoverable incident and a
+/// session that silently serves less than it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedLine {
+    /// 1-based line number in the file body.
+    pub line: usize,
+    /// The entry id the raw bytes still name, when they carry one.
+    pub entry_id: Option<String>,
+    /// Length of the skipped line, in bytes.
+    pub bytes: usize,
+}
+
+impl SkippedLine {
+    /// `line 12 (abc12345, 84 bytes)` — the one shape the load log and the
+    /// repair log use, so a skipped row is always named when it can be.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "line {} ({}, {} bytes)",
+            self.line,
+            self.entry_id.as_deref().unwrap_or("<no id>"),
+            self.bytes
+        )
+    }
+}
+
+/// The entry id a raw row's bytes still name, when they carry one.
+///
+/// A torn or zero-filled line has no JSON to parse, but its leading bytes
+/// usually still hold `"id":"..."` — which is the only handle an operator has
+/// on the row that just left the tree. Deliberately lenient (whitespace around
+/// the value is accepted); an id never contains a quote or an escape.
 #[must_use]
-pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
+pub(crate) fn entry_id_in_raw_line(line: &str) -> Option<&str> {
+    let mut rest = line;
+    loop {
+        let (_, after_key) = rest.split_once("\"id\"")?;
+        let after_key = after_key.trim_start();
+        let after_colon = after_key.strip_prefix(':').map(str::trim_start);
+        if let Some(after_colon) = after_colon {
+            if let Some(after_quote) = after_colon.strip_prefix('"') {
+                let (id, _) = after_quote.split_once('"')?;
+                return (!id.is_empty()).then_some(id);
+            }
+        }
+        rest = after_key;
+    }
+}
+
+/// Parse a session file body into entries, also naming every line that could
+/// not be read.
+///
+/// The caller that loads a durable file wants the second half: a skipped line
+/// is a hole in the parent chain, and the walk that follows has to be able to
+/// say which row it lost instead of serving a quietly shorter context.
+#[must_use]
+pub fn parse_session_entries_reporting(content: &str) -> (Vec<FileEntry>, Vec<SkippedLine>) {
     let mut entries = Vec::new();
-    for line in content.trim().lines() {
+    let mut skipped = Vec::new();
+    for (index, line) in content.trim().lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<FileEntry>(line) {
-            entries.push(entry);
+        match serde_json::from_str::<FileEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => skipped.push(SkippedLine {
+                line: index + 1,
+                entry_id: entry_id_in_raw_line(line).map(str::to_owned),
+                bytes: line.len(),
+            }),
         }
     }
     apply_child_usage_attributions(&mut entries);
-    entries
+    (entries, skipped)
+}
+
+/// Parse a session file body into entries; malformed lines are skipped.
+///
+/// This is [`parse_session_entries_reporting`] with the report dropped: use
+/// that form wherever the skip has to be named.
+#[must_use]
+pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
+    parse_session_entries_reporting(content).0
 }
 
 /// Fold `child_usage_attributed` aggregates into their target assistant
@@ -195,6 +274,65 @@ pub fn seq_watermark_through(entry: &FileEntry) -> Option<u64> {
         return None;
     }
     payload.data.as_ref()?.get("through")?.as_u64()
+}
+
+/// The longest session id this build adopts from a header. A `UUIDv7` is 36
+/// bytes; the ceiling leaves room for a human-chosen id and stays far from any
+/// filesystem name limit.
+pub const MAX_SESSION_ID_LEN: usize = 128;
+
+/// Refuse a session id that is not a plain directory-name component.
+///
+/// The id read from a session header is not just a label: it names the session
+/// file on resume and, through `get_session_artifact_dir`, the directory every
+/// session artifact is written into (`session-artifacts/<id>/plan.md`). An id
+/// such as `../../..` therefore turns `plan.md` into a write outside the
+/// artifact tree — the header is attacker-supplied whenever a session file
+/// arrives from elsewhere, so the id is validated once, at adoption, exactly
+/// like the format ([`validate_entry_refs`]), and the session is refused with
+/// the same actionable message rather than loaded.
+///
+/// # Errors
+///
+/// Returns the human-readable refusal naming the offending id: empty, longer
+/// than [`MAX_SESSION_ID_LEN`], `.`/`..`, or holding anything but ASCII
+/// alphanumerics, `-`, `_` and `.` (which excludes `/`, `\\`, a NUL and every
+/// path separator or traversal segment).
+pub fn validate_session_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err(concat!(
+            "the session header carries an empty id, which names no session directory ",
+            "(fix the id in the session file's header, or delete the file and start a new ",
+            "session)"
+        )
+        .to_string());
+    }
+    if id.len() > MAX_SESSION_ID_LEN {
+        return Err(format!(
+            "session id is {} bytes, over the {MAX_SESSION_ID_LEN}-byte limit \
+             (fix the id in the session file's header, or delete the file and start a new \
+             session)",
+            id.len()
+        ));
+    }
+    if id == "." || id == ".." {
+        return Err(format!(
+            "session id {id:?} is a path segment, not a directory name: it would write the \
+             session's artifacts outside session-artifacts/ (fix the id in the session \
+             file's header, or delete the file and start a new session)"
+        ));
+    }
+    if let Some(bad) = id.chars().find(|character| {
+        !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    }) {
+        return Err(format!(
+            "session id {id:?} holds {bad:?}, which a directory name may not: an id is \
+             limited to ASCII letters, digits, '-', '_' and '.' so it can never leave \
+             session-artifacts/ (fix the id in the session file's header, or delete the \
+             file and start a new session)"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a session this build cannot read: an older format, or rows that
@@ -524,10 +662,54 @@ fn rendered_path(entries: &[FileEntry], path: &[usize], compaction: Option<usize
     rendered
 }
 
+/// A hole in the branch walk: an entry's `parent_id` names no entry on disk.
+///
+/// The missing row is the one the crash repair dropped (or the one whose write
+/// never landed — the torn tail the next append re-terminated in place, see
+/// `window_cache::append_cached`). Everything above the hole — every turn, every
+/// settings change — is absent from the rebuilt context, which is why the walk
+/// names it instead of breaking quietly: a served context that is shorter than
+/// the journal has to be attributable to a named row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenParent {
+    /// Id of the row whose `parent_id` could not be resolved.
+    pub child_id: String,
+    /// The `parent_id` no entry on disk carries.
+    pub missing_parent_id: String,
+}
+
 /// Walk the parent chain from the leaf, reconstructing the model context
 /// (summary-first when a compaction is on the path).
+///
+/// A hole in the chain ([`BrokenParent`]) truncates the walk, and the warning
+/// names the hole: the served context is then visibly shorter than the file,
+/// never silently so. Callers that must act on it use
+/// [`build_session_context_reporting`].
 #[must_use]
 pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> SessionContext {
+    let (context, broken) = build_session_context_reporting(entries, leaf_id);
+    if let Some(broken) = &broken {
+        tracing::warn!(
+            event = "session_branch_broken",
+            child_id = %broken.child_id,
+            missing_parent_id = %broken.missing_parent_id,
+            "session branch walk stopped at a dead parent_id: every row above it is missing \
+             from the served context (the repair/load log names the row that carried it)"
+        );
+    }
+    context
+}
+
+/// [`build_session_context`], also reporting a hole in the branch walk.
+///
+/// Same rebuild, same serving; the hole comes back as data instead of only as
+/// a log line, so a caller (or a test) can tell a session that is short from a
+/// session that lost rows.
+#[must_use]
+pub fn build_session_context_reporting(
+    entries: &[FileEntry],
+    leaf_id: Option<&str>,
+) -> (SessionContext, Option<BrokenParent>) {
     // Borrowed keys: the rebuild used to clone every entry id (a `String` per
     // row, ~36 B and one allocation each) only to hash it, and then build a
     // SECOND id index inside [`BlockMasks::for_branch`]. One index, no copies:
@@ -543,22 +725,36 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         Some(id) => by_id.get(id).copied(),
     };
     let Some(leaf_index) = leaf_index else {
-        return empty_context();
+        return (empty_context(), None);
     };
 
     // Path from root to leaf. A corrupt file can hold a parent cycle;
     // the walk must terminate anyway.
     let mut path: Vec<usize> = Vec::new();
     let mut visited = std::collections::HashSet::new();
+    let mut broken: Option<BrokenParent> = None;
     let mut current = Some(leaf_index);
     while let Some(index) = current {
         if !visited.insert(index) {
             break;
         }
         path.push(index);
-        current = entries[index]
-            .parent_id()
-            .and_then(|parent_id| by_id.get(parent_id).copied());
+        let Some(parent_id) = entries[index].parent_id() else {
+            break;
+        };
+        if let Some(parent_index) = by_id.get(parent_id).copied() {
+            current = Some(parent_index);
+        } else {
+            // Not a root (it names a parent) and not a resolvable one: the row
+            // it names is gone. Stop, but say which link is missing — a bare
+            // `break` here is the P1 this reports (a context truncated above a
+            // dropped row, served as if it were whole).
+            broken = Some(BrokenParent {
+                child_id: entries[index].id().unwrap_or("<no id>").to_string(),
+                missing_parent_id: parent_id.to_string(),
+            });
+            current = None;
+        }
     }
     path.reverse();
 
@@ -680,18 +876,21 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         .iter()
         .enumerate()
         .all(|(index, row)| row.message_index == index));
-    SessionContext {
-        messages,
-        rows,
-        folded,
-        branch: rendered
-            .iter()
-            .filter_map(|&index| entries[index].id().map(str::to_string))
-            .collect(),
-        thinking_level,
-        service_tier,
-        model,
-    }
+    (
+        SessionContext {
+            messages,
+            rows,
+            folded,
+            branch: rendered
+                .iter()
+                .filter_map(|&index| entries[index].id().map(str::to_string))
+                .collect(),
+            thinking_level,
+            service_tier,
+            model,
+        },
+        broken,
+    )
 }
 
 /// The active blocks a base compaction cutting at `first_kept_entry_id` would
@@ -868,8 +1067,10 @@ fn empty_context() -> SessionContext {
 
 #[cfg(test)]
 mod context_tests {
-    use super::build_session_context;
-    use super::parse_session_entries;
+    use super::{
+        build_session_context, build_session_context_reporting, parse_session_entries,
+        trace_capture,
+    };
     use uh_types::session::AgentMessage;
 
     fn assistant_json(id: &str, parent: &str, model: &str, usage_in: u64) -> String {
@@ -960,6 +1161,73 @@ mod context_tests {
             AgentMessage::User(user) => assert_eq!(user.content.text(), "kept"),
             _ => panic!("expected retained user message"),
         }
+    }
+
+    /// P1-A: one row the crash repair dropped (or that never landed) leaves
+    /// its child's `parent_id` dangling. The walk cannot invent the row, so the
+    /// served context keeps only the orphan tail — but the hole is now named by
+    /// the walk (`BrokenParent`) and logged, instead of breaking quietly.
+    #[test]
+    fn a_dead_parent_is_named_instead_of_truncating_the_context_silently() {
+        let content = r#"
+{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2024-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"the first turn"}],"timestamp":0}}
+{"type":"message","id":"u2","parentId":"a1","timestamp":"2024-01-01T00:00:03.000Z","message":{"role":"user","content":[{"type":"text","text":"the second turn"}],"timestamp":0}}
+"#;
+        // `a1` is the torn row: on disk every row that still parses is kept,
+        // so `u2` keeps naming a parent no entry carries.
+        let entries = parse_session_entries(content);
+        let (session_context, broken) = build_session_context_reporting(&entries, None);
+        // The loss is real and unchanged: only the orphan tail is served.
+        assert_eq!(
+            session_context.messages.len(),
+            1,
+            "the walk stops at the hole: one orphan row is all that is served"
+        );
+        assert!(
+            matches!(
+                &session_context.messages[0],
+                AgentMessage::User(user) if user.content.text() == "the second turn"
+            ),
+            "the served row is the orphan tail"
+        );
+        // The loss is now attributable: the walk names the link it could not
+        // resolve instead of breaking.
+        let broken = broken.expect("a dead parent_id is reported, never swallowed");
+        assert_eq!(broken.child_id, "u2", "the row that names the dead parent");
+        assert_eq!(
+            broken.missing_parent_id, "a1",
+            "the parent id no entry on disk carries"
+        );
+        // And it is visible in the log, by name.
+        let (served, events) = trace_capture::capture(|| build_session_context(&entries, None));
+        assert_eq!(served.messages.len(), 1);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains("session_branch_broken")
+                    && event.contains("child_id=u2")
+                    && event.contains("missing_parent_id=a1")),
+            "the broken branch is logged with both ids: {events:?}"
+        );
+    }
+
+    /// The served context of a whole chain reports nothing: the new signal
+    /// fires on a hole, not on every rebuild.
+    #[test]
+    fn an_intact_branch_reports_no_broken_parent() {
+        let content = format!(
+            r#"
+{{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}}
+{{"type":"message","id":"u1","parentId":null,"timestamp":"2024-01-01T00:00:01.000Z","message":{{"role":"user","content":[{{"type":"text","text":"hi"}}],"timestamp":0}}}}
+{assistant_json}
+"#,
+            assistant_json = assistant_json("a1", "u1", "m", 1),
+        );
+        let entries = parse_session_entries(&content);
+        let (session_context, broken) = build_session_context_reporting(&entries, None);
+        assert_eq!(session_context.messages.len(), 2);
+        assert_eq!(broken, None);
     }
 
     #[test]
@@ -1614,5 +1882,70 @@ mod version_refusal_tests {
     #[test]
     fn the_current_format_still_loads() {
         load(r#","version":3"#).expect("a v3 file is the one this build reads");
+    }
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    //! The header id gate: an id names a directory under
+    //! `session-artifacts/`, so only a plain directory component passes.
+    //!
+    //! Failure list:
+    //! (1) `../../evil` resolves the artifact path outside the artifact tree
+    //!     (`plan.md` written wherever the traversal lands);
+    //! (2) an absolute path (`/tmp/evil`) replaces the root instead of joining
+    //!     it, with the same effect;
+    //! (3) `.` and `..` name the root itself or its parent;
+    //! (4) an empty id names the root, so every session shares one artifact
+    //!     directory;
+    //! (5) an unbounded id can overflow a path component and is not a name;
+    //! (6) a real id (`UUIDv7`, or a human `sess-1`) must keep loading.
+    use super::{validate_session_id, MAX_SESSION_ID_LEN};
+
+    #[test]
+    fn a_plain_directory_component_is_accepted() {
+        for id in [
+            "01948f5c-1f6b-7f0a-9a4e-2fbe0e3d7d10",
+            "sess-1",
+            "a",
+            "team_notes.v2",
+            &"x".repeat(MAX_SESSION_ID_LEN),
+        ] {
+            validate_session_id(id).unwrap_or_else(|error| panic!("{id:?} must pass: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_traversal_id_is_refused_by_name() {
+        for id in [
+            "../../evil",
+            "..",
+            ".",
+            "/tmp/evil",
+            "a/b",
+            "..\\evil",
+            "",
+            "two words",
+            "nul\u{0}",
+        ] {
+            let error = validate_session_id(id).expect_err("a non-name id is refused");
+            assert!(
+                error.contains("session file's header") && error.contains("start a new session"),
+                "the refusal is actionable ({id:?}): {error}"
+            );
+            if !id.is_empty() {
+                assert!(
+                    error.contains(&format!("{id:?}")),
+                    "the refusal names the offending id ({id:?}): {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_over_long_id_is_refused() {
+        let id = "x".repeat(MAX_SESSION_ID_LEN + 1);
+        let error = validate_session_id(&id).expect_err("an unbounded id is refused");
+        assert!(error.contains("over the"), "{error}");
     }
 }

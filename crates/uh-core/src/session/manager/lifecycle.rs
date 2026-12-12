@@ -4,9 +4,9 @@
 
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
-    load_entries_from_file, load_entries_reporting_damage, validate_entry_refs, AgentMessage,
-    FileEntry, HashMap, NewSessionOptions, Path, PathBuf, SessionHeader, SessionManager,
-    CURRENT_SESSION_VERSION,
+    load_entries_from_file, load_entries_reporting_damage, validate_entry_refs,
+    validate_session_id, AgentMessage, FileEntry, HashMap, NewSessionOptions, Path, PathBuf,
+    SessionHeader, SessionManager, CURRENT_SESSION_VERSION,
 };
 
 /// The fork's branch copy (TS `forkFrom`'s entry loop): drop the source
@@ -392,7 +392,9 @@ impl SessionManager {
     /// Panics when the existing file cannot be admitted (see [`Self::open`]):
     /// the load failure used to be logged, the path unset and an in-memory
     /// session returned, so the caller could not tell a resumed session from
-    /// a session that will never be written.
+    /// a session that will never be written. It also panics when the header id
+    /// is not a plain directory name (see [`validate_session_id`]): the id
+    /// names `session-artifacts/<id>/`, so `../../..` would write outside it.
     pub fn set_session_file(
         &mut self,
         session_file: PathBuf,
@@ -444,6 +446,16 @@ impl SessionManager {
                 FileEntry::Header { header } => Some(header.id.clone()),
                 _ => None,
             });
+            // The header id names the session file on the next resume and the
+            // `session-artifacts/<id>/` directory every artifact is written
+            // into, so an id that is not one directory-name component is
+            // refused here — the same gate (and the same panic) as the format
+            // refusal, instead of adopting an id that can walk out of the tree.
+            if let Some(id) = &header_id {
+                if let Err(error) = validate_session_id(id) {
+                    panic!("refusing to open session {}: {error}", path.display());
+                }
+            }
             self.session_id = header_id.unwrap_or_else(create_session_id);
 
             self.file_entries = entries;
