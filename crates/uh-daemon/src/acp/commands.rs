@@ -57,6 +57,8 @@ pub fn available_commands(engine: &SessionEngine) -> Vec<AvailableCommand> {
             "skill",
         );
         command.meta[UNHARNESSED_META_NAMESPACE]["source"] = json!(super::skills::source(skill));
+        // The source rides in the same typed payload as the kind; written here
+        // so a reader gets one shape, not one shape plus a patched key.
         command
     });
     commands.chain(prompts).chain(skills).collect()
@@ -71,6 +73,9 @@ fn entry(name: &str, description: &str, hint: Option<&str>, kind: &str) -> Avail
             .map(|hint| AvailableCommandInput {
                 hint: hint.to_string(),
             }),
-        meta: json!({ UNHARNESSED_META_NAMESPACE: { "kind": kind } }),
+        meta: super::meta::command_list_meta(&super::meta::UnharnessedCommandListMeta {
+            kind: kind.to_string(),
+            source: None,
+        }),
     }
 }

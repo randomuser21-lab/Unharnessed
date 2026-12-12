@@ -252,6 +252,7 @@ pub fn acp_updates_for_event(
                     tokens_before: *tokens_before,
                     tokens_after: *tokens_after,
                     gain: *gain,
+                    ..Default::default()
                 }),
                 ..Default::default()
             })]
@@ -341,49 +342,48 @@ fn tool_result_text(result: &Value) -> Option<String> {
 /// `_meta` namespace. Attachment payloads are never inlined (ACP already
 /// carries images as content blocks); the decoded byte length is reported
 /// instead of a `bytes` field the kernel never sends.
-fn ipython_rich_output(result: &Value) -> Option<Value> {
+fn ipython_rich_output(result: &Value) -> Option<uh_types::acp::meta::UnharnessedIpythonMeta> {
+    use uh_types::acp::meta::{IpythonAttachment, UnharnessedIpythonMeta};
     let details = result.get("details")?.as_object()?;
-    let attachments = details
+    let attachments: Vec<IpythonAttachment> = details
         .get("attachments")
         .and_then(Value::as_array)
-        .map_or_default(|attachments| {
+        .map_or_default(|attachments: &Vec<Value>| {
             attachments
                 .iter()
-                .map(|attachment| {
-                    let mut meta = serde_json::Map::new();
-                    if let Some(mime_type) = attachment.get("mimeType").and_then(Value::as_str) {
-                        meta.insert("mimeType".to_string(), json!(mime_type));
-                    }
-                    if let Some(path) = attachment.get("path").and_then(Value::as_str) {
-                        meta.insert("path".to_string(), json!(path));
-                    }
-                    if let Some(data) = attachment.get("data").and_then(Value::as_str) {
-                        meta.insert("bytes".to_string(), json!(base64_byte_length(data)));
-                    }
-                    Value::Object(meta)
+                .map(|attachment| IpythonAttachment {
+                    mime_type: attachment
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    path: attachment
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    bytes: attachment
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map(|data| base64_byte_length(data) as u64),
                 })
-                .collect::<Vec<_>>()
+                .collect()
         });
     let diff_count = details
         .get("diffs")
         .and_then(Value::as_array)
-        .map(std::vec::Vec::len);
+        .map(|diffs| diffs.len() as u64);
     // The exception a failed cell raised, for the panel to name it.
-    let error_ename = details.get("errorEname").and_then(Value::as_str);
+    let error_ename = details
+        .get("errorEname")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if attachments.is_empty() && diff_count.is_none() && error_ename.is_none() {
         return None;
     }
-    let mut rich = serde_json::Map::new();
-    if !attachments.is_empty() {
-        rich.insert("attachments".to_string(), Value::Array(attachments));
-    }
-    if let Some(diff_count) = diff_count {
-        rich.insert("diffCount".to_string(), json!(diff_count));
-    }
-    if let Some(error_ename) = error_ename {
-        rich.insert("errorEname".to_string(), json!(error_ename));
-    }
-    Some(Value::Object(rich))
+    Some(UnharnessedIpythonMeta {
+        attachments,
+        diff_count,
+        error_ename,
+    })
 }
 
 /// Decoded byte length of a base64 payload.

@@ -50,12 +50,12 @@ impl PickerModel {
             provider: model.provider.clone(),
             reasoning: model.reasoning,
             meta: Some(UnharnessedModelMeta {
-                id: model.id.clone(),
-                name: model.name.clone(),
-                provider: model.provider.clone(),
-                context_window: model.context_window,
-                input: model.input.clone(),
-                cost: model.cost,
+                id: Some(model.id.clone()),
+                name: Some(model.name.clone()),
+                provider: Some(model.provider.clone()),
+                context_window: Some(model.context_window),
+                input: Some(model.input.clone()),
+                cost: Some(uh_types::acp::meta::ModelPrice::of(&model.cost)),
             }),
         }
     }

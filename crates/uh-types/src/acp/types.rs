@@ -138,7 +138,7 @@ pub struct AcpStopReasonResponse {
 ///
 /// Every variant carries its TS `sessionUpdate` tag; fields are the exact
 /// wire names ACP clients read.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "sessionUpdate")]
 pub enum AcpSessionUpdate {
     /// One block of a prompt the user sent: text or an image
@@ -208,7 +208,7 @@ pub enum AcpSessionUpdate {
 }
 
 /// One slash command, typed as `/<name>` at the start of a prompt.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AvailableCommand {
     pub name: String,
     pub description: String,
@@ -221,7 +221,7 @@ pub struct AvailableCommand {
     pub meta: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AvailableCommandInput {
     pub hint: String,
 }
@@ -428,8 +428,12 @@ impl PromptParams {
                 .cloned()
                 .unwrap_or_default(),
             side: params
-                .pointer("/_meta/unharnessedTui/side")
-                .and_then(Value::as_bool)
+                .get("_meta")
+                .and_then(|meta| meta.get(super::meta::UNHARNESSED_TUI_NAMESPACE))
+                .and_then(|tui| {
+                    serde_json::from_value::<super::meta::UnharnessedTuiMeta>(tui.clone()).ok()
+                })
+                .and_then(|tui| tui.side)
                 .unwrap_or(false),
         }
     }
@@ -666,4 +670,78 @@ mod tests {
         assert_eq!(value["content"][0]["type"], "content");
         assert_eq!(value["content"][0]["content"]["text"], "42");
     }
+}
+
+/// One saved conversation, as `session/list` answers it (`history.rs`).
+///
+/// The file (`_meta.unharnessed.path`) is what makes a row openable, so it is
+/// required: a row without it is not a conversation the client can do anything
+/// with, and the reader skips that row rather than the whole list. `cwd` and
+/// `updatedAt` are the daemon's to send and the client's to show when it has
+/// them; a row that carries neither is still a conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListEntry {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionListEntryMeta>,
+}
+
+/// The `_meta` of one saved conversation: where its file is, and whether it is
+/// the one open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionListEntryMeta {
+    pub unharnessed: SessionListEntryMetaInner,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionListEntryMetaInner {
+    /// The file `--unharnessed-resume` takes.
+    pub path: String,
+    /// Absent unless this is the conversation the agent holds.
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// One provider row, as `_unharnessed/providers/list` answers it.
+///
+/// The daemon builds these rows and the models menu shows them; `uh-daemon`
+/// held a private copy of the shape, which is how a writer and a reader drift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderEntry {
+    pub id: String,
+    pub name: String,
+    /// A usable credential for this provider exists in the configuration.
+    #[serde(default)]
+    pub connected: bool,
+    /// A local server's address and the models it serves, from `models.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEntry {
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+/// The error member of a JSON-RPC answer.
+///
+/// `data` stays a `Value`: its shape is the failing method's own (`details` for
+/// a refusal, `reason` for a rejected prompt block), and a client shows its
+/// text rather than modelling every method's refusals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
