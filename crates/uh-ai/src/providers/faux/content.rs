@@ -68,6 +68,9 @@ pub(super) fn assistant_content_to_text(content: &[AssistantContent]) -> String 
                     serde_json::Value::Object(tool_call.arguments.clone())
                 )
             }
+            // Un-modeled block: its verbatim JSON is the text the faux
+            // provider can see.
+            AssistantContent::Raw(value) => value.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -92,6 +95,9 @@ fn message_to_text(message: &Message) -> String {
         Message::User(user) => content_to_text(&user.content),
         Message::Assistant(assistant) => assistant_content_to_text(&assistant.content),
         Message::ToolResult(tool_result) => tool_result_to_text(tool_result),
+        // Un-modeled row: its verbatim JSON is the text the faux provider
+        // can see.
+        Message::Raw(value) => value.to_string(),
     }
 }
 

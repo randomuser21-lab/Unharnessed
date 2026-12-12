@@ -266,6 +266,9 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
                         uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
                             thinking_parts.push(thinking.thinking.clone());
                         }
+                        // Un-modeled block: dropped from the rendered summary,
+                        // never rejected.
+                        uh_types::ai::AssistantContentBlock::Raw(_) => {}
                         uh_types::ai::AssistantContentBlock::ToolCall(call) => {
                             let args = call
                                 .arguments

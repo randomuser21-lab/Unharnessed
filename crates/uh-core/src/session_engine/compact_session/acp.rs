@@ -202,6 +202,10 @@ fn message_text(message: &SessionAgentMessage) -> String {
                     call.name,
                     serde_json::to_string(&call.arguments).unwrap_or_default()
                 ),
+                // Un-modeled block: its verbatim JSON is the text content.
+                AssistantContentBlock::Raw(value) => {
+                    serde_json::to_string(value).unwrap_or_default()
+                }
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -503,6 +507,10 @@ pub fn annotate(messages: &[uh_types::ai::Message]) -> Vec<uh_types::ai::Message
                         ..user.clone()
                     })
                 }
+                // Un-modeled row: carried verbatim - no ACP role tag applies
+                // to an unknown role (the tag vocabulary is user/assistant/
+                // tool:<name>), and the raw row survives the round-trip.
+                Message::Raw(value) => Message::Raw(value.clone()),
                 Message::Assistant(assistant) => {
                     let tag = acp_tag(position, wire_tokens(message), "assistant");
                     let mut content = assistant.content.clone();
@@ -586,6 +594,9 @@ fn wire_tokens(message: &uh_types::ai::Message) -> u64 {
                     chars(&call.name)
                         + serde_json::to_string(&call.arguments).map_or(0, |json| chars(&json))
                 }
+                // Un-modeled block: counted as zero, matching the
+                // UserContentBlock::Raw convention in the user arm above.
+                AssistantContentBlock::Raw(_) => 0,
             })
             .sum(),
         Message::ToolResult(result) => result
@@ -597,6 +608,8 @@ fn wire_tokens(message: &uh_types::ai::Message) -> u64 {
                 UserContentBlock::Raw(_) => 0,
             })
             .sum(),
+        // Un-modeled row: no role-specific accounting, zero tokens.
+        Message::Raw(_) => 0,
     };
     total.div_ceil(4)
 }

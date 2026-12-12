@@ -54,6 +54,8 @@ fn downgrade_unsupported_images<'a>(
     messages
         .iter()
         .map(|msg| match msg {
+            // Un-modeled row: no images to downgrade - pass it through.
+            Message::Raw(_) => Cow::Borrowed(msg),
             Message::User(user) => {
                 let UserMessageContent::Blocks(blocks) = &user.content else {
                     return Cow::Borrowed(msg);
@@ -176,6 +178,14 @@ fn transformed_assistant_content(
                     out.push(block.clone());
                 }
             }
+            // Un-modeled block: preserved verbatim, same as modeled
+            // non-thinking blocks - this pass only rewrites thinking
+            // redactions and tool-call IDs.
+            AssistantContent::Raw(_) => {
+                if let Some(out) = &mut owned {
+                    out.push(block.clone());
+                }
+            }
             AssistantContent::ToolCall(tool_call) => {
                 let mut changed_id: Option<String> = None;
                 let mut changed = false;
@@ -244,6 +254,8 @@ pub fn transform_messages_with_normalizer<'a>(
         transformed.push(match msg {
             Cow::Borrowed(msg) => match msg {
                 Message::User(_) => Cow::Borrowed(msg),
+                // Un-modeled row: nothing to normalize - pass it through.
+                Message::Raw(_) => Cow::Borrowed(msg),
                 Message::ToolResult(tool_result) => {
                     if let Some(normalized) = tool_call_id_map.get(&tool_result.tool_call_id) {
                         if normalized == &tool_result.tool_call_id {
@@ -277,6 +289,8 @@ pub fn transform_messages_with_normalizer<'a>(
             },
             Cow::Owned(message) => match message {
                 Message::User(user) => Cow::Owned(Message::User(user)),
+                // Un-modeled row: already owned - keep it as-is.
+                Message::Raw(message) => Cow::Owned(Message::Raw(message)),
                 Message::ToolResult(tool_result) => {
                     if let Some(normalized) = tool_call_id_map.get(&tool_result.tool_call_id) {
                         if normalized == &tool_result.tool_call_id {
@@ -392,6 +406,9 @@ pub fn transform_messages_with_normalizer<'a>(
                     &mut existing_tool_result_ids,
                 );
             }
+            // Un-modeled row: no tool-call bookkeeping applies - the row is
+            // pushed as-is below.
+            Message::Raw(_) => {}
         }
         result.push(msg);
     }

@@ -267,6 +267,9 @@ impl Replay {
                                 args: Value::Object(call.arguments.clone()),
                             }
                         }
+                        // Un-modeled block: no ACP event shape exists for it,
+                        // so replay skips it rather than failing the history.
+                        AssistantContentBlock::Raw(_) => continue,
                     });
                 }
                 events.push(AcpEngineEvent::MessageEnd {
@@ -278,6 +281,9 @@ impl Replay {
                 let end = match assistant.stop_reason {
                     StopReason::ToolUse => return,
                     StopReason::Stop | StopReason::Length => ("done", None),
+                    // Un-modeled stop reason: the turn still completed, which
+                    // is the repo-wide convention (uh-agent maps it to Stop).
+                    StopReason::Unknown => ("done", None),
                     StopReason::Aborted => ("cancelled", None),
                     StopReason::Error => (
                         "failed",

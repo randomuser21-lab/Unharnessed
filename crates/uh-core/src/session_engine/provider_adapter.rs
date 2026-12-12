@@ -223,6 +223,13 @@ pub fn agent_message_to_session(
                 uh_types::ai::Message::ToolResult(message) => {
                     uh_types::session::AgentMessage::ToolResult(message)
                 }
+                // No session role models an un-modeled wire row: drop it with
+                // a trace instead of inventing a role (same policy as the
+                // failed-conversion arm above).
+                uh_types::ai::Message::Raw(value) => {
+                    tracing::warn!(value = %value, "un-modeled wire message has no session role; dropping row");
+                    return None;
+                }
             })
         }
         // Custom rows cross through the existing session-role gate (the

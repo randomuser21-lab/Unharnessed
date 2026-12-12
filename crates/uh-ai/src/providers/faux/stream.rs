@@ -70,6 +70,12 @@ pub(super) async fn stream_with_deltas(
         let block = message.content[index].clone();
 
         match block {
+            // Un-modeled block: kept verbatim in the streamed message (no
+            // modeled streaming event exists for it), so foreign block shapes
+            // still round-trip through the faux provider.
+            AssistantContent::Raw(value) => {
+                partial.content.push(AssistantContent::Raw(value.clone()));
+            }
             AssistantContent::Thinking(thinking_block) => {
                 partial
                     .content

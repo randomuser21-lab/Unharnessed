@@ -75,11 +75,15 @@ pub(crate) async fn build_faux_engine_with(
                                             })
                                             .collect::<Vec<_>>()
                                             .join("\n"),
+                                        // Un-modeled row: its verbatim JSON is the
+                                        // visible text.
+                                        uh_types::ai::Message::Raw(value) => value.to_string(),
                                     };
                                     let role = match message {
                                         uh_types::ai::Message::User(_) => "user",
                                         uh_types::ai::Message::Assistant(_) => "assistant",
                                         uh_types::ai::Message::ToolResult(_) => "toolResult",
+                                        uh_types::ai::Message::Raw(_) => "unknown",
                                     };
                                     lines.push(format!("{role}:{text}"));
                                 }
