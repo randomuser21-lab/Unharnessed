@@ -159,11 +159,12 @@ impl AgentSession {
     /// recovery, a different arm) keeps compacting on its own.
     pub async fn auto_compaction_due(&self, model: &uh_types::ai::Model) -> bool {
         let agent_driven = self.agent_driven();
-        let band = if agent_driven {
-            self.acp_turn_boundary(model).await
-        } else {
-            None
-        };
+        if agent_driven {
+            // The nudge / escalation boundary of this same turn (its own side
+            // effect: the armed nudge). It never gates the compaction arm: the
+            // effective threshold is the arm (see [`nudge::automatic_arm_due`]).
+            let _ = self.acp_turn_boundary(model).await;
+        }
         // Read the live loop context under its own state lock instead of the
         // `state()` snapshot, which deep-clones the whole transcript (and the
         // tools, prompt and streaming row) for a read-only threshold check.
@@ -179,7 +180,7 @@ impl AgentSession {
                 // grown by at least COMPACT_GROWTH_FLOOR_TOKENS since the last
                 // compaction. The 0.95 backstop above stays as the net.
                 let early = !threshold && early_growth_due(messages.as_slice(), model, &settings);
-                due = nudge::automatic_arm_due(agent_driven, band, threshold, early);
+                due = nudge::automatic_arm_due(agent_driven, threshold, early);
             })
             .await;
         due

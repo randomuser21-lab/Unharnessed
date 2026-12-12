@@ -15,9 +15,10 @@ Ways it can fail, each checked below:
  6. the forced request row is not persisted, or is not visible;
  7. the forced request reveals the consumed percentage;
  8. agent-driven mode keeps the base 45 %/75 % automatic arms;
- 9. agent-driven mode keeps the CRITICAL-band-only backstop: the 81,5..95 %
-    stretch is the model's job (the nudge, then one forced turn), so a run in
-    the eager band sees the nudge in-run and NO base compaction;
+ 9. F1: agent-driven mode gates the base arm on the EFFECTIVE threshold at
+    ANY band (the 45/75 % bands stay nudge only; the critical band is not the
+    door), so the measured 262 144/32 768 case at 83.2 % compacts ONCE with a
+    small request count instead of re-issuing the turn 33 times;
 10. the nudge hands the model BOTH the estimate and the window, from which it
     computes the exact ratio it is never supposed to know;
 11. `/compact` in dynamic mode runs the base summarizer as well;
@@ -494,28 +495,69 @@ check("compact-clears-nudge: the stale nudge does not ride the folding turn",
       [json.dumps(last_message(r))[:200] for r in folding])
 
 # ---------------------------------------------------------------------------
-# 9. Agent-driven mode keeps the CRITICAL-band-only backstop: the 81,5..95 %
-#    stretch is the model's job (the nudge, then one forced turn), never the
-#    engine's. A 262 144/32 768 model triggers at ~81,5 % of its raw window
-#    (combined input+output ceiling), so 240 000 tokens (91,6 %, the eager
-#    band) sits ABOVE the threshold yet BELOW the band: no base compaction,
-#    but the nudge fires in-run and rides the next request's tail.
+# 9. F1 — the EFFECTIVE threshold gates the base arm at ANY band in
+#    agent-driven mode. The parent measured the regression on the real binary
+#    (window 262 144 / max_tokens 32 768, context at 83.2 %, a model that
+#    ignores the nudge):
+#      main without F7 : driven-on -> 33 requests, 0 compactions
+#      uh-w16 with F7  : identical
+#    The 81.5-95 % stretch stayed without ANY automatic compaction and the
+#    threshold stop re-issued the turn 33 times (up to 1 024 in ACP). F1 gates
+#    the arm on `estimate >= min(0.95 * window, window - output_reserve)` —
+#    the same threshold `compaction/thresholds.rs` computes and
+#    `_meta.unharnessed.usage.compactAt` publishes. The 45/75 % bands stay
+#    NUDGE ONLY in dynamic mode; the critical band is NOT the door.
+#
+#    FIXTURE CHANGES (each declared; no assertion weakened):
+#    a. reserveTokens 100 -> 15_616: the combined ceiling becomes 213 760
+#       (81.5 %), the threshold the parent measured on this profile. With the
+#       old 100 the ceiling sat at 225 280 (85.9 %) — ABOVE the 83.2 % context
+#       — and the case could never fire at all.
+#    b. usage [240_000] -> [218_000] * 4 + [40_000] * rest: 218 000 is the
+#       measured 83.2 %; the decline models the post-compaction request a real
+#       provider serves (a compacted context is smaller, so its prompt-token
+#       count drops). A constant 218k anchor postdates every compaction and
+#       the arm would re-fire every other turn (~20 compactions, not one).
+#    c. tool_turns 40 -> 0, one prompt -> a list of 8 blob prompts: the model
+#       must NEVER fold (plain replies, no tool calls — "a model that ignores
+#       the nudge"), the forced turn is thus served a plain reply instead of a
+#       stray acp_status call, and the blobs give the compaction real rows to
+#       fold.
 # ---------------------------------------------------------------------------
+F1_WINDOW = 262_144
+F1_MAX_TOKENS = 32_768
+F1_RESERVE = 15_616
+F1_CONTEXT = 218_000                       # the measured 83.2 % (218 105)
+F1_THRESHOLD = F1_WINDOW - F1_MAX_TOKENS - F1_RESERVE   # 213 760 (81.5 %)
+assert F1_CONTEXT > F1_THRESHOLD, "the measured case must sit above the threshold"
+
+
+def f1_blob(tag: str, chars: int) -> str:
+    """One scripted turn of ~`chars` chars, taggable in the JSONL."""
+    return (f"{tag} " + "y" * 7) * (chars // 8)
+
+
+F1_PROMPTS = [f1_blob(f"F1 PROMPT {n}", 24_000) for n in range(1, 9)]
+F1_USAGE = [F1_CONTEXT] * 4 + [40_000] * 12
+
 work = setup("threshold-262k", {"agentDriven": True, "forceTurn": True,
-                                "keepRecentTokens": 10, "reserveTokens": 100},
-             window=262_144, max_tokens=32_768)
-code, output, requests = run(work, "threshold-262k", "E2E_THRESHOLD_262k_forcing",
-                             resume=False, tool_turns=40, usage=[240_000])
+                                "keepRecentTokens": 10,
+                                "reserveTokens": F1_RESERVE},
+             window=F1_WINDOW, max_tokens=F1_MAX_TOKENS)
+code, output, requests = run(work, "threshold-262k", F1_PROMPTS,
+                             resume=False, tool_turns=0, usage=F1_USAGE)
 check("262k: the run exits 0", code == 0, output[-400:])
-check("262k: agent-driven mode runs no base compaction below the critical band",
-      not compactions(work),
-      f"{len(compactions(work))} compactions, {len(requests)} requests")
-check("262k: the eager-band nudge rides a request of the long run",
+check("262k: ONE compaction must happen (the F1 regression test)",
+      len(compactions(work)) >= 1,
+      f"{len(compactions(work))} compactions, {len(requests)} requests — "
+      f"the parent measured 33 requests / 0 compactions without the fix")
+check("262k: the request count stays small (not 33)",
+      len(requests) <= 24,
+      f"{len(requests)} requests — the parent measured 33 without the fix")
+check("262k: the eager-band nudge still fires (F7 kept)",
       any(carries_nudge(request) for request in requests),
       f"{sum(carries_nudge(request) for request in requests)} of "
       f"{len(requests)} requests carry the nudge")
-check("262k: the run does not outgrow its own scripted turns",
-      len(requests) <= 45, f"{len(requests)} requests")
 
 # ---------------------------------------------------------------------------
 # 15. The nudge fires INSIDE a long autonomous run.
