@@ -66,8 +66,6 @@ pub struct Args {
     pub version: bool,
     pub no_session: bool,
     pub print: bool,
-    /// `true` when `--resume` was given without a selector.
-    pub resume_bare: bool,
     // ---- Value and list options ----
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -75,7 +73,8 @@ pub struct Args {
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
-    /// The `--resume` value.
+    /// The `--unharnessed-resume` selector: the saved conversation the
+    /// agent opens (the internal wire, not a user flag).
     pub resume: Option<String>,
     pub mode: Option<Mode>,
     pub fork: Option<String>,
@@ -95,13 +94,6 @@ pub struct Args {
     pub diagnostics: Vec<Diagnostic>,
     /// The `mcp` subcommand, when clap parsed one.
     pub mcp: Option<crate::mcp_command::McpInvocation>,
-}
-
-impl Args {
-    /// True when `--resume` appeared.
-    pub fn has_resume(&self) -> bool {
-        self.resume_bare || self.resume.is_some()
-    }
 }
 
 fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
@@ -188,35 +180,17 @@ fn context_string(error: &clap::Error, kind: clap::error::ContextKind) -> Option
     }
 }
 
-/// Parse the CLI arguments with clap. The flag surface and value tokenizing are
-/// clap's; the argv-index bookkeeping (for the agent rewrite) comes from
-/// `global_flags::scan_arg_indices`, and the value validation mirrors the TS
+/// Parse the CLI arguments with clap. The flag surface, the value tokenizing
+/// and the positional positions are clap's; the value validation mirrors the TS
 /// product's `runtimeConfigFromArgs` checks.
 pub fn parse_args(args: &[String]) -> Args {
     // clap treats the first iterator element as the binary name, so prepend a
     // dummy one (the real argv carries none: `main` already skipped argv[0]).
-    // A bare `--resume`/`-r` never takes an `@file` or another option as its
-    // selector: hand clap the bare form so those tokens stay positionals.
-    let mut given: Vec<String> = Vec::with_capacity(args.len());
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        let usable = args
-            .get(index + 1)
-            .is_some_and(|next| !next.is_empty() && !next.starts_with('-') && !next.starts_with('@'));
-        if (arg == "--resume" || arg == "-r") && !usable {
-            given.push(format!("{arg}="));
-        } else {
-            given.push(arg.clone());
-        }
-        index += 1;
-    }
     let normalized: Vec<String> = std::iter::once("unharnessed".to_string())
-        .chain(given)
+        .chain(args.iter().cloned())
         .collect();
 
     let mut result = Args::default();
-    (result.resume, result.resume_bare) = resume_from_argv(args);
     let command = <Cli as clap::CommandFactory>::command();
     let matches = match command.try_get_matches_from(normalized.iter()) {
         Ok(matches) => matches,
@@ -277,12 +251,11 @@ pub fn parse_args(args: &[String]) -> Args {
     result.cwd = matches.get_one::<String>("cwd").cloned();
     result.session_dir = matches.get_one::<String>("session_dir").cloned();
     result.fork = matches.get_one::<String>("fork").cloned();
+    result.resume = matches.get_one::<String>("resume").cloned();
     result.system_prompt = matches.get_one::<String>("system_prompt").cloned();
     result.append_system_prompt = matches
         .get_many::<String>("append_system_prompt")
         .map_or_default(|values| values.cloned().collect());
-
-    // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.
 
     if let Some(value) = matches.get_one::<String>("mode") {
         if let Some(mode) = Mode::parse(value) {
@@ -330,7 +303,7 @@ fn finish(result: Args) -> Args {
         version = result.version,
         print = result.print,
         continue_ = result.continue_,
-        resume = result.has_resume(),
+        resume = result.resume.is_some(),
         no_session = result.no_session,
         list_models = result.list_models.is_some(),
         messages = result.messages.len(),
@@ -363,10 +336,6 @@ pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
     // argv: filtering argv positions meant keeping a second, hand-written
     // parser in step with clap, and it printed whatever spelling the user
     // happened to type. Only the conversation choice is conditional.
-    let on = match on {
-        AgentOn::Launch if parsed.resume_bare => AgentOn::New,
-        on => on,
-    };
     let mut out: Vec<String> = Vec::new();
     push_value(&mut out, "--model", parsed.model.as_ref());
     push_value(&mut out, "--provider", parsed.provider.as_ref());
@@ -389,7 +358,7 @@ pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
         if parsed.continue_ {
             out.push("--continue".to_string());
         }
-        push_value(&mut out, "--resume", parsed.resume.as_ref());
+        push_value(&mut out, "--unharnessed-resume", parsed.resume.as_ref());
         push_value(&mut out, "--fork", parsed.fork.as_ref());
     }
     if parsed.no_session && on != AgentOn::Saved {
@@ -437,44 +406,4 @@ pub fn declared_flags() -> Vec<FlagMeta> {
             }
         })
         .collect()
-}
-
-/// Read the `--resume`/`-r` selector the way the agent rewrite needs it: the
-/// selector when one is well-formed, `bare` when the option was given without a
-/// usable one.
-fn resume_from_argv(args: &[String]) -> (Option<String>, bool) {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if arg == "--" {
-            break;
-        }
-        let taken = if let Some(value) = arg
-            .strip_prefix("--resume=")
-            .or_else(|| arg.strip_prefix("-r="))
-        {
-            Some((value.to_string(), index + 1))
-        } else if arg == "--resume" || arg == "-r" {
-            match args.get(index + 1) {
-                Some(next) if next.is_empty() => Some((String::new(), index + 2)),
-                Some(next) if !next.starts_with('-') && !next.starts_with('@') => {
-                    Some((next.clone(), index + 2))
-                }
-                _ => Some((String::new(), index + 1)),
-            }
-        } else if arg.len() > 2 && arg.starts_with("-r") && !arg.starts_with("--") {
-            Some((arg[2..].to_string(), index + 1))
-        } else {
-            None
-        };
-        if let Some((value, _next)) = taken {
-            return if value.is_empty() {
-                (None, true)
-            } else {
-                (Some(value), false)
-            };
-        }
-        index += 1;
-    }
-    (None, false)
 }

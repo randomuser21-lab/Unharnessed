@@ -67,8 +67,14 @@ pub(super) struct Cli {
     /// Continue the previous session
     #[arg(global = true, long = "continue", short = 'c', help_heading = "Session options")]
     continue_: bool,
-    /// Open the agents view, or resume a saved session
-    #[arg(global = true, long = "resume", short = 'r', value_name = "path|id", num_args = 0..=1, help_heading = "Session options")]
+    /// Reopen a saved session: the conversation the terminal UI, or a
+    /// client of the ACP surface, starts its agent on. An internal wire no
+    /// user spells: it is not in `--help`.
+    #[arg(
+        long = "unharnessed-resume",
+        value_name = "path|id",
+        hide = true
+    )]
     resume: Option<String>,
     /// Fork a saved session into a new session
     #[arg(
@@ -201,4 +207,14 @@ pub(super) enum ModelCommand {
         /// Only models matching this text
         search: Option<String>,
     },
+}
+
+// The completion scripts and the man page (`crate::completions`) render this
+// tree: the trait so that the generation reads the surface from here, without
+// a flag or a subcommand ever being listed a second time, and without `args.rs`
+// carrying generation code.
+impl crate::completions::ClapSurface for super::Args {
+    fn clap_command() -> clap::Command {
+        <Cli as clap::CommandFactory>::command()
+    }
 }

@@ -207,7 +207,7 @@ await goal.block("reason")     # only the user or an outside change can lift thi
 
 ### Planning with a todo list
 
-For a long task, the model can keep an explicit plan in the kernel. The state is held by the harness, not by a cell variable, so it survives compaction and `--resume`:
+For a long task, the model can keep an explicit plan in the kernel. The state is held by the harness, not by a cell variable, so it survives compaction and `-c` in a new process:
 
 ```python
 await todo.add("audit the call sites")
@@ -220,7 +220,7 @@ Items carry an integer `id` and a status (`pending`, `in_progress`, `done`). Ids
 
 ### Task ledger
 
-A todo list says *what* remains; it does not say *why*. For decisions that would be expensive to re-derive, the model can keep a durable ledger in the same host-side store. A compaction summary is lossy by design — the ledger is not: it is spliced into the committed summary **verbatim**, and shown again on `--resume`, instead of being left to the summarizer's paraphrase.
+A todo list says *what* remains; it does not say *why*. For decisions that would be expensive to re-derive, the model can keep a durable ledger in the same host-side store. A compaction summary is lossy by design — the ledger is not: it is spliced into the committed summary **verbatim**, and shown again on `-c`, instead of being left to the summarizer's paraphrase.
 
 ```python
 await ledger.decide("Use the v2 API — v1 fails above 8k tokens")
@@ -229,7 +229,7 @@ await ledger.exact("normalize_sku raises ValueError on an empty string")
 await ledger.list()
 ```
 
-Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled_out`, `exact_string`, `open_question`, `artifact`) and verbatim `text`. Ids are never reused; at most 24 entries of 300 characters each. The ledger is written from the kernel like `todo`, survives compaction, `--resume` and a rewind to the current branch, and an explicit `/compact <instructions>` still takes precedence over its compaction guidance.
+Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled_out`, `exact_string`, `open_question`, `artifact`) and verbatim `text`. Ids are never reused; at most 24 entries of 300 characters each. The ledger is written from the kernel like `todo`, survives compaction, `-c` and a rewind to the current branch, and an explicit `/compact <instructions>` still takes precedence over its compaction guidance.
 
 ## Wake-ups
 
@@ -367,8 +367,9 @@ Every rule in a system prompt is a decision made for the model, and it sits in t
 unharnessed                       # a new conversation in this folder
 unharnessed "Port the tests"      # ... that starts on a message
 unharnessed -c                    # the last conversation, its kernel restored
-unharnessed --resume              # pick one among the saved conversations
 ```
+
+Any other saved conversation is inside the panel: `/resume` lists them, with their kernel.
 
 ### CLI
 
@@ -379,9 +380,22 @@ unharnessed -c -p "..."                           # continue the last session
 unharnessed -p --goal "Port the test suite to pytest" --goal-token-budget 2000000
 unharnessed model list                            # every model you have credentials for
 unharnessed --model <id> --thinking high -p "..."
+unharnessed completions bash                      # completion script on stdout
+unharnessed man                                   # the manual page (roff) on stdout
 ```
 
 `--mode json` streams every event: message deltas, tool calls, `compaction_start`/`compaction_end`, `goal_update`. Built for benchmarks and scripts.
+
+`completions` takes `bash`, `zsh`, `fish`, `elvish` or `powershell`; an unknown or missing shell is an error naming them. Both documents are generated from the same clap declaration the flags come from, so they never drift: a new flag (or subcommand) is in the script and the man page without a list to keep in sync.
+
+```bash
+unharnessed completions bash > "$(brew --prefix)/etc/bash_completion.d/unharnessed"
+unharnessed completions zsh  > "${fpath[1]}/_unharnessed"
+unharnessed man | man -l -                        # read it without installing it
+unharnessed man > /usr/local/share/man/man1/unharnessed.1
+```
+
+They are verbs only as the first word: `unharnessed -p "my completions are broken"` still talks to the agent. The generated files are meant to be written next to the shell, never committed.
 
 ### ACP
 
@@ -464,9 +478,9 @@ Credentials live in `~/.unharnessed/models.json` (per provider) or in the provid
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
 - `benchmarks/run.py benchmarks/suite.json`: benchmark a real binary against the fixed suite (`--binary target/release/unharnessed`, `--suite benchmarks/suite.json`, `--repeats`, `--jobs`, `--offline`); writes per-version `runs.jsonl`/`summary.json`/`meta.json` under `benchmarks/results/`, standard library only, nothing installed or uploaded.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
-- `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
-- `scripts/unharnessed-ledger-e2e.py <dir>`: the ledger skill on the real binary — durable notes, validation errors and the entry cap, verbatim splicing into the compaction summary, then survival across `/compact` and `--resume` in a new process.
-- `scripts/unharnessed-ledger-real-e2e.py <dir>`: the same path against the **real configured model** (global `~/.unharnessed` model/provider, no faux provider): the model writes the notes, the real summarizer receives the ledger as guidance and the notes come back verbatim, then `--resume` in a new process. The global model config is copied into an isolated agent dir with a narrow `keepRecentTokens` so a short session can be summarised.
+- `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `-c` in a new process.
+- `scripts/unharnessed-ledger-e2e.py <dir>`: the ledger skill on the real binary — durable notes, validation errors and the entry cap, verbatim splicing into the compaction summary, then survival across `/compact` and `-c` in a new process.
+- `scripts/unharnessed-ledger-real-e2e.py <dir>`: the same path against the **real configured model** (global `~/.unharnessed` model/provider, no faux provider): the model writes the notes, the real summarizer receives the ledger as guidance and the notes come back verbatim, then `-c` in a new process. The global model config is copied into an isolated agent dir with a narrow `keepRecentTokens` so a short session can be summarised.
 - `scripts/unharnessed-terminal-path-e2e.py <dir>`: a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.

@@ -12,7 +12,8 @@ use crate::args::declared_flags;
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
 /// The set of long/short spellings for every flag that consumes a value token,
-/// derived from the clap `Cli` surface (including `--resume`/`-r`).
+/// derived from the clap `Cli` surface (hidden flags included: the internal
+/// `--unharnessed-resume` selector consumes one too).
 fn value_flag_spellings() -> &'static HashSet<String> {
     static SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
     SET.get_or_init(|| {
@@ -25,10 +26,6 @@ fn value_flag_spellings() -> &'static HashSet<String> {
                 }
             }
         }
-        // `--resume`/`-r` optionally consume a value; treat them as value
-        // flags here so the scanner skips a following selector.
-        set.insert("--resume".to_string());
-        set.insert("-r".to_string());
         set
     })
 }
@@ -51,53 +48,6 @@ fn boolean_flag_spellings() -> &'static HashSet<String> {
     })
 }
 
-/// A parsed short-flag cluster (`-pc`, `-pr<selector>`, `-cr`): the boolean
-/// shorts seen before any value short, plus the `-r` remainder when present
-/// (`Some(None)` = a trailing bare `-r` that may consume the next token,
-/// `Some(Some(value))` = an attached `-r<value>`/`-r=<value>`).
-struct ShortCluster {
-    bool_shorts: Vec<char>,
-    /// Three states, all load-bearing (absent / bare / attached value), so the
-    /// nested `Option` is the model rather than an accident.
-    #[allow(clippy::option_option)]
-    resume: Option<Option<String>>,
-}
-
-/// Parse a short cluster the way clap does: boolean shorts may combine, and
-/// the only value-taking short (`-r`) consumes the attached remainder (or,
-/// at the end of the cluster, a following selector under the `--resume`
-/// rule). Returns `None` for non-clusters and clusters with an unknown
-/// short (clap owns that error; the scanner keeps its old fallback).
-fn parse_short_cluster(arg: &str) -> Option<ShortCluster> {
-    let rest = arg.strip_prefix('-')?;
-    if rest.is_empty() || rest.starts_with('-') {
-        return None;
-    }
-    let boolean_flags = boolean_flag_spellings();
-    let mut cluster = ShortCluster {
-        bool_shorts: Vec::new(),
-        resume: None,
-    };
-    for (index, short) in rest.char_indices() {
-        if boolean_flags.contains(&format!("-{short}")) {
-            cluster.bool_shorts.push(short);
-        } else if short == 'r' {
-            let remainder = &rest[index + short.len_utf8()..];
-            cluster.resume = Some(match remainder.strip_prefix('=') {
-                Some(value) => Some(value.to_string()),
-                None if remainder.is_empty() => None,
-                None => Some(remainder.to_string()),
-            });
-            break;
-        } else {
-            return None;
-        }
-    }
-    Some(cluster)
-}
-
-/// True when `arg` is a short cluster carrying `short` as a boolean short
-/// (a short after `-r` is part of its value, not a flag).
 /// True when parseArgs consumes the token after `args[index]` as part of the
 /// flag at `args[index]`, mirroring `consumesFollowingToken`.
 fn consumes_following_token(args: &[String], index: usize) -> bool {
@@ -108,20 +58,6 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
         return false;
     }
     let arg = args[index].as_str();
-    // `--resume`/`-r` has its own rule: a selector never starts with `-` or `@`.
-    if arg == "--resume" || arg == "-r" {
-        return !next.starts_with('-') && !next.starts_with('@');
-    }
-    // Short clusters (`-pc`, `-pr<selector>`): only a trailing bare `-r`
-    // consumes the following token (under the `--resume` rule above);
-    // boolean shorts and an attached `-r` remainder consume nothing.
-    if arg.len() > 2 {
-        if let Some(cluster) = parse_short_cluster(arg) {
-            return cluster.resume == Some(None)
-                && !next.starts_with('-')
-                && !next.starts_with('@');
-        }
-    }
     let value_flags = value_flag_spellings();
     if value_flags.contains(arg) {
         if PROMPT_VALUE_FLAGS.contains(&arg) {
@@ -180,8 +116,8 @@ mod tests {
     fn extracts_help_path_skipping_flag_values() {
         let path = extract_help_command_path(&args(&["--no-session", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
-        // `help --resume status` asks about nothing: status is the resume selector.
-        let path = extract_help_command_path(&args(&["help", "--resume", "status"]), 1);
+        // `help --model status` asks about nothing: status is the value.
+        let path = extract_help_command_path(&args(&["help", "--model", "status"]), 1);
         assert_eq!(path, Some(Vec::<String>::new()));
         let path = extract_help_command_path(&args(&["help", "--no-session", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
@@ -197,12 +133,12 @@ mod tests {
     fn derived_flag_spellings_cover_the_declared_surface() {
         let value = value_flag_spellings();
         let boolean = boolean_flag_spellings();
-        // Value flags (long + the multi-char shorts normalized away, plus the
-        // optional-value `--resume`/`-r`).
+        // Value flags (long + the multi-char shorts normalized away), the
+        // hidden internal selector included.
         for long in ["--model", "--provider", "--mode", "--system-prompt"] {
             assert!(value.contains(long), "{long} should be a value flag");
         }
-        assert!(value.contains("--resume") && value.contains("-r"));
+        assert!(value.contains("--unharnessed-resume"));
         // Boolean flags.
         for long in ["--no-session", "--continue", "--print"] {
             assert!(boolean.contains(long), "{long} should be a boolean flag");

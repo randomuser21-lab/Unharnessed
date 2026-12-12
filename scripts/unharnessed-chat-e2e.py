@@ -7,7 +7,7 @@ turn, the slash commands the session advertises (session commands, prompt
 templates, `/skill:<name>` and `enableSkillCommands`), what `/goal` and
 `/compact` answer, the image settings (`images.blockImages`,
 `images.autoResize`) on the images a prompt carries, the saved
-conversations (`session/list`, `session/load` after `--resume`, and
+conversations (`session/list`, `session/load` after `-c`, and
 `_unharnessed/sessions/delete`), what the conversation has used
 (`_meta.unharnessed.usage`: the context, the compaction's threshold, the
 cost, a compaction at work), an OpenRouter reasoning that streams as
@@ -512,7 +512,7 @@ def scenario_history():
     other.prompt("a question from elsewhere")
     check("history: a conversation in another folder", other.close() == 0)
 
-    second = Agent("history-load", ["4, then."], home="history", args=("--resume", path), load=session_id)
+    second = Agent("history-load", ["4, then."], home="history", args=("-c",), load=session_id)
     capabilities = second.initialized["result"]["agentCapabilities"]
     check("load: the agent says it loads and lists sessions",
           capabilities["loadSession"] is True and capabilities["sessionCapabilities"] == {"close": {}, "list": {}},
@@ -619,10 +619,9 @@ def scenario_output_limit():
           len(starts) == 1 and seen == ["agent_thought_chunk", "cut", "agent_message_chunk"], (starts, seen))
     sessions = first.request("session/list", {})["result"]["sessions"]
     session_id = sessions[0]["sessionId"] if sessions else None
-    path = unharnessed(sessions[0]).get("path", "") if sessions else ""
     check("output limit: the agent exits cleanly", first.close() == 0)
 
-    again = Agent("output-limit-load", [], home="output-limit", args=("--resume", path), load=session_id)
+    again = Agent("output-limit-load", [], home="output-limit", args=("-c",), load=session_id)
     answer_at = again.frames.index(again.loaded)
     replayed = [f["params"]["update"] for f in again.frames[:answer_at] if f.get("method") == "session/update"
                 and unharnessed(f["params"]["update"]).get("promptTurnId")]
@@ -709,10 +708,9 @@ def scenario_usage():
     final = usages(agent)[-1][1]["usage"]
     sessions = agent.request("session/list", {})["result"]["sessions"]
     saved = sessions[0]["sessionId"] if sessions else None
-    path = unharnessed(sessions[0]).get("path", "") if sessions else ""
     check("usage: the agent exits cleanly", agent.close() == 0)
 
-    again = Agent("usage-load", [], home="usage", args=("--resume", path), load=saved)
+    again = Agent("usage-load", [], home="usage", args=("-c",), load=saved)
     again.wait_for(lambda f: "usage" in unharnessed(f.get("params", {}).get("update", {})))
     loaded = usages(again)[0]
     check("usage: a conversation that comes back reports it after its answer, what it cost and its context",

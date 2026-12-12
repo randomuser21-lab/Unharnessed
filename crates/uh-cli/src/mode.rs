@@ -62,7 +62,8 @@ pub struct SessionOptions {
     /// the cwd through the agents view (preselected, never a blind reopen)
     /// and falls back to a fresh session without a candidate.
     pub continue_recent: bool,
-    pub resume_bare: bool,
+    /// The internal `--unharnessed-resume` selector: the saved conversation
+    /// the agent opens (the terminal UI's own agent, or an ACP client).
     pub resume: Option<String>,
     pub fork: Option<String>,
     pub no_session: bool,

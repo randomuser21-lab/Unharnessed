@@ -116,8 +116,6 @@ fn run_interactive(options: &RunOptions) -> i32 {
         saved,
         cwd: options.config.cwd.display().to_string(),
         resumes: session.continue_recent || session.resume.is_some() || session.fork.is_some(),
-        // `--resume` alone: the folder's saved conversations, to choose from.
-        choose: session.resume_bare,
         first: options.initial_message.clone(),
         then: options.messages.clone(),
         images: options

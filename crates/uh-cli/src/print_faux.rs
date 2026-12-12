@@ -201,8 +201,8 @@ pub(crate) async fn build_faux_engine_with(
         })));
     let stream_fn = switchable_stream_fn(std::sync::Arc::clone(&provider_target));
     // The faux path shares the session-manager wiring (persist / --no-session
-    // / --resume / --continue) with the real provider path so binary-level
-    // tests can verify persistence without the network.
+    // / the internal resume selector / --continue) with the real provider
+    // path so binary-level tests can verify persistence without the network.
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {
             cwd: config.cwd.clone(),
