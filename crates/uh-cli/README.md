@@ -41,9 +41,10 @@ The `unharnessed` binary and composition root.
   the launch was in, and is its ACP client. The UI can leave that
   conversation for another (a new one, a saved one), on an agent started
   for it: it gets the same arguments without what chose the launch's
-  (`--continue`, `--resume`, `--fork`; `--no-session` too for a saved
-  one). `--resume` without a session starts on a new conversation, the UI
-  open on the saved ones. The UI opens a server's port in the browser with
+  (`--continue`, `--fork`; `--no-session` too for a saved one). A saved
+  conversation is opened by name through the internal
+  `--unharnessed-resume` selector, which the UI passes and the flag surface
+  does not advertise; the UI opens its own picker. The UI opens a server's port in the browser with
   the command `BROWSER` names (its words, then the address), else as the
   sign-ins do (`uh_core::platform::browser`).
 - **Packaged layout**: the binary plus `package.json`, `unharnessed-runtime/`

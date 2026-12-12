@@ -156,7 +156,7 @@ over an agent process of its own.
   (`unharnessed --mode acp`, with the launch's own options, in a process
   group of its own) and is its ACP client: `initialize`, then
   `session/new`, or `session/load` when the launch was on a saved
-  conversation (`--continue`, `--resume <session>`, `--fork`), which comes
+  conversation (`--continue`, the internal `--unharnessed-resume <session>`, `--fork`), which comes
   back with its kernel's variables. Enter sends the message
   (`session/prompt`); written while the agent works, a message waits its
   turn, shown held back. `Ctrl+Enter` (where the terminal tells it from
@@ -176,7 +176,7 @@ over an agent process of its own.
   launch is sent first, the launch's other messages after it. Leaving
   closes the agent's input: it saves its kernel and exits (the wait is
   told when it lasts), and the terminal says how to come back
-  (`unharnessed --resume <id>`). An agent that dies is told in the
+  (`unharnessed --continue`). An agent that dies is told in the
   conversation, with what it last wrote on its error output; the launch's
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
@@ -230,7 +230,7 @@ over an agent process of its own.
   refuses is put back and told in the conversation.
 - **The saved conversations** (`history.rs`): "History"
   on the wordmark's row, `Ctrl+R`, `/resume` or `/history` opens their
-  screen in the conversation's place, and `--resume` alone starts on it.
+  screen in the conversation's place.
   The folder's conversations (`session/list`), the newest first, each
   with the start of its first message and how long ago it was written to;
   the open one has the check; from eight on a field filters them, and
