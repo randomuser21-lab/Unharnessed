@@ -91,6 +91,10 @@ fn context(
 
 /// `count` addressable user rows, each about 1 000 tokens (chars/4), so the
 /// planner's recent tail (3 rows / 5 000 tokens) leaves a real foldable head.
+///
+/// `m00001` — the branch's first user row — is the session's task statement and
+/// is never recommended (fidelity C7), so the `count` rows are `m00002..` in
+/// effect: a recommendation starts at `m00002`.
 fn big_rows(count: usize) -> (Vec<AgentMessage>, Vec<ContextRow>) {
     let text = "a".repeat(4_000);
     let messages = (0..count)
@@ -130,11 +134,11 @@ fn the_estimate_covers_the_lines_that_carry_no_ref() {
         view.estimate_tokens,
         addressable_only
     );
-    // (3): the ranges name addressable rows only, never the fold line, and
-    // they stop at the planner's recent tail.
+    // (3): the ranges name addressable rows only, never the fold line, never
+    // the task statement, and they stop at the planner's recent tail.
     assert_eq!(view.ranges.len(), 1, "{:?}", view.ranges);
     let (start, end, count, _) = &view.ranges[0];
-    assert_eq!((start.as_str(), end.as_str(), *count), ("m00001", "m00005", 5));
+    assert_eq!((start.as_str(), end.as_str(), *count), ("m00002", "m00005", 4));
 }
 
 #[test]
@@ -151,7 +155,10 @@ fn a_compaction_summary_weighs_on_the_estimate_too() {
         view.estimate_tokens,
         crate::session_engine::compaction::estimate_context_tokens(&messages).tokens
     );
-    assert_eq!(view.ranges[0].2, 5, "the summary is not addressable");
+    assert_eq!(
+        view.ranges[0].2, 4,
+        "the summary is not addressable, and the statement is never offered"
+    );
 }
 
 #[test]

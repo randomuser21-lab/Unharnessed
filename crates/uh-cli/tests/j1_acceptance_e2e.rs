@@ -1500,7 +1500,10 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         answers[2].clone(),
         call("acp_status", &json!({})),
         json!({ "text": "checked" }),
-        call("compress", &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary}") })),
+        // The fold starts at m00005: m00004 is the session's first user
+        // message, the task statement, which the planner never folds
+        // (fidelity C7).
+        call("compress", &json!({ "content": format!("m00005\u{2013}m00006 the opening\n{summary}") })),
         json!({ "text": "folded once" }),
         call("acp_status", &json!({})),
         json!({ "text": "checked again" }),
@@ -1547,8 +1550,12 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         .find(|text| text.contains("context: ~"))
         .unwrap_or_else(|| panic!("an acp_status readout: {results:?}"));
     assert!(
-        status.contains("foldable: m00004\u{2013}m0000"),
-        "the status offers the opening rows: {status}"
+        status.contains("foldable: m00005\u{2013}m0000"),
+        "the status offers the rows below the task statement: {status}"
+    );
+    assert!(
+        !status.contains("foldable: m00004\u{2013}"),
+        "the status never offers the task statement: {status}"
     );
     // The fixture's arithmetic, checked on the run that carries it: this is
     // what fails loudly when the scenario drifts, instead of a shifted turn
@@ -1632,7 +1639,7 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         .unwrap_or_else(|| panic!("a post-fold acp_status readout: {results:?}"));
     let (_estimate, _window, masked_entries, masked_tokens, summary_tokens) =
         status_numbers(status);
-    assert_eq!(masked_entries, 3, "the fold masks three rows: {status}");
+    assert_eq!(masked_entries, 2, "the fold masks two rows: {status}");
     let meta = context_meta_at_tool_call(&updates);
     let saved = meta["savedTokens"].as_u64().expect("a saving");
     assert_eq!(
@@ -1676,9 +1683,12 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         (masked_entries, masked_tokens, summary_tokens),
         "the coverage is not served after the rewind: {masked_status}"
     );
+    // The bound is relative, not a fixture constant: masking the block's rows
+    // must leave the served estimate BELOW the pre-fold readout `estimate`, and
+    // the masked rows still weigh what the status said they weigh.
     assert!(
-        after_estimate < 20_000,
-        "the folded rendering is still the served one: {masked_status}"
+        after_estimate < estimate,
+        "the folded rendering is still the served one (pre-fold {estimate}): {masked_status}"
     );
     let meta = context_meta_at_tool_call(&updates);
     assert_eq!(
@@ -1741,8 +1751,8 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         "the transition of an abandoned branch masks nothing here: {status}"
     );
     assert!(
-        intermediate_estimate < 20_000,
-        "the folded rendering is served at this position too: {status}"
+        intermediate_estimate < estimate,
+        "the folded rendering is served at this position too (pre-fold {estimate}): {status}"
     );
     let expansion = results
         .iter()
@@ -1779,8 +1789,8 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         "the covered rows are served again: {status}"
     );
     assert!(
-        status.contains("foldable: m00004\u{2013}m00006"),
-        "the coverage is offered again: {status}"
+        status.contains("foldable: m00005\u{2013}m00006"),
+        "the coverage is offered again, below the task statement: {status}"
     );
     // The block is journaled but folds nothing on this branch: the status must
     // not count it active (it used to say "1 active block(s) mask 0 entries").

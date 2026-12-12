@@ -606,6 +606,11 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     // eager band, under the effective threshold), and the opening rows sit
     // well outside the plan's protected tail (3 messages + 5 000 tokens).
     //
+    // The fold starts at m00005, not at the opening row m00004: the session's
+    // first user message is its task statement and the planner never folds it
+    // (fidelity C7), so m00004 stays served and the block covers the answer and
+    // the second task.
+    //
     // F1 raised this window from 41 000 (a declared fixture change): under
     // the old CRITICAL-band-only gate the base arm never fired here, but F1
     // gates it on the EFFECTIVE threshold at any band, and on the old window
@@ -638,7 +643,7 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
             { "text": blob("ANSWER THREE", "answer-row-3", 8_000) },
             call("acp_status", &json!({})),
             { "text": "checked" },
-            call("compress", &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary_one}") })),
+            call("compress", &json!({ "content": format!("m00005\u{2013}m00006 the opening\n{summary_one}") })),
             { "text": "folded once" },
             { "text": blob("ANSWER FOUR", "answer-row-4", 8_000) },
             call("compress", &json!({ "content": format!("m00007\u{2013}m00007 the answer\n{summary_two}") })),
@@ -667,8 +672,12 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
         .find(|text| text.contains("foldable: "))
         .unwrap_or_else(|| panic!("a foldable range: {results:?}"));
     assert!(
-        status.contains("foldable: m00004\u{2013}m0000"),
-        "the status offers the opening rows: {status}"
+        status.contains("foldable: m00005\u{2013}m00006"),
+        "the status offers the rows below the task statement: {status}"
+    );
+    assert!(
+        !status.contains("foldable: m00004\u{2013}"),
+        "the status never offers the task statement: {status}"
     );
 
     // (d) Turn five: the fold, inside the window the nudge opened.
@@ -679,13 +688,13 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
         .find(|text| text.contains("Compressed"))
         .unwrap_or_else(|| panic!("a fold receipt: {results:?}"));
     assert!(receipt.contains("into b1"), "{receipt}");
-    assert!(receipt.contains("m00004\u{2013}m00006"), "{receipt}");
+    assert!(receipt.contains("m00005\u{2013}m00006"), "{receipt}");
     let folds = metas(&updates, "context_fold");
     assert_eq!(folds.len(), 1, "one block, one event: {updates:?}");
     assert_eq!(folds[0]["blockId"], "b1", "{}", folds[0]);
     assert_eq!(
         folds[0]["refs"],
-        json!(["m00004", "m00005", "m00006"]),
+        json!(["m00005", "m00006"]),
         "the covered refs, in branch order: {}",
         folds[0]
     );
