@@ -359,7 +359,7 @@ fn header(canvas: &mut Canvas, ui: &Ui, links: bool) -> Vec<Area> {
     let mut mark = glyphs("U", Ink::accent().bold(), 0);
     mark.extend(glyphs("nharnessed", Ink::text().bold(), 0));
     canvas.put(MARGIN, 0, canvas.width, &mark, 1.0);
-    if !(links && ui.live) {
+    if !links {
         return Vec::new();
     }
     let mut areas = Vec::new();
@@ -1386,10 +1386,7 @@ mod tests {
     #[test]
     fn the_kernel_panel_does_not_show_the_plan_without_anything_toggled() {
         let (root, chat) = saved_with_plan("panel");
-        let ui = Ui {
-            live: true,
-            ..Ui::default()
-        };
+        let ui = Ui::default();
         let mut canvas = Canvas::new(140, 40);
         let mut kept = Kept::default();
         draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
@@ -1404,7 +1401,6 @@ mod tests {
     fn the_toggled_plan_panel_shows_the_plan_on_a_narrower_screen() {
         let (root, chat) = saved_with_plan("floating");
         let ui = Ui {
-            live: true,
             todo: true,
             ..Ui::default()
         };

@@ -444,7 +444,6 @@ pub fn run(start: Start) -> i32 {
     let reader = reader(tell.clone(), Arc::clone(&left));
     let mut ui = Ui {
         commands: Arc::new(slash::with_own(&[])),
-        live: true,
         // `--resume` alone: the saved conversations, to choose from.
         history: start.choose.then(History::default),
         ..Ui::default()

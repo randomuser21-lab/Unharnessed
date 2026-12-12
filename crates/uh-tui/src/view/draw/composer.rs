@@ -471,8 +471,8 @@ fn chain(parts: &[(usize, bool)]) -> usize {
 fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spot)>) {
     let space = |cells: usize| glyphs(&" ".repeat(cells), Ink::faint(), 0);
     let over = |spot: Spot| ui.over == Some(spot);
-    let models = ui.live && !chat.models.is_empty();
-    let efforts = ui.live && chat.efforts.len() > 1;
+    let models = !chat.models.is_empty();
+    let efforts = chat.efforts.len() > 1;
     let model = {
         let open = matches!(ui.pick, Some(Pick::Models(_)));
         let name = chat.model.as_deref().unwrap_or_default();
