@@ -77,8 +77,8 @@ use super::content::{self, Request};
 use super::plan::{self, Outcome, OwnedEntry, ServedEntry};
 use super::range::{self, NOTHING_TO_DO};
 use crate::context::{BlockJournal, CompressionBlock};
-use crate::session_engine::compaction_arms::WindowCredit;
 use crate::session::manager::{format_iso_now, SessionManager};
+use crate::session_engine::compaction_arms::WindowCredit;
 
 /// What one `compress` call did to the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +138,8 @@ impl Receipt {
 /// The refusal a call outside the nudge window gets: it says what makes a fold
 /// legitimate and where the foldable ranges are, and never how full the context
 /// is (the band is a threshold, not a percentage of the context).
-pub const NO_WINDOW_REFUSAL: &str = "compress is only legitimate inside the window a context nudge \
+pub const NO_WINDOW_REFUSAL: &str =
+    "compress is only legitimate inside the window a context nudge \
 opens. Keep working on the task; the engine nudges you when folding is worth it, and \
 `acp_status` lists the ranges available then. Nothing was folded.";
 
@@ -388,10 +389,10 @@ fn fold_receipt(block_id: &str, plan: &plan::FoldPlan, stored_tokens: u32) -> St
 mod tests {
     use super::plan::FAILED_PREFIXES;
     use super::{execute, Receipt, NO_WINDOW_REFUSAL};
-    use crate::session_engine::compaction_arms::window::WINDOW_TURNS;
-    use crate::session_engine::compaction_arms::WindowCredit;
     use crate::context::{BlockJournal, CompressionBlock};
     use crate::session::manager::SessionManager;
+    use crate::session_engine::compaction_arms::window::WINDOW_TURNS;
+    use crate::session_engine::compaction_arms::WindowCredit;
     use uh_types::session::AgentMessage;
 
     fn new_session() -> SessionManager {
@@ -560,7 +561,11 @@ mod tests {
         assert!(fold(&mut session, "call-1", &ranges, "first summary of the two").applied);
         let again = fold(&mut session, "call-2", &ranges, "first summary of the two");
         assert!(!again.applied);
-        assert!(again.text.starts_with("[Compression no-op:"), "{}", again.text);
+        assert!(
+            again.text.starts_with("[Compression no-op:"),
+            "{}",
+            again.text
+        );
         assert!(
             again.text.contains("do not resend these ranges"),
             "{}",
@@ -672,7 +677,11 @@ mod tests {
             "{}",
             receipt.text
         );
-        assert!(receipt.text.contains("<context-fold b1 "), "{}", receipt.text);
+        assert!(
+            receipt.text.contains("<context-fold b1 "),
+            "{}",
+            receipt.text
+        );
         assert!(receipt.text.contains("2100 tokens → "), "{}", receipt.text);
         assert!(receipt.text.contains("b1"), "{}", receipt.text);
     }
@@ -688,8 +697,21 @@ mod tests {
             refused.text
         );
         let ranges = format!("{}–{}", refs[0], refs[1]);
-        assert!(fold(&mut session, "call-2", &ranges, "the first two messages here").applied);
-        let no_op = fold(&mut session, "call-3", &ranges, "the first two messages here");
+        assert!(
+            fold(
+                &mut session,
+                "call-2",
+                &ranges,
+                "the first two messages here"
+            )
+            .applied
+        );
+        let no_op = fold(
+            &mut session,
+            "call-3",
+            &ranges,
+            "the first two messages here",
+        );
         assert!(no_op.text.starts_with(FAILED_PREFIXES[2]), "{}", no_op.text);
     }
 
@@ -697,13 +719,15 @@ mod tests {
     #[test]
     fn e11_hidden_ref_is_refused_by_block_name() {
         let (mut session, refs) = foldable();
-        assert!(fold(
-            &mut session,
-            "call-1",
-            &format!("{}–{}", refs[0], refs[1]),
-            "the first two messages here"
-        )
-        .applied);
+        assert!(
+            fold(
+                &mut session,
+                "call-1",
+                &format!("{}–{}", refs[0], refs[1]),
+                "the first two messages here"
+            )
+            .applied
+        );
         // One covered ref inside a range whose fresh part is big enough to
         // pass the coverage floor, so the STRADDLE gate is what refuses it.
         let receipt = fold(
@@ -714,11 +738,7 @@ mod tests {
         );
         assert!(!receipt.applied, "{}", receipt.text);
         assert!(receipt.text.contains("b1"), "{}", receipt.text);
-        assert!(
-            receipt.text.contains("already covered"),
-            "{}",
-            receipt.text
-        );
+        assert!(receipt.text.contains("already covered"), "{}", receipt.text);
         assert_eq!(block_rows(&session), 1);
     }
 
@@ -727,10 +747,27 @@ mod tests {
     fn e12_fully_covered_range_is_a_no_op() {
         let (mut session, refs) = foldable();
         let ranges = format!("{}–{}", refs[0], refs[1]);
-        assert!(fold(&mut session, "call-1", &ranges, "the first two messages here").applied);
-        let again = fold(&mut session, "call-2", &ranges, "the first two messages here");
+        assert!(
+            fold(
+                &mut session,
+                "call-1",
+                &ranges,
+                "the first two messages here"
+            )
+            .applied
+        );
+        let again = fold(
+            &mut session,
+            "call-2",
+            &ranges,
+            "the first two messages here",
+        );
         assert!(!again.applied);
-        assert!(again.text.starts_with("[Compression no-op:"), "{}", again.text);
+        assert!(
+            again.text.starts_with("[Compression no-op:"),
+            "{}",
+            again.text
+        );
     }
 
     // 13: a FAILED compress exchange is foldable, a succeeded one is not.
@@ -745,8 +782,12 @@ mod tests {
         .enumerate()
         {
             let call = format!("c{index}");
-            session.append_message(assistant_call(&call)).expect("assistant");
-            session.append_message(tool_result(&call, text)).expect("result");
+            session
+                .append_message(assistant_call(&call))
+                .expect("assistant");
+            session
+                .append_message(tool_result(&call, text))
+                .expect("result");
         }
         let entries = super::branch(&session.active_context());
         let failed = entries
@@ -954,10 +995,12 @@ mod tests {
             "several messages including one handled image",
         );
         assert!(receipt.applied, "{}", receipt.text);
-        let event = receipt.fold.clone().expect("a landed fold publishes its event");
+        let event = receipt
+            .fold
+            .clone()
+            .expect("a landed fold publishes its event");
         let stored = blocks(&session).remove(0).summary;
-        let stored_tokens =
-            u64::from(crate::tools::compress::content::tokens(&stored));
+        let stored_tokens = u64::from(crate::tools::compress::content::tokens(&stored));
         assert!(
             stored_tokens > event.tokens_before / 100,
             "the fixture must produce a summary of a plausible size"
@@ -1039,13 +1082,7 @@ mod tests {
         let mut session = new_session();
         let refs = seed(&mut session, 14, 700);
         let window = open_window();
-        let first = fold_session(
-            &mut session,
-            "call-1",
-            &refs[0],
-            &refs[2],
-            &window,
-        );
+        let first = fold_session(&mut session, "call-1", &refs[0], &refs[2], &window);
         assert!(first.applied, "{}", first.text);
 
         let branch = super::branch(&session.active_context());
@@ -1057,7 +1094,13 @@ mod tests {
                 run.start_ref != refs[0] && run.end_ref != refs[0],
                 "the predicate recommended a covered row: {run:?}"
             );
-            let receipt = fold_session(&mut session, "call-next", &run.start_ref, &run.end_ref, &window);
+            let receipt = fold_session(
+                &mut session,
+                "call-next",
+                &run.start_ref,
+                &run.end_ref,
+                &window,
+            );
             assert!(
                 receipt.applied,
                 "the readout recommends {}–{} but compress refused it: {}",
@@ -1087,11 +1130,7 @@ mod tests {
             &"summary ".repeat(760),
         );
         assert!(!receipt.applied, "{}", receipt.text);
-        assert!(
-            receipt.text.contains("no net shrink"),
-            "{}",
-            receipt.text
-        );
+        assert!(receipt.text.contains("no net shrink"), "{}", receipt.text);
         assert_eq!(
             receipt.text.matches("Compression refused").count(),
             1,

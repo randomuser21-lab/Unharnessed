@@ -307,7 +307,11 @@ impl McpCommand {
             Self::Add(args) => ("add", args.name.as_str()),
             Self::List => ("list", "-"),
             Self::Get { name } | Self::Remove { name } => (
-                if matches!(self, Self::Get { .. }) { "get" } else { "remove" },
+                if matches!(self, Self::Get { .. }) {
+                    "get"
+                } else {
+                    "remove"
+                },
                 name.as_str(),
             ),
         }

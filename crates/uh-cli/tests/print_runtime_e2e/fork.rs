@@ -143,13 +143,7 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     // The flag conflicts still refuse (TS validateForkFlags).
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &[
-            "--fork",
-            "empty-session",
-            "--continue",
-            "-p",
-            "hi",
-        ],
+        &["--fork", "empty-session", "--continue", "-p", "hi"],
         &script,
     );
     assert_eq!(code, 1);

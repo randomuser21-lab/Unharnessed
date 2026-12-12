@@ -51,7 +51,12 @@ fn listed_models(stdout: &str) -> Vec<String> {
         .lines()
         .skip(1)
         .filter(|line| !line.trim().is_empty())
-        .map(|line| line.split_whitespace().nth(1).unwrap_or_default().to_string())
+        .map(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect()
 }
 

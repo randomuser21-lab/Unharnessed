@@ -278,7 +278,9 @@ pub fn decide_boundary(
         }
         // A fresh crossing (no band yet, or one below this one).
         _ => {
-            let growth = input.estimate_tokens.saturating_sub(state.last_nudge_tokens);
+            let growth = input
+                .estimate_tokens
+                .saturating_sub(state.last_nudge_tokens);
             let fire = band != NudgeBand::EarlyGrowth || growth >= growth_floor(input.window);
             if fire {
                 outcome.nudge = Some(band);
@@ -552,16 +554,14 @@ mod tests {
         let (state, first) =
             decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         assert_eq!(first.nudge, Some(NudgeBand::EarlyGrowth));
-        let (_, second) =
-            decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        let (_, second) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
         assert_eq!(second.nudge, None);
         assert_eq!(second.band, Some(NudgeBand::EarlyGrowth));
     }
 
     #[test]
     fn eager_band_fires_on_crossing_regardless_of_growth() {
-        let (state, _) =
-            decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         let (_, second) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         // No fold, 1 token of growth: the crossing itself is the trigger.
         assert_eq!(second.nudge, Some(NudgeBand::Eager));
@@ -621,7 +621,10 @@ mod tests {
         let (state, eager) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         assert_eq!(eager.nudge, Some(NudgeBand::Eager));
         let (_, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
-        assert!(!settled.force, "the unhonored forced turn blocks a second one");
+        assert!(
+            !settled.force,
+            "the unhonored forced turn blocks a second one"
+        );
     }
 
     #[test]

@@ -75,7 +75,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -122,9 +125,7 @@ fn echoed_context(events: &[serde_json::Value]) -> String {
 fn tool_results(events: &[serde_json::Value]) -> Vec<String> {
     events
         .iter()
-        .filter(|event| {
-            event["type"] == "message_end" && event["message"]["role"] == "toolResult"
-        })
+        .filter(|event| event["type"] == "message_end" && event["message"]["role"] == "toolResult")
         .filter_map(|event| event["message"]["content"][0]["text"].as_str())
         .map(str::to_string)
         .collect()
@@ -202,7 +203,10 @@ fn compress_folds_in_place_and_survives_restarts() {
         receipt.starts_with("Compressed 3 message(s) into b1"),
         "{receipt}"
     );
-    assert!(receipt.contains("<context-fold b1 m00004\u{2013}m00006>"), "{receipt}");
+    assert!(
+        receipt.contains("<context-fold b1 m00004\u{2013}m00006>"),
+        "{receipt}"
+    );
     // (d) The same turn's second call on the SAME refs is the documented
     // success no-op: it annonces no fold and journals no second block.
     let no_op = receipts
@@ -258,7 +262,10 @@ fn compress_folds_in_place_and_survives_restarts() {
         "the summary is served:\n{echoed_c}"
     );
     for covered in ["folded-row-1", "folded-row-2", "folded-row-3"] {
-        assert!(!echoed_c.contains(covered), "{covered} is masked:\n{echoed_c}");
+        assert!(
+            !echoed_c.contains(covered),
+            "{covered} is masked:\n{echoed_c}"
+        );
     }
     // The rows after the block are still visible, with their own refs.
     assert!(echoed_c.contains("visible-answer"), "{echoed_c}");

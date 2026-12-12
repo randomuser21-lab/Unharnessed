@@ -66,7 +66,10 @@ fn folded(block_id: &str, reference: Option<&str>, position: usize) -> FoldedRow
         reference: reference.map(str::to_string),
         entry_id: format!("e{position}"),
         block_id: block_id.to_string(),
-        message: user(&format!("covered row {position}"), u64::try_from(position).unwrap()),
+        message: user(
+            &format!("covered row {position}"),
+            u64::try_from(position).unwrap(),
+        ),
         position,
     }
 }
@@ -118,7 +121,10 @@ fn the_estimate_covers_the_lines_that_carry_no_ref() {
     // (3): the ranges name the two addressable rows only, never the fold line.
     assert_eq!(view.ranges.len(), 1);
     let (start, end, count, _) = &view.ranges[0];
-    assert_eq!((start.as_str(), end.as_str(), *count), ("m00001", "m00002", 2));
+    assert_eq!(
+        (start.as_str(), end.as_str(), *count),
+        ("m00001", "m00002", 2)
+    );
 }
 
 #[test]
@@ -144,7 +150,11 @@ fn five_active_blocks_are_named_with_their_ref_ranges() {
     let mut position = 0;
     for block in 1..=5 {
         for _ in 0..2 {
-            rows.push(folded(&format!("b{block}"), Some(&format!("m{position:05}")), position));
+            rows.push(folded(
+                &format!("b{block}"),
+                Some(&format!("m{position:05}")),
+                position,
+            ));
             position += 1;
         }
     }
@@ -161,7 +171,10 @@ fn five_active_blocks_are_named_with_their_ref_ranges() {
     // (6): nothing folded prints nothing at all, and a block whose coverage
     // has no ref contributes no range.
     assert_eq!(active_block_map_from(&[]), "");
-    assert_eq!(active_block_map_from(&[folded("b1", None, 0)]), "Active blocks (1): b1");
+    assert_eq!(
+        active_block_map_from(&[folded("b1", None, 0)]),
+        "Active blocks (1): b1"
+    );
 }
 
 #[test]

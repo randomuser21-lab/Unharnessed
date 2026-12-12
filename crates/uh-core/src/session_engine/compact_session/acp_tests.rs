@@ -24,8 +24,8 @@ mod tests {
     //! 18. a foldable run straddles an active block;
     //! 19. a block a rewind left behind is counted active, so the status and
     //!     `_meta` announce a fold that masks nothing.
-    use crate::session_engine::compact_session::acp::*;
     use crate::session::manager::SessionManager;
+    use crate::session_engine::compact_session::acp::*;
     use std::sync::Arc;
     use uh_types::session::AgentMessage;
 
@@ -206,17 +206,15 @@ mod tests {
     async fn t03_an_unknown_block_aborts_before_any_write() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let error = acp_decompress(
-            &rt,
-            &["b1".to_string(), "b99".to_string()],
-            &[],
-            None,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let error = acp_decompress(&rt, &["b1".to_string(), "b99".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("no block b99"), "{error}");
-        assert!(error.contains("known: b1"), "the error names what exists: {error}");
+        assert!(
+            error.contains("known: b1"),
+            "the error names what exists: {error}"
+        );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "nothing was written");
     }
@@ -279,7 +277,10 @@ mod tests {
         assert!(out.contains("marker-1"), "the ref's own row:\n{out}");
         assert!(!out.contains("marker-0"), "not its neighbour:\n{out}");
         assert!(!out.contains("marker-3"), "{out}");
-        assert!(out.contains("folded into b1"), "it says what hides it: {out}");
+        assert!(
+            out.contains("folded into b1"),
+            "it says what hides it: {out}"
+        );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "a ref never unmasks a block");
     }
@@ -309,7 +310,10 @@ mod tests {
         let out = acp_decompress(&rt, &[], &[refs[0].clone()], None)
             .await
             .unwrap();
-        assert!(out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"), "{out}");
+        assert!(
+            out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"),
+            "{out}"
+        );
         assert!(out.contains("head of the log"), "{out}");
     }
 
@@ -338,7 +342,11 @@ mod tests {
         assert!(written.contains("marker-2"), "{written}");
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "toFile does not unmask");
-        assert_eq!(session.active_context().folded.len(), 3, "nothing came back");
+        assert_eq!(
+            session.active_context().folded.len(),
+            3,
+            "nothing came back"
+        );
     }
 
     // 12 + 13: search reads folded originals (not just summaries) and names
@@ -446,7 +454,10 @@ mod tests {
             "{status}"
         );
         for protected in &refs[9..] {
-            assert!(!status.contains(protected), "the protected tail is offered: {status}");
+            assert!(
+                !status.contains(protected),
+                "the protected tail is offered: {status}"
+            );
         }
         // Fold the middle rows: a fold line now sits where refs[1]–refs[2] were,
         // so the head and the body are offered on their own, by ref, never by
@@ -461,7 +472,10 @@ mod tests {
             status.contains(&format!("foldable: {}–{}", refs[3], refs[8])),
             "{status}"
         );
-        assert!(!status.contains("foldable: m00001–m00009"), "no positional label: {status}");
+        assert!(
+            !status.contains("foldable: m00001–m00009"),
+            "no positional label: {status}"
+        );
     }
 
     // 18 (R6): a run never straddles an active block: the visible rows before
@@ -498,7 +512,10 @@ mod tests {
     async fn an_empty_selector_is_an_error() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let error = acp_decompress(&rt, &[], &[], None).await.unwrap_err().to_string();
+        let error = acp_decompress(&rt, &[], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("blockIds"), "{error}");
         assert!(error.contains("refs"), "{error}");
     }
@@ -608,9 +625,19 @@ mod tests {
         // lowercased copy is 100 bytes LONGER than the original and the old
         // offset slicing started AFTER the match (RADIUS 80) and never
         // contained it.
-        let content = format!("{}{} needle lives here", "x".repeat(10), "\u{130}".repeat(100));
+        let content = format!(
+            "{}{} needle lives here",
+            "x".repeat(10),
+            "\u{130}".repeat(100)
+        );
         let snippet = snippet_around(&content, "needle").expect("a match");
-        assert!(snippet.contains("needle"), "the window missed the match: {snippet}");
-        assert!(snippet.is_char_boundary(0), "a char boundary was split: {snippet}");
+        assert!(
+            snippet.contains("needle"),
+            "the window missed the match: {snippet}"
+        );
+        assert!(
+            snippet.is_char_boundary(0),
+            "a char boundary was split: {snippet}"
+        );
     }
 }

@@ -57,7 +57,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -213,9 +216,7 @@ fn context_names_the_block_and_decompress_unfolds_it_exactly_once() {
         .iter()
         .find(|text| text.contains("<context-fold b1"))
         .unwrap_or_else(|| panic!("/context names the block: {results:?}"));
-    let header = format!(
-        "<context-fold b1 m{first_seq:05}\u{2013}m{first_answer_seq:05}>"
-    );
+    let header = format!("<context-fold b1 m{first_seq:05}\u{2013}m{first_answer_seq:05}>");
     assert!(context.contains(&header), "the block's header:\n{context}");
     assert!(
         context.contains("tokens saved"),

@@ -3,7 +3,6 @@
 //! modes share. The faux-script seam (`UNHARNESSED_FAUX_SCRIPT`) drives the
 //! same assembly without the network (verification harness only).
 
-
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_agent::types::Model as AgentModel;
 use uh_core::session::discovery::{
@@ -45,7 +44,9 @@ pub(crate) fn write_provider_target(
     slot: &ProviderTargetSlot,
     target: Option<uh_core::session_engine::provider_adapter::ProviderTarget>,
 ) {
-    *slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = target;
+    *slot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
 }
 
 /// The assembled headless engine plus the model and request auth it runs
@@ -500,8 +501,8 @@ fn lease_session_file(
                 Ok(None)
             }
             LeaseFailure::Required => {
-                let Some(active) = error
-                    .downcast_ref::<uh_daemon::lease::SessionAlreadyActiveError>()
+                let Some(active) =
+                    error.downcast_ref::<uh_daemon::lease::SessionAlreadyActiveError>()
                 else {
                     // The lease table itself failed (io, permissions).
                     return Err(format!(
@@ -531,9 +532,11 @@ fn lease_fresh_manager(
     uh_core::session::manager::SessionManager,
     Option<uh_daemon::lease::SessionLease>,
 ) {
-    let lease = manager
-        .get_session_file()
-        .and_then(|path| lease_session_file(path, LeaseFailure::BestEffort).ok().flatten());
+    let lease = manager.get_session_file().and_then(|path| {
+        lease_session_file(path, LeaseFailure::BestEffort)
+            .ok()
+            .flatten()
+    });
     (manager, lease)
 }
 

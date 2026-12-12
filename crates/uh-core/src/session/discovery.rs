@@ -44,7 +44,10 @@ pub enum SessionSelectorError {
         matches: Vec<String>,
     },
     /// The selector was path-like and the file it names cannot be a session.
-    NotASession { selector: String, reason: &'static str },
+    NotASession {
+        selector: String,
+        reason: &'static str,
+    },
 }
 
 impl SessionSelectorError {
@@ -220,9 +223,7 @@ pub fn resolve_session_path(
                     reason: "not a regular file",
                 })
             }
-            Ok(metadata)
-                if metadata.len() > 0 && read_session_header(&path).is_none() =>
-            {
+            Ok(metadata) if metadata.len() > 0 && read_session_header(&path).is_none() => {
                 return Err(SessionSelectorError::NotASession {
                     selector: selector.to_string(),
                     reason: "it does not start with a session header",

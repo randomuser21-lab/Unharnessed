@@ -78,7 +78,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -126,9 +129,7 @@ fn echoed_context(events: &[serde_json::Value]) -> String {
                     format!(
                         "{}:{}",
                         event["message"]["role"],
-                        event["message"]["content"]
-                            .as_array()
-                            .map_or(0, Vec::len)
+                        event["message"]["content"].as_array().map_or(0, Vec::len)
                     )
                 })
                 .collect();
@@ -141,9 +142,7 @@ fn echoed_context(events: &[serde_json::Value]) -> String {
 fn tool_results(events: &[serde_json::Value]) -> Vec<String> {
     events
         .iter()
-        .filter(|event| {
-            event["type"] == "message_end" && event["message"]["role"] == "toolResult"
-        })
+        .filter(|event| event["type"] == "message_end" && event["message"]["role"] == "toolResult")
         .filter_map(|event| event["message"]["content"][0]["text"].as_str())
         .map(str::to_string)
         .collect()
@@ -201,7 +200,11 @@ fn foldable_range(home: &Path, prompt: &str) -> (String, usize) {
         .lines()
         .next()
         .expect("one line");
-    let range = line.split_whitespace().next().expect("the range").to_string();
+    let range = line
+        .split_whitespace()
+        .next()
+        .expect("the range")
+        .to_string();
     let msgs = line
         .split('(')
         .nth(1)
@@ -418,7 +421,10 @@ fn copy_session(from: &Path, to: &Path) {
     }
     std::fs::write(
         dir.join(name),
-        format!("{}\n{rest}", serde_json::to_string(&header).expect("header")),
+        format!(
+            "{}\n{rest}",
+            serde_json::to_string(&header).expect("header")
+        ),
     )
     .expect("copy the session");
 }
@@ -497,7 +503,10 @@ fn decompress_refs_renders_a_truncated_tool_result_with_its_note() {
         .iter()
         .find(|text| text.contains("elided-marker-head"))
         .unwrap_or_else(|| panic!("the ref's content: {results:?}"));
-    assert!(recalled.contains(&format!("decompress: {reference}")), "{recalled}");
+    assert!(
+        recalled.contains(&format!("decompress: {reference}")),
+        "{recalled}"
+    );
     assert!(recalled.contains("elided-marker-tail"), "{recalled}");
     // The note travels with it: the session never held the omitted bytes, and
     // the tool does not pretend it did.
@@ -578,9 +587,15 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
         .find(|text| text.contains("needle-in-the-original"))
         .unwrap_or_else(|| panic!("a search hit: {results:?}"));
     assert!(hit.contains("search_context: 1 match"), "{hit}");
-    assert!(hit.contains("folded into b1"), "it says what hides it: {hit}");
+    assert!(
+        hit.contains("folded into b1"),
+        "it says what hides it: {hit}"
+    );
     let first_ref = range.split('\u{2013}').next().expect("the range start");
-    assert!(hit.contains(first_ref), "the hit names its ref ({first_ref}): {hit}");
+    assert!(
+        hit.contains(first_ref),
+        "the hit names its ref ({first_ref}): {hit}"
+    );
     assert!(!hit.contains("visible-answer"), "{hit}");
 
     // A motif that lives ONLY in the summary is a block hit, not a miss.
@@ -631,10 +646,22 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     // (35 808) sits above the context (~34 200). The base run stays
     // windowless on purpose (see `decompress_restores`).
     let prompts: Vec<String> = (1..=5)
-        .map(|index| blob(&format!("PROMPT{index} WORD{index}"), &format!("user-row-{index}"), 10_500))
+        .map(|index| {
+            blob(
+                &format!("PROMPT{index} WORD{index}"),
+                &format!("user-row-{index}"),
+                10_500,
+            )
+        })
         .collect();
     let answers: Vec<String> = (1..=5)
-        .map(|index| blob(&format!("ANSWER{index} WORD{index}"), &format!("answer-row-{index}"), 10_500))
+        .map(|index| {
+            blob(
+                &format!("ANSWER{index} WORD{index}"),
+                &format!("answer-row-{index}"),
+                10_500,
+            )
+        })
         .collect();
     let script = serde_json::json!({
         "responses": answers.iter().map(|answer| serde_json::json!({ "text": answer })).collect::<Vec<_>>()
@@ -664,7 +691,13 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     });
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &["--continue", "--mode", "json", "-p", "the sixth probe prompt"],
+        &[
+            "--continue",
+            "--mode",
+            "json",
+            "-p",
+            "the sixth probe prompt",
+        ],
         &script,
     );
     assert_eq!(code, 0, "fold stderr: {stderr}");
@@ -735,7 +768,11 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
         .iter()
         .filter_map(|id| seqs_by_entry.get(id.as_str()?).copied())
         .collect();
-    assert_eq!(covered_seqs.len(), covered, "the receipt and the journal agree");
+    assert_eq!(
+        covered_seqs.len(),
+        covered,
+        "the receipt and the journal agree"
+    );
     // The covered bodies are GONE from the served context, not merely untagged.
     for seq in &covered_seqs {
         let body = bodies

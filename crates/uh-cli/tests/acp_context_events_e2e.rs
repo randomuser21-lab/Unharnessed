@@ -183,7 +183,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -357,7 +360,10 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
         .iter()
         .find(|text| text.starts_with("[Compression refused"))
         .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
-    assert!(refusal.contains("nudge"), "it says what opens the window: {refusal}");
+    assert!(
+        refusal.contains("nudge"),
+        "it says what opens the window: {refusal}"
+    );
     assert!(refusal.contains("acp_status"), "{refusal}");
     // No percentage of the context leaks into the refusal.
     assert!(!refusal.contains('%'), "{refusal}");
@@ -482,7 +488,11 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
 
     // One more task, so the rows after the block are outside the protected
     // tail again (3 messages + 5 000 tokens).
-    let updates = prompt(&mut client, &session_id, &blob("FOURTH TASK", "task-row-4", 8_000));
+    let updates = prompt(
+        &mut client,
+        &session_id,
+        &blob("FOURTH TASK", "task-row-4", 8_000),
+    );
     assert!(metas(&updates, "context_fold").is_empty(), "{updates:?}");
 
     // The second fold right after it: the credit was refreshed, not spent.

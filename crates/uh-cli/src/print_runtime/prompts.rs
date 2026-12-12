@@ -84,9 +84,7 @@ async fn settle_turn(
     // failed turn, the overflow compact-and-retry arm, and the threshold
     // arm. The outcomes persist in the session entries the
     // terminal result reads.
-    boundary
-        .run_at_settled_turn(engine, model, api_key)
-        .await?;
+    boundary.run_at_settled_turn(engine, model, api_key).await?;
     Ok(())
 }
 

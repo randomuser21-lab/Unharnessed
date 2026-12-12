@@ -11,8 +11,8 @@ use uh_core::session_engine::session_commands::SessionCommandParams;
 use uh_core::session_engine::{PromptOptions, PromptOutcome, StreamingBehavior};
 
 use super::super::compaction_arms::CompactionCheckRun;
-use super::super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
 use super::super::context_events;
+use super::super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
 use super::super::session::{self, AcpSession, TurnBoundary};
 use super::super::types::AcpSessionUpdate;
 use super::super::ConnectionState;
@@ -440,12 +440,8 @@ pub(super) async fn run_prompt_turn(
         );
         // The settled-turn boundary runs the same nudge decision: a crossing
         // here is published (and its window opened) with this turn.
-        context_events::publish_context_notifications(
-            &mode.engine,
-            session.producer(),
-            turn_id,
-        )
-        .await;
+        context_events::publish_context_notifications(&mode.engine, session.producer(), turn_id)
+            .await;
         if session.cancel_requested() {
             break;
         }

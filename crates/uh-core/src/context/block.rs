@@ -310,10 +310,7 @@ impl Block {
     /// of the lost range), and the fold header names exactly this set so the
     /// model is never told a rank is folded when it is not. An empty coverage
     /// covers nothing.
-    pub fn masked_on<'a>(
-        &'a self,
-        ids: &'a HashSet<&str>,
-    ) -> impl Iterator<Item = &'a str> + 'a {
+    pub fn masked_on<'a>(&'a self, ids: &'a HashSet<&str>) -> impl Iterator<Item = &'a str> + 'a {
         self.block
             .coverage
             .iter()
@@ -428,10 +425,7 @@ impl BlockJournal {
                 states.push((entry.id().map(str::to_string), state));
             }
         }
-        let mut journal = Self {
-            blocks,
-            tombstones,
-        };
+        let mut journal = Self { blocks, tombstones };
         for (row_id, state) in &states {
             if let Some(served) = served {
                 // A transition belongs to the branch its own row is on. A
@@ -461,10 +455,7 @@ impl BlockJournal {
     /// No two active blocks of one branch may cover the same entry (the design
     /// invariant I3): the rebuild would serve two fold lines for that rank, and
     /// `decompress` could not say which mask it lifted.
-    fn refuse_overlapping_coverage(
-        &self,
-        served: &HashSet<&str>,
-    ) -> Result<(), BlockJournalError> {
+    fn refuse_overlapping_coverage(&self, served: &HashSet<&str>) -> Result<(), BlockJournalError> {
         let mut covered: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         for block in self
             .blocks
@@ -749,21 +740,21 @@ mod tests {
             block_row("b1", &["m1", "m2"]),
             block_row("b2", &["m2", "m3"]),
         ];
-        let served: HashSet<&str> = ["row-b1", "row-b2", "m1", "m2", "m3"]
-            .into_iter()
-            .collect();
+        let served: HashSet<&str> = ["row-b1", "row-b2", "m1", "m2", "m3"].into_iter().collect();
         let error = BlockJournal::scan_on_branch(&entries, &served)
             .expect_err("two fold lines for one rank are fatal");
         assert_eq!(error.kind, JournalDefect::OverlappingCoverage);
         assert_eq!(error.entry_id.as_deref(), Some("m2"));
         let message = error.to_string();
-        assert!(message.contains("b2") && message.contains("b1"), "{message}");
+        assert!(
+            message.contains("b2") && message.contains("b1"),
+            "{message}"
+        );
         assert!(message.contains("m2"), "{message}");
         // Each block anchored on its OWN branch is legitimate: a rewind that
         // re-compresses the same stretch allocates a new id, and the two never
         // meet in one served context.
-        let only_first: HashSet<&str> =
-            ["row-b1", "m1", "m2", "m3"].into_iter().collect();
+        let only_first: HashSet<&str> = ["row-b1", "m1", "m2", "m3"].into_iter().collect();
         assert!(BlockJournal::scan_on_branch(&entries, &only_first).is_ok());
     }
 
@@ -879,12 +870,10 @@ mod tests {
         // The coverage is intact, the block row itself was rewound past: the
         // block is not served there, and unmasking it would change nothing.
         let after_rewind: HashSet<&str> = ["m1", "m2", "m4"].into_iter().collect();
-        assert!(
-            !journal
-                .get("b1")
-                .expect("block b1")
-                .coverage_is_on(&after_rewind)
-        );
+        assert!(!journal
+            .get("b1")
+            .expect("block b1")
+            .coverage_is_on(&after_rewind));
         assert_eq!(journal.serving_on(&after_rewind).len(), 0);
         let mut anchorless = fold(&[block_row("b1", &["m1"])]);
         anchorless.blocks[0].entry_id = String::new();

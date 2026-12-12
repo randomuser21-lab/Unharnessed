@@ -241,11 +241,7 @@ async fn install_rebuilt(rt: &AcpRuntime, rebuilt: Vec<SessionAgentMessage>) {
 /// # Errors
 ///
 /// Returns an error when the block row cannot be appended to the session file.
-pub async fn acp_compress(
-    rt: &AcpRuntime,
-    call_id: &str,
-    content: &str,
-) -> anyhow::Result<String> {
+pub async fn acp_compress(rt: &AcpRuntime, call_id: &str, content: &str) -> anyhow::Result<String> {
     let mut session = rt.session.lock().await;
     let receipt =
         crate::tools::compress::exec::execute(&mut session, call_id, content, rt.window_credit())?;
@@ -838,8 +834,7 @@ pub async fn acp_decompress(
     let transitions: Vec<&str> = outcomes
         .iter()
         .filter_map(|(block_id, outcome)| {
-            matches!(outcome, BlockOutcome::Expand { maskable: true })
-                .then_some(block_id.as_str())
+            matches!(outcome, BlockOutcome::Expand { maskable: true }).then_some(block_id.as_str())
         })
         .collect();
     let (applied, failure) = apply_expansions(&transitions, |block_id| {
@@ -873,9 +868,10 @@ pub async fn acp_decompress(
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        let block = entry.covered_by.as_deref().map_or_else(String::new, |block_id| {
-            format!("folded into {block_id}, ")
-        });
+        let block = entry
+            .covered_by
+            .as_deref()
+            .map_or_else(String::new, |block_id| format!("folded into {block_id}, "));
         let _ = write!(
             out,
             "decompress: {} ({block}{} chars)\n{text}",

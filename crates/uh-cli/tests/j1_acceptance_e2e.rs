@@ -103,7 +103,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 // Session rows only: the run also writes `logs/*.jsonl`.
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
@@ -152,9 +155,7 @@ fn echoed_context(events: &[Value]) -> String {
                     format!(
                         "{}:{}",
                         event["message"]["role"],
-                        event["message"]["content"]
-                            .as_array()
-                            .map_or(0, Vec::len)
+                        event["message"]["content"].as_array().map_or(0, Vec::len)
                     )
                 })
                 .collect();
@@ -278,7 +279,10 @@ fn copy_session(from: &Path, to: &Path) {
     }
     std::fs::write(
         dir.join(name),
-        format!("{}\n{rest}", serde_json::to_string(&header).expect("header")),
+        format!(
+            "{}\n{rest}",
+            serde_json::to_string(&header).expect("header")
+        ),
     )
     .expect("copy the session");
 }
@@ -317,7 +321,10 @@ fn copy_session_verbatim(from: &Path, to: &Path) {
     }
     std::fs::write(
         dir.join(name),
-        format!("{}\n{rest}", serde_json::to_string(&header).expect("header")),
+        format!(
+            "{}\n{rest}",
+            serde_json::to_string(&header).expect("header")
+        ),
     )
     .expect("copy the session");
 }
@@ -329,8 +336,11 @@ fn foldable_range(home: &Path, prompt: &str) -> (String, usize) {
     let script = serde_json::json!({
         "responses": [ call("acp_status", &json!({})), { "text": "checked" } ]
     });
-    let (stdout, stderr, code) =
-        run_in_home(home, &["--continue", "--mode", "json", "-p", prompt], &script);
+    let (stdout, stderr, code) = run_in_home(
+        home,
+        &["--continue", "--mode", "json", "-p", prompt],
+        &script,
+    );
     assert_eq!(code, 0, "status stderr: {stderr}");
     let results = tool_results(&events(&stdout));
     let status = results
@@ -344,7 +354,11 @@ fn foldable_range(home: &Path, prompt: &str) -> (String, usize) {
         .lines()
         .next()
         .expect("one line");
-    let range = line.split_whitespace().next().expect("the range").to_string();
+    let range = line
+        .split_whitespace()
+        .next()
+        .expect("the range")
+        .to_string();
     let msgs = line
         .split('(')
         .nth(1)
@@ -419,7 +433,12 @@ fn a_fold_journals_the_summary_and_the_covered_bodies_byte_for_byte() {
     let third = blob("THIRD PROMPT", "visible-prompt", 16_450);
     let third_answer = blob("THIRD ANSWER", "later-answer", 16_450);
     let sent = [
-        &first, &first_answer, &second, &second_answer, &third, &third_answer,
+        &first,
+        &first_answer,
+        &second,
+        &second_answer,
+        &third,
+        &third_answer,
     ];
     let script = serde_json::json!({
         "responses": [ { "text": first_answer }, { "text": second_answer }, { "text": third_answer } ]
@@ -492,7 +511,9 @@ fn a_fold_journals_the_summary_and_the_covered_bodies_byte_for_byte() {
             "a covered body is not byte-identical to what was sent (len {} vs the sent ones \
              {:?}):\n{}",
             text.chars().count(),
-            sent.iter().map(|body| body.chars().count()).collect::<Vec<_>>(),
+            sent.iter()
+                .map(|body| body.chars().count())
+                .collect::<Vec<_>>(),
             text.chars().take(120).collect::<String>()
         );
         matched += 1;
@@ -926,15 +947,10 @@ fn f_an_invalid_compress_writes_nothing_and_renders_the_same_rows() {
             "not on the served branch",
         ),
         (
-            format!(
-                "m00005\u{2013}m00006 good\n{summary}\nm09999\u{2013}m09999 ghost\n{summary}"
-            ),
+            format!("m00005\u{2013}m00006 good\n{summary}\nm09999\u{2013}m09999 ghost\n{summary}"),
             "not on the served branch",
         ),
-        (
-            format!("m00004\u{2013}m00004 tiny\n{summary}"),
-            "too small",
-        ),
+        (format!("m00004\u{2013}m00004 tiny\n{summary}"), "too small"),
     ];
 
     for (content, expected) in &invalid {
@@ -1045,7 +1061,13 @@ fn f_an_invalid_compress_writes_nothing_and_renders_the_same_rows() {
     });
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &["--continue", "--mode", "json", "-p", "attempt the reversed range"],
+        &[
+            "--continue",
+            "--mode",
+            "json",
+            "-p",
+            "attempt the reversed range",
+        ],
         &script,
     );
     assert_eq!(code, 0, "reversed stderr: {stderr}");
@@ -1243,7 +1265,10 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         json!({ "text": blob("ANSWER THREE", "answer-row-3", 8_000) }),
         call("acp_status", &json!({})),
         json!({ "text": "checked" }),
-        call("compress", &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary}") })),
+        call(
+            "compress",
+            &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary}") }),
+        ),
         json!({ "text": "folded once" }),
         call("acp_status", &json!({})),
         json!({ "text": "checked again" }),

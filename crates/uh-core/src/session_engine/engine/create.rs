@@ -410,9 +410,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // agent: the request-build seam below takes the pending nudge at every
     // request, and the session adopts this very `Arc` afterwards so both sides
     // see one state.
-    let nudge_state: Arc<tokio::sync::Mutex<
-        crate::session_engine::compact_session::nudge::NudgeState,
-    >> = Arc::new(tokio::sync::Mutex::new(
+    let nudge_state: Arc<
+        tokio::sync::Mutex<crate::session_engine::compact_session::nudge::NudgeState>,
+    > = Arc::new(tokio::sync::Mutex::new(
         crate::session_engine::compact_session::nudge::NudgeState::default(),
     ));
     // The ACP agent-driven tools ride their runtime bridge.
@@ -636,10 +636,12 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // The one nudge / escalation state the request seam already holds, and the
     // policy the boundaries read (`compaction.agentDriven` / `forceTurn`).
     session.adopt_nudge_state(Arc::clone(&nudge_state));
-    session.set_forcing_policy(crate::session_engine::compact_session::nudge::ForcingPolicy {
-        agent_driven: acp_enabled,
-        force_turn: compaction_settings.force_turn.unwrap_or(true),
-    });
+    session.set_forcing_policy(
+        crate::session_engine::compact_session::nudge::ForcingPolicy {
+            agent_driven: acp_enabled,
+            force_turn: compaction_settings.force_turn.unwrap_or(true),
+        },
+    );
     // The escalation's seam: the loop's natural end asks whether a forced turn
     // is due (a no-op unless agent-driven compaction is on).
     session.install_continuation_hook();

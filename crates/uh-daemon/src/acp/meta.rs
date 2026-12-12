@@ -99,17 +99,11 @@ pub struct UnharnessedSessionMeta {
     pub saved: Option<UnharnessedSavedMeta>,
     /// One compression block was journaled: what it covers, what it cost,
     /// what it saved. Emitted once per block, never for a refusal.
-    #[serde(
-        rename = "context_fold",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "context_fold", skip_serializing_if = "Option::is_none")]
     pub context_fold: Option<UnharnessedContextFoldMeta>,
     /// A nudge was armed for the next request: the band it fired in and the
     /// exact text that request's tail will carry.
-    #[serde(
-        rename = "context_nudge",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "context_nudge", skip_serializing_if = "Option::is_none")]
     pub context_nudge: Option<UnharnessedContextNudgeMeta>,
     /// The forced compaction turn was admitted: the band, and whether it was
     /// the engine's escalation or the user's own `/compact`.

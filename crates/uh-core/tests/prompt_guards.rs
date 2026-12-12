@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use uh_core::prompts::compress_tools;
-use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::compress_tools::COMPRESS_DESCRIPTION;
+use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::layers::{self, CORE_LAYER};
 use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
@@ -1026,10 +1026,12 @@ fn acp_guards_reject_a_parameter_type_lie() {
         "decompress({ blockIds: \"b3\" })",
     );
     assert_ne!(lying, DECOMPRESS_DESCRIPTION, "the example must exist");
-    let errors = check_prose_against_schemas(&contracts, &lying).expect_err(
-        "teaching blockIds as a string while the schema declares an array must fail",
+    let errors = check_prose_against_schemas(&contracts, &lying)
+        .expect_err("teaching blockIds as a string while the schema declares an array must fail");
+    assert!(
+        errors.iter().any(|error| error.contains("blockIds")),
+        "{errors:?}"
     );
-    assert!(errors.iter().any(|error| error.contains("blockIds")), "{errors:?}");
 }
 
 /// Re-injection: a required parameter that the executor needs but the schema
@@ -1044,7 +1046,10 @@ fn acp_guards_reject_a_missing_required_parameter() {
     compress.parameters["required"] = serde_json::json!([]);
     let errors = check_required_matches_executor(&contracts, &tool_bridge_source())
         .expect_err("a schema that stops requiring `content` must fail");
-    assert!(errors.iter().any(|error| error.contains("content")), "{errors:?}");
+    assert!(
+        errors.iter().any(|error| error.contains("content")),
+        "{errors:?}"
+    );
 }
 
 /// T1: the prose teaches the header `fold_header` really renders — one span
@@ -1088,7 +1093,11 @@ fn decompress_prose_teaches_the_real_fold_header() {
         vec!["m00012–m00019".to_string(), "m00021".to_string()],
         "the prose must show a holey coverage as comma-separated ref spans"
     );
-    assert_eq!(taught.len(), rendered.len(), "taught {taught:?}, rendered {rendered:?}");
+    assert_eq!(
+        taught.len(),
+        rendered.len(),
+        "taught {taught:?}, rendered {rendered:?}"
+    );
     for span in &taught {
         assert!(
             span.starts_with('m')
@@ -1257,10 +1266,7 @@ fn the_repl_byte_utility_does_not_use_the_compaction_names() {
         "the host request types are scratchpad.*: `context.*` collided with the tool surface"
     );
     // `stash` is reachable from the module the kernel binds (`rlm`).
-    assert!(
-        init.contains("stash"),
-        "rlm must expose the stash module"
-    );
+    assert!(init.contains("stash"), "rlm must expose the stash module");
 }
 // ---------------------------------------------------------------------
 // ACP: the writing rules of a fold reach the model WHEREVER they live

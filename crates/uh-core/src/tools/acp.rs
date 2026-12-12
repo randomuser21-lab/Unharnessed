@@ -214,10 +214,7 @@ mod tests {
             "array"
         );
         assert_eq!(defs[3].parameters["properties"]["refs"]["type"], "array");
-        assert_eq!(
-            defs[3].parameters["properties"]["toFile"]["type"],
-            "string"
-        );
+        assert_eq!(defs[3].parameters["properties"]["toFile"]["type"], "string");
         assert!(defs[3].parameters["properties"]["full"].is_null());
         assert!(defs[3].parameters["properties"]["blockId"].is_null());
     }

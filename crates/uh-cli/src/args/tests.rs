@@ -66,7 +66,6 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
             );
         }
     }
-
 }
 
 // How the agent the terminal UI starts could get the wrong launch: a

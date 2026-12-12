@@ -340,12 +340,7 @@ fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
 
 /// Trim one candidate run at any edge whose tool-pair mate it cannot hold,
 /// then keep it when it still pays for a summary.
-fn push_run(
-    branch: &[ServedEntry<'_>],
-    start: usize,
-    end: usize,
-    runs: &mut Vec<FoldableRun>,
-) {
+fn push_run(branch: &[ServedEntry<'_>], start: usize, end: usize, runs: &mut Vec<FoldableRun>) {
     let mates = mates_by_exchange(branch);
     let (mut start, mut end) = (start, end);
     loop {
@@ -404,7 +399,11 @@ fn exchange_of(message: &AgentMessage) -> (Role, Option<&str>, Option<&str>) {
                 AssistantContentBlock::ToolCall(call) => Some(call),
                 _ => None,
             }) {
-                return (Role::ToolCall, Some(call.id.as_str()), Some(call.name.as_str()));
+                return (
+                    Role::ToolCall,
+                    Some(call.id.as_str()),
+                    Some(call.name.as_str()),
+                );
             }
             (Role::Assistant, None, None)
         }
@@ -442,7 +441,9 @@ fn acp_exchange_failed(message: &AgentMessage) -> bool {
         .collect::<Vec<_>>()
         .join("\n");
     let text = text.trim_start();
-    FAILED_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+    FAILED_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
 }
 
 /// Media carried by a row, decided on CONTENT only (refinement G): a re-access
@@ -470,8 +471,7 @@ fn media_of(message: &AgentMessage) -> Option<Media> {
         };
         if let Some(handle) = image_handle(&image.rest) {
             handles.push(handle);
-        } else if image_path(&image.rest).is_some_and(|path| std::path::Path::new(&path).exists())
-        {
+        } else if image_path(&image.rest).is_some_and(|path| std::path::Path::new(&path).exists()) {
             // The bytes are still on disk: folding loses nothing, and the row
             // folds like text.
             archived = true;
@@ -642,9 +642,9 @@ impl Adjustment {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::Reversed { given, normalized } => format!(
-                "note: refs were given reversed ({given}), normalized to {normalized}"
-            ),
+            Self::Reversed { given, normalized } => {
+                format!("note: refs were given reversed ({given}), normalized to {normalized}")
+            }
             Self::Widened {
                 range,
                 widened,
@@ -817,8 +817,10 @@ pub enum Refusal {
         summary: u32,
     },
     /// The caller's plan does not match the branch it says it resolved.
-    #[error("the compress plan does not match the served branch: {detail} — refusing to fold a \
-             coverage this planner cannot place")]
+    #[error(
+        "the compress plan does not match the served branch: {detail} — refusing to fold a \
+             coverage this planner cannot place"
+    )]
     Inconsistent {
         /// What does not line up.
         detail: String,
@@ -955,10 +957,7 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         }
 
         if widened.start != start || widened.end != end {
-            let widened_label = span(
-                branch[widened.start].id,
-                branch[widened.end].id,
-            );
+            let widened_label = span(branch[widened.start].id, branch[widened.end].id);
             adjustments.push(Adjustment::Widened {
                 range: requested.clone(),
                 widened: widened_label,
@@ -1018,9 +1017,8 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
     }
 
     let mut seen_handles: HashSet<(String, String)> = HashSet::new();
-    media_handles.retain(|handle| {
-        seen_handles.insert((handle.reference.clone(), handle.handle.clone()))
-    });
+    media_handles
+        .retain(|handle| seen_handles.insert((handle.reference.clone(), handle.handle.clone())));
     Ok(Outcome::Fold(FoldPlan {
         coverage,
         covered_ids,
@@ -1073,16 +1071,19 @@ fn index_branch<'a>(branch: &[ServedEntry<'a>]) -> Result<HashMap<&'a str, usize
 fn check_plan_fits(plan: &Plan, index: &HashMap<&str, usize>) -> Result<(), Refusal> {
     let mut last = 0usize;
     for range in &plan.ranges {
-        let start = index.get(range.start_ref.as_str()).copied().ok_or_else(|| {
-            Refusal::Inconsistent {
+        let start = index
+            .get(range.start_ref.as_str())
+            .copied()
+            .ok_or_else(|| Refusal::Inconsistent {
                 detail: format!("range start {} is not on the branch", range.start_ref),
-            }
-        })?;
-        let end = index.get(range.end_ref.as_str()).copied().ok_or_else(|| {
-            Refusal::Inconsistent {
-                detail: format!("range end {} is not on the branch", range.end_ref),
-            }
-        })?;
+            })?;
+        let end =
+            index
+                .get(range.end_ref.as_str())
+                .copied()
+                .ok_or_else(|| Refusal::Inconsistent {
+                    detail: format!("range end {} is not on the branch", range.end_ref),
+                })?;
         if start > end {
             return Err(Refusal::Inconsistent {
                 detail: format!("range {} descends", span(&range.start_ref, &range.end_ref)),
@@ -1090,17 +1091,21 @@ fn check_plan_fits(plan: &Plan, index: &HashMap<&str, usize>) -> Result<(), Refu
         }
         if start < last {
             return Err(Refusal::Inconsistent {
-                detail: format!("range {} is out of branch order", span(&range.start_ref, &range.end_ref)),
+                detail: format!(
+                    "range {} is out of branch order",
+                    span(&range.start_ref, &range.end_ref)
+                ),
             });
         }
         last = start;
         let mut previous: Option<usize> = None;
         for id in &range.ids {
-            let at = index.get(id.as_str()).copied().ok_or_else(|| {
-                Refusal::Inconsistent {
+            let at = index
+                .get(id.as_str())
+                .copied()
+                .ok_or_else(|| Refusal::Inconsistent {
                     detail: format!("covered id {id} is not on the branch"),
-                }
-            })?;
+                })?;
             if at < start || at > end {
                 return Err(Refusal::Inconsistent {
                     detail: format!("covered id {id} sits outside its range"),
@@ -1366,7 +1371,6 @@ fn quoted(items: &[String]) -> String {
         .join(", ")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1443,8 +1447,12 @@ mod tests {
     /// tail does.
     fn aged_compresses() -> Vec<Spec> {
         let mut specs = plain(60, 300);
-        for (call_at, name) in [(2, "compress"), (10, "compress"), (12, "compress"), (14, "compress")]
-        {
+        for (call_at, name) in [
+            (2, "compress"),
+            (10, "compress"),
+            (12, "compress"),
+            (14, "compress"),
+        ] {
             let id = format!("c{call_at}");
             specs[call_at] = Spec::new(specs[call_at].id.clone(), 300).call(&id, name);
         }
@@ -1673,10 +1681,12 @@ mod tests {
         }
         let plan = fold(&specs, "m00029–m00040", 20);
         assert_eq!(
-            plan.adjustments.iter().find_map(|adjustment| match adjustment {
-                Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
-                _ => None,
-            }),
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
             Some(vec![
                 "m00038".to_string(),
                 "m00039".to_string(),
@@ -1692,10 +1702,12 @@ mod tests {
         let specs = plain(40, 1_000);
         let plan = fold(&specs, "m00015–m00040", 20);
         assert_eq!(
-            plan.adjustments.iter().find_map(|adjustment| match adjustment {
-                Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
-                _ => None,
-            }),
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
             Some(vec![
                 "m00036".to_string(),
                 "m00037".to_string(),
@@ -1838,11 +1850,9 @@ mod tests {
             ids(&plan),
             vec!["m00016", "m00017", "m00018", "m00019", "m00020"]
         );
-        assert!(plan
-            .adjustments
-            .contains(&Adjustment::FoldedNothing {
-                range: "m00003–m00005".to_string()
-            }));
+        assert!(plan.adjustments.contains(&Adjustment::FoldedNothing {
+            range: "m00003–m00005".to_string()
+        }));
     }
 
     // 21: media with no re-access handle drops its range by name.
@@ -1867,8 +1877,8 @@ mod tests {
     #[test]
     fn f22_handled_media_folds_and_names_its_handle() {
         let mut specs = plain(40, 300);
-        specs[5] = Spec::new("m00006", 300)
-            .media(Media::Handle("https://example.test/a.png".to_string()));
+        specs[5] =
+            Spec::new("m00006", 300).media(Media::Handle("https://example.test/a.png".to_string()));
         let plan = fold(&specs, "m00004–m00008", 20);
         assert!(ids(&plan).contains(&"m00006"));
         assert_eq!(

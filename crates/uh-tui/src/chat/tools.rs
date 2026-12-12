@@ -289,9 +289,7 @@ impl Chat {
         let active: Vec<&str> = blocks.iter().filter_map(Value::as_str).collect();
         for item in (self.turns.iter_mut()).flat_map(|turn| turn.items.iter_mut()) {
             if let Kind::ContextFold {
-                block_id,
-                expanded,
-                ..
+                block_id, expanded, ..
             } = &mut item.kind
             {
                 *expanded = !active.contains(&block_id.as_str());
@@ -512,12 +510,18 @@ mod tests {
                 "expanded": false,
             }),
         );
-        assert_eq!(folds(&chat), [("b1", "m00012\u{2013}m00013", 6000, 200, false)]);
+        assert_eq!(
+            folds(&chat),
+            [("b1", "m00012\u{2013}m00013", 6000, 200, false)]
+        );
 
         // The `expanded` transition carries no refs or summary: it must not
         // blank what the live event gave, and must not add a second block.
         chat.folded(1.0, 0, &json!({ "blockId": "b1", "expanded": true }));
-        assert_eq!(folds(&chat), [("b1", "m00012\u{2013}m00013", 6000, 200, true)]);
+        assert_eq!(
+            folds(&chat),
+            [("b1", "m00012\u{2013}m00013", 6000, 200, true)]
+        );
         // The summary survives, so the opened block still reads.
         assert!(matches!(
             &chat.turns[0].items[0].kind,
