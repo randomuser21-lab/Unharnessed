@@ -67,7 +67,6 @@ mod tests;
 pub struct Args {
     // ---- Boolean flags (grouped; the clap `Cli` declaration is the source) ----
     pub continue_: bool,
-    pub help: bool,
     pub version: bool,
     pub no_session: bool,
     pub print: bool,
@@ -259,7 +258,6 @@ pub fn parse_args(args: &[String]) -> Args {
     result.continue_ = matches.get_flag("continue_");
     result.no_session = matches.get_flag("no_session");
     result.version = matches.get_flag("version");
-    result.help = matches.get_flag("help");
 
     result.provider = matches.get_one::<String>("provider").cloned();
     result.model = matches.get_one::<String>("model").cloned();
@@ -314,7 +312,6 @@ fn finish(result: Args) -> Args {
         target: "harness.cli",
         event = "cli_args",
         mode = result.mode.map_or("auto", Mode::as_str),
-        help = result.help,
         version = result.version,
         print = result.print,
         continue_ = result.continue_,
@@ -482,10 +479,12 @@ fn is_declared_command(name: &str) -> bool {
 }
 
 /// The help page the argv asks for, read once: `help <command...>`, or a
-/// `--help`/`-h` before the `--` separator in a command's own words. `None`
-/// when the argv asks for no page: `help me fix the tests` is a message, and
-/// the tree's own `--help` stays clap's (its parse reports a malformed flag
-/// before any help is rendered).
+/// `--help`/`-h` before the `--` separator, which asks about the command path
+/// the words before it name (the tree's own page when they name none). `None`
+/// when the argv asks for no page: `help me fix the tests` is a message.
+///
+/// The empty path is the tree's own page. A `--help` (or `-h`) meant as a
+/// value still spells `--flag=-h`.
 #[must_use]
 pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
     if args.first().map(String::as_str) == Some("help") {
@@ -496,12 +495,9 @@ pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
         }
         return None;
     }
-    if !is_declared_command(args.first()?) {
-        return None;
-    }
     let separator = args.iter().position(|arg| arg == "--");
     let flag = args.iter().enumerate().position(|(index, arg)| {
-        index > 0 && (arg == "--help" || arg == "-h") && separator.is_none_or(|sep| index < sep)
+        (arg == "--help" || arg == "-h") && separator.is_none_or(|sep| index < sep)
     })?;
     Some(command_path(&args[..flag]))
 }
