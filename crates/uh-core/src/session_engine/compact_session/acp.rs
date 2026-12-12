@@ -916,6 +916,15 @@ pub async fn acp_decompress(
 
     // `toFile`: the bytes go to disk and the context is left as it is.
     if let Some(path) = to_file {
+        // C4: the kernel resolved a relative target against the PROCESS cwd,
+        // which is wherever the daemon started (`~`), while every other path
+        // this session's tools resolve — `ipython` included — belongs to the
+        // SESSION cwd. `decompress({toFile:"entry.md"})` in a session opened on
+        // `~/projet/x` wrote `~/entry.md`: outside the project, or into another
+        // session's tree on the same home, and nothing said so. The target is
+        // resolved once, here, and the receipt names the absolute path so the
+        // model can read the archive back with a tool that shares that cwd.
+        let target = to_file_target(session.get_cwd(), path);
         let mut body = String::new();
         for (block_id, outcome) in &outcomes {
             let Some(block) = journal.get(block_id) else {
@@ -955,12 +964,13 @@ pub async fn acp_decompress(
                 let _ = writeln!(reasons, "{}", outcome.skipped_line(block_id));
             }
             anyhow::bail!(
-                "decompress: nothing to write to {path} \u{2014} nothing was written and no file \
-                 was created.\n{reasons}"
+                "decompress: nothing to write to {} \u{2014} nothing was written and no file \
+                 was created.\n{reasons}",
+                target.display()
             );
         }
         let bytes = body.len();
-        write_new_file(std::path::Path::new(path), &body)?;
+        write_new_file(&target, &body)?;
         // The receipt is the surface the model reads as a FACT, so it says what
         // the file holds and what it does not: a skipped block (already
         // expanded, retired, unparsable, off this branch) used to vanish from
@@ -990,8 +1000,9 @@ pub async fn acp_decompress(
             );
         }
         return Ok(format!(
-            "decompress: {bytes} byte(s) written to {path} (the file holds exactly these rows; \
-             the context was not inflated)\n{receipt}"
+            "decompress: {bytes} byte(s) written to {} (the file holds exactly these rows; \
+             the context was not inflated)\n{receipt}",
+            target.display()
         ));
     }
 
@@ -1233,6 +1244,17 @@ fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
 /// - a write that fails part-way (a full disk) removes what it created: the
 ///   partial file used to stay, and the next attempt on that path was refused
 ///   with "already exists" for bytes the failed call had written itself.
+/// Where a `toFile` target actually lands: an absolute path is taken as it is,
+/// a relative one is resolved against the SESSION's cwd (never the process's).
+fn to_file_target(cwd: &std::path::Path, path: &str) -> std::path::PathBuf {
+    let requested = std::path::Path::new(path);
+    if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        cwd.join(requested)
+    }
+}
+
 pub(crate) fn write_new_file(path: &std::path::Path, body: &str) -> anyhow::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
@@ -1468,6 +1490,52 @@ mod facp_tests {
         let written = std::fs::read_to_string(&target).unwrap();
         assert!(written.contains("marker-2"), "b2's coverage is in the file");
         assert!(!written.contains("marker-0"), "b1's coverage is not: {out}");
+    }
+
+
+    // x2a (security C4): a relative `toFile` belongs to the SESSION, like every
+    // other path the session's tools resolve.
+    #[tokio::test]
+    async fn x2a_to_file_resolves_against_the_session_cwd() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, _refs) = folded(dir.path());
+        let rt = runtime(session);
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], Some("entry.md"))
+            .await
+            .expect("a relative path is resolved, not refused");
+        let expected = dir.path().join("entry.md");
+        assert!(
+            expected.exists(),
+            "the archive lands in the session's own directory: {out}"
+        );
+        let session = rt.session.lock().await;
+        // x2b: and the receipt says where, so the model can read it back with a
+        // tool that has the same cwd.
+        assert!(
+            out.contains(&expected.display().to_string()),
+            "the receipt names the absolute path: {out}"
+        );
+        assert_eq!(session.get_cwd(), dir.path());
+    }
+
+    // x2b (security C4): an absolute target is the caller's own choice and is
+    // taken as it is — the session cwd is never prefixed onto it.
+    #[tokio::test]
+    async fn x2b_an_absolute_to_file_target_is_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let (session, _refs) = folded(dir.path());
+        let rt = runtime(session);
+        let target = elsewhere.path().join("abs.md");
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .unwrap();
+        assert!(target.exists(), "{out}");
+        assert!(
+            !dir.path().join("abs.md").exists(),
+            "the session cwd is not prefixed onto an absolute path: {out}"
+        );
+        assert!(out.contains(&target.display().to_string()), "{out}");
     }
 
 }
