@@ -165,10 +165,11 @@ impl SessionManager {
     /// The ancestor path (file order) ending at `from_id` (default: leaf).
     pub fn get_branch(&self, from_id: Option<&str>) -> Vec<&FileEntry> {
         // An absent (or empty) leaf means the file's last row, the same
-        // default `build_session_context` uses. After `reset_leaf()` the
-        // durable leaf is None even though the served context still ends at
-        // that row, so without this fallback the branch view would be empty
-        // and `rewind_to` could never find a target.
+        // default `build_session_context` uses. After the leaf is cleared
+        // (`set_leaf_id(None)`) the durable leaf is None even though the
+        // served context still ends at that row, so without this fallback the
+        // branch view would be empty and `rewind_to` could never find a
+        // target.
         //
         // The walk borrows ids (`&str`) straight from the entries instead of
         // cloning a `String` per level, and resolves each step through the
@@ -212,11 +213,6 @@ impl SessionManager {
             "Entry {branch_from_id} not found"
         );
         self.set_leaf_id(Some(branch_from_id));
-    }
-
-    /// Reset the leaf to the root (next append starts a new root branch).
-    pub fn reset_leaf(&mut self) {
-        self.set_leaf_id(None);
     }
 }
 

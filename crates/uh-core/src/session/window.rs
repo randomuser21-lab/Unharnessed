@@ -2,7 +2,7 @@
 //! warm reads touch only the canonical header and the retained transcript suffix.
 //! JSONL remains authoritative; historical consumers explicitly hydrate.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::window_cache::{self, Snapshot};
 pub use super::window_cache::{append_cached, flush as flush_cache, sync_pending, AppendOwnership};
@@ -187,11 +187,6 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn leaf_id(&self) -> &str {
         &self.leaf_id
-    }
-
-    #[must_use]
-    pub fn source_path(&self) -> &Path {
-        &self.path
     }
 
     #[cfg(test)]

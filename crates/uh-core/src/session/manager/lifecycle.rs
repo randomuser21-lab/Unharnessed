@@ -233,7 +233,7 @@ impl SessionManager {
         // Read-only: repairing would REWRITE the source (dropping a torn
         // row mid-append into a live file); the copy just skips a torn
         // tail like TS's `loadEntriesFromFile` (read + parse, no repair).
-        let mut entries = load_entries_from_file(source_path, false).map_err(|error| {
+        let entries = load_entries_from_file(source_path, false).map_err(|error| {
             format!(
                 "Cannot fork: cannot read source session file {}: {error}",
                 source_path.display()
@@ -406,7 +406,7 @@ impl SessionManager {
         let mut damaged_open = false;
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
             let path = self.session_file.clone().unwrap();
-            let mut entries = match preloaded_entries {
+            let entries = match preloaded_entries {
                 Some(entries) => entries,
                 None => match load_entries_reporting_damage(&path, self.persist) {
                     Ok((entries, damaged)) => {
