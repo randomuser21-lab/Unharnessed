@@ -18,8 +18,22 @@ use super::{
 /// and it costs one row per chunk instead of one row per entry. The trade is
 /// that a resumed session skips the unused tail of the last chunk, which is a
 /// gap in the refs — allowed (a gap is never a collision), while a reuse
-/// would silently rename a row a summary quotes.
+/// would silently rename a row a summary quotes. The chunk's own top ordinal is
+/// spent by the reservation row itself (see `reserve_seq_ordinals`).
 const SEQ_RESERVATION: u64 = 64;
+
+/// The refusal an append gets once the ref space is spent: a row past the last
+/// addressable ordinal would render a ref no tool can target.
+fn ref_space_exhausted() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "session entry ref space is exhausted: the last addressable ordinal is m{:05} \
+             and this session cannot journal another entry (start a new session)",
+            uh_types::session::MAX_ENTRY_SEQ
+        ),
+    )
+}
 
 impl SessionManager {
     pub(crate) fn append_entry(&mut self, entry: FileEntry) -> std::io::Result<()> {
@@ -63,15 +77,24 @@ impl SessionManager {
         Ok(())
     }
 
-    /// The ONE place an entry ordinal is attributed: every durable row this
-    /// manager writes takes its `seq` here, so refs are monotone, distinct
-    /// and never reused (a row whose write failed still consumed its `seq`,
-    /// which leaves a gap, never a collision).
-    pub(crate) fn next_base(&mut self) -> EntryBase {
+    /// The ONE place a content entry ordinal is attributed: every durable row
+    /// this manager writes takes its `seq` here, so refs are distinct and never
+    /// reused (a row whose write failed still consumed its `seq`, which leaves a
+    /// gap, never a collision).
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-input error at the end of the ref space (see
+    /// [`uh_types::session::MAX_ENTRY_SEQ`]): a row past it would render a ref
+    /// `compress` can never target, so the append fails loudly instead.
+    pub(crate) fn next_base(&mut self) -> std::io::Result<EntryBase> {
+        if self.next_seq > uh_types::session::MAX_ENTRY_SEQ {
+            return Err(ref_space_exhausted());
+        }
         self.reserve_seq_ordinals();
         let seq = self.next_seq;
         self.next_seq += 1;
-        EntryBase {
+        Ok(EntryBase {
             id: Some(if self.window.is_some() {
                 uuid::Uuid::new_v4().to_string()
             } else {
@@ -81,7 +104,7 @@ impl SessionManager {
             timestamp: Some(format_iso_now()),
             seq: Some(seq),
             rest: uh_types::JsonMap::new(),
-        }
+        })
     }
 
     /// Journal the ordinal reservation for the chunk `next_seq` falls in.
@@ -94,6 +117,18 @@ impl SessionManager {
     ///     ordinal of the chunk it claims and must not recurse; (c) a failed
     ///     write must leave `next_seq` usable (the reservation is retried on
     ///     the next chunk) rather than lose the append.
+    ///
+    /// (a) is why the **first** chunk is claimed before the first attribution:
+    /// waiting for the first chunk boundary (`next_seq` a multiple of
+    /// [`SEQ_RESERVATION`]) left every session shorter than a chunk with no
+    /// watermark at all, so a repair that dropped its tail re-issued the
+    /// ordinals the dropped rows had carried.
+    ///
+    /// The reservation row itself takes the ordinal of the chunk's **top end**
+    /// (`through`), and the chunk it covers stops one below it: the row owning
+    /// its own chunk's last ordinal keeps the refs of a fresh session dense (the
+    /// first row of a session is `m00001`, not `m00002`), and only the chunk
+    /// boundaries are gaps. A gap is always allowed; a collision never is.
     fn reserve_seq_ordinals(&mut self) {
         // An in-memory session has no file to repair and never outlives the
         // process, so it needs no reservation (and must not grow rows for one).
@@ -101,24 +136,33 @@ impl SessionManager {
             return;
         }
         // Reserve only what is spent: a reservation per append would grow the
-        // refs by a chunk per row (and the file with them). The first chunk
-        // starts at the first boundary, so a short session journals nothing.
-        let due = if self.seq_reserved_through == 0 {
-            self.next_seq.is_multiple_of(SEQ_RESERVATION)
-        } else {
-            self.next_seq > self.seq_reserved_through
-        };
+        // refs by a chunk per row (and the file with them).
+        let due = self.seq_reserved_through == 0 || self.next_seq >= self.seq_reserved_through;
         if !due {
             return;
         }
+        // The next chunk starts at the first ordinal no row has used: the last
+        // reservation's own row sits on it, so it is skipped.
+        let start = if self.seq_reserved_through == 0 {
+            self.next_seq
+        } else {
+            self.next_seq.max(self.seq_reserved_through + 1)
+        };
+        let through = start + SEQ_RESERVATION - 1;
+        // The tail of the ref space (the last, partial chunk below
+        // `MAX_ENTRY_SEQ`) is never claimed: a chunk is claimed whole, because
+        // the row that claims it spends the chunk's top ordinal. The few last
+        // ordinals are handed out without a claim, which only matters to a crash
+        // repair of a session already at the end of its addressable life.
+        if through > uh_types::session::MAX_ENTRY_SEQ {
+            return;
+        }
         self.reserving_seq = true;
-        let through = self.next_seq + SEQ_RESERVATION - 1;
-        let data = serde_json::json!({ "through": through });
-        let result = self.append_custom_entry(SEQ_WATERMARK, Some(data));
+        let result = self.append_seq_reservation(through);
         self.reserving_seq = false;
         match result {
             // The claim reached the file: later allocations ride it.
-            Ok(_) => self.seq_reserved_through = through,
+            Ok(()) => self.seq_reserved_through = through,
             // A failed write leaves the in-memory claim where it was, so the
             // very next allocation retries instead of spending an uncovered
             // ordinal.
@@ -131,6 +175,34 @@ impl SessionManager {
         }
     }
 
+    /// Write the `custom/seq_watermark` row claiming ordinals up to `through`.
+    ///
+    /// The only row written with an explicitly chosen `seq`: it takes the top
+    /// end of the chunk it claims, which [`Self::next_base`] never hands out
+    /// (the chunk stops one below). Every other row still takes its ordinal from
+    /// the single attribution point above.
+    fn append_seq_reservation(&mut self, through: u64) -> std::io::Result<()> {
+        let base = EntryBase {
+            id: Some(if self.window.is_some() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                generate_id(&self.by_id)
+            }),
+            parent_id: self.leaf_id.clone(),
+            timestamp: Some(format_iso_now()),
+            seq: Some(through),
+            rest: uh_types::JsonMap::new(),
+        };
+        self.append_entry(FileEntry::Custom {
+            payload: uh_types::session::CustomEntry {
+                custom_type: SEQ_WATERMARK.to_string(),
+                data: Some(serde_json::json!({ "through": through })),
+                rest: serde_json::Map::default(),
+            },
+            base,
+        })
+    }
+
     /// Append a conversation message; returns the new entry id.
     ///
     /// # Errors
@@ -138,7 +210,7 @@ impl SessionManager {
     /// Returns the underlying I/O error when the durable append fails; the
     /// entry is not kept in the in-memory index.
     pub fn append_message(&mut self, message: AgentMessage) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::Message { message, base })?;
         Ok(id)
@@ -153,6 +225,9 @@ impl SessionManager {
     /// later row never parents to an id that is absent on disk.
     /// [`Self::append_message`] stays strict for callers that roll back on
     /// failure.
+    ///
+    /// A refused ordinal (the end of the ref space) writes nothing and returns an
+    /// empty id with the error, the same shape as a failed disk write.
     pub fn append_message_retained(
         &mut self,
         message: AgentMessage,
@@ -161,7 +236,10 @@ impl SessionManager {
         if matches!(message, AgentMessage::Assistant(_)) {
             self.has_assistant_entry = true;
         }
-        let base = self.next_base();
+        let base = match self.next_base() {
+            Ok(base) => base,
+            Err(error) => return (String::new(), Some(error)),
+        };
         let id = base.id.clone().unwrap_or_default();
         self.file_entries.push(FileEntry::Message { message, base });
         let index = self.file_entries.len() - 1;
@@ -199,7 +277,7 @@ impl SessionManager {
         &mut self,
         thinking_level: &str,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::ThinkingLevelChange {
             payload: uh_types::session::ThinkingLevelChangeEntry {
@@ -219,7 +297,7 @@ impl SessionManager {
         &mut self,
         service_tier: Option<uh_types::ai::ServiceTier>,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::ServiceTierChange {
             payload: uh_types::session::ServiceTierChangeEntry { service_tier },
@@ -238,7 +316,7 @@ impl SessionManager {
         provider: &str,
         model_id: &str,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::ModelChange {
             payload: uh_types::session::ModelChangeEntry {
@@ -262,7 +340,7 @@ impl SessionManager {
         &mut self,
         payload: uh_types::session::CompactionEntry,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::Compaction { payload, base })?;
         Ok(id)
@@ -278,7 +356,7 @@ impl SessionManager {
         custom_type: &str,
         data: Option<serde_json::Value>,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::Custom {
             payload: uh_types::session::CustomEntry {
@@ -319,24 +397,67 @@ impl SessionManager {
     /// The rows on disk are therefore folded in, so the answer covers every
     /// id the file ever journaled (retired, expanded and unparsable rows
     /// included).
+    ///
+    /// The whole-file answer is memoized by **file length**: the call sits under
+    /// the session lock and a refused `compress` batch never touches the file, so
+    /// without the memo the second attempt paid a full parse to learn the same
+    /// number. The key is sound because the one thing the scan reads —
+    /// `compression_block` rows — is append-only: this manager never rewrites or
+    /// drops one, an append always grows the file, and the crash repair (which
+    /// does drop rows) rewrites the file shorter. A rewrite that keeps the length
+    /// and drops a block row is a shape no writer here produces.
     #[must_use]
     pub fn next_compression_block_id(&self) -> String {
         let mut highest = crate::context::max_block_ordinal(self.file_entries.iter());
         if let Some(path) = self.session_file.as_deref() {
-            // `repair: false`: allocating an id must not rewrite the file.
-            match load_entries_from_file(path, false) {
-                Ok(entries) => {
-                    highest = highest.max(crate::context::max_block_ordinal(entries.iter()));
+            match std::fs::metadata(path) {
+                Ok(metadata) => {
+                    let length = metadata.len();
+                    if let Some(cached) = self.cached_block_ordinal(length) {
+                        highest = highest.max(cached);
+                    } else {
+                        // `repair: false`: allocating an id must not rewrite the
+                        // file.
+                        match load_entries_from_file(path, false) {
+                            Ok(entries) => {
+                                let scanned = crate::context::max_block_ordinal(entries.iter());
+                                self.cache_block_ordinal(length, scanned);
+                                highest = highest.max(scanned);
+                            }
+                            Err(error) => tracing::warn!(
+                                event = "session_block_id_scan_failed",
+                                path = %path.display(),
+                                "cannot read the whole session file while allocating a block \
+                                 id: {error}"
+                            ),
+                        }
+                    }
                 }
                 Err(error) => tracing::warn!(
                     event = "session_block_id_scan_failed",
                     path = %path.display(),
-                    "cannot read the whole session file while allocating a block id: \
-                     {error}"
+                    "cannot stat the session file while allocating a block id: {error}"
                 ),
             }
         }
         format!("b{}", highest + 1)
+    }
+
+    /// The memoized whole-file block ordinal for a file of `length` bytes.
+    ///
+    /// The ordinal is stored before the length: a reader that observes the new
+    /// length therefore observes the ordinal that belongs to it, and a reader
+    /// that misses sees the old length and re-parses (the safe side).
+    fn cached_block_ordinal(&self, length: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        (self.block_id_scan_length.load(Ordering::Relaxed) == length)
+            .then(|| self.block_id_scan_highest.load(Ordering::Relaxed))
+    }
+
+    fn cache_block_ordinal(&self, length: u64, highest: u64) {
+        use std::sync::atomic::Ordering;
+        self.block_id_scan_highest.store(highest, Ordering::Relaxed);
+        self.block_id_scan_length.store(length, Ordering::Relaxed);
     }
 
     /// Journal a block transition (`expanded` / `retired`): a block is never
@@ -367,7 +488,7 @@ impl SessionManager {
         display: bool,
         details: Option<serde_json::Value>,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::CustomMessage {
             payload: uh_types::session::CustomMessageEntry {
@@ -396,7 +517,10 @@ impl SessionManager {
         details: Option<serde_json::Value>,
     ) -> (String, Option<std::io::Error>) {
         self.invalidate_context_cache();
-        let base = self.next_base();
+        let base = match self.next_base() {
+            Ok(base) => base,
+            Err(error) => return (String::new(), Some(error)),
+        };
         let id = base.id.clone().unwrap_or_default();
         self.file_entries.push(FileEntry::CustomMessage {
             payload: uh_types::session::CustomMessageEntry {
@@ -458,7 +582,7 @@ impl SessionManager {
                 format!("Assistant message entry {target_id} not found"),
             )
         })?;
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::ChildUsageAttributed {
             payload: uh_types::session::ChildUsageAttributionEntry {
@@ -491,7 +615,7 @@ impl SessionManager {
     ///
     /// Returns the underlying I/O error when the durable append fails.
     pub fn append_session_info(&mut self, name: &str) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::SessionInfo {
             payload: uh_types::session::SessionInfoEntry {

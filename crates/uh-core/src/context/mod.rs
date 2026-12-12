@@ -10,12 +10,38 @@
 //! Masking is reversible by construction: the JSONL keeps every original
 //! row, and a `compression_block_state` row is what stops a block from
 //! masking its coverage. Decompression therefore restores nothing.
+//!
+//! ## One domain: "on the branch"
+//!
+//! Every journal event is relative to a branch, and "on the branch" means ONE
+//! thing everywhere: the entry ids the branch **renders** — the rows it serves
+//! plus the rows an active block masks
+//! ([`crate::session::SessionContext::branch_entry_ids`]). The rebuild judges a
+//! block's coverage on that set, `decompress` asks the same question of it
+//! ([`Block::coverage_is_on`]), and the fold header names exactly the ranks the
+//! rebuild hides ([`Block::masked_on`]). A base compaction that cuts before a
+//! covered row therefore takes it out of the domain: the block stops masking
+//! that row instead of hiding it for ever.
+//!
+//! ## Journal growth (a decision, not a mechanism)
+//!
+//! Nothing here bounds the journal. A fold costs ~614 B of row metadata plus
+//! its summary plus ~39 B per covered entry id (UUID), and a `decompress` costs
+//! a ~254 B transition row; a 30-entry fold with an 800-token summary is ~4.5 KB.
+//! There is no block compaction and no rotation in V0: the session file grows
+//! for as long as the session lives, and the base compaction (which rewrites the
+//! served context, never the journal) is the only garbage collector. The bound
+//! is therefore operational — rotate a session file at a size the operator
+//! chooses — and a hierarchical block tree (a block covering blocks) is the
+//! design that would make it structural. Deciding it here means a later
+//! implementer reads a decision instead of re-reading the format.
 
 mod block;
 
 pub use block::{
-    claimed_block_id, max_block_ordinal, next_block_id, Block, BlockJournal, CompressionBlock,
-    CompressionBlockState, DuplicateBlockId, COMPRESSION_BLOCK, COMPRESSION_BLOCK_STATE,
+    claimed_block_id, max_block_ordinal, next_block_id, Block, BlockJournal, BlockJournalError,
+    CompressionBlock, CompressionBlockState, JournalDefect, COMPRESSION_BLOCK,
+    COMPRESSION_BLOCK_STATE,
 };
 
 use std::collections::HashSet;

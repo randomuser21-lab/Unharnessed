@@ -624,7 +624,23 @@ pub struct EntryBase {
     pub rest: JsonMap,
 }
 
+/// The last entry ordinal a ref can name.
+///
+/// A ref is the model's only handle on a row: `compress` resolves its ranges
+/// with the fixed five-digit shape `mNNNNN` (see `uh-core`'s
+/// `tools/compress/range.rs`, which accepts exactly five digits), so a row past
+/// this ordinal renders `m100000` — a ref that is readable in a fold header and
+/// that no tool can ever target again. The writer therefore refuses to hand out
+/// an ordinal above this one (the append fails loudly) instead of minting a row
+/// the model can see and never address.
+pub const MAX_ENTRY_SEQ: u64 = 99_999;
+
 /// Stable ref token for a persisted entry ordinal (`m00012`).
+///
+/// Renders whatever ordinal it is given, including one past
+/// [`MAX_ENTRY_SEQ`]: a hand-edited or foreign row must keep its own ref when it
+/// is displayed, and refusing to render would hide the row instead of naming it.
+/// The writer is what refuses the end of the space (see [`MAX_ENTRY_SEQ`]).
 #[must_use]
 pub fn entry_ref(seq: u64) -> String {
     format!("m{seq:05}")
