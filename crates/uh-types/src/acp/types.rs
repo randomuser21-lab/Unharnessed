@@ -93,6 +93,7 @@ pub enum AcpToolKind {
 impl AcpToolKind {
     /// The TS kind map: the model-facing tool is the Python REPL; bash is the
     /// secondary escape hatch.
+    #[must_use]
     pub fn of_tool(tool_name: &str) -> AcpToolKind {
         match tool_name {
             "ipython" | "bash" => AcpToolKind::Execute,
@@ -229,6 +230,11 @@ impl AcpSessionUpdate {
     /// Serialize to the wire value. `ToolCallUpdate::meta` carries a
     /// namespaced `_meta` payload (see [`meta::unharnessed_meta`]); the
     /// producer merges its correlation fields into that payload afterwards.
+    ///
+    /// # Panics
+    ///
+    /// Never for a value built from these structs: every field serializes.
+    #[must_use]
     pub fn to_bare_value(&self) -> Value {
         serde_json::to_value(self).expect("session updates serialize")
     }
@@ -298,6 +304,12 @@ pub enum PromptBlockError {
 /// carrying content this agent cannot represent is rejected, never dropped
 /// silently. An unrecognised block with no content fields is harmless
 /// forward-compatible metadata and is ignored.
+///
+/// # Errors
+///
+/// The first block the agent cannot take: a text or image block whose fields
+/// are not the strings the contract names, or an image in a prompt the session
+/// takes no images in.
 pub fn parse_prompt_blocks(
     prompt: &[Value],
 ) -> Result<(String, Vec<ImageBlock>), PromptBlockError> {
@@ -462,6 +474,7 @@ pub fn session_id_params(params: &Value) -> String {
 }
 
 /// The initialize result with the served capability set.
+#[must_use]
 pub fn initialize_result(product_version: &str) -> InitializeResult {
     InitializeResult {
         protocol_version: 1,
@@ -596,7 +609,7 @@ mod tests {
             config_options: vec![super::super::config_options::SessionConfigOption {
                 id: "model".to_string(),
                 name: "Model".to_string(),
-                kind: "select",
+                kind: "select".to_string(),
                 category: "model".to_string(),
                 current_value: r#"["faux","faux-1"]"#.to_string().into(),
                 options: vec![super::super::config_options::SessionConfigSelectOption {

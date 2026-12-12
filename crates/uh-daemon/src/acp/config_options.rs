@@ -18,7 +18,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Serialize;
 use serde_json::Value;
 use uh_types::ai::Model;
 
@@ -26,43 +25,7 @@ use super::meta::{model_meta, UnharnessedModelMeta};
 use super::producer::UpdateProducer;
 use super::types::AcpSessionUpdate;
 
-/// One selectable value (ACP `SessionConfigSelectOption`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SessionConfigSelectOption {
-    pub value: String,
-    pub name: String,
-    /// The model details on a `model` value ([`super::meta::model_meta`]).
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-/// An option's current value: a select's value id.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum ConfigValue {
-    Select(String),
-}
-
-impl From<String> for ConfigValue {
-    fn from(value: String) -> ConfigValue {
-        ConfigValue::Select(value)
-    }
-}
-
-/// One session configuration option (ACP `SessionConfigOption`): a
-/// `select` with its values.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SessionConfigOption {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub category: String,
-    #[serde(rename = "currentValue")]
-    pub current_value: ConfigValue,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<SessionConfigSelectOption>,
-}
+pub use uh_types::acp::config_options::{SessionConfigOption, SessionConfigSelectOption};
 
 /// The current model as the pickers present it (the TS `state.model`):
 /// identity plus the coarse `reasoning` flag (the no-registry-entry
@@ -297,7 +260,7 @@ pub fn session_config_options(
     let mut options = vec![SessionConfigOption {
         id: "model".to_string(),
         name: "Model".to_string(),
-        kind: "select",
+        kind: "select".to_string(),
         category: "model".to_string(),
         current_value: value.into(),
         options: available,
@@ -313,7 +276,7 @@ pub fn session_config_options(
         options.push(SessionConfigOption {
             id: "thought_level".to_string(),
             name: "Reasoning effort".to_string(),
-            kind: "select",
+            kind: "select".to_string(),
             category: "thought_level".to_string(),
             current_value: thinking_level.to_string().into(),
             options: available_levels
@@ -474,6 +437,7 @@ pub use uh_core::session_engine::provider_adapter::ProviderTargetSlot;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uh_types::acp::config_options::ConfigValue;
 
     fn model(provider: &str, id: &str, name: &str, reasoning: bool) -> Model {
         Model {

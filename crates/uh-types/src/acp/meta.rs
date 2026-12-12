@@ -289,6 +289,7 @@ pub struct UnharnessedCompactionMeta {
 }
 
 /// Wrap an unharnessed payload in its namespaced `_meta` envelope.
+#[must_use]
 pub fn unharnessed_meta(payload: &UnharnessedSessionMeta) -> Value {
     json!({ UNHARNESSED_META_NAMESPACE: payload })
 }
@@ -303,12 +304,13 @@ pub struct UnharnessedModelMeta {
     pub provider: String,
     pub context_window: u64,
     /// `text`, `image`.
-    pub input: Vec<uh_types::ai::ModelInput>,
+    pub input: Vec<crate::ai::ModelInput>,
     /// Dollars per million tokens.
-    pub cost: uh_types::ai::ModelCost,
+    pub cost: crate::ai::ModelCost,
 }
 
 /// The `_meta` of one `model` picker value (`{ unharnessed: { model } }`).
+#[must_use]
 pub fn model_meta(model: &UnharnessedModelMeta) -> Value {
     json!({ UNHARNESSED_META_NAMESPACE: { "model": model } })
 }

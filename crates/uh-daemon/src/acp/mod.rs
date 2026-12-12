@@ -45,7 +45,7 @@ mod jsonrpc;
 mod kernel;
 mod mcp;
 mod mcp_servers;
-mod meta;
+pub(crate) use uh_types::acp::{meta, types};
 mod producer;
 mod prompt;
 mod providers;
@@ -56,7 +56,6 @@ mod skills;
 mod state;
 mod steer;
 mod transport;
-mod types;
 mod usage;
 
 use std::path::{Path, PathBuf};
