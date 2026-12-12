@@ -283,7 +283,7 @@ A skill is a folder with a `SKILL.md` (a name, a one-line description, then inst
 | `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
 
-Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skills`, `.agents/skills` in the project and its parent directories, and the `skills` setting. `--skill <path>` adds one, `--no-skills` turns discovery off.
+Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skills`, `.agents/skills` in the project and its parent directories, and the `skills` setting. `--skill <path>` adds one.
 
 ### `AGENTS.md` / `CLAUDE.md`
 

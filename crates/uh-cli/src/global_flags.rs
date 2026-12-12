@@ -429,7 +429,7 @@ pub fn rotate_global_flags_before_command(
         return args.to_vec();
     }
     // `mcp` parses its own argv strictly (`require_count` /
-    // `parse_mcp_add_args`), so a rotated `--offline` or `--model X` becomes
+    // `parse_mcp_add_args`), so a rotated `--no-session` or `--model X` becomes
     // an unknown option: consume the leading global flags instead of rotating
     // them after the subcommand.
     if positional.value == "mcp" {
@@ -500,9 +500,12 @@ mod tests {
     #[test]
     fn rotates_flags_before_command() {
         let (public, removed) = sets();
-        let rotated =
-            rotate_global_flags_before_command(&args(&["--offline", "status"]), &public, &removed);
-        assert_eq!(rotated, args(&["status", "--offline"]));
+        let rotated = rotate_global_flags_before_command(
+            &args(&["--no-session", "status"]),
+            &public,
+            &removed,
+        );
+        assert_eq!(rotated, args(&["status", "--no-session"]));
     }
 
     #[test]
@@ -548,12 +551,12 @@ mod tests {
 
     #[test]
     fn extracts_help_path_skipping_flag_values() {
-        let path = extract_help_command_path(&args(&["--offline", "status"]), 1);
+        let path = extract_help_command_path(&args(&["--no-session", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
         // `help --resume status` asks about nothing: status is the resume selector.
         let path = extract_help_command_path(&args(&["help", "--resume", "status"]), 1);
         assert_eq!(path, Some(Vec::<String>::new()));
-        let path = extract_help_command_path(&args(&["help", "--offline", "status"]), 1);
+        let path = extract_help_command_path(&args(&["help", "--no-session", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
         let path = extract_help_command_path(&args(&["help", "--", "status"]), 1);
         assert_eq!(path, None);
@@ -574,17 +577,11 @@ mod tests {
         }
         assert!(value.contains("--resume") && value.contains("-r"));
         // Boolean flags.
-        for long in [
-            "--offline",
-            "--verbose",
-            "--no-session",
-            "--continue",
-            "--print",
-        ] {
+        for long in ["--no-session", "--continue", "--print"] {
             assert!(boolean.contains(long), "{long} should be a boolean flag");
         }
         // The two sets are disjoint on the long names.
-        for long in ["--model", "--offline"] {
+        for long in ["--model", "--no-session"] {
             assert!(
                 value.contains(long) != boolean.contains(long),
                 "{long} in exactly one set"

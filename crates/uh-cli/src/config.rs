@@ -52,9 +52,6 @@ fn packaged_manifest_version() -> Option<String> {
     (!version.is_empty()).then(|| version.to_string())
 }
 
-/// `UNHARNESSED_OFFLINE`: truthy values enable offline mode.
-pub const ENV_OFFLINE: &str = "UNHARNESSED_OFFLINE";
-
 /// Expand a leading `~` or `~/` segment against the home directory
 /// (TS `expandTildePath`).
 pub fn expand_tilde_path(path: &str) -> PathBuf {
@@ -97,18 +94,6 @@ pub fn get_session_dir_env_override() -> Option<PathBuf> {
         path = override_dir.as_ref().map_or_else(|| "-".to_string(), |dir| dir.display().to_string()),
     );
     override_dir
-}
-
-/// Truthy environment flag check, matching `isTruthyEnvFlag` in main.ts:
-/// only `1`, `true`, and `yes` (case-insensitive) count.
-pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
-    match value {
-        None => false,
-        Some(value) => {
-            let lower = value.to_ascii_lowercase();
-            value == "1" || lower == "true" || lower == "yes"
-        }
-    }
 }
 
 /// The env-mutating tests serialize on one lock: both HOME mutators in
