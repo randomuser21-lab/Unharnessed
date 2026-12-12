@@ -47,7 +47,8 @@ pub(crate) struct HttpStatusResult {
     pub setup_hint: Option<String>,
 }
 
-fn bearer_token_present(bearer_token_env_var: &str) -> bool {
+/// Whether the environment variable holds a non-empty bearer token.
+pub(crate) fn bearer_token_present(bearer_token_env_var: &str) -> bool {
     std::env::var(bearer_token_env_var).is_ok_and(|value| !value.trim().is_empty())
 }
 
@@ -187,16 +188,7 @@ fn user_server_view(
     config: &McpServerConfig,
     records: &HashMap<String, McpConnectionRecord>,
 ) -> McpPluginView {
-    let disabled = matches!(
-        config,
-        McpServerConfig::Http {
-            enabled: Some(false),
-            ..
-        } | McpServerConfig::Stdio {
-            enabled: Some(false),
-            ..
-        }
-    );
+    let disabled = !config.is_enabled();
     if let McpServerConfig::Stdio { .. } = config {
         return McpPluginView {
             service_id: name.to_string(),

@@ -1,6 +1,5 @@
 //! `AuthStorage`: a trivial in-memory shim kept until the merge that
-//! deletes the surfaces still holding one (provider login/logout flows,
-//! the MCP manager).
+//! deletes the surfaces still holding one (provider login/logout flows).
 //!
 //! There is no credential store anymore: nothing here reads or writes
 //! `auth.json` (a pre-existing file is ignored, warned once per

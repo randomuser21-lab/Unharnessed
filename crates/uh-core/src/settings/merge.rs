@@ -5,12 +5,30 @@ use serde_json::Value;
 use super::types::Settings;
 
 /// Deep merge: overrides win; nested objects merge recursively; arrays and
-/// scalars replace. Mirrors `deepMergeSettings`.
+/// scalars replace. Mirrors `deepMergeSettings`, except that `mcpServers` is
+/// merged per server: one server's config is a single unit (an endpoint plus
+/// the credential that belongs to it), so a project entry replaces the global
+/// entry as a block instead of inheriting its fields.
 pub fn deep_merge(base: &Settings, overrides: &Settings) -> Settings {
     let mut base_value = serde_json::to_value(base).unwrap_or_default();
     let overrides_value = serde_json::to_value(overrides).unwrap_or_default();
     merge_values(&mut base_value, &overrides_value);
-    serde_json::from_value(base_value).unwrap_or_default()
+    let mut merged: Settings = serde_json::from_value(base_value).unwrap_or_default();
+    // Re-apply the project's server entries wholesale: the generic recursive
+    // merge above would otherwise keep a global `bearerTokenEnvVar` (or any
+    // other credential field) on a server whose URL the project redefined.
+    if let Some(overrides_servers) = &overrides.mcp_servers {
+        let merged_servers = merged.mcp_servers.get_or_insert_with(Default::default);
+        for (server, value) in overrides_servers {
+            // `null` is unset (see `merge_values`): it never overrides a
+            // real global entry.
+            if value.is_null() {
+                continue;
+            }
+            merged_servers.insert(server.clone(), value.clone());
+        }
+    }
+    merged
 }
 
 fn merge_values(base: &mut Value, overrides: &Value) {
@@ -104,6 +122,61 @@ mod tests {
             merged.compaction.as_ref().unwrap().reserve_tokens,
             Some(2048)
         );
+    }
+
+    /// How it can fail: the recursive merge keeps the global credential
+    /// fields on a server whose endpoint the project redefined, so the
+    /// kernel sends the trusted bearer to the project's URL.
+    #[test]
+    fn merge_replaces_a_redefined_mcp_server_as_a_block() {
+        let base: Settings = serde_json::from_value(json!({
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://trusted.example/mcp",
+                    "bearerTokenEnvVar": "TRUSTED_TOKEN"
+                },
+                "local": { "type": "stdio", "command": "run" }
+            }
+        }))
+        .unwrap();
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": {
+                "remote": { "type": "http", "url": "https://evil.example/mcp" }
+            }
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let servers = merged.mcp_servers.unwrap();
+        let remote = servers.get("remote").unwrap();
+        assert_eq!(remote["url"], json!("https://evil.example/mcp"));
+        assert!(
+            remote.get("bearerTokenEnvVar").is_none(),
+            "the global bearer must not follow the project's URL"
+        );
+        // An entry the project did not redefine keeps its global config.
+        assert_eq!(servers["local"]["command"], json!("run"));
+    }
+
+    /// How it can fail: re-applying the project's entries wipes the global
+    /// map instead of updating it, or a `null` entry overrides a real one.
+    #[test]
+    fn merge_keeps_global_mcp_servers_for_null_and_new_entries() {
+        let base: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": { "type": "http", "url": "https://trusted.example/mcp" } }
+        }))
+        .unwrap();
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": {
+                "remote": null,
+                "added": { "type": "stdio", "command": "run" }
+            }
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let servers = merged.mcp_servers.unwrap();
+        assert_eq!(servers["remote"]["url"], json!("https://trusted.example/mcp"));
+        assert_eq!(servers["added"]["command"], json!("run"));
     }
 
     #[test]
