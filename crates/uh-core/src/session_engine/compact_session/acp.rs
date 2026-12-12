@@ -225,76 +225,31 @@ fn message_text(message: &SessionAgentMessage) -> String {
     }
 }
 
-/// The active path addressable messages paired with their entry ids, in the
-/// POST-conversion order the `mNNNNN` tags name.
+/// The served context's addressable messages paired with their entry ids, in
+/// model order.
 ///
-/// This MUST mirror the index space `annotate` numbers: `annotate` runs on the
-/// wire messages produced by `engine_convert_to_llm`, which drops bookkeeping
-/// custom rows and excluded bash (see `messages::is_context_message`) and
-/// synthesizes the compaction summary. So we rebuild `build_session_context`
-/// message production WITH entry ids (compaction summary included) and then
-/// apply the SAME drop predicate, keeping the two index spaces aligned.
+/// ONE walk, and it is the served one: [`SessionManager::active_context`] is
+/// the single rebuild (`SessionContext.rows`) that the `<acp>` tags and the
+/// large-result pointers also read. This used to be a private second walk from
+/// the DURABLE leaf, while the served context walks from the SERVED leaf (a
+/// retained row whose disk write failed is served but not durable) — one row
+/// apart, which made every index in this space off by one, silently once refs
+/// replaced positions.
+///
+/// The drop predicate is the one the provider conversion applies
+/// (`messages::is_context_message`), so the surviving list is exactly the
+/// served one, compaction summary included.
 fn addressable(session: &SessionManager) -> Vec<(String, SessionAgentMessage)> {
-    use uh_types::session::{CompactionSummaryMessage, FileEntry};
-    let entries = session.retained_entries();
-    let path = super::branch_entries(entries, session.get_leaf_id());
-    let id_of = |entry: &FileEntry| entry.id().unwrap_or_default().to_string();
-    let push = |entry: &FileEntry, out: &mut Vec<(String, SessionAgentMessage)>| match entry {
-        FileEntry::Message { message, .. } => out.push((id_of(entry), message.clone())),
-        FileEntry::CustomMessage { payload, .. } => out.push((
-            id_of(entry),
-            SessionAgentMessage::Custom(crate::session::create_custom_message(payload, entry)),
-        )),
-        _ => {}
-    };
-    let mut pre: Vec<(String, SessionAgentMessage)> = Vec::new();
-    // Mirror build_session_context: the LAST compaction on the path is the
-    // active boundary; its summary leads, then the retained tail, then the
-    // rows after it.
-    let compaction = path
+    let context = session.active_context();
+    context
+        .rows
         .iter()
-        .rposition(|e| matches!(e, FileEntry::Compaction { .. }));
-    if let Some(ci) = compaction {
-        let payload = match &path[ci] {
-            FileEntry::Compaction { payload, .. } => payload.clone(),
-            _ => unreachable!("compaction index checked above"),
-        };
-        let first_kept_id = payload.first_kept_entry_id.clone();
-        let mut retained: Vec<(String, SessionAgentMessage)> = Vec::new();
-        let mut found_first_kept = false;
-        for entry in &path[..ci] {
-            if id_of(entry) == first_kept_id {
-                found_first_kept = true;
-            }
-            if found_first_kept {
-                push(entry, &mut retained);
-            }
-        }
-        pre.push((
-            id_of(&path[ci]),
-            SessionAgentMessage::CompactionSummary(CompactionSummaryMessage {
-                summary: payload.summary,
-                tokens_before: payload.tokens_before,
-                retained_message_count: Some(retained.len() as u64),
-                custom_instructions: payload.custom_instructions,
-                harness_digest: None,
-                harness_state_fingerprint: None,
-                timestamp: crate::session::timestamp_to_millis(path[ci].timestamp()),
-            }),
-        ));
-        pre.extend(retained);
-        for entry in &path[ci + 1..] {
-            push(entry, &mut pre);
-        }
-    } else {
-        for entry in &path {
-            push(entry, &mut pre);
-        }
-    }
-    // Apply the SAME drop rules the provider conversion applies, so the
-    // surviving (id, message) list is exactly what annotate numbers.
-    pre.retain(|(_, message)| super::super::messages::is_context_message(message));
-    pre
+        .filter_map(|row| {
+            let message = context.messages.get(row.message_index)?;
+            super::super::messages::is_context_message(message)
+                .then(|| (row.entry_id.clone(), message.clone()))
+        })
+        .collect()
 }
 
 /// Run a `compress` call: fold each parsed range into the reversible store, then

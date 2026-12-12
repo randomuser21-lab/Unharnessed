@@ -506,24 +506,34 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // The lifecycle listener below logs the same identity.
     let log_session_id = session_id.clone();
 
-    // The LLM-boundary conversion: the session rules, then — when agent-driven
-    // compaction is on — the `<acp>` history tags, applied AFTER the
-    // large-tool-result placeholders so the tags annotate the final
-    // model-visible messages.
-    let base_convert = crate::session_engine::messages::engine_convert_to_llm();
-    let convert_to_llm_fn: uh_agent::agent_loop::ConvertToLlmFn = if acp_enabled {
-        Arc::new(move |messages| {
-            let base = Arc::clone(&base_convert);
-            Box::pin(async move {
-                let converted = base(messages).await?;
-                Ok(crate::session_engine::compact_session::acp::annotate(
-                    &converted,
-                ))
-            })
+    // The LLM-boundary conversion: the session rules and the large-result
+    // placeholders, plus — when agent-driven compaction is on — the `<acp>`
+    // history tags, all in ONE pass fed by the session's single rebuild
+    // (`SessionContext.rows`). The tag names the row's persisted ref, so
+    // nothing is renumbered per request and the tag survives a restart; the
+    // tag is applied after the placeholder replaced the body, so it annotates
+    // the final model-visible message.
+    let convert_session = Arc::clone(&wiring.session);
+    let convert_to_llm_fn: uh_agent::agent_loop::ConvertToLlmFn = Arc::new(move |messages| {
+        let session = Arc::clone(&convert_session);
+        Box::pin(async move {
+            // The non-ACP path only needs the rows when a pointer has to name
+            // its ref, so the common case never takes the session lock.
+            if !crate::session_engine::messages::boundary_needs_rows(&messages, acp_enabled) {
+                return Ok(crate::session_engine::messages::loop_convert_to_llm_ai(
+                    messages,
+                ));
+            }
+            let context = { session.lock().await.active_context() };
+            Ok(
+                crate::session_engine::messages::loop_convert_to_llm_ai_with_context(
+                    messages,
+                    Some(&context),
+                    acp_enabled,
+                ),
+            )
         })
-    } else {
-        base_convert
-    };
+    });
     let agent = Agent::new(AgentOptions {
         initial_state: AgentInitialState {
             system_prompt: Some(system_prompt.clone()),
