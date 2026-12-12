@@ -339,6 +339,25 @@ async fn execute_context(
         }
         entry.1 += estimate_tokens(&row.message);
     }
+    // The journal's own words for each block: its topic and a preview of the
+    // summary the rebuild serves in the block's place. The originals are in
+    // the session; this is what the user sees without opening it.
+    let summaries: BTreeMap<String, (String, String)> =
+        crate::context::BlockJournal::scan(session.retained_entries()).map_or_else(
+            |_| BTreeMap::new(),
+            |journal| {
+                journal
+                    .blocks()
+                    .iter()
+                    .map(|block| {
+                        (
+                            block.block.block_id.clone(),
+                            (block.block.topic.clone(), block.block.summary.clone()),
+                        )
+                    })
+                    .collect()
+            },
+        );
     let estimate = super::compaction::estimate_context_tokens(&context.messages).tokens;
     drop(session);
     text.push_str("\nactive blocks:");
@@ -358,6 +377,12 @@ async fn execute_context(
                 references.len(),
                 if references.len() == 1 { "y" } else { "ies" },
             );
+            if let Some((topic, summary)) = summaries.get(*block_id) {
+                if !topic.is_empty() {
+                    let _ = write!(text, " — {topic}:");
+                }
+                let _ = write!(text, " {}", summary_preview(summary));
+            }
         }
     }
     match nudge::band_for(estimate, runtime.window) {
@@ -385,6 +410,18 @@ async fn execute_context(
         true,
     ));
     Ok(())
+}
+
+/// The first words of a block's summary, on one line: enough for the user to
+/// recognize what a block holds without dumping a summary the size of a page.
+fn summary_preview(summary: &str) -> String {
+    const MOST: usize = 160;
+    let one_line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MOST {
+        return one_line;
+    }
+    let kept: String = one_line.chars().take(MOST).collect();
+    format!("{kept}…")
 }
 
 /// `/decompress <blockId|mNNNNN>...`: unfold blocks, or restore one entry, by

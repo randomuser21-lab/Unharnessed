@@ -222,6 +222,16 @@ fn context_names_the_block_and_decompress_unfolds_it_exactly_once() {
         "what it saved:\n{context}"
     );
     assert!(context.contains("foldable:"), "what is left:\n{context}");
+    // The block's own words: its topic, and the summary the rebuild serves in
+    // its place (the originals stay in the session).
+    assert!(
+        context.contains("the first exchange:"),
+        "the block's topic:\n{context}"
+    );
+    assert!(
+        context.contains("The user opened with a greeting"),
+        "the block's summary:\n{context}"
+    );
 
     // A result row is the slash-command type, never served to the model.
     let result_rows = custom_rows(&file, "session_slash_command_result");
