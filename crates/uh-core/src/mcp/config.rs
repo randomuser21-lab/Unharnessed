@@ -103,6 +103,63 @@ pub enum McpServerConfig {
 }
 
 impl McpServerConfig {
+    /// Decode the `mcpServers` container one entry at a time: a malformed
+    /// entry is dropped instead of hiding its siblings. The warning names
+    /// the server and a fixed reason only - the serde message quotes the
+    /// offending value, which may be a credential, and this line reaches
+    /// logs and terminals.
+    #[must_use]
+    pub fn parse_server_entries(
+        entries: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Vec<(String, McpServerConfig)> {
+        let Some(entries) = entries else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|(server, config)| {
+                if let Ok(parsed) = serde_json::from_value(config.clone()) {
+                    return Some((server.clone(), parsed));
+                }
+                tracing::warn!(
+                    event = "mcp_error",
+                    server = %server,
+                    reason = "invalid config",
+                    "ignoring invalid MCP server config"
+                );
+                None
+            })
+            .collect()
+    }
+
+    /// Parse and validate an HTTP(S) MCP endpoint: an absolute http(s) URL
+    /// with no embedded credentials, and - for plain http - a loopback or
+    /// private host (the kernel's cleartext rule). Returns the WHATWG
+    /// normalization of the URL, i.e. the form stored in settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the violated rule, never the raw URL (it
+    /// may carry embedded credentials).
+    pub fn parse_http_url(raw: &str) -> Result<url::Url, String> {
+        let parsed = url::Url::parse(raw).map_err(|_| "Invalid MCP URL".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err("MCP URL must be an http(s) URL without embedded credentials.".to_string());
+        }
+        if parsed.scheme() == "http"
+            && !Self::allows_plaintext_http(parsed.host_str().unwrap_or_default())
+        {
+            return Err(
+                "MCP endpoint requires https:// (plain http is only allowed for loopback or private hosts)."
+                    .to_string(),
+            );
+        }
+        Ok(parsed)
+    }
+
     #[must_use]
     pub fn server_type(&self) -> &'static str {
         match self {
@@ -339,6 +396,24 @@ mod tests {
             serde_json::json!({"type": "stdio", "command": "npx", "env": {"TOKEN": {}}})
         )
         .is_err());
+    }
+
+    // How parse_server_entries can fail: one malformed entry hides its
+    // siblings, or an absent container is not an empty one.
+    #[test]
+    fn server_entries_are_parsed_one_by_one() {
+        let entries = serde_json::json!({
+            "valid": {"type": "http", "url": "https://e.example/mcp"},
+            "invalid": {"type": "http"},
+            "also-valid": {"type": "stdio", "command": "npx"}
+        });
+        let mut names: Vec<String> = McpServerConfig::parse_server_entries(entries.as_object())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["also-valid", "valid"]);
+        assert_eq!(McpServerConfig::parse_server_entries(None), Vec::new());
     }
 
     // How the cleartext rule can fail: a loopback name (or not, a suffix

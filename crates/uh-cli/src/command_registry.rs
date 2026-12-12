@@ -52,7 +52,11 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "Add an HTTP or stdio MCP server",
     )
     .description("For stdio, use: mcp add <name> [--cwd <dir>] [--env CHILD=SOURCE] -- <command> [args...]"),
-    CommandSpec::new(&["mcp", "list"], "mcp list", "List user MCP servers"),
+    CommandSpec::new(
+        &["mcp", "list"],
+        "mcp list",
+        "List MCP servers from the global settings",
+    ),
     CommandSpec::new(&["mcp", "get"], "mcp get <name>", "Show a user MCP server"),
     CommandSpec::new(&["mcp", "remove"], "mcp remove <name>", "Remove a user MCP server"),
     CommandSpec::new(&["model"], "model list [search]", "Inspect available models"),

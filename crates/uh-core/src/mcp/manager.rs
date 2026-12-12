@@ -79,25 +79,8 @@ impl McpManager {
                 let settings =
                     crate::settings::SettingsManager::create(&servers_cwd, &servers_agent_dir);
                 Some(
-                    settings
-                        .settings()
-                        .mcp_servers
-                        .clone()
-                        .unwrap_or_default()
+                    McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
                         .into_iter()
-                        .filter_map(|(server, config)| {
-                            match serde_json::from_value::<McpServerConfig>(config) {
-                                Ok(parsed) => Some((server, parsed)),
-                                Err(error) => {
-                                    tracing::warn!(
-                                        event = "mcp_error",
-                                        server = %server,
-                                        "ignoring invalid MCP server config: {error}"
-                                    );
-                                    None
-                                }
-                            }
-                        })
                         .collect(),
                 )
             }),

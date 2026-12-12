@@ -1,0 +1,56 @@
+{
+  "mcp_server_configs": {
+    "http": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "X-Api-Key": "header-value" },
+      "bearerTokenEnvVar": "MCP_TOKEN",
+      "enabled": false,
+      "enabledTools": ["search", "fetch"],
+      "disabledTools": ["delete"],
+      "startupTimeoutMs": 5000,
+      "callTimeoutMs": 1500
+    },
+    "stdio": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "example-server"],
+      "cwd": "/tmp",
+      "env": { "TOKEN": { "env": "SRC" } }
+    }
+  },
+  "acp_mcp_server_configs": {
+    "http": {
+      "type": "http",
+      "name": "session-http",
+      "url": "https://mcp.example.com/sse",
+      "headers": { "X-Session": "value" }
+    },
+    "stdio": {
+      "type": "stdio",
+      "name": "session-stdio",
+      "command": "run-server",
+      "args": ["--stdio"],
+      "cwd": "/tmp",
+      "env": { "LITERAL": "literal-value" }
+    }
+  },
+  "connection_view": {
+    "connectionId": "session-http",
+    "serviceId": null,
+    "label": "session-http",
+    "status": "connected",
+    "usesOauth": false,
+    "transport": "http",
+    "loginPending": null,
+    "source": "acp",
+    "setupHint": null
+  },
+  "urls": [
+    { "url": "https://mcp.example.com/sse", "kernel_ok": true },
+    { "url": "http://127.0.0.1:3000/mcp", "kernel_ok": true },
+    { "url": "http://192.168.1.1:8080/mcp", "kernel_ok": true },
+    { "url": "http://mcp.example.com/mcp", "kernel_ok": false },
+    { "url": "http://[::127.0.0.1]:3000/mcp", "kernel_ok": false }
+  ]
+}
