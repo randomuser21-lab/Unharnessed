@@ -200,12 +200,21 @@ fn bare_dash_is_unknown_option() {
 }
 
 #[test]
-fn list_models_bare_outside_internal_is_removed() {
-    let parsed = parse(&["--list-models"]);
-    assert_eq!(
-        last_error(&parsed),
-        "--list-models was removed. Use \"unharnessed model list [search]\"."
-    );
+fn list_models_arrives_only_through_the_internal_verb() {
+    // A user spelling the old flag gets the ordinary unknown-option error.
+    assert_eq!(last_error(&parse(&["--list-models"])), "Unknown option: --list-models");
+
+    let bare = parse(&[INTERNAL_RUNTIME_COMMAND_MARKER, LIST_MODELS_VERB]);
+    assert_eq!(bare.list_models, Some(None));
+    assert_eq!(bare.messages.len(), 0);
+
+    let search = parse(&[
+        INTERNAL_RUNTIME_COMMAND_MARKER,
+        LIST_MODELS_VERB,
+        "gpt",
+    ]);
+    assert_eq!(search.list_models, Some(Some("gpt".to_string())));
+    assert_eq!(search.messages.len(), 0);
 }
 
 #[test]

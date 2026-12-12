@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::args::{parse_args, INTERNAL_RUNTIME_COMMAND_MARKER};
+use crate::args::{parse_args, INTERNAL_RUNTIME_COMMAND_MARKER, LIST_MODELS_VERB};
 
 use crate::command_registry::{
     format_command_help, format_top_level_help, get_child_command_specs, get_command_spec,
@@ -104,7 +104,7 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     let rest: Vec<String> = args[1..].to_vec();
     match command {
         "mcp" => run_mcp(&rest),
-        "model" => rewrite_nested_command("model", "list", "--list-models", &rest),
+        "model" => rewrite_nested_command("model", "list", LIST_MODELS_VERB, &rest),
         _ => continue_with(args.clone()),
     }
 }
