@@ -345,6 +345,11 @@ pub(crate) struct Chat {
     thinking: Option<(usize, usize)>,
     /// The compaction under way: its turn and its place there.
     compacting: Option<(usize, usize)>,
+    /// The last nudge the agent published, and the last forced compaction
+    /// turn: both are published as they stand, so only a change in them is
+    /// news in the conversation.
+    nudged: Option<(u64, String)>,
+    forced: Option<(Option<u64>, bool)>,
 }
 
 mod answer;

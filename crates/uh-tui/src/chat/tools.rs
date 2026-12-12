@@ -109,6 +109,19 @@ impl Chat {
         if let Some(fold) = meta.get("context_fold").filter(|value| !value.is_null()) {
             self.folded(now, turn, fold);
         }
+        // What the dynamic compaction decided on this turn's own context: a
+        // nudge armed for the next request, and the forced compaction turn it
+        // can escalate to. Both leave no trace otherwise, and the turn they
+        // cause lands with no word of why.
+        if let Some(nudge) = meta.get("context_nudge").filter(|value| !value.is_null()) {
+            self.nudged(now, turn, nudge);
+        }
+        if let Some(request) = meta
+            .get("context_compaction_request")
+            .filter(|value| !value.is_null())
+        {
+            self.forced(now, turn, request);
+        }
         self.context_seen(meta);
         // Our prompt ends with its answer; a turn the agent started, here.
         if meta.get("phase").and_then(Value::as_str) == Some("responseBoundary")
@@ -297,6 +310,61 @@ impl Chat {
                 *expanded = !active.contains(&block_id.as_str());
             }
         }
+    }
+
+    /// A nudge was armed for the next request (`_meta.unharnessed.context_nudge`):
+    /// the band it fired in (`45`, `75`, `95`: the threshold, never the fill)
+    /// and the exact text that request's tail will carry. Said when it is
+    /// armed, and not again for the same one: the agent publishes a nudge as
+    /// long as it stands.
+    pub(super) fn nudged(&mut self, now: f64, turn: usize, nudge: &Value) {
+        let Some(band) = nudge.get("band").and_then(Value::as_u64) else {
+            return;
+        };
+        let text = clean(nudge.get("text").and_then(Value::as_str).unwrap_or_default());
+        if self.nudged.as_ref() == Some(&(band, text.clone())) {
+            return;
+        }
+        self.nudged = Some((band, text));
+        self.notice(
+            now,
+            turn,
+            Tone::Info,
+            format!(
+                "The context passed {band}%: the next request carries a nudge to fold what it no longer needs."
+            ),
+        );
+    }
+
+    /// The forced compaction turn was admitted (`_meta.unharnessed.context_compaction_request`):
+    /// the band it was issued in (absent below every band, for a `/compact`)
+    /// and whether the engine escalated to it or the user asked for it. Said
+    /// when it is admitted, and not again for the same one.
+    pub(super) fn forced(&mut self, now: f64, turn: usize, request: &Value) {
+        let band = request.get("band").and_then(Value::as_u64);
+        let escalation = request.get("escalation").and_then(Value::as_bool) == Some(true);
+        if self.forced == Some((band, escalation)) {
+            return;
+        }
+        self.forced = Some((band, escalation));
+        let (tone, text) = match (escalation, band) {
+            // Nobody asked for this turn: the engine escalated the threshold
+            // into a compaction of its own.
+            (true, Some(band)) => (
+                Tone::Warning,
+                format!("The context passed {band}%: a compaction turn started on its own."),
+            ),
+            (true, None) => (
+                Tone::Warning,
+                "A compaction turn started on its own.".to_string(),
+            ),
+            // The user's own `/compact`: the prompt is on screen already.
+            (false, _) => (
+                Tone::Info,
+                "A compaction turn started for your /compact.".to_string(),
+            ),
+        };
+        self.notice(now, turn, tone, text);
     }
 
     /// Said once per turn.
@@ -567,3 +635,4 @@ mod tests {
         assert_eq!(folds(&chat).len(), 2);
     }
 }
+
