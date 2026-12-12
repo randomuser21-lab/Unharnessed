@@ -65,7 +65,7 @@ impl Filter {
         }
         // Most specific first: `level_enabled` then stops at the first match
         // instead of walking the whole list on every event and span.
-        directives.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        directives.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
         Self {
             default: default.unwrap_or(LevelFilter::INFO),
             directives,
@@ -116,7 +116,7 @@ impl Filter {
 
 /// Whether a directive target covers a callsite's module path: the path itself,
 /// or a prefix ending on a `::` segment boundary, so `uh_core::mcp` covers
-/// `uh_core::mcp::manager` but never `uh_core::mcp2` (EnvFilter matches that
+/// `uh_core::mcp::manager` but never `uh_core::mcp2` (`EnvFilter` matches that
 /// one, which silently widens a directive).
 fn matches_prefix(target: &str, prefix: &str) -> bool {
     target == prefix
@@ -129,7 +129,8 @@ fn matches_prefix(target: &str, prefix: &str) -> bool {
 /// case-insensitive, with the numeric spellings `LevelFilter::from_str` also
 /// takes (`01`, `+1`) — plus `none` as an alias of `off`. An empty value is
 /// rejected rather than read as tracing's `ERROR` default: `uh_core=` is a
-/// typo or a half-written EnvFilter TRACE directive, not a request for errors.
+/// typo or a half-written `EnvFilter` TRACE directive, not a request for
+/// errors.
 fn parse_level(value: &str) -> Option<LevelFilter> {
     if value.eq_ignore_ascii_case("none") {
         return Some(LevelFilter::OFF);
