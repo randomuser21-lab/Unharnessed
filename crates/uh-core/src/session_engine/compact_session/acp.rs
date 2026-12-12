@@ -63,6 +63,15 @@
 //!     (the count must be the masking walk's, not the journal's; the journal's
 //!     answer — "covers rows this branch no longer holds" — belongs to the
 //!     block's own `decompress` receipt).
+//!
+//! `toFile` (its own list is in `facp_tests` below):
+//! 20. a call with NOTHING to write creates a zero-byte file and answers with
+//!     a success line (already expanded / rewound / retired / active but
+//!     serving no row);
+//! 21. a relative `toFile` target resolves against the PROCESS cwd, not the
+//!     session's, and the receipt names the caller's string, not the path;
+//! 22. the archive walk asks `Vec::contains` per served row per block and
+//!     composes the whole file in a `String` under the session lock.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -762,7 +771,13 @@ impl BlockOutcome {
     /// archive.
     fn skipped_line(&self, block_id: &str) -> String {
         match self {
-            Self::Expand { maskable: true } => String::new(),
+            // Unreachable from the receipt (a writable block takes the other
+            // arm there); it is the reason a `toFile` call with NOTHING to
+            // write names for a block that is active but serves no row here.
+            Self::Expand { maskable: true } => format!(
+                "- {block_id} NOT written: it is active on this branch, but none of its covered \
+                 rows is served here"
+            ),
             Self::Expand { maskable: false } => format!(
                 "- {block_id} NOT written: it covers rows this branch no longer holds, so the \
                  branch holds none of its text"
@@ -802,8 +817,8 @@ impl BlockOutcome {
 /// # Errors
 ///
 /// Returns an error for an empty selector, an unknown block id or an unknown
-/// ref (named), a `toFile` target that already exists, a file write failure, or
-/// a journal append failure.
+/// ref (named), a `toFile` call with nothing to write, a `toFile` target that
+/// already exists, a file write failure, or a journal append failure.
 pub async fn acp_decompress(
     rt: &AcpRuntime,
     block_ids: &[String],
@@ -910,33 +925,105 @@ pub async fn acp_decompress(
 
     // `toFile`: the bytes go to disk and the context is left as it is.
     if let Some(path) = to_file {
-        let mut body = String::new();
+        // C4: the kernel resolved a relative target against the PROCESS cwd,
+        // which is wherever the daemon started (`~`), while every other path
+        // this session's tools resolve — `ipython` included — belongs to the
+        // SESSION cwd. `decompress({toFile:"entry.md"})` in a session opened on
+        // `~/projet/x` wrote `~/entry.md`: outside the project, or into another
+        // session's tree on the same home, and nothing said so. The target is
+        // resolved once, here, and the receipt names the absolute path so the
+        // model can read the archive back with a tool that shares that cwd.
+        let target = to_file_target(session.get_cwd(), path);
+        // C8: the walk was the only SUPERLINEAR path in the feature. `coverage`
+        // is a `Vec<String>`, and the archive loop asked `contains` once per
+        // served row per block: O(blocks x rows x coverage) string comparisons
+        // — 50 M of them on a 10 000-row branch that was never compacted — for
+        // an index that depends on the journal alone. One hash set per writable
+        // block, built once, is O(blocks x rows + blocks x coverage). And the
+        // body was composed in a `String` before the write, so a 30 MB archive
+        // was 30 MB of RAM under the session lock: the rows go straight to the
+        // file through a `BufWriter`, and the byte count is counted as it is
+        // written (the receipt's number and the file's size must agree).
+        let mut writable: Vec<(&str, HashSet<&str>)> = Vec::with_capacity(outcomes.len());
         for (block_id, outcome) in &outcomes {
-            let Some(block) = journal.get(block_id) else {
-                continue;
-            };
             if !matches!(outcome, BlockOutcome::Expand { maskable: true }) {
                 continue;
             }
-            for entry in &entries {
-                if block.block.coverage.contains(&entry.entry_id) {
-                    if !body.is_empty() {
-                        body.push_str("\n\n");
+            let Some(block) = journal.get(block_id) else {
+                continue;
+            };
+            writable.push((
+                block_id.as_str(),
+                block
+                    .block
+                    .coverage
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<HashSet<&str>>(),
+            ));
+        }
+        let any_row = writable.iter().any(|(_, coverage)| {
+            entries
+                .iter()
+                .any(|entry| coverage.contains(entry.entry_id.as_str()))
+        });
+        // C9: a call with nothing to write used to create a ZERO-BYTE file and
+        // answer with a success line. The model believed it had archived rows
+        // that are served in the context instead (already expanded), or that
+        // the branch no longer holds (rewound), or that it may never unfold
+        // again (retired) — and the next compaction left that detail nowhere.
+        // Nothing to write is an ERROR that names the outcome, and no file is
+        // created: an empty archive is indistinguishable from a full one by
+        // every check the model can run.
+        if !any_row && restored.is_empty() {
+            let mut reasons = String::new();
+            for (block_id, outcome) in &outcomes {
+                let _ = writeln!(reasons, "{}", outcome.skipped_line(block_id));
+            }
+            anyhow::bail!(
+                "decompress: nothing to write to {} \u{2014} nothing was written and no file \
+                 was created.\n{reasons}",
+                target.display()
+            );
+        }
+        let bytes = write_new_file_streaming(&target, |out| {
+            use std::io::Write as _;
+            let mut written: u64 = 0;
+            let mut first = true;
+            let mut separator =
+                |out: &mut dyn std::io::Write, written: &mut u64| -> std::io::Result<()> {
+                    if first {
+                        first = false;
+                        return Ok(());
                     }
-                    let _ = writeln!(body, "# {block_id} {}", entry.reference);
-                    body.push_str(&entry_text(&entry.message));
+                    out.write_all(b"\n\n")?;
+                    *written += 2;
+                    Ok(())
+                };
+            for (block_id, coverage) in &writable {
+                for entry in &entries {
+                    if !coverage.contains(entry.entry_id.as_str()) {
+                        continue;
+                    }
+                    separator(out, &mut written)?;
+                    let header = format!("# {block_id} {}\n", entry.reference);
+                    out.write_all(header.as_bytes())?;
+                    written += header.len() as u64;
+                    let text = entry_text(&entry.message);
+                    out.write_all(text.as_bytes())?;
+                    written += text.len() as u64;
                 }
             }
-        }
-        for (entry, text) in &restored {
-            if !body.is_empty() {
-                body.push_str("\n\n");
+            for (entry, text) in &restored {
+                separator(out, &mut written)?;
+                let header = format!("# {}\n", entry.reference);
+                out.write_all(header.as_bytes())?;
+                written += header.len() as u64;
+                out.write_all(text.as_bytes())?;
+                written += text.len() as u64;
             }
-            let _ = writeln!(body, "# {}", entry.reference);
-            body.push_str(text);
-        }
-        let bytes = body.len();
-        write_new_file(std::path::Path::new(path), &body)?;
+            Ok(written)
+        })?;
         // The receipt is the surface the model reads as a FACT, so it says what
         // the file holds and what it does not: a skipped block (already
         // expanded, retired, unparsable, off this branch) used to vanish from
@@ -966,8 +1053,9 @@ pub async fn acp_decompress(
             );
         }
         return Ok(format!(
-            "decompress: {bytes} byte(s) written to {path} (the file holds exactly these rows; \
-             the context was not inflated)\n{receipt}"
+            "decompress: {bytes} byte(s) written to {} (the file holds exactly these rows; \
+             the context was not inflated)\n{receipt}",
+            target.display()
         ));
     }
 
@@ -1195,8 +1283,34 @@ fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
     Some(rest.split([' ', '>']).next().unwrap_or_default())
 }
 
-/// Write `body` to `path` WITHOUT ever replacing an existing file, and leave
-/// nothing behind on a failed write.
+/// Where a `toFile` target actually lands.
+///
+/// An absolute path is taken as it is; a relative one is resolved against the
+/// SESSION's cwd (never the process's).
+fn to_file_target(cwd: &std::path::Path, path: &str) -> std::path::PathBuf {
+    let requested = std::path::Path::new(path);
+    if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        cwd.join(requested)
+    }
+}
+
+/// The whole-body convenience over [`write_new_file_streaming`], kept for the
+/// test that pins the file's mode, its exclusivity and its cleanup: production
+/// streams the archive and never holds it.
+#[cfg(test)]
+pub(crate) fn write_new_file(path: &std::path::Path, body: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    write_new_file_streaming(path, |out| {
+        out.write_all(body.as_bytes())?;
+        Ok(body.len() as u64)
+    })
+    .map(|_| ())
+}
+
+/// Create `path` exclusively and privately, let `emit` stream into it, and
+/// return the bytes `emit` reports.
 ///
 /// Two guarantees, both from the tool's own promise ("decompress never
 /// overwrites a file"):
@@ -1209,7 +1323,16 @@ fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
 /// - a write that fails part-way (a full disk) removes what it created: the
 ///   partial file used to stay, and the next attempt on that path was refused
 ///   with "already exists" for bytes the failed call had written itself.
-pub(crate) fn write_new_file(path: &std::path::Path, body: &str) -> anyhow::Result<()> {
+///
+/// One writer for both callers, so the promises live in one place: the file is
+/// created with `create_new` (a file that appeared between any check and this
+/// call is never truncated) and 0600, the write is buffered, and a failure
+/// REMOVES the file — a partial archive that answers "already exists" to its
+/// own retry is worse than no file at all.
+fn write_new_file_streaming(
+    path: &std::path::Path,
+    emit: impl FnOnce(&mut std::io::BufWriter<&mut std::fs::File>) -> std::io::Result<u64>,
+) -> anyhow::Result<u64> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -1227,14 +1350,18 @@ pub(crate) fn write_new_file(path: &std::path::Path, body: &str) -> anyhow::Resu
             anyhow::bail!("decompress: create {}: {error}", path.display());
         }
     };
-    if let Err(error) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
-        // The body is incomplete: a partial archive that answers "already
-        // exists" to its own retry is worse than no file at all.
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        anyhow::bail!("decompress: write {}: {error}", path.display());
+    let mut out = std::io::BufWriter::new(&mut file);
+    let filled = emit(&mut out).and_then(|written| out.flush().map(|()| written));
+    drop(out);
+    match filled {
+        Ok(written) => Ok(written),
+        Err(error) => {
+            // The body is incomplete: nothing partial stays behind.
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            anyhow::bail!("decompress: write {}: {error}", path.display());
+        }
     }
-    Ok(())
 }
 
 /// The blocks a session journal holds, for an unknown-id refusal to name them.
@@ -1250,5 +1377,285 @@ fn known_blocks(journal: &BlockJournal) -> String {
         "the journal holds no block yet".to_string()
     } else {
         format!("known: {}", ids.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod facp_tests {
+    //! `toFile`, three reviews: the empty archive, the working directory, the
+    //! cost of the write walk.
+    //!
+    //! Failure list (written BEFORE the code; each `xNN` names one way it can
+    //! go wrong, and came from the review reports, not from this file):
+    //!
+    //! The empty archive (tools C9):
+    //!  x1a. a block that was already expanded is asked for with `toFile`, and
+    //!       the call hands back an EMPTY FILE and a success: the model believes
+    //!       it archived rows that are served in the context instead;
+    //!  x1b. same for a block whose coverage a rewind took off the branch (the
+    //!       branch holds none of its text);
+    //!  x1c. same for a retired block (audit-only, never served again);
+    //!  x1d. the guard must not overreach: a call that writes ONE block and
+    //!       skips another still writes the file and still names the skip.
+    //!
+    //! The working directory (security C4):
+    //!  x2a. a relative `toFile` resolves against the PROCESS cwd, while the
+    //!       `ipython` tool of the same session runs in the SESSION cwd: the
+    //!       archive lands outside the project, or in another session's tree;
+    //!  x2b. the receipt names the string the caller passed, so nothing tells
+    //!       the model (or the operator) where the bytes actually went.
+    //!
+    //! The write walk (perf C8):
+    //!  x3a. `Block::coverage` is a `Vec<String>` and the write walk asks
+    //!       `contains` per served row per block: O(blocks x rows x coverage)
+    //!       string comparisons on a branch that is never compacted;
+    //!  x3b. the whole archive is composed in a `String` first, so a 30 MB
+    //!       archive is 30 MB of RAM under the session lock;
+    //!  x3c. whatever the shape, the bytes the receipt claims are the bytes on
+    //!       disk (a streamed count that drifts from the file is worse than the
+    //!       buffer it replaced).
+    use super::*;
+    use crate::session::manager::SessionManager;
+    use uh_types::session::AgentMessage;
+
+    const SUMMARY: &str = "The user asked for the opening rows, the assistant read them, and \
+         every marker value was reported back in full.";
+
+    fn row(text: &str) -> AgentMessage {
+        AgentMessage::User(uh_types::ai::UserMessage {
+            content: uh_types::ai::UserContent::Text(text.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn seed(session: &mut SessionManager, count: usize, tokens: usize) -> Vec<String> {
+        for index in 0..count {
+            let mut text = format!("row {index} marker-{index}");
+            while text.chars().count() < tokens * 4 {
+                text.push_str(" filler");
+            }
+            session.append_message(row(&text)).expect("append");
+        }
+        session
+            .retained_entries()
+            .iter()
+            .filter_map(uh_types::session::FileEntry::ref_id)
+            .collect()
+    }
+
+    fn fold(session: &mut SessionManager, range: &str, summary: &str) -> String {
+        let content = format!("{range} topic\n{summary}");
+        let window = crate::session_engine::compaction_arms::WindowCredit::default();
+        window.open();
+        let receipt = crate::tools::compress::exec::execute(session, "call-1", &content, &window)
+            .expect("executor");
+        assert!(receipt.applied, "{}", receipt.text);
+        receipt.text
+    }
+
+    fn runtime(session: SessionManager) -> AcpRuntime {
+        AcpRuntime::new(Arc::new(tokio::sync::Mutex::new(session)), 100_000, 100)
+    }
+
+    /// One block b1 over the first three of twelve rows, in a session whose cwd
+    /// is `cwd` (the directory `toFile` must resolve against).
+    fn folded(cwd: &std::path::Path) -> (SessionManager, Vec<String>) {
+        let mut session = SessionManager::in_memory(cwd);
+        let refs = seed(&mut session, 12, 700);
+        fold(&mut session, &format!("{}–{}", refs[0], refs[2]), SUMMARY);
+        (session, refs)
+    }
+
+    fn retire(session: &mut SessionManager, block_id: &str) {
+        session
+            .append_compression_block_state(&crate::context::CompressionBlockState::retired(
+                block_id,
+            ))
+            .expect("retire");
+    }
+
+    // x1a (tools C9): an already-expanded block has nothing to write, and an
+    // empty archive plus a success is the one answer a model cannot check.
+    #[tokio::test]
+    async fn x1a_to_file_refuses_a_block_that_is_already_expanded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, _refs) = folded(dir.path());
+        let rt = runtime(session);
+        acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        let target = dir.path().join("b1.md");
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .expect_err("nothing to write is an error, not an empty file")
+            .to_string();
+        assert!(error.contains("already expanded"), "{error}");
+        assert!(
+            !target.exists(),
+            "the refused call writes no file: {}",
+            target.display()
+        );
+    }
+
+    // x1b (tools C9): a rewind took the coverage off this branch, so the branch
+    // holds none of the block's text.
+    #[tokio::test]
+    async fn x1b_to_file_refuses_a_block_the_branch_no_longer_covers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, refs) = folded(dir.path());
+        let rt = runtime(session);
+        {
+            let mut session = rt.session.lock().await;
+            let inside = session
+                .retained_entries()
+                .iter()
+                .find(|entry| entry.ref_id().as_deref() == Some(refs[0].as_str()))
+                .expect("the first covered row")
+                .id()
+                .expect("row id")
+                .to_string();
+            session.branch(&inside);
+        }
+        let target = dir.path().join("b1.md");
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .expect_err("a block the branch does not hold has nothing to write")
+            .to_string();
+        assert!(error.contains("no longer holds"), "{error}");
+        assert!(!target.exists(), "{}", target.display());
+    }
+
+    // x1c (tools C9): a retired block never masks again, so its text is not
+    // served and not archived either.
+    #[tokio::test]
+    async fn x1c_to_file_refuses_a_retired_block() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut session, _refs) = folded(dir.path());
+        retire(&mut session, "b1");
+        let rt = runtime(session);
+        let target = dir.path().join("b1.md");
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .expect_err("a retired block has nothing to write")
+            .to_string();
+        assert!(error.contains("retired"), "{error}");
+        assert!(!target.exists(), "{}", target.display());
+    }
+
+    // x1d (tools C9): the guard is on an EMPTY body, not on the call: one
+    // writable block still produces the archive, and the skipped block is still
+    // named in the receipt.
+    #[tokio::test]
+    async fn x1d_a_partial_archive_still_writes_and_still_names_the_skip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut session = SessionManager::in_memory(dir.path());
+        let refs = seed(&mut session, 12, 2_000);
+        fold(&mut session, &format!("{}–{}", refs[0], refs[1]), SUMMARY);
+        fold(&mut session, &format!("{}–{}", refs[2], refs[3]), SUMMARY);
+        let rt = runtime(session);
+        acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        let target = dir.path().join("dump.md");
+        let out = acp_decompress(
+            &rt,
+            &["b1".to_string(), "b2".to_string()],
+            &[],
+            target.to_str(),
+        )
+        .await
+        .expect("b2 is writable, so the call writes");
+        assert!(out.contains("b1 NOT written"), "{out}");
+        assert!(out.contains("b2 written"), "{out}");
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("marker-2"), "b2's coverage is in the file");
+        assert!(!written.contains("marker-0"), "b1's coverage is not: {out}");
+    }
+
+    // x2a (security C4): a relative `toFile` belongs to the SESSION, like every
+    // other path the session's tools resolve.
+    #[tokio::test]
+    async fn x2a_to_file_resolves_against_the_session_cwd() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, _refs) = folded(dir.path());
+        let rt = runtime(session);
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], Some("entry.md"))
+            .await
+            .expect("a relative path is resolved, not refused");
+        let expected = dir.path().join("entry.md");
+        assert!(
+            expected.exists(),
+            "the archive lands in the session's own directory: {out}"
+        );
+        let session = rt.session.lock().await;
+        // x2b: and the receipt says where, so the model can read it back with a
+        // tool that has the same cwd.
+        assert!(
+            out.contains(&expected.display().to_string()),
+            "the receipt names the absolute path: {out}"
+        );
+        assert_eq!(session.get_cwd(), dir.path());
+    }
+
+    // x2b (security C4): an absolute target is the caller's own choice and is
+    // taken as it is — the session cwd is never prefixed onto it.
+    #[tokio::test]
+    async fn x2b_an_absolute_to_file_target_is_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let (session, _refs) = folded(dir.path());
+        let rt = runtime(session);
+        let target = elsewhere.path().join("abs.md");
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .unwrap();
+        assert!(target.exists(), "{out}");
+        assert!(
+            !dir.path().join("abs.md").exists(),
+            "the session cwd is not prefixed onto an absolute path: {out}"
+        );
+        assert!(out.contains(&target.display().to_string()), "{out}");
+    }
+
+    // x3c (perf C8): the byte count the receipt claims is the size on disk. A
+    // streamed write that miscounts is worse than the buffer it replaces,
+    // because the model checks the archive by the number it was given.
+    #[tokio::test]
+    async fn x3c_the_receipt_byte_count_is_the_file_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, refs) = folded(dir.path());
+        let rt = runtime(session);
+        let target = dir.path().join("archive.md");
+        let out = acp_decompress(
+            &rt,
+            &["b1".to_string()],
+            &[refs[1].clone()],
+            target.to_str(),
+        )
+        .await
+        .unwrap();
+        let claimed: u64 = out
+            .split("decompress: ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("the receipt carries a byte count: {out}"));
+        let on_disk = std::fs::metadata(&target).unwrap().len();
+        assert_eq!(claimed, on_disk, "{out}");
+        // The rows are in branch order: b1's coverage first, then the ref, and
+        // each row is introduced by its own header line.
+        let written = std::fs::read_to_string(&target).unwrap();
+        let headings: Vec<&str> = written
+            .lines()
+            .filter(|line| line.starts_with("# "))
+            .collect();
+        assert_eq!(headings.len(), 4, "{headings:?}");
+        assert!(headings[0].starts_with("# b1 m"), "{headings:?}");
+        assert!(headings[3].starts_with("# m"), "{headings:?}");
+        assert!(
+            written.contains(&format!("# {}", refs[1])),
+            "the ref section is headed by its own ref: {headings:?}"
+        );
     }
 }
