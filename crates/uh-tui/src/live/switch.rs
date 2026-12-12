@@ -56,13 +56,25 @@ impl Session {
         let held =
             |id: &String| (self.leaving.iter()).any(|leaving| leaving.held.as_ref() == Some(id));
         if !saved {
-            // Killed before it saved its kernel: the conversation that waited
-            // for it must not open on a kernel that was never written.
+            // Killed before it saved its kernel: a conversation that waited
+            // for it must not open on a kernel that was never written. The
+            // session waited for that agent and has none left, so it goes on
+            // with a new chat (what waits in the message box comes back to
+            // it) rather than wait for a conversation that will never come.
+            let waited = self
+                .next
+                .as_ref()
+                .is_some_and(|(id, _)| leaving.held.as_ref() == Some(id));
             let now = self.now();
-            self.chat.told(
-                now,
-                "The conversation that was waiting was not opened: the agent did not save its kernel.",
-            );
+            if waited {
+                self.turn_to(None);
+                self.chat.told(
+                    now,
+                    "The conversation that was waiting was not opened: the agent did not save its kernel. This is a new chat.",
+                );
+            } else {
+                self.chat.told(now, "The agent did not save its kernel.");
+            }
             return;
         }
         if self.next.as_ref().is_some_and(|(id, _)| !held(id)) {

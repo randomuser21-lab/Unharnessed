@@ -324,6 +324,16 @@ pub(crate) fn draw(
             rows.push(Row::blank());
         }
         rows.extend(words(error, Ink::danger(), 0, inner));
+        // Nothing is read again on its own: what does is said, or the screen
+        // would hold no row and no way forward.
+        if saved.is_none() {
+            rows.extend(words(
+                "Esc closes this screen; Ctrl+R opens it again and reads them.",
+                Ink::muted(),
+                0,
+                inner,
+            ));
+        }
     }
     let place = (&history.top, &history.reveal);
     connect::page(canvas, ui, "History", rows, seen, place)

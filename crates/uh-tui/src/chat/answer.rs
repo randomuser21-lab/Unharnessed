@@ -251,9 +251,11 @@ impl Chat {
     }
 
     /// The agent's process ended, `how` (and what it last wrote, `said`):
-    /// what ran did not finish, and nothing more comes.
+    /// what ran did not finish, and nothing more comes until a new chat
+    /// starts one.
     pub(crate) fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
         self.loading = false;
+        self.gone = true;
         for turn in [self.sent_turn, self.live].into_iter().flatten() {
             self.end(
                 now,
@@ -263,7 +265,15 @@ impl Chat {
         }
         self.kernel.gone(now);
         self.providers.stopped();
-        let mut notices = vec![(Tone::Error, clean(how))];
+        // What ends the dead end: without an agent nothing can be sent, and
+        // the one action that works is a new chat's.
+        let how = clean(how);
+        let how = if how.ends_with(['.', '!', '?']) {
+            format!("{how} Ctrl+N starts a new chat.")
+        } else {
+            format!("{how}. Ctrl+N starts a new chat.")
+        };
+        let mut notices = vec![(Tone::Error, how)];
         if !said.is_empty() {
             notices.push((Tone::Info, clean(&said.join("\n"))));
         }

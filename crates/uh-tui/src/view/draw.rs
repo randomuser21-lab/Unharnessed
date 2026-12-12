@@ -27,8 +27,8 @@ use super::hit::{Area, Hit, Screen};
 use super::kept::{key, still, Kept, KeptTurn};
 use super::state::{Edited, Editing, Menu, Ui, Waiting};
 use super::{
-    CODE_ROWS, LEAD, LEAVES, MARGIN, MENU_MAX, MENU_MIN, MENU_ROWS, OUTPUT_ROWS, PANEL_FROM,
-    QUEUE_ROWS, QUIET, RAIL, ROOMY_FROM, SAID, THOUGHT_ROWS, TOP,
+    CODE_ROWS, GONE, LEAD, LEAVES, MARGIN, MENU_MAX, MENU_MIN, MENU_ROWS, OUTPUT_ROWS,
+    PANEL_FROM, QUEUE_ROWS, QUIET, RAIL, ROOMY_FROM, SAID, THOUGHT_ROWS, TOP,
 };
 
 pub(crate) mod composer;
@@ -121,7 +121,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         }
     }
     let area = (MARGIN, composer, column, box_rows);
-    let (stop, links) = self::composer(canvas, chat, &laid, area, ui, noted.as_ref(), &tray);
+    let (stop, links) = self::composer(canvas, chat, &laid, area, ui, top_rows, &tray);
     spots.extend(links);
     let field = (!ui.draft.is_empty()).then(|| {
         let wide = column.saturating_sub(4);
@@ -154,8 +154,9 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
 }
 
 /// What stands over the message in its box, a row each: the message being
-/// changed, the images, what is said of them; and a row before the message
-/// where there is room (`roomy`). Answers how many rows they take.
+/// changed, the images, what is said of them (the agent's death among it);
+/// and a row before the message where there is room (`roomy`). Answers how
+/// many rows they take.
 fn tops(ui: &Ui, roomy: bool, noted: Option<&(String, bool)>) -> u16 {
     let tops = [ui.editing.is_some(), !ui.images.is_empty(), noted.is_some()];
     match cells(tops.into_iter().filter(|top| *top).count()) {
@@ -164,14 +165,18 @@ fn tops(ui: &Ui, roomy: bool, noted: Option<&(String, bool)>) -> u16 {
     }
 }
 
-/// What the message box says of the images: what was just said of one
-/// (refused, and why), else that the model in use reads none while the
-/// message carries some and no image model stands in for it.
+/// What the message box says: what was just said of it (refused, and why),
+/// while that stands; else that the agent is gone; else that the model in use
+/// reads no image while the message carries some and no image model stands in
+/// for it.
 fn noted(chat: &Chat, ui: &Ui) -> Option<(String, bool)> {
     if let Some((at, said)) = &ui.said {
         if ui.wall - at < SAID {
             return Some((said.clone(), true));
         }
+    }
+    if chat.gone {
+        return Some((GONE.to_string(), true));
     }
     if ui.images.is_empty() || chat.settings.value("imageModel").is_string() {
         return None;

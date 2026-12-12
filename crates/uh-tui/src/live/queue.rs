@@ -7,22 +7,29 @@ impl Session {
     /// the screen's own does that instead. Answers whether the session
     /// goes on.
     pub(super) fn submit(&mut self, now: bool) -> bool {
+        let raw = self.desk.ui.draft.text().trim().to_string();
+        let own = matches!(
+            raw.as_str(),
+            "/quit" | "/exit" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
+        );
+        // Without an agent there is no one to send anything to, a side
+        // question included: it stays written, and the message box says why,
+        // and what does work.
+        if self.stage == Stage::Over && !own {
+            let ui = &mut self.desk.ui;
+            ui.said = Some((
+                ui.wall,
+                "The agent is gone: nothing can be sent. Ctrl+N starts a new chat.".to_string(),
+            ));
+            return true;
+        }
         // `/btw <question>` (alias `/side`): a side question the agent answers
         // without adding it to the session.
-        let raw = self.desk.ui.draft.text().trim().to_string();
         if let Some(question) = side_question(&raw) {
             return self.ask_side(&question);
         }
         // A normal message replaces any side question on screen.
         self.chat.dismiss_side();
-        let own = matches!(
-            self.desk.ui.draft.text().trim(),
-            "/quit" | "/exit" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
-        );
-        // Without an agent there is no one to send a message to: it stays written.
-        if self.stage == Stage::Over && !own {
-            return true;
-        }
         let text = self.desk.ui.draft.take();
         let text = text.trim();
         match text {

@@ -50,6 +50,9 @@ const CODE_ROWS: usize = 24;
 const OUTPUT_ROWS: usize = 12;
 /// What the message box asks for while nothing is written in it.
 const PLACEHOLDER: &str = "Ask Unharnessed";
+/// What the screen says once the agent is gone, over the message box and in
+/// its placeholder: the one action that still works.
+pub(crate) const GONE: &str = "The agent is gone · Ctrl+N starts a new chat";
 /// The mark that stops the agent: a click on it does.
 const STOP: char = '■';
 const END: &str = "×";
