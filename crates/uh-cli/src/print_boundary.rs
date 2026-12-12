@@ -279,7 +279,7 @@ impl TurnBoundary {
         let Some(retry) = &self.retry else {
             return Ok(());
         };
-        let failed = crate::headless_autonomous::latest_assistant_row(engine)
+        let failed = crate::print_rows::latest_assistant_row(engine)
             .await
             .filter(|assistant| assistant.stop_reason == uh_agent::types::StopReason::Error);
         let Some(failed) = failed else {

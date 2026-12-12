@@ -45,6 +45,7 @@ pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
 pub(crate) mod print_faux;
 pub(crate) mod print_image_route;
+pub(crate) mod print_rows;
 pub mod print_runtime;
 pub(crate) mod print_session_command;
 pub(crate) mod print_surface;

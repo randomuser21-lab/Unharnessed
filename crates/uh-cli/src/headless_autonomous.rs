@@ -20,7 +20,6 @@ use uh_core::autonomous::{
 };
 use uh_core::session_engine::engine::SessionEngine;
 use uh_types::ai::Model;
-use uh_types::session::CustomMessage;
 
 use crate::args::AutonomousConfig;
 
@@ -288,26 +287,3 @@ impl HeadlessAutonomous {
     }
 }
 
-/// The latest settled assistant message of the loop state, if any.
-pub(crate) async fn latest_assistant_row(
-    engine: &SessionEngine,
-) -> Option<uh_agent::types::AssistantMessage> {
-    let state = engine.session.agent().state().await;
-    state
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::Assistant(
-                assistant,
-            )) => Some(assistant.clone()),
-            _ => None,
-        })
-}
-
-/// The wire shape of one durable custom row for the json event stream: the
-/// custom message in the shared message wire form.
-pub fn custom_row_wire_value(row: &CustomMessage) -> serde_json::Value {
-    serde_json::to_value(uh_types::session::AgentMessage::Custom(row.clone()))
-        .unwrap_or(serde_json::Value::Null)
-}
