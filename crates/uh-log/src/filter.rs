@@ -125,15 +125,17 @@ fn matches_prefix(target: &str, prefix: &str) -> bool {
             && target.as_bytes()[prefix.len()] == b':')
 }
 
-/// `off`/`none`/`0` disable the sink; the level names are case-insensitive.
+/// The level vocabulary: `LevelFilter`'s own — `error`..`trace` and `0`..`5`,
+/// case-insensitive, with the numeric spellings `LevelFilter::from_str` also
+/// takes (`01`, `+1`) — plus `none` as an alias of `off`. An empty value is
+/// rejected rather than read as tracing's `ERROR` default: `uh_core=` is a
+/// typo or a half-written EnvFilter TRACE directive, not a request for errors.
 fn parse_level(value: &str) -> Option<LevelFilter> {
-    match value.to_ascii_lowercase().as_str() {
-        "off" | "none" | "0" => Some(LevelFilter::OFF),
-        "error" | "1" => Some(LevelFilter::ERROR),
-        "warn" | "2" => Some(LevelFilter::WARN),
-        "info" | "3" => Some(LevelFilter::INFO),
-        "debug" | "4" => Some(LevelFilter::DEBUG),
-        "trace" | "5" => Some(LevelFilter::TRACE),
-        _ => None,
+    if value.eq_ignore_ascii_case("none") {
+        return Some(LevelFilter::OFF);
     }
+    if value.is_empty() {
+        return None;
+    }
+    value.parse().ok()
 }
