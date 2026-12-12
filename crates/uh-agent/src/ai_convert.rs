@@ -14,9 +14,9 @@
 //! because `&Local` is a fundamental local type, so the reverse conversions
 //! take `&self` and clone the fields they need.
 //!
-//! The `rest` catch-alls on the `uh_types` side are intentionally *not*
-//! carried across: the agent types have no field for them, and the old
-//! JSON round-trip silently dropped those keys too.
+//! Both sides carry `rest` catch-alls (a `#[serde(flatten)]` map) so a field
+//! neither crate models — a provider's extra block or message key — survives
+//! the crossing unchanged instead of being dropped at every conversion.
 
 use serde_json::Value;
 use uh_types::ai;
@@ -236,6 +236,7 @@ impl From<ai::TextContent> for crate::types::TextContent {
         Self {
             text: value.text,
             text_signature: value.text_signature,
+            rest: value.rest,
         }
     }
 }
@@ -245,7 +246,7 @@ impl From<&crate::types::TextContent> for ai::TextContent {
         Self {
             text: value.text.clone(),
             text_signature: value.text_signature.clone(),
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         }
     }
 }
@@ -256,6 +257,7 @@ impl From<ai::ThinkingContent> for ThinkingContent {
             thinking: value.thinking,
             thinking_signature: value.thinking_signature,
             redacted: value.redacted,
+            rest: value.rest,
         }
     }
 }
@@ -266,7 +268,7 @@ impl From<&ThinkingContent> for ai::ThinkingContent {
             thinking: value.thinking.clone(),
             thinking_signature: value.thinking_signature.clone(),
             redacted: value.redacted,
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         }
     }
 }
@@ -276,6 +278,7 @@ impl From<ai::ImageContent> for ImageContent {
         Self {
             data: value.data,
             mime_type: value.mime_type,
+            rest: value.rest,
         }
     }
 }
@@ -285,7 +288,7 @@ impl From<&ImageContent> for ai::ImageContent {
         Self {
             data: value.data.clone(),
             mime_type: value.mime_type.clone(),
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         }
     }
 }
@@ -297,6 +300,7 @@ impl From<ai::ToolCall> for ToolCall {
             name: value.name,
             arguments: Value::Object(value.arguments),
             thought_signature: value.thought_signature,
+            rest: value.rest,
         }
     }
 }
@@ -316,7 +320,7 @@ impl TryFrom<&ToolCall> for ai::ToolCall {
             name: value.name.clone(),
             arguments: map.clone(),
             thought_signature: value.thought_signature.clone(),
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         })
     }
 }
@@ -343,6 +347,19 @@ impl TryFrom<&AssistantContent> for ai::AssistantContentBlock {
     }
 }
 
+/// The keys of `raw` that the modeled block does not read: they become the
+/// block's `rest` catch-all, so a bare block converted through its payload
+/// keeps the fields this crate does not model.
+fn raw_rest(raw: &Value, known: &[&str]) -> JsonMap {
+    let Some(map) = raw.as_object() else {
+        return JsonMap::new();
+    };
+    map.iter()
+        .filter(|(key, _)| !known.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// Map one wire block to its agent-side part. Modeled blocks convert
 /// directly; a `Raw` block is first read through the wire type's
 /// `text()`/`image()` helpers (bare `{"text": ...}` / `{"data": ...}`
@@ -363,11 +380,13 @@ fn user_block(value: ai::UserContentBlock) -> UserPart {
                 UserPart::Text(crate::types::TextContent {
                     text: text.to_owned(),
                     text_signature,
+                    rest: raw_rest(&raw, &["type", "text", "textSignature"]),
                 })
             } else if let Some((data, mime_type)) = block.image() {
                 UserPart::Image(ImageContent {
                     data: data.to_owned(),
                     mime_type: mime_type.to_owned(),
+                    rest: raw_rest(&raw, &["type", "data", "mimeType"]),
                 })
             } else {
                 UserPart::Raw(raw)
@@ -410,6 +429,7 @@ impl From<ai::UserMessage> for UserMessage {
         Self {
             content: value.content.into(),
             timestamp: ts(value.timestamp),
+            rest: value.rest,
         }
     }
 }
@@ -419,7 +439,7 @@ impl From<&UserMessage> for ai::UserMessage {
         Self {
             content: (&value.content).into(),
             timestamp: back_ts(value.timestamp),
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         }
     }
 }
@@ -542,6 +562,7 @@ impl From<ai::AssistantMessage> for AssistantMessage {
             stop_reason_raw: value.stop_reason_raw,
             error_message: value.error_message,
             timestamp: ts(value.timestamp),
+            rest: value.rest,
         }
     }
 }
@@ -570,7 +591,7 @@ impl TryFrom<&AssistantMessage> for ai::AssistantMessage {
             stop_reason_raw: value.stop_reason_raw.clone(),
             error_message: value.error_message.clone(),
             timestamp: back_ts(value.timestamp),
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         })
     }
 }
@@ -592,6 +613,7 @@ impl From<ai::ToolResultMessage> for ToolResultMessage {
             details: value.details,
             is_error: value.is_error,
             timestamp: ts(value.timestamp),
+            rest: value.rest,
         }
     }
 }
@@ -613,7 +635,7 @@ impl From<&ToolResultMessage> for ai::ToolResultMessage {
             details: value.details.clone(),
             is_error: value.is_error,
             timestamp: back_ts(value.timestamp),
-            rest: JsonMap::new(),
+            rest: value.rest.clone(),
         }
     }
 }
@@ -832,6 +854,80 @@ pub fn stream_event_from_ai_ref(
 mod tests {
     use super::*;
     use crate::types::assistant_message_diagnostic;
+
+    /// The wire catch-alls carry the fields neither crate models (a
+    /// provider's extra block or message key). They must cross in both
+    /// directions: the conversions used to rebuild every block and message
+    /// with an empty `rest`, so reading a message off the wire and handing it
+    /// back dropped those keys.
+    #[test]
+    fn wire_catch_all_fields_survive_both_directions() {
+        let wire: ai::AssistantMessage = serde_json::from_value(serde_json::json!({
+            "content": [{
+                "type": "text",
+                "text": "hi",
+                "cacheControl": { "ttl": 60 }
+            }],
+            "api": "openai-completions",
+            "provider": "test",
+            "model": "m",
+            "usage": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
+            },
+            "stopReason": "stop",
+            "timestamp": 0,
+            "providerExtra": { "region": "eu" }
+        }))
+        .expect("wire message");
+
+        let agent = AssistantMessage::from(wire);
+        assert_eq!(
+            agent.rest.get("providerExtra"),
+            Some(&serde_json::json!({ "region": "eu" }))
+        );
+        let AssistantContent::Text(text) = &agent.content[0] else {
+            panic!("a text block");
+        };
+        assert_eq!(
+            text.rest.get("cacheControl"),
+            Some(&serde_json::json!({ "ttl": 60 }))
+        );
+
+        let back = ai::AssistantMessage::try_from(&agent).expect("wire conversion");
+        assert_eq!(
+            back.rest.get("providerExtra"),
+            Some(&serde_json::json!({ "region": "eu" }))
+        );
+        let ai::AssistantContentBlock::Text(text) = &back.content[0] else {
+            panic!("a text block");
+        };
+        assert_eq!(
+            text.rest.get("cacheControl"),
+            Some(&serde_json::json!({ "ttl": 60 }))
+        );
+    }
+
+    /// A bare text block (no `type` tag) read through its payload keeps the
+    /// keys the modeled block does not read instead of dropping them.
+    #[test]
+    fn a_bare_text_block_keeps_its_unmodeled_keys() {
+        let wire = ai::UserContent::Blocks(vec![ai::UserContentBlock::Raw(serde_json::json!({
+            "text": "hi",
+            "fromCache": true
+        }))]);
+        let UserContent::Parts(parts) = UserContent::from(wire) else {
+            panic!("parts");
+        };
+        let UserPart::Text(text) = &parts[0] else {
+            panic!("a text part");
+        };
+        assert_eq!(text.rest.get("fromCache"), Some(&serde_json::json!(true)));
+    }
 
     /// The loop's own diagnostic helper (`assistant_message_diagnostic`)
     /// stores the formatted error as a plain JSON string, while the wire

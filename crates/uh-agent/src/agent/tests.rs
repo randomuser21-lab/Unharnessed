@@ -69,6 +69,7 @@ async fn model_override_serves_the_run_and_keeps_the_session_model() {
                         crate::types::TextContent {
                             text: "ok".to_string(),
                             text_signature: None,
+                            rest: uh_types::JsonMap::new(),
                         },
                     )],
                     api: requested.api,
@@ -82,6 +83,7 @@ async fn model_override_serves_the_run_and_keeps_the_session_model() {
                     error_message: None,
                     stop_reason_raw: None,
                     timestamp: 0,
+                    rest: uh_types::JsonMap::new(),
                 };
                 Box::pin(async move {
                     let (handle, consumer) = crate::stream::event_stream();

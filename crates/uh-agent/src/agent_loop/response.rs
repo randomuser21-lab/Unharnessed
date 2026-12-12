@@ -305,6 +305,7 @@ fn empty_partial() -> AssistantMessage {
         stop_reason_raw: None,
         error_message: None,
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 

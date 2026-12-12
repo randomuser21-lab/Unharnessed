@@ -48,6 +48,7 @@ pub(super) fn final_message(model: &uh_agent::types::Model) -> uh_agent::types::
             thinking: "hm".to_string(),
             thinking_signature: None,
             redacted: None,
+            rest: uh_types::JsonMap::new(),
         },
     )];
     message.usage = uh_agent::types::Usage {
@@ -75,6 +76,7 @@ pub(super) fn empty_partial(model: &uh_agent::types::Model) -> uh_agent::types::
         stop_reason_raw: None,
         error_message: None,
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 

@@ -395,9 +395,11 @@ mod tests {
                     uh_agent::types::UserPart::Text(uh_agent::types::TextContent {
                         text: "reply with ok".into(),
                         text_signature: None,
+                        rest: uh_types::JsonMap::new(),
                     }),
                 ]),
                 timestamp: 1,
+                rest: uh_types::JsonMap::new(),
             },
         ));
         let converted: Option<uh_types::ai::Message> = json_round_trip(&message);

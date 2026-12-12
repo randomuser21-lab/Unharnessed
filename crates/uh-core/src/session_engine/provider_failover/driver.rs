@@ -419,6 +419,7 @@ fn append_substitution_note(message: &mut AssistantMessage, substitutions: &[Str
     message.content.push(AssistantContent::Text(TextContent {
         text: substitutions.join("\n"),
         text_signature: None,
+        rest: uh_types::JsonMap::new(),
     }));
 }
 

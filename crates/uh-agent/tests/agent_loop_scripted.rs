@@ -819,6 +819,7 @@ fn scripted_event_shapes_round_trip_through_the_event_enum() {
         stop_reason_raw: None,
         error_message: None,
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     };
     let event = AssistantMessageEvent::TextDelta {
         content_index: 0,
@@ -830,6 +831,7 @@ fn scripted_event_shapes_round_trip_through_the_event_enum() {
     partial.content.push(AssistantContent::Text(TextContent {
         text: "hi".into(),
         text_signature: None,
+        rest: uh_types::JsonMap::new(),
     }));
     let done = AssistantMessageEvent::Done {
         reason: StopReason::Stop,
