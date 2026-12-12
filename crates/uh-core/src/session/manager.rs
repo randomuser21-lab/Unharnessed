@@ -4,8 +4,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::writer_lock;
-
 use uh_types::session::{
     AgentMessage, ChildUsageOrigin, EntryBase, FileEntry, GitContext, SessionHeader,
 };
@@ -154,17 +152,6 @@ pub struct SessionManager {
     block_id_scan_length: std::sync::atomic::AtomicU64,
     block_id_scan_highest: std::sync::atomic::AtomicU64,
     persist_listeners: Vec<SessionPersistListener>,
-    /// The cross-process exclusion held on `session_file`'s write lock for
-    /// the life of this manager (see [`writer_lock`]). `None` for an
-    /// in-memory manager or a file that could not be locked.
-    ///
-    /// The lock is the ONLY thing that makes the journal's ordinal and block
-    /// id allocation (`next_seq`, `next_compression_block_id`) sound: both
-    /// read the file and answer "the next free number", which two live
-    /// writers on one file answer identically — two rows then carry one ref,
-    /// or two compression blocks one id, and the journal can never be folded
-    /// or unfolded again.
-    writer_lock: Option<writer_lock::WriterLock>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report
     /// (and any other `active_context` caller) re-reads the context on
