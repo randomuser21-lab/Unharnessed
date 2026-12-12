@@ -468,10 +468,8 @@ impl ModelCatalogCache {
 }
 
 /// The switchable provider target the in-process session's stream reads
-/// per call: the type the composition passes in so a picker model switch
-/// swaps the live target (TS `setModel`'s stream re-registration).
-pub type ProviderTargetSlot =
-    Arc<std::sync::RwLock<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>>;
+/// per call (defined once in `uh-core`, beside `ProviderTarget`).
+pub use uh_core::session_engine::provider_adapter::ProviderTargetSlot;
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,7 @@ fn last_error(args: &Args) -> &str {
 /// The agent's arguments, and what the agent then reads in them.
 fn for_agent(args: &[&str]) -> (Vec<String>, Args) {
     let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
-    let out = agent_args(&args, &parse_args(&args), AgentOn::Launch);
+    let out = agent_args(&parse_args(&args), AgentOn::Launch);
     let read = parse_args(&out);
     (out, read)
 }
@@ -24,7 +24,7 @@ fn for_agent(args: &[&str]) -> (Vec<String>, Args) {
 /// The agent's arguments for another conversation than the launch's.
 fn for_agent_on(args: &[&str], on: AgentOn) -> Vec<String> {
     let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
-    agent_args(&args, &parse_args(&args), on)
+    agent_args(&parse_args(&args), on)
 }
 
 // How an agent started on another conversation could open the wrong
@@ -234,7 +234,7 @@ fn value_flag_consumes_at_value_and_fork_equals_selects() {
         .iter()
         .map(std::string::ToString::to_string)
         .collect();
-    let out = agent_args(&args, &parse_args(&args), AgentOn::New);
+    let out = agent_args(&parse_args(&args), AgentOn::New);
     assert_eq!(out, ["--provider", "openai", "--mode", "acp"]);
 }
 

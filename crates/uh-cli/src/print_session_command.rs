@@ -257,21 +257,11 @@ mod tests {
                 uh_core::session_engine::engine::SessionEngineConfig {
                     cwd: dir.path().to_path_buf(),
                     agent_dir,
-                    mcp_manager: None,
                     model: Some(agent_model),
-                    thinking_level: None,
                     stream_fn: Some(stream_fn),
-                    tools: Vec::new(),
-                    custom_system_prompt: None,
-                    prompt_guidelines: Vec::new(),
                     session_manager: Some(session_manager),
-                    additional_skill_paths: Vec::new(),
-                    additional_prompt_paths: Vec::new(),
-                    extra_builtin_skill_overrides: Vec::new(),
                     model_info: Some(model.clone()),
-                    prewarm_ipython_kernel: None,
-                    queued_steering_probe: None,
-                    image_model_router: None,
+                    ..Default::default()
                 },
             )
             .await

@@ -337,8 +337,7 @@ fn push_value(out: &mut Vec<String>, flag: &str, given: Option<&String>) {
 
 /// The arguments of the agent process a client starts for this launch.
 #[must_use]
-pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
-    let _ = args;
+pub fn agent_args(parsed: &Args, on: AgentOn) -> Vec<String> {
     // An agent is started from the launch's *configuration*, never from its
     // argv: filtering argv positions meant keeping a second, hand-written
     // parser in step with clap, and it printed whatever spelling the user

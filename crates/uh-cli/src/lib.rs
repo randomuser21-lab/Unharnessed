@@ -306,54 +306,52 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     // Only the terminal UI starts an agent, so the launch keeps its argv
     // unexpanded: the `-p`/`--json`/ACP paths never clone the command line
     // three times before their first output.
-    let agent_launch = AgentLaunchArgs::capture(&args, &parsed);
+    let agent_launch = AgentLaunchArgs::capture(&parsed);
     let agent = mode::AgentLaunch {
         launch: agent_launch,
         dir: launched_in,
     };
+    let launch = mode::Launch {
+        cli: parsed,
+        place: mode::Place {
+            cwd,
+            agent_dir,
+            session_dir,
+        },
+    };
+    mode::trace_launch(&launch);
     let options = mode::RunOptions {
         app_mode,
-        config: mode::runtime_config_from_args(&parsed, cwd, agent_dir),
-        session: mode::SessionOptions {
-            continue_recent: parsed.continue_,
-            resume: parsed.resume.clone(),
-            fork: parsed.fork.clone(),
-            no_session: parsed.no_session,
-            session_dir,
-            cwd_from_flag: parsed.cwd.is_some(),
-        },
+        launch,
         messages: cli_messages,
         initial_message,
         initial_images,
-        list_models: parsed.list_models,
         agent,
     };
 
     Ok(print_runtime::run(&options))
 }
 
-/// The launch's argv, kept unexpanded until the terminal UI asks for it.
+/// The launch's parsed options, kept unexpanded until the terminal UI asks
+/// for them.
 ///
-/// `args::agent_args` clones the whole command line once per conversation
-/// kind, so building the three copies up front made every `-p`/`--json`/ACP
-/// run pay for an agent it never starts. The expansion is a pure function
-/// of the captured argv, so deferring it to `run_interactive` - the one
-/// mode that starts an agent - produces exactly what the eager version did.
+/// `args::agent_args` builds three child command lines, so building them up
+/// front made every `-p`/`--json`/ACP run pay for an agent it never starts.
+/// The expansion is a pure function of the parsed options, so deferring it
+/// to `run_interactive` - the one mode that starts an agent - produces
+/// exactly what the eager version did.
 #[derive(Debug, Clone, Default)]
 pub struct AgentLaunchArgs {
-    args: Vec<String>,
     parsed: Box<args::Args>,
 }
 
 impl AgentLaunchArgs {
-    /// Capture what the expansion reads: `args` is the post-routing argv
-    /// (after the public-command rewrites), exactly what the eager version
-    /// expanded. An empty capture (the `Default` a `RunOptions` literal
-    /// gets) expands to the bare `--mode acp` the agent always needs.
+    /// Capture what the expansion reads. An empty capture (the `Default` a
+    /// `RunOptions` literal gets) expands to the bare `--mode acp` the agent
+    /// always needs.
     #[must_use]
-    pub fn capture(args: &[String], parsed: &args::Args) -> Self {
+    pub fn capture(parsed: &args::Args) -> Self {
         Self {
-            args: args.to_vec(),
             parsed: Box::new(parsed.clone()),
         }
     }
@@ -365,9 +363,9 @@ impl AgentLaunchArgs {
     #[must_use]
     pub fn expand(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
         (
-            args::agent_args(&self.args, &self.parsed, args::AgentOn::Launch),
-            args::agent_args(&self.args, &self.parsed, args::AgentOn::New),
-            args::agent_args(&self.args, &self.parsed, args::AgentOn::Saved),
+            args::agent_args(&self.parsed, args::AgentOn::Launch),
+            args::agent_args(&self.parsed, args::AgentOn::New),
+            args::agent_args(&self.parsed, args::AgentOn::Saved),
         )
     }
 }

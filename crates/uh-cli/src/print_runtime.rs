@@ -44,7 +44,7 @@ fn run_inner(options: &RunOptions) -> i32 {
     // `model list` takes the full runtime path in every mode and exits
     // (TS main: listModels runs after session assembly, before any mode
     // transport, and exits 0).
-    if options.list_models.is_some() {
+    if options.launch.cli.list_models.is_some() {
         return match crate::list_models::run(options) {
             Ok(code) => code,
             Err(message) => {
@@ -97,7 +97,6 @@ fn run_interactive(options: &RunOptions) -> i32 {
             return 1;
         }
     };
-    let session = &options.session;
     // The argv copies are built here, not at startup: only this mode
     // starts an agent, so `-p`/`--json`/ACP never clone the command line.
     let (agent_args, fresh, saved) = options.agent.launch.expand();
@@ -109,8 +108,10 @@ fn run_interactive(options: &RunOptions) -> i32 {
         },
         fresh,
         saved,
-        cwd: options.config.cwd.display().to_string(),
-        resumes: session.continue_recent || session.resume.is_some() || session.fork.is_some(),
+        cwd: options.launch.place.cwd.display().to_string(),
+        resumes: options.launch.cli.continue_
+            || options.launch.cli.resume.is_some()
+            || options.launch.cli.fork.is_some(),
         first: options.initial_message.clone(),
         then: options.messages.clone(),
         images: options
@@ -158,7 +159,7 @@ fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
 }
 
 async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
-    let config = &options.config;
+    let launch = &options.launch;
     // Unlike the one-shot print modes, ACP keeps the lease: it belongs to
     // the admitted session, which `session/close` ends before this process
     // exits (a client may admit a replacement on the same connection).
@@ -166,14 +167,14 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     let exit_code = uh_daemon::acp::run_acp_mode(uh_daemon::acp::AcpOptions {
         engine: std::sync::Arc::new(engine.engine),
         session_lease,
-        actual_cwd: config.cwd.clone(),
+        actual_cwd: launch.place.cwd.clone(),
         product_version: crate::config::version().to_string(),
         model: Some(engine.model),
         api_key: engine.api_key,
-        agent_dir: config.agent_dir.clone(),
+        agent_dir: launch.place.agent_dir.clone(),
         provider_target: engine.provider_target,
         provider_auth: std::sync::Arc::new(uh_daemon::provider_auth::ProviderCatalog::new(
-            config.agent_dir.clone(),
+            launch.place.agent_dir.clone(),
         )),
     })
     .await

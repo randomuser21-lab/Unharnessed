@@ -21,7 +21,7 @@ use std::sync::PoisonError;
 ///
 /// The switchable provider target the session's stream reads per call
 /// (shared with the ACP mode, whose picker model switches swap it live).
-pub type ProviderTargetSlot = std::sync::Arc<std::sync::RwLock<Option<ProviderTarget>>>;
+pub use uh_core::session_engine::provider_adapter::ProviderTargetSlot;
 
 /// The assembled headless engine plus the model and request auth it runs
 /// on, so host transports can drive session-command executors
@@ -35,6 +35,10 @@ pub(crate) struct HeadlessEngine {
     /// re-registration; `set_model` swaps it without rebuilding the
     /// session).
     pub(crate) provider_target: ProviderTargetSlot,
+    /// The runtime lease on the session file this engine writes: held for
+    /// the engine's lifetime. ACP leaves it `None` because the connection
+    /// owns the lease itself (it releases it on `session/close`).
+    pub(crate) lease: Option<uh_daemon::lease::SessionLease>,
 }
 
 /// The same assembly, returning the opened session's runtime lease
@@ -67,7 +71,7 @@ async fn select_session_manager_with_lease(
     ),
     String,
 > {
-    if options.session.no_session {
+    if options.launch.cli.no_session {
         return Ok((None, None));
     }
     let (manager, lease) = build_session_manager_with_lease(options).await?;
@@ -80,16 +84,16 @@ async fn build_headless_engine_with(
     options: &RunOptions,
     session_manager: Option<uh_core::session::manager::SessionManager>,
 ) -> Result<HeadlessEngine, String> {
-    let config = &options.config;
+    let launch = &options.launch;
 
     // Model registry: composed catalog + models.toml with real auth. Auth
     // resolution may refresh an expired subscription token (a thread join
     // plus the cross-process refresh lock), so keep the whole blocking
     // resolution off the async worker assembling the session.
-    let agent_dir = config.agent_dir.clone();
-    let cwd = config.cwd.clone();
-    let provider_flag = config.provider.clone();
-    let model_flag = config.model.clone();
+    let agent_dir = launch.place.agent_dir.clone();
+    let cwd = launch.place.cwd.clone();
+    let provider_flag = launch.cli.provider.clone();
+    let model_flag = launch.cli.model.clone();
     let (model, resolved) = tokio::task::spawn_blocking(move || {
         let auth = uh_core::auth::AuthStorage::create(&agent_dir);
         let mut registry =
@@ -114,7 +118,7 @@ async fn build_headless_engine_with(
     })
     .await
     .map_err(|error| format!("model resolution task failed: {error}"))??;
-    let settings = uh_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
+    let settings = uh_core::settings::SettingsManager::create(&launch.place.cwd, &launch.place.agent_dir);
 
     // The stream reads the provider target per call (the switchable seam
     // the ACP pickers swap on a model switch; image-model routing swaps it
@@ -155,8 +159,8 @@ async fn build_headless_engine_with(
     let image_model_router = crate::print_image_route::headless_image_model_router(
         &provider_target,
         std::sync::Arc::clone(&armed_target),
-        config.cwd.clone(),
-        config.agent_dir.clone(),
+        launch.place.cwd.clone(),
+        launch.place.agent_dir.clone(),
         model.clone(),
     );
     let agent_model: AgentModel = uh_agent::types::Model::from(model.clone());
@@ -169,8 +173,8 @@ async fn build_headless_engine_with(
     // design, shared with the daemon worker). Auth construction blocks;
     // run it off the async runtime like the engine's own gating does.
     let mcp_manager = {
-        let cwd = config.cwd.clone();
-        let agent_dir = config.agent_dir.clone();
+        let cwd = launch.place.cwd.clone();
+        let agent_dir = launch.place.agent_dir.clone();
         let manager = tokio::task::spawn_blocking(move || {
             uh_core::mcp::McpManager::from_settings(&cwd, &agent_dir)
         })
@@ -180,31 +184,29 @@ async fn build_headless_engine_with(
     };
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {
-            cwd: config.cwd.clone(),
-            agent_dir: config.agent_dir.clone(),
+            cwd: launch.place.cwd.clone(),
+            agent_dir: launch.place.agent_dir.clone(),
             mcp_manager: Some(mcp_manager),
             model: Some(agent_model),
-            thinking_level: Some(resolve_thinking_level(config, &model)),
+            thinking_level: Some(resolve_thinking_level(launch, &model)),
             stream_fn: Some(stream_fn),
             // No model-facing built-ins: the engine adds the kernel-backed
             // `ipython` tool itself (the TS product exposes only the REPL tool).
             tools: Vec::new(),
-            custom_system_prompt: config.system_prompt.clone(),
-            prompt_guidelines: config.append_system_prompt.clone(),
+            custom_system_prompt: launch.cli.system_prompt.clone(),
+            prompt_guidelines: launch.cli.append_system_prompt.clone(),
             session_manager,
-            // Skills and prompt templates come from discovery and the settings
-            // arrays only; the per-launch CLI overrides were removed.
-            additional_skill_paths: Vec::new(),
-            additional_prompt_paths: Vec::new(),
-            extra_builtin_skill_overrides: vec![],
             model_info: Some(model.clone()),
             // TS print/headless sessions build through the same
             // `createDefaultRuntimeFactory` runtime (prewarmIpythonKernel:
             // true), so the kernel boots in the background at creation;
             // the engine's depth-0 gate matches the TS session's.
             prewarm_ipython_kernel: Some(true),
-            queued_steering_probe: None,
             image_model_router: Some(image_model_router),
+            // Everything else is the engine's default: skills and prompt
+            // templates come from discovery and the settings arrays only,
+            // and the per-launch CLI overrides were removed.
+            ..Default::default()
         },
     )
     .await
@@ -214,6 +216,7 @@ async fn build_headless_engine_with(
         model,
         api_key: resolved.api_key,
         provider_target,
+        lease: None,
     })
 }
 
@@ -258,8 +261,11 @@ fn route_authoritative_stream_fn(
 /// assembly, with the opened session's runtime lease forgotten (the one-shot
 /// print modes hold it for the process lifetime).
 pub(super) async fn build_headless_engine(options: &RunOptions) -> Result<HeadlessEngine, String> {
-    let (engine, lease) = build_headless_engine_parts_with_lease(options).await?;
-    std::mem::forget(lease);
+    let (mut engine, lease) = build_headless_engine_parts_with_lease(options).await?;
+    // The one-shot print modes hold the session's lease for the engine's
+    // lifetime and release it on drop (it used to be leaked through
+    // `mem::forget`, which no one could reason about).
+    engine.lease = lease;
     Ok(engine)
 }
 
@@ -310,12 +316,13 @@ fn select_model(
 /// order: the CLI flag, then the settings default, then "medium" — always
 /// clamped to what the model supports.
 pub(crate) fn resolve_thinking_level(
-    config: &crate::mode::RuntimeConfig,
+    launch: &crate::mode::Launch,
     model: &Model,
 ) -> uh_agent::types::ThinkingLevel {
     use uh_types::ai::ModelThinkingLevel;
-    let settings = uh_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
-    let requested = config
+    let settings = uh_core::settings::SettingsManager::create(&launch.place.cwd, &launch.place.agent_dir);
+    let requested = launch
+        .cli
         .thinking
         .or_else(|| {
             settings
@@ -345,17 +352,18 @@ async fn build_session_manager_with_lease(
     String,
 > {
     use uh_core::session::manager::SessionManager;
-    let cwd = options.config.cwd.clone();
+    let cwd = options.launch.place.cwd.clone();
     let session_dir = options
-        .session
+        .launch
+        .place
         .session_dir
         .clone()
-        .unwrap_or_else(|| options.config.agent_dir.join("sessions"));
+        .unwrap_or_else(|| options.launch.place.agent_dir.join("sessions"));
     // TS `createSessionManager`'s fork arm: every resolution shape forks —
     // a GLOBAL session is exactly what --fork is for (a different
     // project's session copied into this cwd) — with no daemon-active
     // guard: the copy writes a fresh file, never the hosted source.
-    if let Some(selector) = &options.session.fork {
+    if let Some(selector) = &options.launch.cli.fork {
         // A leading `~` expands against the home dir (the resume
         // selector's convention; the interactive fork arm matches).
         let expanded = crate::config::expand_tilde_path(selector);
@@ -376,18 +384,18 @@ async fn build_session_manager_with_lease(
     }
     // main.ts `explicitCwdOverride`: with --cwd, the flag's directory wins
     // over the stored session cwd on resume.
-    let explicit_cwd_override = options.session.cwd_from_flag.then_some(cwd.as_path());
-    if let Some(selector) = &options.session.resume {
+    let explicit_cwd_override = options.launch.cli.cwd.is_some().then_some(cwd.as_path());
+    if let Some(selector) = &options.launch.cli.resume {
         let resolved = resolve_session_path(selector, &cwd, &session_dir)
             .map_err(|error| render_selector_error(&error))?;
         return match resolved {
             ResolvedSession::Path(path) | ResolvedSession::Local(path) => {
-                let lease = session_open_guard(&path)?;
+                let lease = lease_session_file(&path, LeaseFailure::Required)?;
                 // A failed open's early return drops the lease (released),
                 // never leaving an orphaned hold behind.
                 let manager =
                     open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
-                Ok((manager, Some(lease)))
+                Ok((manager, lease))
             }
             ResolvedSession::Global {
                 path: _,
@@ -401,14 +409,14 @@ async fn build_session_manager_with_lease(
             }
         };
     }
-    if options.session.continue_recent {
+    if options.launch.cli.continue_ {
         let most_recent = find_most_recent_session_for_cwd(&session_dir, &cwd);
         return match most_recent {
             Some(path) => {
-                let lease = session_open_guard(&path)?;
+                let lease = lease_session_file(&path, LeaseFailure::Required)?;
                 let manager =
                     open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
-                Ok((manager, Some(lease)))
+                Ok((manager, lease))
             }
             None => Ok(fresh_session_with_lease(&cwd, &session_dir)),
         };
@@ -431,89 +439,80 @@ fn fresh_session_with_lease(
     lease_fresh_manager(manager)
 }
 
-/// Lease a freshly materialized session file before the engine can write
-/// it (the fresh `create`/`continue` paths and the `--fork` copy): the
-/// UNGATED runtime acquire the resume path and the daemon's replacement
-/// `New` arm share — `acquire_session_lease` answers `Ok(None)` whenever
-/// the env gate is unset, so it would leave production fresh sessions
-/// unleased. A fresh file's lease cannot be contended (its uuid is new);
-/// an acquire failure here is environmental (the lease directory), so
-/// the session proceeds with a warning instead of failing startup.
+/// How an acquisition failure is handled.
+#[derive(Clone, Copy)]
+enum LeaseFailure {
+    /// A freshly materialized file's uuid is new, so its lease cannot be
+    /// contended: an acquire failure here is environmental (the lease
+    /// directory), so the session proceeds with a warning.
+    BestEffort,
+    /// An existing file may already have a live writer: never proceed over
+    /// an undeterminable ownership record.
+    Required,
+}
+
+/// Take the runtime lease on one session file — the single place the
+/// "nobody else is writing this file" invariant is enforced. The session
+/// store is shared between processes, so this is the one ownership record
+/// the shared agent dir offers; only the failure policy differs between a
+/// fresh file and a reopened one.
+///
+/// Acquire, not observe: a probe leaves a window where a daemon worker (or
+/// another CLI) acquires the lease after the check and before this open, so
+/// two writers end up on one file.
+fn lease_session_file(
+    session_path: &std::path::Path,
+    on_failure: LeaseFailure,
+) -> Result<Option<uh_daemon::lease::SessionLease>, String> {
+    let agent_dir = crate::config::get_agent_dir();
+    match uh_daemon::lease::acquire_runtime_session_lease(session_path, &agent_dir) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(error) => match on_failure {
+            LeaseFailure::BestEffort => {
+                crate::stderr_line(&format!(
+                    "unharnessed: could not lease the fresh session file: {error:#}"
+                ));
+                Ok(None)
+            }
+            LeaseFailure::Required => {
+                let Some(active) = error
+                    .downcast_ref::<uh_daemon::lease::SessionAlreadyActiveError>()
+                else {
+                    // The lease table itself failed (io, permissions).
+                    return Err(format!(
+                        "could not verify the session file is not held: {error:#}"
+                    ));
+                };
+                Err(uh_daemon::hold_refusal::refusal_message(
+                    &uh_daemon::hold_refusal::HoldIdentity {
+                        pid: active.holder_pid,
+                        active_session_id: active.active_session_id.clone(),
+                    },
+                    Some(session_path),
+                ))
+            }
+        },
+    }
+}
+
+/// Lease a freshly materialized session file before the engine can write it
+/// (the fresh `create`/`continue` paths and the `--fork` copy): the UNGATED
+/// runtime acquire the resume path and the daemon's replacement `New` arm
+/// share — `acquire_session_lease` answers `Ok(None)` whenever the env gate
+/// is unset, so it would leave production fresh sessions unleased.
 fn lease_fresh_manager(
     manager: uh_core::session::manager::SessionManager,
 ) -> (
     uh_core::session::manager::SessionManager,
     Option<uh_daemon::lease::SessionLease>,
 ) {
-    let lease = match manager.get_session_file() {
-        Some(path) => {
-            match uh_daemon::lease::acquire_runtime_session_lease(
-                path,
-                &crate::config::get_agent_dir(),
-            ) {
-                Ok(lease) => Some(lease),
-                Err(error) => {
-                    crate::stderr_line(&format!(
-                        "unharnessed: could not lease the fresh session file: {error:#}"
-                    ));
-                    None
-                }
-            }
-        }
-        None => None,
-    };
+    let lease = manager
+        .get_session_file()
+        .and_then(|path| lease_session_file(path, LeaseFailure::BestEffort).ok().flatten());
     (manager, lease)
 }
 
 /// Open a session file with the TS `SessionManager.open` cwd semantics: an
-/// explicit `--cwd` override wins, else the header's cwd, falling back to the
-/// process cwd for unreadable or new files. Resumed sessions keep the
-/// missing-cwd guard from main.ts.
-/// Guard an in-process open of a persisted session file: acquire the
-/// runtime lease. Returns the HELD lease — the caller owns its lifetime
-/// (the one-shot print paths forget it for the process lifetime; a
-/// long-lived ACP connection holds it per session and releases it on
-/// `session/close`).
-fn session_open_guard(
-    session_path: &std::path::Path,
-) -> Result<uh_daemon::lease::SessionLease, String> {
-    // The session store is shared between processes (and with the
-    // TypeScript product): the runtime lease table is the one ownership
-    // record the shared agent dir offers, so a live holder refuses the
-    // in-process open - a print-mode run over a held file would be a
-    // second writer on it.
-    let agent_dir = crate::config::get_agent_dir();
-    // Acquire, not observe: a probe leaves a window where a daemon worker
-    // (or another CLI) acquires the file's runtime lease after the check
-    // and before this in-process open - two writers on one file. The
-    // acquire is atomic against the shared lease table: a live foreign
-    // holder answers with the session-hold refusal, and the returned
-    // lease is the caller's to hold (the one-shot print run IS the
-    // writer and forgets it for the process lifetime, whose dead pid
-    // the liveness probes treat as released; ACP instead releases it on
-    // `session/close`).
-    match uh_daemon::lease::acquire_runtime_session_lease(session_path, &agent_dir) {
-        Ok(lease) => Ok(lease),
-        Err(error) => {
-            let Some(active) = error.downcast_ref::<uh_daemon::lease::SessionAlreadyActiveError>()
-            else {
-                // The lease table itself failed (io, permissions): never
-                // silently proceed over an undeterminable ownership record.
-                return Err(format!(
-                    "could not verify the session file is not held: {error:#}"
-                ));
-            };
-            Err(uh_daemon::hold_refusal::refusal_message(
-                &uh_daemon::hold_refusal::HoldIdentity {
-                    pid: active.holder_pid,
-                    active_session_id: active.active_session_id.clone(),
-                },
-                Some(session_path),
-            ))
-        }
-    }
-}
-
 async fn open_session_file(
     path: &std::path::Path,
     session_dir: &std::path::Path,

@@ -20,7 +20,7 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
     tracing::info!(
         target: "harness.cli",
         event = "list_models",
-        search = options.list_models.clone().flatten().unwrap_or_default(),
+        search = options.launch.cli.list_models.clone().flatten().unwrap_or_default(),
     );
     let outcome = list_inner(options).await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -42,10 +42,10 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
 }
 
 async fn list_inner(options: &RunOptions) -> Result<i32, String> {
-    let config = &options.config;
-    let auth = uh_core::auth::AuthStorage::create(&config.agent_dir);
+    let launch = &options.launch;
+    let auth = uh_core::auth::AuthStorage::create(&launch.place.agent_dir);
     let mut registry =
-        uh_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.toml"));
+        uh_core::models::ModelRegistry::create(auth, launch.place.agent_dir.join("models.toml"));
     if let Some(error) = registry.get_error() {
         crate::stderr_line(&format!("Warning: errors loading models.toml:\n{error}"));
     }
@@ -54,7 +54,7 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
         crate::stdout_line(&no_models_available_message());
         return Ok(0);
     }
-    let search = options.list_models.clone().flatten();
+    let search = options.launch.cli.list_models.clone().flatten();
     let mut filtered = match search {
         Some(pattern) => {
             let matched =

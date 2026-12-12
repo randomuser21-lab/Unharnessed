@@ -15,7 +15,7 @@ pub(crate) async fn build_faux_engine_with(
     script: &str,
     session_manager: Option<uh_core::session::manager::SessionManager>,
 ) -> Result<HeadlessEngine, String> {
-    let config = &options.config;
+    let launch = &options.launch;
     let script: serde_json::Value = serde_json::from_str(script)
         .map_err(|error| format!("invalid UNHARNESSED_FAUX_SCRIPT: {error}"))?;
     // Response entries: a plain string answers with fixed text;
@@ -205,27 +205,21 @@ pub(crate) async fn build_faux_engine_with(
     // path so binary-level tests can verify persistence without the network.
     let engine = uh_core::session_engine::engine::create_session(
         uh_core::session_engine::engine::SessionEngineConfig {
-            cwd: config.cwd.clone(),
-            agent_dir: config.agent_dir.clone(),
-            mcp_manager: None,
+            cwd: launch.place.cwd.clone(),
+            agent_dir: launch.place.agent_dir.clone(),
             model: Some(agent_model),
-            thinking_level: Some(resolve_thinking_level(config, &model)),
+            thinking_level: Some(resolve_thinking_level(launch, &model)),
             stream_fn: Some(stream_fn),
             // No model-facing built-ins: the engine adds the kernel-backed
             // `ipython` tool itself (the TS product exposes only the REPL tool).
             tools: Vec::new(),
-            custom_system_prompt: config.system_prompt.clone(),
-            prompt_guidelines: config.append_system_prompt.clone(),
+            custom_system_prompt: launch.cli.system_prompt.clone(),
+            prompt_guidelines: launch.cli.append_system_prompt.clone(),
             session_manager,
-            additional_skill_paths: vec![],
-            additional_prompt_paths: vec![],
-            extra_builtin_skill_overrides: vec![],
             model_info: Some(model.clone()),
-            // The faux engine is a Rust-only verification harness, not a
-            // product surface: no background kernel boot in tests.
-            prewarm_ipython_kernel: None,
-            queued_steering_probe: None,
-            image_model_router: None,
+            // Everything else is the engine's default; in particular the
+            // faux engine boots no kernel: it is a verification harness.
+            ..Default::default()
         },
     )
     .await
@@ -235,5 +229,6 @@ pub(crate) async fn build_faux_engine_with(
         model,
         api_key: None,
         provider_target,
+        lease: None,
     })
 }

@@ -68,6 +68,12 @@ fn agent_response_hook_to_ai(
     )
 }
 
+/// The switchable provider target a running engine reads per call: the
+/// composition passes it in so a picker model switch swaps the live target
+/// (TS `setModel`'s stream re-registration). Defined once here because both
+/// the in-process print runtime and the ACP daemon hand each other values.
+pub type ProviderTargetSlot = std::sync::Arc<std::sync::RwLock<Option<ProviderTarget>>>;
+
 /// The mutable provider target a live session's stream reads per call:
 /// daemon `set_model` swaps it without rebuilding the session, and the
 /// provider-failover switch swaps it for the switched-to provider.
