@@ -2,6 +2,7 @@
 //! the open/fork/new/materialize/adopt arm, and the fork's branch-copy
 //! helpers (TS SessionManager.forkFrom).
 
+use super::writer_lock;
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
     load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version, AgentMessage,
@@ -126,7 +127,50 @@ fn backup_session_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The refusal a second live writer on one session file gets.
+///
+/// The exclusion is taken once, at construction, and held for the manager's
+/// life (see [`super::writer_lock`]): the journal's ordinal and block-id
+/// allocation answer "the next free number" from the file, and two live
+/// writers answer it identically.
+fn writer_lock_refusal(path: &Path) -> String {
+    format!(
+        "session {} is already open in another process ({} is held). Close it there, or pass \
+         --continue in a second terminal only after the first session exits",
+        path.display(),
+        writer_lock::lock_path(path).display()
+    )
+}
+
 impl SessionManager {
+    /// Take -- or join -- the file's write exclusion.
+    ///
+    /// The manager handed back is `self` with the lock attached, or the
+    /// clearly-named error a second live writer gets.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal when another live process holds `session_file`.
+    pub(crate) fn exclusive(mut self) -> anyhow::Result<Self> {
+        let Some(path) = self.session_file.clone().filter(|_| self.persist) else {
+            return Ok(self);
+        };
+        // (2): dropping the previous holder before taking the new one lets a
+        // manager re-open its own file instead of deadlocking on itself.
+        self.writer_lock = None;
+        match writer_lock::acquire(&path) {
+            Ok(writer_lock::Acquired::Held(lock)) => {
+                self.writer_lock = Some(lock);
+                Ok(self)
+            }
+            Ok(writer_lock::Acquired::Busy) => Err(anyhow::anyhow!(writer_lock_refusal(&path))),
+            Err(error) => Err(anyhow::anyhow!(
+                "could not lock session {} for writing: {error}",
+                path.display()
+            )),
+        }
+    }
+
     fn new_with(
         cwd: PathBuf,
         session_dir: PathBuf,
@@ -156,6 +200,7 @@ impl SessionManager {
             block_id_scan_length: std::sync::atomic::AtomicU64::new(0),
             block_id_scan_highest: std::sync::atomic::AtomicU64::new(0),
             persist_listeners: Vec::new(),
+            writer_lock: None,
             context_cache: std::sync::OnceLock::new(),
             branch_cache: std::sync::OnceLock::new(),
         };
@@ -198,6 +243,27 @@ impl SessionManager {
             Some(session_file.to_path_buf()),
             true,
         )
+    }
+
+    /// Open an existing session file as its only live writer.
+    ///
+    /// The resuming entry point of a real session file: the write exclusion
+    /// is taken before the file is repaired or appended to, so a second
+    /// `uh --continue` on the same session is refused up front instead of
+    /// journalling a second writer's rows next to the first's.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal when another live process holds the file, or the
+    /// lock's I/O error.
+    pub fn open_exclusive(
+        cwd: &Path,
+        session_dir: &Path,
+        session_file: &Path,
+    ) -> anyhow::Result<Self> {
+        // A non-existent file opens like `open` does: nothing to exclude and
+        // nothing to repair.
+        Self::open(cwd, session_dir, session_file).exclusive()
     }
 
     /// TS `SessionManager.forkFrom`: copy a source session file into a
@@ -326,7 +392,7 @@ impl SessionManager {
                 // would then append to. A file the loader admits (or an empty
                 // or missing one) opens normally here.
                 load_entries_from_file(&path, false)?;
-                return Ok(Self::open(&cwd, &session_dir, &path));
+                return Self::open(&cwd, &session_dir, &path).exclusive();
             };
             let mut manager = Self::persisted(&cwd, &session_dir);
             manager.session_id = match window.entries().first() {
@@ -338,6 +404,10 @@ impl SessionManager {
             // constructor rides the same detach semantics the daemon's
             // engine uses).
             manager.adopt_window(window);
+            // The window proved the file appendable; the exclusion proves
+            // nobody else is appending to it. Taken last so the two refusal
+            // paths above (unreadable / pre-ref) keep their own message.
+            manager = manager.exclusive()?;
             tracing::info!(
                 event = "session_resumed",
                 session_id = %manager.session_id,

@@ -4,6 +4,8 @@ pub mod manager;
 pub mod manager_ext;
 pub mod window;
 mod window_cache;
+// The one-live-writer exclusion on a session file (see the module doc).
+mod writer_lock;
 
 use std::collections::HashMap;
 

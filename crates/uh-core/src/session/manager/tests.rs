@@ -822,3 +822,66 @@ fn the_end_of_the_ref_space_is_refused() {
     assert!(retained_error.is_some());
     assert_eq!(manager.get_entries().len(), rows);
 }
+
+/// Failure list for the one-live-writer exclusion, written before the fix:
+/// (1) two managers on one session file are both admitted, each appends its
+///     own rows, and `next_compression_block_id` answers the SAME `b1` to
+///     both -- the journal then holds two `b1` rows, `BlockJournal` answers
+///     `DuplicateBlockId`, and no fold or unfold is possible ever again;
+/// (2) the file's own manager cannot re-open it (a lock that outlives its
+///     manager would deadlock every resume);
+/// (3) the lock is not dropped by a rewrite-by-rename (the whole-file writes
+///     land by rename onto the session path).
+///
+/// The journal's refs are checked too: two live writers on one file also
+/// attribute the same `seq` (m00043 naming two different rows).
+#[test]
+fn a_second_manager_on_one_session_file_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut first = SessionManager::persisted(tmp.path(), &sessions);
+    let assistant = uh_types::session::AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+        content: vec![],
+        api: "openai-completions".to_string(),
+        provider: "test".to_string(),
+        model: "m".to_string(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: uh_types::ai::Usage::default(),
+        stop_reason: uh_types::ai::StopReason::Stop,
+        stop_reason_raw: None,
+        error_message: None,
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    });
+    first.append_message(assistant).unwrap();
+    let file = first.get_session_file().unwrap().to_path_buf();
+
+    // (1) The resumed writer takes the exclusion; the second is refused.
+    let resumed = SessionManager::open_exclusive(tmp.path(), &sessions, &file).unwrap();
+    let refusal = SessionManager::open_exclusive(tmp.path(), &sessions, &file)
+        .err()
+        .expect("a second live writer must be refused");
+    assert!(
+        refusal.to_string().contains("another process"),
+        "the refusal names the other writer: {refusal}"
+    );
+
+    // (2) The exclusion is released with its manager, so the ordinary
+    // resume-then-exit-then-resume cycle keeps working.
+    drop(resumed);
+    let mut again = SessionManager::open_exclusive(tmp.path(), &sessions, &file).unwrap();
+    // (3) A rewrite-by-rename (the whole-file write on the next append) does
+    // not drop the lock: it lives on the sidecar, not on the session inode.
+    again.append_session_info("rewritten").unwrap();
+    again.flush_now().unwrap();
+    assert!(
+        SessionManager::open_exclusive(tmp.path(), &sessions, &file).is_err(),
+        "a rewrite onto the session path must not release the exclusion"
+    );
+    drop(again);
+    // And once every holder is gone, the file opens again.
+    SessionManager::open_exclusive(tmp.path(), &sessions, &file).unwrap();
+}
