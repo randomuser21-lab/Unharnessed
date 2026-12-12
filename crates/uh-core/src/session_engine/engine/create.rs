@@ -374,9 +374,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // agent: the request-build seam below takes the pending nudge at every
     // request, and the session adopts this very `Arc` afterwards so both sides
     // see one state.
-    let nudge_state: Arc<tokio::sync::Mutex<
-        crate::session_engine::compact_session::nudge::NudgeState,
-    >> = Arc::new(tokio::sync::Mutex::new(
+    let nudge_state: Arc<
+        tokio::sync::Mutex<crate::session_engine::compact_session::nudge::NudgeState>,
+    > = Arc::new(tokio::sync::Mutex::new(
         crate::session_engine::compact_session::nudge::NudgeState::default(),
     ));
     // The ACP agent-driven tools ride their runtime bridge.
@@ -595,15 +595,17 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // instrumented stream seam (wired above) feeds at each summary.
     session.set_timing_stats(request_timing_wiring.stats_handle());
     // Agent-driven adoption nudge (billion-context style): the turn boundary
-    // reads this runtime to inject the gentle / emergency nudge.
+    // reads this runtime to arm the nudge.
     session.set_acp_runtime(acp_runtime.clone());
     // The one nudge / escalation state the request seam already holds, and the
     // policy the boundaries read (`compaction.agentDriven` / `forceTurn`).
     session.adopt_nudge_state(Arc::clone(&nudge_state));
-    session.set_forcing_policy(crate::session_engine::compact_session::nudge::ForcingPolicy {
-        agent_driven: acp_enabled,
-        force_turn: compaction_settings.force_turn.unwrap_or(true),
-    });
+    session.set_forcing_policy(
+        crate::session_engine::compact_session::nudge::ForcingPolicy {
+            agent_driven: acp_enabled,
+            force_turn: compaction_settings.force_turn.unwrap_or(true),
+        },
+    );
     // The escalation's seam: the loop's natural end asks whether a forced turn
     // is due (a no-op unless agent-driven compaction is on).
     session.install_continuation_hook();
@@ -747,22 +749,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // boots (a lazy first-call start) push straight into the live
     // session's queue.
     session.adopt_next_turn_rows(boot_notice_rows);
-    // A durable ledger survives the process that wrote it. Show it before
-    // the first turn of a reopened session, so the model doesn't discover
-    // the notes a turn late. This goes straight into the session's queue:
-    // the kernel-state notice fires only when a snapshot was revived, and
-    // a ledger can be restored without one.
-    if let Some(ledger) = wiring.session.lock().await.active_ledger_state() {
-        if let Some(row) = crate::ledger::restored_notice(&ledger) {
-            session.queue_next_turn_row(row);
-        }
-    }
-
     // Bind the model facts `model.info` reports.
     turn_boundary.bind(model_info);
 
     let todo_driver = wiring.runtime.todo_driver().clone();
-    let ledger_driver = wiring.runtime.ledger_driver().clone();
     Ok(SessionEngine {
         session,
         skills: resources.skills,
@@ -772,7 +762,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         agents_files: resources.agents_files,
         system_prompt,
         todo_driver,
-        ledger_driver,
         mcp_manager,
         provisioner,
         wakes,

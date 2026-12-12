@@ -1,14 +1,15 @@
 //! User MCP server management, ported from `core/mcp/mcp-command.ts` together
 //! with the minimal `mcpServers` settings store it reads and writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::args::cli::McpCommand;
 use crate::config::get_agent_dir;
 use uh_core::mcp::{EnvRef, McpServerConfig};
-use uh_core::settings::{SettingsManager, SettingsScope, SettingsStorage};
+use uh_core::settings::{without_nulls, SettingsManager, SettingsScope, SettingsStorage};
 
 fn is_valid_env_name(value: &str) -> bool {
     let mut chars = value.chars();
@@ -82,21 +83,6 @@ fn mutate_global_settings<T>(
         return Err(error);
     }
     outcome.ok_or_else(|| anyhow!("settings lock did not run the mutation"))
-}
-
-/// Remove every `null` member, at any depth, before writing — the same
-/// normalization `SettingsManager`'s write path applies, so `mcp add` never
-/// re-emits keys the loader treats as unset.
-fn without_nulls(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .filter(|(_, value)| !value.is_null())
-                .map(|(key, value)| (key, without_nulls(value)))
-                .collect(),
-        ),
-        other => other,
-    }
 }
 
 /// Decode the `mcpServers` container. A *present but non-object* container is
@@ -323,87 +309,178 @@ fn remove_global_mcp_server(name: &str) -> Result<RemoveOutcome> {
     })
 }
 
-/// Run an `mcp <add|list|get|remove>` command; the returned message is printed
-/// by the caller, and errors are printed as `Error: <message>` with exit 1.
-pub fn run_mcp_management_command(args: &[String]) -> Result<String> {
-    let action = args.first().map_or("-", String::as_str);
-    let name = args.get(1).map_or("-", String::as_str);
-    tracing::info!(
-        target: "harness.cli",
-        event = "mcp_command",
-        action,
-        service = name,
-    );
-    let outcome = run_mcp_management_command_inner(args);
-    if let Err(error) = &outcome {
-        tracing::error!(
+/// The typed subcommand clap parsed is the only description of the request.
+impl McpCommand {
+    /// Run the invocation against the settings store and return the line the
+    /// command prints.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation or store error the command reports.
+    pub(crate) fn run(self) -> Result<String> {
+        let (action, service) = {
+            let (action, name) = self.labels();
+            (action, name.to_string())
+        };
+        tracing::info!(
             target: "harness.cli",
-            event = "mcp_error",
+            event = "mcp_command",
             action,
-            service = name,
-            error = %error,
+            service = %service,
         );
+        let outcome = self.run_inner();
+        if let Err(error) = &outcome {
+            tracing::error!(
+                target: "harness.cli",
+                event = "mcp_error",
+                action,
+                service = %service,
+                error = %format!("{error:#}"),
+            );
+        }
+        outcome
     }
-    outcome
+
+    /// The verb and the server name this invocation names, for the log lines.
+    fn labels(&self) -> (&'static str, &str) {
+        match self {
+            Self::Add(args) => ("add", args.name.as_str()),
+            Self::List => ("list", "-"),
+            Self::Get { name } | Self::Remove { name } => (
+                if matches!(self, Self::Get { .. }) {
+                    "get"
+                } else {
+                    "remove"
+                },
+                name.as_str(),
+            ),
+        }
+    }
+
+    fn run_inner(self) -> Result<String> {
+        match self {
+            Self::List => {
+                let (effective, global) = effective_mcp_servers()?;
+                Ok(format_mcp_server_list(&effective, &global))
+            }
+            Self::Get { name } => {
+                let name = validate_name(&name)?;
+                let (effective, global) = effective_mcp_servers()?;
+                let Some(config) = effective.get(name) else {
+                    if global.contains_key(name) {
+                        bail!("MCP server \"{name}\": the effective configuration is invalid.");
+                    }
+                    bail!("MCP server \"{name}\" was not found.");
+                };
+                config
+                    .validate(name)
+                    .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
+                let mut text = format_mcp_server(name, config);
+                if global.get(name) != Some(config) {
+                    text.push_str("\n  scope: project settings override this server");
+                }
+                Ok(text)
+            }
+            Self::Remove { name } => {
+                let name = validate_name(&name)?;
+                match remove_global_mcp_server(name)? {
+                    RemoveOutcome::Removed => Ok(format!("Removed MCP server \"{name}\".")),
+                    RemoveOutcome::NotFound => bail!("MCP server \"{name}\" was not found."),
+                }
+            }
+            Self::Add(add) => {
+                let name = validate_name(&add.name)?;
+                let config = build_add_config(
+                    add.url,
+                    add.bearer_token_env_var,
+                    add.cwd,
+                    &add.env,
+                    &add.command,
+                )?;
+                config
+                    .validate(name)
+                    .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
+                let outcome = set_global_mcp_server(name, &config, add.force)?;
+                Ok(format!(
+                    "{} MCP server \"{name}\".",
+                    match outcome {
+                        SetOutcome::Replaced => "Replaced",
+                        SetOutcome::Added => "Added",
+                    }
+                ))
+            }
+        }
+    }
 }
 
-fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
-    let action = args.first().map_or_default(String::as_str);
-    match action {
-        "list" => {
-            require_count(args, 1, "mcp list")?;
-            let (effective, global) = effective_mcp_servers()?;
-            Ok(format_mcp_server_list(&effective, &global))
+/// The config one `mcp add` describes, with the placement rules the argv
+/// parser used to enforce.
+fn build_add_config(
+    url: Option<String>,
+    bearer_token_env_var: Option<String>,
+    cwd: Option<String>,
+    env: &[String],
+    command: &[String],
+) -> Result<McpServerConfig> {
+    let mut seen: HashMap<String, EnvRef> = HashMap::new();
+    for pair in env {
+        let equals = pair.find('=').filter(|&e| e > 0 && e < pair.len() - 1);
+        let Some(equals) = equals else {
+            bail!("--env must use CHILD=SOURCE, where both sides are environment variable names.");
+        };
+        let child = validate_env_name(&pair[..equals], "--env child")?;
+        let source = validate_env_name(&pair[equals + 1..], "--env source")?;
+        if seen.contains_key(child.as_str()) {
+            bail!("Duplicate child environment variable: {child}");
         }
-        "get" => {
-            require_count(args, 2, "mcp get <name>")?;
-            let name = validate_name(&args[1])?;
-            let (effective, global) = effective_mcp_servers()?;
-            let Some(config) = effective.get(name) else {
-                if global.contains_key(name) {
-                    bail!("MCP server \"{name}\": the effective configuration is invalid.");
-                }
-                bail!("MCP server \"{name}\" was not found.");
-            };
-            config
-                .validate(name)
-                .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
-            let mut text = format_mcp_server(name, config);
-            if global.get(name) != Some(config) {
-                text.push_str("\n  scope: project settings override this server");
-            }
-            Ok(text)
-        }
-        "remove" => {
-            require_count(args, 2, "mcp remove <name>")?;
-            let name = validate_name(&args[1])?;
-            match remove_global_mcp_server(name)? {
-                RemoveOutcome::Removed => Ok(format!("Removed MCP server \"{name}\".")),
-                RemoveOutcome::NotFound => bail!("MCP server \"{name}\" was not found."),
-            }
-        }
-        "add" => {
-            let (name, config, force) = parse_mcp_add_args(&args[1..])?;
-            config
-                .validate(name)
-                .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
-            // Write first: a failed write leaves the entry untouched.
-            // `force` and the added/replaced decision are made inside the
-            // same lock as the write.
-            let outcome = set_global_mcp_server(name, &config, force)?;
-            // A replaced entry removes nothing: `AuthStorage` in this
-            // binary is an in-memory shim that ignores auth.json, so there
-            // is no stored credential to drop (or reuse) here.
-            Ok(format!(
-                "{} MCP server \"{name}\".",
-                match outcome {
-                    SetOutcome::Replaced => "Replaced",
-                    SetOutcome::Added => "Added",
-                }
-            ))
-        }
-        _ => bail!("Usage: mcp <add|list|get|remove>."),
+        seen.insert(child, EnvRef { env: source });
     }
+    if !command.is_empty() {
+        if url.is_some() || bearer_token_env_var.is_some() {
+            bail!("Stdio MCP servers cannot use HTTP options.");
+        }
+        if command[0].trim().is_empty() {
+            bail!("A command is required after --.");
+        }
+        let args: Vec<String> = command[1..].to_vec();
+        return Ok(McpServerConfig::Stdio {
+            command: command[0].clone(),
+            args: (!args.is_empty()).then_some(args),
+            cwd,
+            env: (!seen.is_empty()).then_some(seen),
+            enabled: None,
+            enabled_tools: None,
+            disabled_tools: None,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+        });
+    }
+    if cwd.is_some() || !seen.is_empty() {
+        bail!("--cwd and --env require a stdio command after --.");
+    }
+    let Some(url) = url else {
+        bail!("Use --url <url> for HTTP or -- <command> [args...] for stdio.");
+    };
+    Ok(McpServerConfig::Http {
+        url: McpServerConfig::parse_http_url(&url)
+            .map(|parsed| parsed.to_string())
+            .map_err(anyhow::Error::msg)?,
+        headers: None,
+        // A variable NAME, never a token: the value written here is read back
+        // as the name of the variable to ask for at connect time, so a literal
+        // token pasted here would be persisted to settings.json and echoed by
+        // the UI's setup hint.
+        bearer_token_env_var: match bearer_token_env_var {
+            Some(name) => Some(validate_env_name(&name, "--bearer-token-env-var")?),
+            None => None,
+        },
+        oauth: None,
+        enabled: None,
+        enabled_tools: None,
+        disabled_tools: None,
+        startup_timeout_ms: None,
+        call_timeout_ms: None,
+    })
 }
 
 fn format_mcp_server_list(
@@ -526,125 +603,12 @@ fn format_mcp_server(name: &str, config: &McpServerConfig) -> String {
     lines.join("\n")
 }
 
-fn require_count(args: &[String], count: usize, usage: &str) -> Result<()> {
-    if args.len() != count {
-        bail!("Usage: {usage}");
-    }
-    Ok(())
-}
-
 fn validate_name(name: &str) -> Result<&str> {
     if McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX) {
         Ok(name)
     } else {
         bail!("MCP server names must be 1-64 letters, numbers, underscores, or hyphens and start with a letter or number.")
     }
-}
-
-fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> {
-    let name = validate_name(args.first().map_or("", String::as_str))?;
-    let separator = args.iter().position(|arg| arg == "--");
-    let option_args = &args[1..separator.unwrap_or(args.len())];
-    let command_args: &[String] = separator.map_or(&[], |sep| &args[sep + 1..]);
-    let mut url: Option<String> = None;
-    let mut bearer_token_env_var: Option<String> = None;
-    let mut force = false;
-    let mut cwd: Option<String> = None;
-    let mut env: BTreeMap<String, EnvRef> = BTreeMap::new();
-    let mut seen_options: Vec<&str> = Vec::new();
-
-    let mut index = 0;
-    while index < option_args.len() {
-        let option = option_args[index].as_str();
-        if option != "--env" && seen_options.contains(&option) {
-            bail!("Duplicate MCP add option: {option}");
-        }
-        seen_options.push(option);
-        if option == "--force" {
-            force = true;
-            index += 1;
-            continue;
-        }
-        if option != "--url"
-            && option != "--bearer-token-env-var"
-            && option != "--cwd"
-            && option != "--env"
-        {
-            bail!("Unknown MCP add option: {option}");
-        }
-        let Some(value) = option_args.get(index + 1).filter(|v| !v.is_empty()) else {
-            bail!("{option} requires a value.");
-        };
-        match option {
-            "--url" => url = Some(value.clone()),
-            "--bearer-token-env-var" => {
-                bearer_token_env_var = Some(validate_env_name(value, option)?);
-            }
-            "--cwd" => cwd = Some(value.clone()),
-            _ => {
-                let equals = value.find('=').filter(|&e| e > 0 && e < value.len() - 1);
-                let Some(equals) = equals else {
-                    bail!("--env must use CHILD=SOURCE, where both sides are environment variable names.");
-                };
-                let child = validate_env_name(&value[..equals], "--env child")?;
-                let source = validate_env_name(&value[equals + 1..], "--env source")?;
-                if env.contains_key(child.as_str()) {
-                    bail!("Duplicate child environment variable: {child}");
-                }
-                env.insert(child, EnvRef { env: source });
-            }
-        }
-        index += 2;
-    }
-
-    if separator.is_some() {
-        if url.is_some() || bearer_token_env_var.is_some() {
-            bail!("Stdio MCP servers cannot use HTTP options.");
-        }
-        let command = command_args.first().filter(|c| !c.trim().is_empty());
-        let Some(command) = command else {
-            bail!("A command is required after --.");
-        };
-        return Ok((
-            name,
-            McpServerConfig::Stdio {
-                command: command.clone(),
-                args: (!command_args[1..].is_empty()).then(|| command_args[1..].to_vec()),
-                cwd,
-                env: (!env.is_empty()).then(|| env.into_iter().collect()),
-                enabled: None,
-                enabled_tools: None,
-                disabled_tools: None,
-                startup_timeout_ms: None,
-                call_timeout_ms: None,
-            },
-            force,
-        ));
-    }
-
-    if cwd.is_some() || !env.is_empty() {
-        bail!("--cwd and --env require a stdio command after --.");
-    }
-    let Some(url) = url else {
-        bail!("Use --url <url> for HTTP or -- <command> [args...] for stdio.");
-    };
-    Ok((
-        name,
-        McpServerConfig::Http {
-            url: McpServerConfig::parse_http_url(&url)
-                .map(|parsed| parsed.to_string())
-                .map_err(|error| anyhow!("{error}"))?,
-            headers: None,
-            bearer_token_env_var,
-            oauth: None,
-            enabled: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            startup_timeout_ms: None,
-            call_timeout_ms: None,
-        },
-        force,
-    ))
 }
 
 fn validate_env_name(value: &str, option: &str) -> Result<String> {
@@ -713,15 +677,14 @@ mod tests {
     /// which the daemon silently ignored).
     #[test]
     fn added_http_config_roundtrips_through_the_core_type() {
-        let args = [
-            "demo",
-            "--url",
-            "https://example.test/mcp",
-            "--bearer-token-env-var",
-            "TOKEN",
-        ]
-        .map(String::from);
-        let (_, config, _) = parse_mcp_add_args(&args).unwrap();
+        let config = build_add_config(
+            Some("https://example.test/mcp".to_string()),
+            Some("TOKEN".to_string()),
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(value["bearerTokenEnvVar"], "TOKEN");
         let parsed: McpServerConfig = serde_json::from_value(value).unwrap();

@@ -3,7 +3,7 @@
 
 Drives ACP with the faux provider (no network) and a real kernel: create a
 plan, update and complete an item, check validation errors and the goal
-link, compact the session, then reopen it with --resume and read the plan
+link, compact the session, then reopen it with -c and read the plan
 again. Each phase writes <out-dir>/<name>.out: the command, then every ACP
 frame with its seconds since start.
 
@@ -299,13 +299,13 @@ def scenario_add_traps():
     print("add-traps output:", json.dumps(created_reply))
 
 
-def scenario_resume(path, session_id):
+def scenario_resume(session_id):
     reader = Agent("resume", [cell("import json\nprint(json.dumps(await todo.list()))"),
                               "Plan survived the resume."],
-                   home="main", args=("--resume", path), load=session_id)
+                   home="main", args=("-c",), load=session_id)
     reader.prompt("read the plan after resume")
     replies = json_outputs(reader)
-    check("the plan survives a --resume in a new process",
+    check("the plan survives a -c in a new process",
           replies and [(item["id"], item["text"], item["status"])
                        for item in replies[-1].get("items", [])]
           == [(1, "inspect the failure", "done"), (2, "implement the fix", "pending")], replies)
@@ -315,7 +315,7 @@ def scenario_resume(path, session_id):
 if __name__ == "__main__":
     baseline_probe()
     scenario_add_traps()
-    path, session_id = scenario_main()
-    scenario_resume(path, session_id)
+    _, session_id = scenario_main()
+    scenario_resume(session_id)
     print(("FAILED: " + ", ".join(FAILED)) if FAILED else "ALL TODO E2E CHECKS PASSED")
     sys.exit(1 if FAILED else 0)

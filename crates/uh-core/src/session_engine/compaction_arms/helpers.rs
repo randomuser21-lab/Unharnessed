@@ -34,10 +34,7 @@ pub(super) struct NudgeView {
 /// The addressable rows of a served context with their persisted refs, the
 /// anchored estimate over them, and the compressible head (everything outside
 /// the recent-keep tail) as one oldest-first span.
-pub(super) fn nudge_view(
-    context: &crate::session::SessionContext,
-    keep_recent: u64,
-) -> NudgeView {
+pub(super) fn nudge_view(context: &crate::session::SessionContext, keep_recent: u64) -> NudgeView {
     // TWO accumulators, because the nudge needs two different sets: the
     // estimate covers EVERY served line (a `<context-fold>` line and a
     // compaction summary are served context too, they just carry no ref), while
@@ -93,16 +90,20 @@ pub(super) fn nudge_view(
         kept_tokens += tokens;
         keep_from = index;
     }
-    let ranges = if keep_from == 0 {
-        Vec::new()
-    } else {
-        let head_tokens: u64 = refs[..keep_from].iter().map(|(_, tokens)| *tokens).sum();
-        vec![(
-            refs[0].0.clone(),
-            refs[keep_from - 1].0.clone(),
-            keep_from,
-            head_tokens,
-        )]
+    // The recommendation IS the planner's predicate, not a second one: a single
+    // span from the oldest served ref to the keep line straddles every active
+    // block, and `compress` then refuses the whole batch by block name
+    // (`AlreadyFolded`) at the exact moment the nudge asks the model to fold.
+    // `foldable_runs` already drops the recent tail, the live ACP exchanges,
+    // the rows a block masks and the unrecoverable media, so the two surfaces
+    // cannot disagree.
+    // `keep_from` is a position in `refs` (served rows only); the planner reads
+    // the MERGED branch (served rows plus the rows blocks hide), so the boundary
+    // travels as the last served ref of the kept tail, not as an index.
+    let keep_edge = (keep_from > 0).then(|| refs[keep_from - 1].0.clone());
+    let ranges = match keep_edge {
+        None => Vec::new(),
+        Some(edge) => foldable_head(context, &edge),
     };
     NudgeView {
         estimate_tokens,
@@ -111,6 +112,67 @@ pub(super) fn nudge_view(
         folds: active_fold_count(context),
         journaled_forced,
     }
+}
+
+/// The foldable spans of the served context, oldest first, as
+/// `(startRef, endRef, msgs, tokens)`: [`plan::foldable_runs`] over the
+/// addressable branch of `context`, trimmed to the rows before `keep_from`.
+///
+/// The branch is merged exactly the way `compress`'s executor merges it —
+/// served rows plus the rows active blocks hide, in branch order — because a
+/// ref the tool cannot resolve is not a range the nudge may name. A span that
+/// starts at or past the keep line is the recent tail and is not recommended.
+fn foldable_head(
+    context: &crate::session::SessionContext,
+    keep_edge: &str,
+) -> Vec<(String, String, usize, u64)> {
+    use crate::tools::compress::plan::{foldable_runs, OwnedEntry};
+    let mut served = context.rows.iter().peekable();
+    let mut folded = context.folded.iter().peekable();
+    let mut owned: Vec<OwnedEntry> = Vec::new();
+    loop {
+        let take_folded = match (served.peek(), folded.peek()) {
+            (Some(row), Some(hidden)) => hidden.position <= row.position,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if take_folded {
+            let Some(hidden) = folded.next() else { break };
+            let Some(reference) = hidden.reference.as_deref() else {
+                continue;
+            };
+            owned.push(OwnedEntry::from_message(
+                reference,
+                &hidden.entry_id,
+                u32::try_from(compaction::estimate_tokens(&hidden.message)).unwrap_or(u32::MAX),
+                &hidden.message,
+                Some(&hidden.block_id),
+            ));
+            continue;
+        }
+        let Some(row) = served.next() else { break };
+        let Some(message) = context.messages.get(row.message_index) else {
+            continue;
+        };
+        let Some(reference) = row.reference.as_deref() else {
+            continue;
+        };
+        owned.push(OwnedEntry::from_message(
+            reference,
+            &row.entry_id,
+            u32::try_from(compaction::estimate_tokens(message)).unwrap_or(u32::MAX),
+            message,
+            None,
+        ));
+    }
+    let edge = owned.iter().position(|entry| entry.id == keep_edge);
+    let head = edge.map_or(&owned[..], |at| &owned[..=at]);
+    let head_ids: std::collections::HashSet<&str> = head.iter().map(|e| e.id.as_str()).collect();
+    foldable_runs(&owned)
+        .into_iter()
+        .filter(|run| head_ids.contains(run.start_ref.as_str()))
+        .map(|run| (run.start_ref, run.end_ref, run.msgs, run.tokens))
+        .collect()
 }
 
 /// The number of compression blocks masking rows on the served branch: the
@@ -161,7 +223,9 @@ pub(super) fn active_block_map_from(folded: &[crate::session::FoldedRow]) -> Str
     let entries = blocks
         .iter()
         .map(|(block_id, (first, last))| match (first, last) {
-            (Some(first), Some(last)) if first != last => format!("{block_id}={first}\u{2013}{last}"),
+            (Some(first), Some(last)) if first != last => {
+                format!("{block_id}={first}\u{2013}{last}")
+            }
             (Some(reference), _) => format!("{block_id}={reference}"),
             _ => (*block_id).to_string(),
         })

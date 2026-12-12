@@ -1,15 +1,15 @@
 //! CLI argument parsing with `clap` v4 derive. `Cli` (in the `cli` submodule)
-//! declares the full argv surface and clap does the real parsing (flag recognition, values, `--`,
-//! positionals, unknown/missing-value errors). `parse_args` maps the typed
-//! matches onto the legacy `Args`, adding only the argv-index bookkeeping the
-//! agent rewrite needs (`global_flags::scan_arg_indices`) and the value
-//! validation the TS product performed (`runtimeConfigFromArgs`).
+//! declares the full argv surface and clap does the real parsing (flag
+//! recognition, values, `--`, positionals, unknown/missing-value errors).
+//! `parse_args` maps the typed matches onto [`Args`], adding only the value
+//! validation clap cannot express (the numbers, the `--mode`/`--thinking`
+//! enumerations, the EOF marker on `--background-wait-ms`).
+//!
+//! Derived helper, not a second flag list: [`agent_args`] rebuilds the child
+//! agent's command line from these parsed values.
 
+use crate::config::APP_NAME;
 use uh_types::ai::ModelThinkingLevel;
-
-/// Marker argv token that re-enables the internal runtime-only flag
-/// (`--list-models`) after the public command rewrite.
-pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0unharnessed-runtime-command";
 
 /// Output mode selected by `--mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,17 +35,17 @@ impl Mode {
     }
 }
 
-/// A parse-time diagnostic: warnings are printed, errors also exit 1.
+/// A parse-time diagnostic. Every one of them fails the launch, so there is
+/// no severity field: an `is_error: bool` used to exist and was `true` in
+/// every construction, which left a `Warning` branch nobody could reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    pub is_error: bool,
     pub message: String,
 }
 
 impl Diagnostic {
     fn error(message: impl Into<String>) -> Self {
         Diagnostic {
-            is_error: true,
             message: message.into(),
         }
     }
@@ -54,7 +54,17 @@ impl Diagnostic {
 // The clap derive declaration of the argv surface (the flag list, arity
 // and help grouping) lives in the child module; `parse_args` and
 // `declared_flags` reach it through the `Cli` alias below.
-mod cli;
+pub(crate) mod cli;
+use clap::FromArgMatches as _;
+
+/// A document the argv asked for instead of a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DocumentCommand {
+    /// `completions [shell]`
+    Completions { shell: Option<String> },
+    /// `man`
+    Man,
+}
 use cli::Cli;
 
 #[cfg(test)]
@@ -66,14 +76,9 @@ mod tests;
 pub struct Args {
     // ---- Boolean flags (grouped; the clap `Cli` declaration is the source) ----
     pub continue_: bool,
-    pub help: bool,
     pub version: bool,
     pub no_session: bool,
     pub print: bool,
-    pub offline: bool,
-    pub verbose: bool,
-    /// `true` when `--resume` was given without a selector.
-    pub resume_bare: bool,
     // ---- Value and list options ----
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -81,17 +86,17 @@ pub struct Args {
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
-    /// The `--resume` value.
+    /// The `--unharnessed-resume` selector: the saved conversation the
+    /// agent opens (the internal wire, not a user flag).
     pub resume: Option<String>,
     pub mode: Option<Mode>,
     pub fork: Option<String>,
     pub session_dir: Option<String>,
-    pub skills: Vec<String>,
-    pub prompt_templates: Vec<String>,
+
     /// `--background-wait-ms`: how long `-p` waits for pending wakes.
     pub background_wait_ms: Option<u64>,
-    /// The `--list-models` tri-state (None = absent, Some(None) = bare,
-    /// Some(Some(x)) = with a value).
+    /// The `model list` request: `None` when the subcommand is absent,
+    /// `Some(None)` for a bare `model list`, `Some(Some(x))` with a search.
     #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
     pub messages: Vec<String>,
@@ -99,18 +104,13 @@ pub struct Args {
     pub file_args: Vec<String>,
     /// Where the messages and `@file` arguments stand among the arguments
     /// parsed, and the `--` before them.
-    pub positional: Vec<usize>,
-    /// Where the arguments that choose the conversation stand.
-    pub selecting: Vec<usize>,
-    pub unsaved: Vec<usize>,
     pub diagnostics: Vec<Diagnostic>,
-}
-
-impl Args {
-    /// True when `--resume` appeared.
-    pub fn has_resume(&self) -> bool {
-        self.resume_bare || self.resume.is_some()
-    }
+    /// The `mcp` subcommand, when clap parsed one.
+    pub(crate) mcp: Option<crate::args::cli::McpCommand>,
+    /// `completions`/`man` matched by the parser. The pre-parse fast path only
+    /// sees them in first position, and a global flag may come first
+    /// (`unharnessed -p completions bash`).
+    pub(crate) document: Option<DocumentCommand>,
 }
 
 fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
@@ -131,7 +131,7 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
         error
             .get(ContextKind::InvalidArg)
             .and_then(|value| match value {
-                // clap records `--mode <text|json|acp>`; the TS product named only
+                // clap records `--mode <json|acp>`; the TS product named only
                 // the flag, so keep the part before the first space.
                 clap::error::ContextValue::String(text) => Some(
                     text.split_once(' ')
@@ -142,47 +142,112 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
             })
     };
     let message = match error.kind() {
-        // Unknown flag/subcommand, or a value given to a flag that takes none
-        // (`--print=1`): the TS product reported the whole token as unknown.
-        ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand | ErrorKind::TooManyValues => {
-            format!("Unknown option: {}", invalid_arg().unwrap_or_default())
+        // A word clap could not place under a command it does own: name it as a
+        // command, not as an option it never was.
+        ErrorKind::InvalidSubcommand => {
+            let typed = context_string(error, ContextKind::InvalidSubcommand).unwrap_or_default();
+            // clap already computed the near miss; do not second-guess it.
+            match context_strings(error, ContextKind::SuggestedSubcommand).first() {
+                Some(suggestion) => format!("Unknown command: {typed}. Did you mean {suggestion}?"),
+                None => format!("Unknown command: {typed}"),
+            }
+        }
+        // A known command with no verb (`unharnessed mcp`): clap records the
+        // command's real children, so a parent with two verbs never answers
+        // with another command's list.
+        ErrorKind::MissingSubcommand => {
+            let children = context_strings(error, ContextKind::ValidSubcommand);
+            if children.is_empty() {
+                "A command is required".to_string()
+            } else {
+                format!("A command is required: {}", children.join(", "))
+            }
+        }
+        // clap records the missing arguments as `InvalidArg` strings, which
+        // survives a reworded render (the text block used to be parsed).
+        ErrorKind::MissingRequiredArgument => {
+            let names = context_strings(error, ContextKind::InvalidArg);
+            if names.is_empty() {
+                "A required argument is missing".to_string()
+            } else {
+                format!("Missing required argument: {}", names.join(", "))
+            }
+        }
+        // A value given to a flag that takes none (`--print=1`): the option
+        // exists, so calling it unknown sends the user looking for a misspelt
+        // flag when the offending part is the value.
+        ErrorKind::TooManyValues => {
+            let token = invalid_arg().unwrap_or_default();
+            format!("Option {token} takes no value")
+        }
+        // A token clap could not place. A flag (`--bogus`) is an option; a bare
+        // word is an argument that arrived where the command takes none —
+        // calling it an option sends the user looking for a flag they never
+        // typed.
+        ErrorKind::UnknownArgument => {
+            let token = invalid_arg().unwrap_or_default();
+            // A short flag followed by `=value`: clap splits the cluster, hands
+            // back the `=` it could not place, and that is not a word the user
+            // typed (`-c=1` answered "Unknown option: -=").
+            if token.starts_with("-=") {
+                return Diagnostic::error(
+                    "Short options take no =value: separate the value with a space.".to_string(),
+                );
+            }
+            if token.starts_with('-') {
+                match context_string(error, ContextKind::SuggestedArg) {
+                    Some(suggestion) => {
+                        format!("Unknown option: {token}. Did you mean {suggestion}?")
+                    }
+                    None => format!("Unknown option: {token}"),
+                }
+            } else {
+                format!("Unexpected argument: {token}")
+            }
         }
         _ => {
             let text = error.to_string();
             if text.contains("a value is required") || text.contains("requires a value") {
                 format!("{} requires a value", invalid_arg().unwrap_or_default())
             } else {
-                // Never leak clap's multi-line usage block: keep the first line.
-                text.lines().next().unwrap_or_default().to_string()
+                // Never leak clap's multi-line usage block: keep the first line,
+                // without clap's own `error: ` prefix (this crate prints its own).
+                let first = text.lines().next().unwrap_or_default();
+                first.strip_prefix("error: ").unwrap_or(first).to_string()
             }
         }
     };
     Diagnostic::error(message)
 }
 
-/// Parse the CLI arguments with clap. The flag surface and value tokenizing are
-/// clap's; the argv-index bookkeeping (for the agent rewrite) comes from
-/// `global_flags::scan_arg_indices`, and the value validation mirrors the TS
+/// One of clap's recorded error contexts, as text.
+fn context_string(error: &clap::Error, kind: clap::error::ContextKind) -> Option<String> {
+    match error.get(kind) {
+        Some(clap::error::ContextValue::String(text)) => Some(text.clone()),
+        Some(clap::error::ContextValue::StyledStr(text)) => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+/// One of clap's recorded contexts, as a list of strings.
+fn context_strings(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<String> {
+    match error.get(kind) {
+        Some(clap::error::ContextValue::Strings(values)) => values.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse the CLI arguments with clap. The flag surface, the value tokenizing
+/// and the positional positions are clap's; the value validation mirrors the TS
 /// product's `runtimeConfigFromArgs` checks.
 pub fn parse_args(args: &[String]) -> Args {
-    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
     // clap treats the first iterator element as the binary name, so prepend a
     // dummy one (the real argv carries none: `main` already skipped argv[0]).
     let normalized: Vec<String> = std::iter::once("unharnessed".to_string())
-        .chain(args.iter().skip(usize::from(internal)).cloned())
+        .chain(args.iter().cloned())
         .collect();
 
     let mut result = Args::default();
-    let indices = crate::global_flags::scan_arg_indices(args);
-    result.positional = indices.positional;
-    result.selecting = indices.selecting;
-    result.unsaved = indices.unsaved;
-    result.resume_bare = indices.resume_bare;
-    result.resume = indices.resume;
-    result.messages = indices.messages;
-    result.file_args = indices.file_args;
-    let bare_dash = indices.bare_dash;
-
     let command = <Cli as clap::CommandFactory>::command();
     let matches = match command.try_get_matches_from(normalized.iter()) {
         Ok(matches) => matches,
@@ -192,53 +257,70 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     };
 
+    // clap reports where each positional landed in the argv it parsed; the
+    // `--` separator it consumed is the only thing it does not report, so it
+    // is read once from the raw args.
+    let separator = args.iter().position(|arg| arg == "--");
+    if let (Some(positions), Some(values)) = (
+        matches.indices_of("positional"),
+        matches.get_many::<String>("positional"),
+    ) {
+        for (raw, value) in positions.zip(values) {
+            let after_separator = separator.is_some_and(|sep| raw > sep);
+            if !after_separator && value.starts_with('@') && value.len() > 1 {
+                result.file_args.push(value[1..].to_string());
+            } else {
+                result.messages.push(value.clone());
+            }
+        }
+    }
+    let bare_dash = result.messages.iter().any(|message| message == "-");
+
+    // A matched subcommand is not a message: its words belong to clap.
+    if matches.subcommand().is_some() {
+        result.messages.clear();
+        result.file_args.clear();
+    }
+    match matches.subcommand() {
+        // clap already built the typed subcommand: read it, do not re-read
+        // the raw matches by flag name (a renamed flag would have silently
+        // read as empty).
+        Some(("mcp", sub)) => match cli::McpArgs::from_arg_matches(sub) {
+            Ok(args) => result.mcp = Some(args.command),
+            Err(error) => result.diagnostics.push(translate_error(&error)),
+        },
+        Some(("completions", sub)) => {
+            result.document = Some(DocumentCommand::Completions {
+                shell: sub.get_one::<String>("shell").cloned(),
+            });
+        }
+        Some(("man", _)) => result.document = Some(DocumentCommand::Man),
+        Some(("model", sub)) => {
+            if let Some(("list", list)) = sub.subcommand() {
+                result.list_models = Some(
+                    list.get_one::<String>("search")
+                        .cloned()
+                        .filter(|text| !text.is_empty()),
+                );
+            }
+        }
+        _ => {}
+    }
     result.print = matches.get_flag("print");
-    result.offline = matches.get_flag("offline");
-    result.verbose = matches.get_flag("verbose");
     result.continue_ = matches.get_flag("continue_");
     result.no_session = matches.get_flag("no_session");
     result.version = matches.get_flag("version");
-    result.help = matches.get_flag("help");
 
     result.provider = matches.get_one::<String>("provider").cloned();
     result.model = matches.get_one::<String>("model").cloned();
     result.cwd = matches.get_one::<String>("cwd").cloned();
     result.session_dir = matches.get_one::<String>("session_dir").cloned();
     result.fork = matches.get_one::<String>("fork").cloned();
+    result.resume = matches.get_one::<String>("resume").cloned();
     result.system_prompt = matches.get_one::<String>("system_prompt").cloned();
     result.append_system_prompt = matches
         .get_many::<String>("append_system_prompt")
         .map_or_default(|values| values.cloned().collect());
-    result.skills = matches
-        .get_many::<String>("skill")
-        .map_or_default(|values| values.cloned().collect());
-    result.prompt_templates = matches
-        .get_many::<String>("prompt_template")
-        .map_or_default(|values| values.cloned().collect());
-
-    // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.
-    // `--list-models`: only meaningful after the internal command rewrite.
-    if let Some(search) = matches.get_one::<String>("list_models") {
-        if internal {
-            result.list_models = Some(if search.is_empty() {
-                None
-            } else {
-                Some(search.clone())
-            });
-        } else {
-            result.diagnostics.push(Diagnostic::error(
-                "--list-models was removed. Use \"unharnessed model list [search]\".",
-            ));
-        }
-    } else if matches.indices_of("list_models").is_some() {
-        if internal {
-            result.list_models = Some(None);
-        } else {
-            result.diagnostics.push(Diagnostic::error(
-                "--list-models was removed. Use \"unharnessed model list [search]\".",
-            ));
-        }
-    }
 
     if let Some(value) = matches.get_one::<String>("mode") {
         if let Some(mode) = Mode::parse(value) {
@@ -282,14 +364,11 @@ fn finish(result: Args) -> Args {
         target: "harness.cli",
         event = "cli_args",
         mode = result.mode.map_or("auto", Mode::as_str),
-        help = result.help,
         version = result.version,
         print = result.print,
         continue_ = result.continue_,
-        resume = result.has_resume(),
+        resume = result.resume.is_some(),
         no_session = result.no_session,
-        verbose = result.verbose,
-        offline = result.offline,
         list_models = result.list_models.is_some(),
         messages = result.messages.len(),
         file_args = result.file_args.len(),
@@ -306,65 +385,141 @@ pub enum AgentOn {
     Saved,
 }
 
+fn push_value(out: &mut Vec<String>, flag: &str, given: Option<&String>) {
+    if let Some(given) = given {
+        out.push(flag.to_string());
+        out.push(given.clone());
+    }
+}
+
 /// The arguments of the agent process a client starts for this launch.
 #[must_use]
-pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
-    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
-    let on = match on {
-        AgentOn::Launch if parsed.resume_bare => AgentOn::New,
-        on => on,
-    };
-    let dropped = |index: &usize| {
-        parsed.positional.contains(index)
-            || (on != AgentOn::Launch && parsed.selecting.contains(index))
-            || (on == AgentOn::Saved && parsed.unsaved.contains(index))
-    };
-    let mut out: Vec<String> = args
-        .iter()
-        .enumerate()
-        .skip(usize::from(internal))
-        .filter(|(index, _)| !dropped(index))
-        .map(|(_, arg)| arg.clone())
-        .collect();
-    out.extend(["--mode".to_string(), "acp".to_string()]);
+pub fn agent_args(parsed: &Args, on: AgentOn) -> Vec<String> {
+    // An agent is started from the launch's *configuration*, never from its
+    // argv: filtering argv positions meant keeping a second, hand-written
+    // parser in step with clap, and it printed whatever spelling the user
+    // happened to type. Only the conversation choice is conditional.
+    let mut out: Vec<String> = Vec::new();
+    push_value(&mut out, "--model", parsed.model.as_ref());
+    push_value(&mut out, "--provider", parsed.provider.as_ref());
+    if let Some(thinking) = parsed.thinking {
+        out.push("--thinking".to_string());
+        out.push(thinking.wire_name().to_string());
+    }
+    push_value(&mut out, "--cwd", parsed.cwd.as_ref());
+    push_value(&mut out, "--session-dir", parsed.session_dir.as_ref());
+    push_value(&mut out, "--system-prompt", parsed.system_prompt.as_ref());
+    for appended in &parsed.append_system_prompt {
+        out.push("--append-system-prompt".to_string());
+        out.push(appended.clone());
+    }
+    if let Some(wait) = parsed.background_wait_ms {
+        out.push("--background-wait-ms".to_string());
+        out.push(wait.to_string());
+    }
+    if on == AgentOn::Launch {
+        if parsed.continue_ {
+            out.push("--continue".to_string());
+        }
+        push_value(&mut out, "--unharnessed-resume", parsed.resume.as_ref());
+        push_value(&mut out, "--fork", parsed.fork.as_ref());
+    }
+    if parsed.no_session && on != AgentOn::Saved {
+        out.push("--no-session".to_string());
+    }
+    out.push("--mode".to_string());
+    out.push("acp".to_string());
     out
 }
 
-/// Metadata about a single declared flag, derived from the clap `Cli` surface.
-pub struct FlagMeta {
-    /// The canonical long flag, e.g. `--model`.
-    pub long: String,
-    /// Short aliases, e.g. `t` (the leading dash is added by callers).
-    pub shorts: Vec<char>,
-    /// True when the flag consumes a separate value token.
-    pub takes_value: bool,
+/// The command tree clap declares: the same surface that parses the argv and
+/// generates the completions, so help cannot drift from it.
+pub(crate) fn command_tree() -> clap::Command {
+    use clap::CommandFactory;
+    Cli::command()
 }
 
-/// Every declared flag, derived once from the clap `Cli` command metadata.
-/// `global_flags` and `command_registry` read their flag lists from here so
-/// the argv surface is declared in exactly one place (`Cli`).
-pub fn declared_flags() -> Vec<FlagMeta> {
-    use clap::CommandFactory;
-    let command = Cli::command();
-    command
+/// The same tree with every `subcommand_required` requirement relaxed: the
+/// help probe reads where the flag sits, it does not validate the command.
+fn relax_subcommand_requirements(command: clap::Command) -> clap::Command {
+    let names: Vec<String> = command
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    let mut command = command.subcommand_required(false);
+    // Make every argument optional for the probe: a required positional must
+    // not abort the parse of `cmd sub --help` before the help flag is seen.
+    let arg_names: Vec<String> = command
         .get_arguments()
-        .filter(|arg| {
-            arg.get_long().is_some()
-                || arg
-                    .get_short_and_visible_aliases()
-                    .is_some_and(|v| !v.is_empty())
-        })
-        .map(|arg| {
-            let mut shorts: Vec<char> = Vec::new();
-            if let Some(short) = arg.get_short() {
-                shorts.push(short);
-            }
-            shorts.extend(arg.get_visible_short_aliases().unwrap_or_default());
-            FlagMeta {
-                long: arg.get_long().map_or_else(String::new, str::to_string),
-                shorts,
-                takes_value: arg.get_action().takes_values(),
-            }
-        })
-        .collect()
+        .map(|a| a.get_id().to_string())
+        .collect();
+    for name in arg_names {
+        command = command.mut_arg(name, |arg| arg.required(false));
+    }
+    for name in names {
+        command = command.mut_subcommand(name, relax_subcommand_requirements);
+    }
+    command
+}
+
+/// The top-level help, rendered by clap.
+#[must_use]
+pub fn render_top_level_help() -> String {
+    command_tree().render_help().to_string()
+}
+
+/// The help for the command at `path`, or `None` when clap declares no such
+/// command (`help me fix the tests` is a message, not a request).
+#[must_use]
+pub fn render_command_help(path: &[&str]) -> Option<String> {
+    let mut command = command_tree();
+    let (last, parents) = path.split_last()?;
+    for parent in parents {
+        let next = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == *parent)
+            .cloned()?;
+        command = next;
+    }
+    let found = command
+        .get_subcommands()
+        .find(|sub| sub.get_name() == *last)
+        .cloned()?;
+    // A sub-page's usage line names the binary too (`Usage: unharnessed mcp
+    // <COMMAND>`), instead of starting at the subcommand as if it were the
+    // program.
+    let bin = std::iter::once(APP_NAME)
+        .chain(path.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(found.bin_name(bin).render_help().to_string())
+}
+
+/// The help page the argv asks for, read once by clap: the command path the
+/// `--help`/`-h` flag sits in, the tree's own page (the empty path) when it
+/// sits at the top. `None` when the argv asks for no page — `unharnessed help`
+/// is a message, and a flag meant as a value still spells `--flag=-h`.
+#[must_use]
+pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
+    // Ask clap, do not re-read the argv: it knows that `-ph` is a cluster of
+    // `-p` and `-h`, that `--` ends the flags, and which subcommand a page
+    // belongs to. A probe parse keeps one tokenizer in the crate.
+    // A page can be asked for a parent that has no verb yet
+    // (`unharnessed mcp --help`): the probe must not complain about the
+    // missing subcommand, only report where the flag sits.
+    let mut command = relax_subcommand_requirements(command_tree());
+    let probe: Vec<&str> = std::iter::once("unharnessed")
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let matches = command.try_get_matches_from_mut(probe).ok()?;
+    if !matches.get_flag("help") {
+        return None;
+    }
+    let mut path: Vec<String> = Vec::new();
+    let mut cursor = &matches;
+    while let Some((name, sub)) = cursor.subcommand() {
+        path.push(name.to_string());
+        cursor = sub;
+    }
+    Some(path)
 }

@@ -240,7 +240,6 @@ mod tests {
                 saved: Vec::new(),
                 cwd: ".".to_string(),
                 resumes: false,
-                choose: false,
                 first: None,
                 images: Vec::new(),
                 then: Vec::new(),

@@ -1,8 +1,15 @@
 //! The headless print runtime: single-shot prompt -> answer over the uh-core
-//! session engine with a real uh-ai provider. Port of the text-mode half of
-//! modes/print-mode.ts wired onto `create_session` (the Rust engine facade).
+//! session engine with a real uh-ai provider, wired onto `create_session`
+//! (the engine facade).
 
 use crate::mode::{AppMode, RunOptions};
+
+/// True when a faux script is driving this run. A release binary has no such
+/// seam at all (`debug_assertions` off), so the answer there is always `false`
+/// and the provider path can never be replaced by an environment variable.
+pub(crate) fn faux_script_active() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_some()
+}
 
 // The engine assembly (model resolution, session persistence, the engine
 // facade and its session-manager/lease resolution) moved to the child
@@ -10,6 +17,13 @@ use crate::mode::{AppMode, RunOptions};
 // crate's other modules keep the `pub`/`pub(crate)` re-exports at this
 // path (`print_runtime::HeadlessEngine` and friends).
 mod engine;
+
+// The image-router arm/settle contract and the print-mode MCP wiring. This
+// module was left out of the tree when `print_runtime` was split into
+// children, so its tests never ran and its call sites drifted from the
+// signatures they exercise.
+#[cfg(test)]
+mod tests;
 
 // The prompt loop (the turn-boundary crossings, the json/text emission and
 // the exit contract) moved to the child module; the print-mode driver
@@ -19,31 +33,12 @@ mod prompts;
 use engine::{build_headless_engine, build_headless_engine_parts_with_lease};
 use prompts::run_prompts_and_emit;
 
-#[cfg(test)]
-mod tests;
-
 pub use engine::ProviderTargetSlot;
+pub(crate) use engine::{read_provider_target, write_provider_target};
+/// The two engine pieces the scripted-provider seam borrows; nothing else
+/// reaches them through this module, and the seam is debug-only.
+#[cfg(debug_assertions)]
 pub(crate) use engine::{resolve_thinking_level, HeadlessEngine};
-
-/// The runtime: implements the print (text) mode against the merged session
-/// engine. Modes not wired here still report their typed missing subsystem.
-pub struct PrintRuntime;
-
-/// Build a tokio runtime with the `shutdown_timeout` bound ACP needs: after
-/// SIGTERM the stdin reader stays blocked in its read, which nothing can
-/// cancel; the runtime gives other blocking work a moment, not that read
-/// forever.
-fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())
-}
-
-/// Shut down a runtime with the same timeout bound ACP uses.
-fn finish_runtime(rt: tokio::runtime::Runtime) {
-    rt.shutdown_timeout(std::time::Duration::from_secs(1));
-}
 
 /// The mode dispatch, without the run bookends. It never fails: a runtime
 /// failure prints itself and exits non-zero.
@@ -51,7 +46,7 @@ fn run_inner(options: &RunOptions) -> i32 {
     // `model list` takes the full runtime path in every mode and exits
     // (TS main: listModels runs after session assembly, before any mode
     // transport, and exits 0).
-    if options.list_models.is_some() {
+    if options.launch.cli.list_models.is_some() {
         return match crate::list_models::run(options) {
             Ok(code) => code,
             Err(message) => {
@@ -84,12 +79,11 @@ fn run_inner(options: &RunOptions) -> i32 {
     }
 }
 
-impl PrintRuntime {
-    /// Execute the requested mode, returning the process exit code.
-    #[must_use]
-    pub fn run(&self, options: &RunOptions) -> i32 {
-        crate::timed::timed_run_sync(&format!("{:?}", options.app_mode), || run_inner(options))
-    }
+/// Execute the requested mode against the session engine, returning the
+/// process exit code.
+#[must_use]
+pub fn run(options: &RunOptions) -> i32 {
+    crate::timed::timed_run_sync(options.app_mode.log_name(), || run_inner(options))
 }
 
 /// The terminal UI (crates/uh-tui): it starts this binary again as its
@@ -105,9 +99,8 @@ fn run_interactive(options: &RunOptions) -> i32 {
             return 1;
         }
     };
-    let session = &options.session;
     // The argv copies are built here, not at startup: only this mode
-    // starts an agent, so `-p`/`--json`/ACP never clone the command line.
+    // starts an agent, so `-p`/`--mode json`/ACP never clone the command line.
     let (agent_args, fresh, saved) = options.agent.launch.expand();
     uh_tui::live::run(uh_tui::live::Start {
         launch: uh_tui::agent::Launch {
@@ -117,10 +110,10 @@ fn run_interactive(options: &RunOptions) -> i32 {
         },
         fresh,
         saved,
-        cwd: options.config.cwd.display().to_string(),
-        resumes: session.continue_recent || session.resume.is_some() || session.fork.is_some(),
-        // `--resume` alone: the folder's saved conversations, to choose from.
-        choose: session.resume_bare,
+        cwd: options.launch.place.cwd.display().to_string(),
+        resumes: options.launch.cli.continue_
+            || options.launch.cli.resume.is_some()
+            || options.launch.cli.fork.is_some(),
         first: options.initial_message.clone(),
         then: options.messages.clone(),
         images: options
@@ -158,17 +151,11 @@ fn open_page(url: &str) {
 /// the print mode does, then serve the ACP JSON-RPC surface over stdio until
 /// the client disconnects.
 fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = build_runtime()?;
-    let code = rt.block_on(acp_mode_main(options));
-    // After SIGTERM the stdin reader is still blocked in its read, which
-    // nothing can cancel: the runtime gives the other blocking work a
-    // moment, not that read forever.
-    finish_runtime(rt);
-    code
+    crate::runtime::block_on(acp_mode_main(options))
 }
 
 async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
-    let config = &options.config;
+    let launch = &options.launch;
     // Unlike the one-shot print modes, ACP keeps the lease: it belongs to
     // the admitted session, which `session/close` ends before this process
     // exits (a client may admit a replacement on the same connection).
@@ -176,14 +163,14 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     let exit_code = uh_daemon::acp::run_acp_mode(uh_daemon::acp::AcpOptions {
         engine: std::sync::Arc::new(engine.engine),
         session_lease,
-        actual_cwd: config.cwd.clone(),
+        actual_cwd: launch.place.cwd.clone(),
         product_version: crate::config::version().to_string(),
         model: Some(engine.model),
         api_key: engine.api_key,
-        agent_dir: config.agent_dir.clone(),
+        agent_dir: launch.place.agent_dir.clone(),
         provider_target: engine.provider_target,
         provider_auth: std::sync::Arc::new(uh_daemon::provider_auth::ProviderCatalog::new(
-            config.agent_dir.clone(),
+            launch.place.agent_dir.clone(),
         )),
     })
     .await
@@ -192,13 +179,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
 }
 
 fn run_print_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = build_runtime()?;
-    let code = rt.block_on(print_mode_main(options))?;
-    // After SIGTERM the stdin reader is still blocked in its read, which
-    // nothing can cancel: the runtime gives the other blocking work a
-    // moment, not that read forever.
-    finish_runtime(rt);
-    Ok(code)
+    crate::runtime::block_on(print_mode_main(options))
 }
 
 async fn print_mode_main(options: &RunOptions) -> Result<i32, String> {
@@ -214,7 +195,7 @@ async fn print_mode_main(options: &RunOptions) -> Result<i32, String> {
     .await;
     // The kernel shutdown (TS session dispose): a persisted session takes
     // its final namespace snapshot here (the debounced flush cannot outlive
-    // this process) for the next `-c`/`-r` run to revive, and the
+    // this process) for the next `-c` run to revive, and the
     // background `bash()` commands still alive die with the kernel
     // (UNHARNESSED_PLAN.md Q7), with or without a session.
     engine.dispose_kernel().await;

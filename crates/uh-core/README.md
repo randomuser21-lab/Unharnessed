@@ -6,13 +6,13 @@ The session engine.
 
 - `session_engine` — `create_session` assembles a `SessionEngine` (message in,
   events out): the agent loop wiring, the `ipython` tool, prompt admission and
-  session slash commands (`/compact`, `/goal`), compaction
-  (threshold, overflow recovery, manual), the goal
+  session slash commands (`/compact`), compaction
+  (threshold, overflow recovery, manual), the todo
   driver, provider retry/failover/park (`turn_retry`: the chain a host runs on a
   failed turn), the idle session's wakes (`wakes`: detached `bash()`
-  completions, the goal backoff, a goal's wait on a command, a quota reset), auxiliary and image model routing,
+  completions, a quota reset), auxiliary and image model routing,
   branch summaries, side questions, and the kernel host-request handlers
-  (`goal.*`, `model.info`).
+  (`todo.*`, `model.info`).
 - `kernel` — the persistent IPython kernel: venv bootstrap (`uv`, the
   `unharnessed-runtime` sidecar, the runtime-ready probe), spawn/execute/
   interrupt/teardown, the host-request bridge, the bootstrap code injected at
@@ -28,10 +28,10 @@ The session engine.
   environment). `prompt_guards` keeps `core.md` equal to the real surface.
 - `mcp` — the host side of MCP: the `mcpServers` setting, the connection
   views for the declared servers, and the `mcp.*` host requests the
-  kernel's MCP client calls. (The external service catalog, the
-  connection-record store and the MCP OAuth/paste-token flows were
-  removed.) The MCP protocol itself runs in the kernel.
-- `auth`, `models`, `settings`, `goals`, `platform` (process
+  kernel's MCP client calls. (The external service catalog and the MCP
+  OAuth/paste-token flows were removed.) The MCP protocol itself runs
+  in the kernel.
+- `auth`, `models`, `settings`, `todos`, `ledger`, `platform` (process
   control, locks, permissions, shell selection, atomic rename), `tools`
   (`ipython` and the code previews).
 

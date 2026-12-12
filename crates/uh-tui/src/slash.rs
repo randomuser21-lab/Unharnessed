@@ -33,7 +33,7 @@ const ABOUT_ROWS: usize = 3;
 
 /// The agent's commands the menu offers: what each takes after its name,
 /// what it does in a line of the menu, and said whole (the agent's own
-/// descriptions are terse). Its others (`/goal`) run typed.
+/// descriptions are terse). The session commands it does not list run typed.
 const TOLD: [(&str, &str, &str, &str); 3] = [
     (
         "compact",
@@ -442,7 +442,7 @@ mod tests {
     use super::{listed, offer, sent, with_own, Command, Kind, Slash};
 
     // Listed before the code, how the menu can fail:
-    // - a built-in skill is offered; `/compact` or `/goal` is not;
+    // - a built-in skill is offered; `/compact` is not;
     // - a name with an escape sequence or a line break reaches the screen,
     //   or one with a space in it, which could never be typed;
     // - a `/` further in the message, or after a space, opens the menu;
@@ -597,12 +597,7 @@ mod tests {
         assert_eq!(alone("/review x"), Some(("review".to_string(), 1)));
         assert_eq!(alone("/resume "), Some(("history".to_string(), 0)));
         assert_eq!(alone("/new "), Some(("new".to_string(), 0)));
-        for text in [
-            "/new and more",
-            "/go ",
-            "/zzz x",
-            "/goa l",
-        ] {
+        for text in ["/new and more", "/go ", "/zzz x", "/goa l"] {
             assert_eq!(alone(text), None, "{text:?}");
         }
     }
@@ -658,10 +653,7 @@ mod tests {
         };
         assert_eq!(found("/con"), ["context"]);
         assert_eq!(found("/dec"), ["decompress"]);
-        assert_eq!(
-            offer("/decompress b3", &commands).unwrap().written,
-            Some(2)
-        );
+        assert_eq!(offer("/decompress b3", &commands).unwrap().written, Some(2));
     }
 
     #[test]

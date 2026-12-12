@@ -397,7 +397,10 @@ async fn execute_context(
             // and the model name the coverage the same way.
             let header = crate::context::fold_header(
                 block_id,
-                &references.iter().map(|r| (*r).to_string()).collect::<Vec<_>>(),
+                &references
+                    .iter()
+                    .map(|r| (*r).to_string())
+                    .collect::<Vec<_>>(),
             );
             let _ = write!(
                 text,
@@ -422,7 +425,6 @@ async fn execute_context(
                 match band {
                     nudge::NudgeBand::EarlyGrowth => "early-growth",
                     nudge::NudgeBand::Eager => "eager",
-                    nudge::NudgeBand::Critical => "critical",
                 },
                 (band.ratio() * 100.0) as u64,
             );
@@ -430,12 +432,7 @@ async fn execute_context(
         None => text.push_str("\nnudge: none (below the early-growth band)"),
     }
     execution.messages.push(slash_command_result(
-        command,
-        text,
-        true,
-        "info",
-        None,
-        true,
+        command, text, true, "info", None, true,
     ));
     Ok(())
 }
@@ -479,21 +476,14 @@ async fn execute_decompress(
         }
     }
     if block_ids.is_empty() && refs.is_empty() {
-        return Err(
-            "`/decompress` needs a block id (`b3`) or an entry ref (`m00123`)".to_string(),
-        );
+        return Err("`/decompress` needs a block id (`b3`) or an entry ref (`m00123`)".to_string());
     }
     let runtime = acp_runtime(engine)?;
     let text = acp_decompress(&runtime, &block_ids, &refs, None)
         .await
         .map_err(|error| format!("{error:#}"))?;
     execution.messages.push(slash_command_result(
-        command,
-        text,
-        true,
-        "info",
-        None,
-        true,
+        command, text, true, "info", None, true,
     ));
     Ok(())
 }

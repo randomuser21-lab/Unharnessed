@@ -77,8 +77,8 @@ use super::content::{self, Request};
 use super::plan::{self, Outcome, OwnedEntry, ServedEntry};
 use super::range::{self, NOTHING_TO_DO};
 use crate::context::{BlockJournal, CompressionBlock};
-use crate::session_engine::compaction_arms::WindowCredit;
 use crate::session::manager::{format_iso_now, SessionManager};
+use crate::session_engine::compaction_arms::WindowCredit;
 
 /// What one `compress` call did to the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +99,10 @@ pub struct Receipt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoldEvent {
     pub block_id: String,
+    /// The tool call id that produced the block (the block row's `runId`):
+    /// the only identity that ties a fold event to the receipt and to the
+    /// journal row a later audit reads (errors C5).
+    pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
     pub refs: Vec<String>,
     /// The covered rows' token estimate.
@@ -136,11 +140,20 @@ impl Receipt {
 }
 
 /// The refusal a call outside the nudge window gets: it says what makes a fold
-/// legitimate and where the foldable ranges are, and never how full the context
-/// is (the band is a threshold, not a percentage of the context).
-pub const NO_WINDOW_REFUSAL: &str = "compress is only legitimate inside the window a context nudge \
-opens. Keep working on the task; the engine nudges you when folding is worth it, and \
-`acp_status` lists the ranges available then. Nothing was folded.";
+/// legitimate and when the window reopens, and never how full the context is
+/// (the band is a threshold, not a percentage of the context).
+///
+/// It deliberately does NOT send the model to `acp_status`. That readout lists
+/// the foldable ranges WITHOUT filtering them on the window (`acp.rs::compressible_spans`
+/// ignores its `rt`), so the old wording ("`acp_status` lists the ranges
+/// available then") started a three-turn loop: refuse → read the same range →
+/// resend it → same refusal. Only a new nudge opens the window; until then there
+/// is nothing to ask a readout.
+pub const NO_WINDOW_REFUSAL: &str =
+    "compress is only legitimate inside the window a context nudge \
+opens. Keep working on the task; the engine nudges you when folding is worth it, and only a new \
+nudge opens the window again — until it does, no fold will be accepted, so do not resend the same \
+range. Nothing was folded.";
 
 /// Run one `compress` call against the session.
 ///
@@ -167,9 +180,31 @@ pub fn execute(
     // refuse the whole journal, so no block masks anything and the receipt's
     // "the next turn serves one line" would be false. `decompress` refuses the
     // same journal with the same words; a fold must not write into it.
-    if let Err(duplicate) = BlockJournal::scan(session.retained_entries()) {
-        return Ok(Receipt::refused(duplicate));
+    let journal = match BlockJournal::scan(session.retained_entries()) {
+        Ok(journal) => journal,
+        Err(duplicate) => return Ok(Receipt::refused(duplicate)),
+    };
+    // ... and it must be a journal this build can SERVE (arch C6). `tier` was
+    // written as 0 and read by nothing, so a row carrying `"tier": 7` (a future
+    // tiered build, or a hand edit) was accepted, folded and served exactly as
+    // if it were tier 0 — no error, no log. The field now has a reader on the
+    // fold path: a tier this build does not implement refuses the fold by name
+    // instead of silently inheriting its semantics. (Rebuilding a session that
+    // already holds such a block lives in `session::`, outside this file: this
+    // closes the fold side, and a reader of the format now gets the truth.)
+    if let Some(unsupported) = journal.blocks().iter().find(|block| block.block.tier != 0) {
+        return Ok(Receipt::refused(format!(
+            "this session's journal holds block {} at tier {}, and this build implements tier 0 \
+             only: folding into it would hide rows behind a summary with semantics it cannot \
+             serve. Nothing was folded.",
+            unsupported.block.block_id, unsupported.block.tier
+        )));
     }
+    // `compressed_tokens` stays in the payload: it is the covered stretch's own
+    // size AT FOLD TIME, the one number the journal cannot recompute once a
+    // rewind has dropped rows from the branch, and the pagoda wave reads it as
+    // the cost of a subtree. Nothing reads it yet — which is why it is
+    // documented here instead of removed.
     let request = match content::parse(content) {
         Ok(request) => request,
         Err(error) => return Ok(Receipt::refused(error)),
@@ -231,6 +266,19 @@ pub fn execute(
     // event report; the net-gain GATE keeps using the model's own summary
     // (refinement F: handles never count against the batch).
     let stored_tokens = content::tokens(&summary);
+    // WHAT THE NEXT TURN ACTUALLY PAYS (errors C7). The rebuild does not serve
+    // the summary alone: it serves a fold LINE — the `<context-fold bN refs>`
+    // header, a blank separator and the summary's own bracket — so the event
+    // reports that line. Counting only the summary overstated every gain by
+    // its header (a constant for one span, and one span more for every hole in
+    // a torn coverage), while `acp_status` measured the whole line: two
+    // surfaces of one saving disagreed by exactly that term.
+    let served_line = crate::context::fold_line(
+        &crate::context::fold_header(&block_id, &plan.covered_ids),
+        &summary,
+        true,
+    );
+    let served_tokens = u64::from(content::tokens(&served_line));
     let block = CompressionBlock {
         block_id: block_id.clone(),
         run_id: call_id.to_string(),
@@ -249,17 +297,18 @@ pub fn execute(
     // this one. (A refusal returned above leaves the credit untouched.)
     window.open();
     Ok(Receipt {
-        text: fold_receipt(&block_id, &plan, stored_tokens),
+        text: fold_receipt(&block_id, &plan, stored_tokens, served_tokens),
         applied: true,
         fold: Some(FoldEvent {
             block_id,
+            run_id: call_id.to_string(),
             refs: plan.covered_ids.clone(),
             tokens_before: u64::from(plan.covered_tokens),
-            tokens_after: u64::from(stored_tokens),
-            // What the served bytes save: derived from the STORED summary, so
-            // the event adds up on its own (the gate above uses the model's
+            tokens_after: served_tokens,
+            // What the served bytes save: derived from the SERVED fold line,
+            // so the event adds up on its own (the gate above uses the model's
             // summary, refinement F).
-            gain: u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens)),
+            gain: u64::from(plan.covered_tokens).saturating_sub(served_tokens),
         }),
     })
 }
@@ -355,15 +404,20 @@ fn handle_tokens(plan: &plan::FoldPlan, stored_tokens: u32) -> u32 {
 /// included), not the size of the text the model wrote: the fold line the next
 /// turn pays for carries the handles, so reporting the model's summary would
 /// name an "after" smaller than what is served.
-fn fold_receipt(block_id: &str, plan: &plan::FoldPlan, stored_tokens: u32) -> String {
+fn fold_receipt(
+    block_id: &str,
+    plan: &plan::FoldPlan,
+    stored_tokens: u32,
+    served_tokens: u64,
+) -> String {
     let refs: Vec<String> = plan.covered_ids.clone();
     let header = crate::context::fold_header(block_id, &refs);
     let entries = refs.len();
     let handles = handle_tokens(plan, stored_tokens);
-    let saved = u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens));
+    let saved = u64::from(plan.covered_tokens).saturating_sub(served_tokens);
     let mut text = format!(
-        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {stored_tokens} \
-         tokens of stored summary, {saved} saved.",
+        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {served_tokens} \
+         tokens served (the fold line, its header included), {saved} saved.",
         plan.covered_tokens
     );
     if handles > 0 {
@@ -388,10 +442,10 @@ fn fold_receipt(block_id: &str, plan: &plan::FoldPlan, stored_tokens: u32) -> St
 mod tests {
     use super::plan::FAILED_PREFIXES;
     use super::{execute, Receipt, NO_WINDOW_REFUSAL};
-    use crate::session_engine::compaction_arms::window::WINDOW_TURNS;
-    use crate::session_engine::compaction_arms::WindowCredit;
     use crate::context::{BlockJournal, CompressionBlock};
     use crate::session::manager::SessionManager;
+    use crate::session_engine::compaction_arms::window::WINDOW_TURNS;
+    use crate::session_engine::compaction_arms::WindowCredit;
     use uh_types::session::AgentMessage;
 
     fn new_session() -> SessionManager {
@@ -512,12 +566,14 @@ mod tests {
         execute(session, call, &content, &open_window()).expect("executor")
     }
 
-    /// The shape every foldable test uses: 12 rows of 700 tokens, so the recent
-    /// tail (5 000 tokens) stops after `refs[2]` and `refs[0..3]` fold.
+    /// The shape every foldable test uses: the session's task statement (the
+    /// first user row, which the planner never folds — fidelity C7) followed by
+    /// 12 rows of 700 tokens, so the recent tail (5 000 tokens) stops after
+    /// `refs[2]` and `refs[0..3]` fold.
     fn foldable() -> (SessionManager, Vec<String>) {
         let mut session = new_session();
-        let refs = seed(&mut session, 12, 700);
-        (session, refs)
+        let all = seed(&mut session, 13, 700);
+        (session, all[1..].to_vec())
     }
 
     // 1: one row, its payload round-trips, coverage holds ENTRY ids.
@@ -560,7 +616,11 @@ mod tests {
         assert!(fold(&mut session, "call-1", &ranges, "first summary of the two").applied);
         let again = fold(&mut session, "call-2", &ranges, "first summary of the two");
         assert!(!again.applied);
-        assert!(again.text.starts_with("[Compression no-op:"), "{}", again.text);
+        assert!(
+            again.text.starts_with("[Compression no-op:"),
+            "{}",
+            again.text
+        );
         assert!(
             again.text.contains("do not resend these ranges"),
             "{}",
@@ -575,11 +635,12 @@ mod tests {
         let mut session = new_session();
         let refs = seed(&mut session, 12, 600);
         let before = session.retained_entries().len();
-        // One row is 600 tokens: under the 1 250-token coverage floor.
+        // One row is 600 tokens: under the 1 250-token coverage floor. `refs[0]`
+        // is the task statement, so the row asked for is `refs[1]`.
         let receipt = fold(
             &mut session,
             "call-1",
-            refs[0].as_str(),
+            refs[1].as_str(),
             "a summary that says nothing useful",
         );
         assert!(!receipt.applied);
@@ -598,7 +659,7 @@ mod tests {
     fn e04_a_refusal_leaves_the_context_untouched() {
         let (mut session, refs) = foldable();
         let before = refs_of(&session);
-        let receipt = fold(&mut session, "call-1", refs[0].as_str(), "no");
+        let receipt = fold(&mut session, "call-1", refs[1].as_str(), "no");
         assert!(!receipt.applied);
         assert_eq!(before, refs_of(&session));
         assert_eq!(session.next_compression_block_id(), "b1");
@@ -621,14 +682,14 @@ mod tests {
         let first = fold(
             &mut session,
             "call-1",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "the first three messages",
         );
         assert!(first.text.contains("into b1"), "{}", first.text);
         let second = fold(
             &mut session,
             "call-2",
-            &format!("{}–{}", refs[3], refs[5]),
+            &format!("{}–{}", refs[4], refs[6]),
             "the second three messages",
         );
         assert!(second.text.contains("into b2"), "{}", second.text);
@@ -653,7 +714,9 @@ mod tests {
             "three messages summarised here",
         );
         let block = blocks(&session).remove(0);
-        assert_eq!(block.coverage, ids[..3].to_vec());
+        // `ids[0]` is the task statement: the planner keeps it out of the block
+        // (fidelity C7), so the coverage is the three rows below it.
+        assert_eq!(block.coverage, ids[1..4].to_vec());
     }
 
     // 7 + 10: the receipt carries every note, the block, the refs and the gain.
@@ -672,7 +735,11 @@ mod tests {
             "{}",
             receipt.text
         );
-        assert!(receipt.text.contains("<context-fold b1 "), "{}", receipt.text);
+        assert!(
+            receipt.text.contains("<context-fold b1 "),
+            "{}",
+            receipt.text
+        );
         assert!(receipt.text.contains("2100 tokens → "), "{}", receipt.text);
         assert!(receipt.text.contains("b1"), "{}", receipt.text);
     }
@@ -688,8 +755,21 @@ mod tests {
             refused.text
         );
         let ranges = format!("{}–{}", refs[0], refs[1]);
-        assert!(fold(&mut session, "call-2", &ranges, "the first two messages here").applied);
-        let no_op = fold(&mut session, "call-3", &ranges, "the first two messages here");
+        assert!(
+            fold(
+                &mut session,
+                "call-2",
+                &ranges,
+                "the first two messages here"
+            )
+            .applied
+        );
+        let no_op = fold(
+            &mut session,
+            "call-3",
+            &ranges,
+            "the first two messages here",
+        );
         assert!(no_op.text.starts_with(FAILED_PREFIXES[2]), "{}", no_op.text);
     }
 
@@ -697,13 +777,15 @@ mod tests {
     #[test]
     fn e11_hidden_ref_is_refused_by_block_name() {
         let (mut session, refs) = foldable();
-        assert!(fold(
-            &mut session,
-            "call-1",
-            &format!("{}–{}", refs[0], refs[1]),
-            "the first two messages here"
-        )
-        .applied);
+        assert!(
+            fold(
+                &mut session,
+                "call-1",
+                &format!("{}–{}", refs[0], refs[1]),
+                "the first two messages here"
+            )
+            .applied
+        );
         // One covered ref inside a range whose fresh part is big enough to
         // pass the coverage floor, so the STRADDLE gate is what refuses it.
         let receipt = fold(
@@ -714,11 +796,7 @@ mod tests {
         );
         assert!(!receipt.applied, "{}", receipt.text);
         assert!(receipt.text.contains("b1"), "{}", receipt.text);
-        assert!(
-            receipt.text.contains("already covered"),
-            "{}",
-            receipt.text
-        );
+        assert!(receipt.text.contains("already covered"), "{}", receipt.text);
         assert_eq!(block_rows(&session), 1);
     }
 
@@ -727,10 +805,27 @@ mod tests {
     fn e12_fully_covered_range_is_a_no_op() {
         let (mut session, refs) = foldable();
         let ranges = format!("{}–{}", refs[0], refs[1]);
-        assert!(fold(&mut session, "call-1", &ranges, "the first two messages here").applied);
-        let again = fold(&mut session, "call-2", &ranges, "the first two messages here");
+        assert!(
+            fold(
+                &mut session,
+                "call-1",
+                &ranges,
+                "the first two messages here"
+            )
+            .applied
+        );
+        let again = fold(
+            &mut session,
+            "call-2",
+            &ranges,
+            "the first two messages here",
+        );
         assert!(!again.applied);
-        assert!(again.text.starts_with("[Compression no-op:"), "{}", again.text);
+        assert!(
+            again.text.starts_with("[Compression no-op:"),
+            "{}",
+            again.text
+        );
     }
 
     // 13: a FAILED compress exchange is foldable, a succeeded one is not.
@@ -745,8 +840,12 @@ mod tests {
         .enumerate()
         {
             let call = format!("c{index}");
-            session.append_message(assistant_call(&call)).expect("assistant");
-            session.append_message(tool_result(&call, text)).expect("result");
+            session
+                .append_message(assistant_call(&call))
+                .expect("assistant");
+            session
+                .append_message(tool_result(&call, text))
+                .expect("result");
         }
         let entries = super::branch(&session.active_context());
         let failed = entries
@@ -797,10 +896,11 @@ mod tests {
     // 16: a fold that lands refreshes the window instead of spending it.
     #[test]
     fn e16_a_landed_fold_refreshes_the_window() {
-        // 20 rows of 700 tokens: the recent tail keeps the last 7, so two
-        // disjoint multi-row ranges stay above the 1 250-token floor.
+        // The task statement, then 20 rows of 700 tokens: the recent tail keeps
+        // the last 7, so two disjoint multi-row ranges stay above the
+        // 1 250-token floor.
         let mut session = new_session();
-        let refs = seed(&mut session, 20, 700);
+        let refs = seed(&mut session, 21, 700);
         let window = open_window();
         // Spend 3 turns of the 20-turn credit, then fold.
         for _ in 0..3 {
@@ -811,9 +911,9 @@ mod tests {
             &mut session,
             "call-1",
             &format!(
-                "{}–{} folded\n## Summary\nThe first four messages, summarised in enough words to \
-                 pass the summary floor.",
-                refs[0], refs[3]
+                "{}–{} folded\n## Summary\nThe first four foldable messages, summarised in \
+                 enough words to pass the summary floor.",
+                refs[1], refs[4]
             ),
             &window,
         )
@@ -828,7 +928,7 @@ mod tests {
             &format!(
                 "{}–{} folded\n## Summary\nThe three messages after the first block, summarised \
                  in enough words to pass the summary floor.",
-                refs[4], refs[6]
+                refs[5], refs[7]
             ),
             &window,
         )
@@ -854,7 +954,7 @@ mod tests {
         let receipt = execute(
             &mut session,
             "call-1",
-            &format!("{} folded\na summary that says nothing useful", refs[0]),
+            &format!("{} folded\na summary that says nothing useful", refs[1]),
             &window,
         )
         .expect("executor");
@@ -866,7 +966,7 @@ mod tests {
         let receipt = execute(
             &mut session,
             "call-2",
-            &format!("{} folded\na summary that says nothing useful", refs[0]),
+            &format!("{} folded\na summary that says nothing useful", refs[1]),
             &closed,
         )
         .expect("executor");
@@ -875,10 +975,35 @@ mod tests {
     }
 
     // 18: the out-of-window refusal says what to do and leaks no percentage.
+    //
+    // This test used to assert `contains("acp_status")`, i.e. it pinned the
+    // DEFECT: `acp_status` does not filter its "foldable" list on the window,
+    // so sending the model there re-taught it the exact range the refusal had
+    // just refused (refuse → read → resend → refuse). The refusal now says what
+    // actually reopens the window. Failure list:
+    //  a. the refusal stops naming why it refused (`nudge`);
+    //  b. it sends the model back to a readout that cannot answer (`acp_status`);
+    //  c. it stops telling the model not to resend the same range;
+    //  d. it leaks a percentage of the context (the band is a threshold).
     #[test]
     fn e18_the_window_refusal_is_actionable_and_percentage_free() {
-        assert!(NO_WINDOW_REFUSAL.contains("nudge"));
-        assert!(NO_WINDOW_REFUSAL.contains("acp_status"));
+        assert!(
+            NO_WINDOW_REFUSAL.contains("nudge"),
+            "case a: {NO_WINDOW_REFUSAL}"
+        );
+        assert!(
+            !NO_WINDOW_REFUSAL.contains("acp_status"),
+            "case b: a readout that lists ranges without filtering them on the window \
+             cannot be the way out of the refusal: {NO_WINDOW_REFUSAL}"
+        );
+        assert!(
+            NO_WINDOW_REFUSAL.contains("only a new nudge opens the window"),
+            "case c: the refusal must say what reopens the window: {NO_WINDOW_REFUSAL}"
+        );
+        assert!(
+            NO_WINDOW_REFUSAL.contains("do not resend the same range"),
+            "case c: {NO_WINDOW_REFUSAL}"
+        );
         assert!(!NO_WINDOW_REFUSAL.contains('%'));
         assert!(!NO_WINDOW_REFUSAL.contains("window of "));
     }
@@ -893,12 +1018,17 @@ mod tests {
             serde_json::Value::String("https://example.test/a.png".to_string()),
         );
         let mut session = new_session();
+        // The task statement is the first user row and never folds (fidelity
+        // C7): the image and the ranges sit below it.
+        session
+            .append_message(user("the task statement"))
+            .expect("task");
         session.append_message(image(handled)).expect("image");
         let refs = seed(&mut session, 12, 700);
         let receipt = fold(
             &mut session,
             "call-1",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "several messages including one handled image",
         );
         assert!(receipt.applied, "{}", receipt.text);
@@ -917,13 +1047,16 @@ mod tests {
         // No handle: the bytes cannot be restored, so the batch is refused.
         let mut session = new_session();
         session
+            .append_message(user("the task statement"))
+            .expect("task");
+        session
             .append_message(image(serde_json::Map::new()))
             .expect("image");
         let refs = seed(&mut session, 12, 700);
         let receipt = fold(
             &mut session,
             "call-2",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "several messages including one bare image",
         );
         assert!(!receipt.applied, "{}", receipt.text);
@@ -934,9 +1067,20 @@ mod tests {
         );
     }
 
-    // 19 (T5): the receipt and the fold event count the summary AS STORED, so
-    // the "after" is what the fold line really costs (media handles included),
-    // and the handles are named instead of silently inflating the gain.
+    // 19 (T5, and errors C7): the receipt and the fold event count what the
+    // next turn actually SERVES — the stored summary including its media
+    // handles, on the fold line its header and bracket make — and the handles
+    // are named instead of silently inflating the gain.
+    //
+    // Failure list for the C7 half (before the code):
+    //  a. the event reports the bare summary, so it overstates the gain by the
+    //     header (`<context-fold b1 m00001–m00003>`, one span per hole in a
+    //     torn coverage) plus the summary bracket — the state at HEAD;
+    //  b. the event counts the header but not the bracket, leaving a residual
+    //     constant offset against `acp_status`, which measures the whole line;
+    //  c. the event's own arithmetic breaks (`tokensBefore - tokensAfter !=
+    //     gain`);
+    //  d. the receipt and the event disagree, so one saving has two numbers.
     #[test]
     fn e19_the_receipt_counts_the_stored_summary_with_handles() {
         let mut handled = serde_json::Map::new();
@@ -945,26 +1089,44 @@ mod tests {
             serde_json::Value::String("https://example.test/a.png".to_string()),
         );
         let mut session = new_session();
+        session
+            .append_message(user("the task statement"))
+            .expect("task");
         session.append_message(image(handled)).expect("image");
         let refs = seed(&mut session, 12, 700);
         let receipt = fold(
             &mut session,
             "call-1",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "several messages including one handled image",
         );
         assert!(receipt.applied, "{}", receipt.text);
-        let event = receipt.fold.clone().expect("a landed fold publishes its event");
+        let event = receipt
+            .fold
+            .clone()
+            .expect("a landed fold publishes its event");
         let stored = blocks(&session).remove(0).summary;
-        let stored_tokens =
-            u64::from(crate::tools::compress::content::tokens(&stored));
+        let stored_tokens = u64::from(crate::tools::compress::content::tokens(&stored));
         assert!(
             stored_tokens > event.tokens_before / 100,
             "the fixture must produce a summary of a plausible size"
         );
+        // (a) to (d): the served fold LINE — stored summary and handles
+        // included — is the "after", so `acp_status` (which measures the whole
+        // line) and the event agree on one saving.
+        let served_line = crate::context::fold_line(
+            &crate::context::fold_header(&event.block_id, &event.refs),
+            &stored,
+            true,
+        );
+        let served_tokens = u64::from(crate::tools::compress::content::tokens(&served_line));
+        assert!(
+            served_tokens > stored_tokens,
+            "the fixture must exercise the header term: {served_tokens} vs {stored_tokens}"
+        );
         assert_eq!(
-            event.tokens_after, stored_tokens,
-            "the event must count the STORED summary (handles included), not the model's text"
+            event.tokens_after, served_tokens,
+            "the event must count the SERVED fold line (header and bracket included), not the bare summary"
         );
         assert_eq!(
             event.gain,
@@ -974,7 +1136,7 @@ mod tests {
         assert!(
             receipt
                 .text
-                .contains(&format!("→ {stored_tokens} tokens of stored summary")),
+                .contains(&format!("→ {served_tokens} tokens served")),
             "{}",
             receipt.text
         );
@@ -1031,21 +1193,71 @@ mod tests {
         assert_eq!(receipt.fold, None);
     }
 
+    // 23 (arch C6): a journal block at a tier this build does not implement
+    // refuses the fold by name, instead of being served as if it were tier 0.
+    //
+    // Failure list (before the code):
+    //  1. a `"tier": 7` journal folds anyway and its block is served exactly
+    //     like a tier-0 one — no error, no log (the state at HEAD);
+    //  2. the refusal writes a block row before it decides;
+    //  3. it does not name the block or the tier, so an operator cannot find
+    //     what wrote an unimplemented tier;
+    //  4. it over-refuses: a tier-0 journal is refused too.
+    #[test]
+    fn e23_an_unimplemented_tier_refuses_the_fold() {
+        let (mut session, refs) = foldable();
+        session
+            .append_compression_block(&CompressionBlock {
+                block_id: "b1".to_string(),
+                run_id: "run-from-a-later-build".to_string(),
+                tier: 7,
+                topic: "future".to_string(),
+                summary: "a summary this build must not pretend to understand".to_string(),
+                coverage: Vec::new(),
+                compressed_tokens: 0,
+                created_at: "1970-01-01T00:00:00Z".to_string(),
+            })
+            .expect("append the tier-7 row");
+        let before = block_rows(&session);
+        let receipt = fold(
+            &mut session,
+            "call-1",
+            &format!("{}–{}", refs[0], refs[1]),
+            "the first two messages, summarised",
+        );
+        // 1 and 4: refused, and the refusal is about the tier.
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert!(
+            receipt.text.starts_with("[Compression refused:"),
+            "{}",
+            receipt.text
+        );
+        // 3: it names the block and the tier.
+        assert!(
+            receipt.text.contains("block b1 at tier 7"),
+            "the refusal names what it cannot serve: {}",
+            receipt.text
+        );
+        // 2: nothing was written.
+        assert_eq!(
+            block_rows(&session),
+            before,
+            "a fold into an unservable journal writes nothing"
+        );
+        assert_eq!(receipt.fold, None);
+    }
+
     // 21 (T7): the ONE foldability predicate recommends exactly what `compress`
     // accepts — the readout can no longer hand the model a range the tool
     // refuses.
     #[test]
     fn e21_the_foldable_runs_are_what_compress_accepts() {
         let mut session = new_session();
-        let refs = seed(&mut session, 14, 700);
+        // `refs[0]` is the task statement: the planner never recommends it
+        // (fidelity C7), so the readout battery starts one row below.
+        let refs = seed(&mut session, 15, 700);
         let window = open_window();
-        let first = fold_session(
-            &mut session,
-            "call-1",
-            &refs[0],
-            &refs[2],
-            &window,
-        );
+        let first = fold_session(&mut session, "call-1", &refs[1], &refs[3], &window);
         assert!(first.applied, "{}", first.text);
 
         let branch = super::branch(&session.active_context());
@@ -1054,10 +1266,20 @@ mod tests {
         // The block's coverage is masked, so it is never recommended again.
         for run in &runs {
             assert!(
-                run.start_ref != refs[0] && run.end_ref != refs[0],
+                run.start_ref != refs[1] && run.end_ref != refs[1],
                 "the predicate recommended a covered row: {run:?}"
             );
-            let receipt = fold_session(&mut session, "call-next", &run.start_ref, &run.end_ref, &window);
+            assert!(
+                run.start_ref != refs[0] && run.end_ref != refs[0],
+                "the predicate recommended the task statement: {run:?}"
+            );
+            let receipt = fold_session(
+                &mut session,
+                "call-next",
+                &run.start_ref,
+                &run.end_ref,
+                &window,
+            );
             assert!(
                 receipt.applied,
                 "the readout recommends {}–{} but compress refused it: {}",
@@ -1087,11 +1309,7 @@ mod tests {
             &"summary ".repeat(760),
         );
         assert!(!receipt.applied, "{}", receipt.text);
-        assert!(
-            receipt.text.contains("no net shrink"),
-            "{}",
-            receipt.text
-        );
+        assert!(receipt.text.contains("no net shrink"), "{}", receipt.text);
         assert_eq!(
             receipt.text.matches("Compression refused").count(),
             1,

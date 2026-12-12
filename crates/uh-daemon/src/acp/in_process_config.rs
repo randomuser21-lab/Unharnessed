@@ -18,6 +18,7 @@ use super::config_options::{
     acp_model_registry, config_options_value, model_value, publish_config_options,
     session_config_options, ModelOptionsCache, PickerModel, RefreshKey, SessionConfigOption,
 };
+use super::faux_script_active;
 use super::jsonrpc;
 use super::producer;
 use super::session::AcpSession;
@@ -682,8 +683,7 @@ pub(super) async fn refresh_after_auth_change(
         // The faux script's model (verification harness only) is never
         // discovered: a refresh landing after the session opened must not
         // switch the harness off it.
-        let scripted =
-            current.provider == "faux" && std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_some();
+        let scripted = current.provider == "faux" && faux_script_active();
         let available = scripted
             || models
                 .iter()

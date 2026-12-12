@@ -212,7 +212,8 @@ mod compaction_preset {
                 ..Default::default()
             });
         let model = registration.get_model();
-        let stream_fn = crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
+        let stream_fn =
+            crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("agent")).unwrap();
         std::fs::write(
@@ -245,7 +246,8 @@ mod compaction_preset {
     #[tokio::test]
     async fn each_preset_moves_the_folding_budgets_in_its_stated_direction() {
         let baseline = defaults();
-        let balanced = resolved(serde_json::json!({ "compaction": { "preset": "balanced" } })).await;
+        let balanced =
+            resolved(serde_json::json!({ "compaction": { "preset": "balanced" } })).await;
         assert_eq!(balanced, baseline);
 
         let unset = resolved(serde_json::json!({})).await;

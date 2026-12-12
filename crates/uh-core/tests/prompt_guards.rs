@@ -27,11 +27,18 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use uh_core::prompts::compress_tools;
-use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::compress_tools::COMPRESS_DESCRIPTION;
+use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::layers::{self, CORE_LAYER};
 use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
+};
+use uh_core::session_engine::compact_session::nudge::{
+    render_fold_request, render_nudge, FOLD_REQUEST, GENTLE_HEADER, NUDGE_HOW_TO_COMPRESS,
+    REFUSAL_RIGHT,
+};
+use uh_core::session_engine::messages::{
+    create_context_compaction_request_message, create_context_compaction_request_message_with,
 };
 use uh_core::skills::load_skills_from_dir;
 
@@ -435,15 +442,18 @@ fn core_layer_documents_the_real_tool_surface() {
         "surface extraction produced nothing; the guard would be vacuous"
     );
 
-    // Nothing phantom: every documented token exists on the real surface
-    // (as the exact token, or an entry point of an allowed module).
+    // Nothing phantom: every documented token exists on the real surface, by
+    // its exact name. Two tolerant clauses used to sit here and both accepted
+    // every invented member of a known module — `allowed.contains(root)` (the
+    // root `mcp` is itself an allowed token) and `allowed.iter().any(|c|
+    // c.starts_with("{root}."))` — so a `- \`mcp.teleport(ship)\` — invented
+    // tool` bullet in the REPL section reached the model on every request and
+    // the guard whose whole reason to exist is "the core layer documents
+    // nothing phantom" stayed green. The tolerant direction is the OTHER loop
+    // (surface -> prose, where a module's member counts as documented); here
+    // the documented token must exist as itself.
     for token in &documented {
-        let root = token.split('.').next().expect("non-empty token");
-        let known = allowed.contains(token)
-            || allowed.contains(root)
-            || allowed
-                .iter()
-                .any(|candidate| candidate.starts_with(&format!("{root}.")));
+        let known = allowed.contains(token);
         assert!(
             known,
             "prompt documents unknown tool {token:?}: a tool-surface change must \
@@ -481,10 +491,9 @@ fn core_layer_documents_the_real_tool_surface() {
 /// (`packages/coding-agent/skills/`) reduced to the three Unharnessed keeps,
 /// the kernel's API to the runtime (the generic `mcp` doc skill in, the
 /// per-service linear/notion pair out, `compact` out: the harness compacts
-/// on its own), plus the Unharnessed-only `todo` planning skill and the
-/// `ledger` skill for durable decisions across compactions. Keep this
+/// on its own), plus the Unharnessed-only `todo` planning skill. Keep this
 /// inventory in sync when adding or removing a bundled skill.
-const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "ledger", "mcp", "todo"];
+const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "mcp", "todo"];
 
 /// The bundled skills directory matches the TS packaged set name-for-name:
 /// the generic `mcp` skill is present and markdown-only, and the retired
@@ -567,12 +576,13 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
 // ---------------------------------------------------------------------
 
 /// The prose the model reads about dynamic compaction, all of it: the `<acp>`
-/// tag section, the philosophy and how-to, and the four tool descriptions.
+/// tag section, the philosophy, the writing rules a nudge carries, and the four
+/// tool descriptions.
 fn acp_prose() -> String {
     [
         compress_tools::ACP_TAGS,
         compress_tools::COMPRESS_PHILOSOPHY,
-        compress_tools::HOW_TO_COMPRESS_SHORT,
+        uh_core::session_engine::compact_session::nudge::NUDGE_HOW_TO_COMPRESS,
         compress_tools::WHEN_NOT_TO_COMPRESS,
         compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
         compress_tools::ONE_CALL_HINT,
@@ -1023,10 +1033,12 @@ fn acp_guards_reject_a_parameter_type_lie() {
         "decompress({ blockIds: \"b3\" })",
     );
     assert_ne!(lying, DECOMPRESS_DESCRIPTION, "the example must exist");
-    let errors = check_prose_against_schemas(&contracts, &lying).expect_err(
-        "teaching blockIds as a string while the schema declares an array must fail",
+    let errors = check_prose_against_schemas(&contracts, &lying)
+        .expect_err("teaching blockIds as a string while the schema declares an array must fail");
+    assert!(
+        errors.iter().any(|error| error.contains("blockIds")),
+        "{errors:?}"
     );
-    assert!(errors.iter().any(|error| error.contains("blockIds")), "{errors:?}");
 }
 
 /// Re-injection: a required parameter that the executor needs but the schema
@@ -1041,7 +1053,10 @@ fn acp_guards_reject_a_missing_required_parameter() {
     compress.parameters["required"] = serde_json::json!([]);
     let errors = check_required_matches_executor(&contracts, &tool_bridge_source())
         .expect_err("a schema that stops requiring `content` must fail");
-    assert!(errors.iter().any(|error| error.contains("content")), "{errors:?}");
+    assert!(
+        errors.iter().any(|error| error.contains("content")),
+        "{errors:?}"
+    );
 }
 
 /// T1: the prose teaches the header `fold_header` really renders — one span
@@ -1085,7 +1100,11 @@ fn decompress_prose_teaches_the_real_fold_header() {
         vec!["m00012–m00019".to_string(), "m00021".to_string()],
         "the prose must show a holey coverage as comma-separated ref spans"
     );
-    assert_eq!(taught.len(), rendered.len(), "taught {taught:?}, rendered {rendered:?}");
+    assert_eq!(
+        taught.len(),
+        rendered.len(),
+        "taught {taught:?}, rendered {rendered:?}"
+    );
     for span in &taught {
         assert!(
             span.starts_with('m')
@@ -1156,10 +1175,20 @@ fn acp_prose_names_the_engine_fallback_and_bans_a_forged_marker() {
     );
 }
 
-/// T11: the ACP section is paid on EVERY request, so its cost is pinned in
-/// tokens (chars/4) by the real assembly, not by a transcription:
-/// 2 672 tokens before the prose pass (four tool descriptions recited on top
-/// of the schemas that already carry them), 2 054 after.
+/// T11: the ACP prose is paid on EVERY request — the section on each turn, the
+/// four tool descriptions with the schemas — so both are measured (chars/4) by
+/// the real assembly and pinned in ONE budget, not one and a half.
+///
+/// MEASURED, then written down: section 1 215 tokens, the four registered
+/// descriptions 463, total 1 678 against a budget of 1 700. The margin is 22
+/// tokens on purpose — this guard is meant to fail on a paragraph, not to be
+/// raised whenever it does. A rewrite that re-cites a description in the
+/// section, or lets the writing rules or the philosophy creep back into it,
+/// blows it; that is the failure it exists for.
+///
+/// Re-measured on this tree, never copied from the review report: the report's
+/// table (1 657) predates the prose-slim merge that moved the writing rules and
+/// the philosophy out of the section.
 #[test]
 fn acp_section_stays_cheap() {
     let options = BuildSystemPromptOptions {
@@ -1178,19 +1207,54 @@ fn acp_section_stays_cheap() {
         .expect("the ACP section renders when compress is selected")
         .text
         .clone();
-    let tokens = section.chars().count() / 4;
+    let section_tokens = section.chars().count() / 4;
+    // The four descriptions ride the tool schemas the provider sends: they are
+    // NOT in the section, and they are NOT free either — measure both.
+    let contracts = uh_core::acp_tool_contracts();
+    assert_eq!(contracts.len(), 4, "the ACP surface is four tools");
+    let description_tokens: usize = contracts
+        .iter()
+        .map(|c| c.description.chars().count() / 4)
+        .sum();
+    let total = section_tokens + description_tokens;
     // Only the descriptions the model is NOT already given may be absent; the
     // roster must still name all four tools.
     for tool in ["compress", "decompress", "search_context", "acp_status"] {
         assert!(section.contains(tool), "the roster must name {tool}");
     }
+    for description in [
+        COMPRESS_DESCRIPTION,
+        DECOMPRESS_DESCRIPTION,
+        uh_core::prompts::compress_tools::SEARCH_CONTEXT_DESCRIPTION,
+        uh_core::prompts::compress_tools::ACP_STATUS_DESCRIPTION,
+    ] {
+        assert!(
+            !section.contains(description),
+            "a tool description is recited in the system prompt AND sent with the schema"
+        );
+    }
+    // Neither of the two texts that left may creep back in: the writing rules
+    // and the philosophy (the nudge and its fold request carry both).
+    for text in [
+        NUDGE_HOW_TO_COMPRESS,
+        uh_core::session_engine::compact_session::nudge::FOLD_REQUEST,
+        compress_tools::ONE_CALL_HINT,
+        compress_tools::COMPRESS_PHILOSOPHY,
+    ] {
+        assert!(
+            !section.contains(text),
+            "a nudge-only text is paid on every request AND carried by the nudge:\n{text}"
+        );
+    }
     assert!(
-        !section.contains(COMPRESS_DESCRIPTION),
-        "the compress description is recited in the system prompt AND sent with the schema"
+        !section.contains("INTEGRITY") && !section.contains("PRIORITY when compacting"),
+        "the fold's writing rules are back in the section: they belong to the nudge"
     );
     assert!(
-        tokens <= 2_100,
-        "the ACP prose costs {tokens} tokens/request; the budget is 2 100 (it was 2 672)"
+        total <= 1_700,
+        "the ACP prose (section {section_tokens} + descriptions {description_tokens}) costs \
+         {total} tokens/request; the budget is 1 700 and this tree measures 1 678 (1 215 + \
+         463). It was 2 054 for the section alone before the prose pass"
     );
 }
 
@@ -1238,8 +1302,421 @@ fn the_repl_byte_utility_does_not_use_the_compaction_names() {
         "the host request types are scratchpad.*: `context.*` collided with the tool surface"
     );
     // `stash` is reachable from the module the kernel binds (`rlm`).
+    assert!(init.contains("stash"), "rlm must expose the stash module");
+}
+// ---------------------------------------------------------------------
+// ACP: the writing rules of a fold reach the model WHEREVER they live
+//
+// They used to be paid twice (system section + nudge); they are paid once now,
+// in the nudge, because `WHEN NOT TO COMPRESS` forbids a spontaneous fold. That
+// move makes one failure possible that no other test can catch: a simplification
+// drops a rule from the text it moved to, and nothing asks for it again. This
+// region is pinned HERE, at the end of the file, so the `TS_PACKAGED_SKILL_SET`
+// edit next door merges cleanly.
+// ---------------------------------------------------------------------
+
+/// The rendered ACP section of the real assembly, with `compress` selected.
+fn acp_section_prose() -> String {
+    let options = BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        messages_path: Some("/log.jsonl".to_string()),
+        model: Some("mock/mock-1"),
+        skills: sorted_bundled_skills(),
+        selected_tools: Some(vec!["ipython", "compress"]),
+        ..Default::default()
+    };
+    let breakdown = system_prompt_breakdown(&options);
+    breakdown
+        .segments
+        .iter()
+        .find(|segment| segment.name == "acp")
+        .expect("the ACP section renders when compress is selected")
+        .text
+        .clone()
+}
+
+/// One nudge as a boundary renders it: the raw window (never the estimate), one
+/// compressible range and one folded block, so the text under test is the one a
+/// request tail really carries when the engine asks for a fold.
+fn rendered_nudge() -> String {
+    render_nudge(
+        "Context window: 200000 tokens",
+        &[("m00001".to_string(), "m00042".to_string(), 42, 12_000)],
+        "Active blocks (1): b1=m00010–m00020",
+    )
+}
+
+/// The forced turn exactly as the escalation builds it (`acp_turn_boundary`):
+/// the same ranges and the same block map the nudge measured.
+fn rendered_forced_turn() -> String {
+    render_fold_request(
+        200_000,
+        &[("m00001".to_string(), "m00042".to_string(), 42, 12_000)],
+        "Active blocks (1): b1=m00010–m00020",
+    )
+}
+
+/// Every load-bearing CLAUSE of the fold contract, with its full wording.
+///
+/// The previous guard used 35-40 character prefixes ("KEEP VERBATIM"), so
+/// deleting the twelve bullets under the title, or the "An answer not actually
+/// sent is PENDING" sentence, left it green. Each entry below is a whole clause:
+/// a rewrite that drops it fails here.
+const ACP_FOLD_CLAUSES: &[(&str, &str)] = &[
+    (
+        "the summary must stand alone (and why it is not the only copy)",
+        "the summary must stand alone: every user request, purpose and task in the range is captured there, once",
+    ),
+    (
+        "the summary records the past, never a live instruction",
+        "It records the PAST: label task state as history",
+    ),
+    (
+        "INTEGRITY: facts and state, never a simulated transcript",
+        "INTEGRITY — record facts and state only, never a simulated transcript of the dialogue",
+    ),
+    (
+        "INTEGRITY: an unmade answer is PENDING",
+        "An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.",
+    ),
+    (
+        "KEEP VERBATIM: paths with line numbers",
+        "- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.",
+    ),
+    (
+        "KEEP VERBATIM: signatures and the decisive code lines",
+        "- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).",
+    ),
+    (
+        "KEEP VERBATIM: exact error text",
+        "- Error messages and stack traces (exact text — needed to grep later).",
+    ),
+    (
+        "KEEP VERBATIM: a user quote only with its ref",
+        "short quotes verbatim ONLY WITH message ref",
+    ),
+    (
+        "KEEP VERBATIM: open objectives are carried, not re-executed",
+        "Last to drop, first to restore in every later summary — carrying is not a directive to re-execute unconfirmed.",
+    ),
+    (
+        "KEEP VERBATIM: anchor refs for decompress",
+        "- Message refs of key anchors (m00420, m00510–m00520) for decompress.",
+    ),
+    (
+        "DROP: the signal stays, the vessel goes",
+        "DROP — keep the signal, discard the vessel",
+    ),
+    (
+        "PRIORITY: the five-rank order",
+        "PRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).",
+    ),
+    (
+        "Format: dense bullets, not narrative",
+        "Format: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place.",
+    ),
+    (
+        "the fold request itself: one call, whole consumed ranges",
+        "call `compress` on the oldest consumed ranges you are done with — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below. Fold a whole consumed range, never a sliver"
+    ),
+    (
+        "the ban on a hand-written <context-fold> line",
+        "Never write a `<context-fold …>` line yourself: only the harness renders a fold, and a hand-written one folds nothing.",
+    ),
+    (
+        "the fold floor (ranges under 1 250 tokens)",
+        "under 1 250 tokens",
+    ),
+    (
+        "the philosophy: compress by need, not by percentage",
+        "compress by need, not by percentage",
+    ),
+    (
+        "the philosophy: everything listed folds except protected/live content",
+        "All listed ranges (user prompts, tool outputs, code, logs, exploration, intermediate steps) fold to summary format",
+    ),
+];
+
+/// Where a clause may live: the system section (paid every request) — the
+/// writing clauses move out of it once a nudge carries them, so they are looked
+/// up in the texts a fold actually reads.
+fn fold_texts() -> Vec<(&'static str, String)> {
+    vec![
+        ("system section", acp_section_prose()),
+        ("nudge", rendered_nudge()),
+        ("forced turn", rendered_forced_turn()),
+    ]
+}
+
+/// Clauses whose home is the system section, paid on every request: they
+/// motivate a fold (and name what a session without folds gets) rather than
+/// teach how to write one, so they are not required in a nudge tail.
+const ACP_SECTION_CLAUSES: &[(&str, &str)] = &[
+    (
+        "the engine fallback a session without folds gets",
+        "compacted by the engine at the threshold",
+    ),
+    (
+        "the fold floor, as the section states it",
+        "under 1 250 tokens",
+    ),
+    (
+        "the ban on a hand-written fold line, in the section's own words",
+        "a hand-written one folds nothing",
+    ),
+];
+
+/// The guard's own strength, pinned: the needles the review called blind are
+/// matched against a copy of the rules with EVERY bullet deleted under its kept
+/// title — the exact gutting that left six tests green — and the clause list
+/// must be red on it. Without this, a future edit can quietly turn the clauses
+/// back into prefixes and nobody notices until the bullets are gone for real.
+#[test]
+fn the_guard_is_red_on_a_text_gutted_under_its_titles() {
+    let gutted = NUDGE_HOW_TO_COMPRESS
+        .lines()
+        .map(|line| {
+            // Keep every title, drop every bullet it introduces.
+            if line.starts_with("- ") {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The old needle set was "a load-bearing prefix per rule": every one of
+    // them still matches, which is why the old guard could not see this.
+    for prefix in [
+        "INTEGRITY — record facts and state only",
+        "KEEP VERBATIM",
+        "PRIORITY when compacting: 1.",
+        "Format: dense scannable bullets",
+    ] {
+        assert!(
+            gutted.contains(prefix),
+            "the fixture no longer reproduces the review's gutting: {prefix:?}"
+        );
+    }
+    // ...and the clause set is red on the same text: at least the bullets.
+    let lost = ACP_FOLD_CLAUSES
+        .iter()
+        .filter(|(_, needle)| !gutted.contains(needle))
+        .count();
     assert!(
-        init.contains("stash"),
-        "rlm must expose the stash module"
+        lost >= 8,
+        "the clause list only drops {lost} clauses on the gutted text: it is drifting back \
+         towards prefixes"
     );
+}
+
+/// A clause reaches the model if ANY text the engine can send carries it
+/// verbatim; the per-path test below then says WHICH paths must carry it.
+#[test]
+fn every_fold_clause_survives_somewhere() {
+    let texts = fold_texts();
+    for (clause, needle) in ACP_FOLD_CLAUSES.iter().chain(ACP_SECTION_CLAUSES) {
+        assert!(
+            texts.iter().any(|(_, text)| text.contains(needle)),
+            "the fold clause `{clause}` reaches the model in NO text:\n  {needle}"
+        );
+    }
+}
+
+/// The load-bearing rule the escalation used to lose: a forced turn asked for a
+/// summary with no KEEP VERBATIM, no PRIORITY, no Format, no ranges and no
+/// block map. `/compact` and the escalation both admit this row.
+#[test]
+fn the_forced_turn_carries_the_whole_fold_contract() {
+    let forced = rendered_forced_turn();
+    for (clause, needle) in ACP_FOLD_CLAUSES {
+        assert!(
+            forced.contains(needle),
+            "the forced turn asks for a summary WITHOUT `{clause}`:\n  {needle}\n\n{forced}"
+        );
+    }
+    // ...and it carries the very text the row is built from, under the
+    // `context_compaction_request` type: the row is journaled, the nudge is not.
+    let row = create_context_compaction_request_message_with(&forced);
+    let uh_types::ai::UserContent::Text(body) = row.content else {
+        panic!("the forced turn's row must be text");
+    };
+    assert_eq!(body, forced);
+    assert_eq!(row.custom_type, "context_compaction_request");
+    // The bare builder (no ranges known) still names the tool and the way out.
+    let uh_types::ai::UserContent::Text(bare) = create_context_compaction_request_message().content
+    else {
+        panic!("the bare forced turn must be text");
+    };
+    assert!(
+        bare.contains("compress"),
+        "the bare request must still name the tool"
+    );
+    assert!(
+        bare.contains("say so in one line"),
+        "the bare request must still offer the way out"
+    );
+}
+
+/// The nudge and the forced turn must agree on the rights of a model that
+/// cannot fold: without "not a new task" the tail reads as a fresh instruction,
+/// and without the refusal line the only sanctioned answer is a fold.
+#[test]
+fn the_nudge_states_the_frame_and_the_way_out() {
+    let text = rendered_nudge();
+    assert!(text.contains("engine-issued, not a new task"), "no frame");
+    assert!(text.contains(REFUSAL_RIGHT), "no way out");
+    assert!(text.contains("Compressible ranges (1,"), "no ranges");
+    assert!(text.contains("Active blocks (1)"), "no block map");
+    assert!(text.contains(NUDGE_HOW_TO_COMPRESS), "no writing rules");
+    // The philosophy left the system section (it was paid twice): the nudge is
+    // now its only home, so it must carry it.
+    assert!(
+        text.contains(compress_tools::COMPRESS_PHILOSOPHY),
+        "the philosophy is in NO text: it left the section and the nudge does not carry it"
+    );
+    assert!(text.contains(FOLD_REQUEST), "no fold request");
+    assert!(!text.contains('%'), "a nudge states a percentage:\n{text}");
+    // One voice, one header — and never the promise of a stronger alert this
+    // fork has no band left to send.
+    assert!(text.contains(GENTLE_HEADER));
+    assert!(
+        !text.contains("stronger alert"),
+        "the nudge promises an alert that cannot come"
+    );
+    let forced = rendered_forced_turn();
+    assert!(forced.contains("engine-issued, not a new task"));
+    assert!(
+        forced.contains(compress_tools::COMPRESS_PHILOSOPHY),
+        "the forced turn drops the philosophy"
+    );
+    assert!(
+        forced.contains("Context window: 200000 tokens"),
+        "the forced turn drops the window line"
+    );
+    assert!(
+        forced.contains("m00001–m00042  42 msgs  12.0K"),
+        "the forced turn drops the ranges"
+    );
+    assert!(
+        forced.contains("Active blocks (1)"),
+        "the forced turn drops the block map"
+    );
+    assert!(
+        !forced.contains('%'),
+        "the forced turn states a percentage:\n{forced}"
+    );
+    // The two paths must agree on the rules, not merely both be non-empty.
+    let nudge = rendered_nudge();
+    for (clause, needle) in ACP_FOLD_CLAUSES {
+        assert!(
+            nudge.contains(needle) && forced.contains(needle),
+            "`{clause}` is missing from one of the two fold texts"
+        );
+    }
+}
+
+/// `ACP_TAGS` promised that citing any message of a unit covers the whole unit.
+/// It is false for exactly one unit — a `compress`/`decompress` exchange — and
+/// the planner is what makes it false (`plan::widen`, decision F: an ACP call
+/// never pulls its result in, an aged ACP result does pull its call).
+#[test]
+fn acp_tags_names_the_one_unit_it_cannot_split() {
+    let tags = compress_tools::ACP_TAGS;
+    assert!(
+        tags.contains("a `compress`/`decompress` exchange is never whole"),
+        "ACP_TAGS still promises a unit it cannot deliver: {tags}"
+    );
+    assert!(
+        tags.contains("naming its CALL folds the call alone"),
+        "the exception must say which half does what: {tags}"
+    );
+}
+
+/// The doctrine outlaws a percentage and a tier ladder this fork does not have
+/// (there is no `full`, no partial restore: a block is unmasked). Both are one
+/// word away from creeping back into the texts read at a fold.
+#[test]
+fn the_fold_prose_names_no_tier_and_no_percentage() {
+    let texts = fold_texts();
+    for (where_, text) in texts {
+        assert!(!text.contains('%'), "{where_} states a percentage");
+        assert!(
+            !text.contains("tier"),
+            "{where_} promises tiers this fork has not got"
+        );
+    }
+}
+
+/// The prose states the floor the planner enforces: the "1 250" in
+/// `WHEN_NOT_TO_COMPRESS` IS `range::MIN_COVERAGE_TOKENS`, not a number someone
+/// typed once and forgot when the constant moved.
+#[test]
+fn the_prose_floor_is_the_planners_constant() {
+    let floor = uh_core::MIN_COVERAGE_TOKENS;
+    let expected = format!("under {} {} tokens", floor / 1_000, floor % 1_000);
+    assert!(
+        uh_core::prompts::compress_tools::WHEN_NOT_TO_COMPRESS.contains(&expected),
+        "the prose must state the planner's own floor ({expected})"
+    );
+}
+
+/// FRAGMENT\_FAILURES: "Your summary is the ONLY record" is FALSE in the request
+/// that carries it — `ACP_TAGS` says the originals stay in the session log,
+/// `DECOMPRESS_DESCRIPTION` and `SEARCH_CONTEXT_DESCRIPTION` are in the same
+/// tool list. The two texts contradicted each other by construction; this test
+/// is what keeps the correction from being undone by a "punchier" rewrite.
+#[test]
+fn the_summary_alone_claim_matches_the_rest_of_the_request() {
+    let prose = acp_prose();
+    for lie in ["ONLY record", "the only record", "only record of"] {
+        assert!(
+            !prose.contains(lie),
+            "a text still claims the summary is the ONLY record ({lie:?}) while the session \
+             log, `decompress` and `search_context` are served in the same request"
+        );
+    }
+    assert!(
+        prose.contains("The originals stay in the session log"),
+        "the prose must say where the originals went, since `decompress` brings them back"
+    );
+}
+
+/// The other half of the same contract: the rules that were NOT moved are still
+/// where the model reads them on every request, and the moved ones are gone —
+/// a rewrite that empties the section would otherwise pass the guard above
+/// through the nudge alone.
+#[test]
+fn the_acp_section_keeps_its_own_rules() {
+    let section = acp_section_prose();
+    for (rule, needle) in [
+        (
+            "the <acp> tag contract",
+            "NEVER echo, repeat, or reference these XML tags",
+        ),
+        (
+            "the ban on a hand-written fold line",
+            "a hand-written one folds nothing",
+        ),
+        ("the when-not-to gate", "WHEN NOT TO COMPRESS"),
+        ("the fold floor", "under 1 250 tokens"),
+        (
+            "the summary-is-history guard",
+            "COMPRESSION SUMMARIES IN CONTEXT",
+        ),
+        ("the engine-fallback warning", "compacted by the engine"),
+        (
+            "the four-tool roster",
+            "`search_context` finds a block by keyword",
+        ),
+    ] {
+        assert!(
+            section.contains(needle),
+            "the ACP section lost `{rule}` (needle {needle:?}): it is paid on every \
+             request because it is read then"
+        );
+    }
+    for tool in ["compress", "decompress", "search_context", "acp_status"] {
+        assert!(section.contains(tool), "the roster must name {tool}");
+    }
 }

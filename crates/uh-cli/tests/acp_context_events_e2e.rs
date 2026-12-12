@@ -115,6 +115,18 @@ fn metas(updates: &[Value], key: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Every `promptTurnId` a turn's updates carry, in order (the producer stamps
+/// one on every frame of the turn; the set is what a mis-stamped event shows
+/// up in).
+fn prompt_turn_ids(updates: &[Value]) -> Vec<u64> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            update["params"]["update"]["_meta"]["unharnessed"]["promptTurnId"].as_u64()
+        })
+        .collect()
+}
+
 /// The `_meta.unharnessed.context` payload of the assistant message that
 /// carried this turn's tool call: the LAST context meta published before the
 /// tool's own result, which is the context the tool reads. (Every assistant
@@ -183,7 +195,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -215,6 +230,19 @@ fn custom_rows(file: &Path, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The `toolCallId`s a turn's updates carry, in order (the `tool_call` start
+/// and its `tool_call_update` both name it).
+fn tool_call_ids(updates: &[Value]) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            update["params"]["update"]["toolCallId"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 /// A tool-call turn for the faux provider.
 fn call(name: &str, arguments: &Value) -> Value {
     json!({ "content": [ { "type": "toolCall", "name": name, "arguments": arguments } ] })
@@ -240,14 +268,23 @@ fn status_numbers(status: &str) -> (u64, u64) {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn the_three_events_and_the_context_meta_are_published_once() {
-    // Three ten-thousand-token prompts: the estimate carries ~5 800 tokens of
-    // system prompt and tool schemas on top, so the third turn lands at ~78 %
-    // of the raw window — the eager band, safely under the 95 % backstop and
+    // Three fourteen-thousand-token prompts: the estimate carries ~5 800 tokens
+    // of system prompt and tool schemas on top, so the third turn lands at
+    // ~77 % of the raw window — the eager band, under the 95 % backstop and
     // under the combined input+output ceiling.
-    let window = 46_000;
-    let task_one = blob("FIRST TASK", "first-task-body", 40_000);
-    let task_two = blob("SECOND TASK", "second-task-body", 40_000);
-    let task_three = blob("THIRD TASK", "third-task-body", 40_000);
+    //
+    // The window was 44 000 with 40 000-character blobs, and the `/compact`
+    // row now carries the fold contract (the writing rules, the ranges and the
+    // block map, ~1 170 tokens) instead of the bare request. That fixture was
+    // 700 tokens from the trigger with the small row and crossed it with the
+    // real one, so the engine compacted a turn earlier and the script ran dry
+    // ("No more faux responses queued"). The band is what this test is about,
+    // so the fixture is what moved: 77 % either way, with 2 500 tokens of room
+    // under the combined ceiling at the last turn.
+    let window = 60_000;
+    let task_one = blob("FIRST TASK", "first-task-body", 56_000);
+    let task_two = blob("SECOND TASK", "second-task-body", 56_000);
+    let task_three = blob("THIRD TASK", "third-task-body", 56_000);
     let script = json!({
         "contextWindow": window,
         "maxTokens": 512,
@@ -311,12 +348,63 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     assert_eq!(requests[0]["escalation"], false, "{}", requests[0]);
     assert_eq!(requests[0]["band"], 75, "{}", requests[0]);
 
+    // The row this command journaled is the ONLY thing the model keeps: the
+    // passive nudge is ephemeral. At HEAD its whole body was the bare
+    // `FORCED_TURN_REQUEST` (362 chars, none of the writing rules), so the one
+    // summary written under pressure was written blind. Read it back from the
+    // real session file.
+    let journaled = custom_rows(
+        &session_file(client.home().path()),
+        "context_compaction_request",
+    );
+    assert_eq!(journaled.len(), 1, "one journaled request: {journaled:?}");
+    let body = journaled[0]["content"]
+        .as_str()
+        .or_else(|| journaled[0]["content"]["text"].as_str())
+        .unwrap_or_else(|| panic!("the request row carries text: {}", journaled[0]));
+    for clause in [
+        "Context compaction request",
+        "FOLD REQUEST (engine-issued, not a new task",
+        "Compression Philosophy",
+        "INTEGRITY — record facts and state only",
+        "KEEP VERBATIM — never paraphrase or abbreviate",
+        "PRIORITY when compacting: 1.",
+        "Format: dense scannable bullets",
+        "Compressible ranges",
+        "Context window: ",
+    ] {
+        assert!(
+            body.contains(clause),
+            "the forced turn asks for a summary without {clause:?}:\n{body}"
+        );
+    }
+    assert!(
+        !body.contains('%'),
+        "the forced turn leaks a percentage:\n{body}"
+    );
+
     // The next turn calls `compress` with an empty body, so the call is
-    // REFUSED — and a refusal is never announced as a fold.
+    // REFUSED — and a refusal is never announced as a fold. The absence of a
+    // fold event alone was satisfied by a `[Compression no-op: …]` (or by a
+    // "Compressed 0 message(s)" receipt): the file's own header promises "a
+    // refusal is never announced as a fold", which says nothing about a refusal
+    // being a SUCCESS. The receipt is what the model reads, so it is asserted.
     let updates = prompt(&mut client, &session_id, "continue");
     assert!(
         metas(&updates, "context_fold").is_empty(),
         "a refusal is not a fold event: {updates:?}"
+    );
+    let refusal = tool_results(&updates)
+        .into_iter()
+        .find(|text| text.starts_with("[Compression"))
+        .unwrap_or_else(|| panic!("a compression receipt: {updates:?}"));
+    assert!(
+        refusal.starts_with("[Compression refused"),
+        "a refused call answers as a refusal, not as a no-op or a fold: {refusal}"
+    );
+    assert!(
+        refusal.contains("nothing was folded"),
+        "the refusal carries its reason: {refusal}"
     );
 
     // One crossing, one forced turn: nothing replays later.
@@ -333,6 +421,14 @@ fn the_three_events_and_the_context_meta_are_published_once() {
         custom_rows(&file, "compression_block").len(),
         0,
         "nothing was folded"
+    );
+    // No second request row appeared: the forced turn does not replay, and the
+    // one it did admit still carries the contract (nothing rewrote it).
+    let journaled = custom_rows(&file, "context_compaction_request");
+    assert_eq!(
+        journaled.len(),
+        1,
+        "one request for one crossing: {journaled:?}"
     );
 }
 
@@ -357,8 +453,23 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
         .iter()
         .find(|text| text.starts_with("[Compression refused"))
         .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
-    assert!(refusal.contains("nudge"), "it says what opens the window: {refusal}");
-    assert!(refusal.contains("acp_status"), "{refusal}");
+    assert!(
+        refusal.contains("nudge"),
+        "it says what opens the window: {refusal}"
+    );
+    // This used to assert `contains("acp_status")` — i.e. it pinned the loop:
+    // `compressible_spans` never reads the runtime, so the readout lists the
+    // same ranges with the window open or closed, and a model that obeyed the
+    // refusal resent the range and was refused again. What reopens the window
+    // is the next nudge, and that is what the refusal must say.
+    assert!(
+        refusal.contains("only a new nudge opens the window"),
+        "the refusal names no way out of the loop: {refusal}"
+    );
+    assert!(
+        !refusal.contains("acp_status"),
+        "the refusal sends the model to a readout that cannot answer: {refusal}"
+    );
     // No percentage of the context leaks into the refusal.
     assert!(!refusal.contains('%'), "{refusal}");
     // Nothing was written, and nothing was announced.
@@ -373,6 +484,140 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
     );
 }
 
+/// errors C2: a fold journaled in a turn the user CANCELLED has an event in
+/// that turn, never in the next one.
+///
+/// Failure list (before the code, each one a way this can go wrong):
+///  1. the fold is journaled and the cancel lands before the settled seam, so
+///     no seam drains the queue in the owning turn — today the event is
+///     published in the NEXT turn's pre-admission drain, stamped with that
+///     turn's `promptTurnId`;
+///  2. the same, but the session closes instead: the event is never published
+///     while `_meta.unharnessed.context` already announced the block;
+///  3. the exit drain runs twice and the turn publishes its fold twice (a
+///     queue that is not a take);
+///  4. a settled turn publishes its fold twice;
+///  5. the cancel beats the tool call, so the fixture proves nothing — the
+///     block row on disk is asserted first, and its absence fails this test
+///     loudly instead of passing it vacuously.
+#[test]
+fn a_fold_journaled_in_a_cancelled_turn_never_reaches_the_next_one() {
+    // The same pressure fixture as the fold test below (window 42 000, the
+    // eager band crossed on the third turn), plus a PACED stream after the
+    // fold: the cancel has seconds of room to land inside the turn that
+    // journaled the block, which is the window this constat is about.
+    let window = 42_000;
+    let summary = "## Summary\nThe opening: the user asked for the first two tasks and the \
+                   assistant acknowledged both. Nothing else matters here.";
+    let task_one = blob("FIRST TASK", "task-row-1", 40_000);
+    let task_two = blob("SECOND TASK", "task-row-2", 40_000);
+    let task_three = blob("THIRD TASK", "task-row-3", 8_000);
+    let mut responses = vec![
+        json!({ "text": blob("ANSWER ONE", "answer-row-1", 8_000) }),
+        json!({ "text": blob("ANSWER TWO", "answer-row-2", 8_000) }),
+        json!({ "text": blob("ANSWER THREE", "answer-row-3", 8_000) }),
+        call("acp_status", &json!({})),
+        json!({ "text": "checked the context" }),
+        call(
+            "compress",
+            &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary}") }),
+        ),
+        // 40 000 characters at 2 000 tokens/s: ~5 s of stream after the fold.
+        json!({ "text": blob("AFTER THE FOLD", "paced-row", 40_000) }),
+    ];
+    // Padding for the turns after the cancel: it carries no tool call, so it
+    // cannot satisfy an assertion above.
+    responses.extend((0..4).map(|index| json!({ "text": format!("pad-{index}") })));
+    let script = json!({
+        "contextWindow": window,
+        "maxTokens": 512,
+        "tokensPerSecond": 2_000,
+        "responses": responses,
+    });
+    let mut client = spawn(&script, 3_000);
+    let session_id = open_session(&mut client);
+    // Turns one to three arm the nudge that opens the fold window.
+    let mut nudges: Vec<Value> = Vec::new();
+    for task in [&task_one, &task_two, &task_three] {
+        let updates = prompt(&mut client, &session_id, task);
+        nudges.extend(metas(&updates, "context_nudge"));
+    }
+    assert_eq!(nudges.len(), 1, "one crossing, one nudge: {nudges:?}");
+    // The window the nudge opened: this turn only reads it out, as the fold
+    // test above does.
+    prompt(&mut client, &session_id, "how is the context?");
+
+    // The folding turn, cancelled while its stream is still running.
+    let id = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "fold the opening now" }] }),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let (response, cancelled) = client.wait_response(id, TIMEOUT);
+    assert!(
+        response.get("error").is_none(),
+        "the cancelled prompt still answers: {response}"
+    );
+    assert_eq!(
+        response["result"]["stopReason"], "cancelled",
+        "the turn was cancelled: {response}"
+    );
+
+    // 5: the cancel landed after the tool call, so the block the event must
+    // describe exists on disk. Without this the test could pass vacuously.
+    let file = session_file(client.home().path());
+    let blocks = custom_rows(&file, "compression_block");
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the fold landed before the cancel: {blocks:?}"
+    );
+    let block_id = blocks[0]["data"]["blockId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a block id: {}", blocks[0]))
+        .to_string();
+
+    // 1, 2 and 3: the event is in THIS turn, exactly once, stamped with this
+    // turn's `promptTurnId` — not the next turn's, and not dropped.
+    let folds = metas(&cancelled, "context_fold");
+    assert_eq!(folds.len(), 1, "one block, one event: {cancelled:?}");
+    assert_eq!(folds[0]["blockId"], block_id.as_str(), "{}", folds[0]);
+    // `0` is the connection-scoped frames (the usage reporter is not a turn's):
+    // everything else the cancelled turn published is the cancelled turn's.
+    let turns = prompt_turn_ids(&cancelled);
+    let owning = turns
+        .iter()
+        .copied()
+        .find(|turn| *turn != 0)
+        .unwrap_or_else(|| panic!("a promptTurnId on the cancelled turn: {cancelled:?}"));
+    assert_eq!(
+        turns
+            .iter()
+            .filter(|turn| **turn != 0 && **turn != owning)
+            .count(),
+        0,
+        "no frame of the cancelled turn is stamped with another turn: {turns:?}"
+    );
+
+    // The next turn never re-publishes it (the bug): the queue did not survive
+    // the turn that produced it.
+    let next = prompt(&mut client, &session_id, "what was folded?");
+    assert!(
+        metas(&next, "context_fold").is_empty(),
+        "a later turn re-announces the fold: {next:?}"
+    );
+    assert!(
+        prompt_turn_ids(&next).iter().all(|turn| *turn != owning),
+        "the next turn reuses the cancelled turn's id"
+    );
+    // The block row is still the only one the journal holds: the event the
+    // cancelled turn published describes real, durable state (a cancel never
+    // un-journals a fold).
+    let blocks = custom_rows(&file, "compression_block");
+    assert_eq!(blocks.len(), 1, "one block, no replays: {blocks:?}");
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
@@ -381,16 +626,27 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     // eager band, under the effective threshold), and the opening rows sit
     // well outside the plan's protected tail (3 messages + 5 000 tokens).
     //
+    // The fold starts at m00005, not at the opening row m00004: the session's
+    // first user message is its task statement and the planner never folds it
+    // (fidelity C7), so m00004 stays served and the block covers the answer and
+    // the second task.
+    //
     // F1 raised this window from 41 000 (a declared fixture change): under
     // the old CRITICAL-band-only gate the base arm never fired here, but F1
     // gates it on the EFFECTIVE threshold at any band, and on the old window
     // the threshold (32 808 = 41 000 - output reserve - headroom) sat BELOW
     // the fixture's own context (measured: est 33 869) — the arm compacted at
     // the fold turn's admission and the summarizer consumed the scripted
-    // compress call. At 44 000 the threshold (35 808) sits above the context
-    // and the eager floor (33 000) below it: the nudge fires, the arm does
-    // not, and both have real margin.
-    let window = 44_000;
+    // compress call.
+    //
+    // The prose slice that moved the fold's writing rules into the nudge is
+    // the second declared fixture change: it removed 3 184 chars (~796 tokens)
+    // from the system prompt, so the anchored estimate at the crossing is
+    // 32 561, not 33 357 (both measured on the real binary). At 44 000 the
+    // eager floor (33 000) had moved ABOVE the new context and no nudge fired;
+    // 42 000 puts the floor at 31 500 and the threshold (window minus 8 192) at
+    // 33 808, i.e. 1 061 below and 1 247 above the context.
+    let window = 42_000;
     let summary_one = "## Summary\nThe opening: the user asked for the first two tasks and \
                        the assistant acknowledged both. Nothing else matters here.";
     let summary_two = "## Summary\nThe assistant's acknowledgement of the second task; the \
@@ -407,7 +663,7 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
             { "text": blob("ANSWER THREE", "answer-row-3", 8_000) },
             call("acp_status", &json!({})),
             { "text": "checked" },
-            call("compress", &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary_one}") })),
+            call("compress", &json!({ "content": format!("m00005\u{2013}m00006 the opening\n{summary_one}") })),
             { "text": "folded once" },
             { "text": blob("ANSWER FOUR", "answer-row-4", 8_000) },
             call("compress", &json!({ "content": format!("m00007\u{2013}m00007 the answer\n{summary_two}") })),
@@ -436,8 +692,12 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
         .find(|text| text.contains("foldable: "))
         .unwrap_or_else(|| panic!("a foldable range: {results:?}"));
     assert!(
-        status.contains("foldable: m00004\u{2013}m0000"),
-        "the status offers the opening rows: {status}"
+        status.contains("foldable: m00005\u{2013}m00006"),
+        "the status offers the rows below the task statement: {status}"
+    );
+    assert!(
+        !status.contains("foldable: m00004\u{2013}"),
+        "the status never offers the task statement: {status}"
     );
 
     // (d) Turn five: the fold, inside the window the nudge opened.
@@ -448,13 +708,13 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
         .find(|text| text.contains("Compressed"))
         .unwrap_or_else(|| panic!("a fold receipt: {results:?}"));
     assert!(receipt.contains("into b1"), "{receipt}");
-    assert!(receipt.contains("m00004\u{2013}m00006"), "{receipt}");
+    assert!(receipt.contains("m00005\u{2013}m00006"), "{receipt}");
     let folds = metas(&updates, "context_fold");
     assert_eq!(folds.len(), 1, "one block, one event: {updates:?}");
     assert_eq!(folds[0]["blockId"], "b1", "{}", folds[0]);
     assert_eq!(
         folds[0]["refs"],
-        json!(["m00004", "m00005", "m00006"]),
+        json!(["m00005", "m00006"]),
         "the covered refs, in branch order: {}",
         folds[0]
     );
@@ -462,6 +722,17 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     let before = folds[0]["tokensBefore"].as_u64().expect("the before count");
     let after = folds[0]["tokensAfter"].as_u64().expect("the after count");
     assert_eq!(before.saturating_sub(after), gain, "{}", folds[0]);
+    // errors C5: the event names the tool call that produced it, so an
+    // auditor can tie the gain to one call (and to one journal row) without
+    // parsing the receipt text.
+    let run_id = folds[0]["runId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the fold names its call: {}", folds[0]));
+    let calls = tool_call_ids(&updates);
+    assert!(
+        calls.iter().any(|call| call == run_id),
+        "the fold's runId is the id of a call this turn ran: {run_id} not in {calls:?}"
+    );
     let meta = last_context_meta(&updates);
     assert_eq!(meta["blocks"], json!(["b1"]), "{meta}");
     // Two walks measure the same saving (the status re-estimates every masked
@@ -476,7 +747,11 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
 
     // One more task, so the rows after the block are outside the protected
     // tail again (3 messages + 5 000 tokens).
-    let updates = prompt(&mut client, &session_id, &blob("FOURTH TASK", "task-row-4", 8_000));
+    let updates = prompt(
+        &mut client,
+        &session_id,
+        &blob("FOURTH TASK", "task-row-4", 8_000),
+    );
     assert!(metas(&updates, "context_fold").is_empty(), "{updates:?}");
 
     // The second fold right after it: the credit was refreshed, not spent.
@@ -490,7 +765,24 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     let folds = metas(&updates, "context_fold");
     assert_eq!(folds.len(), 1, "one event per block: {updates:?}");
     assert_eq!(folds[0]["blockId"], "b2", "{}", folds[0]);
+    // The second fold's id is the SECOND call's: two folds in one session are
+    // two different calls, never one reused id.
+    let second_run = folds[0]["runId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the second fold names its call: {}", folds[0]))
+        .to_string();
+    assert_ne!(second_run, run_id, "two folds, two run ids");
+    // And the journal rows carry the same ids the events named.
     let file = session_file(client.home().path());
+    let journaled: Vec<String> = custom_rows(&file, "compression_block")
+        .iter()
+        .filter_map(|row| row["data"]["runId"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        journaled,
+        vec![run_id.to_string(), second_run],
+        "the events and the block rows agree on which call made which block"
+    );
     assert_eq!(
         custom_rows(&file, "compression_block").len(),
         2,

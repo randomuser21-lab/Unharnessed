@@ -58,7 +58,7 @@ over an agent process of its own.
   (`available_commands_update`): `/compact`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`, `/todo`, `/btw`,
+  screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
   `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
@@ -142,7 +142,7 @@ over an agent process of its own.
   (`unharnessed --mode acp`, with the launch's own options, in a process
   group of its own) and is its ACP client: `initialize`, then
   `session/new`, or `session/load` when the launch was on a saved
-  conversation (`--continue`, `--resume <session>`, `--fork`), which comes
+  conversation (`--continue`, the internal `--unharnessed-resume <session>`, `--fork`), which comes
   back with its kernel's variables. Enter sends the message
   (`session/prompt`); written while the agent works, a message waits its
   turn, shown held back. `Ctrl+Enter` (where the terminal tells it from
@@ -162,7 +162,7 @@ over an agent process of its own.
   launch is sent first, the launch's other messages after it. Leaving
   closes the agent's input: it saves its kernel and exits (the wait is
   told when it lasts), and the terminal says how to come back
-  (`unharnessed --resume <id>`). An agent that dies is told in the
+  (`unharnessed --continue`). An agent that dies is told in the
   conversation, with what it last wrote on its error output; the launch's
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
@@ -171,14 +171,29 @@ over an agent process of its own.
   agent's `_unharnessed/providers/list` for the model pickers (each
   provider's name, whether a credential is configured for it, and a local
   server's models). There is no providers' screen and no `/login`: the API
-  key lives in the user's `models.json`, edited by hand, and a
+  key lives in the user's `models.toml`, edited by hand, and a
   `_unharnessed/providers/reload` re-reads the catalog when it changed in
   another agent.
-- **The settings** (`settings.rs`), read from the agent's
-  `_unharnessed/settings/get` method: the effective settings (the global
-  file with its project overrides) and their defaults, which the chat and
-  the renderer read (images). There is no settings screen: the file is
-  edited by hand, and an agent started after the edit reads it.
+- **The settings** (`settings.rs`), over the agent's `_unharnessed/settings/*`, `mcp/*`
+  and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
+  `/settings` opens their screen in the conversation's place, a tab each.
+  *General*: compaction, retries, switching providers, usage limits,
+  images; a switch flips at Enter, Space or a click, a number is typed in
+  its unit in its row (seconds and hours are stored as the file's
+  milliseconds; emptied, the default is back and the key leaves the file),
+  a model is picked from a list under its row (the image model among those
+  that read images); a group's other settings dim while its switch is off.
+  *Skills*: the skills the agent finds, the user's with a
+  switch, a form that makes one (its file is told), the folders added to
+  the ones it reads. *Instructions*: the groups of the
+  `modelInstructions` setting, each a list of models to check and a text;
+  the models of providers that are not connected stay in the file unseen.
+  A change is written at once and shows before the agent answers; refused,
+  why shows under its row. What the agent reads when it starts is told
+  from what its first answer said: "Restart agent" then starts another
+  agent on the conversation, the settings staying on the screen. The
+  arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
+  form: through its fields and buttons), Esc steps back.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
@@ -195,7 +210,7 @@ over an agent process of its own.
   refuses is put back and told in the conversation.
 - **The saved conversations** (`history.rs`): "History"
   on the wordmark's row, `Ctrl+R`, `/resume` or `/history` opens their
-  screen in the conversation's place, and `--resume` alone starts on it.
+  screen in the conversation's place.
   The folder's conversations (`session/list`), the newest first, each
   with the start of its first message and how long ago it was written to;
   the open one has the check; from eight on a field filters them, and
@@ -244,7 +259,7 @@ over an agent process of its own.
   panel.
 ## Non-goals, for now
 
-No fast mode switch. A restart stops the turn that runs, as leaving
+ No fast mode switch. A restart stops the turn that runs, as leaving
 a conversation does. An image is never shrunk here: one past the agent's
 limit is refused while `images.autoResize` is on. Images show by their
 names, not as pictures, and a conversation that comes back has lost the
@@ -255,8 +270,7 @@ does not go on working in the background: its
 turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
-conversations bring it back. The `/` menu shows a dozen
-rows at a time: the arrows bring the others in, the wheel does not. A
+conversations bring it back. The `/` menu shows a dozen rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the
 saved ones): the agent keeps no trace of what was typed. The messages sent

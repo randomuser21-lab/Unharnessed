@@ -48,7 +48,7 @@ async fn boundary_decision(
     policy: ForcingPolicy,
     settings: &compaction::CompactionSettings,
     runtime: Option<&super::compact_session::acp::AcpRuntime>,
-) -> nudge::BoundaryOutcome {
+) -> (nudge::BoundaryOutcome, helpers::NudgeView) {
     let view = {
         let session = session.lock().await;
         helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
@@ -89,7 +89,7 @@ async fn boundary_decision(
         // the text the model computes the consumed ratio at every crossing,
         // which "never reveal the percentage" forbids.
         let breakdown = format!("Context window: {window} tokens");
-        let text = nudge::render_nudge(band.voice(), &breakdown, view.ranges, &view.block_map);
+        let text = nudge::render_nudge(&breakdown, &view.ranges, &view.block_map);
         if let Some(runtime) = runtime {
             // One event per crossing (the crossing state above is what makes
             // this fire once), and the window the model may fold in opens
@@ -103,7 +103,12 @@ async fn boundary_decision(
         next.pending = Some(text);
     }
     *state = next;
-    outcome
+    // The view goes back to the caller: the forced turn names the SAME ranges
+    // and the same active-block map the nudge measured (a range rendered from a
+    // second walk could cross an active block and be refused whole), and it is
+    // rendered there, only when a forced turn is actually admitted — this runs
+    // at EVERY turn boundary.
+    (outcome, view)
 }
 
 /// The request-build seam of the passive nudge: the pending nudge (if any) is
@@ -120,8 +125,7 @@ pub fn with_ephemeral_nudge(
             let pending = { state.lock().await.pending.take() };
             if let Some(text) = pending {
                 let row = crate::session_engine::messages::create_agent_nudge_message(text);
-                if let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row))
-                {
+                if let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) {
                     messages.push(message);
                 }
             }
@@ -175,7 +179,8 @@ impl AgentSession {
         self.agent
             .mutate_messages(|messages| {
                 // The 0.95 backstop (combined input+output ceiling included).
-                let threshold = threshold_due(messages.as_slice(), model, thinking_level, &settings);
+                let threshold =
+                    threshold_due(messages.as_slice(), model, thinking_level, &settings);
                 // Early trigger: past COMPACT_TRIGGER_RATIO of the window AND
                 // grown by at least COMPACT_GROWTH_FLOOR_TOKENS since the last
                 // compaction. The 0.95 backstop above stays as the net.
@@ -299,7 +304,7 @@ impl AgentSession {
         if !settings.enabled {
             return None;
         }
-        let outcome = boundary_decision(
+        let (outcome, _) = boundary_decision(
             &self.nudge,
             &self.session,
             model.context_window,
@@ -367,7 +372,7 @@ impl AgentSession {
                     if model.context_window == 0 {
                         return Ok(Vec::new());
                     }
-                    let outcome = boundary_decision(
+                    let (outcome, view) = boundary_decision(
                         &nudge_state,
                         &session,
                         model.context_window,
@@ -389,14 +394,25 @@ impl AgentSession {
                         // The escalation's one event, emitted where the turn
                         // is actually admitted (a boundary that merely decided
                         // force admits nothing).
-                        runtime.notifications().push(AcpNotification::CompactionRequest {
-                            band: outcome.band,
-                            escalation: true,
-                        });
+                        runtime
+                            .notifications()
+                            .push(AcpNotification::CompactionRequest {
+                                band: outcome.band,
+                                escalation: true,
+                            });
                         runtime.window_credit().open();
                     }
+                    // The forced turn carries the SAME rules and the same
+                    // ranges as the nudge it escalates from: it is journaled
+                    // (unlike the ephemeral nudge), so the rules must be in the
+                    // row, not only in a request tail the model already lost.
+                    let body = nudge::render_fold_request(
+                        model.context_window,
+                        &view.ranges,
+                        &view.block_map,
+                    );
                     let row = crate::session_engine::messages::
-                        create_context_compaction_request_message();
+                        create_context_compaction_request_message_with(&body);
                     Ok(session_message_to_loop(&SessionAgentMessage::Custom(row))
                         .into_iter()
                         .collect())
@@ -432,19 +448,29 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |model| model.context_window);
-        let (band, folds) = {
+        let (band, folds, body) = {
             let view = {
                 let session = self.session.lock().await;
                 helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
             };
+            // `/compact` asks for the same fold the passive nudge and the
+            // escalation ask for, so it carries the same rules and the same
+            // ranges instead of a bare request: the user just paid a turn for
+            // that summary.
+            let body = nudge::render_fold_request(window, &view.ranges, &view.block_map);
             let mut state = self.nudge.lock().await;
             // The queued nudge belongs to the context the user just overrode:
             // serving it after the folding turn would name ranges the command
             // already handed to the model as a request.
             state.pending = None;
-            (nudge::band_for(view.estimate_tokens, window), view.folds)
+            (
+                nudge::band_for(view.estimate_tokens, window),
+                view.folds,
+                body,
+            )
         };
-        let row = crate::session_engine::messages::create_context_compaction_request_message();
+        let row =
+            crate::session_engine::messages::create_context_compaction_request_message_with(&body);
         let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) else {
             anyhow::bail!("the folding request row could not be built");
         };
@@ -454,10 +480,12 @@ impl AgentSession {
             // It opens the window like a nudge does — the user asked for
             // exactly that fold, and the folding turn's own `compress` calls
             // need the credit while it runs.
-            runtime.notifications().push(AcpNotification::CompactionRequest {
-                band,
-                escalation: false,
-            });
+            runtime
+                .notifications()
+                .push(AcpNotification::CompactionRequest {
+                    band,
+                    escalation: false,
+                });
             runtime.window_credit().open();
         }
         // The explicit command is not an escalation: `forceTurn = false`
@@ -494,7 +522,10 @@ impl AgentSession {
         let stopped = Arc::clone(&self.threshold_stop);
         // The compress window's clock: this hook runs exactly once per
         // completed model turn, so it is where a turn of the credit is spent.
-        let window = self.acp.as_ref().map(|runtime| Arc::clone(runtime.window_credit()));
+        let window = self
+            .acp
+            .as_ref()
+            .map(|runtime| Arc::clone(runtime.window_credit()));
         // The in-run boundary's own handles (see the hook body): the same
         // session state the host boundary reads, plus the turn clock that
         // throttles it.
@@ -714,24 +745,10 @@ impl AgentSession {
         api_key: Option<String>,
         abort: Option<&uh_agent::abort::AbortSignal>,
     ) -> anyhow::Result<CompactOutcome> {
-        // An explicit `/compact <focus>` wins. Otherwise the durable task
-        // ledger becomes the summarizer's guidance: decisions, ruled-out
-        // approaches and exact strings the model wrote from tool evidence
-        // are authoritative and must not be paraphrased away.
-        let ledger_instructions = if custom_instructions.is_none() {
-            let session = self.session.lock().await;
-            session
-                .active_ledger_state()
-                .as_ref()
-                .and_then(crate::ledger::compaction_instructions)
-        } else {
-            None
-        };
-        let instructions = custom_instructions.or(ledger_instructions.as_deref());
         compaction_trace::trace(
             "compact.enter",
             &serde_json::json!({
-                "customInstructions": instructions.is_some(),
+                "customInstructions": custom_instructions.is_some(),
             }),
         );
         let settings = self.compaction_settings();
@@ -745,7 +762,7 @@ impl AgentSession {
             let options = crate::session_engine::compact_session::CompactOptions {
                 model: model.clone(),
                 api_key,
-                custom_instructions: instructions,
+                custom_instructions,
                 settings,
                 abort,
                 auxiliary: self.auxiliary_model.as_ref(),
@@ -774,6 +791,24 @@ impl AgentSession {
             "compact.rebuilt_context",
             &serde_json::json!({ "messages": rebuilt_message_count }),
         );
+        // A nudge queued before this compaction measured the context it just
+        // replaced: its refs may no longer be served and its ranges may name
+        // rows the summary absorbed. So does the crossing that armed it — the
+        // band was decided on the replaced estimate, and the armed text never
+        // reached the model (it was dropped, not served). Drop BOTH, exactly
+        // like `rewind_to` and `/compact` drop the queued text, so the next
+        // boundary re-arms from the rebuilt context instead of counting a band
+        // it never announced as served.
+        //
+        // Measured on the real binary (window 262 144 / max output 32 000, one
+        // turn reported at 95.4 %): the same boundary crossed a band AND the
+        // effective threshold, and the next request's tail carried "Context
+        // limit reached" naming ranges the generic summary had just removed.
+        {
+            let mut state = self.nudge.lock().await;
+            state.pending = None;
+            state.last_band = None;
+        }
         // TS `_performCompaction` ends with
         // `_syncKernelStateAfterCompaction()`: a kernel that survived the
         // compaction gets its persistence notice — a durable
@@ -828,7 +863,7 @@ impl AgentSession {
         let row = crate::session_engine::messages::create_compaction_outcome_message(
             content, reason, outcome,
         );
-        {
+        let write_error = {
             let mut session = self.session.lock().await;
             let (_, write_error) = session.append_custom_message_retained(
                 &row.custom_type,
@@ -836,10 +871,8 @@ impl AgentSession {
                 row.display,
                 row.details.clone(),
             );
-            if let Some(error) = write_error {
-                eprintln!("uh-core: compaction outcome row not persisted: {error}");
-            }
-        }
+            write_error
+        };
         // TS pushes the row onto `agent.state.messages` after the append:
         // the live context owns the disclosure; the loop's converter filters
         // custom rows out of the provider request.
@@ -850,7 +883,16 @@ impl AgentSession {
             // and no window where a concurrent writer's rows are dropped.
             self.agent.append_messages(vec![loop_message]).await;
         }
-        Ok(row)
+        // The row is retained in memory either way (that is the point of the
+        // retained append), but a failed disk write is RETURNED instead of
+        // printed: the caller's frame is the only surface a client reads, and
+        // the disclosure was promised to be durable.
+        match write_error {
+            Some(error) => Err(anyhow::anyhow!(
+                "the compaction outcome row was retained in memory but not persisted: {error}"
+            )),
+            None => Ok(row),
+        }
     }
 
     /// Move the session back to `entry_id`, an entry on its current

@@ -16,7 +16,7 @@ fn print_mode_fork_copies_the_session_into_a_new_file() {
     let source = &files[0];
     let session_id = read_entries(source)[0]["id"].as_str().unwrap().to_string();
 
-    // Fork by the same prefix selector shape resume uses.
+    // Fork by a session-id prefix selector.
     let selector = session_id[..8].to_string();
     let script = serde_json::json!({ "responses": ["second answer"] });
     let (stdout, stderr, code) = run_in_home(
@@ -61,7 +61,7 @@ fn print_mode_fork_copies_the_session_into_a_new_file() {
 
 /// `--fork` is the cross-project path: a session saved under another
 /// project's cwd forks into the CURRENT one (the TS GLOBAL resolution
-/// arm), while `--resume` still refuses it with the fork hint.
+/// arm).
 #[test]
 fn print_mode_fork_imports_a_global_session_into_this_cwd() {
     let home = isolated_home();
@@ -79,25 +79,8 @@ fn print_mode_fork_imports_a_global_session_into_this_cwd() {
         .to_string();
     let selector = session_id[..8].to_string();
 
-    // The same session is GLOBAL for the other project: resume refuses.
-    let script = serde_json::json!({ "responses": ["no"] });
-    let (stdout, stderr, code) = run_in_home_cwd(
-        home.path(),
-        &project,
-        &["--resume", selector.as_str(), "-p", "refused"],
-        &script,
-    );
-    assert_eq!(code, 1);
-    assert_eq!(stdout, "");
-    assert!(
-        stderr.contains(&format!(
-            "session {selector} belongs to a different project"
-        )),
-        "stderr: {stderr}"
-    );
-    assert!(stderr.contains(&format!("Pass --fork {selector}")));
-
-    // ...and --fork imports it into this cwd.
+    // For the other project that session is GLOBAL: --fork imports it
+    // into this cwd.
     let script = serde_json::json!({ "responses": ["forked into the project"] });
     let (stdout, stderr, code) = run_in_home_cwd(
         home.path(),
@@ -160,20 +143,13 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     // The flag conflicts still refuse (TS validateForkFlags).
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &[
-            "--fork",
-            "empty-session",
-            "--resume",
-            "empty-session",
-            "-p",
-            "hi",
-        ],
+        &["--fork", "empty-session", "--continue", "-p", "hi"],
         &script,
     );
     assert_eq!(code, 1);
     assert_eq!(stdout, "");
     assert!(
-        stderr.contains("--fork cannot be combined with --resume"),
+        stderr.contains("--fork cannot be combined with --continue"),
         "stderr: {stderr}"
     );
     // No fork file materialized for the refused runs.

@@ -53,6 +53,54 @@ pub(crate) mod tests;
 #[cfg(all(test, unix))]
 pub(crate) static WRITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A test-only hold on the process writer, so a test can race a
+/// *provably* full reserve instead of betting on the writer's drain pace.
+///
+/// The queue's counter is released when the writer *takes* a job
+/// ([`drain_writer`]), not when the write settles, so saturating the
+/// queue and hoping the writer stays busy for the whole race is a
+/// gamble: the moment it takes one job, a slot frees and a racing
+/// producer reserves legitimately. The hold sits between the receipt
+/// and the slot release, which keeps the counter counting the job in the
+/// writer's hand — the queue stays exactly at capacity while the test
+/// drives its producers, and the drain afterwards is the real drain.
+#[cfg(all(test, unix))]
+pub(crate) mod writer_hold {
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+    static HELD: Mutex<bool> = Mutex::new(false);
+    static RELEASED: Condvar = Condvar::new();
+
+    fn lock() -> MutexGuard<'static, bool> {
+        HELD.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hold the writer before its next slot release; the returned guard
+    /// releases it, so a panicking test never leaves the writer held.
+    pub(crate) fn hold() -> Hold {
+        *lock() = true;
+        Hold(())
+    }
+
+    /// The guard of an engaged hold.
+    pub(crate) struct Hold(());
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            *lock() = false;
+            RELEASED.notify_all();
+        }
+    }
+
+    /// Block the writer while the hold is engaged (a no-op otherwise).
+    pub(crate) fn wait() {
+        let mut held = lock();
+        while *held {
+            held = RELEASED.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 /// The newest-body ring the capture keeps: one file per request, so
 /// long-context payloads never grow without bound in an always-on
 /// daemon's diagnostics dir.
@@ -278,6 +326,8 @@ impl RequestPayloadCapture {
 /// payload is dropped right after).
 fn drain_writer(queued: &Arc<AtomicUsize>, retained: &Arc<AtomicU64>, jobs: &Receiver<CaptureJob>) {
     while let Ok(job) = jobs.recv() {
+        #[cfg(all(test, unix))]
+        writer_hold::wait();
         queued.fetch_sub(1, Ordering::Relaxed);
         let result = write_capture(&job.root, &job.dir, job.keep, &job);
         retained.fetch_sub(job.estimate, Ordering::Relaxed);

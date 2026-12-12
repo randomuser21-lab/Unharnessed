@@ -57,7 +57,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -213,9 +216,7 @@ fn context_names_the_block_and_decompress_unfolds_it_exactly_once() {
         .iter()
         .find(|text| text.contains("<context-fold b1"))
         .unwrap_or_else(|| panic!("/context names the block: {results:?}"));
-    let header = format!(
-        "<context-fold b1 m{first_seq:05}\u{2013}m{first_answer_seq:05}>"
-    );
+    let header = format!("<context-fold b1 m{first_seq:05}\u{2013}m{first_answer_seq:05}>");
     assert!(context.contains(&header), "the block's header:\n{context}");
     assert!(
         context.contains("tokens saved"),
@@ -307,9 +308,14 @@ fn a_slash_command_with_no_argument_is_a_named_error() {
     let before = std::fs::read_to_string(&file).unwrap();
     let (_, stderr, code) = run_command(home.path(), "/decompress");
     assert_eq!(code, 1);
+    // One branch, not a disjunction: `stderr.contains("needs a block id") ||
+    // stderr.contains("needs a block id (`b3`)")` was equivalent to its left
+    // term (the right one CONTAINS it), so it could never change the outcome and
+    // the usage example the command ships — the part a user actually needs —
+    // was never asserted. Trimming the error to "needs a block id" went green.
     assert!(
-        stderr.contains("needs a block id") || stderr.contains("needs a block id (`b3`)"),
-        "the usage is said: {stderr}"
+        stderr.contains("needs a block id (`b3`) or an entry ref (`m00123`)"),
+        "the usage is said, example included: {stderr}"
     );
     let after = std::fs::read_to_string(&file).unwrap();
     let states = |body: &str| {

@@ -11,8 +11,8 @@ use uh_core::session_engine::session_commands::SessionCommandParams;
 use uh_core::session_engine::{PromptOptions, PromptOutcome, StreamingBehavior};
 
 use super::super::compaction_arms::CompactionCheckRun;
-use super::super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
 use super::super::context_events;
+use super::super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
 use super::super::session::{self, AcpSession, TurnBoundary};
 use super::super::types::AcpSessionUpdate;
 use super::super::ConnectionState;
@@ -442,12 +442,8 @@ pub(super) async fn run_prompt_turn(
         );
         // The settled-turn boundary runs the same nudge decision: a crossing
         // here is published (and its window opened) with this turn.
-        context_events::publish_context_notifications(
-            &mode.engine,
-            session.producer(),
-            turn_id,
-        )
-        .await;
+        context_events::publish_context_notifications(&mode.engine, session.producer(), turn_id)
+            .await;
         if session.cancel_requested() {
             break;
         }
@@ -484,6 +480,24 @@ pub(super) async fn run_prompt_turn(
         break;
     }
 
+    // THE TURN'S OWN EXIT DRAIN (errors C2). The seams above drain as they
+    // run, so a fold journaled in a turn that ends normally is published
+    // while the turn is live. A turn that ends EARLY — the abort arm above, a
+    // cancel that landed mid-turn, a failed admission after a tool ran —
+    // leaves the fold in the sink: every loop exit below skips the settled
+    // seam, and the ACP event handler drops its own drain the moment
+    // `cancel_requested` is set. The queued fold then surfaced in the NEXT
+    // turn's pre-admission drain, stamped with the new turn's `promptTurnId`
+    // (or never, if the session closed), while `_meta.unharnessed.context`
+    // had already announced the block: the two surfaces diverged, and the
+    // module's "each event reaches the client exactly once" held for every
+    // turn except the one that produced it.
+    //
+    // One drain after the loop, before the terminal frame, closes that: the
+    // queue is a take, so a settled turn (already drained at its seam)
+    // publishes nothing here, and an early exit publishes what it produced
+    // under the turn that produced it.
+    context_events::publish_context_notifications(&mode.engine, session.producer(), turn_id).await;
     settle_turn(
         &state,
         &session,
@@ -529,17 +543,22 @@ async fn run_session_command_segment(
     }
 
     // A compaction publishes its namespaced event whether it ran (result
-    // fields present) or skipped (the TS compaction_end with an undefined
-    // result): the skip is observable, not silent.
+    // fields present, `outcome: ran`) or skipped (`outcome: skipped` with the
+    // command's own reason): the skip is observable AND its reason reaches the
+    // client, not only the command's text row.
     let compaction_event = if command.name == "compact" {
         Some(match &execution.compaction {
             Some(compaction) => events::AcpEngineEvent::CompactionEnd {
                 tokens_before: Some(compaction.result.tokens_before),
                 summary: Some(compaction.result.summary.clone()),
+                outcome: events::CompactionEndOutcome::Ran,
+                error: None,
             },
             None => events::AcpEngineEvent::CompactionEnd {
                 tokens_before: None,
                 summary: None,
+                outcome: events::CompactionEndOutcome::Skipped,
+                error: execution.compaction_skipped.map(str::to_string),
             },
         })
     } else {

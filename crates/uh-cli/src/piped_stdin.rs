@@ -1,6 +1,5 @@
-//! Piped-stdin read for the initial prompt, ported from
-//! `utils/piped-stdin.ts`: read a piped (non-terminal) stdin without ever
-//! hanging a non-interactive boot.
+//! Piped-stdin read for the initial prompt: read a piped (non-terminal)
+//! stdin without ever hanging a non-interactive boot.
 //!
 //! Daemon workers, agent harnesses, and CI runners spawn this CLI with a
 //! stdin pipe they never write to and never close; an unbounded read would
@@ -11,7 +10,6 @@
 use std::io::IsTerminal as _;
 use std::io::Read as _;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// Env override for the no-input window of a non-interactive stdin read,
@@ -44,36 +42,28 @@ pub fn resolve_stdin_idle_timeout_ms(raw: Option<&str>) -> u64 {
     }
 }
 
-/// A deferred read of piped stdin: the background reader starts now, the
-/// idle window runs while the caller does other startup work, and
-/// [`DeferredStdinRead::finish`] collects the result (TS `readPipedStdin`
-/// split so the wait overlaps the engine build instead of blocking first
-/// output).
+/// A piped-stdin read started in the background: the reader thread starts
+/// now, the idle window runs while the caller does other startup work, and
+/// [`StdinRead::finish`] collects the result (TS `readPipedStdin` split so
+/// the wait overlaps the engine build instead of blocking first output).
 ///
-/// The reader thread holds the stdin lock for the process lifetime unless
-/// [`DeferredStdinRead::finish`] is called, which joins the thread and
-/// releases the lock. The thread parks on the stream after the idle window
-/// lapses; nothing else reads stdin in the modes that reach here.
+/// The reader thread holds the stdin lock for as long as it lives; the
+/// stream parks it after the idle window lapses, and [`StdinRead::finish`]
+/// abandons it there (nothing else reads stdin in the modes that reach here).
 #[derive(Debug)]
-pub struct DeferredStdinRead {
-    receiver: Mutex<Option<Receiver<Vec<u8>>>>,
-    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+pub struct StdinRead {
+    receiver: Receiver<Vec<u8>>,
+    join_handle: std::thread::JoinHandle<()>,
     idle_timeout_ms: u64,
-    /// Cached result of the first `finish()` call, for idempotency: the outer
-    /// `None` means "not computed yet", the inner `None` is the "no stdin
-    /// payload" answer a later call must replay. Both states are load-bearing,
-    /// so the nested `Option` is the model, not an accident.
-    #[allow(clippy::option_option)]
-    cached_result: Mutex<Option<Option<String>>>,
 }
 
 /// Start reading a piped stdin in the background without ever hanging the
 /// boot. A TTY stdin or `idle_timeout_ms == 0` reads nothing and yields
 /// `None`; otherwise the reader thread starts immediately and the idle
-/// window is awaited by [`DeferredStdinRead::finish`]. Only one reader is
-/// ever spawned per process; a second call returns `None`.
+/// window is awaited by [`StdinRead::finish`]. Only one reader is ever
+/// spawned per process; a second call returns `None`.
 #[must_use]
-pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
+pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<StdinRead> {
     // Guard against an already-live reader (process-lifetime singleton).
     static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if idle_timeout_ms == 0 || std::io::stdin().is_terminal() {
@@ -103,67 +93,41 @@ pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
             }
         }
     });
-    Some(DeferredStdinRead {
-        receiver: Mutex::new(Some(receiver)),
-        join_handle: Mutex::new(Some(join_handle)),
+    Some(StdinRead {
+        receiver,
+        join_handle,
         idle_timeout_ms,
-        cached_result: Mutex::new(None),
     })
 }
 
-impl DeferredStdinRead {
+impl StdinRead {
     /// Collect the piped content, giving up with the TS stderr notice when
     /// a non-TTY stdin stays silent past the idle window (an empty read is
     /// `None`). Node decodes the stream as UTF-8 while reading (lossy on
     /// invalid sequences) and returns `data.trim() || undefined`.
     ///
-    /// This method joins the reader thread and releases the stdin lock on
-    /// the first call. Subsequent calls return the cached result idempotently.
-    /// A poisoned lock (from a panic in a previous call) is recovered via
-    /// `into_inner` so the read can still complete. If a previous call
-    /// panicked after taking the receiver but before caching its result,
-    /// a later call returns `None` instead of panicking on the exhausted
-    /// slot.
+    /// The launch finishes its read exactly once, so this consumes the read.
+    ///
+    /// A reader that reached EOF has ended, and joining it is instant. One
+    /// still parked in `read()` (the idle window lapsed, or the byte cap
+    /// stopped the collector) is ABANDONED, never joined: joining it would
+    /// wait for an EOF that may never come - `model list < <(sleep 30)` hung
+    /// the whole CLI for the producer's lifetime - which is exactly the boot
+    /// hang this module exists to prevent. The abandoned thread keeps only
+    /// its own buffer and the stdin lock, which nothing reads after this
+    /// point.
     #[must_use]
-    pub fn finish(&mut self) -> Option<String> {
-        // Return cached result if available.
-        if let Some(cached) = self
-            .cached_result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            return cached.clone();
+    pub fn finish(self) -> Option<String> {
+        let Self {
+            receiver,
+            join_handle,
+            idle_timeout_ms,
+        } = self;
+        let (data, end) = collect_from(&receiver, idle_timeout_ms);
+        if end == ReadEnd::Eof {
+            let _ = join_handle.join();
         }
-
-        let idle_timeout_ms = self.idle_timeout_ms;
-        let receiver = self
-            .receiver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(receiver) = receiver else {
-            // A previous `finish()` took the receiver but panicked before
-            // caching its result, leaving the slot exhausted. There is
-            // nothing left to collect from: cache `None` and fail soft
-            // instead of panicking here on every later call.
-            *self
-                .cached_result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(None);
-            return None;
-        };
-        let (data, idle_expired) = collect_from(&receiver, idle_timeout_ms);
-        // Join the reader thread to release the stdin lock.
-        if let Some(handle) = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = handle.join();
-        }
-        if idle_expired {
+        if end == ReadEnd::Idle {
             crate::stderr_line(&format!(
                 "stdin did not close within {idle_timeout_ms}ms; continuing without waiting for more piped input"
             ));
@@ -175,33 +139,31 @@ impl DeferredStdinRead {
             event = "cli_stdin",
             read = true,
             len = trimmed.len(),
-            idle_expired,
+            idle_expired = end == ReadEnd::Idle,
         );
-        let result = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        // Cache the result for idempotent subsequent calls.
-        *self
-            .cached_result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
-        result
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }
 
-/// Read all content from a piped stdin without ever hanging the boot
-/// (TS `readPipedStdin`): start the background reader, then collect it.
-/// The one-shot form of [`spawn_piped_stdin`] + [`DeferredStdinRead::finish`].
-#[cfg(test)]
-#[must_use]
-pub fn read_piped_stdin(idle_timeout_ms: u64) -> Option<String> {
-    spawn_piped_stdin(idle_timeout_ms).and_then(|mut read| read.finish())
+/// How the collector stopped reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadEnd {
+    /// The producer closed the pipe: the reader thread has finished.
+    Eof,
+    /// The idle window lapsed with the pipe still open: the reader thread is
+    /// still blocked in its read.
+    Idle,
+    /// The byte cap was reached with the pipe still open: the reader thread is
+    /// blocked in its next read (or in a send nobody drains).
+    Capped,
 }
 
 /// Drain chunks until EOF, the idle window lapses, or the byte cap is
-/// reached: the collected bytes and whether the window (not EOF/cap) ended
-/// the read. A live producer resets the window on every chunk (TS
-/// `scheduleIdleTimeout` re-arms on each `data` event); only silence
-/// expires it. The cap bounds memory for a producer that never closes.
-fn collect_from(receiver: &Receiver<Vec<u8>>, idle_timeout_ms: u64) -> (Vec<u8>, bool) {
+/// reached: the collected bytes and how the read ended. A live producer
+/// resets the window on every chunk (TS `scheduleIdleTimeout` re-arms on each
+/// `data` event); only silence expires it. The cap bounds memory for a
+/// producer that never closes.
+fn collect_from(receiver: &Receiver<Vec<u8>>, idle_timeout_ms: u64) -> (Vec<u8>, ReadEnd) {
     let idle_window = Duration::from_millis(idle_timeout_ms);
     let mut data = Vec::new();
     loop {
@@ -210,17 +172,17 @@ fn collect_from(receiver: &Receiver<Vec<u8>>, idle_timeout_ms: u64) -> (Vec<u8>,
                 let room = MAX_STDIN_BYTES.saturating_sub(data.len());
                 if room == 0 {
                     // Cap reached: stop reading a producer that never ends.
-                    return (data, false);
+                    return (data, ReadEnd::Capped);
                 }
                 let take = room.min(chunk.len());
                 data.extend_from_slice(&chunk[..take]);
                 if take < chunk.len() {
                     // The chunk straddles the cap; keep the prefix and stop.
-                    return (data, false);
+                    return (data, ReadEnd::Capped);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => return (data, true),
-            Err(RecvTimeoutError::Disconnected) => return (data, false),
+            Err(RecvTimeoutError::Timeout) => return (data, ReadEnd::Idle),
+            Err(RecvTimeoutError::Disconnected) => return (data, ReadEnd::Eof),
         }
     }
 }
@@ -247,9 +209,9 @@ mod tests {
             sender.send(chunk).expect("send");
         }
         drop(sender);
-        let (data, idle_expired) = collect_from(&receiver, 5000);
+        let (data, end) = collect_from(&receiver, 5000);
         assert_eq!(data, b"one two");
-        assert!(!idle_expired);
+        assert_eq!(end, ReadEnd::Eof);
     }
 
     #[test]
@@ -257,41 +219,25 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         sender.send(b"first".to_vec()).expect("send");
         // The producer stays open but silent: the window expires.
-        let (data, idle_expired) = collect_from(&receiver, 30);
+        let (data, end) = collect_from(&receiver, 30);
         assert_eq!(data, b"first");
-        assert!(idle_expired);
+        assert_eq!(end, ReadEnd::Idle);
     }
 
     #[test]
-    fn deferred_read_matches_the_one_shot_form() {
-        // The seam: spawn + finish must equal the one-shot read. With a
-        // zero idle window both read nothing (no thread is spawned), so
-        // the two forms agree without racing a real pipe.
-        assert_eq!(read_piped_stdin(0), None);
-        assert_eq!(spawn_piped_stdin(0).map(|mut read| read.finish()), None);
-        // A closed, empty channel surfaces as `None` through the deferred
-        // form, exactly as an empty pipe does.
+    fn an_empty_pipe_reads_nothing() {
+        // A zero idle window reads nothing at all (no thread is spawned).
+        assert!(spawn_piped_stdin(0).is_none());
+        // A closed, empty channel surfaces as `None`, exactly as an empty
+        // pipe does.
         let (sender, receiver) = std::sync::mpsc::channel();
         drop(sender);
-        let mut deferred = DeferredStdinRead {
-            receiver: Mutex::new(Some(receiver)),
-            join_handle: Mutex::new(None),
+        let read = StdinRead {
+            receiver,
+            join_handle: std::thread::spawn(|| {}),
             idle_timeout_ms: 5000,
-            cached_result: Mutex::new(None),
         };
-        assert_eq!(deferred.finish(), None);
-        // Idempotent second call.
-        assert_eq!(deferred.finish(), None);
-        // A receiver already taken by an interrupted first call (exhausted
-        // slot, no cached result) must fail soft, not panic.
-        let mut exhausted = DeferredStdinRead {
-            receiver: Mutex::new(None),
-            join_handle: Mutex::new(None),
-            idle_timeout_ms: 5000,
-            cached_result: Mutex::new(None),
-        };
-        assert_eq!(exhausted.finish(), None);
-        assert_eq!(exhausted.finish(), None);
+        assert_eq!(read.finish(), None);
     }
 
     #[test]
@@ -306,8 +252,8 @@ mod tests {
             }
         });
         // Chunks every 20ms keep the 60ms window alive across the run.
-        let (data, idle_expired) = collect_from(&receiver, 60);
-        assert!(!idle_expired);
+        let (data, end) = collect_from(&receiver, 60);
+        assert_eq!(end, ReadEnd::Eof);
         assert_eq!(data, b"0123");
         producer.join().expect("producer finished");
     }

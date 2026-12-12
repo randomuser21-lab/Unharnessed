@@ -1,8 +1,8 @@
 //! The print runtime's wall-clock run telemetry: one `run_start`, then one
 //! `run_end` (or `run_error`) carrying the duration and the exit code.
-//! Shared by every run wrapper that emits that shape (the turn boundary's
-//! two arms, the runtime's mode dispatch, the continuation-hook
-//! installation).
+//! Every run wrapper that emits that shape goes through it (the turn
+//! boundary's two arms, the mode dispatch, the model list and the
+//! session-command execution).
 
 /// The exit code a successful run reports in its `run_end` event.
 pub(crate) trait RunExit {
@@ -49,6 +49,26 @@ where
         ),
     }
     outcome
+}
+
+/// [`timed_run`] for a run that cannot fail: the same start, then a
+/// `run_end` carrying the duration and the outcome's exit code.
+pub(crate) async fn timed_ok<T, Fut>(mode: &str, fut: Fut) -> T
+where
+    Fut: std::future::Future<Output = T>,
+    T: RunExit,
+{
+    let started = std::time::Instant::now();
+    tracing::info!(target: "harness.cli", event = "run_start", mode);
+    let value = fut.await;
+    tracing::info!(
+        target: "harness.cli",
+        event = "run_end",
+        mode,
+        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        exit_code = value.exit_code(),
+    );
+    value
 }
 
 /// The synchronous [`timed_run`]: the same telemetry around a body that

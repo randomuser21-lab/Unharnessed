@@ -48,16 +48,33 @@ fn headless_image_router_settle_preserves_a_mid_run_model_switch() {
     let home = tempfile::TempDir::new().unwrap();
     let agent_dir = home.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
+    // An armed route carries credentials: the arm refuses one it cannot
+    // authenticate, so the fixture declares both models on a signed provider.
+    std::fs::write(
+        agent_dir.join("models.toml"),
+        r#"
+[providers.openai]
+base_url = "https://x/v1"
+api = "openai-completions"
+api_key = "test-key"
+models = [{ id = "session-model" }, { id = "image-model" }]
+"#,
+    )
+    .unwrap();
     let session_model = fixture_model("session-model");
     let provider_target =
         std::sync::Arc::new(std::sync::RwLock::new(Some(target(session_model.clone()))));
     let armed_target: std::sync::Arc<
-        std::sync::Mutex<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        parking_lot::Mutex<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
+    > = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let settings = std::sync::Arc::new(uh_core::settings::SettingsManager::create(
+        home.path(),
+        &agent_dir,
+    ));
     let router = crate::print_image_route::headless_image_model_router(
         &provider_target,
         std::sync::Arc::clone(&armed_target),
-        home.path().to_path_buf(),
+        settings,
         agent_dir,
         session_model,
     );

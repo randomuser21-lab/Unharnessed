@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end check of the agent-driven compaction FORCING on the real binary:
-the passive nudge (45/75/95 % bands on the raw window), the forced turn, and
+the passive nudge (45/75 % bands on the raw window), the forced turn, and
 `/compact` in dynamic mode. A local fake Anthropic Messages API serves the
 model (no network).
 
@@ -11,13 +11,15 @@ Ways it can fail, each checked below:
  2. the nudge lands in the JSONL (it must stay ephemeral);
  3. the nudge takes a `mNNNNN` ref (it has no row, so it must stay untagged);
  4. the forced turn is issued at every boundary instead of once per crossing;
- 5. a second forced turn is issued while the previous was not honored;
+ 5. a second forced turn is issued inside ONE band (one per band per
+    crossing), or a band refuses to escalate because a LOWER band's turn went
+    unanswered (the ascent is its own crossing);
  6. the forced request row is not persisted, or is not visible;
  7. the forced request reveals the consumed percentage;
  8. agent-driven mode keeps the base 45 %/75 % automatic arms;
  9. F1: agent-driven mode gates the base arm on the EFFECTIVE threshold at
-    ANY band (the 45/75 % bands stay nudge only; the critical band is not the
-    door), so the measured 262 144/32 768 case at 83.2 % compacts ONCE with a
+    ANY band (the 45/75 % bands stay nudge only; no band is the door), so the
+    measured 262 144/32 768 case at 83.2 % compacts ONCE with a
     small request count instead of re-issuing the turn 33 times;
 10. the nudge hands the model BOTH the estimate and the window, from which it
     computes the exact ratio it is never supposed to know;
@@ -29,12 +31,17 @@ Ways it can fail, each checked below:
 15. the nudge only fires at a HOST boundary, so a long autonomous run (one
     prompt, many tool turns) never sees one, while the ephemeral seam would
     deliver it to the very next request of that run.
+16. a band sits at or above the engine's own compaction point, so its text can
+    only go out in the boundary the generic compaction fires in, or never (the
+    removed 95 % "context limit reached" band: on the real windows the
+    effective threshold is 75.81 % / 81.54 % / 95.00 % of them).
 
 Writes <out-dir>/<case>.out (the command, its exit code and stdout),
 <case>.err and <case>-requests.json for every run (UNHARNESSED_BIN picks the
 binary, default target/debug/unharnessed). Exits non-zero when a check fails.
 """
 import json
+import re
 import os
 import subprocess
 import sys
@@ -578,6 +585,113 @@ check("in-run: a later turn of the SAME run serves the nudge (no host boundary)"
       any(carries_nudge(request) for request in requests[1:]),
       f"{len(requests)} requests, nudge in none of 1..{len(requests) - 1}")
 check("in-run: no nudge row was persisted", not custom_entries(work, NUDGE_TYPE))
+
+# ---------------------------------------------------------------------------
+# 17. C7 — there is no band above the engine's own compaction point. Window
+#     262 144 / max output 32 000 / reserve 16 384 -> the engine compacts at
+#     213 760 (81.54 %). The removed band started at 249 036 (95 %), so a
+#     context reported at 250 000 (95.4 %) crosses it — in the very boundary
+#     the generic compaction fires in. Pre-fix, the "context limit reached"
+#     voice was then served on the NEXT request, describing a context the
+#     summary had just replaced (ranges the compaction removed). That is the
+#     damage: the only message the doctrine calls imperative could arrive late,
+#     about a context that no longer exists. Post-fix the scale stops at the
+#     eager band, and a nudge armed for a context the compaction replaced is
+#     dropped with it.
+# ---------------------------------------------------------------------------
+C7_WINDOW = 262_144
+C7_MAX_TOKENS = 32_000
+C7_RESERVE = 16_384
+C7_THRESHOLD = C7_WINDOW - C7_MAX_TOKENS - C7_RESERVE      # 213 760 (81.54 %)
+C7_ABOVE = 250_000                                          # 95.4 % of the window
+C7_REMOVED_BAND = int(C7_WINDOW * 0.95)                     # 249 036 (95 %)
+assert C7_ABOVE > C7_THRESHOLD and C7_ABOVE > C7_REMOVED_BAND
+C7_PROMPTS = [f1_blob(f"C7 PROMPT {n}", 24_000) for n in range(1, 4)]
+work = setup("no-emergency-band", {"agentDriven": True, "forceTurn": True,
+                                   "keepRecentTokens": 10, "reserveTokens": C7_RESERVE},
+             window=C7_WINDOW, max_tokens=C7_MAX_TOKENS)
+code, output, requests = run(work, "no-emergency-band", C7_PROMPTS, resume=False,
+                             tool_turns=0, usage=[C7_ABOVE, C7_ABOVE] + [40_000] * 8)
+check("no-emergency-band: the run exits 0", code == 0, output[-400:])
+check("no-emergency-band: the engine compacts generically above its threshold",
+      len(compactions(work)) >= 1, len(compactions(work)))
+emergency = [request for request in requests
+             if "Context limit reached" in json.dumps(request)
+             or "not an overflow warning. A separate, stronger alert" in json.dumps(request)]
+check("no-emergency-band: no request carries a limit-reached voice",
+      not emergency, json.dumps(emergency)[:400])
+# The invariant behind the failure above, for every nudge of the run: a range
+# line may only name refs THIS request serves. A nudge armed for a context the
+# compaction replaced names refs that are no longer in the request at all.
+def nudge_range_refs(text):
+    return {ref for pair in re.findall(r"^  (m\d{5})–(m\d{5})  ", text, re.M)
+            for ref in pair}
+
+def served_refs(request):
+    return set(re.findall(r">(m\d{5})</acp>", json.dumps(request)))
+
+def nudge_text(request):
+    body = last_message(request)["content"]
+    return body if isinstance(body, str) else body[0]["text"]
+
+stale = []
+for request in requests:
+    if not carries_nudge(request):
+        continue
+    named = nudge_range_refs(nudge_text(request))
+    if not named <= served_refs(request):
+        stale.append(sorted(named - served_refs(request)))
+check("no-emergency-band: no nudge names a ref its own request does not serve",
+      not stale, stale)
+
+# ---------------------------------------------------------------------------
+# 16. C2 — a refused forced turn in a LOWER band must not veto the escalation
+#     in a HIGHER one. Sequence (window 100 000 / max_tokens 8 192, so the
+#     effective threshold is 87 712 and nothing compacts below it):
+#       turn 1  est ~50 % -> early-growth crossing: nudge only;
+#       turn 2  est ~52 % -> same band: forced turn #1, the model answers
+#               without folding, so it stays UNHONORED;
+#       turn 3  est ~78 % -> eager crossing: nudge only (the ascent does not
+#               clear `forced`);
+#       turn 4  est ~79 % -> same eager band: the higher band's own escalation.
+#     The `Some(forced) => !forced.honored` arm vetoed that turn, so the one
+#     model that had already ignored a nudge never got the firmer ask. The
+#     veto is "at most one forced turn per band per crossing", not "no band
+#     may escalate while a lower one went unanswered".
+# ---------------------------------------------------------------------------
+EARLY = 50_000
+EARLY_AGAIN = 52_000
+EAGER_LOW = 78_000
+EAGER_HIGH = 79_000
+work = setup("cross-band-escalation", {"agentDriven": True, "forceTurn": True,
+                                       "keepRecentTokens": 10, "reserveTokens": 100})
+code, output, first = run(work, "cross-band-turn1", "E2E_TURN_ONE_forcing",
+                          resume=False, usage=[EARLY])
+check("cross-band: the first turn exits 0", code == 0, output[-400:])
+check("cross-band: the early-growth crossing only nudges",
+      len(first) == 1 and not custom_entries(work, REQUEST_TYPE),
+      f"{len(first)} requests, {len(custom_entries(work, REQUEST_TYPE))} forced rows")
+code, output, second = run(work, "cross-band-turn2", "E2E_TURN_TWO_forcing",
+                           usage=[EARLY_AGAIN])
+check("cross-band: the same band escalates once (the model never folds)",
+      len(custom_entries(work, REQUEST_TYPE)) == 1,
+      f"{len(second)} requests, {len(custom_entries(work, REQUEST_TYPE))} forced rows")
+code, output, _ = run(work, "cross-band-turn3", "E2E_TURN_THREE_forcing",
+                      usage=[EAGER_LOW])
+check("cross-band: climbing into the eager band is a crossing, not an escalation",
+      len(custom_entries(work, REQUEST_TYPE)) == 1,
+      f"{len(custom_entries(work, REQUEST_TYPE))} forced rows before the higher band's own boundary")
+code, output, fourth = run(work, "cross-band-turn4", "E2E_TURN_FOUR_forcing",
+                           usage=[EAGER_HIGH])
+check("cross-band: the run exits 0", code == 0, output[-400:])
+check("cross-band: the higher band escalates despite the unhonored lower one",
+      len(fourth) == 2 and carries_request(fourth[1]),
+      f"{len(fourth)} requests, forced rows {len(custom_entries(work, REQUEST_TYPE))}")
+check("cross-band: exactly two forced turns were journaled",
+      len(custom_entries(work, REQUEST_TYPE)) == 2,
+      len(custom_entries(work, REQUEST_TYPE)))
+check("cross-band: nothing compacted below the effective threshold (87 712)",
+      not compactions(work), len(compactions(work)))
 
 SERVER.shutdown()
 print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")

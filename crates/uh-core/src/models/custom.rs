@@ -83,7 +83,11 @@ pub struct ModelsConfig {
 fn is_sensitive_header_name(name: &str) -> bool {
     [
         "authorization",
+        "api-key",
         "x-api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+        "x-amz-security-token",
         "cookie",
         "proxy-authorization",
     ]
@@ -198,7 +202,20 @@ pub struct CustomModelsResult {
 /// Returns a human-readable error string when the document is not valid
 /// TOML or does not match the [`ModelsConfig`] schema.
 pub fn parse_models_config(content: &str) -> Result<ModelsConfig, String> {
-    toml::from_str(content).map_err(|error| format!("Invalid models.toml: {error}"))
+    toml::from_str(content).map_err(|error| {
+        // `Display` embeds the offending source line. For an unquoted
+        // `api_key = sk-...` that line IS the credential, and this message goes
+        // to stderr (and to a log) on `model list`. Report the message and the
+        // line number, never the text.
+        let line = error.span().map(|span| {
+            let end = span.start.min(content.len());
+            content[..end].bytes().filter(|byte| *byte == b'\n').count() + 1
+        });
+        match line {
+            Some(line) => format!("Invalid models.toml: {} (line {line})", error.message()),
+            None => format!("Invalid models.toml: {}", error.message()),
+        }
+    })
 }
 
 /// The effective `models.toml` path for a caller-supplied models path.
@@ -681,6 +698,23 @@ mod tests {
         assert_eq!(
             map.get(&uh_types::ai::ModelThinkingLevel::Xhigh),
             Some(&Some("xhigh".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_broken_document_does_not_echo_the_line_it_broke_on() {
+        // A hand-written models.toml with an unquoted key is the common typo,
+        // and the parser's own Display prints the offending line. Sent to
+        // stderr by `model list`, that line is the credential.
+        let content = "[providers.local]\nbase_url = \"http://x/v1\"\napi_key = sk-LIVE-SECRET\n";
+        let error = super::parse_models_config(content).expect_err("invalid TOML");
+        assert!(
+            !error.contains("sk-LIVE-SECRET"),
+            "the message must not carry the source line: {error}"
+        );
+        assert!(
+            error.contains("line 3"),
+            "the message must locate the problem: {error}"
         );
     }
 }

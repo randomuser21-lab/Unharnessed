@@ -280,11 +280,22 @@ pub fn create_output_limit_message() -> uh_types::session::CustomMessage {
 /// `message_end` persistence — never written by the escalation seam itself.
 #[must_use]
 pub fn create_context_compaction_request_message() -> uh_types::session::CustomMessage {
+    create_context_compaction_request_message_with(
+        crate::session_engine::compact_session::nudge::FORCED_TURN_REQUEST,
+    )
+}
+
+/// The same row carrying `body`: the forced turn's text as the engine rendered
+/// it (`nudge::render_fold_request` — the writing rules, the ranges and the
+/// active-block map the passive nudge carries too). The row itself is the only
+/// thing journaled, so the rules must ride in it or the fold is written blind.
+#[must_use]
+pub fn create_context_compaction_request_message_with(
+    body: &str,
+) -> uh_types::session::CustomMessage {
     uh_types::session::CustomMessage {
         custom_type: CONTEXT_COMPACTION_REQUEST_CUSTOM_TYPE.to_string(),
-        content: UserContent::Text(
-            crate::session_engine::compact_session::nudge::FORCED_TURN_REQUEST.to_string(),
-        ),
+        content: UserContent::Text(body.to_string()),
         display: true,
         details: None,
         timestamp: now_millis(),
@@ -538,18 +549,12 @@ fn loop_tool_result_weight(result: &uh_agent::types::ToolResultMessage) -> ToolR
 /// Whether a session tool result is over [`LARGE_TOOL_RESULT_TOKENS`] in the
 /// text the pointer would actually replace.
 fn is_large_tool_result(result: &uh_types::ai::ToolResultMessage) -> bool {
-    session_tool_result_weight(result)
-        .text_chars
-        .div_ceil(4)
-        > LARGE_TOOL_RESULT_TOKENS
+    session_tool_result_weight(result).text_chars.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
 }
 
 /// The same test for a loop-wire tool result.
 fn is_large_loop_tool_result(result: &uh_agent::types::ToolResultMessage) -> bool {
-    loop_tool_result_weight(result)
-        .text_chars
-        .div_ceil(4)
-        > LARGE_TOOL_RESULT_TOKENS
+    loop_tool_result_weight(result).text_chars.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
 }
 
 /// Replace the text blocks of a session tool result with `placeholder`, keeping
@@ -666,7 +671,21 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 // passes block content through (the request's cacheable
                 // shape is the array either way).
                 let content = match custom.content.clone() {
-                    UserContent::Text(text) => UserContent::Blocks(vec![text_block(text)]),
+                    UserContent::Text(text) => UserContent::Blocks(vec![text_block(
+                        // A fold line is model-authored text served in the user
+                        // role. It is bracketed where it is BUILT
+                        // (`context::fold_line`); this is the last line of
+                        // defence, for a row a hand edit or an older build wrote
+                        // unwrapped, so the model never reads a summary with the
+                        // user's authority. The inner `<context-fold` sequences
+                        // are escaped here too, so a row that OPENS one of its
+                        // own cannot escape the bracket we add around it.
+                        if custom.custom_type == crate::context::CONTEXT_FOLD {
+                            crate::context::bracket_fold_body(&text)
+                        } else {
+                            text
+                        },
+                    )]),
                     blocks @ UserContent::Blocks(_) => blocks,
                 };
                 AgentMessage::User(UserMessage {
@@ -757,15 +776,12 @@ pub fn loop_convert_to_llm_ai(
 /// or a result is big enough to become a pointer (the pointer names its ref).
 /// Lets the non-ACP path skip the session read entirely.
 #[must_use]
-pub fn boundary_needs_rows(
-    messages: &[uh_agent::types::AgentMessage],
-    tag_acp: bool,
-) -> bool {
+pub fn boundary_needs_rows(messages: &[uh_agent::types::AgentMessage], tag_acp: bool) -> bool {
     tag_acp
         || messages.iter().any(|message| match message {
-            uh_agent::types::AgentMessage::Standard(
-                uh_agent::types::Message::ToolResult(result),
-            ) => is_large_loop_tool_result(result),
+            uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::ToolResult(
+                result,
+            )) => is_large_loop_tool_result(result),
             _ => false,
         })
 }
@@ -813,8 +829,7 @@ pub fn loop_convert_to_llm_ai_with_context(
                         if is_large_loop_tool_result(&result) =>
                     {
                         let weight = loop_tool_result_weight(&result);
-                        let texts: Vec<&str> =
-                            weight.texts.iter().map(String::as_str).collect();
+                        let texts: Vec<&str> = weight.texts.iter().map(String::as_str).collect();
                         let path = named_output_path(result.details.as_ref(), &texts);
                         let placeholder = large_tool_result_placeholder(
                             &result.tool_name,
@@ -913,12 +928,10 @@ fn wire_message_tokens(message: &uh_types::ai::Message) -> u64 {
                     uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
                         chars(&thinking.thinking)
                     }
-                    uh_types::ai::AssistantContentBlock::ToolCall(call) => {
-                        chars(&call.name).saturating_add(
-                            serde_json::to_string(&call.arguments)
-                                .map_or(0, |json| chars(&json)),
-                        )
-                    }
+                    uh_types::ai::AssistantContentBlock::ToolCall(call) => chars(&call.name)
+                        .saturating_add(
+                            serde_json::to_string(&call.arguments).map_or(0, |json| chars(&json)),
+                        ),
                     uh_types::ai::AssistantContentBlock::Raw(_) => 0,
                 });
             }
@@ -963,8 +976,7 @@ impl Canonical {
     }
 
     fn bytes(&mut self, data: &[u8]) {
-        self.0
-            .extend_from_slice(&(data.len() as u64).to_le_bytes());
+        self.0.extend_from_slice(&(data.len() as u64).to_le_bytes());
         self.0.extend_from_slice(data);
     }
 
@@ -1025,7 +1037,10 @@ fn mismatch_is_ambiguous(row_key: &MessageKey, key: &MessageKey) -> bool {
 }
 
 impl<'a> ServedRows<'a> {
-    fn new(context: &'a crate::session::SessionContext, messages: &[uh_agent::types::AgentMessage]) -> Self {
+    fn new(
+        context: &'a crate::session::SessionContext,
+        messages: &[uh_agent::types::AgentMessage],
+    ) -> Self {
         let mut by_key: HashMap<MessageKey, VecDeque<usize>> = HashMap::new();
         let mut taggable_rows = 0usize;
         for (position, row) in context.rows.iter().enumerate() {
@@ -1049,7 +1064,11 @@ impl<'a> ServedRows<'a> {
         let skip = by_key
             .iter()
             .filter_map(|(key, queue)| {
-                let extra = loop_counts.get(key).copied().unwrap_or(0).saturating_sub(queue.len());
+                let extra = loop_counts
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(queue.len());
                 (extra > 0).then(|| (key.clone(), extra))
             })
             .collect();
@@ -1281,10 +1300,7 @@ fn loop_user_content(content: &mut Canonical, value: &uh_agent::types::UserConte
     }
 }
 
-fn loop_assistant_content(
-    content: &mut Canonical,
-    blocks: &[uh_agent::types::AssistantContent],
-) {
+fn loop_assistant_content(content: &mut Canonical, blocks: &[uh_agent::types::AssistantContent]) {
     for block in blocks {
         match block {
             uh_agent::types::AssistantContent::Text(text) => content.text("text", &text.text),
@@ -1836,11 +1852,15 @@ state
         }
     }
 
-    fn context(messages: Vec<AgentMessage>, rows: Vec<crate::session::ContextRow>) -> crate::session::SessionContext {
+    fn context(
+        messages: Vec<AgentMessage>,
+        rows: Vec<crate::session::ContextRow>,
+    ) -> crate::session::SessionContext {
         crate::session::SessionContext {
             messages,
             rows,
             folded: Vec::new(),
+            branch: std::collections::HashSet::new(),
             thinking_level: "off".to_string(),
             service_tier: None,
             model: None,
@@ -1902,9 +1922,9 @@ state
             "head".repeat(5_000),
             "\n\n[... 9000 chars omitted (total 20000 bytes) ...]\n\n"
         );
-        let rendered = rendered_text(&convert_to_llm(std::slice::from_ref(&tool_result(
-            "ipython", &cut, None,
-        )))[0]);
+        let rendered = rendered_text(
+            &convert_to_llm(std::slice::from_ref(&tool_result("ipython", &cut, None)))[0],
+        );
         assert!(
             rendered.contains("the middle was dropped at capture"),
             "{rendered}"
@@ -1914,11 +1934,13 @@ state
             "the pointer must not deny the truncation: {rendered}"
         );
         // A result that fit the cap keeps the plain promise.
-        let whole = rendered_text(&convert_to_llm(std::slice::from_ref(&tool_result(
-            "ipython",
-            &"k".repeat(20_000),
-            None,
-        )))[0]);
+        let whole = rendered_text(
+            &convert_to_llm(std::slice::from_ref(&tool_result(
+                "ipython",
+                &"k".repeat(20_000),
+                None,
+            )))[0],
+        );
         assert!(whole.contains("the session entry keeps it"), "{whole}");
     }
 
@@ -2032,7 +2054,10 @@ state
         );
         let text = wire_text(&converted[0]);
         assert!(!text.contains("m00042"), "a wrong ref was named: {text}");
-        assert!(!text.contains("<acp"), "an unverified row was tagged: {text}");
+        assert!(
+            !text.contains("<acp"),
+            "an unverified row was tagged: {text}"
+        );
     }
 
     // -- Subsequence pairing (v0-refalign) ---------------------------------
@@ -2134,9 +2159,7 @@ state
         let session_messages: Vec<AgentMessage> = messages
             .iter()
             .filter_map(|message| match message {
-                uh_agent::types::AgentMessage::Custom(custom) => {
-                    custom_message_to_session(custom)
-                }
+                uh_agent::types::AgentMessage::Custom(custom) => custom_message_to_session(custom),
                 uh_agent::types::AgentMessage::Standard(standard) => {
                     serde_json::from_value(serde_json::to_value(standard).ok()?).ok()
                 }
@@ -2156,7 +2179,10 @@ state
     fn header_messages_do_not_shift_the_refs() {
         let context = context(
             vec![session_user("one"), session_assistant("two")],
-            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+            vec![
+                served_row(Some("m00001"), "r1", 0),
+                served_row(Some("m00002"), "r2", 1),
+            ],
         );
         // M1: four headers ahead of the first real message.
         let mut loop_messages = vec![loop_custom("agent_nudge", "notice"); 4];
@@ -2165,7 +2191,11 @@ state
         let converted = loop_convert_to_llm_ai_with_context(loop_messages, Some(&context), true);
         // The four headers still render as four user turns, all untagged.
         assert_eq!(converted.len(), 6);
-        assert!(!wire_text(&converted[3]).contains("m0000"), "{}", wire_text(&converted[3]));
+        assert!(
+            !wire_text(&converted[3]).contains("m0000"),
+            "{}",
+            wire_text(&converted[3])
+        );
         assert!(wire_text(&converted[4]).contains(">m00001</acp>"));
         assert!(wire_text(&converted[5]).contains(">m00002</acp>"));
 
@@ -2213,7 +2243,10 @@ state
     fn identical_messages_take_distinct_refs_in_order() {
         let context = context(
             vec![session_user("same"), session_user("same")],
-            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+            vec![
+                served_row(Some("m00001"), "r1", 0),
+                served_row(Some("m00002"), "r2", 1),
+            ],
         );
         let converted = loop_convert_to_llm_ai_with_context(
             vec![loop_user("same"), loop_user("same")],
@@ -2233,7 +2266,10 @@ state
                 session_tool_result("call-A", "first body"),
                 session_tool_result("call-B", "second body"),
             ],
-            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+            vec![
+                served_row(Some("m00001"), "r1", 0),
+                served_row(Some("m00002"), "r2", 1),
+            ],
         );
         let converted = loop_convert_to_llm_ai_with_context(
             vec![
@@ -2243,8 +2279,16 @@ state
             Some(&context),
             true,
         );
-        assert!(!wire_text(&converted[0]).contains("m00001"), "{}", wire_text(&converted[0]));
-        assert!(wire_text(&converted[1]).contains(">m00002</acp>"), "{}", wire_text(&converted[1]));
+        assert!(
+            !wire_text(&converted[0]).contains("m00001"),
+            "{}",
+            wire_text(&converted[0])
+        );
+        assert!(
+            wire_text(&converted[1]).contains(">m00002</acp>"),
+            "{}",
+            wire_text(&converted[1])
+        );
     }
 
     /// M6: a served row with no loop message is skipped, not matched by the
@@ -2253,11 +2297,18 @@ state
     fn a_row_without_a_loop_message_is_skipped() {
         let context = context(
             vec![session_user("hidden"), session_user("shown")],
-            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+            vec![
+                served_row(Some("m00001"), "r1", 0),
+                served_row(Some("m00002"), "r2", 1),
+            ],
         );
         let converted =
             loop_convert_to_llm_ai_with_context(vec![loop_user("shown")], Some(&context), true);
-        assert!(wire_text(&converted[0]).contains(">m00002</acp>"), "{}", wire_text(&converted[0]));
+        assert!(
+            wire_text(&converted[0]).contains(">m00002</acp>"),
+            "{}",
+            wire_text(&converted[0])
+        );
     }
 
     /// M7/M8: the reported corruption. After an in-run fold the loop still
@@ -2301,9 +2352,17 @@ state
             serde_json::to_string(&second).unwrap()
         );
         assert_eq!(first.len(), 4);
-        assert!(!wire_text(&first[0]).contains("m0000"), "{}", wire_text(&first[0]));
+        assert!(
+            !wire_text(&first[0]).contains("m0000"),
+            "{}",
+            wire_text(&first[0])
+        );
         for message in &first[1..] {
-            assert!(wire_text(message).contains("<acp"), "{}", wire_text(message));
+            assert!(
+                wire_text(message).contains("<acp"),
+                "{}",
+                wire_text(message)
+            );
         }
     }
 
@@ -2322,8 +2381,14 @@ state
         );
         let tool_a = session_message_key(&session_tool_result("call-A", "body"));
         let tool_b = session_message_key(&session_tool_result("call-B", "body"));
-        assert!(!mismatch_is_ambiguous(&tool_a, &tool_b), "another call is benign");
-        assert!(!mismatch_is_ambiguous(&row_key, &tool_a), "another role is benign");
+        assert!(
+            !mismatch_is_ambiguous(&tool_a, &tool_b),
+            "another call is benign"
+        );
+        assert!(
+            !mismatch_is_ambiguous(&row_key, &tool_a),
+            "another role is benign"
+        );
     }
 
     /// R3 (E6): after an in-run fold the loop still carries a stale copy of a
@@ -2333,12 +2398,18 @@ state
     fn a_stale_copy_never_takes_the_served_rows_ref() {
         let context = context(
             vec![
-                session_custom(crate::context::CONTEXT_FOLD, "<context-fold b1 m00004\u{2013}m00010> summary"),
+                session_custom(
+                    crate::context::CONTEXT_FOLD,
+                    "<context-fold b1 m00004\u{2013}m00010> summary",
+                ),
                 session_user("SAME"),
             ],
             // The fold line is a served row with no ref (not addressable); the
             // one served row that carries a ref is the SECOND occurrence.
-            vec![served_row(None, "fold-line", 0), served_row(Some("m00012"), "r12", 1)],
+            vec![
+                served_row(None, "fold-line", 0),
+                served_row(Some("m00012"), "r12", 1),
+            ],
         );
         let converted = loop_convert_to_llm_ai_with_context(
             vec![loop_user("SAME"), loop_user("SAME")],
@@ -2435,7 +2506,10 @@ state
         });
         let context = context(
             vec![raw_row, session_user("shown")],
-            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+            vec![
+                served_row(Some("m00001"), "r1", 0),
+                served_row(Some("m00002"), "r2", 1),
+            ],
         );
         let loop_messages = vec![loop_assistant("modeled text"), loop_user("shown")];
         let mut served = ServedRows::new(&context, &loop_messages);

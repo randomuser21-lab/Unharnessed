@@ -84,9 +84,7 @@ async fn settle_turn(
     // failed turn, the overflow compact-and-retry arm, and the threshold
     // arm. The outcomes persist in the session entries the
     // terminal result reads.
-    boundary
-        .run_at_settled_turn(engine, model, api_key)
-        .await?;
+    boundary.run_at_settled_turn(engine, model, api_key).await?;
     Ok(())
 }
 
@@ -153,7 +151,8 @@ pub(super) async fn run_prompts_and_emit(
 ) -> Result<i32, String> {
     let wake_limit = std::time::Duration::from_millis(
         options
-            .config
+            .launch
+            .cli
             .background_wait_ms
             .unwrap_or(DEFAULT_BACKGROUND_WAIT_MS),
     );
@@ -208,10 +207,10 @@ pub(super) async fn run_prompts_and_emit(
     let surface = std::sync::Arc::new(crate::print_surface::PrintSurface::new(json_mode));
     let mut boundary = crate::print_boundary::TurnBoundary::new(json_mode).with_retry(
         crate::print_boundary::PrintRetry {
-            cwd: options.config.cwd.clone(),
-            agent_dir: options.config.agent_dir.clone(),
+            cwd: options.launch.place.cwd.clone(),
+            agent_dir: options.launch.place.agent_dir.clone(),
             provider_target: std::sync::Arc::clone(provider_target),
-            failover: std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_none(),
+            failover: !crate::print_runtime::faux_script_active(),
             max_park: wake_limit,
         },
     );

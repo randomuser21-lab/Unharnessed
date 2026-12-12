@@ -84,10 +84,6 @@ pub(super) struct Snapshot {
     /// serving a snapshot built before this field existed.
     #[serde(default)]
     pub todo: Option<crate::todos::TodoState>,
-    /// The latest `thread_ledger_state` row on the older path (hydrated like
-    /// `todo`, so a compacted session resumes with its decisions intact).
-    #[serde(default)]
-    pub ledger: Option<crate::ledger::LedgerState>,
     pub non_bootstrap: bool,
 }
 fn cache_path(path: &Path) -> PathBuf {
@@ -290,20 +286,83 @@ pub fn sync_pending(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Re-terminate a file whose last byte is not `\n`, so the next row starts on
+/// its own line. A file that already ends in a newline (or is empty) is left
+/// untouched — one `read` of the final byte, no write.
+///
+/// # Errors
+///
+/// Returns the seek/read/write error when the tail cannot be inspected or
+/// re-terminated.
+fn terminate_torn_tail(file: &mut File) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    // `O_APPEND` puts the write at the end; the read offset is irrelevant.
+    file.write_all(b"\n")
+}
+
+/// Cut the file back to `offset`, dropping the fragment of a row whose write
+/// stopped part-way. `offset` is the length measured just before the write, so
+/// nothing that was already on disk is touched.
+///
+/// # Errors
+///
+/// Returns the `truncate` error.
+fn truncate_partial_append(file: &File, offset: u64) -> io::Result<()> {
+    file.set_len(offset)
+}
+
 /// Append authoritative JSONL bytes. Only a caller holding the existing session
 /// lease may incrementally certify the cache. Rows must have fresh writer IDs.
 /// Cache failures never fail a successful durable append. The row is written
 /// immediately (readers see it) but its fsync is folded into the turn boundary.
 ///
+/// The file is never appended to blind (failure list, written before the fix):
+/// (a) a previous write died mid-row (`ENOSPC`, a killed process), so the file
+///     does not end in `\n`: appending here would merge our row into the torn
+///     bytes, the open-time repair would drop the merged line whole, and the
+///     VALID row we just wrote would vanish with it — the next row's parent is
+///     then missing and the served context restarts at the tail;
+/// (b) our own write fails part-way for the same reason, leaving the same torn
+///     tail behind for whoever appends next;
+/// (c) the file already ends in `\n` (or is empty): no terminator, no blank row.
+/// (a) is closed by [`terminate_torn_tail`], (b) by [`truncate_partial_append`].
+///
+/// The terminator is written, not the tail truncated, on purpose: a row whose
+/// bytes are all on disk and only lost its `\n` is legitimate, and the
+/// open-time repair keeps exactly that shape (`manager::repair::repair_jsonl_damage` keeps
+/// an unterminated tail that parses). Appending the newline hands the tail to that
+/// one parser instead of guessing here.
+///
 /// # Errors
 ///
 /// Returns the underlying I/O error while performing the durable append
-/// itself (open, write, flush); a failed incremental cache certification is
-/// dropped, not surfaced.
+/// itself (open, tail repair, write, truncate, flush); a failed incremental
+/// cache certification is dropped, not surfaced.
 pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)?;
+    terminate_torn_tail(&mut file)?;
+    // Never default this to 0 on a failed `metadata`: `offset` is what a failed
+    // write truncates back to, and 0 would throw the whole journal away.
+    let offset = file.metadata()?.len();
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+        // (b) The write stopped part-way: everything past our offset is a
+        // fragment of OUR row, and leaving it would tear the next append.
+        let _ = truncate_partial_append(&file, offset);
+        return Err(error);
+    }
     // Durability is batched: the row is readable now, the single fsync for
     // this turn happens at its boundary (see `sync_pending`).
     if let Ok(mut pending) = unsynced().lock() {

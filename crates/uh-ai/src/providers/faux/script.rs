@@ -21,8 +21,8 @@ pub struct FauxScript {
     /// The `repeatLastResponse` script key: once the queued responses run
     /// out, the provider re-serves the last one on every further call
     /// instead of erroring. Opt-in for harnesses whose flow keeps calling
-    /// the model past the script's depth (an active goal's continuation
-    /// churn); the default stays the finite response budget.
+    /// the model past the script's depth (a harness that keeps driving
+    /// turns); the default stays the finite response budget.
     pub repeat_last_response: bool,
 }
 

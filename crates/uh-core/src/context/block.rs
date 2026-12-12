@@ -16,7 +16,7 @@
 //! masking" — nothing to restore. Transitions are journaled rows too, never
 //! mutations of the block row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,6 +81,12 @@ impl CompressionBlock {
 
     /// Parse a block out of a session row; `None` for any other row, and for
     /// a `compression_block` row whose payload does not validate.
+    ///
+    /// Decoded from a **borrowed** `Value`: serde runs the same visitor
+    /// machinery on `&Value` as `from_value` runs on an owned one, without
+    /// deep-cloning `data` first. That clone was the journal fold's constant
+    /// factor — `data` carries the summary, kilobytes per block, and the
+    /// rebuild folds the whole journal on every pass.
     #[must_use]
     pub fn from_entry(entry: &FileEntry) -> Option<Self> {
         let FileEntry::Custom { payload, .. } = entry else {
@@ -89,7 +95,7 @@ impl CompressionBlock {
         if payload.custom_type != COMPRESSION_BLOCK {
             return None;
         }
-        serde_json::from_value(payload.data.clone()?).ok()
+        Self::deserialize(payload.data.as_ref()?).ok()
     }
 
     /// The ordinal encoded in a block id (`b12` -> 12).
@@ -245,7 +251,8 @@ impl CompressionBlockState {
         serde_json::to_value(self)
     }
 
-    /// Parse a transition out of a session row.
+    /// Parse a transition out of a session row (borrowed, like
+    /// [`CompressionBlock::from_entry`]).
     #[must_use]
     pub fn from_entry(entry: &FileEntry) -> Option<Self> {
         let FileEntry::Custom { payload, .. } = entry else {
@@ -254,7 +261,7 @@ impl CompressionBlockState {
         if payload.custom_type != COMPRESSION_BLOCK_STATE {
             return None;
         }
-        serde_json::from_value(payload.data.clone()?).ok()
+        Self::deserialize(payload.data.as_ref()?).ok()
     }
 }
 
@@ -310,10 +317,7 @@ impl Block {
     /// of the lost range), and the fold header names exactly this set so the
     /// model is never told a rank is folded when it is not. An empty coverage
     /// covers nothing.
-    pub fn masked_on<'a>(
-        &'a self,
-        ids: &'a HashSet<&str>,
-    ) -> impl Iterator<Item = &'a str> + 'a {
+    pub fn masked_on<'a>(&'a self, ids: &'a HashSet<&str>) -> impl Iterator<Item = &'a str> + 'a {
         self.block
             .coverage
             .iter()
@@ -403,17 +407,20 @@ impl BlockJournal {
     ) -> Result<Self, BlockJournalError> {
         let mut blocks: Vec<Block> = Vec::new();
         let mut tombstones: Vec<String> = Vec::new();
+        // Block id -> its one row in `blocks`, built in the same pass as the
+        // duplicate check: the fold used to compare every new id against every
+        // known one (O(b²) string compares) and then look the id up again, by
+        // scanning `blocks` backwards, once per transition.
+        let mut block_index: HashMap<String, usize> = HashMap::new();
         // A transition carries its own row's entry id so the branch-scoped
-        // fold can tell which branch wrote it.
-        let mut states: Vec<(Option<String>, CompressionBlockState)> = Vec::new();
+        // fold can tell which branch wrote it (borrowed: the row is right here).
+        let mut states: Vec<(Option<&str>, CompressionBlockState)> = Vec::new();
         for entry in entries {
             if let Some(block) = CompressionBlock::from_entry(entry) {
-                if blocks
-                    .iter()
-                    .any(|known| known.block.block_id == block.block_id)
-                {
+                if block_index.contains_key(block.block_id.as_str()) {
                     return Err(BlockJournalError::duplicate(&block.block_id));
                 }
+                block_index.insert(block.block_id.clone(), blocks.len());
                 blocks.push(Block {
                     block,
                     entry_id: entry.id().unwrap_or_default().to_string(),
@@ -425,19 +432,16 @@ impl BlockJournal {
                 // id so a transition naming it is not reported unknown.
                 tombstones.push(block_id.to_string());
             } else if let Some(state) = CompressionBlockState::from_entry(entry) {
-                states.push((entry.id().map(str::to_string), state));
+                states.push((entry.id(), state));
             }
         }
-        let mut journal = Self {
-            blocks,
-            tombstones,
-        };
+        let mut journal = Self { blocks, tombstones };
         for (row_id, state) in &states {
             if let Some(served) = served {
                 // A transition belongs to the branch its own row is on. A
                 // transition row without an id cannot be placed on any branch:
                 // it is ignored rather than applied to every branch.
-                let Some(row_id) = row_id.as_deref() else {
+                let Some(row_id) = row_id else {
                     tracing::warn!(
                         event = "compression_block_unscoped_state",
                         block_id = %state.block_id,
@@ -450,7 +454,7 @@ impl BlockJournal {
                     continue;
                 }
             }
-            journal.apply_state(state);
+            journal.apply_state_at(state, block_index.get(state.block_id.as_str()).copied());
         }
         if let Some(served) = served {
             journal.refuse_overlapping_coverage(served)?;
@@ -461,11 +465,8 @@ impl BlockJournal {
     /// No two active blocks of one branch may cover the same entry (the design
     /// invariant I3): the rebuild would serve two fold lines for that rank, and
     /// `decompress` could not say which mask it lifted.
-    fn refuse_overlapping_coverage(
-        &self,
-        served: &HashSet<&str>,
-    ) -> Result<(), BlockJournalError> {
-        let mut covered: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    fn refuse_overlapping_coverage(&self, served: &HashSet<&str>) -> Result<(), BlockJournalError> {
+        let mut covered: HashMap<&str, &str> = HashMap::new();
         for block in self
             .blocks
             .iter()
@@ -500,13 +501,24 @@ impl BlockJournal {
     /// The **last** row of an id wins, both here and in [`Self::get`]: the
     /// fold must never resolve an id to a stale row, because `decompress`
     /// would unmask that one and a `retired` row would stop the wrong block.
+    /// (The fold itself refuses a duplicated id before any transition runs, so
+    /// a journal this module produced never needs the last-wins rule: it
+    /// resolves each id through the index it built while loading.)
     pub fn apply_state(&mut self, state: &CompressionBlockState) -> bool {
-        let Some(block) = self
+        // The file-wide fold looks its row up through the index it built while
+        // loading ([`Self::fold`]); a caller that appends rows to a journal
+        // itself still gets the linear "last row of an id wins" resolution.
+        let at = self
             .blocks
-            .iter_mut()
-            .rev()
-            .find(|block| block.block.block_id == state.block_id)
-        else {
+            .iter()
+            .rposition(|block| block.block.block_id == state.block_id);
+        self.apply_state_at(state, at)
+    }
+
+    /// [`Self::apply_state`] against an already resolved row (the fold's index
+    /// names it directly, so the transition pass never rescans the journal).
+    fn apply_state_at(&mut self, state: &CompressionBlockState, at: Option<usize>) -> bool {
+        let Some(block) = at.and_then(|at| self.blocks.get_mut(at)) else {
             if self.tombstones.contains(&state.block_id) {
                 return true;
             }
@@ -518,10 +530,12 @@ impl BlockJournal {
             return false;
         };
         // `expanded` and `retired` are read as written so an edited or
-        // older journal is interpreted exactly as it says. Only `expanded:true`
-        // (from `decompress`) and `retired:true` are produced today: a
-        // re-compress always allocates a NEW block id, so no route writes
-        // `expanded:false` back, and nothing retires a block yet. The other two
+        // older journal is interpreted exactly as it says. A re-compress always
+        // allocates a NEW block id, so no route writes `expanded:false` back;
+        // `retired:true` IS written, by
+        // `compact_session::block_cut::resolve_cut_around_blocks` when a base
+        // compaction's cut would strand an active block
+        // (`Session::append_compression_block_state` commits it). The other two
         // directions stay honoured — they are states of the format, not routes
         // of this build — and a hand-edited `false`/`retired:false` re-masks.
         if let Some(expanded) = state.expanded {
@@ -551,6 +565,17 @@ impl BlockJournal {
             .iter()
             .rev()
             .find(|block| block.block.block_id == block_id)
+    }
+
+    /// Whether this journal holds ANY row for `block_id`: a parseable block or
+    /// a tombstone (a `compression_block` row this build cannot read).
+    ///
+    /// This is the "does the session know it" question, which the FILE-wide
+    /// journal answers; [`Self::get`] is the "what does this branch fold"
+    /// question, which only a branch-scoped journal can answer.
+    #[must_use]
+    pub fn contains(&self, block_id: &str) -> bool {
+        self.get(block_id).is_some() || self.tombstones.iter().any(|id| id == block_id)
     }
 
     /// The block ids a row of this journal owns but this build cannot parse.
@@ -749,21 +774,21 @@ mod tests {
             block_row("b1", &["m1", "m2"]),
             block_row("b2", &["m2", "m3"]),
         ];
-        let served: HashSet<&str> = ["row-b1", "row-b2", "m1", "m2", "m3"]
-            .into_iter()
-            .collect();
+        let served: HashSet<&str> = ["row-b1", "row-b2", "m1", "m2", "m3"].into_iter().collect();
         let error = BlockJournal::scan_on_branch(&entries, &served)
             .expect_err("two fold lines for one rank are fatal");
         assert_eq!(error.kind, JournalDefect::OverlappingCoverage);
         assert_eq!(error.entry_id.as_deref(), Some("m2"));
         let message = error.to_string();
-        assert!(message.contains("b2") && message.contains("b1"), "{message}");
+        assert!(
+            message.contains("b2") && message.contains("b1"),
+            "{message}"
+        );
         assert!(message.contains("m2"), "{message}");
         // Each block anchored on its OWN branch is legitimate: a rewind that
         // re-compresses the same stretch allocates a new id, and the two never
         // meet in one served context.
-        let only_first: HashSet<&str> =
-            ["row-b1", "m1", "m2", "m3"].into_iter().collect();
+        let only_first: HashSet<&str> = ["row-b1", "m1", "m2", "m3"].into_iter().collect();
         assert!(BlockJournal::scan_on_branch(&entries, &only_first).is_ok());
     }
 
@@ -879,12 +904,10 @@ mod tests {
         // The coverage is intact, the block row itself was rewound past: the
         // block is not served there, and unmasking it would change nothing.
         let after_rewind: HashSet<&str> = ["m1", "m2", "m4"].into_iter().collect();
-        assert!(
-            !journal
-                .get("b1")
-                .expect("block b1")
-                .coverage_is_on(&after_rewind)
-        );
+        assert!(!journal
+            .get("b1")
+            .expect("block b1")
+            .coverage_is_on(&after_rewind));
         assert_eq!(journal.serving_on(&after_rewind).len(), 0);
         let mut anchorless = fold(&[block_row("b1", &["m1"])]);
         anchorless.blocks[0].entry_id = String::new();

@@ -8,9 +8,9 @@ use super::*;
 /// Two turns over a 500-token combined ceiling (the f14 battery shape:
 /// the window minus the faux harness model's `4_096` per-request output
 /// budget and the reserve): the single-turn compaction skips (nothing
-/// before the turn to summarize — the skip publishes the empty payload,
+/// before the turn to summarize — the skip publishes `outcome: skipped`,
 /// proving the arm ran), then the second turn's boundary compaction
-/// summarizes turn one and publishes its result.
+/// summarizes turn one and publishes its result under `outcome: ran`.
 #[test]
 fn acp_threshold_auto_compaction_publishes_the_compaction_meta() {
     let script = json!({
@@ -49,10 +49,10 @@ fn acp_threshold_auto_compaction_publishes_the_compaction_meta() {
     assert_eq!(prompt_response["result"]["stopReason"], "end_turn");
     let metas = compaction_metas(&updates);
     assert!(!metas.is_empty(), "the threshold arm ran: {updates:?}");
+    // A skip used to publish an empty payload; it now names its outcome, so
+    // the frame cannot be mistaken for a failure (errors C3).
     assert!(
-        metas
-            .iter()
-            .all(|meta| meta.as_object().is_some_and(serde_json::Map::is_empty)),
+        metas.iter().all(|meta| meta["outcome"] == "skipped"),
         "the single-turn compaction skipped: {metas:?}"
     );
 
@@ -77,6 +77,7 @@ fn acp_threshold_auto_compaction_publishes_the_compaction_meta() {
         })
         .unwrap_or_else(|| panic!("the compaction ran and published: {metas:?}"));
     assert!(ran["tokensBefore"].as_u64().unwrap() > 0);
+    assert_eq!(ran["outcome"], "ran", "{ran}");
 }
 
 /// The overflow arm on the ACP turn path: a provider context-overflow

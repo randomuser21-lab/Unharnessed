@@ -8,7 +8,7 @@ pub(crate) mod merge;
 pub(crate) mod storage;
 pub(crate) mod types;
 
-pub use manager::{SettingsError, SettingsManager};
+pub use manager::{without_nulls, SettingsError, SettingsManager};
 pub use storage::{
     FileSettingsStorage, InMemorySettingsStorage, SettingsScope, SettingsStorage, CONFIG_DIR_NAME,
 };

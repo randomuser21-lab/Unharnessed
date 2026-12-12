@@ -301,20 +301,6 @@ impl SessionManager {
             .find_map(|entry| crate::todos::persisted_todo_state(entry))
     }
 
-    /// The branch's latest persisted task ledger: the windowed snapshot's
-    /// hydrated value, else a newest-first scan over the active branch's
-    /// custom entries.
-    #[must_use]
-    pub fn active_ledger_state(&self) -> Option<crate::ledger::LedgerState> {
-        if let Some(window) = &self.window {
-            return window.ledger_state().cloned();
-        }
-        self.active_branch_entries()
-            .iter()
-            .rev()
-            .find_map(|entry| crate::ledger::persisted_ledger_state(entry))
-    }
-
     /// Newest `git_state` reachable without hydration: the loaded active
     /// branch first, then the window's pre-boundary metadata (newest first).
     pub(crate) fn latest_git_context(&self) -> Option<uh_types::session::GitContext> {

@@ -47,7 +47,7 @@ use uh_types::session::AgentMessage as SessionAgentMessage;
 // through the type at pub(super).
 mod events;
 
-use crate::print_surface::EventSink;
+use crate::print_surface::{event_sink, EventSink};
 use crate::timed::timed_run;
 pub(crate) use events::{
     compaction_end_success_event, compaction_end_unsuccessful_event, compaction_start_event,
@@ -95,14 +95,14 @@ pub(crate) struct PrintRetry {
 const MAX_SETTLED_BOUNDARY_CONTINUES: u32 = 32;
 
 /// The print loop's turn-boundary state: the one-attempt overflow machine
-/// plus the json/text output mode the surfaces depend on.
+/// over the run's event sink.
 pub(crate) struct TurnBoundary {
     recovery: OverflowRecovery,
     /// Consecutive failed/skipped threshold compactions (reset on success).
     threshold_failures: u32,
     /// json mode streams the TS session events on stdout; text mode reads
-    /// the durable rows through the headless terminal result.
-    json_mode: bool,
+    /// the durable rows through the headless terminal result. The sink holds
+    /// that decision (see [`crate::print_surface::event_sink`]).
     sink: EventSink,
     /// The provider retry of a failed turn (`None`: the turn settles as is).
     retry: Option<PrintRetry>,
@@ -113,10 +113,7 @@ impl TurnBoundary {
         Self {
             recovery: OverflowRecovery::Idle,
             threshold_failures: 0,
-            json_mode,
-            sink: std::sync::Arc::new(|event| {
-                crate::stdout_line(&event.to_string());
-            }),
+            sink: event_sink(json_mode),
             retry: None,
         }
     }
@@ -130,11 +127,10 @@ impl TurnBoundary {
     /// A boundary with an explicit event sink (json-mode event-capture
     /// verifiers; the product path always uses [`TurnBoundary::new`]).
     #[cfg(test)]
-    pub(crate) fn with_sink(json_mode: bool, sink: EventSink) -> Self {
+    pub(crate) fn with_sink(sink: EventSink) -> Self {
         Self {
             recovery: OverflowRecovery::Idle,
             threshold_failures: 0,
-            json_mode,
             sink,
             retry: None,
         }
@@ -286,9 +282,7 @@ impl TurnBoundary {
             max_park: Some(retry.max_park),
         };
         let mut emit = |event: &uh_core::session_engine::auto_retry::AutoRetryEvent| {
-            if self.json_mode {
-                (self.sink)(&auto_retry_event_json(event));
-            }
+            self.emit_json(&auto_retry_event_json(event));
         };
         engine
             .retry_failed_turn(&host, failed, &|| false, &mut emit)
@@ -296,7 +290,6 @@ impl TurnBoundary {
             .map_err(|error| format!("{error:#}"))?;
         Ok(())
     }
-
 }
 
 // The test mass (the faux harness and the boundary battery) moved to the

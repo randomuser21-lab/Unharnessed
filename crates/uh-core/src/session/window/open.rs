@@ -99,7 +99,6 @@ impl WindowedSessionStore {
         let mut compaction_count = 0;
         let mut non_bootstrap = false;
         let mut todo = None;
-        let mut ledger = None;
         let mut window_done = false;
         let mut seen = HashSet::new();
         let mut thinking = None;
@@ -177,7 +176,6 @@ impl WindowedSessionStore {
                             "provider_quota_park"
                                 | "provider_quota_resume"
                                 | crate::todos::TODO_STATE_CUSTOM_TYPE
-                                | crate::ledger::LEDGER_STATE_CUSTOM_TYPE
                         )
                     )
                 ))
@@ -243,15 +241,12 @@ impl WindowedSessionStore {
                 }
             }
             // The retained typed row is already parsed; the sparse setting /
-            // todo / ledger / warning records on the active path fold
-            // from it directly (each extractor is variant-checked and guarded
-            // by its own `is_none`, so a non-matching row is a no-op).
+            // todo / warning records on the active path fold from it directly
+            // (each extractor is variant-checked and guarded by its own
+            // `is_none`, so a non-matching row is a no-op).
             if on_path {
                 if todo.is_none() {
                     todo = crate::todos::persisted_todo_state(&entry);
-                }
-                if ledger.is_none() {
-                    ledger = crate::ledger::persisted_ledger_state(&entry);
                 }
                 match &entry {
                     FileEntry::ThinkingLevelChange { payload, .. } if thinking.is_none() => {
@@ -378,7 +373,6 @@ impl WindowedSessionStore {
             stats: older_path_stats.clone(),
             first_user: first_user_message.clone(),
             todo,
-            ledger,
             non_bootstrap,
         };
         if !generation.valid(&reader.file, path)? {
@@ -405,6 +399,7 @@ impl WindowedSessionStore {
                 messages: Vec::new(),
                 rows: Vec::new(),
                 folded: Vec::new(),
+                branch: std::collections::HashSet::new(),
                 thinking_level: thinking.unwrap_or_else(|| "off".to_owned()),
                 service_tier: tier.flatten(),
                 model,
@@ -493,6 +488,7 @@ impl WindowedSessionStore {
                 messages: Vec::new(),
                 rows: Vec::new(),
                 folded: Vec::new(),
+                branch: std::collections::HashSet::new(),
                 thinking_level: snapshot.thinking.clone(),
                 service_tier: snapshot.tier,
                 model: snapshot.model.clone(),
