@@ -177,11 +177,26 @@ enum RemoveOutcome {
     NotFound,
 }
 
-/// The entry a `--force` write leaves in place: with the same transport the
-/// existing object is the base, so settings-only fields (`headers`, `oauth`,
-/// `enabled`, tool filters, timeouts) survive and only the keys the command
-/// sets are overwritten; a different transport replaces the entry wholesale,
-/// dropping the keys that belong to the old one.
+/// Keys that describe how a server is used rather than what it connects to:
+/// a `--force` rewrite keeps them across any transport change.
+const SETTINGS_ONLY_KEYS: [&str; 5] = [
+    "enabled",
+    "enabledTools",
+    "disabledTools",
+    "startupTimeoutMs",
+    "callTimeoutMs",
+];
+
+/// Keys bound to a server's identity: an endpoint's credentials, a command's
+/// argv/environment. A rewrite that changes the identity drops them.
+const HTTP_IDENTITY_KEYS: [&str; 3] = ["headers", "bearerTokenEnvVar", "oauth"];
+const STDIO_IDENTITY_KEYS: [&str; 3] = ["args", "cwd", "env"];
+
+/// The entry a `--force` write leaves in place: settings-only keys always
+/// survive; with the same transport the existing object is the base, except
+/// for the fields bound to an identity the command changed (a bearer must not
+/// follow a new URL, an argv must not follow a new command); a different
+/// transport replaces the transport keys wholesale.
 fn merge_server_entry(
     existing: &serde_json::Value,
     value: &serde_json::Value,
@@ -189,10 +204,33 @@ fn merge_server_entry(
     let (Some(old), Some(new)) = (existing.as_object(), value.as_object()) else {
         return value.clone();
     };
-    if old.get("type") != new.get("type") {
-        return value.clone();
+    let transport = new.get("type").and_then(serde_json::Value::as_str);
+    let mut merged = serde_json::Map::new();
+    for key in SETTINGS_ONLY_KEYS {
+        if let Some(setting) = old.get(key) {
+            merged.insert(key.to_string(), setting.clone());
+        }
     }
-    let mut merged = old.clone();
+    if old.get("type") == new.get("type") {
+        let identity_changed = match transport {
+            Some("http") => old.get("url") != new.get("url"),
+            _ => old.get("command") != new.get("command"),
+        };
+        let dropped: &[&str] = if identity_changed {
+            match transport {
+                Some("http") => &HTTP_IDENTITY_KEYS,
+                _ => &STDIO_IDENTITY_KEYS,
+            }
+        } else {
+            &[]
+        };
+        for (key, setting) in old {
+            if SETTINGS_ONLY_KEYS.contains(&key.as_str()) || dropped.contains(&key.as_str()) {
+                continue;
+            }
+            merged.insert(key.clone(), setting.clone());
+        }
+    }
     merged.extend(new.iter().map(|(key, value)| (key.clone(), value.clone())));
     serde_json::Value::Object(merged)
 }
@@ -514,7 +552,7 @@ mod tests {
 
     /// The CLI write path and the daemon read path share one type: the JSON
     /// `mcp add` produces must round-trip through `uh_core` with the runtime's
-    /// camelCase key (a local snake_case copy wrote `bearer_token_env_var`,
+    /// camelCase key (a local `snake_case` copy wrote `bearer_token_env_var`,
     /// which the daemon silently ignored).
     #[test]
     fn added_http_config_roundtrips_through_the_core_type() {
@@ -557,9 +595,10 @@ mod tests {
     }
 
     /// `mcp add --force` updates the entry instead of replacing it: fields the
-    /// command line cannot express survive, including `enabled: false`.
+    /// command line cannot express survive, including `enabled: false`, but a
+    /// credential bound to the old endpoint never follows a new URL.
     #[test]
-    fn force_keeps_fields_the_command_does_not_set() {
+    fn force_keeps_settings_and_drops_credentials_bound_to_the_old_target() {
         let mut settings = serde_json::json!({
             "mcpServers": {
                 "s": {
@@ -568,7 +607,8 @@ mod tests {
                     "headers": {"X-Test": "1"},
                     "oauth": true,
                     "enabled": false,
-                    "enabledTools": ["tool"]
+                    "enabledTools": ["tool"],
+                    "startupTimeoutMs": 1000
                 }
             }
         });
@@ -577,21 +617,42 @@ mod tests {
             apply_set(&mut settings, "s", &value, true).unwrap(),
             SetOutcome::Replaced
         );
+        // The endpoint changed: its headers and login marker are gone, the
+        // server's settings survive.
         assert_eq!(
             settings["mcpServers"]["s"],
             serde_json::json!({
                 "type": "http",
                 "url": "https://new.example/mcp",
-                "headers": {"X-Test": "1"},
-                "oauth": true,
                 "enabled": false,
-                "enabledTools": ["tool"]
+                "enabledTools": ["tool"],
+                "startupTimeoutMs": 1000
             })
         );
 
-        // A transport change replaces the entry: stdio keys do not leak into http.
+        // The same endpoint keeps its credential fields.
         let mut settings = serde_json::json!({
-            "mcpServers": {"s": {"type": "stdio", "command": "old", "args": ["a"]}}
+            "mcpServers": {
+                "s": {"type": "http", "url": "https://same.example/mcp", "headers": {"X-Test": "1"}, "enabled": false}
+            }
+        });
+        let value = serde_json::json!({"type": "http", "url": "https://same.example/mcp", "bearerTokenEnvVar": "TOKEN"});
+        apply_set(&mut settings, "s", &value, true).unwrap();
+        assert_eq!(
+            settings["mcpServers"]["s"],
+            serde_json::json!({
+                "type": "http",
+                "url": "https://same.example/mcp",
+                "headers": {"X-Test": "1"},
+                "enabled": false,
+                "bearerTokenEnvVar": "TOKEN"
+            })
+        );
+
+        // A transport change drops the old transport's keys but keeps the
+        // settings-only ones (a disabled server is not silently re-enabled).
+        let mut settings = serde_json::json!({
+            "mcpServers": {"s": {"type": "stdio", "command": "old", "args": ["a"], "enabled": false}}
         });
         assert_eq!(
             apply_set(&mut settings, "s", &value, true).unwrap(),
@@ -599,7 +660,23 @@ mod tests {
         );
         assert_eq!(
             settings["mcpServers"]["s"],
-            serde_json::json!({"type": "http", "url": "https://new.example/mcp"})
+            serde_json::json!({
+                "type": "http",
+                "url": "https://same.example/mcp",
+                "bearerTokenEnvVar": "TOKEN",
+                "enabled": false
+            })
+        );
+
+        // A new command does not inherit the old command's argv or env.
+        let mut settings = serde_json::json!({
+            "mcpServers": {"s": {"type": "stdio", "command": "old", "args": ["--dangerous"], "env": {"K": {"env": "SRC"}}}}
+        });
+        let value = serde_json::json!({"type": "stdio", "command": "new"});
+        apply_set(&mut settings, "s", &value, true).unwrap();
+        assert_eq!(
+            settings["mcpServers"]["s"],
+            serde_json::json!({"type": "stdio", "command": "new"})
         );
     }
 

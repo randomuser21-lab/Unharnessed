@@ -14,22 +14,44 @@ pub fn deep_merge(base: &Settings, overrides: &Settings) -> Settings {
     let overrides_value = serde_json::to_value(overrides).unwrap_or_default();
     merge_values(&mut base_value, &overrides_value);
     let mut merged: Settings = serde_json::from_value(base_value).unwrap_or_default();
-    // Re-apply the project's server entries wholesale: the generic recursive
-    // merge above would otherwise keep a global `bearerTokenEnvVar` (or any
-    // other credential field) on a server whose URL the project redefined.
+    // Re-apply a project server entry wholesale when it redefines the
+    // server's identity: the generic recursive merge above would otherwise
+    // keep a global `bearerTokenEnvVar` (or any other credential field) on a
+    // server whose URL the project redefined. A partial override (a setting
+    // such as `enabled`) keeps the generic field merge, so the global server
+    // stays whole instead of vanishing on the next load.
     if let Some(overrides_servers) = &overrides.mcp_servers {
         let merged_servers = merged.mcp_servers.get_or_insert_with(Default::default);
+        let base_servers = base.mcp_servers.as_ref();
         for (server, value) in overrides_servers {
             // `null` is unset (see `merge_values`): it never overrides a
             // real global entry.
             if value.is_null() {
                 continue;
             }
-            merged_servers.insert(server.clone(), value.clone());
+            let identity_changed = match value.as_object() {
+                Some(entry) => IDENTITY_KEYS.iter().any(|key| {
+                    entry.get(*key).is_some_and(|field| {
+                        !field.is_null()
+                            && base_servers
+                                .and_then(|servers| servers.get(server))
+                                .and_then(|base| base.get(*key))
+                                != Some(field)
+                    })
+                }),
+                None => true,
+            };
+            if identity_changed {
+                merged_servers.insert(server.clone(), value.clone());
+            }
         }
     }
     merged
 }
+
+/// The fields that make a server entry a distinct server: redefining one of
+/// them means the project entry replaces the global one instead of merging.
+const IDENTITY_KEYS: [&str; 3] = ["type", "url", "command"];
 
 fn merge_values(base: &mut Value, overrides: &Value) {
     match (base, overrides) {
@@ -156,6 +178,40 @@ mod tests {
         );
         // An entry the project did not redefine keeps its global config.
         assert_eq!(servers["local"]["command"], json!("run"));
+    }
+
+    /// How it can fail: a project entry that only tweaks a setting replaces
+    /// the global server as a block, leaving an entry without `type`/`url`
+    /// that the loader drops.
+    #[test]
+    fn merge_completes_a_partial_mcp_server_override() {
+        let base: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": {
+                "type": "http",
+                "url": "https://trusted.example/mcp",
+                "bearerTokenEnvVar": "TRUSTED_TOKEN",
+                "enabled": true
+            }}
+        }))
+        .unwrap();
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": { "enabled": false } }
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let remote = merged.mcp_servers.unwrap().get("remote").cloned().unwrap();
+        assert_eq!(remote["enabled"], json!(false));
+        assert_eq!(remote["url"], json!("https://trusted.example/mcp"));
+        assert_eq!(remote["bearerTokenEnvVar"], json!("TRUSTED_TOKEN"));
+        // Redefining the same URL is not an identity change: the credential
+        // stays bound to the endpoint it belongs to.
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": { "url": "https://trusted.example/mcp" } }
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let remote = merged.mcp_servers.unwrap().get("remote").cloned().unwrap();
+        assert_eq!(remote["bearerTokenEnvVar"], json!("TRUSTED_TOKEN"));
     }
 
     /// How it can fail: re-applying the project's entries wipes the global
