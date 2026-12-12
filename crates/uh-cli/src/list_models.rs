@@ -217,6 +217,26 @@ fn pad_end(value: &str, width: usize) -> String {
 mod tests {
     use super::*;
 
+    // The four fuzzy tests this filter replaced pinned these rules; the
+    // filter is a predicate now, so they are asserted directly.
+    #[test]
+    fn the_search_filter_keeps_its_matching_rules() {
+        let model = "Claude 3.5 Sonnet";
+        assert!(matches_search(model, "claude"), "case-insensitive");
+        assert!(matches_search(model, "sonnet claude"), "tokens, any order");
+        assert!(!matches_search(model, "sonnet zzz"), "every token must hit");
+        // `model list ""` filters on nothing, so it shows everything.
+        assert!(matches_search(model, ""), "an empty query matches everything");
+        // A model pressed out of order: letters and digits swapped.
+        assert!(matches_search("model1", "1m"));
+        assert!(matches_search("model1", "1model"));
+        // The swap covers letters-then-digits and digits-then-letters only:
+        // a query mixing the groups is not reordered.
+        assert!(!matches_search("gpt-4o", "4ogpt"));
+        assert!(matches_search("gpt-4o", "gpt 4o"), "tokens split on space");
+        assert!(!matches_search("gpt-4o", "4xg"));
+    }
+
     #[test]
     fn token_count_formats() {
         assert_eq!(format_token_count(100), "100");
