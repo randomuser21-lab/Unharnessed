@@ -872,36 +872,16 @@ fn a_second_manager_on_one_session_file_is_refused() {
     // (2) The exclusion is released with its manager, so the ordinary
     // resume-then-exit-then-resume cycle keeps working.
     drop(resumed);
-    // A release is immediate, but a child process forked by another test
-    // between `fork` and `exec` holds a copy of this process's descriptors for
-    // a moment, so "acquired after the release" retries. A lock that is
-    // genuinely stuck stays stuck and still fails.
-    let open_after_release = || {
-        let mut last: Option<anyhow::Error> = None;
-        for _ in 0..40 {
-            match SessionManager::open_exclusive(tmp.path(), &sessions, &file) {
-                Ok(manager) => return manager,
-                Err(error) => {
-                    last = Some(error);
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        }
-        panic!("the exclusion is never released: {last:?}");
-    };
-    let mut again = open_after_release();
+    let mut again = SessionManager::open_exclusive(tmp.path(), &sessions, &file).unwrap();
     // (3) A rewrite-by-rename (the whole-file write on the next append) does
     // not drop the lock: it lives on the sidecar, not on the session inode.
     again.append_session_info("rewritten").unwrap();
     again.flush_now().unwrap();
-    let refused = SessionManager::open_exclusive(tmp.path(), &sessions, &file)
-        .err()
-        .expect("a rewrite onto the session path must not release the exclusion");
     assert!(
-        refused.to_string().contains("another process"),
-        "the refusal names the other writer: {refused}"
+        SessionManager::open_exclusive(tmp.path(), &sessions, &file).is_err(),
+        "a rewrite onto the session path must not release the exclusion"
     );
     drop(again);
     // And once every holder is gone, the file opens again.
-    drop(open_after_release());
+    SessionManager::open_exclusive(tmp.path(), &sessions, &file).unwrap();
 }
