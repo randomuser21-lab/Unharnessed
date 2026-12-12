@@ -39,7 +39,7 @@ use crate::connect::Spot;
 use crate::desk::{self, Click, Desk, FRAME, FRAME_LEAST};
 use crate::draft::Draft;
 use crate::files;
-use crate::history::{self, History};
+use crate::history;
 use crate::kernel::{Phase, TAIL_LINES};
 use crate::mention::{self, Paths};
 use crate::message::{self, Attached, Message, MOST, UNNAMED};
@@ -94,16 +94,14 @@ pub struct Image {
 pub struct Start {
     pub launch: Launch,
     /// The agent's arguments for another conversation than the launch's:
-    /// a new one, and a saved one (`--resume=<file>` is added to them).
+    /// a new one, and a saved one (the internal
+    /// `--unharnessed-resume=<file>` selector is added to them).
     pub fresh: Vec<String>,
     pub saved: Vec<String>,
     /// The session's folder.
     pub cwd: String,
     /// The agent was launched on a saved conversation: it comes back first.
     pub resumes: bool,
-    /// The launch left the conversation to choose (`--resume` alone): the
-    /// session opens on the saved ones.
-    pub choose: bool,
     /// The message the launch came with, and its images: sent first. Then
     /// the launch's other messages, each in its turn.
     pub first: Option<String>,
@@ -387,7 +385,7 @@ fn new_session(start: Start, agent: Agent, tell: mpsc::SyncSender<Came>, ui: Ui)
         chat: Chat::default(),
         agent: Some(agent),
         stage: Stage::Opening(0),
-        owed: start.choose,
+        owed: false,
         commands: Arc::default(),
         edit: None,
         pending_side: None,
@@ -445,8 +443,6 @@ pub fn run(start: Start) -> i32 {
     let mut ui = Ui {
         commands: Arc::new(slash::with_own(&[])),
         live: true,
-        // `--resume` alone: the saved conversations, to choose from.
-        history: start.choose.then(History::default),
         ..Ui::default()
     };
     for text in &start.then {
@@ -469,10 +465,13 @@ pub fn run(start: Start) -> i32 {
         return 1;
     }
     // Its file is written at its first prompt.
-    if let Some((id, _)) =
-        (session.chat.saved.as_ref()).filter(|(_, file)| Path::new(file).exists())
+    if session
+        .chat
+        .saved
+        .as_ref()
+        .is_some_and(|(_, file)| Path::new(file).exists())
     {
-        println!("To come back to this conversation: unharnessed --resume {id}");
+        println!("To come back to this conversation: /resume in this terminal.");
     }
     match played {
         Ok(()) => 0,

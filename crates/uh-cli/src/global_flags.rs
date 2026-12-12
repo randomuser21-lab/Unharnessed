@@ -16,7 +16,8 @@ pub const PROMPT_RUN_FLAGS: [&str; 4] =
     ["--print", "-p", "--system-prompt", "--append-system-prompt"];
 
 /// The set of long/short spellings for every flag that consumes a value token,
-/// derived from the clap `Cli` surface (including `--resume`/`-r`).
+/// derived from the clap `Cli` surface (hidden flags included: the internal
+/// `--unharnessed-resume` selector consumes one too).
 fn value_flag_spellings() -> &'static HashSet<String> {
     static SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
     SET.get_or_init(|| {
@@ -29,10 +30,6 @@ fn value_flag_spellings() -> &'static HashSet<String> {
                 }
             }
         }
-        // `--resume`/`-r` optionally consume a value; treat them as value
-        // flags here so the scanner skips a following selector.
-        set.insert("--resume".to_string());
-        set.insert("-r".to_string());
         set
     })
 }
@@ -55,55 +52,28 @@ fn boolean_flag_spellings() -> &'static HashSet<String> {
     })
 }
 
-/// A parsed short-flag cluster (`-pc`, `-pr<selector>`, `-cr`): the boolean
-/// shorts seen before any value short, plus the `-r` remainder when present
-/// (`Some(None)` = a trailing bare `-r` that may consume the next token,
-/// `Some(Some(value))` = an attached `-r<value>`/`-r=<value>`).
-struct ShortCluster {
-    bool_shorts: Vec<char>,
-    /// Three states, all load-bearing (absent / bare / attached value), so the
-    /// nested `Option` is the model rather than an accident.
-    #[allow(clippy::option_option)]
-    resume: Option<Option<String>>,
-}
-
-/// Parse a short cluster the way clap does: boolean shorts may combine, and
-/// the only value-taking short (`-r`) consumes the attached remainder (or,
-/// at the end of the cluster, a following selector under the `--resume`
-/// rule). Returns `None` for non-clusters and clusters with an unknown
+/// Parse a short cluster the way clap does: boolean shorts may combine
+/// (`-pc`). Returns `None` for non-clusters and clusters with an unknown
 /// short (clap owns that error; the scanner keeps its old fallback).
-fn parse_short_cluster(arg: &str) -> Option<ShortCluster> {
+fn parse_short_cluster(arg: &str) -> Option<Vec<char>> {
     let rest = arg.strip_prefix('-')?;
     if rest.is_empty() || rest.starts_with('-') {
         return None;
     }
     let boolean_flags = boolean_flag_spellings();
-    let mut cluster = ShortCluster {
-        bool_shorts: Vec::new(),
-        resume: None,
-    };
-    for (index, short) in rest.char_indices() {
-        if boolean_flags.contains(&format!("-{short}")) {
-            cluster.bool_shorts.push(short);
-        } else if short == 'r' {
-            let remainder = &rest[index + short.len_utf8()..];
-            cluster.resume = Some(match remainder.strip_prefix('=') {
-                Some(value) => Some(value.to_string()),
-                None if remainder.is_empty() => None,
-                None => Some(remainder.to_string()),
-            });
-            break;
-        } else {
+    let mut shorts: Vec<char> = Vec::new();
+    for short in rest.chars() {
+        if !boolean_flags.contains(&format!("-{short}")) {
             return None;
         }
+        shorts.push(short);
     }
-    Some(cluster)
+    Some(shorts)
 }
 
-/// True when `arg` is a short cluster carrying `short` as a boolean short
-/// (a short after `-r` is part of its value, not a flag).
+/// True when `arg` is a short cluster carrying `short` as a boolean short.
 fn short_cluster_has(arg: &str, short: char) -> bool {
-    parse_short_cluster(arg).is_some_and(|cluster| cluster.bool_shorts.contains(&short))
+    parse_short_cluster(arg).is_some_and(|shorts| shorts.contains(&short))
 }
 
 /// True when parseArgs consumes the token after `args[index]` as part of the
@@ -116,20 +86,6 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
         return false;
     }
     let arg = args[index].as_str();
-    // `--resume`/`-r` has its own rule: a selector never starts with `-` or `@`.
-    if arg == "--resume" || arg == "-r" {
-        return !next.starts_with('-') && !next.starts_with('@');
-    }
-    // Short clusters (`-pc`, `-pr<selector>`): only a trailing bare `-r`
-    // consumes the following token (under the `--resume` rule above);
-    // boolean shorts and an attached `-r` remainder consume nothing.
-    if arg.len() > 2 {
-        if let Some(cluster) = parse_short_cluster(arg) {
-            return cluster.resume == Some(None)
-                && !next.starts_with('-')
-                && !next.starts_with('@');
-        }
-    }
     let value_flags = value_flag_spellings();
     if value_flags.contains(arg) {
         if PROMPT_VALUE_FLAGS.contains(&arg) {
@@ -153,17 +109,13 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
 /// Which argv positions play which role for the agent-launch rewrite
 /// (`args::agent_args`): the messages and `@file` arguments (and the `--`
 /// before them), the flags that chose the conversation (`--continue`,
-/// `--resume`/`--fork` with their value), and `--no-session`. This is argv
+/// `--fork` with its value), and `--no-session`. This is argv
 /// surgery, not parsing: clap produces the values, this produces the indices.
 #[derive(Debug, Clone, Default)]
 pub struct ArgIndexSets {
     pub positional: Vec<usize>,
     pub selecting: Vec<usize>,
     pub unsaved: Vec<usize>,
-    /// `true` when a bare `--resume`/`-r` (no selector) was seen.
-    pub resume_bare: bool,
-    /// The `--resume`/`-r`/`--resume=` selector value, when present.
-    pub resume: Option<String>,
     /// The message tokens (positionals that are not `@file` arguments).
     pub messages: Vec<String>,
     /// The `@file` argument paths (the `@` stripped), before any `--`.
@@ -201,24 +153,6 @@ pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
         }
         match arg {
             "--continue" | "-c" => sets.selecting.push(i),
-            "--resume" | "-r" => {
-                sets.selecting.push(i);
-                match args.get(i + 1) {
-                    Some(next)
-                        if !next.starts_with('-') && !next.starts_with('@') && !next.is_empty() =>
-                    {
-                        sets.resume = Some(next.clone());
-                        sets.selecting.push(i + 1);
-                        i += 1;
-                    }
-                    Some(next) if next.is_empty() => {
-                        sets.resume_bare = true;
-                        sets.selecting.push(i + 1);
-                        i += 1;
-                    }
-                    _ => sets.resume_bare = true,
-                }
-            }
             "--fork" => {
                 sets.selecting.push(i);
                 if consumes_following_token(args, i) {
@@ -237,90 +171,25 @@ pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
                     }
                 }
             }
-            _ if arg.starts_with("--resume=") => {
-                sets.selecting.push(i);
-                let value = &arg["--resume=".len()..];
-                if value.is_empty() {
-                    sets.resume_bare = true;
-                } else {
-                    sets.resume = Some(value.to_string());
-                }
-            }
-            // `-r=<value>` is the short spelling of `--resume=<value>`; clap
-            // accepts it, so the scanner must too (a bare `-r=` is resume_bare).
-            _ if arg.starts_with("-r=") => {
-                sets.selecting.push(i);
-                let value = &arg["-r=".len()..];
-                if value.is_empty() {
-                    sets.resume_bare = true;
-                } else {
-                    sets.resume = Some(value.to_string());
-                }
-            }
-            // Short clusters clap accepts: boolean shorts combined
-            // (`-pc`), with `-r` taking the attached remainder as its
-            // selector (`-r<id>`, `-pr<id>`) or, trailing bare, a following
-            // selector. The indices/messages match what clap dispatched.
-            _ if parse_short_cluster(arg).is_some_and(|cluster| {
-                cluster.bool_shorts.len() > 1
-                    || cluster.resume.is_some()
-                    || (cluster.bool_shorts.len() == 1 && arg.len() > 2)
-            }) =>
+            // Short clusters clap accepts: boolean shorts combined (`-pc`,
+            // `-cp`). The indices/messages match what clap dispatched.
+            _ if parse_short_cluster(arg)
+                .is_some_and(|shorts| shorts.len() > 1 || arg.len() > 2) =>
             {
-                let cluster = parse_short_cluster(arg).expect("guard checked the cluster");
-                // One argv index, listed once even when the cluster carries
-                // both `-c` and `-r`.
-                let selecting_pushed = cluster.bool_shorts.contains(&'c');
-                if selecting_pushed {
+                let shorts = parse_short_cluster(arg).expect("guard checked the cluster");
+                if shorts.contains(&'c') {
                     sets.selecting.push(i);
                 }
-                match cluster.resume {
-                    Some(Some(value)) if value.is_empty() => {
-                        if !selecting_pushed {
-                            sets.selecting.push(i);
-                        }
-                        sets.resume_bare = true;
-                    }
-                    Some(Some(value)) => {
-                        if !selecting_pushed {
-                            sets.selecting.push(i);
-                        }
-                        sets.resume = Some(value);
-                    }
-                    Some(None) => {
-                        if !selecting_pushed {
-                            sets.selecting.push(i);
-                        }
-                        match args.get(i + 1) {
-                            Some(next)
-                                if !next.starts_with('-')
-                                    && !next.starts_with('@')
-                                    && !next.is_empty() =>
-                            {
-                                sets.resume = Some(next.clone());
-                                sets.selecting.push(i + 1);
-                                i += 1;
-                            }
-                            Some(next) if next.is_empty() => {
-                                sets.resume_bare = true;
-                                sets.selecting.push(i + 1);
-                                i += 1;
-                            }
-                            _ => sets.resume_bare = true,
+                if shorts.contains(&'p') {
+                    if let Some(next) = args.get(i + 1) {
+                        if !next.starts_with('@')
+                            && (!next.starts_with('-') || next.starts_with("---"))
+                        {
+                            sets.positional.push(i + 1);
+                            sets.messages.push(next.clone());
+                            i += 1;
                         }
                     }
-                    None if cluster.bool_shorts.contains(&'p') => {
-                        if let Some(next) = args.get(i + 1) {
-                            if !next.starts_with('@')
-                                && (!next.starts_with('-') || next.starts_with("---"))
-                            {
-                                sets.positional.push(i + 1);
-                                sets.messages.push(next.clone());
-                                i += 1;
-                            }
-                        }
-                    }
-                    None => {}
                 }
             }
             _ if arg.starts_with('@') => {
@@ -542,8 +411,8 @@ mod tests {
     fn extracts_help_path_skipping_flag_values() {
         let path = extract_help_command_path(&args(&["--no-session", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
-        // `help --resume status` asks about nothing: status is the resume selector.
-        let path = extract_help_command_path(&args(&["help", "--resume", "status"]), 1);
+        // `help --model status` asks about nothing: status is the value.
+        let path = extract_help_command_path(&args(&["help", "--model", "status"]), 1);
         assert_eq!(path, Some(Vec::<String>::new()));
         let path = extract_help_command_path(&args(&["help", "--no-session", "status"]), 1);
         assert_eq!(path, Some(args(&["status"])));
@@ -559,12 +428,12 @@ mod tests {
     fn derived_flag_spellings_cover_the_declared_surface() {
         let value = value_flag_spellings();
         let boolean = boolean_flag_spellings();
-        // Value flags (long + the multi-char shorts normalized away, plus the
-        // optional-value `--resume`/`-r`).
+        // Value flags (long + the multi-char shorts normalized away), the
+        // hidden internal selector included.
         for long in ["--model", "--provider", "--mode", "--system-prompt"] {
             assert!(value.contains(long), "{long} should be a value flag");
         }
-        assert!(value.contains("--resume") && value.contains("-r"));
+        assert!(value.contains("--unharnessed-resume"));
         // Boolean flags.
         for long in ["--no-session", "--continue", "--print"] {
             assert!(boolean.contains(long), "{long} should be a boolean flag");

@@ -177,12 +177,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
 
     let app_mode = mode::AppMode::resolve(&parsed, std::io::stdin().is_terminal());
 
-    if parsed.resume_bare && app_mode != mode::AppMode::Interactive {
-        return Err(
-            "--resume without a session selector requires an interactive terminal".to_string(),
-        );
-    }
-
     if parsed.version {
         crate::stdout_line(crate::config::version());
         return Ok(0);
@@ -200,9 +194,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         let mut conflicting_flags: Vec<&str> = Vec::new();
         if parsed.continue_ {
             conflicting_flags.push("--continue");
-        }
-        if parsed.has_resume() {
-            conflicting_flags.push("--resume");
         }
         if parsed.no_session {
             conflicting_flags.push("--no-session");
@@ -313,7 +304,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         config: mode::runtime_config_from_args(&parsed, cwd, agent_dir, session_dir.clone()),
         session: mode::SessionOptions {
             continue_recent: parsed.continue_,
-            resume_bare: parsed.resume_bare,
             resume: parsed.resume.clone(),
             fork: parsed.fork.clone(),
             no_session: parsed.no_session,
@@ -360,7 +350,8 @@ impl AgentLaunchArgs {
 
     /// The argv the terminal UI starts its agent with (`--mode acp`): the
     /// launch's own options, then the same for another conversation than
-    /// the launch's - a new one, and a saved one (`--resume=<file>`).
+    /// the launch's - a new one, and a saved one (the terminal UI adds the
+    /// internal `--unharnessed-resume=<file>` selector to that copy).
     #[must_use]
     pub fn expand(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
         (

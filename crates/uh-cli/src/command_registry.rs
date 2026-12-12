@@ -99,10 +99,6 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         options: &[
             ("-c, --continue", "Continue the previous session"),
             (
-                "-r, --resume [path|id]",
-                "Open the agents view, or resume a saved session",
-            ),
-            (
                 "--fork <path|id>",
                 "Fork a saved session into a new session",
             ),

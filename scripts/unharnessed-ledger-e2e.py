@@ -4,7 +4,7 @@
 Drives ACP with the faux provider (no network) and a real kernel: write
 durable notes, check validation errors and the entry cap, compact the
 session, verify the notes were spliced verbatim into the compaction summary,
-then reopen it with --resume and read them again. Each phase writes
+then reopen it with -c and read them again. Each phase writes
 <out-dir>/<name>.out: the command, then every ACP frame with its seconds
 since start.
 
@@ -284,13 +284,13 @@ def scenario_main():
     return path, session_id
 
 
-def scenario_resume(path, session_id):
+def scenario_resume(session_id):
     reader = Agent("resume", [
         cell("import json\nprint(json.dumps(await ledger.list()))"), "Ledger survived the resume.",
-    ], home="main", args=("--resume", path), load=session_id)
+    ], home="main", args=("-c",), load=session_id)
     reader.prompt("read the ledger after resume")
     replies = json_outputs(reader)
-    check("the ledger survives a --resume in a new process",
+    check("the ledger survives a -c in a new process",
           replies and [entry["text"] for entry in replies[-1].get("entries", [])] == NOTES, replies)
     # Next-turn custom rows ride the turn's context and are persisted in the
     # session file; they are filtered out of the provider request (and thus
@@ -301,7 +301,7 @@ def scenario_resume(path, session_id):
 
 
 if __name__ == "__main__":
-    path, session_id = scenario_main()
-    scenario_resume(path, session_id)
+    _, session_id = scenario_main()
+    scenario_resume(session_id)
     print(("FAILED: " + ", ".join(FAILED)) if FAILED else "ALL LEDGER E2E CHECKS PASSED")
     sys.exit(1 if FAILED else 0)

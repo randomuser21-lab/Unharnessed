@@ -277,7 +277,8 @@ pub(crate) struct Chat {
     /// The open session's id, as the agent gave it.
     pub session: Option<String>,
     /// The saved conversation the session writes to, as the agent names
-    /// it: its id and its file, either of which `--resume` takes.
+    /// it: its id and its file, either of which a saved-conversation
+    /// launch takes.
     pub saved: Option<(String, String)>,
     /// A saved conversation is coming back: the agent replays its turns.
     loading: bool,

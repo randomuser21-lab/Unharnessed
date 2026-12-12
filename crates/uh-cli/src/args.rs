@@ -74,8 +74,6 @@ pub struct Args {
     pub version: bool,
     pub no_session: bool,
     pub print: bool,
-    /// `true` when `--resume` was given without a selector.
-    pub resume_bare: bool,
     // ---- Value and list options ----
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -83,7 +81,8 @@ pub struct Args {
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
-    /// The `--resume` value.
+    /// The `--unharnessed-resume` selector: the saved conversation the
+    /// agent opens (the internal wire, not a user flag).
     pub resume: Option<String>,
     pub mode: Option<Mode>,
     pub fork: Option<String>,
@@ -105,13 +104,6 @@ pub struct Args {
     pub selecting: Vec<usize>,
     pub unsaved: Vec<usize>,
     pub diagnostics: Vec<Diagnostic>,
-}
-
-impl Args {
-    /// True when `--resume` appeared.
-    pub fn has_resume(&self) -> bool {
-        self.resume_bare || self.resume.is_some()
-    }
 }
 
 fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
@@ -178,8 +170,6 @@ pub fn parse_args(args: &[String]) -> Args {
     result.positional = indices.positional;
     result.selecting = indices.selecting;
     result.unsaved = indices.unsaved;
-    result.resume_bare = indices.resume_bare;
-    result.resume = indices.resume;
     result.messages = indices.messages;
     // The `model list` rewrite reaches the runtime as the marker plus the
     // runtime-only verb; the operand after it is the search term.
@@ -218,12 +208,11 @@ pub fn parse_args(args: &[String]) -> Args {
     result.cwd = matches.get_one::<String>("cwd").cloned();
     result.session_dir = matches.get_one::<String>("session_dir").cloned();
     result.fork = matches.get_one::<String>("fork").cloned();
+    result.resume = matches.get_one::<String>("resume").cloned();
     result.system_prompt = matches.get_one::<String>("system_prompt").cloned();
     result.append_system_prompt = matches
         .get_many::<String>("append_system_prompt")
         .map_or_default(|values| values.cloned().collect());
-
-    // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.
 
     if let Some(value) = matches.get_one::<String>("mode") {
         if let Some(mode) = Mode::parse(value) {
@@ -271,7 +260,7 @@ fn finish(result: Args) -> Args {
         version = result.version,
         print = result.print,
         continue_ = result.continue_,
-        resume = result.has_resume(),
+        resume = result.resume.is_some(),
         no_session = result.no_session,
         list_models = result.list_models.is_some(),
         messages = result.messages.len(),
@@ -293,10 +282,6 @@ pub enum AgentOn {
 #[must_use]
 pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
     let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
-    let on = match on {
-        AgentOn::Launch if parsed.resume_bare => AgentOn::New,
-        on => on,
-    };
     let dropped = |index: &usize| {
         parsed.positional.contains(index)
             || (on != AgentOn::Launch && parsed.selecting.contains(index))

@@ -30,14 +30,12 @@ fn for_agent_on(args: &[&str], on: AgentOn) -> Vec<String> {
 // How an agent started on another conversation could open the wrong
 // one: what chose the launch's stays, and wins over the one named; its
 // value stays alone and becomes a message (refused in ACP mode);
-// `--resume` alone stays and the agent, which cannot ask, refuses to
-// start; `--resume=<id>` is not seen as a choice; an option that
-// follows `--resume` alone goes with it; `--no-session` stays on a
+// `--fork=<id>` is not seen as a choice; `--no-session` stays on a
 // saved conversation, which then does not open, or goes from a new
 // one, which is then saved against the launch's word.
 #[test]
 fn agent_args_for_another_conversation_drop_what_chose_the_first() {
-    let launch = ["--model", "gpt-5", "--resume", "abc", "--no-session", "hi"];
+    let launch = ["--model", "gpt-5", "--fork", "abc", "--no-session", "hi"];
     assert_eq!(
         for_agent_on(&launch, AgentOn::New),
         ["--model", "gpt-5", "--no-session", "--mode", "acp"]
@@ -51,7 +49,7 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
         [
             "--model",
             "gpt-5",
-            "--resume",
+            "--fork",
             "abc",
             "--no-session",
             "--mode",
@@ -59,14 +57,7 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
         ]
     );
 
-    for chose in [
-        &["-c"][..],
-        &["--continue"],
-        &["--resume=abc"],
-        &["-r", "abc"],
-        &["--fork", "abc"],
-        &["--resume", ""],
-    ] {
+    for chose in [&["-c"][..], &["--continue"], &["--fork", "abc"]] {
         let launch = [chose, &["--provider", "openai"]].concat();
         for on in [AgentOn::New, AgentOn::Saved] {
             assert_eq!(
@@ -77,15 +68,6 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
         }
     }
 
-    // `--resume` alone leaves the choice to the user: the first agent
-    // starts on a new conversation, and the option after it stays.
-    for on in [AgentOn::Launch, AgentOn::New, AgentOn::Saved] {
-        assert_eq!(
-            for_agent_on(&["--resume", "--provider", "openai"], on),
-            ["--provider", "openai", "--mode", "acp"]
-        );
-    }
-    assert_eq!(for_agent_on(&["-r"], AgentOn::Launch), ["--mode", "acp"]);
 }
 
 // How the agent the terminal UI starts could get the wrong launch: a
@@ -113,14 +95,14 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
     let (out, read) = for_agent(&[
         "--system-prompt",
         "be brief",
-        "--resume",
+        "--fork",
         "abc",
         "fix the tests",
         "--append-system-prompt",
         "--not-an-option",
     ]);
     assert_eq!(read.system_prompt.as_deref(), Some("be brief"));
-    assert_eq!(read.resume.as_deref(), Some("abc"));
+    assert_eq!(read.fork.as_deref(), Some("abc"));
     assert_eq!(read.append_system_prompt, ["--not-an-option"]);
     assert!(read.messages.is_empty() && !out.contains(&"fix the tests".to_string()));
 
@@ -160,16 +142,6 @@ fn print_consumes_next_message() {
 }
 
 #[test]
-fn resume_accepts_selector_bare_and_equals() {
-    assert_eq!(parse(&["-r", "abc"]).resume.as_deref(), Some("abc"));
-    assert!(parse(&["--resume", "--provider", "openai"]).resume_bare);
-    assert_eq!(parse(&["--resume=abc"]).resume.as_deref(), Some("abc"));
-    assert!(parse(&["--resume="]).resume_bare);
-    // A selector starting with - or @ stays bare.
-    assert!(parse(&["-r", "-x"]).resume_bare);
-}
-
-#[test]
 fn end_of_options_marker() {
     let parsed = parse(&["--", "-x", "--mode"]);
     assert_eq!(parsed.messages, vec!["-x", "--mode"]);
@@ -200,6 +172,26 @@ fn bare_dash_is_unknown_option() {
 }
 
 #[test]
+fn resume_arrives_only_through_the_internal_flag() {
+    // The public spellings are gone: the ordinary unknown-option error.
+    assert_eq!(
+        last_error(&parse(&["--resume", "abc"])),
+        "Unknown option: --resume"
+    );
+    assert_eq!(last_error(&parse(&["-r", "abc"])), "Unknown option: -r");
+
+    // The internal wire the terminal UI's agent is started with still selects.
+    assert_eq!(
+        parse(&["--unharnessed-resume=abc"]).resume.as_deref(),
+        Some("abc")
+    );
+    assert_eq!(
+        parse(&["--unharnessed-resume", "abc"]).resume.as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
 fn list_models_arrives_only_through_the_internal_verb() {
     // A user spelling the old flag gets the ordinary unknown-option error.
     assert_eq!(last_error(&parse(&["--list-models"])), "Unknown option: --list-models");
@@ -222,13 +214,6 @@ fn at_file_after_separator_is_a_message() {
     let parsed = parse(&["--", "@foo"]);
     assert_eq!(parsed.file_args.len(), 0);
     assert_eq!(parsed.messages, ["@foo"]);
-}
-
-#[test]
-fn resume_does_not_consume_an_at_file_as_selector() {
-    let parsed = parse(&["--resume", "@x"]);
-    assert!(parsed.resume_bare);
-    assert_eq!(parsed.file_args, ["x"]);
 }
 
 // Fixes from the wave-2 review: value flags consume an `@file` value,
