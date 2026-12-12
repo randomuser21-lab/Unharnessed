@@ -518,10 +518,12 @@ impl BlockJournal {
             return false;
         };
         // `expanded` and `retired` are read as written so an edited or
-        // older journal is interpreted exactly as it says. Only `expanded:true`
-        // (from `decompress`) and `retired:true` are produced today: a
-        // re-compress always allocates a NEW block id, so no route writes
-        // `expanded:false` back, and nothing retires a block yet. The other two
+        // older journal is interpreted exactly as it says. A re-compress always
+        // allocates a NEW block id, so no route writes `expanded:false` back;
+        // `retired:true` IS written, by
+        // `compact_session::block_cut::resolve_cut_around_blocks` when a base
+        // compaction's cut would strand an active block
+        // (`Session::append_compression_block_state` commits it). The other two
         // directions stay honoured — they are states of the format, not routes
         // of this build — and a hand-edited `false`/`retired:false` re-masks.
         if let Some(expanded) = state.expanded {
@@ -551,6 +553,17 @@ impl BlockJournal {
             .iter()
             .rev()
             .find(|block| block.block.block_id == block_id)
+    }
+
+    /// Whether this journal holds ANY row for `block_id`: a parseable block or
+    /// a tombstone (a `compression_block` row this build cannot read).
+    ///
+    /// This is the "does the session know it" question, which the FILE-wide
+    /// journal answers; [`Self::get`] is the "what does this branch fold"
+    /// question, which only a branch-scoped journal can answer.
+    #[must_use]
+    pub fn contains(&self, block_id: &str) -> bool {
+        self.get(block_id).is_some() || self.tombstones.iter().any(|id| id == block_id)
     }
 
     /// The block ids a row of this journal owns but this build cannot parse.

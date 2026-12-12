@@ -80,6 +80,7 @@ fn context(
         messages,
         rows,
         folded,
+        branch: std::collections::HashSet::new(),
         thinking_level: "off".to_string(),
         service_tier: None,
         model: None,

@@ -360,6 +360,23 @@ impl ContextStatus {
 /// masked/served token counts are read from the same walk the rebuild serves.
 #[must_use]
 pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextStatus {
+    context_status(rt, session, true)
+}
+
+/// [`acp_context_status`], and whether the caller needs the foldable plan.
+///
+/// The plan is the most expensive part of the readout — it clones every served
+/// and masked message, estimates each body and runs the planner over them — and
+/// only the `acp_status` TEXT consumes it. The ACP `_meta.unharnessed.context`
+/// update reads four numbers and is published on every assistant message, so it
+/// asks for `false` and the work is not done at all (it used to be computed and
+/// thrown away once per turn).
+#[must_use]
+pub fn acp_context_status_for_meta(rt: &AcpRuntime, session: &SessionManager) -> ContextStatus {
+    context_status(rt, session, false)
+}
+
+fn context_status(rt: &AcpRuntime, session: &SessionManager, with_foldable: bool) -> ContextStatus {
     let context = session.active_context();
     let estimate = estimate_context_tokens(&context.messages);
     // R5: the same three inputs as the live trigger and
@@ -407,8 +424,35 @@ pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextS
         })
         .map(estimate_tokens)
         .sum();
+    // THE ESTIMATOR DOES NOT SEE A FOLD. `estimate_context_tokens` anchors on
+    // the last assistant usage and adds only what follows it; the masked rows a
+    // fold removed sat BEFORE that anchor (they were part of the measured
+    // prompt), so the fold's saving never reaches the number, while the served
+    // fold line is counted on top of it. The readout then published "~24 000
+    // tokens saved" next to an unchanged (or larger) estimate, and the model
+    // re-folded what it had just folded.
+    //
+    // This is a BAND-AID, not a fix: the estimate is still the anchored one and
+    // is still wrong in the other direction (it cannot see a fold that happened
+    // before the anchor, and the arm threshold keeps reading the same number —
+    // `threshold_due` is fed the same messages). It only removes the part of the
+    // error that is knowable here: a saving whose fold line is served AFTER the
+    // anchor is a saving the anchor cannot have measured, so it is subtracted.
+    // A fold line BEFORE the anchor was already folded into the measured prompt,
+    // so subtracting it there would count the saving twice.
+    // With no anchor at all the estimate is already the sum of the SERVED
+    // messages (the masked rows are not among them), so nothing is subtracted.
+    let folded_after_anchor = context
+        .last_fold_message_index()
+        .zip(estimate.last_usage_index)
+        .is_some_and(|(fold, anchor)| fold > anchor);
+    let estimate_tokens = if folded_after_anchor {
+        estimate.tokens.saturating_sub(masked_tokens.saturating_sub(summary_tokens))
+    } else {
+        estimate.tokens
+    };
     ContextStatus {
-        estimate_tokens: estimate.tokens,
+        estimate_tokens,
         window: rt.window,
         threshold,
         served_messages: context.messages.len(),
@@ -416,7 +460,11 @@ pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextS
         masked_entries: context.folded.len(),
         masked_tokens,
         summary_tokens,
-        foldable: compressible_spans(rt, session),
+        foldable: if with_foldable {
+            compressible_spans(rt, session)
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -472,14 +520,29 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
     }
     let context = session.active_context();
     let entries = branch_entries(&context);
-    let journal = match BlockJournal::scan(session.retained_entries()) {
+    // The branch's journal, not the file's: a hit is a promise that the same
+    // branch can render that text (`decompress`), so a block a rewind left off
+    // this branch is neither listed nor its summary searched. The file-wide
+    // scan listed it while the originals half of this same answer (which walks
+    // the branch) stayed silent, and `decompress` then refused the block with
+    // "covers rows this branch no longer holds".
+    let branch_ids = context.branch_entry_ids();
+    let journal = match BlockJournal::scan_on_branch(session.retained_entries(), &branch_ids) {
         Ok(journal) => journal,
         Err(error) => return format!("search_context: {error}"),
     };
     let mut hits: Vec<Hit> = Vec::new();
     // Blocks first (journal order), then the folded originals (branch order):
     // both derive from the file, so the same session answers the same list.
-    for block in journal.blocks() {
+    // A branch-scoped journal keeps every block row of the FILE (only the
+    // transitions are scoped), so the rows this branch holds are selected here:
+    // a block whose own row a rewind left behind is not a promise this branch
+    // can keep.
+    for block in journal
+        .blocks()
+        .iter()
+        .filter(|block| block.is_anchored_on(&branch_ids))
+    {
         let state = if block.retired {
             "retired"
         } else if block.expanded {
@@ -692,6 +755,30 @@ impl BlockOutcome {
             ),
         }
     }
+
+    /// The `toFile` line for a block this call did NOT write, so the receipt
+    /// names what the file is missing instead of silently shipping a partial
+    /// archive.
+    fn skipped_line(&self, block_id: &str) -> String {
+        match self {
+            Self::Expand { maskable: true } => String::new(),
+            Self::Expand { maskable: false } => format!(
+                "- {block_id} NOT written: it covers rows this branch no longer holds, so the \
+                 branch holds none of its text"
+            ),
+            Self::AlreadyExpanded => format!(
+                "- {block_id} NOT written: it was already expanded, so its rows are already \
+                 served in the context — read them there (or `decompress {{\"refs\":[…]}}` \
+                 for one of them)"
+            ),
+            Self::Retired => format!(
+                "- {block_id} NOT written: it is retired (kept for audit, it never masks again)"
+            ),
+            Self::Unparsable => format!(
+                "- {block_id} NOT written: it has a journal row this build cannot parse"
+            ),
+        }
+    }
 }
 
 /// Run a `decompress` call.
@@ -743,35 +830,69 @@ pub async fn acp_decompress(
     let mut session = rt.session.lock().await;
     let context = session.active_context();
     let entries = branch_entries(&context);
-    let journal = BlockJournal::scan(session.retained_entries())
-        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
-    // R13: THE domain of "on the branch" — the rows this branch serves plus
-    // the rows an active block masks — is [`SessionContext::branch_entry_ids`].
-    // Two domains for one notion is what made a block straddling a
-    // base-compaction boundary permanently unfoldable, so `decompress` no
-    // longer recomputes the union inline: it consumes the predicate.
+    // R13: THE domain of "on the branch" — the rows this branch serves, the
+    // rows an active block hides and the covered rows a coverage hides without
+    // rendering — is [`SessionContext::branch_entry_ids`].
     let branch_ids: HashSet<&str> = context.branch_entry_ids();
+    // TWO journals, on purpose, because two questions are asked:
+    //
+    // - the FILE's: "does this id exist, and is its row even parseable?" — the
+    //   allocator's view, so an id from another branch is answered by this
+    //   session's journal (tombstones included) and an unknown one is refused;
+    // - the BRANCH's ([`BlockJournal::scan_on_branch`], the rebuild's own
+    //   fold): "may this branch write a transition for it?" A transition row is
+    //   a row like any other, so it belongs to the branch that wrote it. Reading
+    //   the file's transitions made a rewind between a block's row and its
+    //   `expanded` row answer "already expanded — its coverage is already
+    //   served" while the branch served the fold line: no tool could ever
+    //   unfold that block on that branch again.
+    let file_journal = BlockJournal::scan(session.retained_entries())
+        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
+    let journal = BlockJournal::scan_on_branch(session.retained_entries(), &branch_ids)
+        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
     let by_ref: HashMap<&str, &BranchEntry> = entries
         .iter()
         .map(|entry| (entry.reference.as_str(), entry))
         .collect();
 
+    // One id named twice is ONE block: two outcomes used to journal the same
+    // transition twice and print the line twice, for a state that changed once.
+    let mut seen: HashSet<&str> = HashSet::with_capacity(block_ids.len());
+    let block_ids: Vec<String> = block_ids
+        .iter()
+        .filter(|block_id| seen.insert(block_id.as_str()))
+        .cloned()
+        .collect();
+
     // Phase 1: resolve everything, write nothing.
     let mut outcomes: Vec<(String, BlockOutcome)> = Vec::with_capacity(block_ids.len());
     for block_id in &block_ids {
-        let outcome = match journal.get(block_id) {
-            Some(block) if block.retired => BlockOutcome::Retired,
-            Some(block) if block.expanded => BlockOutcome::AlreadyExpanded,
-            Some(block) => BlockOutcome::Expand {
-                maskable: block.coverage_is_on(&branch_ids),
-            },
-            None if journal.tombstones().iter().any(|id| id == block_id) => {
-                BlockOutcome::Unparsable
-            }
-            None => anyhow::bail!(
+        let outcome = if !file_journal.contains(block_id) {
+            anyhow::bail!(
                 "decompress: no block {block_id} in this session's journal ({})",
-                known_blocks(&journal)
-            ),
+                known_blocks(&file_journal)
+            )
+        } else if let Some(block) = journal.get(block_id) {
+            if block.retired {
+                BlockOutcome::Retired
+            } else if block.expanded {
+                BlockOutcome::AlreadyExpanded
+            } else {
+                BlockOutcome::Expand {
+                    maskable: block.coverage_is_on(&branch_ids),
+                }
+            }
+        } else if file_journal
+            .tombstones()
+            .iter()
+            .any(|id| id == block_id)
+        {
+            BlockOutcome::Unparsable
+        } else {
+            // The file holds the block row; this branch does not fold it, so a
+            // transition written here could not change what the branch serves.
+            // That is the honest off-branch answer, and it needs no write.
+            BlockOutcome::Expand { maskable: false }
         };
         outcomes.push((block_id.clone(), outcome));
     }
@@ -788,12 +909,6 @@ pub async fn acp_decompress(
 
     // `toFile`: the bytes go to disk and the context is left as it is.
     if let Some(path) = to_file {
-        if std::path::Path::new(path).exists() {
-            anyhow::bail!(
-                "decompress: {path} already exists — pass a new path (decompress never \
-                 overwrites a file)"
-            );
-        }
         let mut body = String::new();
         for (block_id, outcome) in &outcomes {
             let Some(block) = journal.get(block_id) else {
@@ -820,11 +935,53 @@ pub async fn acp_decompress(
             body.push_str(text);
         }
         let bytes = body.len();
-        std::fs::write(path, &body)
-            .map_err(|error| anyhow::anyhow!("decompress: write {path}: {error}"))?;
+        write_new_file(std::path::Path::new(path), &body)?;
+        // The receipt is the surface the model reads as a FACT, so it says what
+        // the file holds and what it does not: a skipped block (already
+        // expanded, retired, unparsable, off this branch) used to vanish from
+        // the answer, and the caller believed it had archived two blocks while
+        // the file held one.
+        let mut receipt = String::new();
+        for (block_id, outcome) in &outcomes {
+            let coverage = journal
+                .get(block_id)
+                .map_or(0, |block| block.block.coverage.len());
+            if matches!(outcome, BlockOutcome::Expand { maskable: true }) {
+                let _ = writeln!(
+                    receipt,
+                    "- {block_id} written: its {coverage} covered entr{}",
+                    if coverage == 1 { "y" } else { "ies" }
+                );
+            } else {
+                let _ = writeln!(receipt, "{}", outcome.skipped_line(block_id));
+            }
+        }
+        for (entry, text) in &restored {
+            let _ = writeln!(
+                receipt,
+                "- {} written ({} chars)",
+                entry.reference,
+                text.chars().count()
+            );
+        }
         return Ok(format!(
-            "decompress: {bytes} byte(s) written to {path} (the context was not inflated)"
+            "decompress: {bytes} byte(s) written to {path} (the file holds exactly these rows; \
+             the context was not inflated)\n{receipt}"
         ));
+    }
+
+    // C3: no call may re-inflate the context past the window it is served into.
+    //
+    // Nothing here used to consult the window, so one call naming every block
+    // (12 x 10k tokens) served 120k tokens, the next request overflowed, and the
+    // emergency compaction summarised away exactly the detail the call had just
+    // brought back. The estimate of the REBUILT context is walked exactly as the
+    // rebuild would serve it (masked rows dropped, active blocks' fold lines
+    // kept, expanded ones restored), and a call that would cross the threshold
+    // is refused BEFORE any transition is written, naming the blocks that would
+    // have to stay folded so the model can unfold by batch.
+    if let Some(refusal) = inflation_refusal(rt, &session, &context, &outcomes) {
+        anyhow::bail!("{refusal}");
     }
 
     // In place: journal one transition per active block, then rebuild once.
@@ -852,21 +1009,20 @@ pub async fn acp_decompress(
             .map_or(0, |block| block.block.coverage.len());
         lines.push(outcome.line(block_id, coverage));
     }
-    let rebuilt = super::rebuilt_context_after_compaction(&session);
+    // The rebuild only runs when a transition actually landed, and the receipt
+    // says exactly that: it used to claim "the context was rebuilt from the
+    // journal" on a call whose FIRST append failed, when `install_rebuilt` was
+    // never called and the live loop still served the pre-call context.
+    let mut rebuilt = Vec::new();
+    if !applied.is_empty() {
+        rebuilt = super::rebuilt_context_after_compaction(&session);
+    }
     drop(session);
     if !applied.is_empty() {
         install_rebuilt(rt, rebuilt).await;
     }
     if let Some(failure) = failure {
-        anyhow::bail!(
-            "{failure} \u{2014} the context was rebuilt from the journal; applied before the \
-             failure: {}",
-            if applied.is_empty() {
-                "none".to_string()
-            } else {
-                applied.join(", ")
-            }
-        );
+        anyhow::bail!("{}", expansion_failure_receipt(&failure, &applied));
     }
     let mut out = lines.join("\n");
     for (entry, text) in &restored {
@@ -891,6 +1047,29 @@ pub async fn acp_decompress(
 /// failure path is testable: the caller rebuilds whenever `applied` is
 /// non-empty, even when `failure` is set, so the journal and the live loop can
 /// never diverge (R7).
+/// The error a `decompress` returns when a transition could not be written,
+/// saying exactly what the call did to the live context.
+///
+/// It used to say "the context was rebuilt from the journal" unconditionally,
+/// including when the FIRST append failed and `install_rebuilt` was never
+/// called: the one message an operator reads while looking for what landed
+/// described an effect that had not happened. There are two cases, and they are
+/// named separately.
+pub(crate) fn expansion_failure_receipt(failure: &str, applied: &[&str]) -> String {
+    if applied.is_empty() {
+        format!(
+            "{failure} \u{2014} no transition reached the journal and the live context is \
+             unchanged"
+        )
+    } else {
+        format!(
+            "{failure} \u{2014} the live context was rebuilt from the journal; applied before \
+             the failure: {}",
+            applied.join(", ")
+        )
+    }
+}
+
 pub(crate) fn apply_expansions<'a>(
     transitions: &[&'a str],
     mut append: impl FnMut(&str) -> std::io::Result<String>,
@@ -906,6 +1085,155 @@ pub(crate) fn apply_expansions<'a>(
         applied.push(block_id);
     }
     (applied, None)
+}
+
+/// Why a `decompress` call must be refused, or `None`: unfolding every block
+/// it names would serve a context past the compaction threshold.
+///
+/// Nothing on this path used to consult the window, so one call naming twelve
+/// 10k-token blocks served 120k tokens, the next request overflowed, and the
+/// emergency compaction summarised away exactly the detail the call had just
+/// brought back. The delta is measured against the SAME readout `acp_status`
+/// renders (anchored estimate and threshold included), so the refusal names the
+/// number the model already read; each opened block brings back what its hidden
+/// rows weigh and gives up the fold line serving in their place.
+///
+/// The refusal names the blocks that would have to stay folded — the model can
+/// then unfold by batch — and nothing is written, so the call leaves no trace.
+fn inflation_refusal(
+    rt: &AcpRuntime,
+    session: &SessionManager,
+    context: &SessionContext,
+    outcomes: &[(String, BlockOutcome)],
+) -> Option<String> {
+    if rt.window == 0 {
+        // No window is known: there is nothing to judge the rebuilt size
+        // against, and refusing every call would be worse than serving it.
+        return None;
+    }
+    let opening: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|(block_id, outcome)| {
+            matches!(outcome, BlockOutcome::Expand { maskable: true }).then_some(block_id.as_str())
+        })
+        .collect();
+    if opening.is_empty() {
+        return None;
+    }
+    let status = context_status(rt, session, false);
+    let mut running = status.estimate_tokens;
+    let mut left_out: Vec<&str> = Vec::new();
+    for block_id in &opening {
+        // What the block gives up: the fold line it serves today (only an
+        // active, anchored block is in `opening`, so the line exists).
+        let line = context
+            .rows
+            .iter()
+            .filter(|row| row.reference.is_none())
+            .filter_map(|row| context.messages.get(row.message_index))
+            .filter(|message| fold_line_block_id(message) == Some(*block_id))
+            .map(estimate_tokens)
+            .next()
+            .unwrap_or(0);
+        // What it brings back: the rows it hides on this branch.
+        let restored: u64 = context
+            .folded
+            .iter()
+            .filter(|row| row.block_id == *block_id)
+            .map(|row| estimate_tokens(&row.message))
+            .sum();
+        let grown = running
+            .saturating_add(restored)
+            .saturating_sub(line);
+        if grown > status.threshold {
+            left_out.push(block_id);
+        } else {
+            running = grown;
+        }
+    }
+    if left_out.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "decompress: refusing to unfold — the rebuilt context would cross the compaction \
+         threshold ({} tokens; it is ~{} now). Nothing was written. Unfold by batch: {}. \
+         These would stay folded: {}.",
+        status.threshold,
+        status.estimate_tokens,
+        opening
+            .iter()
+            .filter(|block_id| !left_out.contains(block_id))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", "),
+        left_out.join(", ")
+    ))
+}
+
+/// The block id a served `<context-fold bN …>` line names (`None` for any other
+/// message).
+///
+/// The line is rendered by [`crate::context::fold_line`], whose header is
+/// `<context-fold {block_id}>` or `<context-fold {block_id} {spans}>`; the row
+/// itself only names the block's ENTRY id, which is not the block id.
+fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
+    let SessionAgentMessage::Custom(custom) = message else {
+        return None;
+    };
+    if custom.custom_type != crate::context::CONTEXT_FOLD {
+        return None;
+    }
+    let text = match &custom.content {
+        uh_types::ai::UserContent::Text(text) => text.as_str(),
+        uh_types::ai::UserContent::Blocks(blocks) => match blocks.first()? {
+            uh_types::ai::UserContentBlock::Text(text) => text.text.as_str(),
+            _ => return None,
+        },
+    };
+    let rest = text.strip_prefix("<context-fold ")?;
+    Some(rest.split([' ', '>']).next().unwrap_or_default())
+}
+
+/// Write `body` to `path` WITHOUT ever replacing an existing file, and leave
+/// nothing behind on a failed write.
+///
+/// Two guarantees, both from the tool's own promise ("decompress never
+/// overwrites a file"):
+///
+/// - the file is created with `create_new(true)` (and the house private mode),
+///   so a file that appears between any earlier check and this call makes the
+///   write FAIL instead of being truncated — a `Path::exists()` test followed by
+///   a plain `fs::write` is a TOCTOU window onto anything that writes the same
+///   path concurrently;
+/// - a write that fails part-way (a full disk) removes what it created: the
+///   partial file used to stay, and the next attempt on that path was refused
+///   with "already exists" for bytes the failed call had written itself.
+pub(crate) fn write_new_file(path: &std::path::Path, body: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    crate::platform::perms::set_private_mode(&mut options);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!(
+                "decompress: {} already exists — pass a new path (decompress never overwrites \
+                 a file)",
+                path.display()
+            );
+        }
+        Err(error) => {
+            anyhow::bail!("decompress: create {}: {error}", path.display());
+        }
+    };
+    if let Err(error) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+        // The body is incomplete: a partial archive that answers "already
+        // exists" to its own retry is worse than no file at all.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        anyhow::bail!("decompress: write {}: {error}", path.display());
+    }
+    Ok(())
 }
 
 /// The blocks a session journal holds, for an unknown-id refusal to name them.

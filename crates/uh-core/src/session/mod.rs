@@ -5,7 +5,7 @@ pub mod manager_ext;
 pub mod window;
 mod window_cache;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uh_types::session::{
     AgentMessage, CompactionSummaryMessage, CustomMessage, CustomMessageEntry, FileEntry,
@@ -268,6 +268,23 @@ pub struct SessionContext {
     /// straddling a block be refused by block name instead of reported as an
     /// unknown ref.
     pub folded: Vec<FoldedRow>,
+    /// Every entry id on the branch walk this context was built from, whatever
+    /// it renders: the served rows, the masked ones, and the rows that render
+    /// nothing at all (a block row, a settings change).
+    ///
+    /// It is [`Self::branch_entry_ids`]'s third source, and it exists for one
+    /// question the two rendered lists cannot answer: does the branch HOLD a
+    /// row? A covered row that renders nothing is retained by the branch but
+    /// reaches neither [`Self::rows`] nor [`Self::folded`], so without it
+    /// `decompress` declared a block nested under another one "off the branch"
+    /// and left it unfolded with no transition to write.
+    ///
+    /// It is the walk of the BRANCH, not of the file: a row the load did not
+    /// walk (a rewound leaf) is not here, which is what keeps a transition
+    /// written on an abandoned branch from applying to this one. A context
+    /// assembled by hand leaves it empty, which is the "rendered rows only"
+    /// domain such a fixture describes.
+    pub branch: HashSet<String>,
     pub thinking_level: String,
     pub service_tier: Option<uh_types::ai::ServiceTier>,
     pub model: Option<(String, String)>,
@@ -315,17 +332,53 @@ impl SessionContext {
     /// Every judgement about a block's coverage is made on this set, and only
     /// on it: the rebuild decides what to mask with it, and `decompress` decides
     /// whether unmasking would change what the branch serves with it (its
-    /// `branch_ids` is this same set, computed from `rows` and `folded`). Two
-    /// domains for one notion is what made a block straddling a base-compaction
-    /// boundary permanently unfoldable: the rebuild counted rows the branch no
-    /// longer serves, `decompress` did not.
+    /// `branch_ids` is this same set). Two domains for one notion is what made a
+    /// block straddling a base-compaction boundary permanently unfoldable: the
+    /// rebuild counted rows the branch no longer serves, `decompress` did not.
+    ///
+    /// Three sources, because a retained row can be rendered, hidden **and**
+    /// addressed, or neither:
+    ///
+    /// - the served rows ([`Self::rows`]);
+    /// - the rows an active block hides that still render a message
+    ///   ([`Self::folded`], what `compress` ranges resolve against);
+    /// - the rows the branch holds that render nothing at all
+    ///   ([`Self::branch`]): a covered block row, a covered settings change.
+    ///   They are retained and visible to the journal, but the two lists above
+    ///   drop them, so they used to fall out of the domain and a block nesting
+    ///   another was told its coverage had left the branch.
     #[must_use]
-    pub fn branch_entry_ids(&self) -> std::collections::HashSet<&str> {
+    pub fn branch_entry_ids(&self) -> HashSet<&str> {
         self.rows
             .iter()
             .map(|row| row.entry_id.as_str())
             .chain(self.folded.iter().map(|row| row.entry_id.as_str()))
+            .chain(self.branch.iter().map(String::as_str))
             .collect()
+    }
+
+    /// The message index of the LAST `<context-fold …>` line this branch
+    /// serves (`None` when it serves no fold).
+    ///
+    /// The context estimate anchors on the last assistant usage; a fold line
+    /// built after that anchor was measured is invisible to the anchor (the
+    /// masked rows it replaced were already inside the measured prompt), so the
+    /// status has to know whether the anchor precedes it.
+    #[must_use]
+    pub fn last_fold_message_index(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .filter(|row| row.reference.is_none())
+            .filter_map(|row| {
+                let message = self.messages.get(row.message_index)?;
+                matches!(
+                    message,
+                    AgentMessage::Custom(custom)
+                        if custom.custom_type == crate::context::CONTEXT_FOLD
+                )
+                .then_some(row.message_index)
+            })
+            .max()
     }
 
     /// The `(ref, message)` couples of the served context, in model order:
@@ -412,7 +465,7 @@ impl BlockMasks {
             let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
             masks.folds.insert(
                 block.entry_id.clone(),
-                format!("{header}\n\n{}", block.block.summary),
+                crate::context::fold_line(&header, &block.block.summary, true),
             );
             for id in block.masked_on(served) {
                 masks
@@ -617,6 +670,10 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         messages,
         rows,
         folded,
+        branch: rendered
+            .iter()
+            .filter_map(|&index| entries[index].id().map(str::to_string))
+            .collect(),
         thinking_level,
         service_tier,
         model,
@@ -776,6 +833,7 @@ fn empty_context() -> SessionContext {
         messages: Vec::new(),
         rows: Vec::new(),
         folded: Vec::new(),
+        branch: HashSet::new(),
         thinking_level: "off".to_string(),
         service_tier: None,
         model: None,

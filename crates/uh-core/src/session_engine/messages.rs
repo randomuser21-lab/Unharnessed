@@ -666,7 +666,21 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 // passes block content through (the request's cacheable
                 // shape is the array either way).
                 let content = match custom.content.clone() {
-                    UserContent::Text(text) => UserContent::Blocks(vec![text_block(text)]),
+                    UserContent::Text(text) => UserContent::Blocks(vec![text_block(
+                        // A fold line is model-authored text served in the user
+                        // role. It is bracketed where it is BUILT
+                        // (`context::fold_line`); this is the last line of
+                        // defence, for a row a hand edit or an older build wrote
+                        // unwrapped, so the model never reads a summary with the
+                        // user's authority. The inner `<context-fold` sequences
+                        // are escaped here too, so a row that OPENS one of its
+                        // own cannot escape the bracket we add around it.
+                        if custom.custom_type == crate::context::CONTEXT_FOLD {
+                            crate::context::bracket_fold_body(&text)
+                        } else {
+                            text
+                        },
+                    )]),
                     blocks @ UserContent::Blocks(_) => blocks,
                 };
                 AgentMessage::User(UserMessage {
@@ -1841,6 +1855,7 @@ state
             messages,
             rows,
             folded: Vec::new(),
+            branch: std::collections::HashSet::new(),
             thinking_level: "off".to_string(),
             service_tier: None,
             model: None,
