@@ -135,9 +135,36 @@ impl Writer {
         {
             Ok(file) => {
                 sink.live = Some(file);
+                self.purge();
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// Remove the archives past the retention: a `keep` lowered between two
+    /// runs used to leave `.3`..`.5` on disk for the lifetime of the machine,
+    /// so `(keep + 1) X cap` was not a real disk bound.
+    fn purge(&self) {
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        let Some(name) = self.path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let index = file
+                .to_str()
+                .and_then(|file| file.strip_prefix(name))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.parse::<u32>().ok());
+            if index.is_some_and(|index| index > self.keep) {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
