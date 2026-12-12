@@ -42,6 +42,14 @@ pub type JsonMap = serde_json::Map<String, serde_json::Value>;
 pub struct JsNumber(pub f64);
 
 impl JsNumber {
+    /// Checked constructor: `None` when the value is not finite - JSON has
+    /// no NaN/Infinity, and a non-finite [`JsNumber`] serializes to `null`,
+    /// which fails to read back.
+    #[must_use]
+    pub fn new(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self(value))
+    }
+
     #[must_use]
     pub fn as_f64(self) -> f64 {
         self.0
@@ -73,6 +81,15 @@ impl From<u64> for JsNumber {
 impl Serialize for JsNumber {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let v = self.0;
+        if !v.is_finite() {
+            // JSON has no NaN/Infinity: delegating to serde_json here would
+            // silently write `null`, which fails to read back (the visitor
+            // below has no unit arm). Fail loudly at the write instead, so
+            // a non-finite value is caught at its source.
+            return Err(serde::ser::Error::custom(
+                "JsNumber must be finite (JSON has no NaN/Infinity)",
+            ));
+        }
         if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9.007_199_254_740_992e15 {
             // The guard proves the conversion exact: whole value, |v| <= 2^53.
             #[allow(clippy::cast_possible_truncation)]
@@ -102,7 +119,13 @@ impl<'de> Deserialize<'de> for JsNumber {
                 Ok(JsNumber(v as f64))
             }
             fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(JsNumber(v))
+                // A huge literal (1e400) parses to inf: reject it rather
+                // than storing a value that would serialize to null.
+                if v.is_finite() {
+                    Ok(JsNumber(v))
+                } else {
+                    Err(E::custom("JsNumber must be finite (JSON has no NaN/Infinity)"))
+                }
             }
         }
         deserializer.deserialize_any(V)
