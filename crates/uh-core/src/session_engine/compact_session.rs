@@ -24,10 +24,10 @@ use crate::session::manager::SessionManager;
 // `super::compaction_utils::` path literals resolving unchanged.
 mod summarization;
 
-// Reversible context editing: disk-backed side store of removed tool results
-// (`compress` / `decompress` / `search_context`). Host-side logic lives in the
-// child; the REPL surface reaches it through the `context.*` host handlers.
-pub mod context_store;
+// The REPL's generic byte scratchpad (a disk-backed key -> content map) behind
+// the `context.*` host handlers. It is NOT the compaction mechanism: dynamic
+// compaction lives on the session journal (`mod acp` below).
+pub mod scratchpad;
 // Agent-driven dynamic compaction (billion-context style): `<acp>` history tags
 // and the `compress` / `acp_status` tools the model drives itself. The gentle /
 // emergency nudge that drives adoption lives in the child; both are adapted from

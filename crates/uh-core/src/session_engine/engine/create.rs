@@ -349,16 +349,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // built (`set_agent` below).
     let acp_enabled = compaction_settings.agent_driven.unwrap_or(false);
     let acp_runtime = if acp_enabled {
-        let store = {
-            let session = wiring.session.lock().await;
-            crate::session_engine::compact_session::context_store::ContextSideStore::under_session(
-                session.get_session_dir(),
-            )
-        };
         Some(Arc::new(
             crate::session_engine::compact_session::acp::AcpRuntime::new(
                 wiring.session.clone(),
-                store,
                 model.context_window,
                 compaction_settings
                     .keep_recent_tokens

@@ -435,20 +435,20 @@ impl AgentTool for AcpToolDefinitionBridge {
                         .get("limit")
                         .and_then(serde_json::Value::as_u64)
                         .map(|value| value as usize);
-                    super::compact_session::acp::acp_search(&runtime, query, limit)
+                    let session = runtime.session.lock().await;
+                    super::compact_session::acp::acp_search(&session, query, limit)
                 }
                 "decompress" => {
-                    let block_id = params
-                        .get("blockId")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default();
+                    // Two selectors, both optional in the schema: a call may
+                    // carry either or both, and the executor names the
+                    // missing one when neither is there.
+                    let block_ids = string_list(&params, "blockIds");
+                    let refs = string_list(&params, "refs");
                     let to_file = params.get("toFile").and_then(serde_json::Value::as_str);
-                    let full = params
-                        .get("full")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    super::compact_session::acp::acp_decompress(&runtime, block_id, to_file, full)
-                        .await?
+                    super::compact_session::acp::acp_decompress(
+                        &runtime, &block_ids, &refs, to_file,
+                    )
+                    .await?
                 }
                 other => anyhow::bail!("unknown acp tool {other}"),
             };
@@ -460,6 +460,19 @@ impl AgentTool for AcpToolDefinitionBridge {
             })
         })
     }
+}
+
+/// The trimmed non-empty strings of an optional JSON string array argument.
+fn string_list(params: &serde_json::Value, key: &str) -> Vec<String> {
+    let Some(values) = params.get(key).and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    values
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
 }
 
 /// Wrap a definition in the loop's tool trait.
