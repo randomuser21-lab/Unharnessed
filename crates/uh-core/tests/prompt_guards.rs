@@ -34,8 +34,8 @@ use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
 };
 use uh_core::session_engine::compact_session::nudge::{
-    render_fold_request, render_nudge, NudgeVoice, EMERGENCY_HEADER, FOLD_REQUEST, GENTLE_HEADER,
-    NUDGE_HOW_TO_COMPRESS, REFUSAL_RIGHT,
+    render_fold_request, render_nudge, FOLD_REQUEST, GENTLE_HEADER, NUDGE_HOW_TO_COMPRESS,
+    REFUSAL_RIGHT,
 };
 use uh_core::session_engine::messages::{
     create_context_compaction_request_message, create_context_compaction_request_message_with,
@@ -1330,11 +1330,10 @@ fn acp_section_prose() -> String {
 /// One nudge as a boundary renders it: the raw window (never the estimate), one
 /// compressible range and one folded block, so the text under test is the one a
 /// request tail really carries when the engine asks for a fold.
-fn rendered_nudge(voice: NudgeVoice) -> String {
+fn rendered_nudge() -> String {
     render_nudge(
-        voice,
         "Context window: 200000 tokens",
-        vec![("m00001".to_string(), "m00042".to_string(), 42, 12_000)],
+        &[("m00001".to_string(), "m00042".to_string(), 42, 12_000)],
         "Active blocks (1): b1=m00010–m00020",
     )
 }
@@ -1436,8 +1435,7 @@ const ACP_FOLD_CLAUSES: &[(&str, &str)] = &[
 fn fold_texts() -> Vec<(&'static str, String)> {
     vec![
         ("system section", acp_section_prose()),
-        ("gentle nudge", rendered_nudge(NudgeVoice::Gentle)),
-        ("emergency nudge", rendered_nudge(NudgeVoice::Emergency)),
+        ("nudge", rendered_nudge()),
         ("forced turn", rendered_forced_turn()),
     ]
 }
@@ -1546,30 +1544,29 @@ fn the_forced_turn_carries_the_whole_fold_contract() {
     assert!(bare.contains("say so in one line"), "the bare request must still offer the way out");
 }
 
-/// The two voices and the forced turn must agree on the rights of a model that
+/// The nudge and the forced turn must agree on the rights of a model that
 /// cannot fold: without "not a new task" the tail reads as a fresh instruction,
 /// and without the refusal line the only sanctioned answer is a fold.
 #[test]
-fn both_voices_state_the_frame_and_the_way_out() {
-    for voice in [NudgeVoice::Gentle, NudgeVoice::Emergency] {
-        let text = rendered_nudge(voice);
-        assert!(text.contains("engine-issued, not a new task"), "no frame in {voice:?}");
-        assert!(text.contains(REFUSAL_RIGHT), "no way out in {voice:?}");
-        assert!(text.contains("Compressible ranges (1,"), "no ranges in {voice:?}");
-        assert!(text.contains("Active blocks (1)"), "no block map in {voice:?}");
-        assert!(text.contains(NUDGE_HOW_TO_COMPRESS), "no writing rules in {voice:?}");
-        // The philosophy left the system section (it was paid twice): the
-        // nudge is now its only home, so both voices must carry it.
-        assert!(
-            text.contains(compress_tools::COMPRESS_PHILOSOPHY),
-            "the philosophy is in NO text: it left the section and {voice:?} does not carry it"
-        );
-        assert!(text.contains(FOLD_REQUEST), "no fold request in {voice:?}");
-        assert!(!text.contains('%'), "a nudge states a percentage:\n{text}");
-        // The headers are the voice, and only one of them is present.
-        assert_eq!(text.contains(GENTLE_HEADER), matches!(voice, NudgeVoice::Gentle));
-        assert_eq!(text.contains(EMERGENCY_HEADER), matches!(voice, NudgeVoice::Emergency));
-    }
+fn the_nudge_states_the_frame_and_the_way_out() {
+    let text = rendered_nudge();
+    assert!(text.contains("engine-issued, not a new task"), "no frame");
+    assert!(text.contains(REFUSAL_RIGHT), "no way out");
+    assert!(text.contains("Compressible ranges (1,"), "no ranges");
+    assert!(text.contains("Active blocks (1)"), "no block map");
+    assert!(text.contains(NUDGE_HOW_TO_COMPRESS), "no writing rules");
+    // The philosophy left the system section (it was paid twice): the nudge is
+    // now its only home, so it must carry it.
+    assert!(
+        text.contains(compress_tools::COMPRESS_PHILOSOPHY),
+        "the philosophy is in NO text: it left the section and the nudge does not carry it"
+    );
+    assert!(text.contains(FOLD_REQUEST), "no fold request");
+    assert!(!text.contains('%'), "a nudge states a percentage:\n{text}");
+    // One voice, one header — and never the promise of a stronger alert this
+    // fork has no band left to send.
+    assert!(text.contains(GENTLE_HEADER));
+    assert!(!text.contains("stronger alert"), "the nudge promises an alert that cannot come");
     let forced = rendered_forced_turn();
     assert!(forced.contains("engine-issued, not a new task"));
     assert!(forced.contains(compress_tools::COMPRESS_PHILOSOPHY), "the forced turn drops the philosophy");
@@ -1578,12 +1575,11 @@ fn both_voices_state_the_frame_and_the_way_out() {
     assert!(forced.contains("Active blocks (1)"), "the forced turn drops the block map");
     assert!(!forced.contains('%'), "the forced turn states a percentage:\n{forced}");
     // The two paths must agree on the rules, not merely both be non-empty.
-    let gentle = rendered_nudge(NudgeVoice::Gentle);
-    let emergency = rendered_nudge(NudgeVoice::Emergency);
+    let nudge = rendered_nudge();
     for (clause, needle) in ACP_FOLD_CLAUSES {
         assert!(
-            gentle.contains(needle) && emergency.contains(needle) && forced.contains(needle),
-            "`{clause}` is missing from one of the three fold texts"
+            nudge.contains(needle) && forced.contains(needle),
+            "`{clause}` is missing from one of the two fold texts"
         );
     }
 }

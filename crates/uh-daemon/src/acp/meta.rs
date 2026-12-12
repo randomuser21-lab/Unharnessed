@@ -146,12 +146,12 @@ pub struct UnharnessedContextFoldMeta {
     pub gain: u64,
 }
 
-/// A nudge that fired: its band as the threshold it is (`45`, `75`, `95`) and
-/// the text the next request carries. The consumed percentage of the context
-/// is deliberately absent: the model is asked to fold, not told how full it is.
+/// A nudge that fired: its band as the threshold it is (`45`, `75`) and the
+/// text the next request carries. The consumed percentage of the context is
+/// deliberately absent: the model is asked to fold, not told how full it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnharnessedContextNudgeMeta {
-    /// `45`, `75` or `95`: the band's threshold, not the context's fill.
+    /// `45` or `75`: the band's threshold, not the context's fill.
     pub band: u64,
     /// The exact text appended to the next request's tail.
     pub text: String,
@@ -162,8 +162,8 @@ pub struct UnharnessedContextNudgeMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedContextCompactionRequestMeta {
-    /// `45`, `75`, `95`, or absent below every band (a `/compact` outside
-    /// any band still admits the turn).
+    /// `45`, `75`, or absent below every band (a `/compact` outside any band
+    /// still admits the turn).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub band: Option<u64>,
     /// `true` for the engine's escalation, `false` for the user's `/compact`.
@@ -184,7 +184,7 @@ pub struct UnharnessedContextMeta {
     /// What those blocks save: the masked tokens minus the summaries serving
     /// in their place.
     pub saved_tokens: u64,
-    /// `45`, `75` or `95` when the estimate sits in a nudge band.
+    /// `45` or `75` when the estimate sits in a nudge band.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub band: Option<u64>,
 }

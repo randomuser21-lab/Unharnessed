@@ -631,7 +631,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // instrumented stream seam (wired above) feeds at each summary.
     session.set_timing_stats(request_timing_wiring.stats_handle());
     // Agent-driven adoption nudge (billion-context style): the turn boundary
-    // reads this runtime to inject the gentle / emergency nudge.
+    // reads this runtime to arm the nudge.
     session.set_acp_runtime(acp_runtime.clone());
     // The one nudge / escalation state the request seam already holds, and the
     // policy the boundaries read (`compaction.agentDriven` / `forceTurn`).
