@@ -56,7 +56,13 @@
 //! 17. the folded/foldable numbers are labelled with positions (`m{start:05}`)
 //!     instead of the rows' persisted refs;
 //! 18. a foldable run that spans an active block is offered as foldable (the
-//!     batch would then be refused as straddling the block).
+//!     batch would then be refused as straddling the block);
+//! 19. a block whose coverage a rewind left off the branch is COUNTED as
+//!     active, so the same readout says "1 active block(s) mask 0 entries" and
+//!     `_meta.unharnessed.context.blocks` names a block that hides nothing
+//!     (the count must be the masking walk's, not the journal's; the journal's
+//!     answer — "covers rows this branch no longer holds" — belongs to the
+//!     block's own `decompress` receipt).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -317,7 +323,9 @@ pub struct ContextStatus {
     pub threshold: u64,
     /// The served messages (block fold lines included).
     pub served_messages: usize,
-    /// The active blocks' ids, sorted.
+    /// The active blocks' ids, sorted: the blocks that mask at least one row
+    /// of the served branch (a block whose coverage a rewind left off the
+    /// branch is journaled, not active here).
     pub blocks: Vec<String>,
     /// The rows those blocks mask.
     pub masked_entries: usize,
@@ -345,8 +353,8 @@ impl ContextStatus {
     }
 }
 
-/// Read the context status: the estimate, the window, the threshold, what the
-/// active blocks mask and what is left foldable.
+/// Read the context status: the estimate, the window, the threshold, which
+/// blocks mask what and what is left foldable.
 ///
 /// Every ref is a row's persisted `mNNNNN`; no count is positional. The
 /// masked/served token counts are read from the same walk the rebuild serves.
@@ -370,26 +378,21 @@ pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextS
         .iter()
         .map(|row| estimate_tokens(&row.message))
         .sum();
-    // R8: count from the JOURNAL, not from what currently masks. A block whose
-    // coverage a rewind removed still exists and still answers `decompress b1`
-    // ("covers rows this branch no longer holds"), so announcing it as absent
-    // contradicted the tool. The journal is the block count; the masked figures
-    // stay the served walk's.
-    let mut blocks: Vec<String> = match BlockJournal::scan(session.retained_entries()) {
-        Ok(journal) => journal
-            .blocks()
-            .iter()
-            .filter(|block| !block.expanded && !block.retired)
-            .map(|block| block.block.block_id.clone())
-            .collect(),
-        // An unreadable journal serves the context unmasked; report what the
-        // served walk sees rather than inventing block ids.
-        Err(_) => context
-            .folded
-            .iter()
-            .map(|row| row.block_id.clone())
-            .collect(),
-    };
+    // Failure 19: the active blocks are the ones that MASK on the branch this
+    // readout serves — the same walk that produced `masked_entries` and
+    // `masked_tokens`, so the four numbers of the readout can never contradict
+    // each other. Counting the journal instead (the R8 rule) made a rewind
+    // before a block print "1 active block(s) mask 0 entries" and put `b1` in
+    // `_meta.unharnessed.context.blocks` while nothing was folded: the block is
+    // journaled and still answers `decompress b1` ("covers rows this branch no
+    // longer holds"), but from the served view it masks nothing, and `saved
+    // tokens` was already 0. Two notions, two surfaces: the journal's answer
+    // stays in the `decompress` receipt, the status reports what is served.
+    let mut blocks: Vec<String> = context
+        .folded
+        .iter()
+        .map(|row| row.block_id.clone())
+        .collect();
     blocks.sort_unstable();
     blocks.dedup();
     let summary_tokens: u64 = context
