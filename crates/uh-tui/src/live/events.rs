@@ -143,7 +143,7 @@ impl Session {
             // unchanged frames off the terminal, now it also keeps the whole
             // screen from being laid out four times for one visible change.
             if self.fresh || turned || animated {
-                self.desk.draw(terminal, &self.chat, now)?;
+                self.desk.draw(terminal, &mut self.chat, now)?;
             }
             // The frame a key or a paste asked for is drawn; only what
             // changes the screen keeps the pace after it.

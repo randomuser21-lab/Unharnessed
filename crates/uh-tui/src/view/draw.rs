@@ -40,7 +40,13 @@ use self::panel::{panel, rail};
 /// Draws the screen. `kept` holds what the frame before it laid out and
 /// that has not moved since.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &mut Kept) -> Screen {
+pub(crate) fn draw(
+    canvas: &mut Canvas,
+    chat: &mut Chat,
+    ui: &Ui,
+    now: f64,
+    kept: &mut Kept,
+) -> Screen {
     let (w, h) = (canvas.width, canvas.height);
     if w < 44 || h < 12 {
         let note = fit(
@@ -105,10 +111,12 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, now: f64, kept: &m
         hits.retain(|hit| hit.y < covered);
         spots.extend(picks);
     }
-    // The read-only plan panel, over the conversation's last rows.
+    // The read-only plan panel, over the conversation's last rows: the plan
+    // the session holds, read when a signal said it may have changed and
+    // never here, on the frame path.
     if ui.todo {
-        let state = crate::todo::read(chat.saved.as_ref()).unwrap_or_default();
-        if let Some(covered) = crate::todo::draw(canvas, &state, area) {
+        chat.plan.refresh(chat.saved.as_ref());
+        if let Some(covered) = crate::todo::draw(canvas, chat.plan.state(), area) {
             hits.retain(|hit| hit.y < covered);
         }
     }
@@ -1423,11 +1431,11 @@ mod tests {
 
     #[test]
     fn the_kernel_panel_does_not_show_the_plan_without_anything_toggled() {
-        let (root, chat) = saved_with_plan("panel");
+        let (root, mut chat) = saved_with_plan("panel");
         let ui = Ui::default();
         let mut canvas = Canvas::new(140, 40);
         let mut kept = Kept::default();
-        draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
+        draw(&mut canvas, &mut chat, &ui, 0.0, &mut kept);
         let shown = canvas.text(0, 0, 139, 39);
         assert!(!shown.contains("[ ] (1) first step"), "{shown}");
         assert!(!shown.contains("[~] (2) second step"), "{shown}");
@@ -1437,14 +1445,14 @@ mod tests {
 
     #[test]
     fn the_toggled_plan_panel_shows_the_plan_on_a_narrower_screen() {
-        let (root, chat) = saved_with_plan("floating");
+        let (root, mut chat) = saved_with_plan("floating");
         let ui = Ui {
             todo: true,
             ..Ui::default()
         };
         let mut canvas = Canvas::new(80, 24);
         let mut kept = Kept::default();
-        draw(&mut canvas, &chat, &ui, 0.0, &mut kept);
+        draw(&mut canvas, &mut chat, &ui, 0.0, &mut kept);
         let shown = canvas.text(0, 0, 79, 23);
         assert!(shown.contains("[ ] (1) first step"), "{shown}");
         assert!(shown.contains("[~] (2) second step"), "{shown}");

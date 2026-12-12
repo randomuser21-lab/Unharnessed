@@ -321,6 +321,8 @@ pub(crate) struct Chat {
     /// The saved conversation the session writes to, as the agent names
     /// it: its id and its file, either of which `--resume` takes.
     pub saved: Option<(String, String)>,
+    /// The plan panel's state, read on a signal rather than on a frame.
+    pub plan: crate::todo::Panel,
     /// A saved conversation is coming back: the agent replays its turns.
     loading: bool,
     /// The kernel came back with the saved variables: the next list of them is no news.

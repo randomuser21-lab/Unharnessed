@@ -289,6 +289,10 @@ impl Chat {
     /// The conversation went back to before turn `turn`: that turn and
     /// what came after it are no longer in it.
     pub(super) fn forget(&mut self, turn: usize) {
+        // Going back reloads the plan from the branch the conversation returns
+        // to (`TodoDriver::reload_from_branch`): what the panel holds is the
+        // abandoned branch's.
+        self.plan.changed();
         self.turns.truncate(turn);
         self.ids.retain(|_, kept| *kept < turn);
         let gone = |kept: &usize| *kept >= turn;
