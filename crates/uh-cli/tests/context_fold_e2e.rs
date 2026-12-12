@@ -123,6 +123,7 @@ fn row_ref(file: &Path, needle: &str) -> (String, u64) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Four numbered phases against the journal.
 fn a_journaled_block_masks_its_coverage_and_refs_survive_restarts() {
     let home = tempfile::TempDir::new().unwrap();
     write_settings(home.path());
