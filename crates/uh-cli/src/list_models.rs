@@ -1,5 +1,5 @@
 //! `unharnessed model list [search]`: the models catalog table. Port of
-//! `cli/list-models.ts` — registry refresh, fuzzy search, and the
+//! `cli/list-models.ts` — registry refresh, the search filter, and the
 //! provider/model/context/max-out/thinking/images table.
 
 use crate::mode::RunOptions;
@@ -27,10 +27,12 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     let search = options.launch.cli.list_models.clone().flatten();
     let mut filtered = match search {
         Some(pattern) => {
-            let matched =
-                crate::fuzzy::fuzzy_filter(&models, &pattern, |model: &uh_types::ai::Model| {
-                    format!("{} {}", model.provider, model.id)
-                });
+            let matched: Vec<uh_types::ai::Model> = models
+                .into_iter()
+                .filter(|model| {
+                    matches_search(&format!("{} {}", model.provider, model.id), &pattern)
+                })
+                .collect();
             if matched.is_empty() {
                 crate::stdout_line(&format!("No models matching \"{pattern}\""));
                 return Ok(0);
@@ -47,6 +49,50 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     );
     print_table(&filtered);
     Ok(0)
+}
+
+/// Whether every space-separated token of `query` matches `text` in order
+/// (case-insensitively): the filter `model list <search>` applies to a model's
+/// `"<provider> <id>"` text, ported from the TS `tui/src/fuzzy.ts` matcher.
+///
+/// The port keeps the match rules (an ordered subsequence per token, plus the
+/// letters/digits swap, so `m1` finds `1m-model`) and drops the scorer: the
+/// table is printed in provider/model order afterwards, so the score the TS
+/// matcher also computed was only ever a filter.
+fn matches_search(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|token| {
+        let token = token.to_lowercase();
+        in_order(&token, &text)
+            || swapped_groups(&token).is_some_and(|swapped| in_order(&swapped, &text))
+    })
+}
+
+/// Whether `query`'s characters all appear in `text`, in that order.
+fn in_order(query: &str, text: &str) -> bool {
+    let mut wanted = query.chars().peekable();
+    for character in text.chars() {
+        if wanted.peek() == Some(&character) {
+            wanted.next();
+        }
+    }
+    wanted.peek().is_none()
+}
+
+/// The letters-then-digits (or digits-then-letters) twin of `query`, when the
+/// query is exactly one of those two groups: the TS matcher retries with the
+/// groups swapped, so a "model1" pressed out of order still finds its model.
+fn swapped_groups(query: &str) -> Option<String> {
+    let letters: String = query.chars().filter(char::is_ascii_lowercase).collect();
+    let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+    if letters.is_empty() || digits.is_empty() || letters.len() + digits.len() != query.len() {
+        return None;
+    }
+    if query.starts_with(|character: char| character.is_ascii_lowercase()) {
+        Some(format!("{digits}{letters}"))
+    } else {
+        Some(format!("{letters}{digits}"))
+    }
 }
 
 /// The TS `formatNoModelsAvailableMessage`: guidance toward a
