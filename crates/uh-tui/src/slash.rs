@@ -70,6 +70,7 @@ pub(crate) enum Own {
     Model,
     Effort,
     Todo,
+    Panel,
     Btw,
     Quit,
 }
@@ -77,7 +78,7 @@ pub(crate) enum Own {
 /// The screen's own commands: which one each is, the name of each, the other
 /// names it goes by, and what it does. The one list: the menu reads it, and
 /// so does the dispatcher (`runs`).
-const OWN: [(Own, &str, &[&str], &str); 7] = [
+const OWN: [(Own, &str, &[&str], &str); 8] = [
     (Own::New, "new", &[], "Starts a new conversation."),
     (
         Own::History,
@@ -88,6 +89,12 @@ const OWN: [(Own, &str, &[&str], &str); 7] = [
     (Own::Model, "model", &[], "Chooses the model."),
     (Own::Effort, "effort", &[], "Sets the reasoning effort."),
     (Own::Todo, "todo", &[], "Shows the plan and its steps."),
+    (
+        Own::Panel,
+        "panel",
+        &[],
+        "Shows the kernel's servers and variables.",
+    ),
     (
         Own::Btw,
         "btw",
@@ -560,6 +567,7 @@ mod tests {
                 "model",
                 "effort",
                 "todo",
+                "panel",
                 "btw",
                 "quit"
             ]

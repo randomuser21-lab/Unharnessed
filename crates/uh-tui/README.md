@@ -58,7 +58,8 @@ over an agent process of its own.
   (`available_commands_update`): `/compact`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`, `/quit`). A row each: the name, what it takes, what it does. What is
+  screen's own (`/new`, `/history`, `/model`, `/effort`, `/todo`, `/panel`,
+  `/btw`, `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
   `/resume` and `/exit`. The arrows choose one; Tab writes its name and a
@@ -155,8 +156,8 @@ over an agent process of its own.
   message box, the ones the turn had not taken first. `Ctrl+C` empties the message box, else stops the agent,
   else leaves; `Ctrl+D` on an empty box, `Ctrl+Q` and `/quit` leave;
   `Ctrl+O` opens or closes the conversation's folds, `Ctrl+T` the reasoning
-  effort; the panel, the models, the saved conversations and a new
-  conversation go through their own rows, the `/` menu's commands and a
+  effort; the panel (`/panel`), the models, the saved conversations and a
+  new conversation go through their own rows, the `/` menu's commands and a
   click; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
   asked of the kernel, again when they change. A message given at the
   launch is sent first, the launch's other messages after it. Leaving
