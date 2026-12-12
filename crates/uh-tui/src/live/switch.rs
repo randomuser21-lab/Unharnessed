@@ -1,7 +1,8 @@
 use super::{
-    history, json, typed_query, Agent, Came, Chat, History, KeyCode, KeyEvent, KeyModifiers,
-    Launch, Leaving, Session, Stage, EXIT_WAIT,
+    history, json, typed_query, Agent, Came, Chat, KeyCode, KeyEvent, KeyModifiers, Launch,
+    Leaving, Session, Stage, EXIT_WAIT,
 };
+use crate::history::History;
 
 impl Session {
     /// An agent starts with `args`: the session's, from now on.
@@ -93,7 +94,7 @@ impl Session {
             return self.launch(self.start.fresh.clone());
         };
         let mut args = self.start.saved.clone();
-        args.push(format!("--resume={file}"));
+        args.push(format!("--unharnessed-resume={file}"));
         // The agent that leaves it holds its file until it has exited.
         if (self.leaving.iter()).any(|leaving| leaving.held.as_ref() == Some(&id)) {
             self.stage = Stage::Waiting;

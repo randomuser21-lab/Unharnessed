@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Compaction dynamique (ACP) — architecture actuelle</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b23; --edge:#2a3341; --ink:#dbe2ea; --dim:#8b97a6;
+    --ok:#3fb950; --broken:#f0553f; --accent:#4cc2d6; --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{padding:22px 28px 6px}
+  h1{margin:0 0 4px;font-size:19px;font-weight:600;letter-spacing:.2px}
+  .sub{color:var(--dim);font-size:13px}
+  .legend{display:flex;gap:18px;margin-top:12px;font-size:12px;color:var(--dim);flex-wrap:wrap}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;vertical-align:1px}
+  main{padding:6px 28px 34px}
+  svg{width:100%;height:auto;display:block}
+  .box{fill:var(--panel);stroke:var(--edge);stroke-width:1.4;rx:7}
+  .box.bad{fill:#241315;stroke:var(--broken);stroke-width:1.6}
+  .box.good{stroke:#2f6b3a}
+  .t{fill:var(--ink);font-size:13px;font-weight:600}
+  .l{fill:var(--dim);font-size:11.5px}
+  .f{fill:#6f7d8d;font:10.5px var(--mono)}
+  .bad .t{fill:#ffb4a8}
+  .bad .l{fill:#c9958d}
+  .step{fill:var(--accent);font:600 11px var(--mono)}
+  .arw{stroke:#465264;stroke-width:1.5;fill:none;marker-end:url(#a)}
+  .arwb{stroke:var(--broken);stroke-width:1.5;fill:none;marker-end:url(#ab);stroke-dasharray:5 4}
+</style>
+</head>
+<body>
+<header>
+  <h1>Compaction dynamique (ACP / billion-context) — comment c'est câblé</h1>
+  <div class="sub">Le modèle gère son contexte lui-même : tags <code>&lt;acp mNNNNN&gt;</code>, outil <code>compress</code>, store réversible. Flèches pleines = flux nominal, rouges pointillées = chemins cassés.</div>
+  <div class="legend">
+    <span><i style="background:#3fb950"></i>pièce nominale</span>
+    <span><i style="background:#f0553f"></i>pièce cassée / vestigiale</span>
+    <span><i style="background:#4cc2d6"></i>numéro d'étape du tour</span>
+  </div>
+</header>
+<main>
+<svg viewBox="0 0 1240 1010" role="img" aria-label="Diagramme de flux de la compaction dynamique">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#465264"/>
+    </marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#f0553f"/>
+    </marker>
+  </defs>
+
+  <!-- 1. construction -->
+  <rect class="box" x="14" y="14" width="300" height="72"/>
+  <text class="t" x="30" y="38">settings.json</text>
+  <text class="l" x="30" y="57">compaction.agentDriven</text>
+  <text class="f" x="30" y="75">(clé absente du registre de réglages)</text>
+
+  <rect class="box" x="352" y="14" width="500" height="72"/>
+  <text class="t" x="368" y="38">engine/create.rs — assemblage</text>
+  <text class="l" x="368" y="57">AcpRuntime { session, store, agent, window, keep_recent, block_counter }</text>
+  <text class="f" x="368" y="75">+ 4 outils via AcpToolDefinitionBridge · hook convert_to_llm · set_agent</text>
+
+  <rect class="box" x="890" y="14" width="336" height="72"/>
+  <text class="t" x="906" y="38">system prompt · acp_section</text>
+  <text class="l" x="906" y="57">tags &lt;acp&gt; = métadonnées système</text>
+  <text class="l" x="906" y="74">+ mode d'emploi des 4 outils</text>
+
+  <path class="arw" d="M314 50 L348 50"/>
+  <path class="arw" d="M852 50 L886 50"/>
+
+  <!-- 2. requete + annotate -->
+  <rect class="box good" x="14" y="126" width="560" height="94"/>
+  <text class="step" x="30" y="148">ÉTAPE 1 — À CHAQUE REQUÊTE</text>
+  <text class="t" x="30" y="170">convert_to_llm → annotate</text>
+  <text class="l" x="30" y="190">conversion de base (drop bookkeeping, collapse des vieux tool results)</text>
+  <text class="l" x="30" y="208">puis préfixe chaque message : &lt;acp tokens=… type=…&gt;m00175&lt;/acp&gt;</text>
+
+  <rect class="box" x="610" y="126" width="616" height="94"/>
+  <text class="t" x="626" y="148">Invariant n°1 — l'espace d'indices</text>
+  <text class="l" x="626" y="168">mNNNNN = ordre du wire = ordre de addressable()</text>
+  <text class="f" x="626" y="188">addressable() rejoue build_session_context + le prédicat de drop</text>
+  <text class="f" x="626" y="206">→ 2 sources de vérité pour le même espace (commentaire « MUST mirror »)</text>
+  <path class="arw" d="M294 86 L294 122"/>
+
+  <!-- 3. nudge -->
+  <rect class="box" x="14" y="252" width="560" height="120"/>
+  <text class="step" x="30" y="274">ÉTAPE 2 — FRONTIÈRE DE TOUR</text>
+  <text class="t" x="30" y="296">maybe_inject_agent_nudge</text>
+  <text class="l" x="30" y="316">nudge_inputs() = (estimation, plages hors du tail keep_recent)</text>
+  <text class="l" x="30" y="334">decide_nudge : gentle &gt; 50 % + croissance ≥ min(8k, 0.5×W), 1×/4 tours</text>
+  <text class="l" x="30" y="352">emergency &gt; 80 % (sans condition de croissance ni de tour)</text>
+
+  <rect class="box bad" x="610" y="252" width="616" height="120"/>
+  <text class="t" x="626" y="274">render_nudge → ligne Custom « agent_nudge » (display:false)</text>
+  <text class="l" x="626" y="294">en-tête + Context breakdown + philosophie + how-to + plages</text>
+  <text class="l" x="626" y="316">⚠ pas exclue par is_context_message</text>
+  <text class="l" x="626" y="334">→ elle est annotée mNNNNN et décale toute la numérotation,</text>
+  <text class="l" x="626" y="352">alors que addressable() lit la session, qui ne la contient pas</text>
+  <path class="arw" d="M294 220 L294 248"/>
+  <path class="arwb" d="M574 312 L606 312"/>
+  <path class="arwb" d="M918 376 L918 399"/>
+
+  <!-- 4. modele appelle compress -->
+  <rect class="box" x="14" y="404" width="560" height="96"/>
+  <text class="step" x="30" y="426">ÉTAPE 3 — LE MODÈLE DÉCIDE</text>
+  <text class="t" x="30" y="448">appel outil compress</text>
+  <text class="l" x="30" y="468">content = UN string, un bloc par plage :</text>
+  <text class="f" x="30" y="486">m00001–m00042 consumed exploration \n &lt;le résumé qu'il écrit&gt;</text>
+
+  <rect class="box" x="610" y="404" width="616" height="96"/>
+  <text class="t" x="626" y="426">AcpToolDefinitionBridge</text>
+  <text class="l" x="626" y="446">dispatche par nom : compress · acp_status · search_context · decompress</text>
+  <text class="l" x="626" y="466">contrat du modèle dans tools/acp.rs (schemas JSON), exécuteur réel ici</text>
+  <text class="f" x="626" y="486">acp_status annonce des params inexistants (scope, view, sort, protectedMass…)</text>
+  <path class="arw" d="M294 376 L294 400"/>
+  <path class="arw" d="M574 450 L606 450"/>
+
+  <!-- 5. acp_compress -->
+  <rect class="box" x="14" y="532" width="560" height="130"/>
+  <text class="step" x="30" y="554">ÉTAPE 4 — VALIDATION</text>
+  <text class="t" x="30" y="576">acp_compress</text>
+  <text class="l" x="30" y="596">· plages dans [1 .. addressable().len()]</text>
+  <text class="l" x="30" y="614">· exige un pavage 1..last_end sans trou ni chevauchement</text>
+  <text class="l" x="30" y="632">· message_text() aplatit chaque message en texte</text>
+  <text class="l" x="30" y="650">→ on ne peut pas comprimer une plage au milieu</text>
+
+  <rect class="box bad" x="610" y="532" width="616" height="130"/>
+  <text class="step" x="626" y="554">ÉTAPE 5 — ÉCRITURES</text>
+  <text class="t" x="626" y="576">ContextSideStore + CompactionEntry</text>
+  <text class="l" x="626" y="596">store : un JSON par clé, nom = sha256(key), blocs b1, b2, … monotones</text>
+  <text class="l" x="626" y="614">entry : { summary, firstKept = items[last_end], tokensBefore }</text>
+  <text class="l" x="626" y="636">⚠ aucune garde « résumé vide » (contrairement au moteur de compaction)</text>
+  <text class="l" x="626" y="654">⚠ aucun quota, aucun élagage du store</text>
+  <path class="arw" d="M294 500 L294 528"/>
+  <path class="arw" d="M574 597 L606 597"/>
+
+  <!-- 6. rebuild -->
+  <rect class="box good" x="14" y="694" width="560" height="86"/>
+  <text class="step" x="30" y="716">ÉTAPE 6 — REBUILD</text>
+  <text class="t" x="30" y="738">contexte reconstruit depuis la session</text>
+  <text class="l" x="30" y="758">agent.set_messages(rebuilt) → requête suivante : renumérotation m00001</text>
+
+  <rect class="box bad" x="610" y="694" width="616" height="86"/>
+  <text class="t" x="626" y="716">⚠ aucune surface utilisateur</text>
+  <text class="l" x="626" y="736">acp_compress n'émet ni compaction_start/compaction_end</text>
+  <text class="l" x="626" y="756">ni ligne display:true → la TUI ne montre rien au repli du contexte</text>
+  <path class="arw" d="M294 662 L294 690"/>
+
+  <!-- 7. seconde surface -->
+  <rect class="box bad" x="14" y="836" width="1212" height="118"/>
+  <text class="t" x="30" y="860">Seconde surface, MÊME store : le REPL Python</text>
+  <text class="l" x="30" y="882">unharnessed-runtime/src/rlm : compress(key, content) · decompress(key) · search_context(query)</text>
+  <text class="l" x="30" y="900">host-request context.* → handle_context_host_request → ContextSideStore (clé libre, pas b&lt;n&gt;)</text>
+  <text class="l" x="30" y="918">renvoie un tombstone que l'agent doit garder lui-même dans son contexte</text>
+  <text class="l" x="30" y="940">⚠ aucun lien avec l'espace mNNNNN · sémantique différente de l'outil decompress (full, toFile)</text>
+
+  <!-- racine : la session -->
+  <path class="arw" d="M294 780 L294 832" stroke-dasharray="0"/>
+</svg>
+</main>
+</body>
+</html>

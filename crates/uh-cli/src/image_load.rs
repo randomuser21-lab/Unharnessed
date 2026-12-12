@@ -2,8 +2,7 @@
 //! attachment formats (PNG, JPEG, GIF, WebP - the attach-image skill's
 //! formats).
 //!
-//! The contract is the TS `utils/mime.ts` + `cli/file-processor.ts` image
-//! path: sniff a bounded prefix of the file's bytes (never trust the
+//! The rule: sniff a bounded prefix of the file's bytes (never trust the
 //! extension), keep only the supported image types, and read the payload
 //! as base64.
 

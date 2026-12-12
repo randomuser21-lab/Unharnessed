@@ -33,7 +33,7 @@ const ABOUT_ROWS: usize = 3;
 
 /// The agent's commands the menu offers: what each takes after its name,
 /// what it does in a line of the menu, and said whole (the agent's own
-/// descriptions are terse). Its others (`/goal`) run typed.
+/// descriptions are terse). The session commands it does not list run typed.
 const TOLD: [(&str, &str, &str, &str); 3] = [
     (
         "compact",
@@ -442,7 +442,7 @@ mod tests {
     use super::{listed, offer, sent, with_own, Command, Kind, Slash};
 
     // Listed before the code, how the menu can fail:
-    // - a built-in skill is offered; `/compact` or `/goal` is not;
+    // - a built-in skill is offered; `/compact` is not;
     // - a name with an escape sequence or a line break reaches the screen,
     //   or one with a space in it, which could never be typed;
     // - a `/` further in the message, or after a space, opens the menu;

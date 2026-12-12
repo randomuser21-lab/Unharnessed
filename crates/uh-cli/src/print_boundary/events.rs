@@ -79,13 +79,11 @@ pub(crate) fn compaction_end_unsuccessful_event(
 impl TurnBoundary {
     /// The post-compaction kernel notice (TS
     /// `_syncKernelStateAfterCompaction` runs inside `_performCompaction`):
-    /// json mode streams its `message_start`/`message_end` pair before the
-    /// `compaction_end` event, exactly like the TS session's `_emit` pair;
-    /// text mode keeps the row as durable bookkeeping (`display: false`).
+    /// its `message_start`/`message_end` pair streams before the
+    /// `compaction_end` event, exactly like the TS session's `_emit` pair
+    /// (text mode's sink drops it: the row stays durable bookkeeping,
+    /// `display: false`).
     pub(super) fn emit_ipython_state_row(&self, run: &CompactRun) {
-        if !self.json_mode {
-            return;
-        }
         let Some(row) = &run.ipython_state else {
             return;
         };
@@ -119,11 +117,9 @@ impl TurnBoundary {
         // `compaction_start` never stays pending.
         match row {
             Ok(row) => {
-                if self.json_mode {
-                    let value = crate::print_rows::custom_row_wire_value(&row);
-                    for event_type in ["message_start", "message_end"] {
-                        (self.sink)(&json!({ "type": event_type, "message": value }));
-                    }
+                let value = crate::print_rows::custom_row_wire_value(&row);
+                for event_type in ["message_start", "message_end"] {
+                    (self.sink)(&json!({ "type": event_type, "message": value }));
                 }
             }
             Err(error) => {
@@ -139,10 +135,8 @@ impl TurnBoundary {
         ));
     }
 
-    /// Stream one session event in json mode (text mode stays quiet here).
+    /// Stream one session event to the run's sink.
     pub(super) fn emit_json(&self, event: &Value) {
-        if self.json_mode {
-            (self.sink)(event);
-        }
+        (self.sink)(event);
     }
 }

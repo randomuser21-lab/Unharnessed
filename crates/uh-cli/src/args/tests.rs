@@ -6,17 +6,16 @@ fn parse(args: &[&str]) -> Args {
 }
 
 fn last_error(args: &Args) -> &str {
+    // Every diagnostic is fatal, so the last one is the one the launch exits on.
     args.diagnostics
-        .iter()
-        .rev()
-        .find(|d| d.is_error)
+        .last()
         .map_or_default(|d| d.message.as_str())
 }
 
 /// The agent's arguments, and what the agent then reads in them.
 fn for_agent(args: &[&str]) -> (Vec<String>, Args) {
     let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
-    let out = agent_args(&args, &parse_args(&args), AgentOn::Launch);
+    let out = agent_args(&parse_args(&args), AgentOn::Launch);
     let read = parse_args(&out);
     (out, read)
 }
@@ -24,20 +23,18 @@ fn for_agent(args: &[&str]) -> (Vec<String>, Args) {
 /// The agent's arguments for another conversation than the launch's.
 fn for_agent_on(args: &[&str], on: AgentOn) -> Vec<String> {
     let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
-    agent_args(&args, &parse_args(&args), on)
+    agent_args(&parse_args(&args), on)
 }
 
 // How an agent started on another conversation could open the wrong
 // one: what chose the launch's stays, and wins over the one named; its
 // value stays alone and becomes a message (refused in ACP mode);
-// `--resume` alone stays and the agent, which cannot ask, refuses to
-// start; `--resume=<id>` is not seen as a choice; an option that
-// follows `--resume` alone goes with it; `--no-session` stays on a
+// `--fork=<id>` is not seen as a choice; `--no-session` stays on a
 // saved conversation, which then does not open, or goes from a new
 // one, which is then saved against the launch's word.
 #[test]
 fn agent_args_for_another_conversation_drop_what_chose_the_first() {
-    let launch = ["--model", "gpt-5", "--resume", "abc", "--no-session", "hi"];
+    let launch = ["--model", "gpt-5", "--fork", "abc", "--no-session", "hi"];
     assert_eq!(
         for_agent_on(&launch, AgentOn::New),
         ["--model", "gpt-5", "--no-session", "--mode", "acp"]
@@ -51,7 +48,7 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
         [
             "--model",
             "gpt-5",
-            "--resume",
+            "--fork",
             "abc",
             "--no-session",
             "--mode",
@@ -59,33 +56,17 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
         ]
     );
 
-    for chose in [
-        &["-c"][..],
-        &["--continue"],
-        &["--resume=abc"],
-        &["-r", "abc"],
-        &["--fork", "abc"],
-        &["--resume", ""],
-    ] {
-        let launch = [chose, &["--verbose"]].concat();
+    for chose in [&["-c"][..], &["--continue"], &["--fork", "abc"]] {
+        let launch = [chose, &["--provider", "openai"]].concat();
         for on in [AgentOn::New, AgentOn::Saved] {
             assert_eq!(
                 for_agent_on(&launch, on),
-                ["--verbose", "--mode", "acp"],
+                ["--provider", "openai", "--mode", "acp"],
                 "{chose:?}"
             );
         }
     }
 
-    // `--resume` alone leaves the choice to the user: the first agent
-    // starts on a new conversation, and the option after it stays.
-    for on in [AgentOn::Launch, AgentOn::New, AgentOn::Saved] {
-        assert_eq!(
-            for_agent_on(&["--resume", "--verbose"], on),
-            ["--verbose", "--mode", "acp"]
-        );
-    }
-    assert_eq!(for_agent_on(&["-r"], AgentOn::Launch), ["--mode", "acp"]);
 }
 
 // How the agent the terminal UI starts could get the wrong launch: a
@@ -105,7 +86,10 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
 
     // A message after `--` that looks like an option stays a message.
     let (out, read) = for_agent(&["-c", "--", "--no-session", "@not-a-file"]);
-    assert_eq!(out, ["-c", "--mode", "acp"]);
+    // The agent's argv is rebuilt from the parsed launch, so it carries the
+    // canonical long spelling whatever the launch typed; the choice it names
+    // (`--continue`) is the same one.
+    assert_eq!(out, ["--continue", "--mode", "acp"]);
     assert!(read.continue_ && !read.no_session && read.file_args.is_empty());
     assert_eq!(read.mode, Some(Mode::Acp));
 
@@ -113,14 +97,14 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
     let (out, read) = for_agent(&[
         "--system-prompt",
         "be brief",
-        "--resume",
+        "--fork",
         "abc",
         "fix the tests",
         "--append-system-prompt",
         "--not-an-option",
     ]);
     assert_eq!(read.system_prompt.as_deref(), Some("be brief"));
-    assert_eq!(read.resume.as_deref(), Some("abc"));
+    assert_eq!(read.fork.as_deref(), Some("abc"));
     assert_eq!(read.append_system_prompt, ["--not-an-option"]);
     assert!(read.messages.is_empty() && !out.contains(&"fix the tests".to_string()));
 
@@ -128,9 +112,10 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
     let (_, read) = for_agent(&["--mode", "json", "hello"]);
     assert_eq!(read.mode, Some(Mode::Acp));
 
-    // The internal marker is not an argument a process can be started with.
-    let (out, _) = for_agent(&[INTERNAL_RUNTIME_COMMAND_MARKER, "--verbose", "hello"]);
-    assert_eq!(out, ["--verbose", "--mode", "acp"]);
+    // A command's own argv never reaches the agent rewrite with a marker: the
+    // subcommands are parsed by clap and never spawn an agent.
+    let (out, _) = for_agent(&["--provider", "openai", "hello"]);
+    assert_eq!(out, ["--provider", "openai", "--mode", "acp"]);
 }
 
 #[test]
@@ -155,16 +140,6 @@ fn print_consumes_next_message() {
 }
 
 #[test]
-fn resume_accepts_selector_bare_and_equals() {
-    assert_eq!(parse(&["-r", "abc"]).resume.as_deref(), Some("abc"));
-    assert!(parse(&["--resume", "--verbose"]).resume_bare);
-    assert_eq!(parse(&["--resume=abc"]).resume.as_deref(), Some("abc"));
-    assert!(parse(&["--resume="]).resume_bare);
-    // A selector starting with - or @ stays bare.
-    assert!(parse(&["-r", "-x"]).resume_bare);
-}
-
-#[test]
 fn end_of_options_marker() {
     let parsed = parse(&["--", "-x", "--mode"]);
     assert_eq!(parsed.messages, vec!["-x", "--mode"]);
@@ -179,14 +154,21 @@ fn clap_value_forms_and_multi_char_shorts() {
         parse(&["--model=gpt-5", "hi"]).model.as_deref(),
         Some("gpt-5")
     );
-    // A value given to a boolean flag is an unknown option, not a clap dump.
+    // A value given to a boolean flag: the flag exists, the value is what it
+    // cannot take.
     assert_eq!(
         last_error(&parse(&["--print=1"])),
-        "Unknown option: --print"
+        "Option --print takes no value"
     );
     // A multi-character single-dash token is an unknown option, not a
     // positional message (clap names the first short it cannot resolve).
     assert_eq!(last_error(&parse(&["-nt", "hello"])), "Unknown option: -n");
+    // A word where the command takes none is an argument, not an option:
+    // "Unknown option: extra" sent the user looking for a flag nobody typed.
+    assert_eq!(
+        last_error(&parse(&["mcp", "list", "extra"])),
+        "Unexpected argument: extra"
+    );
 }
 
 #[test]
@@ -195,11 +177,39 @@ fn bare_dash_is_unknown_option() {
 }
 
 #[test]
-fn list_models_bare_outside_internal_is_removed() {
-    let parsed = parse(&["--list-models"]);
+fn model_list_is_a_subcommand_and_the_old_flag_is_unknown() {
+    // The flag the product used to ship is gone, not hidden.
     assert_eq!(
-        last_error(&parsed),
-        "--list-models was removed. Use \"unharnessed model list [search]\"."
+        last_error(&parse(&["--list-models"])),
+        "Unknown option: --list-models"
+    );
+
+    let bare = parse(&["model", "list"]);
+    assert_eq!(bare.list_models, Some(None));
+    assert_eq!(bare.messages.len(), 0);
+
+    let search = parse(&["model", "list", "gpt"]);
+    assert_eq!(search.list_models, Some(Some("gpt".to_string())));
+    assert_eq!(search.messages.len(), 0);
+}
+
+#[test]
+fn resume_arrives_only_through_the_internal_flag() {
+    // The public spellings are gone: the ordinary unknown-option error.
+    assert_eq!(
+        last_error(&parse(&["--resume", "abc"])),
+        "Unknown option: --resume"
+    );
+    assert_eq!(last_error(&parse(&["-r", "abc"])), "Unknown option: -r");
+
+    // The internal wire the terminal UI's agent is started with still selects.
+    assert_eq!(
+        parse(&["--unharnessed-resume=abc"]).resume.as_deref(),
+        Some("abc")
+    );
+    assert_eq!(
+        parse(&["--unharnessed-resume", "abc"]).resume.as_deref(),
+        Some("abc")
     );
 }
 
@@ -208,13 +218,6 @@ fn at_file_after_separator_is_a_message() {
     let parsed = parse(&["--", "@foo"]);
     assert_eq!(parsed.file_args.len(), 0);
     assert_eq!(parsed.messages, ["@foo"]);
-}
-
-#[test]
-fn resume_does_not_consume_an_at_file_as_selector() {
-    let parsed = parse(&["--resume", "@x"]);
-    assert!(parsed.resume_bare);
-    assert_eq!(parsed.file_args, ["x"]);
 }
 
 // Fixes from the wave-2 review: value flags consume an `@file` value,
@@ -226,16 +229,31 @@ fn value_flag_consumes_at_value_and_fork_equals_selects() {
     assert_eq!(parsed.model.as_deref(), Some("@x"));
     assert_eq!(parsed.file_args.len(), 0);
     // `--fork=<id>` is a selecting argument (dropped for New/Saved).
-    let launch = ["--fork=abc", "--verbose"];
+    let launch = ["--fork=abc", "--provider", "openai"];
     let args: Vec<String> = launch
         .iter()
         .map(std::string::ToString::to_string)
         .collect();
-    let out = agent_args(&args, &parse_args(&args), AgentOn::New);
-    assert_eq!(out, ["--verbose", "--mode", "acp"]);
+    let out = agent_args(&parse_args(&args), AgentOn::New);
+    assert_eq!(out, ["--provider", "openai", "--mode", "acp"]);
 }
 
 #[test]
 fn requires_value_names_only_the_flag() {
     assert_eq!(last_error(&parse(&["--mode"])), "--mode requires a value");
+}
+
+#[test]
+fn a_short_flag_with_an_equals_value_names_no_invented_option() {
+    // clap hands back the `=` it could not place, so the message used to read
+    // "Unknown option: -=", which is not a word anyone typed.
+    for args in [["-c=1"], ["-p=1"]] {
+        let parsed = parse(&args);
+        let error = last_error(&parsed);
+        assert!(
+            error.contains("separate the value with a space"),
+            "{args:?}: {error}"
+        );
+        assert!(!error.contains("-="), "{args:?}: {error}");
+    }
 }

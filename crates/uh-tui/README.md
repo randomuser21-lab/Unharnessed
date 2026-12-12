@@ -25,7 +25,6 @@ over an agent process of its own.
   caret, then the message as it is written, and its bar with the model,
   the reasoning effort as a track lit up to its level, how much of the
   context is used and, while the agent works, the mark of what stops it.
-  On top of it, while the conversation has a goal, the goal.
   On the wordmark's row, in a live session, what leads to a new
   conversation and to the saved ones.
   Surfaces are whole cells, so their corners are square in every terminal
@@ -56,7 +55,7 @@ over an agent process of its own.
   shows its messages without the links the agent kept under them.
 - **The commands** (`slash.rs`): in a live session a `/` first in the
   message opens, over the message box, what the agent lists
-  (`available_commands_update`): `/compact` and `/goal`, the prompt
+  (`available_commands_update`): `/compact`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
   screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
@@ -128,19 +127,6 @@ over an agent process of its own.
   else the platform's). With more rows than the screen, the panel keeps
   its last one to say how many are under it, and the wheel over it
   scrolls it; elsewhere the wheel scrolls the conversation.
-- **The goal** (`goal.rs`), from what the agent's updates say of it
-  (`_meta.unharnessed.goal`): the message box's first row has its mark,
-  where it stands (Goal, Paused, Blocked, Budget reached, Done, Failed),
-  what it is after (blocked: why) and the `×` that ends it; the bar has
-  its time, which counts while it is active. While it is active the bar's
-  square, and `Esc`, stop the turn and make the goal wait (`/goal pause`);
-  a goal that waits has `▶` there, which lets it go on (`/goal resume`);
-  the `×` stops the turn and clears it (`/goal clear`), and one reached or
-  failed just leaves the box, as it does with the next message. These
-  commands go as prompts the user did not write (marked so in the frame):
-  they show no message, and go before the ones that
-  wait. Each change of the goal is a line of the conversation. A goal
-  comes back with its conversation.
 - **What moves** (`motion.rs`): the streaming wave that brings the words in
   (the soft wave); the reasoning's words come in as bright as
   the answer's, then cool to their grey (from the page to grey alone, the
@@ -156,7 +142,7 @@ over an agent process of its own.
   (`unharnessed --mode acp`, with the launch's own options, in a process
   group of its own) and is its ACP client: `initialize`, then
   `session/new`, or `session/load` when the launch was on a saved
-  conversation (`--continue`, `--resume <session>`, `--fork`), which comes
+  conversation (`--continue`, the internal `--unharnessed-resume <session>`, `--fork`), which comes
   back with its kernel's variables. Enter sends the message
   (`session/prompt`); written while the agent works, a message waits its
   turn, shown held back. `Ctrl+Enter` (where the terminal tells it from
@@ -176,7 +162,7 @@ over an agent process of its own.
   launch is sent first, the launch's other messages after it. Leaving
   closes the agent's input: it saves its kernel and exits (the wait is
   told when it lasts), and the terminal says how to come back
-  (`unharnessed --resume <id>`). An agent that dies is told in the
+  (`unharnessed --continue`). An agent that dies is told in the
   conversation, with what it last wrote on its error output; the launch's
   own, ending before any session opened, leaves its reason on the
   terminal, exit code 1. The saved conversations, or a new one, then start
@@ -185,10 +171,10 @@ over an agent process of its own.
   agent's `_unharnessed/providers/list` for the model pickers (each
   provider's name, whether a credential is configured for it, and a local
   server's models). There is no providers' screen and no `/login`: the API
-  key lives in the user's `models.json`, edited by hand, and a
+  key lives in the user's `models.toml`, edited by hand, and a
   `_unharnessed/providers/reload` re-reads the catalog when it changed in
   another agent.
-- **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
+- **The settings** (`settings.rs`), over the agent's `_unharnessed/settings/*`, `mcp/*`
   and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
   `/settings` opens their screen in the conversation's place, a tab each.
   *General*: compaction, retries, switching providers, usage limits,
@@ -230,7 +216,7 @@ over an agent process of its own.
   refuses is put back and told in the conversation.
 - **The saved conversations** (`history.rs`): "History"
   on the wordmark's row, `Ctrl+R`, `/resume` or `/history` opens their
-  screen in the conversation's place, and `--resume` alone starts on it.
+  screen in the conversation's place.
   The folder's conversations (`session/list`), the newest first, each
   with the start of its first message and how long ago it was written to;
   the open one has the check; from eight on a field filters them, and
@@ -279,27 +265,18 @@ over an agent process of its own.
   panel.
 ## Non-goals, for now
 
-On the providers' screen, a server of this machine (Ollama, LM Studio)
-cannot be added or have its models picked again, only removed; the
-credentials another agent changed meanwhile show once the screen is opened
-again. No fast mode switch. A restart stops the turn that runs, as leaving
+ No fast mode switch. A restart stops the turn that runs, as leaving
 a conversation does. An image is never shrunk here: one past the agent's
 limit is refused while `images.autoResize` is on. Images show by their
 names, not as pictures, and a conversation that comes back has lost the
 names. `Cmd+V` on an image alone does nothing in a terminal that sends
 nothing for it (Terminal.app): `Ctrl+V` does. A message that waits its turn cannot be changed, only brought back
-with the others by `Esc`. A goal's commands sent from the
-box's buttons come back as the user's messages with a saved conversation
-(the agent keeps them as prompts), and its time is counted from what the
-agent last said of it, not from the clock: a goal left active overnight
-does not count the night. A conversation left
+with the others by `Esc`. A conversation left
 does not go on working in the background: its
 turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
-conversations bring it back. The `/` menu leaves out the agent's
-`/goal` (it runs typed), and shows a dozen
-rows at a time: the arrows bring the others in, the wheel does not. A
+conversations bring it back. The `/` menu shows a dozen rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the
 saved ones): the agent keeps no trace of what was typed. The messages sent

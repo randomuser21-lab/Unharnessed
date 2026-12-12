@@ -285,7 +285,7 @@ try:
     saved = agent.request("session/list", {})["result"]["sessions"][0]
     check("the agent exits cleanly", agent.close() == 0)
 
-    loaded = Agent("rewind-load", model, again=True, args=("--resume", saved["_meta"]["unharnessed"]["path"]),
+    loaded = Agent("rewind-load", model, again=True, args=("-c",),
                    load=saved["sessionId"])
     replayed = loaded.turns()
     check("a loaded conversation shows the branch it went on with",

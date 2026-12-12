@@ -99,13 +99,20 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
 pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemPromptBreakdown {
     let mut segments: Vec<PromptSegment> = Vec::new();
 
-    // The static prefix: the user's replacement prompt, or the layered files.
+    // The static prefix: the user's replacement preamble, or the default one.
+    // The REPL contract follows either, because a model that does not know how
+    // the tool is called cannot act on any prompt.
     match options.custom_prompt.as_deref() {
         Some(custom) if !custom.is_empty() => {
             segments.push(PromptSegment::static_segment(
                 "custom",
                 "--system-prompt",
                 custom.to_string(),
+            ));
+            segments.push(PromptSegment::static_segment(
+                "contract",
+                layers::CORE_LAYER_SOURCE,
+                layers::CONTRACT_LAYER.trim().to_string(),
             ));
         }
         _ => {
@@ -586,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_prompt_replaces_layers_keeps_tail() {
+    fn custom_prompt_replaces_the_prelude_keeps_the_contract_and_tail() {
         let mut options = base_options();
         options.custom_prompt = Some("Be terse.".to_string());
         options.context_files = vec![("AGENTS.md".to_string(), "Rule one.".to_string())];
@@ -597,8 +604,14 @@ mod tests {
         assert!(prompt.contains("## AGENTS.md\n\nRule one."));
         assert!(prompt.contains("Working directory: /w"));
         assert!(prompt.contains("Current date: "));
-        // The layered defaults are gone.
+        // The behavioural prelude is gone...
         assert!(!prompt.contains("# Unharnessed"));
+        assert!(!prompt.contains("## Rules"));
+        // ...but the REPL contract stays: a model that does not know how the
+        // tool is called cannot act on the custom prompt at all.
+        assert!(prompt.contains("## Functions in the REPL"));
+        assert!(prompt.contains("<tool_contract>"));
+        assert!(breakdown.segments.iter().any(|s| s.name == "contract"));
     }
 
     #[test]

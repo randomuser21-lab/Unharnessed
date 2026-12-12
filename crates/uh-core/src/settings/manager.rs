@@ -38,7 +38,8 @@ pub struct SettingsManager {
 }
 
 /// The value with every `null` object member removed, at any depth.
-pub(super) fn without_nulls(value: serde_json::Value) -> serde_json::Value {
+#[must_use]
+pub fn without_nulls(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()

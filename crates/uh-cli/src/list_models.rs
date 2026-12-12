@@ -1,52 +1,21 @@
-//! `unharnessed model list [search]`: the models catalog table. Port of
-//! `cli/list-models.ts` — registry refresh, fuzzy search, and the
-//! provider/model/context/max-out/thinking/images table.
+//! `unharnessed model list [search]`: the models catalog table — registry
+//! refresh, the search filter, and the provider/model/context/max-out/
+//! thinking/images table.
 
-use crate::command_registry::pad_end;
 use crate::mode::RunOptions;
 
 /// Run the model-list runtime path: build the registry against the agent
 /// dir, refresh available models, and print the models table. The TS
 /// product exits 0 after listing (including the no-models message).
 pub fn run(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    rt.block_on(list(options))
-}
-
-async fn list(options: &RunOptions) -> Result<i32, String> {
-    let started = std::time::Instant::now();
-    tracing::info!(
-        target: "harness.cli",
-        event = "list_models",
-        search = options.list_models.clone().flatten().unwrap_or_default(),
-    );
-    let outcome = list_inner(options).await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match &outcome {
-        Ok(code) => tracing::info!(
-            target: "harness.cli",
-            event = "list_models",
-            duration_ms,
-            exit_code = *code,
-        ),
-        Err(error) => tracing::error!(
-            target: "harness.cli",
-            event = "list_models",
-            duration_ms,
-            error = %error,
-        ),
-    }
-    outcome
+    crate::runtime::block_on(crate::timed::timed_run("list_models", list_inner(options)))
 }
 
 async fn list_inner(options: &RunOptions) -> Result<i32, String> {
-    let config = &options.config;
-    let auth = uh_core::auth::AuthStorage::create(&config.agent_dir);
+    let launch = &options.launch;
+    let auth = uh_core::auth::AuthStorage::create(&launch.place.agent_dir);
     let mut registry =
-        uh_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.toml"));
+        uh_core::models::ModelRegistry::create(auth, launch.place.agent_dir.join("models.toml"));
     if let Some(error) = registry.get_error() {
         crate::stderr_line(&format!("Warning: errors loading models.toml:\n{error}"));
     }
@@ -55,13 +24,15 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
         crate::stdout_line(&no_models_available_message());
         return Ok(0);
     }
-    let search = options.list_models.clone().flatten();
+    let search = options.launch.cli.list_models.clone().flatten();
     let mut filtered = match search {
         Some(pattern) => {
-            let matched =
-                crate::fuzzy::fuzzy_filter(&models, &pattern, |model: &uh_types::ai::Model| {
-                    format!("{} {}", model.provider, model.id)
-                });
+            let matched: Vec<uh_types::ai::Model> = models
+                .into_iter()
+                .filter(|model| {
+                    matches_search(&format!("{} {}", model.provider, model.id), &pattern)
+                })
+                .collect();
             if matched.is_empty() {
                 crate::stdout_line(&format!("No models matching \"{pattern}\""));
                 return Ok(0);
@@ -78,6 +49,50 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     );
     print_table(&filtered);
     Ok(0)
+}
+
+/// Whether every space-separated token of `query` matches `text` in order
+/// (case-insensitively): the filter `model list <search>` applies to a model's
+/// `"<provider> <id>"` text, ported from the TS `tui/src/fuzzy.ts` matcher.
+///
+/// The port keeps the match rules (an ordered subsequence per token, plus the
+/// letters/digits swap, so `m1` finds `1m-model`) and drops the scorer: the
+/// table is printed in provider/model order afterwards, so the score the TS
+/// matcher also computed was only ever a filter.
+fn matches_search(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|token| {
+        let token = token.to_lowercase();
+        in_order(&token, &text)
+            || swapped_groups(&token).is_some_and(|swapped| in_order(&swapped, &text))
+    })
+}
+
+/// Whether `query`'s characters all appear in `text`, in that order.
+fn in_order(query: &str, text: &str) -> bool {
+    let mut wanted = query.chars().peekable();
+    for character in text.chars() {
+        if wanted.peek() == Some(&character) {
+            wanted.next();
+        }
+    }
+    wanted.peek().is_none()
+}
+
+/// The letters-then-digits (or digits-then-letters) twin of `query`, when the
+/// query is exactly one of those two groups: the TS matcher retries with the
+/// groups swapped, so a "model1" pressed out of order still finds its model.
+fn swapped_groups(query: &str) -> Option<String> {
+    let letters: String = query.chars().filter(char::is_ascii_lowercase).collect();
+    let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+    if letters.is_empty() || digits.is_empty() || letters.len() + digits.len() != query.len() {
+        return None;
+    }
+    if query.starts_with(|character: char| character.is_ascii_lowercase()) {
+        Some(format!("{digits}{letters}"))
+    } else {
+        Some(format!("{letters}{digits}"))
+    }
 }
 
 /// The TS `formatNoModelsAvailableMessage`: guidance toward a
@@ -188,9 +203,39 @@ fn print_table(models: &[uh_types::ai::Model]) {
     }
 }
 
+/// Pad a cell to `width` characters (never truncates).
+fn pad_end(value: &str, width: usize) -> String {
+    let len = value.chars().count();
+    if len >= width {
+        value.to_string()
+    } else {
+        format!("{value}{}", " ".repeat(width - len))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The four fuzzy tests this filter replaced pinned these rules; the
+    // filter is a predicate now, so they are asserted directly.
+    #[test]
+    fn the_search_filter_keeps_its_matching_rules() {
+        let model = "Claude 3.5 Sonnet";
+        assert!(matches_search(model, "claude"), "case-insensitive");
+        assert!(matches_search(model, "sonnet claude"), "tokens, any order");
+        assert!(!matches_search(model, "sonnet zzz"), "every token must hit");
+        // `model list ""` filters on nothing, so it shows everything.
+        assert!(matches_search(model, ""), "an empty query matches everything");
+        // A model pressed out of order: letters and digits swapped.
+        assert!(matches_search("model1", "1m"));
+        assert!(matches_search("model1", "1model"));
+        // The swap covers letters-then-digits and digits-then-letters only:
+        // a query mixing the groups is not reordered.
+        assert!(!matches_search("gpt-4o", "4ogpt"));
+        assert!(matches_search("gpt-4o", "gpt 4o"), "tokens split on space");
+        assert!(!matches_search("gpt-4o", "4xg"));
+    }
 
     #[test]
     fn token_count_formats() {

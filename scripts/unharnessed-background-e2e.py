@@ -60,11 +60,13 @@ def cell(code):
 class Agent:
     """One `--mode acp` process and the frames it sent."""
 
-    def __init__(self, name, work, responses, resume=None, env=None):
+    def __init__(self, name, work, responses, resumed=False, env=None):
         script = json.dumps({"responses": responses + ["spare"]})
         args = [BIN, "--mode", "acp", "--session-dir", str(work / "sessions")]
-        if resume:
-            args += ["--resume", str(resume)]
+        # A new process on the same folder's saved conversation: the folder
+        # holds that one conversation, so -c is how the launch names it.
+        if resumed:
+            args += ["-c"]
         # Each case has its own agent dir: a key one case saves stays out of the others.
         agent_dir = str(work.parent / "agent")
         self.child = subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -171,10 +173,10 @@ def workdir(name):
     return work
 
 
-def revived(name, work, saved, file):
+def revived(name, work, saved):
     """Resume the conversation and wait for the kernel to revive: the names it
     shows."""
-    agent = Agent(f"{name}-resumed", work, [], resume=file)
+    agent = Agent(f"{name}-resumed", work, [], resumed=True)
     agent.load(work, saved)
     agent.listen(90, until=lambda: any(f.get("method") == "_unharnessed/kernel/restored" for f in agent.frames))
     agent.listen(3)
@@ -198,7 +200,7 @@ def stop_after_cell(name, how, code="b = 2"):
     label = "input closed" if how == "eof" else signal.Signals(how).name
     info(f"{name}: exit {exit_code} {took}s after {label}")
     check(f"{name}: exits 0", exit_code == 0, f"exit {exit_code}")
-    names = revived(name, work, saved, file) if file else []
+    names = revived(name, work, saved) if file else []
     check(f"{name}: the last cell's variable is saved", "b" in names, f"revived names {names}")
     return took
 
@@ -248,7 +250,7 @@ def host_gone(name):
     info(f"{name}: exit {code} {took}s after every pipe closed")
     check(f"{name}: exits 0", code == 0, f"exit {code}")
     saved, file = saved_session(work)
-    names = revived(name, work, saved, file) if file else []
+    names = revived(name, work, saved) if file else []
     check(f"{name}: the last cell's variable is saved", "b" in names, f"revived names {names}")
 
 
@@ -266,7 +268,7 @@ def stop_during_cell(name, how):
     label = "input closed" if how == "eof" else signal.Signals(how).name
     info(f"{name}: exit {exit_code} {took}s after {label}, during a 300 s cell")
     check(f"{name}: exits within 30 s", exit_code == 0 and took < 30, f"exit {exit_code} after {took}s")
-    names = revived(name, work, saved, file) if file else []
+    names = revived(name, work, saved) if file else []
     check(f"{name}: the earlier variable is saved", "a" in names, f"revived names {names}")
 
 
@@ -307,7 +309,7 @@ def identity():
     check("identity: session/list shows that id and file", row == [saved], f"rows {row}")
     agent.stop("eof")
     # The resumed process names the same conversation.
-    resumed = Agent("identity-resumed", work, [], resume=saved["path"])
+    resumed = Agent("identity-resumed", work, [], resumed=True)
     loaded = resumed.load(work, saved["sessionId"])
     again = loaded.get("result", {}).get("_meta", {}).get("unharnessed", {}).get("saved", {})
     check("identity: session/load names the same", again == saved, f"{loaded}")

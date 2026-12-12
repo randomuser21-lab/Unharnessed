@@ -246,8 +246,9 @@ def run_once(
     binary: Path, model: str, prompt: str, timeout_s: int, offline: bool, kind: str = "", expect: str = ""
 ) -> dict:
     cmd = [str(binary), "--no-session", "--mode", "json", "--model", model, "-p", prompt]
-    if offline:
-        cmd.insert(1, "--offline")
+    # `--offline` (the "build but do not fetch" switch) was removed from the
+    # binary: the flag no longer exists, so passing it made every offline run
+    # exit 1 on "Unknown option: --offline" before the model was called.
     before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     stop = threading.Event()
     sink: list = []

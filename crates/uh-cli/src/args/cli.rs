@@ -2,14 +2,12 @@
 //! of truth for which flags exist, their arity and help grouping). `parse_args`
 //! drives clap to do the real parsing; this module only declares the surface.
 
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 
-/// The clap derive declaration of the full argv surface: the single source of
-/// truth for which flags exist, their arity and help grouping. `parse_args`
-/// drives clap to do the real parsing (flag recognition, values, `--`,
-/// positionals, unknown/missing-value errors) and then maps the typed matches
-/// onto the legacy `Args`, adding only the argv-index bookkeeping the agent
-/// rewrite needs and the value validation the TS product performed.
+/// The full argv surface: which flags exist, their arity, their help grouping.
+/// `parse_args` drives clap to do the parsing (flag recognition, values, `--`,
+/// positionals, unknown/missing-value errors) and maps the typed matches onto
+/// `Args`, adding the argv-index bookkeeping the agent rewrite needs.
 #[derive(Debug, Clone, Parser)]
 #[allow(clippy::struct_excessive_bools)] // the CLI flag surface mirrors the TS `Args` verbatim
 #[command(
@@ -17,46 +15,57 @@ use clap::Parser;
     about = "AI coding assistant with a Python REPL tool",
     disable_help_flag = true,
     disable_version_flag = true,
-    args_override_self = true
+    // No `help` subcommand: the flag is the only way to ask for a page, so
+    // `unharnessed help` stays a prompt like any other word.
+    disable_help_subcommand = true,
+    args_override_self = true,
+    // The man page's SYNOPSIS prints the subcommand placeholder from this;
+    // without it, it printed the literal `[subcommands]`.
+    subcommand_value_name = "COMMAND",
+    // `help` looks like a verb and is not one: the flag is the only way to
+    // ask for a page, so the page says so where it is read.
+    after_help = "Run \"unharnessed <command> --help\" for command details.\n\
+                  Every other word is a message to the agent: \"unharnessed help\" asks it for help."
 )]
 pub(super) struct Cli {
     // ---- Run options ----
     /// Print a response and exit
-    #[arg(long = "print", short = 'p', help_heading = "Run options")]
+    #[arg(global = true, long = "print", short = 'p', help_heading = "Run options")]
     print: bool,
-    /// Select the output mode (default: text)
+    /// Select the output mode (without it, the answer is written as text)
     #[arg(
+        global = true,
         long = "mode",
-        value_name = "text|json|acp",
+        value_name = "json|acp",
         help_heading = "Run options"
     )]
     mode: Option<String>,
     /// Use a specific working directory
+    // Not global: `mcp add` declares its own `--cwd` (the stdio server's
+    // working directory), and a propagated launch flag with the same long made
+    // `--cwd /var mcp add srv -- cmd` write the launch cwd into the server
+    // config.
     #[arg(long = "cwd", value_name = "dir", help_heading = "Run options")]
     cwd: Option<String>,
-    /// With -p, wait up to <n> ms for pending background bash()/ipython wakes
+    /// With -p, wait up to <n> ms for pending background bash()/ipython wakes (default: 600000); at the limit, remaining work stops with the kernel
     #[arg(
+        global = true,
         long = "background-wait-ms",
         value_name = "n",
         help_heading = "Run options"
     )]
     background_wait_ms: Option<String>,
-    /// Disable startup network operations
-    #[arg(long = "offline", help_heading = "Run options")]
-    offline: bool,
-    /// Force verbose startup
-    #[arg(long = "verbose", help_heading = "Run options")]
-    verbose: bool,
 
     // ---- Model options ----
     /// Select a model provider
-    #[arg(long = "provider", value_name = "name", help_heading = "Model options")]
+    #[arg(global = true, long = "provider", value_name = "name", help_heading = "Model options")]
     provider: Option<String>,
     /// Select a model
-    #[arg(long = "model", value_name = "id", help_heading = "Model options")]
+    #[arg(global = true, long = "model", value_name = "id", help_heading = "Model options")]
     model: Option<String>,
     /// Set reasoning: off, minimal, low, medium, high, xhigh, max
     #[arg(
+        global = true,
         long = "thinking",
         value_name = "level",
         help_heading = "Model options"
@@ -65,13 +74,20 @@ pub(super) struct Cli {
 
     // ---- Session options ----
     /// Continue the previous session
-    #[arg(long = "continue", short = 'c', help_heading = "Session options")]
+    #[arg(global = true, long = "continue", short = 'c', help_heading = "Session options")]
     continue_: bool,
-    /// Open the agents view, or resume a saved session
-    #[arg(long = "resume", short = 'r', value_name = "path|id", num_args = 0..=1, help_heading = "Session options")]
+    /// Reopen a saved session: the conversation the terminal UI, or a
+    /// client of the ACP surface, starts its agent on. An internal wire no
+    /// user spells: it is not in `--help`.
+    #[arg(
+        long = "unharnessed-resume",
+        value_name = "path|id",
+        hide = true
+    )]
     resume: Option<String>,
     /// Fork a saved session into a new session
     #[arg(
+        global = true,
         long = "fork",
         value_name = "path|id",
         help_heading = "Session options"
@@ -79,34 +95,21 @@ pub(super) struct Cli {
     fork: Option<String>,
     /// Use a custom session directory
     #[arg(
+        global = true,
         long = "session-dir",
         value_name = "dir",
         help_heading = "Session options"
     )]
     session_dir: Option<String>,
     /// Do not save the session
-    #[arg(long = "no-session", help_heading = "Session options")]
+    #[arg(global = true, long = "no-session", help_heading = "Session options")]
     no_session: bool,
 
     // ---- Tool and resource options ----
-    /// Load a skill (repeatable)
-    #[arg(
-        long = "skill",
-        value_name = "path",
-        help_heading = "Tool and resource options"
-    )]
-    skill: Vec<String>,
-    /// Load a prompt template (repeatable)
-    #[arg(
-        long = "prompt-template",
-        value_name = "path",
-        help_heading = "Tool and resource options"
-    )]
-    prompt_template: Vec<String>,
-
     // ---- Prompt options ----
-    /// Replace the default system prompt
+    /// Replace the system prompt's preamble (the REPL contract always stays)
     #[arg(
+        global = true,
         long = "system-prompt",
         value_name = "text",
         allow_hyphen_values = true,
@@ -115,6 +118,7 @@ pub(super) struct Cli {
     system_prompt: Option<String>,
     /// Append to the system prompt (repeatable)
     #[arg(
+        global = true,
         long = "append-system-prompt",
         value_name = "text",
         allow_hyphen_values = true,
@@ -124,17 +128,121 @@ pub(super) struct Cli {
 
     // ---- Help ----
     /// Show version and exit
-    #[arg(long = "version", short = 'v', help_heading = "Help")]
+    #[arg(global = true, long = "version", short = 'v', help_heading = "Help")]
     version: bool,
+    // The help router renders the page (`args::help_request`); the flag stays
+    // declared so it is part of the surface and reads as a flag, not a word.
     /// Show this help
-    #[arg(long = "help", short = 'h', help_heading = "Help")]
+    #[arg(global = true, long = "help", short = 'h', help_heading = "Help")]
     help: bool,
-
-    /// Internal runtime-only model listing (set by the public command rewrite).
-    #[arg(long = "list-models", value_name = "search", num_args = 0..=1, hide = true)]
-    list_models: Option<String>,
 
     /// Messages and `@file` arguments (and anything after `--`).
     #[arg(value_name = "message", num_args = 0..)]
     positional: Vec<String>,
+
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+/// The commands clap owns. Everything that is not one of these is a message:
+/// `unharnessed help me fix this` talks to the agent, and `help` alone does
+/// too (there is no `help` verb; `--help` is the flag).
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum CliCommand {
+    /// Manage user MCP servers
+    #[command(
+        disable_help_flag = true,
+        disable_version_flag = true,
+        disable_help_subcommand = true,
+        subcommand_required = true,
+        arg_required_else_help = false
+    )]
+    Mcp(McpArgs),
+    /// Inspect available models
+    #[command(
+        disable_help_flag = true,
+        disable_version_flag = true,
+        disable_help_subcommand = true,
+        subcommand_required = true,
+        arg_required_else_help = false
+    )]
+    Model(ModelArgs),
+    /// Print a shell completion script
+    ///
+    /// Declared here so the generated help, completions and man page list it.
+    /// The argv is served before parsing (`completions::handle`), which owns
+    /// the shell names and their errors.
+    Completions {
+        /// The shell to write a script for
+        #[arg(value_name = "bash|elvish|fish|powershell|zsh")]
+        shell: Option<String>,
+    },
+    /// Print the roff man page
+    ///
+    /// Declared here so the generated help, completions and man page list it;
+    /// served before parsing by `completions::handle`.
+    Man,
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(crate) struct McpArgs {
+    #[command(subcommand)]
+    pub(super) command: McpCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum McpCommand {
+    /// Add an HTTP or stdio MCP server
+    Add(McpAddArgs),
+    /// List user MCP servers
+    List,
+    /// Show a user MCP server
+    Get {
+        /// The server name
+        name: String,
+    },
+    /// Remove a user MCP server
+    Remove {
+        /// The server name
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(crate) struct McpAddArgs {
+    /// The server name
+    pub(crate) name: String,
+    /// An HTTP endpoint (mutually exclusive with a stdio command)
+    #[arg(long, value_name = "url")]
+    pub(crate) url: Option<String>,
+    /// The env var holding the bearer token
+    #[arg(long = "bearer-token-env-var", value_name = "env")]
+    pub(crate) bearer_token_env_var: Option<String>,
+    /// Replace an existing server
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// The stdio server's working directory
+    #[arg(long, value_name = "dir")]
+    pub(crate) cwd: Option<String>,
+    /// A child environment variable, as CHILD=SOURCE (repeatable)
+    #[arg(long = "env", value_name = "CHILD=SOURCE")]
+    pub(crate) env: Vec<String>,
+    /// The stdio command and its arguments, after `--`
+    #[arg(last = true, value_name = "command", allow_hyphen_values = true, num_args = 0..)]
+    pub(crate) command: Vec<String>,
+}
+
+#[derive(Debug, Clone, ClapArgs)]
+pub(super) struct ModelArgs {
+    #[command(subcommand)]
+    pub(super) command: ModelCommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum ModelCommand {
+    /// List available models
+    List {
+        /// Only models matching this text
+        search: Option<String>,
+    },
 }

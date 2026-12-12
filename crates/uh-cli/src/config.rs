@@ -1,5 +1,4 @@
-//! Product-wide constants and environment handling, ported from
-//! `packages/coding-agent/src/config.ts`.
+//! Product-wide constants and environment handling.
 
 use std::path::PathBuf;
 
@@ -52,9 +51,6 @@ fn packaged_manifest_version() -> Option<String> {
     (!version.is_empty()).then(|| version.to_string())
 }
 
-/// `UNHARNESSED_OFFLINE`: truthy values enable offline mode.
-pub const ENV_OFFLINE: &str = "UNHARNESSED_OFFLINE";
-
 /// Expand a leading `~` or `~/` segment against the home directory
 /// (TS `expandTildePath`).
 pub fn expand_tilde_path(path: &str) -> PathBuf {
@@ -99,25 +95,12 @@ pub fn get_session_dir_env_override() -> Option<PathBuf> {
     override_dir
 }
 
-/// Truthy environment flag check, matching `isTruthyEnvFlag` in main.ts:
-/// only `1`, `true`, and `yes` (case-insensitive) count.
-pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
-    match value {
-        None => false,
-        Some(value) => {
-            let lower = value.to_ascii_lowercase();
-            value == "1" || lower == "true" || lower == "yes"
-        }
-    }
-}
-
 /// The env-mutating tests serialize on one lock: both HOME mutators in
 /// this crate's test binary take it.
 #[cfg(test)]
-pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn env_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
