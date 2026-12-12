@@ -97,6 +97,91 @@ pub struct UnharnessedSessionMeta {
     pub usage: Option<UnharnessedUsageMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved: Option<UnharnessedSavedMeta>,
+    /// One compression block was journaled: what it covers, what it cost,
+    /// what it saved. Emitted once per block, never for a refusal.
+    #[serde(
+        rename = "context_fold",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_fold: Option<UnharnessedContextFoldMeta>,
+    /// A nudge was armed for the next request: the band it fired in and the
+    /// exact text that request's tail will carry.
+    #[serde(
+        rename = "context_nudge",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_nudge: Option<UnharnessedContextNudgeMeta>,
+    /// The forced compaction turn was admitted: the band, and whether it was
+    /// the engine's escalation or the user's own `/compact`.
+    #[serde(
+        rename = "context_compaction_request",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_compaction_request: Option<UnharnessedContextCompactionRequestMeta>,
+    /// The dynamic compaction state behind the assistant message, in the same
+    /// numbers `acp_status` readouts: the served estimate, the window, the
+    /// active blocks, what they saved and the band the estimate sits in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<UnharnessedContextMeta>,
+}
+
+/// One journaled compression block, as an event: ids and token counts only, so
+/// a block's summary (which is context, not an event) never rides here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnharnessedContextFoldMeta {
+    pub block_id: String,
+    /// The covered rows' persisted refs, in branch order.
+    pub refs: Vec<String>,
+    /// The covered rows' token estimate.
+    pub tokens_before: u64,
+    /// The summary's token estimate.
+    pub tokens_after: u64,
+    /// `tokensBefore - tokensAfter`.
+    pub gain: u64,
+}
+
+/// A nudge that fired: its band as the threshold it is (`45`, `75`, `95`) and
+/// the text the next request carries. The consumed percentage of the context
+/// is deliberately absent: the model is asked to fold, not told how full it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnharnessedContextNudgeMeta {
+    /// `45`, `75` or `95`: the band's threshold, not the context's fill.
+    pub band: u64,
+    /// The exact text appended to the next request's tail.
+    pub text: String,
+}
+
+/// The forced compaction turn: the band it was issued in, and whether the
+/// engine escalated to it or the user asked for it (`/compact`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnharnessedContextCompactionRequestMeta {
+    /// `45`, `75`, `95`, or absent below every band (a `/compact` outside
+    /// any band still admits the turn).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band: Option<u64>,
+    /// `true` for the engine's escalation, `false` for the user's `/compact`.
+    pub escalation: bool,
+}
+
+/// The dynamic compaction state read off the session (the `acp_status`
+/// numbers, structured): what the client's context gauge needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnharnessedContextMeta {
+    /// The anchored context estimate the model is served.
+    pub estimate_tokens: u64,
+    /// The model's context window.
+    pub window: u64,
+    /// The active compression blocks' ids, sorted.
+    pub blocks: Vec<String>,
+    /// What those blocks save: the masked tokens minus the summaries serving
+    /// in their place.
+    pub saved_tokens: u64,
+    /// `45`, `75` or `95` when the estimate sits in a nudge band.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band: Option<u64>,
 }
 
 /// The saved conversation an admitted session writes to, as `session/list`

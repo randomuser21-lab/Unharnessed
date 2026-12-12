@@ -15,6 +15,12 @@
 //! (d) a second `compress` on already-covered refs is the documented success
 //!     no-op — not a second block, and not a refusal.
 //!
+//! Since D2a a fold is only legitimate inside the window a context nudge opens
+//! (20 model turns, refreshed by every fold), so every script here pins a raw
+//! window small enough for the context to cross the eager band, a reserve at
+//! its floor and a small output budget: the nudge then fires at the run-end
+//! seam of the third turn and the fold rides the fourth turn's window.
+//!
 //! It replaced the two tests this file used to carry: both encoded the removed
 //! positional contract (a sequence index as the `mNNNNN` ref, a tiny session
 //! where `m00007` was the newest tag, and a `decompress`/`search_context`
@@ -53,7 +59,8 @@ fn write_agent_driven_settings(home: &Path) {
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
         agent_dir.join("settings.json"),
-        serde_json::json!({ "compaction": { "agentDriven": true } }).to_string(),
+        serde_json::json!({ "compaction": { "agentDriven": true, "reserveTokens": 4_096 } })
+            .to_string(),
     )
     .unwrap();
 }
@@ -151,27 +158,35 @@ fn compress_folds_in_place_and_survives_restarts() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    // Three prompts, three long answers: ~3 000 tokens per row, so the recent
-    // tail (5 000 tokens) ends inside the third row and the opening exchange
-    // is foldable.
+    // Three prompts, three long answers (~3 000 tokens per row), then a fourth
+    // prompt whose turn carries the fold: the third turn's boundary crosses the
+    // eager band of the 30 000-token window (~79 % of it), which arms the
+    // nudge and opens the window the fourth turn folds in. The same turn asks
+    // for the SAME range twice, so the second call is the documented no-op.
     let first = blob("FIRST PROMPT", "folded-row-1", 12_000);
     let second = blob("SECOND PROMPT", "folded-row-2", 12_000);
     let third = blob("THIRD PROMPT", "visible-prompt", 12_000);
+    let fourth = "fold the opening now";
     let first_answer = blob("FIRST ANSWER", "folded-row-3", 12_000);
     let second_answer = blob("SECOND ANSWER", "visible-answer", 12_000);
+    let third_answer = blob("THIRD ANSWER", "visible-answer-3", 12_000);
+    let fold_call = serde_json::json!({ "type": "toolCall", "name": "compress", "arguments": {
+        "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
+    } });
     let script = serde_json::json!({
+        "contextWindow": 30_000,
+        "maxTokens": 512,
         "responses": [
             { "text": first_answer },
             { "text": second_answer },
-            { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
-                "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
-            } } ] },
+            { "text": third_answer },
+            { "content": [ fold_call.clone(), fold_call ] },
             { "text": "done compressing" },
         ]
     });
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &["--mode", "json", "-p", &first, &second, &third],
+        &["--mode", "json", "-p", &first, &second, &third, fourth],
         &script,
     );
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -187,6 +202,16 @@ fn compress_folds_in_place_and_survives_restarts() {
         "{receipt}"
     );
     assert!(receipt.contains("<context-fold b1 m00004\u{2013}m00006>"), "{receipt}");
+    // (d) The same turn's second call on the SAME refs is the documented
+    // success no-op: it annonces no fold and journals no second block.
+    let no_op = receipts
+        .iter()
+        .find(|text| text.contains("Compression no-op"))
+        .unwrap_or_else(|| panic!("a no-op receipt: {receipts:?}"));
+    assert!(
+        no_op.contains("do not resend these ranges"),
+        "the no-op receipt says why: {no_op}"
+    );
 
     // (b) the journal carries the block, with entry ids in its coverage.
     let file = session_file(home.path());
@@ -256,14 +281,10 @@ fn compress_folds_in_place_and_survives_restarts() {
     let body = std::fs::read_to_string(session_file(home.path())).expect("session file");
     assert!(body.contains("folded-row-1"), "the original row is kept");
 
-    // (d) a second compress on the SAME refs is the success no-op: no second
-    // block, no refusal.
+    // Run 3: the readout still reports the block the fold journaled.
     let script = serde_json::json!({
         "responses": [
             { "content": [ { "type": "toolCall", "name": "acp_status", "arguments": {} } ] },
-            { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
-                "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER."
-            } } ] },
             { "text": "done" },
         ]
     });
@@ -279,13 +300,9 @@ fn compress_folds_in_place_and_survives_restarts() {
         .find(|text| text.contains("context:"))
         .unwrap_or_else(|| panic!("an acp_status readout: {results:?}"));
     assert!(status.contains("window"), "{status}");
-    let no_op = results
-        .iter()
-        .find(|text| text.contains("Compression no-op"))
-        .unwrap_or_else(|| panic!("a no-op receipt: {results:?}"));
     assert!(
-        no_op.contains("do not resend these ranges"),
-        "the no-op receipt says why: {no_op}"
+        status.contains("1 active block(s)"),
+        "the fold is still active: {status}"
     );
     assert_eq!(
         block_rows(&session_file(home.path())).len(),
@@ -299,20 +316,28 @@ fn a_range_inside_the_recent_tail_is_refused_and_writes_nothing() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    // One short exchange: every message sits inside the protected tail, so the
-    // fold has nothing to do and must say so without touching the journal.
+    // Two ten-thousand-token prompts with short answers: the second turn's
+    // boundary crosses the eager band of a 40 000-token window, which opens
+    // the window; the third turn then asks to fold a single short answer far
+    // below the coverage floor, so the fold refuses on SIZE (not on the
+    // window) and journals nothing.
+    let first = blob("FIRST PROMPT", "big-row-1", 50_400);
+    let second = blob("SECOND PROMPT", "big-row-2", 50_400);
     let script = serde_json::json!({
+        "contextWindow": 40_000,
+        "maxTokens": 512,
         "responses": [
             { "text": "the first answer" },
+            { "text": "the second answer" },
             { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
-                "content": "m00004–m00005 the only exchange\nA summary nobody needs here."
+                "content": "m00005 the short answer\nA summary nobody needs here."
             } } ] },
             { "text": "done" },
         ]
     });
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &["--mode", "json", "-p", "hello there", "second prompt"],
+        &["--mode", "json", "-p", &first, &second, "third prompt"],
         &script,
     );
     assert_eq!(code, 0, "stderr: {stderr}");

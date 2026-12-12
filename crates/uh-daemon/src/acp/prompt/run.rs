@@ -12,6 +12,7 @@ use uh_core::session_engine::{PromptOptions, PromptOutcome, StreamingBehavior};
 
 use super::super::compaction_arms::CompactionCheckRun;
 use super::super::meta::{self, UnharnessedEventPhase, UnharnessedOutcome};
+use super::super::context_events;
 use super::super::session::{self, AcpSession, TurnBoundary};
 use super::super::types::AcpSessionUpdate;
 use super::super::ConnectionState;
@@ -113,6 +114,15 @@ pub(super) async fn run_prompt_turn(
         let busy = mode.engine.session.agent().is_streaming().await;
         if !busy {
             session.run_pre_turn_compaction(&mode).await;
+            // The pre-turn boundary can arm a nudge (and open the window the
+            // `compress` tool is legitimate in): publish it before the turn's
+            // first request goes out.
+            context_events::publish_context_notifications(
+                &mode.engine,
+                session.producer(),
+                turn_id,
+            )
+            .await;
         }
     }
     // A cancel that landed while compaction ran has already aborted any
@@ -428,6 +438,14 @@ pub(super) async fn run_prompt_turn(
             acp_session_id = %session.id,
             outcome = ?check
         );
+        // The settled-turn boundary runs the same nudge decision: a crossing
+        // here is published (and its window opened) with this turn.
+        context_events::publish_context_notifications(
+            &mode.engine,
+            session.producer(),
+            turn_id,
+        )
+        .await;
         if session.cancel_requested() {
             break;
         }

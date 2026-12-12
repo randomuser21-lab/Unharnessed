@@ -44,7 +44,7 @@ pub mod wakes;
 // The concern children split out of this composition root:
 
 mod admission;
-mod compaction_arms;
+pub mod compaction_arms;
 mod wiring;
 
 use std::sync::atomic::{AtomicBool, Ordering};

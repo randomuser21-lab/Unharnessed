@@ -28,6 +28,7 @@
 mod commands;
 mod compaction_arms;
 mod config_options;
+mod context_events;
 mod connection;
 mod events;
 mod handler;
