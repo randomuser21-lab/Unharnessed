@@ -657,7 +657,12 @@ async fn handle_session_close(
         if let Some(subscription) = entry.config_refresh.take() {
             subscription.unsubscribe().await;
         }
-        let _ = mode.config_queue.lock().await;
+        // The barrier is the acquisition itself: taking the queue waits for
+        // the config operation in flight to finish, and nothing runs under
+        // it here, so it is drained and dropped explicitly (a `let _ =`
+        // would drop the guard at once and wait for nothing).
+        let config_drained = mode.config_queue.lock().await;
+        drop(config_drained);
         entry.session.unsubscribe().await;
         // Keep the backing session fenced until a replacement ACP session
         // is admitted.
@@ -718,11 +723,21 @@ async fn handle_session_close(
             if let Some(subscription) = entry.config_refresh.take() {
                 subscription.unsubscribe().await;
             }
+            // The engine listener has no Drop and the timed-out teardown
+            // never removed it: left in place, it would keep refreshing this
+            // closed session against the still-live kernel, and a
+            // replacement session would reuse that kernel with a stale
+            // listener attached.
+            entry.session.unsubscribe().await;
             let idle =
                 tokio::time::timeout(TEARDOWN_TIMEOUT, entry.session.agent().wait_for_idle())
                     .await
                     .is_ok();
             if idle {
+                // Nothing runs on the kernel any more: flush its snapshot
+                // and let it go before the lease is given up, exactly like
+                // the settled teardown.
+                mode.engine.stop_kernel_snapshot().await;
                 mode.release_session_lease().await;
             } else {
                 mode.abandon_session_lease();
