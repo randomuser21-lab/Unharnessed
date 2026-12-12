@@ -15,7 +15,18 @@
 //!   would corrupt the screen. Errors never surface to the user through this
 //!   sink.
 //! - **Never fatal.** A read-only or missing log directory disables the sink;
-//!   the operation being logged is unaffected.
+//!   the operation being logged is unaffected. The lines the sink dropped are
+//!   counted ([`lost_lines`]), so a silent log is distinguishable from a dead
+//!   one.
+//! - **Never log from a panic hook.** A panic hook that calls `tracing` from
+//!   the thread that panicked deadlocks: the sink mutex is held for the whole
+//!   append, a `std` mutex is not reentrant, and no unwinding starts while the
+//!   hook waits on itself. Log the panic outside the sink's critical section
+//!   (`uh_cli::main_with_runtime` does it with `catch_unwind`) or not at all.
+//! - **Best-effort durability.** Every line is one unbuffered write: a normal
+//!   return or a panic loses nothing already accepted, but nothing is
+//!   `fsync`ed and there is no flush at exit, so a power loss can drop the
+//!   tail of the file and the last rename.
 //! - **Zero cost when off.** `UNHARNESSED_LOG=off` installs no subscriber at
 //!   all, and a filtered-out event allocates nothing.
 //! - **Reserved keys.** `ts`, `level`, `target`, `msg`, `pid`, `file`,
@@ -69,15 +80,17 @@ pub const ENV_LOG_MAX_BYTES: &str = "UNHARNESSED_LOG_MAX_BYTES";
 /// `UNHARNESSED_LOG_KEEP`: how many numbered archives survive a rotation.
 pub const ENV_LOG_KEEP: &str = "UNHARNESSED_LOG_KEEP";
 
-/// `UNHARNESSED_LOG_MAX_ARCHIVES`: how many archives a rotation reads back
-/// before resuming the live file (the retention is `ENV_LOG_KEEP`).
-const ENV_LOG_MAX_ARCHIVES: &str = "UNHARNESSED_LOG_MAX_ARCHIVES";
-
 /// The rotation cap (the TS `AGENT_LOG_MAX_BYTES`).
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// How many archives a rotation keeps (`.1` .. `.keep`, oldest first).
 const KEEP: u32 = 5;
+
+/// The most archives `UNHARNESSED_LOG_KEEP` may ask for. A rotation walks one
+/// `stat` and one `rename` per archive inside the sink lock, so an absurd
+/// value (a typo, a 32-bit overflow) would freeze the process on its first
+/// event.
+const MAX_KEEP: u32 = 1024;
 
 /// The installed subscriber, kept so a second `init` is a no-op that still
 /// reports the path.
@@ -140,4 +153,12 @@ fn install(subscriber: Arc<HarnessSubscriber>) -> Option<PathBuf> {
 #[must_use]
 pub fn log_path() -> Option<PathBuf> {
     SUBSCRIBER.get().map(|installed| installed.path())
+}
+
+/// The lines the sink dropped so far (an unwritable log directory, a full
+/// disk, a failed rotation), so a caller can tell an empty-looking log from a
+/// dead one. Zero until the sink is installed.
+#[must_use]
+pub fn lost_lines() -> u64 {
+    SUBSCRIBER.get().map_or(0, |installed| installed.lost_lines())
 }

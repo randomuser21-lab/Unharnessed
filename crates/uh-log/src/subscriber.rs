@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -50,6 +50,11 @@ impl HarnessSubscriber {
     pub(crate) fn path(&self) -> PathBuf {
         self.writer.path.clone()
     }
+
+    /// The lines the file sink dropped.
+    pub(crate) fn lost_lines(&self) -> u64 {
+        self.writer.lost_lines()
+    }
 }
 
 impl Subscriber for HarnessSubscriber {
@@ -67,7 +72,10 @@ impl Subscriber for HarnessSubscriber {
         let id = self.next_span_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut fields = Map::new();
         span.record(&mut Visitor(&mut fields));
-        self.spans.lock().unwrap().insert(
+        self.spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
             id,
             SpanData {
                 name: span.metadata().name().to_string(),
@@ -80,7 +88,7 @@ impl Subscriber for HarnessSubscriber {
 
     fn record(&self, span: &Id, values: &Record<'_>) {
         // Parameter values arrive here after `new_span`; fold them in.
-        let mut spans = self.spans.lock().unwrap();
+        let mut spans = self.spans.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(data) = spans.get_mut(&span.into_u64()) else {
             return;
         };
@@ -96,7 +104,12 @@ impl Subscriber for HarnessSubscriber {
     fn try_close(&self, id: Id) -> bool {
         // The span's last reference is gone: emit one `span_end` line with
         // its duration, then report the span as closed.
-        let Some(data) = self.spans.lock().unwrap().remove(&id.into_u64()) else {
+        let Some(data) = self
+            .spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id.into_u64())
+        else {
             return false;
         };
         let mut entry = Map::new();
