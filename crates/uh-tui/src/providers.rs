@@ -67,15 +67,18 @@ impl Providers {
         }
     }
 
-    /// The answer to request `id`, if it was one of these.
-    pub(crate) fn answered(&mut self, id: i64, frame: &Value) {
+    /// The answer to request `id`, if it was one of these; answers whether
+    /// it was, so that what is said of a provider in the menu and on the
+    /// bar is said again with the rows the agent has now.
+    pub(crate) fn answered(&mut self, id: i64, frame: &Value) -> bool {
         if !self.asked.remove(&id) {
-            return;
+            return false;
         }
         let result = frame.get("result").unwrap_or(&Value::Null);
         if let Some(list) = rows(result) {
             self.list = Some(list);
         }
+        true
     }
 
     /// The agent's process ended: a list asked of it is forgotten.

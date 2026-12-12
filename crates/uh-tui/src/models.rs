@@ -77,6 +77,21 @@ fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
     of().find(|row| row.connected).or_else(|| of().next())
 }
 
+/// What is said of a model whose provider has no credential configured, on
+/// its row of the models' menu and on the bar under the message box: the
+/// ink says it too, but a word says why.
+pub(crate) const NO_KEY: &str = " · no key";
+
+/// Whether provider `id` has a credential configured, as the agent's list
+/// says: `None` while the list has not come, or when it holds no row for
+/// `id`. A provider nothing is known of is not called broken: a shared
+/// `models.json` may gain its key later, and a local server's row is
+/// legitimate before it is reachable.
+#[must_use]
+pub(crate) fn connected(providers: Option<&[Provider]>, id: &str) -> Option<bool> {
+    row(providers?, id).map(|row| row.connected)
+}
+
 /// A provider's name, as its row gives it; its id while there is none.
 #[must_use]
 pub(crate) fn maker(providers: &[Provider], id: &str) -> String {
