@@ -48,12 +48,33 @@ impl AppMode {
 }
 
 /// Where this launch runs: the directories, resolved once, from the flags,
-/// the environment and the cwd-scoped settings.
-#[derive(Debug, Clone, Default)]
+/// the environment and the cwd-scoped settings, plus those settings
+/// themselves.
+///
+/// The settings manager is loaded once here and handed down: every consumer
+/// used to build its own (each build re-read and re-merged both settings
+/// files), so the run could read two different snapshots in one launch.
+#[derive(Clone)]
 pub struct Place {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
     pub session_dir: Option<PathBuf>,
+    /// The launch's settings, shared: `agent_dir/settings.json` merged with
+    /// `cwd/.unharnessed/settings.json`.
+    pub settings: std::sync::Arc<uh_core::settings::SettingsManager>,
+}
+
+impl std::fmt::Debug for Place {
+    /// The paths and whether the settings carry load errors: the manager
+    /// itself holds the whole document and has no terse rendering.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Place")
+            .field("cwd", &self.cwd)
+            .field("agent_dir", &self.agent_dir)
+            .field("session_dir", &self.session_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The launch: the parsed command line, plus the directories it resolved to.
@@ -61,7 +82,7 @@ pub struct Place {
 /// The flags are read from [`Launch::cli`] where they are used instead of
 /// being copied into a second structure, so a new flag costs its clap
 /// declaration and its read site, and nothing else.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Launch {
     pub cli: Args,
     pub place: Place,

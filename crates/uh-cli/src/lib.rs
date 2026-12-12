@@ -239,6 +239,12 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     };
 
     let agent_dir = crate::config::get_agent_dir();
+    // The launch's settings, loaded once: the session dir and the image
+    // handling below read this manager, and the runtime reads the same one
+    // instead of building its own copies.
+    let settings = std::sync::Arc::new(uh_core::settings::SettingsManager::create(
+        &cwd, &agent_dir,
+    ));
     // No whole-table lease sweep here: it walked (and, for every provably
     // dead owner, guard-locked and renamed) the shared lease table before
     // the first byte of output, on every mode's startup path - the `-p` and
@@ -254,7 +260,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         .or_else(crate::config::get_session_dir_env_override)
         // main.ts sessionDir resolution: the cwd-scoped settings manager is
         // consulted after the flag and env overrides, before the default.
-        .or_else(|| uh_core::settings::SettingsManager::create(&cwd, &agent_dir).get_session_dir());
+        .or_else(|| settings.get_session_dir());
 
     let mut cli_messages = parsed.messages.clone();
     // TS main's startup branches read piped stdin for every mode but the
@@ -278,8 +284,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     let (file_text, initial_images) = if parsed.file_args.is_empty() {
         (None, Vec::new())
     } else {
-        let auto_resize =
-            uh_core::settings::SettingsManager::create(&cwd, &agent_dir).get_image_auto_resize();
+        let auto_resize = settings.get_image_auto_resize();
         match file_processor::process_file_arguments(&parsed.file_args, &cwd, auto_resize) {
             Ok(processed) => (
                 Some(processed.text).filter(|text| !text.is_empty()),
@@ -312,6 +317,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             cwd,
             agent_dir,
             session_dir,
+            settings,
         },
     };
     mode::trace_launch(&launch);
