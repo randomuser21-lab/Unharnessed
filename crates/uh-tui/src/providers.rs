@@ -5,6 +5,11 @@
 //! management over ACP anymore: the API key lives in the user's
 //! `models.json`, and this list only names the providers the model
 //! pickers show.
+//!
+//! `_unharnessed/providers/reload` answers the same `{ providers }`, after
+//! re-reading the catalog from the agent dir: the models' menu asks it as it
+//! opens, so a `models.toml` edited by hand (or by another agent on the same
+//! folder) is seen without leaving the conversation.
 
 use std::collections::HashSet;
 
@@ -13,6 +18,8 @@ use serde_json::Value;
 use crate::json::{flag, text};
 
 pub(crate) const LIST: &str = "_unharnessed/providers/list";
+/// Re-reads the catalog first, and answers the same rows.
+pub(crate) const RELOAD: &str = "_unharnessed/providers/reload";
 
 /// Which row of the list, by provider id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,9 +60,9 @@ fn rows(result: &Value) -> Option<Vec<Provider>> {
 }
 
 impl Providers {
-    /// A request the client sent.
+    /// A request the client sent: both methods answer the same rows.
     pub(crate) fn sent(&mut self, id: i64, method: &str) {
-        if method == LIST {
+        if matches!(method, LIST | RELOAD) {
             self.asked.insert(id);
         }
     }

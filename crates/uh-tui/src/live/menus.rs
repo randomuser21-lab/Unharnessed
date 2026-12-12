@@ -1,5 +1,6 @@
 use super::{
-    json, pick, typed_query, KeyCode, KeyEvent, KeyModifiers, Models, Pick, Session, Spot, KILL,
+    json, pick, providers, typed_query, KeyCode, KeyEvent, KeyModifiers, Models, Pick, Session, Spot,
+    KILL,
 };
 
 impl Session {
@@ -8,6 +9,12 @@ impl Session {
         let open = matches!(self.desk.ui.pick, Some(Pick::Models(_)));
         let can = self.open().is_some() && !self.chat.models.is_empty();
         self.desk.ui.pick = (!open && can).then(|| Pick::Models(Models::on(&self.chat)));
+        // The catalog is re-read as the menu opens, and the menu follows the
+        // answer: a `models.toml` edited by hand — the only way to add a key or
+        // a local model — is seen here, not only on the next conversation.
+        if !open && can {
+            self.ask(providers::RELOAD, &json!({}));
+        }
     }
 
     /// The reasoning effort's menu opens over the message box, or closes:
