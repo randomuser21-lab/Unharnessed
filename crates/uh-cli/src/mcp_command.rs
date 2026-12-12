@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 
+use crate::args::cli::McpCommand;
 use crate::config::get_agent_dir;
 use uh_core::settings::SettingsStorage;
 
@@ -279,63 +279,8 @@ fn remove_global_mcp_server(name: &str) -> Result<RemoveOutcome> {
 
 /// Run an `mcp <add|list|get|remove>` command; the returned message is printed
 /// by the caller, and errors are printed as `Error: <message>` with exit 1.
-/// What the `mcp` subcommand asked for: clap owns the argv, this is the typed
-/// shape the store functions take.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpInvocation {
-    Add {
-        name: String,
-        url: Option<String>,
-        bearer_token_env_var: Option<String>,
-        force: bool,
-        cwd: Option<String>,
-        env: Vec<String>,
-        command: Vec<String>,
-    },
-    List,
-    Get {
-        name: String,
-    },
-    Remove {
-        name: String,
-    },
-}
-
-impl McpInvocation {
-    /// Read clap's matches into the typed invocation. clap already enforced
-    /// arity and the `--` shape; the name/URL/env validation stays here.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when clap reports no known `mcp` subcommand.
-    pub fn from_matches(sub: &ArgMatches) -> Result<Self> {
-        let one = |matches: &ArgMatches, id: &str| matches.get_one::<String>(id).cloned();
-        let many = |matches: &ArgMatches, id: &str| {
-            matches
-                .get_many::<String>(id)
-                .map_or_else(Vec::new, |values| values.cloned().collect::<Vec<_>>())
-        };
-        match sub.subcommand() {
-            Some(("add", add)) => Ok(Self::Add {
-                name: one(add, "name").unwrap_or_default(),
-                url: one(add, "url"),
-                bearer_token_env_var: one(add, "bearer_token_env_var"),
-                force: add.get_flag("force"),
-                cwd: one(add, "cwd"),
-                env: many(add, "env"),
-                command: many(add, "command"),
-            }),
-            Some(("list", _)) => Ok(Self::List),
-            Some(("get", get)) => Ok(Self::Get {
-                name: one(get, "name").unwrap_or_default(),
-            }),
-            Some(("remove", remove)) => Ok(Self::Remove {
-                name: one(remove, "name").unwrap_or_default(),
-            }),
-            _ => bail!("Usage: mcp <add|list|get|remove>."),
-        }
-    }
-
+/// The typed subcommand clap parsed is the only description of the request.
+impl McpCommand {
     /// Run the invocation against the settings store and return the line the
     /// command prints.
     ///
@@ -369,10 +314,12 @@ impl McpInvocation {
     /// The verb and the server name this invocation names, for the log lines.
     fn labels(&self) -> (&'static str, &str) {
         match self {
-            Self::Add { name, .. } => ("add", name),
+            Self::Add(args) => ("add", args.name.as_str()),
             Self::List => ("list", "-"),
-            Self::Get { name } => ("get", name),
-            Self::Remove { name } => ("remove", name),
+            Self::Get { name } | Self::Remove { name } => (
+                if matches!(self, Self::Get { .. }) { "get" } else { "remove" },
+                name.as_str(),
+            ),
         }
     }
 
@@ -396,24 +343,16 @@ impl McpInvocation {
                 }
                 Ok(format!("Removed MCP server \"{name}\"."))
             }
-            Self::Add {
-                name,
-                url,
-                bearer_token_env_var,
-                force,
-                cwd,
-                env,
-                command,
-            } => {
-                let name = validate_name(&name)?;
+            Self::Add(add) => {
+                let name = validate_name(&add.name)?;
                 let config = build_add_config(
-                    url,
-                    bearer_token_env_var,
-                    cwd,
-                    &env,
-                    &command,
+                    add.url,
+                    add.bearer_token_env_var,
+                    add.cwd,
+                    &add.env,
+                    &add.command,
                 )?;
-                let outcome = set_global_mcp_server(name, &config, force)?;
+                let outcome = set_global_mcp_server(name, &config, add.force)?;
                 Ok(format!(
                     "{} MCP server \"{name}\".",
                     match outcome {

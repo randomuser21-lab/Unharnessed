@@ -50,7 +50,8 @@ impl Diagnostic {
 // The clap derive declaration of the argv surface (the flag list, arity
 // and help grouping) lives in the child module; `parse_args` and
 // `declared_flags` reach it through the `Cli` alias below.
-mod cli;
+pub(crate) mod cli;
+use clap::FromArgMatches as _;
 use cli::Cli;
 
 #[cfg(test)]
@@ -93,7 +94,7 @@ pub struct Args {
     /// parsed, and the `--` before them.
     pub diagnostics: Vec<Diagnostic>,
     /// The `mcp` subcommand, when clap parsed one.
-    pub mcp: Option<crate::mcp_command::McpInvocation>,
+    pub(crate) mcp: Option<crate::args::cli::McpCommand>,
 }
 
 fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
@@ -232,9 +233,12 @@ pub fn parse_args(args: &[String]) -> Args {
         result.file_args.clear();
     }
     match matches.subcommand() {
-        Some(("mcp", sub)) => match crate::mcp_command::McpInvocation::from_matches(sub) {
-            Ok(invocation) => result.mcp = Some(invocation),
-            Err(error) => result.diagnostics.push(Diagnostic::error(error.to_string())),
+        // clap already built the typed subcommand: read it, do not re-read
+        // the raw matches by flag name (a renamed flag would have silently
+        // read as empty).
+        Some(("mcp", sub)) => match cli::McpArgs::from_arg_matches(sub) {
+            Ok(args) => result.mcp = Some(args.command),
+            Err(error) => result.diagnostics.push(translate_error(&error)),
         },
         Some(("model", sub)) => {
             if let Some(("list", list)) = sub.subcommand() {

@@ -156,13 +156,13 @@ pub(super) enum CliCommand {
 }
 
 #[derive(Debug, Clone, ClapArgs)]
-pub(super) struct McpArgs {
+pub(crate) struct McpArgs {
     #[command(subcommand)]
     pub(super) command: McpCommand,
 }
 
 #[derive(Debug, Clone, Subcommand)]
-pub(super) enum McpCommand {
+pub(crate) enum McpCommand {
     /// Add an HTTP or stdio MCP server
     Add(McpAddArgs),
     /// List user MCP servers
@@ -180,27 +180,27 @@ pub(super) enum McpCommand {
 }
 
 #[derive(Debug, Clone, ClapArgs)]
-pub(super) struct McpAddArgs {
+pub(crate) struct McpAddArgs {
     /// The server name
-    pub(super) name: String,
+    pub(crate) name: String,
     /// An HTTP endpoint (mutually exclusive with a stdio command)
     #[arg(long, value_name = "url")]
-    pub(super) url: Option<String>,
+    pub(crate) url: Option<String>,
     /// The env var holding the bearer token
     #[arg(long = "bearer-token-env-var", value_name = "env")]
-    pub(super) bearer_token_env_var: Option<String>,
+    pub(crate) bearer_token_env_var: Option<String>,
     /// Replace an existing server
     #[arg(long)]
-    pub(super) force: bool,
+    pub(crate) force: bool,
     /// The stdio server's working directory
     #[arg(long, value_name = "dir")]
-    pub(super) cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
     /// A child environment variable, as CHILD=SOURCE (repeatable)
     #[arg(long = "env", value_name = "CHILD=SOURCE")]
-    pub(super) env: Vec<String>,
+    pub(crate) env: Vec<String>,
     /// The stdio command and its arguments, after `--`
     #[arg(last = true, value_name = "command", allow_hyphen_values = true, num_args = 0..)]
-    pub(super) command: Vec<String>,
+    pub(crate) command: Vec<String>,
 }
 
 #[derive(Debug, Clone, ClapArgs)]
