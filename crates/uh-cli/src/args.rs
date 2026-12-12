@@ -454,9 +454,7 @@ fn relax_subcommand_requirements(command: clap::Command) -> clap::Command {
         command = command.mut_arg(name, |arg| arg.required(false));
     }
     for name in names {
-        command = command.mut_subcommand(name, |sub| {
-            relax_subcommand_requirements(sub)
-        });
+        command = command.mut_subcommand(name, relax_subcommand_requirements);
     }
     command
 }
