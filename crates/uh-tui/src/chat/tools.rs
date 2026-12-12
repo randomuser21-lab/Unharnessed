@@ -102,6 +102,14 @@ impl Chat {
         if let Some(compaction) = meta.get("compaction").filter(|value| !value.is_null()) {
             self.compacted(now, turn, compaction);
         }
+        // The journal's own events ride the `_meta` namespace (the ACP wire
+        // never grows a root-level kind for a non-standard field): a block
+        // that was just journaled, and the active set that says which of the
+        // blocks on screen were unfolded since.
+        if let Some(fold) = meta.get("context_fold").filter(|value| !value.is_null()) {
+            self.folded(now, turn, fold);
+        }
+        self.context_seen(meta);
         // Our prompt ends with its answer; a turn the agent started, here.
         if meta.get("phase").and_then(Value::as_str) == Some("responseBoundary")
             && Some(turn) != self.sent_turn
@@ -193,13 +201,13 @@ impl Chat {
     }
 
     /// One compression block of the dynamic journal reached the screen: its
-    /// id, the refs it folds, what that saved and its summary.
+    /// id, the refs it folds, what that saved (the `context_fold` event of the
+    /// `_meta.unharnessed` namespace).
     ///
     /// A block is ONE item for its whole life: a second update for the same
-    /// `blockId` (a resume replay, or the `expanded` transition `decompress`
-    /// journals) rewrites that item instead of adding a second block. An
-    /// update that names no block, or a negative gain, is dropped: the screen
-    /// must not invent a fold the journal does not have.
+    /// `blockId` rewrites that item instead of adding a second block. An
+    /// update that names no block is dropped: the screen must not invent a
+    /// fold the journal does not have.
     pub(super) fn folded(&mut self, now: f64, turn: usize, update: &Value) {
         let Some(block_id) = update.get("blockId").and_then(Value::as_str) else {
             return;
@@ -266,6 +274,29 @@ impl Chat {
                 expanded,
             },
         );
+    }
+
+    /// The active block set of a served context (`_meta.unharnessed.context`):
+    /// a block on screen whose id is no longer active was unfolded (by
+    /// `/decompress`, or by the model's own `decompress` call), so it reads as
+    /// unfolded from here on. No block is created from this: it names ids and
+    /// an aggregate saving, never one block's refs, and the screen must not
+    /// invent a coverage the journal did not name.
+    pub(super) fn context_seen(&mut self, meta: &Value) {
+        let Some(blocks) = meta.pointer("/context/blocks").and_then(Value::as_array) else {
+            return;
+        };
+        let active: Vec<&str> = blocks.iter().filter_map(Value::as_str).collect();
+        for item in (self.turns.iter_mut()).flat_map(|turn| turn.items.iter_mut()) {
+            if let Kind::ContextFold {
+                block_id,
+                expanded,
+                ..
+            } = &mut item.kind
+            {
+                *expanded = !active.contains(&block_id.as_str());
+            }
+        }
     }
 
     /// Said once per turn.
@@ -398,8 +429,10 @@ mod tests {
     // - a wire that sends a string loses it, or a token that is not a ref is
     //   dropped from the coverage;
     // - a second update for one block adds a second block;
-    // - an `expanded` transition blanks the refs/summary the live event gave;
-    // - an update with no block id invents a block.
+    // - an `expanded` transition blanks the refs the live event gave;
+    // - an update with no block id invents a block;
+    // - an unfolded block keeps reading as folded after the active set
+    //   dropped it (the screen must follow `_meta.context.blocks`).
     fn chat() -> Chat {
         let mut chat = Chat::default();
         chat.turns.push(Turn {
@@ -501,5 +534,36 @@ mod tests {
                 ("b2", "", 900, 0, false),
             ]
         );
+    }
+
+    #[test]
+    fn the_active_set_unfolds_a_block_without_inventing_any() {
+        let mut chat = chat();
+        chat.folded(
+            0.0,
+            0,
+            &json!({ "blockId": "b1", "refs": ["m00012"], "gain": 900 }),
+        );
+        chat.folded(
+            1.0,
+            0,
+            &json!({ "blockId": "b2", "refs": ["m00020"], "gain": 300 }),
+        );
+        // b1 left the active set: it reads as unfolded. b2 is still folded.
+        chat.context_seen(&json!({ "context": { "blocks": ["b2"] } }));
+        assert_eq!(
+            folds(&chat),
+            [
+                ("b1", "m00012", 900, 0, true),
+                ("b2", "m00020", 300, 0, false),
+            ]
+        );
+        // No active block at all: everything on screen is unfolded.
+        chat.context_seen(&json!({ "context": { "blocks": [] } }));
+        assert!(folds(&chat).iter().all(|fold| fold.4));
+        // A meta without a context names no set: nothing changes, and no block
+        // appears.
+        chat.context_seen(&json!({ "command": { "text": "hi" } }));
+        assert_eq!(folds(&chat).len(), 2);
     }
 }
