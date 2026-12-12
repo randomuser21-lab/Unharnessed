@@ -313,7 +313,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     };
     let options = mode::RunOptions {
         app_mode,
-        config: mode::runtime_config_from_args(&parsed, cwd, agent_dir, session_dir.clone()),
+        config: mode::runtime_config_from_args(&parsed, cwd, agent_dir),
         session: mode::SessionOptions {
             continue_recent: parsed.continue_,
             resume: parsed.resume.clone(),
@@ -325,10 +325,8 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         messages: cli_messages,
         initial_message,
         initial_images,
-        file_args: parsed.file_args.clone(),
         list_models: parsed.list_models,
         agent,
-        deferred_stdin,
     };
 
     Ok(print_runtime::run(&options))

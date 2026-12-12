@@ -43,7 +43,6 @@ impl AppMode {
 pub struct RuntimeConfig {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
-    pub session_dir: Option<PathBuf>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub system_prompt: Option<String>,
@@ -82,7 +81,6 @@ pub struct RunOptions {
     pub config: RuntimeConfig,
     pub session: SessionOptions,
     pub messages: Vec<String>,
-    pub file_args: Vec<String>,
     #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
     /// The combined first prompt (stdin + @file text + first message).
@@ -91,11 +89,6 @@ pub struct RunOptions {
     /// `initialImages`; only the non-interactive prompt path sends them -
     /// the interactive initial-message image arm is not yet wired).
     pub initial_images: Vec<uh_agent::types::ImageContent>,
-    /// The deferred piped-stdin read (`None` in ACP mode, which keeps
-    /// stdin for the transport, or when stdin is a TTY / the idle window
-    /// is disabled): started at launch so its idle window overlaps the
-    /// engine build, joined just before the initial message is built.
-    pub deferred_stdin: Option<crate::piped_stdin::DeferredStdinRead>,
     /// The launch again, for the agent process the terminal UI starts.
     pub agent: AgentLaunch,
 }
@@ -118,7 +111,6 @@ pub fn runtime_config_from_args(
     parsed: &Args,
     cwd: PathBuf,
     agent_dir: PathBuf,
-    session_dir: Option<PathBuf>,
 ) -> RuntimeConfig {
     // The resolved launch shape, ids and paths only (no prompt, no key).
     tracing::info!(
@@ -127,14 +119,12 @@ pub fn runtime_config_from_args(
         mode = parsed.mode.map_or("auto", Mode::as_str),
         cwd = %cwd.display(),
         agent_dir = %agent_dir.display(),
-        session_dir = session_dir.as_ref().map_or_else(|| "-".to_string(), |dir| dir.display().to_string()),
         provider = parsed.provider.as_deref().unwrap_or("-"),
         model = parsed.model.as_deref().unwrap_or("-"),
     );
     RuntimeConfig {
         cwd,
         agent_dir,
-        session_dir,
         provider: parsed.provider.clone(),
         model: parsed.model.clone(),
         system_prompt: parsed.system_prompt.clone(),
