@@ -285,7 +285,7 @@ pub(crate) struct Chat {
     pub kernel: Kernel,
     /// The providers the agent can use, and the sign-in under way.
     pub providers: Providers,
-    /// The agent's settings, its MCP servers and its skills.
+    /// The agent's settings and its skills.
     pub settings: Settings,
     /// The turn the next going back cuts the conversation at, and how the
     /// last one went: the turn it cut at, or why it was refused.

@@ -174,7 +174,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         crate::session_engine::runtime_wiring::kernel_python_skills(&resources.skills);
     let session_id = wiring.session.lock().await.get_session_id().to_string();
     let mut handlers = wiring.handlers.clone();
-    // The `mcp.*` host requests (config/refresh/begin_login) the kernel's
+    // The `mcp.*` host requests (config, list_connections) the kernel's
     // generic MCP registry sends while listing or calling generic servers.
     // The registration takes the shared manager: the
     // inventory handler (list_connections) serves live views per request.

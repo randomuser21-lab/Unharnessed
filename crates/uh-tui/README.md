@@ -189,12 +189,10 @@ over an agent process of its own.
   `_unharnessed/providers/reload` re-reads the catalog when it changed in
   another agent.
 - **The settings** (`settings.rs`), read from the agent's
-  `_unharnessed/settings/get` and `_unharnessed/mcp/list` methods: the
-  effective settings (the global file with its project overrides) and their
-  defaults, and the MCP servers' ids and labels, which the chat and the
-  renderer read (images, and the servers a sign-in changed). There is no
-  settings screen: the file is edited by hand, and an agent started after
-  the edit reads it.
+  `_unharnessed/settings/get` method: the effective settings (the global
+  file with its project overrides) and their defaults, which the chat and
+  the renderer read (images). There is no settings screen: the file is
+  edited by hand, and an agent started after the edit reads it.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its

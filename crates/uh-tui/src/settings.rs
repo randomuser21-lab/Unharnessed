@@ -1,19 +1,13 @@
 //! The agent's settings as it tells them over its `_unharnessed/settings/get`
-//! and `_unharnessed/mcp/list` methods
-//! (`crates/uh-daemon/src/acp/{settings,mcp_servers}.rs`): the effective
-//! settings (global file with project overrides) and their defaults, and the
-//! MCP servers. The screen that wrote them is gone: the chat and the renderer
-//! read them, for images and for the servers a sign-in changed.
+//! method (`crates/uh-daemon/src/acp/settings.rs`): the effective settings
+//! (global file with project overrides) and their defaults. The screen that
+//! wrote them is gone: the chat and the renderer read them, for images.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
-use crate::json::text;
-use crate::text::clean;
-
 pub(crate) const GET: &str = "_unharnessed/settings/get";
-pub(crate) const MCP_LIST: &str = "_unharnessed/mcp/list";
 
 /// The effective settings (`settings/get`): keys are the file's dotted
 /// paths, values what the agent uses after the project overrides.
@@ -25,26 +19,12 @@ pub(crate) struct View {
     pub defaults: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Server {
-    pub id: String,
-    pub label: String,
-}
-
-/// What a request was for, until its answer comes.
-enum Asked {
-    /// The settings read.
-    View,
-    /// The servers listed.
-    Servers,
-}
-
 #[derive(Default)]
 pub(crate) struct Settings {
     /// `None` until the agent has answered.
     pub view: Option<View>,
-    pub servers: Option<Vec<Server>>,
-    asked: HashMap<i64, Asked>,
+    /// The settings reads sent, until their answers come.
+    asked: HashSet<i64>,
 }
 
 fn view(result: &Value) -> Option<View> {
@@ -53,21 +33,6 @@ fn view(result: &Value) -> Option<View> {
         values: map("values")?,
         defaults: map("defaults")?,
     })
-}
-
-fn servers(result: &Value) -> Option<Vec<Server>> {
-    let rows = result.get("servers")?.as_array()?;
-    Some(
-        rows.iter()
-            .filter_map(|row| {
-                let id = row.get("id")?.as_str()?.to_string();
-                Some(Server {
-                    label: text(row, "label").unwrap_or_else(|| clean(&id)),
-                    id,
-                })
-            })
-            .collect(),
-    )
 }
 
 impl Settings {
@@ -91,25 +56,27 @@ impl Settings {
 
     /// A request the client sent; answers whether it was one of these.
     pub(crate) fn sent(&mut self, id: i64, method: &str, _params: &Value) -> bool {
-        let asked = match method {
-            GET => Asked::View,
-            MCP_LIST => Asked::Servers,
-            _ => return false,
-        };
-        self.asked.insert(id, asked);
+        if method != GET {
+            return false;
+        }
+        self.asked.insert(id);
         true
     }
 
     /// The answer to request `id`: `None` when it was not one of these,
     /// `Some(false)` when it was and could not be read.
     pub(crate) fn answered(&mut self, id: i64, frame: &Value) -> Option<bool> {
-        let asked = self.asked.remove(&id)?;
+        if !self.asked.remove(&id) {
+            return None;
+        }
         let result = frame.get("result").unwrap_or(&Value::Null);
-        let read = match asked {
-            Asked::View => view(result).map(|view| self.view = Some(view)),
-            Asked::Servers => servers(result).map(|servers| self.servers = Some(servers)),
-        };
-        Some(read.is_some())
+        match view(result) {
+            Some(view) => {
+                self.view = Some(view);
+                Some(true)
+            }
+            None => Some(false),
+        }
     }
 }
 
@@ -126,12 +93,11 @@ mod tests {
         } })
     }
 
-    // How the settings and the servers could be read wrong: a value the file
-    // leaves unset read as nothing rather than as the agent's default; a row
-    // without its id kept; a service's other names lost to the search; a
-    // sign-in that asks for the servers to be listed again, once.
+    // How the settings could be read wrong: a value the file leaves unset
+    // read as nothing rather than as the agent's default, or an answer for a
+    // request this client never sent.
     #[test]
-    fn the_settings_and_the_servers_are_read_as_listed() {
+    fn the_settings_are_read_as_listed() {
         let mut settings = Settings::default();
         let unset =
             json!({ "compaction.enabled": null, "retry.maxRetries": null, "mcpServers": null });
@@ -141,20 +107,8 @@ mod tests {
         assert_eq!(settings.value("retry.maxRetries"), &json!(3));
         assert_eq!(settings.value("mcpServers"), &json!({}));
 
-        settings.sent(2, MCP_LIST, &json!({}));
-        let listed = json!({ "id": 2, "result": { "servers": [
-            { "id": "docs", "label": "docs", "source": "user", "status": "not_connected", "signIn": true, "signedIn": false },
-            { "id": "linear", "label": "Linear", "source": "catalog", "status": "connected", "signIn": true, "signedIn": true,
-              "category": "Project management", "aliases": ["issues"], "token": "Linear API key" },
-            { "label": "No id" },
-        ] } });
-        settings.answered(2, &listed);
-        let servers = settings.servers.clone().unwrap_or_default();
-        assert_eq!(servers.len(), 2);
-        assert_eq!(servers[0].label, "docs");
-        assert_eq!(servers[1].label, "Linear");
-
-        assert_eq!(settings.answered(9, &listed), None);
+        let listed = json!({ "id": 2, "result": { "servers": [] } });
+        assert_eq!(settings.answered(2, &listed), None);
     }
 
     // A corrupt settings file must not read as a fresh install: the load
