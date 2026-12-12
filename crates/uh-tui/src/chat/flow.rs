@@ -4,6 +4,30 @@ use super::{
 };
 
 impl Chat {
+    // The two requests that ask `session/list` mean different things, and the
+    // method alone cannot say which: the caller that makes the request says it
+    // here, with the id the request was given, so the answer is routed by this
+    // record — never by the presence of a field in the request.
+
+    /// The launch's `session/list`: which conversation the agent holds.
+    pub(crate) fn holding(&mut self, id: i64) {
+        self.asked.insert(id, Asked::Held);
+    }
+
+    /// The history screen's `session/list`: the folder's saved conversations.
+    pub(crate) fn listing(&mut self, id: i64) {
+        // A new read is on: what the last one said no longer stands.
+        self.history_error = None;
+        self.asked.insert(id, Asked::History);
+    }
+
+    /// The prompt being sent is a side question (`/btw`): it leaves no row in
+    /// the log. The frame carries that for the agent to read; the screen keeps
+    /// its own reason here, and `sent` takes it from here.
+    pub(crate) fn siding(&mut self, id: i64) {
+        self.asked.insert(id, Asked::Side);
+    }
+
     /// A frame the client sent at `now`.
     pub(crate) fn sent(&mut self, now: f64, frame: &Value) {
         let method = frame.get("method").and_then(Value::as_str);
@@ -34,12 +58,6 @@ impl Chat {
                 }
                 self.asked.insert(id, Asked::Option(Box::new(before)));
             }
-            // The one that looks for the conversation the agent holds names no folder.
-            Some("session/list") if said("cwd").is_some() => {
-                // A new read is on: what the last one said no longer stands.
-                self.history_error = None;
-                self.asked.insert(id, Asked::History);
-            }
             Some(history::DELETE) => {
                 if let Some(session) = said("sessionId") {
                     self.asked.insert(id, Asked::Forget(session.to_string()));
@@ -55,10 +73,9 @@ impl Chat {
                 self.asked.insert(id, Asked::Steer);
             }
             Some("session/prompt") => {
-                let side = params
-                    .and_then(|params| params.pointer("/_meta/unharnessedTui/side"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // A side question said so when it was sent (`Chat::siding`):
+                // the frame's `_meta` is what the agent reads, not the screen.
+                let side = matches!(self.asked.remove(&id), Some(Asked::Side));
                 self.prompted(now, id, side, params);
             }
             Some("_unharnessed/kernel/tail") => {
@@ -91,8 +108,15 @@ impl Chat {
                     self.asked.insert(id, Asked::Rewind(turn));
                 }
             }
+            // `session/list` asks two things — which conversation the agent
+            // holds (the launch's) and the folder's saved ones (the history
+            // screen) — and its request says which neither by its method nor by
+            // a field: each caller records what its own request means with the
+            // id it was given (`Chat::holding`, `Chat::listing`), and the answer
+            // is routed by that record alone. Nothing of the request is read
+            // here, which is why it is no request the screen records.
+            Some("session/list") | None => {}
             Some(method) => self.other(id, method, params.unwrap_or(&Value::Null)),
-            None => {}
         }
     }
 

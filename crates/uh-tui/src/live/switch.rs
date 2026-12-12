@@ -222,7 +222,10 @@ impl Session {
     /// The folder's saved conversations are asked for, now or once the session is open.
     pub(super) fn relist(&mut self) {
         if self.open().is_some() {
-            self.ask("session/list", &json!({ "cwd": self.start.cwd }));
+            let id = self.ask("session/list", &json!({ "cwd": self.start.cwd }));
+            // What it asks: the folder's saved ones, for the history screen —
+            // recorded with its id, not inferred from its `cwd` later.
+            self.chat.listing(id);
         } else {
             self.owed = true;
         }
