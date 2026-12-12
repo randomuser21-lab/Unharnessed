@@ -216,15 +216,63 @@ struct Page {
     table: Option<Table>,
 }
 
-/// How many pages are kept, and how many bytes of text they may hold between
-/// them: enough for the answer of a turn as it streams, and no more, so a long
-/// conversation cannot grow this without end.
+/// How many pages are kept, how many bytes of text and how many bytes of rows
+/// they may hold between them: enough for the answer of a turn as it streams,
+/// and no more, so a long conversation cannot grow this without end.
 const KEPT_PAGES: usize = 32;
 const KEPT_BYTES: usize = 1 << 20;
+/// What the rows of the pages kept may cost, glyphs and rows together. A page
+/// holds some sixty times its text in glyphs — a 31 kB answer is 1563 rows and
+/// 1.86 MB — so the text budget above is not a budget on the memory: 1 MiB of
+/// text kept was 55 MB of glyphs. What a frame draws at once is a running
+/// turn's earlier answers (~3.9 MB for twenty of them) or one long answer's
+/// page (up to ~5 MB), so this holds four such sets and pushes out the turns
+/// the user has scrolled away from, at a frame of re-laying out if they come
+/// back.
+const KEPT_COST: usize = 16 << 20;
 
-/// What a kept page is looked up by: its text, its width, and the ink it is
-/// drawn in. The ink holds floats, so it is keyed by their bits.
-type Key = (String, usize, InkKey);
+/// What a kept page is looked up by: a fingerprint of its text, the text's
+/// length, its width, and the ink it is drawn in. The text is not in the key:
+/// a lookup would copy and hash the whole answer at every frame (36-43 µs for
+/// 64 kB), so the fingerprint is a sample of it and the page kept holds the
+/// text, which a hit is confirmed against before its rows are handed over. The
+/// ink holds floats, so it is keyed by their bits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    /// [`finger`] of the text.
+    finger: u64,
+    len: usize,
+    width: usize,
+    ink: InkKey,
+}
+
+/// A fingerprint of `text` that a lookup can afford: FNV-1a over its length,
+/// its first and its last bytes, and sixteen bytes at each of eight places
+/// spread through it — some two hundred bytes, not the 64 kB of an answer.
+/// Two texts it cannot tell apart are told apart by the page kept, which holds
+/// its own text: the rows handed over are always the rows of the text asked
+/// for, and a text that merely shares a fingerprint is laid out again.
+fn finger(text: &str) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let bytes = text.as_bytes();
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |chunk: &[u8]| {
+        for byte in chunk {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    mix(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    mix(&bytes[..bytes.len().min(32)]);
+    mix(&bytes[bytes.len().saturating_sub(32)..]);
+    // What is left once both ends are counted, sampled evenly.
+    let inner = bytes.len().saturating_sub(64);
+    for at in 1..=8 {
+        let from = inner * at / 9;
+        mix(&bytes[from..(from + 16).min(bytes.len())]);
+    }
+    hash
+}
 
 /// A page is the same text at the same width in the same ink; `Ink` carries
 /// floats, which are not `Hash`, so it is hashed by their bits while still
@@ -263,9 +311,15 @@ impl Hash for InkKey {
 }
 
 struct KeptPage {
+    /// The text it was laid out from, copied once when it was laid out: a hit
+    /// is confirmed against it, so that a fingerprint two texts share costs a
+    /// layout and never a wrong page.
+    text: Rc<str>,
     /// The rows, shared with whoever was handed them: a page drawn again is
     /// not copied again.
     lines: Rc<Vec<Line>>,
+    /// What those rows cost, counted when they were laid out.
+    cost: usize,
     /// Each row's alpha before the leaves dimmed it.
     plain: Vec<f32>,
     /// When it was last handed out, so the pages drawn lately are the ones
@@ -294,6 +348,7 @@ pub(crate) struct Pages {
     /// is the one a page pushed out will not be.
     tick: u64,
     bytes: usize,
+    cost: usize,
     /// What the last page kept was drawn with, beside its own ink: the rows
     /// under the message being changed are dimmed, and a page kept for them is
     /// kept with that on.
@@ -325,10 +380,15 @@ impl Pages {
 
     /// The rows kept for `key`, shared rather than copied, and the page marked
     /// as drawn now; `None` when none is kept.
-    fn drawn(&mut self, key: &Key) -> Option<Rc<Vec<Line>>> {
+    fn drawn(&mut self, key: &Key, text: &str) -> Option<Rc<Vec<Line>>> {
         self.tick += 1;
         let tick = self.tick;
         let page = self.kept.get_mut(key)?;
+        // The fingerprint is not the text: a page kept under it for another
+        // text is no page of this one.
+        if page.text.as_ref() != text {
+            return None;
+        }
         page.used = tick;
         Some(Rc::clone(&page.lines))
     }
@@ -336,24 +396,35 @@ impl Pages {
     /// A page kept for `key`, the one drawn least lately pushed out to make it
     /// room.
     fn keep(&mut self, key: &Key, page: KeptPage) {
-        while self.kept.len() >= KEPT_PAGES || self.bytes + key.0.len() > KEPT_BYTES {
+        while !self.kept.is_empty()
+            && (self.kept.len() >= KEPT_PAGES
+                || self.bytes + key.len > KEPT_BYTES
+                || self.cost + page.cost > KEPT_COST)
+        {
             let Some(old) = self
                 .kept
                 .iter()
                 .min_by_key(|(_, page)| page.used)
-                .map(|(key, _)| key.clone())
+                .map(|(key, _)| *key)
             else {
                 break;
             };
-            if self.kept.remove(&old).is_some() {
-                self.bytes -= old.0.len();
+            if let Some(page) = self.kept.remove(&old) {
+                self.bytes -= old.len;
+                self.cost -= page.cost;
             }
         }
-        if self.kept.insert(key.clone(), page).is_some() {
-            // The same text kept again: its page counts once.
+        let cost = page.cost;
+        if let Some(old) = self.kept.insert(*key, page) {
+            // The same text kept again — or another text whose fingerprint it
+            // shares, which is then this one's: its page counts once, at what
+            // it costs now. The one pushed out is laid out again when it is
+            // asked for, which is a frame.
+            self.cost = self.cost - old.cost + cost;
             return;
         }
-        self.bytes += key.0.len();
+        self.bytes += key.len;
+        self.cost += cost;
     }
 
     /// The rows of the text of `at` (a turn and one of its items) that is
@@ -376,6 +447,28 @@ impl Pages {
         Rc::new(lines)
     }
 
+    /// What the pages kept hold, for a test of the budget: the pages, the bytes
+    /// of text they are keyed by, their rows, and what those rows cost.
+    #[cfg(test)]
+    pub(super) fn weigh(&self) -> (usize, usize, usize, usize) {
+        let rows: usize = self.kept.values().map(|page| page.lines.len()).sum();
+        let glyphs: usize = self
+            .kept
+            .values()
+            .map(|page| {
+                page.lines
+                    .iter()
+                    .map(|line| {
+                        line.glyphs.capacity() * std::mem::size_of::<Glyph>()
+                            + std::mem::size_of::<Line>()
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        let text: usize = self.kept.values().map(|page| page.text.len()).sum();
+        (self.kept.len(), text, rows, glyphs)
+    }
+
     /// How many pages are kept, and how many bytes of text they hold.
     #[cfg(test)]
     pub(super) fn held(&self) -> (usize, usize) {
@@ -385,7 +478,7 @@ impl Pages {
     /// Whether every page kept is shorter than `len` bytes of text.
     #[cfg(test)]
     pub(super) fn all_shorter_than(&self, len: usize) -> bool {
-        self.kept.keys().all(|(text, ..)| text.len() < len)
+        self.kept.values().all(|page| page.text.len() < len)
     }
 }
 
@@ -407,8 +500,16 @@ pub(crate) fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Rc
 
 fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Rc<Vec<Line>> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
-    let key = (text.to_string(), width, InkKey(base));
-    if let Some(page) = pages.as_deref_mut().and_then(|pages| pages.drawn(&key)) {
+    let key = Key {
+        finger: finger(text),
+        len: text.len(),
+        width,
+        ink: InkKey(base),
+    };
+    if let Some(page) = pages
+        .as_deref_mut()
+        .and_then(|pages| pages.drawn(&key, text))
+    {
         return page;
     }
     let mut lines = laid_out(text, width, base);
@@ -418,7 +519,10 @@ fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages
     let Some(pages) = pages else {
         return lines;
     };
-    if text.len() > KEPT_BYTES {
+    // A page more expensive than the whole budget is drawn and not kept: it
+    // would push out every page there is and still not fit.
+    let cost = cost(&lines);
+    if text.len() > KEPT_BYTES || cost > KEPT_COST {
         return lines;
     }
     pages.leaves = leaves;
@@ -426,12 +530,26 @@ fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages
     pages.keep(
         &key,
         KeptPage {
+            text: Rc::from(text),
             lines: Rc::clone(&lines),
+            cost,
             plain,
             used,
         },
     );
     lines
+}
+
+/// What a page's rows cost: the rows themselves and the glyphs they hold. The
+/// glyphs are counted by length and not by the capacity of their vectors, so
+/// that a page copied to be dimmed (`Pages::leave`) costs the same as the page
+/// it was copied from, and the count of what is kept cannot drift.
+fn cost(lines: &[Line]) -> usize {
+    std::mem::size_of_val(lines)
+        + lines
+            .iter()
+            .map(|line| line.glyphs.len() * std::mem::size_of::<Glyph>())
+            .sum::<usize>()
 }
 
 /// The last `leaves` rows of `lines` dimmed; none when there are none.
@@ -1097,6 +1215,8 @@ fn code_rows(fence: &mut Fence, out: &mut Vec<Line>, at: u32, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::{healed, render, Growing};
     use crate::text::Ink;
 
@@ -1126,6 +1246,42 @@ mod tests {
         ] {
             assert_eq!(healed(streamed), shown, "{streamed:?}");
         }
+    }
+
+    // Listed before the code, how the fingerprint of a text can be the wrong
+    // key: a lookup must not copy the whole text (measured, not seen here), and
+    // two texts that differ only where the fingerprint does not look are told
+    // apart by the page kept, which holds its own text — the second is laid out,
+    // never drawn from the first's rows, and the first comes back laid out too.
+    #[test]
+    fn a_fingerprint_two_texts_share_is_no_page_of_either() {
+        let mut pages = super::Pages::default();
+        let one = "alpha bravo charlie delta echo ".repeat(20);
+        let mut bytes = one.clone().into_bytes();
+        // A byte neither end of the text nor one of the eight places the
+        // fingerprint samples covers.
+        bytes[150] = b'Z';
+        let other = String::from_utf8(bytes).expect("the byte is ASCII");
+        assert_eq!(one.len(), other.len());
+        assert_eq!(
+            super::finger(&one),
+            super::finger(&other),
+            "the two texts are told apart by the fingerprint, so nothing here is tested"
+        );
+        let first = super::kept(&mut pages, &one, 40, Ink::text());
+        let second = super::kept(&mut pages, &other, 40, Ink::text());
+        assert_eq!(
+            format!("{:?}", super::render(&other, 40, Ink::text())),
+            format!("{second:?}"),
+            "the page of one text was drawn for another"
+        );
+        assert!(!Rc::ptr_eq(&first, &second));
+        let again = super::kept(&mut pages, &one, 40, Ink::text());
+        assert_eq!(
+            format!("{:?}", super::render(&one, 40, Ink::text())),
+            format!("{again:?}"),
+            "the page of a text pushed out is laid out again"
+        );
     }
 
     // Listed before the code, how a kept page can be the wrong one: the same
@@ -1203,6 +1359,58 @@ mod tests {
         let back = super::kept(&mut pages, three, 40, Ink::text());
         let unkept = render(three, 40, Ink::text());
         assert_eq!(format!("{unkept:?}"), format!("{back:?}"));
+    }
+
+    // Listed before the code, how the pages kept can cost too much: the rows of
+    // a page are some sixty times its text, so a budget on the text alone lets a
+    // long session hold tens of megabytes; a page that comes back after being
+    // pushed out is laid out again, which is a frame, so what is pushed out has
+    // to be the page drawn longest ago; and a page too big for the whole budget
+    // must not push out every other one and still not fit.
+    #[test]
+    fn a_page_kept_costs_what_its_rows_cost() {
+        let mut pages = super::Pages::default();
+        // One long line of prose: a page of a few hundred rows, ~1 MB of
+        // glyphs for 20 kB of text.
+        let page = |at: usize| format!("prose {at} of a long answer, ").repeat(800);
+        let mut drawn = Vec::new();
+        for at in 0..40 {
+            drawn.push(super::kept(&mut pages, &page(at), 60, Ink::text()));
+        }
+        let (held, text, rows, cost) = pages.weigh();
+        assert!(
+            cost <= super::KEPT_COST,
+            "{cost} B of rows kept, {rows} rows, {text} B of text, {held} pages"
+        );
+        assert!(rows > 0 && text <= super::KEPT_BYTES);
+        // The page kept last is not pushed out by the one kept next, nor by
+        // the pages after it: what a frame draws stays.
+        let last = super::kept(&mut pages, &page(39), 60, Ink::text());
+        assert!(
+            Rc::ptr_eq(&last, &drawn[39]),
+            "the page kept last was laid out again"
+        );
+        // The page drawn longest ago is: it comes back laid out, not wrong.
+        let first = super::kept(&mut pages, &page(0), 60, Ink::text());
+        assert!(
+            !Rc::ptr_eq(&first, &drawn[0]),
+            "a page beyond the budget was kept"
+        );
+        assert_eq!(
+            format!("{:?}", super::render(&page(0), 60, Ink::text())),
+            format!("{first:?}")
+        );
+        // A page whose rows cost more than the whole budget is drawn and not
+        // kept, and the pages kept are left alone.
+        let huge = "word ".repeat(200_000);
+        let held = super::kept(&mut pages, &huge, 60, Ink::text());
+        assert_eq!(
+            format!("{:?}", super::render(&huge, 60, Ink::text())),
+            format!("{held:?}")
+        );
+        let (still, ..) = pages.held();
+        assert!(still > 0, "a page too big for the budget emptied it");
+        assert!(pages.all_shorter_than(huge.len()));
     }
 
     // Listed before the code, how a settled point can be the wrong one: a
