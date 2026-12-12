@@ -553,6 +553,17 @@ impl BlockJournal {
             .find(|block| block.block.block_id == block_id)
     }
 
+    /// Whether this journal holds ANY row for `block_id`: a parseable block or
+    /// a tombstone (a `compression_block` row this build cannot read).
+    ///
+    /// This is the "does the session know it" question, which the FILE-wide
+    /// journal answers; [`Self::get`] is the "what does this branch fold"
+    /// question, which only a branch-scoped journal can answer.
+    #[must_use]
+    pub fn contains(&self, block_id: &str) -> bool {
+        self.get(block_id).is_some() || self.tombstones.iter().any(|id| id == block_id)
+    }
+
     /// The block ids a row of this journal owns but this build cannot parse.
     #[must_use]
     pub fn tombstones(&self) -> &[String] {

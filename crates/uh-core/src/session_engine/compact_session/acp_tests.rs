@@ -23,7 +23,16 @@ mod tests {
     //! 17. the status/nudge ranges are positional;
     //! 18. a foldable run straddles an active block;
     //! 19. a block a rewind left behind is counted active, so the status and
-    //!     `_meta` announce a fold that masks nothing.
+    //!     `_meta` announce a fold that masks nothing;
+    //! 23. a rewind between a block's row and its `expanded` row answers
+    //!     "already expanded" while the branch still masks the coverage, so no
+    //!     call can unfold that block on that branch again;
+    //! 24. a block whose own row another block's coverage hides is declared
+    //!     "off the branch" although the branch retains and folds it;
+    //! 28. ``decompress({"blockIds":["b1","b1"]})`` journals two transitions
+    //!     for one state;
+    //! 31. `search_context` names a block the branch does not hold, and
+    //!     `decompress` then refuses it.
     use crate::session_engine::compact_session::acp::*;
     use crate::session::manager::SessionManager;
     use std::sync::Arc;
@@ -118,6 +127,18 @@ mod tests {
             .iter()
             .filter(|entry| crate::context::CompressionBlock::from_entry(entry).is_some())
             .count()
+    }
+
+    /// The entry id of `block_id`'s own `compression_block` row: the row a
+    /// rewind has to land on to sit AFTER the coverage and BEFORE the
+    /// `compression_block_state` row `decompress` writes later.
+    fn block_row_id(session: &SessionManager, block_id: &str) -> String {
+        crate::context::BlockJournal::scan(session.retained_entries())
+            .expect("journal")
+            .get(block_id)
+            .expect("the block")
+            .entry_id
+            .clone()
     }
 
     fn state_rows(session: &SessionManager) -> usize {
@@ -599,9 +620,227 @@ mod tests {
         assert!(none.is_none());
     }
 
-    // 22 (R9): a character whose lowercase is LONGER in bytes (U+0130) sits
-    // before the match; the snippet still contains the matched needle instead
-    // of drifting by the bytes the lowercase copy added.
+    /// Append one assistant row whose usage reports `context` tokens served, so
+    /// the estimate has an anchor at this position.
+    fn assist(session: &mut SessionManager, context: u64) {
+        let message: AgentMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "ack" }],
+            "api": "openai-completions",
+            "provider": "test",
+            "model": "test",
+            "usage": {
+                "input": context,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": context,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
+            },
+            "stopReason": "stop",
+            "timestamp": 0
+        }))
+        .expect("assistant row");
+        session.append_message(message).expect("append");
+    }
+
+    fn text_of(message: &AgentMessage) -> String {
+        match message {
+            AgentMessage::Custom(custom) => match &custom.content {
+                uh_types::ai::UserContent::Text(text) => text.clone(),
+                uh_types::ai::UserContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        uh_types::ai::UserContentBlock::Text(text) => Some(text.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            _ => String::new(),
+        }
+    }
+
+    // 23 (invariants C1): a REWIND BETWEEN A BLOCK'S ROW AND ITS TRANSITION.
+    // The branch holds the block row and its coverage but not the `expanded`
+    // row written after them, so the rebuild serves the fold line again. The
+    // receipt and the transition must be the BRANCH's: reading the file's
+    // transitions answered "already expanded — its coverage is already served"
+    // while the coverage was masked, and no call could ever unfold it there.
+    #[tokio::test]
+    async fn t23_a_rewind_between_the_block_row_and_its_transition_can_still_unfold() {
+        let (session, refs) = folded();
+        let rt = test_runtime(session);
+        // T7: expand, so the file holds b1's row and then b1's `expanded` row.
+        acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        // The user edits T7's prompt: the leaf moves to a row laid down AFTER
+        // b1's own row and BEFORE the transition.
+        {
+            let mut session = rt.session.lock().await;
+            let target = block_row_id(&session, "b1");
+            session.branch(&target);
+            session.append_message(row("the edited prompt")).expect("append");
+        }
+        let (rows_before, states_before) = {
+            let session = rt.session.lock().await;
+            let context = session.active_context();
+            assert_eq!(context.folded.len(), 3, "the branch masks the coverage again");
+            (context.rows.len(), state_rows(&session))
+        };
+        let status = {
+            let session = rt.session.lock().await;
+            acp_status(&rt, &session)
+        };
+        assert!(status.contains("compressed: 1 active block(s)"), "{status}");
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("b1 expanded"),
+            "the receipt must agree with the status: {out}"
+        );
+        let session = rt.session.lock().await;
+        assert_eq!(
+            state_rows(&session),
+            states_before + 1,
+            "the call journals exactly one new transition: {out}"
+        );
+        let context = session.active_context();
+        assert!(context.folded.is_empty(), "the coverage is served again: {out}");
+        // One row per covered entry back, and the fold line that served in
+        // their place is gone: rows_before + 3 - 1.
+        let served: Vec<&str> = context
+            .rows
+            .iter()
+            .filter_map(|row| row.reference.as_deref())
+            .collect();
+        for reference in &refs[..3] {
+            assert!(served.contains(&reference.as_str()), "{reference} is served again");
+        }
+        assert_eq!(context.rows.len(), rows_before + 2, "{out}");
+        let status = acp_status(&rt, &session);
+        assert!(status.contains("compressed: 0 active block(s)"), "{status}");
+    }
+
+    // 24 (arch C2): the "on the branch" domain is what the branch RETAINS.
+    //
+    // The report's damage sequence (a block whose own row another block covers
+    // is declared off-branch) does NOT reproduce: `BlockMasks` serves a block's
+    // fold line when the block is served, and that lookup runs BEFORE the
+    // covered lookup, so a covered block row still renders. What the report is
+    // right about is the domain itself: a block row and a transition row are
+    // `FileEntry::Custom`, which renders NO message, so they are in neither
+    // `rows` nor `folded` — and once the journal is read per branch, dropping
+    // them would ignore every transition the branch itself wrote.
+    #[tokio::test]
+    async fn t24_the_branch_domain_is_what_it_retains_not_what_it_renders() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[0], refs[1]), SUMMARY);
+        let b1_row = block_row_id(&session, "b1");
+        let outer = crate::context::CompressionBlock {
+            block_id: "b2".to_string(),
+            run_id: "call-2".to_string(),
+            tier: 0,
+            topic: "the block".to_string(),
+            summary: "The opening rows were folded into a block of their own, and this says so."
+                .to_string(),
+            coverage: vec![b1_row.clone()],
+            compressed_tokens: 4_001,
+            created_at: "2024-01-01T00:00:00.000Z".to_string(),
+        };
+        session.append_compression_block(&outer).expect("append b2");
+        let context = session.active_context();
+        // Refutation, recorded: the nested block does not hide the inner block's
+        // row — b1 still serves its own fold line, and the branch holds it.
+        assert!(
+            context.rows.iter().any(|row| row.entry_id == b1_row),
+            "the served block keeps its fold line even under another coverage"
+        );
+        assert!(context.folded.iter().all(|row| row.entry_id != b1_row));
+        let ids = context.branch_entry_ids();
+        assert!(ids.contains(b1_row.as_str()), "the block row is retained");
+        let b2_row = block_row_id(&session, "b2");
+        assert!(
+            ids.contains(b2_row.as_str()),
+            "a block row renders nothing and is still on the branch"
+        );
+        // A transition row is retained too: without it here, a branch-scoped
+        // journal could not read the transition the branch itself wrote.
+        let refs_served: Vec<String> = context
+            .rows
+            .iter()
+            .filter_map(|row| row.reference.clone())
+            .collect();
+        assert_eq!(refs_served.len(), 10, "12 rows, two folded away");
+        drop(context);
+        let rt = test_runtime(session);
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(!out.contains("no longer holds"), "{out}");
+        assert!(out.contains("b1 expanded"), "{out}");
+        // The transition the call just wrote renders nothing either, and the
+        // NEXT call must still read it as this branch's.
+        let again = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(again.contains("already expanded"), "{again}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 1, "one transition, read back from the branch");
+    }
+
+    #[tokio::test]
+    async fn t28_a_duplicated_block_id_is_one_transition() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let out = acp_decompress(
+            &rt,
+            &["b1".to_string(), "b1".to_string()],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 1, "one transition: {out}");
+        assert_eq!(out.matches("b1 expanded").count(), 1, "{out}");
+    }
+
+    #[tokio::test]
+    async fn t31_search_does_not_name_a_block_the_branch_does_not_hold() {
+        let (session, refs) = folded();
+        let rt = test_runtime(session);
+        let first_row = {
+            let session = rt.session.lock().await;
+            session
+                .retained_entries()
+                .iter()
+                .find(|entry| entry.ref_id().as_deref() == Some(refs[0].as_str()))
+                .and_then(|entry| entry.id())
+                .expect("the first row")
+                .to_string()
+        };
+        {
+            let mut session = rt.session.lock().await;
+            session.branch(&first_row);
+        }
+        let out = {
+            let session = rt.session.lock().await;
+            acp_search(&session, "opening rows", None)
+        };
+        assert!(
+            !out.contains("b1"),
+            "a block off this branch is not named: {out}"
+        );
+        let status = {
+            let session = rt.session.lock().await;
+            acp_status(&rt, &session)
+        };
+        assert!(status.contains("compressed: 0 active block(s)"), "{status}");
+    }
+
     #[test]
     fn t22_a_lowercasing_length_change_does_not_shift_the_snippet() {
         // 100 U+0130 before the match: each lowercases to two bytes, so the
@@ -613,4 +852,5 @@ mod tests {
         assert!(snippet.contains("needle"), "the window missed the match: {snippet}");
         assert!(snippet.is_char_boundary(0), "a char boundary was split: {snippet}");
     }
+
 }

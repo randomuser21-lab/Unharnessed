@@ -1841,6 +1841,7 @@ state
             messages,
             rows,
             folded: Vec::new(),
+            branch: std::collections::HashSet::new(),
             thinking_level: "off".to_string(),
             service_tier: None,
             model: None,

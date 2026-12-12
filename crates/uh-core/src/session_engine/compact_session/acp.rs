@@ -472,14 +472,29 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
     }
     let context = session.active_context();
     let entries = branch_entries(&context);
-    let journal = match BlockJournal::scan(session.retained_entries()) {
+    // The branch's journal, not the file's: a hit is a promise that the same
+    // branch can render that text (`decompress`), so a block a rewind left off
+    // this branch is neither listed nor its summary searched. The file-wide
+    // scan listed it while the originals half of this same answer (which walks
+    // the branch) stayed silent, and `decompress` then refused the block with
+    // "covers rows this branch no longer holds".
+    let branch_ids = context.branch_entry_ids();
+    let journal = match BlockJournal::scan_on_branch(session.retained_entries(), &branch_ids) {
         Ok(journal) => journal,
         Err(error) => return format!("search_context: {error}"),
     };
     let mut hits: Vec<Hit> = Vec::new();
     // Blocks first (journal order), then the folded originals (branch order):
     // both derive from the file, so the same session answers the same list.
-    for block in journal.blocks() {
+    // A branch-scoped journal keeps every block row of the FILE (only the
+    // transitions are scoped), so the rows this branch holds are selected here:
+    // a block whose own row a rewind left behind is not a promise this branch
+    // can keep.
+    for block in journal
+        .blocks()
+        .iter()
+        .filter(|block| block.is_anchored_on(&branch_ids))
+    {
         let state = if block.retired {
             "retired"
         } else if block.expanded {
@@ -743,35 +758,69 @@ pub async fn acp_decompress(
     let mut session = rt.session.lock().await;
     let context = session.active_context();
     let entries = branch_entries(&context);
-    let journal = BlockJournal::scan(session.retained_entries())
-        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
-    // R13: THE domain of "on the branch" — the rows this branch serves plus
-    // the rows an active block masks — is [`SessionContext::branch_entry_ids`].
-    // Two domains for one notion is what made a block straddling a
-    // base-compaction boundary permanently unfoldable, so `decompress` no
-    // longer recomputes the union inline: it consumes the predicate.
+    // R13: THE domain of "on the branch" — the rows this branch serves, the
+    // rows an active block hides and the covered rows a coverage hides without
+    // rendering — is [`SessionContext::branch_entry_ids`].
     let branch_ids: HashSet<&str> = context.branch_entry_ids();
+    // TWO journals, on purpose, because two questions are asked:
+    //
+    // - the FILE's: "does this id exist, and is its row even parseable?" — the
+    //   allocator's view, so an id from another branch is answered by this
+    //   session's journal (tombstones included) and an unknown one is refused;
+    // - the BRANCH's ([`BlockJournal::scan_on_branch`], the rebuild's own
+    //   fold): "may this branch write a transition for it?" A transition row is
+    //   a row like any other, so it belongs to the branch that wrote it. Reading
+    //   the file's transitions made a rewind between a block's row and its
+    //   `expanded` row answer "already expanded — its coverage is already
+    //   served" while the branch served the fold line: no tool could ever
+    //   unfold that block on that branch again.
+    let file_journal = BlockJournal::scan(session.retained_entries())
+        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
+    let journal = BlockJournal::scan_on_branch(session.retained_entries(), &branch_ids)
+        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
     let by_ref: HashMap<&str, &BranchEntry> = entries
         .iter()
         .map(|entry| (entry.reference.as_str(), entry))
         .collect();
 
+    // One id named twice is ONE block: two outcomes used to journal the same
+    // transition twice and print the line twice, for a state that changed once.
+    let mut seen: HashSet<&str> = HashSet::with_capacity(block_ids.len());
+    let block_ids: Vec<String> = block_ids
+        .iter()
+        .filter(|block_id| seen.insert(block_id.as_str()))
+        .cloned()
+        .collect();
+
     // Phase 1: resolve everything, write nothing.
     let mut outcomes: Vec<(String, BlockOutcome)> = Vec::with_capacity(block_ids.len());
     for block_id in &block_ids {
-        let outcome = match journal.get(block_id) {
-            Some(block) if block.retired => BlockOutcome::Retired,
-            Some(block) if block.expanded => BlockOutcome::AlreadyExpanded,
-            Some(block) => BlockOutcome::Expand {
-                maskable: block.coverage_is_on(&branch_ids),
-            },
-            None if journal.tombstones().iter().any(|id| id == block_id) => {
-                BlockOutcome::Unparsable
-            }
-            None => anyhow::bail!(
+        let outcome = if !file_journal.contains(block_id) {
+            anyhow::bail!(
                 "decompress: no block {block_id} in this session's journal ({})",
-                known_blocks(&journal)
-            ),
+                known_blocks(&file_journal)
+            )
+        } else if let Some(block) = journal.get(block_id) {
+            if block.retired {
+                BlockOutcome::Retired
+            } else if block.expanded {
+                BlockOutcome::AlreadyExpanded
+            } else {
+                BlockOutcome::Expand {
+                    maskable: block.coverage_is_on(&branch_ids),
+                }
+            }
+        } else if file_journal
+            .tombstones()
+            .iter()
+            .any(|id| id == block_id)
+        {
+            BlockOutcome::Unparsable
+        } else {
+            // The file holds the block row; this branch does not fold it, so a
+            // transition written here could not change what the branch serves.
+            // That is the honest off-branch answer, and it needs no write.
+            BlockOutcome::Expand { maskable: false }
         };
         outcomes.push((block_id.clone(), outcome));
     }
