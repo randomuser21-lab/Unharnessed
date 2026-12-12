@@ -1,16 +1,17 @@
-//! `AuthStorage`: a trivial in-memory shim kept until the merge that
-//! deletes the surfaces still holding one (provider login/logout flows).
+//! `AuthStorage`: a trivial in-memory shim for the surfaces that still
+//! expect one.
 //!
 //! There is no credential store anymore: nothing here reads or writes
 //! `auth.json` (a pre-existing file is ignored, warned once per
 //! process), there is no environment source, no fallback resolver and
 //! no stale-marking. The only key a production `AuthStorage` can
-//! resolve is none at all — real keys live as literals in
-//! `models.toml` and are read by `ModelRegistry` directly. The
-//! in-memory snapshot below exists for constructors that carry an
-//! `AuthStorageData` value in process (tests, embedded hosts); writes
-//! through [`AuthStorage::set`] mutate that snapshot only and persist
-//! nothing.
+//! resolve is none at all — real API keys live in `models.toml` and are
+//! read by `ModelRegistry` directly. Production callers construct it
+//! empty (CLI model listing and image routing, daemon provider auth and
+//! ACP config options, the auxiliary-model resolver, turn retry, and
+//! `ModelRegistry`), while tests carry an `AuthStorageData` snapshot
+//! through [`AuthStorage::in_memory`]; writes through [`AuthStorage::set`]
+//! mutate that snapshot only and persist nothing.
 
 use std::path::Path;
 
@@ -50,9 +51,8 @@ pub struct AuthStorage {
 }
 
 /// Provider ids are non-empty ASCII alphanumerics plus `-`, `_`, `:`
-/// (the validation the deleted `ProviderId` type enforced; kept here
-/// because [`AuthStorage::set`] is still called by the surfaces with
-/// unchecked input).
+/// (the validation the deleted `ProviderId` type enforced; kept because
+/// [`AuthStorage::set`] still validates caller-supplied ids).
 fn valid_provider_id(provider: &str) -> bool {
     !provider.is_empty()
         && provider
@@ -134,8 +134,8 @@ impl AuthStorage {
         self.data.remove(provider);
     }
 
-    /// Alias of [`Self::remove`], kept for the not-yet-deleted
-    /// surfaces built against the file store.
+    /// Alias of [`Self::remove`], kept for callers built against the
+    /// file store (tests).
     pub fn logout(&mut self, provider: &str) {
         self.remove(provider);
     }

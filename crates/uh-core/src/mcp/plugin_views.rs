@@ -20,7 +20,6 @@ pub enum McpConnectionStatus {
     Connected,
     Pending,
     NotConnected,
-    SetupRequired,
     Disabled,
     Error,
 }
@@ -32,7 +31,6 @@ impl McpConnectionStatus {
             McpConnectionStatus::Connected => "connected",
             McpConnectionStatus::Pending => "pending",
             McpConnectionStatus::NotConnected => "not_connected",
-            McpConnectionStatus::SetupRequired => "setup_required",
             McpConnectionStatus::Disabled => "disabled",
             McpConnectionStatus::Error => "error",
         }
@@ -158,22 +156,14 @@ pub struct McpPluginView {
     pub service_id: String,
     pub label: String,
     pub connection_status: McpConnectionStatus,
-    /// True when the service can be connected right now. Always false:
-    /// no interactive login flow exists.
-    pub connectable: bool,
-    pub add_account_allowed: Option<bool>,
     /// Active login ownership, distinct from pending endpoint verification.
     pub login_pending: Option<bool>,
     pub uses_oauth: bool,
     pub source: ViewSource,
     /// Kernel dispatch ids; empty unless credentials make dispatch possible.
     pub connection_ids: Vec<String>,
-    /// Honest requirement or failure detail; non-empty for `setup_required` and
-    /// error states.
+    /// Honest requirement or failure detail; non-empty for error states.
     pub setup_hint: Option<String>,
-    /// From the connection record, when connected.
-    pub verified_at: Option<u64>,
-    pub tool_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -198,8 +188,6 @@ fn user_server_view(
             } else {
                 McpConnectionStatus::Connected
             },
-            connectable: false,
-            add_account_allowed: None,
             login_pending: None,
             uses_oauth: false,
             source: ViewSource::User,
@@ -209,8 +197,6 @@ fn user_server_view(
                 vec![name.to_string()]
             },
             setup_hint: disabled.then(|| "Disabled in settings.".to_string()),
-            verified_at: None,
-            tool_count: None,
         };
     }
     let McpServerConfig::Http {
@@ -230,8 +216,6 @@ fn user_server_view(
         },
         records,
     );
-    // No login flow exists anymore: no user server is login-connectable here.
-    let connectable = false;
     McpPluginView {
         service_id: name.to_string(),
         label: name.to_string(),
@@ -240,8 +224,6 @@ fn user_server_view(
         } else {
             state.status
         },
-        connectable,
-        add_account_allowed: None,
         login_pending: state.login_pending.then_some(true),
         uses_oauth,
         source: ViewSource::User,
@@ -260,8 +242,6 @@ fn user_server_view(
             vec![name.to_string()]
         },
         setup_hint: state.setup_hint,
-        verified_at: None,
-        tool_count: None,
     }
 }
 
@@ -280,9 +260,8 @@ pub fn build_plugin_views(
             McpConnectionStatus::Connected => 0,
             _ if view.login_pending == Some(true) => 1,
             McpConnectionStatus::Pending => 2,
-            _ if view.connectable => 3,
-            _ if !view.connection_ids.is_empty() => 4,
-            _ => 5,
+            _ if !view.connection_ids.is_empty() => 3,
+            _ => 4,
         }
     };
     views.sort_by(|left, right| {
@@ -296,8 +275,7 @@ pub fn build_plugin_views(
 
 /// One row of the kernel connection inventory: the dispatch id
 /// `mcp.config` / `mcp.list_tools` / `mcp.call_tool` address, with its
-/// honestly-computed status. `setup_required` never appears — it maps to
-/// `not_connected` in the inventory rows.
+/// honestly-computed status.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpConnectionView {
@@ -361,11 +339,7 @@ pub fn build_connection_views(
             connection_id: name.clone(),
             service_id: None,
             label: name.clone(),
-            status: if plugin.connection_status == McpConnectionStatus::SetupRequired {
-                McpConnectionStatus::NotConnected
-            } else {
-                plugin.connection_status
-            },
+            status: plugin.connection_status,
             uses_oauth: plugin.uses_oauth,
             transport: config.server_type().to_string(),
             login_pending: plugin.login_pending,
@@ -426,6 +400,61 @@ mod tests {
             startup_timeout_ms: None,
             call_timeout_ms: None,
         }
+    }
+
+    fn http_config_with_env(env_var: &str) -> McpServerConfig {
+        McpServerConfig::Http {
+            url: "https://example.test/mcp".to_string(),
+            headers: None,
+            bearer_token_env_var: Some(env_var.to_string()),
+            oauth: None,
+            enabled: None,
+            enabled_tools: None,
+            disabled_tools: None,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+        }
+    }
+
+    /// How it can fail: the card reports dispatchability from the wrong
+    /// gate - a disabled server still hands out its dispatch id, or a
+    /// missing bearer token reads as connected.
+    #[test]
+    fn user_server_view_gates_on_enablement_and_credentials() {
+        let records = HashMap::new();
+
+        // stdio: connected and dispatchable unless disabled.
+        let view = user_server_view("local", &stdio_config(), &records);
+        assert_eq!(view.connection_status, McpConnectionStatus::Connected);
+        assert_eq!(view.connection_ids, vec!["local".to_string()]);
+        assert_eq!(view.setup_hint, None);
+
+        let mut disabled = stdio_config();
+        if let McpServerConfig::Stdio { enabled, .. } = &mut disabled {
+            *enabled = Some(false);
+        }
+        let view = user_server_view("local", &disabled, &records);
+        assert_eq!(view.connection_status, McpConnectionStatus::Disabled);
+        assert!(
+            matches!(view.connection_ids.as_slice(), []),
+            "a disabled server is not dispatchable"
+        );
+        assert_eq!(view.setup_hint.as_deref(), Some("Disabled in settings."));
+
+        // http with a bearer env var: absent -> not connected, present ->
+        // pending verification (no record yet).
+        let env_var = "UH_TEST_MCP_VIEW_BEARER";
+        std::env::remove_var(env_var);
+        let http = http_config_with_env(env_var);
+        let view = user_server_view("remote", &http, &records);
+        assert_eq!(view.connection_status, McpConnectionStatus::NotConnected);
+        assert!(matches!(view.connection_ids.as_slice(), []));
+        assert!(view.setup_hint.unwrap().contains(env_var));
+        std::env::set_var(env_var, "token");
+        let view = user_server_view("remote", &http, &records);
+        assert_eq!(view.connection_status, McpConnectionStatus::Pending);
+        assert_eq!(view.connection_ids, vec!["remote".to_string()]);
+        std::env::remove_var(env_var);
     }
 
     /// The `buildConnectionViews` contract for local servers: user-declared

@@ -75,6 +75,10 @@ async fn mcp_gating(
 /// Returns an error when the MCP gating task fails, when the session
 /// resources cannot be resolved or loaded, or when the runtime bootstrap
 /// fails.
+///
+/// # Panics
+///
+/// Panics if an injected MCP manager's mutex is poisoned.
 pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<SessionEngine> {
     let cwd = config.cwd.clone();
     // Session persistence first: the conversation-log path and the resume
@@ -125,14 +129,20 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // `enableSkillCommands`: whether `/skill:<name>` expands (read once,
     // like the skills it expands against).
     let skill_commands = settings.get_enable_skill_commands();
-    let (mcp_generic_servers, built_manager) =
-        mcp_gating(&settings, config.agent_dir.clone()).await?;
-    let mcp_manager = config
-        .mcp_manager
-        .take()
-        .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(built_manager)));
+    // The prompt's MCP guidance comes from the SAME manager the session
+    // keeps for `mcp.*` host requests: an injected manager is served
+    // without a second settings read and a second snapshot.
+    let (mcp_manager, generic_mcp_servers) = if let Some(manager) = config.mcp_manager.take() {
+        let servers = manager
+            .lock()
+            .unwrap()
+            .get_enabled_persistent_generic_servers();
+        (manager, servers)
+    } else {
+        let (servers, manager) = mcp_gating(&settings, config.agent_dir.clone()).await?;
+        (std::sync::Arc::new(std::sync::Mutex::new(manager)), servers)
+    };
     let extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
-    let generic_mcp_servers = mcp_generic_servers;
     let resources = load_resources(ResourceLoaderOptions {
         cwd: cwd.clone(),
         agent_dir: config.agent_dir.clone(),

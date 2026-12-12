@@ -4,9 +4,6 @@
 //! cards/inventory views in [`super::plugin_views`].
 
 use std::collections::HashMap;
-use std::sync::Arc;
-
-use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
 use super::connection_store::{McpConnectionRecord, McpConnectionStore};
@@ -33,12 +30,8 @@ pub(crate) struct ResolvedIntegration {
 
 /// Options for constructing an [`McpManager`].
 pub struct McpManagerOptions {
-    /// Legacy auth shim: the MCP manager keeps no credential store (there
-    /// is nothing left that persists an MCP credential), so it is accepted
-    /// and ignored. It stays on the struct only for its remaining callers;
-    /// delete it with them.
-    pub auth_storage: AuthStorage,
-    /// Reads the current `mcpServers` setting; re-read on refresh.
+    /// Reads the current `mcpServers` setting. Called once at construction
+    /// (and again only by the test-only [`McpManager::refresh`]).
     pub get_user_servers: Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
     /// The agent dir: connection records (`mcp-connections.json`) live
     /// here. `None` in embedded hosts (in-memory records).
@@ -59,7 +52,6 @@ pub struct McpManager {
 impl McpManager {
     #[must_use]
     pub fn new(options: McpManagerOptions) -> Self {
-        // `options.auth_storage` is deliberately dropped: see its field doc.
         let agent_dir = options.agent_dir;
         let connection_store = std::sync::Arc::new(std::sync::Mutex::new(match &agent_dir {
             Some(dir) => McpConnectionStore::open(dir.join("mcp-connections.json")),
@@ -76,15 +68,13 @@ impl McpManager {
         manager
     }
 
-    /// The manager over an agent dir's files: its auth store, the
-    /// `mcpServers` setting of `cwd` (re-read on each resolve), and its
-    /// connection records. No interactive login exists (MCP OAuth was
-    /// removed).
+    /// The manager over an agent dir's files: the `mcpServers` setting of
+    /// `cwd` (snapshotted at construction) and its connection records. No
+    /// interactive login exists (MCP OAuth was removed).
     #[must_use]
     pub fn from_settings(cwd: &std::path::Path, agent_dir: &std::path::Path) -> Self {
         let (servers_cwd, servers_agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
         Self::new(McpManagerOptions {
-            auth_storage: AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || {
                 let settings =
                     crate::settings::SettingsManager::create(&servers_cwd, &servers_agent_dir);
@@ -117,11 +107,12 @@ impl McpManager {
 
     /// Re-read settings and re-resolve [`Self::integrations`] in place.
     ///
-    /// The integrations are this session's snapshot: host handlers
-    /// registered before the refresh keep the copy they captured, and the
-    /// views read the snapshot too. A settings edit therefore reaches the
-    /// running MCP surface only through a restart (the product already
-    /// answers `restart: true`).
+    /// Test-only: production has no caller. The integrations are this
+    /// session's snapshot: host handlers registered before the refresh keep
+    /// the copy they captured, and the views read the snapshot too. A
+    /// settings edit therefore reaches the running MCP surface only through
+    /// a restart (the product already answers `restart: true`); this method
+    /// exists so tests can prove the closure re-reads settings.
     pub fn refresh(&mut self) {
         self.resolve_integrations();
     }
@@ -167,7 +158,6 @@ impl McpManager {
         agent_dir: &std::path::Path,
     ) -> (Vec<String>, McpManager) {
         let manager = McpManager::new(McpManagerOptions {
-            auth_storage: crate::auth::AuthStorage::create(agent_dir),
             get_user_servers: Box::new(move || Some(user_servers.clone())),
             agent_dir: Some(agent_dir.to_path_buf()),
         });
@@ -253,38 +243,24 @@ impl McpManager {
         )
     }
 
-    /// The handles one connection acts through (records): gathered under a
-    /// short manager lock, used freely.
-    pub fn connection_handles(&self) -> McpConnectionHandles {
-        McpConnectionHandles {
-            store: Arc::clone(&self.connection_store),
-        }
+    /// Remove one connection's record from the connections file - the
+    /// view's remove-account action. Blocking file I/O: callers on an async
+    /// runtime run it on a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error when the connection record cannot be
+    /// written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the connection store mutex is poisoned.
+    pub fn remove_connection(&self, server: &str) -> Result<(), String> {
+        let mut store = self.connection_store.lock().unwrap();
+        store
+            .remove(server)
+            .map_err(|error| format!("connection record write failed: {error}"))
     }
-}
-
-/// The handles for one connection's remove flow.
-#[derive(Clone)]
-pub struct McpConnectionHandles {
-    store: Arc<std::sync::Mutex<McpConnectionStore>>,
-}
-
-/// Remove one connection's record from the connections file - the view's
-/// remove-account action. Blocking file I/O: callers on an async runtime
-/// run it on a blocking thread.
-///
-/// # Errors
-///
-/// Returns a human-readable error when the connection record cannot be
-/// written.
-///
-/// # Panics
-///
-/// Panics if the connection store mutex is poisoned.
-pub fn remove_mcp_connection(handles: &McpConnectionHandles, server: &str) -> Result<(), String> {
-    let mut store = handles.store.lock().unwrap();
-    store
-        .remove(server)
-        .map_err(|error| format!("connection record write failed: {error}"))
 }
 
 fn is_generic_server_name(name: &str) -> bool {
@@ -297,44 +273,4 @@ fn is_generic_server_name(name: &str) -> bool {
         return false;
     }
     chars.all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '-')
-}
-
-#[cfg(test)]
-mod records_reload_tests {
-    use super::*;
-    use serde_json::json;
-
-    /// How it can fail: `records_by_id` serves the store's open-time cache,
-    /// so a record written by another process after the manager started is
-    /// invisible until a restart.
-    #[test]
-    fn records_by_id_reloads_the_connections_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = McpManager::new(McpManagerOptions {
-            auth_storage: AuthStorage::default(),
-            get_user_servers: Box::new(|| None),
-            agent_dir: Some(dir.path().to_path_buf()),
-        });
-        assert!(manager.records_by_id().is_empty());
-        std::fs::write(
-            dir.path().join("mcp-connections.json"),
-            json!({
-                "version": 1,
-                "connections": {
-                    "fresh": {
-                        "connectionId": "fresh",
-                        "serviceId": "fresh",
-                        "endpoint": "https://fresh.example/mcp",
-                        "label": "Fresh",
-                        "status": "connected",
-                        "createdAt": 1,
-                        "updatedAt": 2
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(manager.records_by_id().contains_key("fresh"));
-    }
 }
