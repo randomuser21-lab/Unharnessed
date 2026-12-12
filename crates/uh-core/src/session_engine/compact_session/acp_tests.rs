@@ -46,7 +46,13 @@ mod tests {
     //! 32. `toFile` leaves its archive world-readable and can truncate a file
     //!     that appeared between its own check and its write;
     //! 31. `search_context` names a block the branch does not hold, and
-    //!     `decompress` then refuses it.
+    //!     `decompress` then refuses it;
+    //! 33. a transition the journal REFUSES is announced as an expansion: the
+    //!     call site returns a receipt instead of an error, and the model works
+    //!     on a context that does not exist (the helper was pinned, never the
+    //!     call site);
+    //! 34. a block row this build cannot parse is announced as an expansion, so
+    //!     a ghost transition is journaled for a block that never came back.
     use crate::session_engine::compact_session::acp::*;
     use crate::session::manager::SessionManager;
     use std::sync::Arc;
@@ -1122,7 +1128,122 @@ mod tests {
         let content = format!("{}{} needle lives here", "x".repeat(10), "\u{130}".repeat(100));
         let snippet = snippet_around(&content, "needle").expect("a match");
         assert!(snippet.contains("needle"), "the window missed the match: {snippet}");
-        assert!(snippet.is_char_boundary(0), "a char boundary was split: {snippet}");
+        // The window is BOUNDED (`snippet_around`'s contract: ±80 bytes around
+        // the match, plus the two ellipses). `is_char_boundary(0)` used to sit
+        // here and was true for every possible `&str`, i.e. no value of
+        // `snippet` could ever fail it; this one fails the moment the offset
+        // math returns the whole content instead of a window.
+        assert!(
+            snippet.len() <= 2 * 80 + "needle".len() + 3 + 3,
+            "the snippet is the window, not the content ({} bytes): {snippet}",
+            snippet.len()
+        );
     }
 
+    // 33 (tests C1): THE CALL SITE, not the helper. `t21` pins
+    // `apply_expansions`; nothing pinned `acp_decompress`, so deleting its
+    // `bail!` left the whole battery green while a refused transition was
+    // announced as an expansion. The journal here refuses every later append
+    // (its file is replaced by a directory, so the append cannot even open the
+    // path — deterministic, and independent of who runs the test), and the call
+    // must be an ERROR that says nothing landed, with the served context still
+    // masking both blocks.
+    #[tokio::test]
+    async fn t33_a_refused_transition_fails_the_call_site() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = SessionManager::persisted(tmp.path(), &dir);
+        // One assistant row: until one lands, `persist_entry` defers the write
+        // (bootstrap deferral), so nothing would reach the file this test then
+        // makes unappendable.
+        assist(&mut session, 0);
+        // The captured refs also name the file's ordinal reservation (`m00064`,
+        // the chunk's top end) and the assistant row: keep the seeded rows only.
+        let all = seed(&mut session, 12, 2_000);
+        let refs = all[all.len() - 12..].to_vec();
+        fold(&mut session, &format!("{}–{}", refs[0], refs[2]), SUMMARY);
+        fold(&mut session, &format!("{}–{}", refs[3], refs[5]), SUMMARY);
+        let masked_before = {
+            let context = session.active_context();
+            assert_eq!(
+                context.folded.len(),
+                6,
+                "two blocks mask six rows: {context:?}"
+            );
+            2
+        };
+        let file = session
+            .get_session_file()
+            .expect("a persisted session")
+            .to_path_buf();
+        let _ = std::fs::remove_file(&file);
+        std::fs::create_dir(&file).expect("the journal's path is not appendable now");
+
+        let rt = test_runtime(session);
+        let error = acp_decompress(&rt, &["b1".to_string(), "b2".to_string()], &[], None)
+            .await
+            .expect_err("a refused append must fail the call");
+        let message = error.to_string();
+        assert!(
+            message.contains("no transition reached the journal"),
+            "the error names what landed (nothing): {message}"
+        );
+        assert!(message.contains("b1"), "{message}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "no transition reached the journal");
+        let context = session.active_context();
+        assert_eq!(
+            context.folded.len(),
+            6,
+            "the served context still masks both blocks: {context:?}"
+        );
+        let status = acp_status(&rt, &session);
+        assert!(
+            status.contains(&format!("compressed: {masked_before} active block(s)")),
+            "the status does not claim a block came back: {status}"
+        );
+    }
+
+    // 34 (tests C2): a block row this build cannot parse. `Unparsable` had NO
+    // test: turning its arm into `Expand { maskable: true }` announced a phoney
+    // expansion, journaled a ghost transition for a block that never came back,
+    // and nothing went red. The receipt must name the row, and nothing may be
+    // written.
+    #[tokio::test]
+    async fn t34_an_unparsable_block_row_is_named_not_expanded() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        {
+            let mut session = rt.session.lock().await;
+            // Written by a later build, or damaged on a field:
+            // `CompressionBlock::from_entry` refuses it while the journal still
+            // claims the id, which is exactly the tombstone case.
+            session
+                .append_custom_entry(
+                    crate::context::COMPRESSION_BLOCK,
+                    Some(serde_json::json!({ "blockId": "b7" })),
+                )
+                .expect("append the degraded row");
+        }
+        let out = acp_decompress(&rt, &["b7".to_string()], &[], None)
+            .await
+            .expect("an unparsable row is an answer, not a write failure");
+        assert!(
+            out.contains("- b7 has a journal row this build cannot parse"),
+            "the receipt names the row it could not read: {out}"
+        );
+        assert!(
+            !out.contains("expanded"),
+            "nothing was expanded for a block that does not exist: {out}"
+        );
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "no ghost transition is journaled");
+        let context = session.active_context();
+        assert_eq!(
+            context.folded.len(),
+            3,
+            "the real block is untouched: {context:?}"
+        );
+    }
 }
