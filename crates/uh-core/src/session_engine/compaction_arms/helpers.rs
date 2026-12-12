@@ -7,6 +7,114 @@ use super::{
 
 use serde::Deserialize;
 
+/// The nudge / escalation view of one served context: the anchored estimate
+/// over the RAW window, the addressable rows' persisted `mNNNNN` refs (minus
+/// the recent-keep tail), and the number of active compression blocks (the
+/// honor signal of a forced turn).
+///
+/// This is its own walk on purpose: the nudge names refs, and a ref is the row's
+/// persisted `seq` — an index into the served list would name the wrong entry
+/// the moment a session resumes or a block masks a stretch.
+pub(super) struct NudgeView {
+    pub estimate_tokens: u64,
+    pub ranges: Vec<(String, String, usize, u64)>,
+    pub folds: usize,
+    /// The branch's last `context_compaction_request` row: the anchored
+    /// estimate when it was admitted, and whether a fold line landed after it.
+    /// This is the journal's own record of the escalation, so a resumed
+    /// session knows a forced turn already went out (and whether the model
+    /// honored it) without persisting any engine state.
+    pub journaled_forced: Option<(u64, bool)>,
+}
+
+/// The addressable rows of a served context with their persisted refs, the
+/// anchored estimate over them, and the compressible head (everything outside
+/// the recent-keep tail) as one oldest-first span.
+pub(super) fn nudge_view(
+    context: &crate::session::SessionContext,
+    keep_recent: u64,
+) -> NudgeView {
+    let mut messages: Vec<SessionAgentMessage> = Vec::new();
+    let mut refs: Vec<(String, u64)> = Vec::new();
+    for row in &context.rows {
+        let Some(message) = context.messages.get(row.message_index) else {
+            continue;
+        };
+        if !super::super::messages::is_context_message(message) {
+            continue;
+        }
+        let Some(reference) = row.reference.clone() else {
+            continue;
+        };
+        refs.push((reference, compaction::estimate_tokens(message)));
+        messages.push(message.clone());
+    }
+    let estimate_tokens = compaction::estimate_context_tokens(&messages).tokens;
+    // The journal seed: the served order carries the forced request row and
+    // the fold lines, so the two facts a resumed session must not forget are
+    // both recoverable from the context itself.
+    let mut request_at: Option<usize> = None;
+    let mut folded_after = false;
+    for (index, message) in context.messages.iter().enumerate() {
+        let SessionAgentMessage::Custom(custom) = message else {
+            continue;
+        };
+        if custom.custom_type == super::super::messages::CONTEXT_COMPACTION_REQUEST_CUSTOM_TYPE {
+            request_at = Some(index);
+            folded_after = false;
+        } else if custom.custom_type == crate::context::CONTEXT_FOLD && request_at.is_some() {
+            folded_after = true;
+        }
+    }
+    let journaled_forced = request_at.map(|index| {
+        (
+            compaction::estimate_context_tokens(&context.messages[..index]).tokens,
+            folded_after,
+        )
+    });
+    // The recent-keep tail (by token budget) is not compressible, so the nudge
+    // never points at it.
+    let mut kept_tokens = 0u64;
+    let mut keep_from = refs.len();
+    for (index, (_, tokens)) in refs.iter().enumerate().rev() {
+        if kept_tokens + tokens > keep_recent {
+            break;
+        }
+        kept_tokens += tokens;
+        keep_from = index;
+    }
+    let ranges = if keep_from == 0 {
+        Vec::new()
+    } else {
+        let head_tokens: u64 = refs[..keep_from].iter().map(|(_, tokens)| *tokens).sum();
+        vec![(
+            refs[0].0.clone(),
+            refs[keep_from - 1].0.clone(),
+            keep_from,
+            head_tokens,
+        )]
+    };
+    NudgeView {
+        estimate_tokens,
+        ranges,
+        folds: active_fold_count(context),
+        journaled_forced,
+    }
+}
+
+/// The number of compression blocks masking rows on the served branch: the
+/// honor signal of a forced turn (the model folded since it was issued).
+pub(super) fn active_fold_count(context: &crate::session::SessionContext) -> usize {
+    let mut ids: Vec<&str> = context
+        .folded
+        .iter()
+        .map(|row| row.block_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}
+
 /// The compaction boundary timestamp one loop message carries, read as a
 /// typed field instead of serializing every message to `Value` and back:
 /// only a custom `compactionSummary` row can hold a summary, so every other

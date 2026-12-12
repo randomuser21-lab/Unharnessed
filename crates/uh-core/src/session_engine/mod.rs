@@ -195,10 +195,15 @@ pub struct AgentSession {
     /// `compaction.agentDriven` is on. The turn boundary reads its window /
     /// keep-recent budget and compressible spans to build the adoption nudge.
     acp: Option<Arc<compact_session::acp::AcpRuntime>>,
-    /// The adoption-nudge throttle: the live estimate at the last nudge and the
-    /// turns since, so the gentle nudge fires at most once per
-    /// [`NUDGE_MIN_TURNS`] turns / per growth floor.
+    /// The nudge / escalation state: the crossing the context is in, the
+    /// growth baseline, the pending ephemeral nudge, and the last forced turn
+    /// with its honor baseline. Shared with the request-build seam (which takes
+    /// the pending text) and with the in-loop continuation seam (which issues
+    /// the forced turn).
     nudge: Arc<tokio::sync::Mutex<compact_session::nudge::NudgeState>>,
+    /// The forcing policy (`compaction.agentDriven` / `compaction.forceTurn`),
+    /// resolved once by the engine wiring and read at every turn boundary.
+    forcing: Arc<std::sync::RwLock<compact_session::nudge::ForcingPolicy>>,
 }
 
 impl AgentSession {
@@ -272,6 +277,9 @@ impl AgentSession {
             acp: None,
             nudge: Arc::new(tokio::sync::Mutex::new(
                 compact_session::nudge::NudgeState::default(),
+            )),
+            forcing: Arc::new(std::sync::RwLock::new(
+                compact_session::nudge::ForcingPolicy::default(),
             )),
         };
         Ok(this)
