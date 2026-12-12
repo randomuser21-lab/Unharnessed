@@ -30,6 +30,13 @@
 //!   not pair (`tools::compress::plan::widen`, decision F: an ACP call never
 //!   drags its result in, while an aged ACP result does seed and pulls the
 //!   call).
+//! - `WHEN_NOT_TO_COMPRESS`: the cost bullet prices a fold the way it is
+//!   actually billed (decision `cache-suffixe`) — the ONE call right after the
+//!   fold re-writes what follows it, and the fold is judged by what it LEAVES
+//!   behind it, not by the fact that it happens. The reference's own prose says
+//!   "every compress invalidates the upstream prefix cache from the fold point
+//!   on, so every later turn re-pays the history after that point": only the
+//!   first half is true, and the second half bills a fold at ~10× its cost.
 //!
 //! # Prose ↔ schema
 //!
@@ -93,9 +100,9 @@ pub const WHEN_NOT_TO_COMPRESS: &str = "WHEN NOT TO COMPRESS
 All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
 
 - Mid-task, do not compress on your own initiative: while you are in the current step — the file you just edited, the error you just hit, the decision you are making — the range you work from stays visible, and a summary you decompress back minutes later saved nothing. Finishing a sub-task or ending a turn is not a reason to tidy up either.
-- A nudge is advisory, and its urgency is the range's, not the clock's: fold only the consumed part of a range you are done with, in task order (consumed tool outputs first), and never what the current step is reading; unconsumed ranges reappear in a later nudge. Fold a nudged range's consumed WHOLE, not a sliver — a nudge only fires for ranges that earned a fold by volume, and a sliver pays the same re-bill while leaving crumbs too small to earn one next time.
+- A nudge is advisory, and its urgency is the range's, not the clock's: fold the ranges you are done with and everything older, in task order (consumed tool outputs first), and never what the current step is reading; unconsumed ranges reappear in a later nudge. Fold a nudged range's consumed WHOLE, not a sliver — a nudge only fires for ranges that earned a fold by volume, and a sliver pays the same re-bill while leaving crumbs too small to earn one next time.
 - While discussing with the user, do not fold the discussion: a proposal, design debate or requirement exchange is live content. If a message must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
-- Never fold tiny content, and never on a whim: cached history costs almost nothing per turn — the bill appears the moment you fold it, because every compress invalidates the prefix cache from the fold point on and every later turn re-pays what follows it. Keeping the context small is not a goal; keeping the bill small is; and the machinery already ignores ranges under 1 250 tokens.
+- Never fold tiny content, and never on a whim: cached history is nearly free, while a fold is paid ONCE — the next call re-writes everything past it at full price. A fold that leaves foldable range behind pays that price for nothing: fold up to the newest foldable range, in ONE call. Keeping the bill small, not the context, is the goal; the machinery ignores ranges under 1 250 tokens.
 - Folding is your only lever: a session that never folds is compacted by the engine at the threshold, the whole conversation replaced by ONE generic summary, and the detail you chose to keep is lost.";
 
 /// The guard against reading a summary as a live instruction (billion-context
