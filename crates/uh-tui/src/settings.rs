@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 pub(crate) mod screen;
 
-pub(crate) use screen::{draw, Sheet};
+pub(crate) use screen::{draw, Sheet, Widget};
 
 pub(crate) const GET: &str = "_unharnessed/settings/get";
 /// Writes one key into the agent's global settings file: `{ key, value }`.

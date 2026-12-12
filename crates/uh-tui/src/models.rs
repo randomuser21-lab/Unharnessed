@@ -71,6 +71,14 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
     .collect()
 }
 
+/// A model as the agent's settings name one: `provider/model-id`, the
+/// reference `_unharnessed/settings/set` takes (`Kind::Model` in the
+/// daemon). Not the option value, which is a JSON pair.
+#[must_use]
+pub(crate) fn reference(model: &Model) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
 /// The row of provider `id` that is in use.
 fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
     let of = || providers.iter().filter(|row| row.key.id == id);

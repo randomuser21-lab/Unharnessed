@@ -37,15 +37,34 @@ impl Session {
         }
     }
 
-    /// The model at place `at` of the menu becomes the session's; the menu closes.
+    /// The model at place `at` of the menu becomes the session's, or is
+    /// written to the setting the menu was opened for; the menu closes.
     pub(super) fn choose(&mut self, at: usize) {
-        let Some(Pick::Models(models)) = &self.desk.ui.pick else {
+        let Some(pick) = self.desk.ui.pick.take() else {
             return;
         };
-        let value = (models.shown(&self.chat).get(at)).map(|model| model.value.clone());
-        self.desk.ui.pick = None;
-        if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref()) {
-            self.set("model", &value);
+        let models = match &pick {
+            Pick::Models(models) | Pick::Setting { models, .. } => models,
+            Pick::Effort => return,
+        };
+        let model = (models.shown(&self.chat).get(at)).map(|model| (*model).clone());
+        match pick {
+            Pick::Models(_) => {
+                let value = model.map(|model| model.value);
+                if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref()) {
+                    self.set("model", &value);
+                }
+            }
+            // A setting names a model as `provider/model-id`, not as the
+            // option's JSON pair: written as the pair, the agent would take
+            // it (it checks that a model reference is not empty) and never
+            // load it.
+            Pick::Setting { key, .. } => {
+                if let Some(model) = model {
+                    self.write(&key, &json!(crate::models::reference(&model)));
+                }
+            }
+            Pick::Effort => {}
         }
     }
 
@@ -75,7 +94,7 @@ impl Session {
         match (pick, key.code) {
             (_, KeyCode::Char('q')) if ctrl => return false,
             (_, KeyCode::Esc) => self.desk.ui.pick = None,
-            (Pick::Models(models), code) => {
+            (Pick::Models(models) | Pick::Setting { models, .. }, code) => {
                 let count = models.shown(&self.chat).len();
                 let page = pick::ROWS.cast_signed() - 1;
                 match code {

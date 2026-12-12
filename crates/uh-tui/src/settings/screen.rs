@@ -14,7 +14,8 @@ use serde_json::Value;
 
 use crate::canvas::Canvas;
 use crate::chat::Chat;
-use crate::connect::{self, words, Spot};
+use crate::connect::{self, field, words, Spot};
+use crate::draft::Draft;
 use crate::line::Line;
 use crate::text::{clean, fit, glyphs, width, Ink};
 use crate::theme::{ACCENT, INK, RAISED};
@@ -155,6 +156,8 @@ pub(crate) struct Sheet {
     /// The row the arrows are on, by the key's name: a read of the settings
     /// keeps the place.
     pub chosen: Option<String>,
+    /// A count being written: its key, and the digits.
+    pub typing: Option<(String, Draft)>,
     /// The first row in view, and whether the chosen row is to be brought into it.
     top: Cell<usize>,
     reveal: Cell<bool>,
@@ -182,6 +185,11 @@ impl Sheet {
     /// The screen's first row in view moves to `to`.
     pub(crate) fn show(&mut self, to: usize) {
         self.top.set(to);
+    }
+
+    /// `key`'s count takes to be written, on the digits it has.
+    pub(crate) fn writing(&mut self, key: &str, digits: &str) {
+        self.typing = Some((key.to_string(), Draft::holding(digits)));
     }
 }
 
@@ -226,7 +234,8 @@ fn page_row(row: &Row, ui: &Ui, chosen: bool, inner: usize) -> connect::Row {
 }
 
 /// Draws the settings screen under the wordmark: what the file could not
-/// be read as, then a row per key.
+/// be read as, then a row per key. While a count is written, its row is the
+/// box's own field.
 pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> Screen {
     let inner = usize::from(connect::column(canvas));
     let settings = &chat.settings;
@@ -251,6 +260,19 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             let all = view.rows();
             let on = sheet.on(&all).map(|row| row.name.clone());
             for row in &all {
+                if let Some((_, digits)) =
+                    sheet.typing.as_ref().filter(|(key, _)| *key == row.name)
+                {
+                    rows.extend(words(
+                        &format!("{} — type a whole number, Enter writes it, Esc leaves it", row.name),
+                        Ink::muted(),
+                        2,
+                        inner,
+                    ));
+                    rows.extend(field(digits, "whole number", true, 0, inner));
+                    seen = Some((rows.len().saturating_sub(4), rows.len()));
+                    continue;
+                }
                 let chosen = Some(&row.name) == on.as_ref();
                 if chosen {
                     seen = Some((rows.len(), rows.len() + 1));
