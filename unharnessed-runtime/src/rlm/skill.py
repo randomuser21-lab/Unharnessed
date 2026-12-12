@@ -26,6 +26,10 @@ def cli() -> None:
     try:
         module = __import__(prog)
     except ImportError as exc:
+        if exc.name != prog:
+            # A dependency of the skill failed to import: report that cause,
+            # not a misleading console-script name error.
+            raise
         raise RuntimeError(
             f"Could not import Python skill module {prog!r}. "
             "The console-script name must match the skill import name exactly; "
