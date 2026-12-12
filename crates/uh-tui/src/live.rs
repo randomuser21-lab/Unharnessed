@@ -531,10 +531,12 @@ pub fn run(start: Start) -> i32 {
     session.begin();
     session.list();
     let played = session.play(&mut terminal);
-    // The terminal is the shell's again before the agent is waited for.
+    // The terminal is the shell's again before the reader and the agent are
+    // waited for: the reader's poll bounds how long it takes to notice `left`
+    // (a second), and the shell must not wait on it.
     left.store(true, Ordering::Relaxed);
-    let _ = reader.join();
     desk::leave();
+    let _ = reader.join();
     session.let_go();
     farewell(session.leaving.drain(..).map(|leaving| leaving.thread));
     if let Some(lines) = session.failed {
