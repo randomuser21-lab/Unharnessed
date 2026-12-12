@@ -121,7 +121,7 @@ pub fn init_with_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn init_in(dir: &Path) -> Option<PathBuf> {
     let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
-    install(filter, Arc::new(Writer::new(dir.join(LOG_FILE))))
+    install(filter, Arc::new(Writer::new(log_file(dir))))
 }
 
 /// Install the sink with an explicit rotation cap and archive count: the seam
@@ -131,7 +131,7 @@ pub fn init_in_with(dir: &Path, max_bytes: u64, keep: u32) -> Option<PathBuf> {
     let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
     install(
         filter,
-        Arc::new(Writer::with_limits(dir.join(LOG_FILE), max_bytes, keep)),
+        Arc::new(Writer::with_limits(log_file(dir), max_bytes, keep)),
     )
 }
 
@@ -157,6 +157,17 @@ fn install(filter: Filter, writer: Arc<Writer>) -> Option<PathBuf> {
         return None;
     }
     claim(Installed::On(subscriber))
+}
+
+/// The log file's path, resolved against the working directory the process
+/// started in. The writer opens its file lazily, on whatever directory the
+/// emitting thread has at that moment, and `uh-cli` changes it mid-run: a
+/// relative directory would land the file, and every rotation of it, somewhere
+/// other than the path reported to the caller.
+fn log_file(dir: &Path) -> PathBuf {
+    std::path::absolute(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .join(LOG_FILE)
 }
 
 /// Claim the slot; on a lost race, report what the winner installed.
