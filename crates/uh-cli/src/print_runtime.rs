@@ -19,6 +19,9 @@ mod prompts;
 use engine::{build_headless_engine, build_headless_engine_parts_with_lease};
 use prompts::run_prompts_and_emit;
 
+#[cfg(test)]
+mod tests;
+
 pub use engine::ProviderTargetSlot;
 pub(crate) use engine::{resolve_thinking_level, HeadlessEngine};
 

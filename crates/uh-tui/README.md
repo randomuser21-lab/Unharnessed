@@ -59,7 +59,7 @@ over an agent process of its own.
   (`available_commands_update`): `/compact` and `/goal`, the prompt
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
-  screen's own (`/new`, `/history`, `/model`, `/effort`, `/settings`,
+  screen's own (`/new`, `/history`, `/model`, `/effort`, `/todo`, `/btw`,
   `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
@@ -188,32 +188,13 @@ over an agent process of its own.
   key lives in the user's `models.json`, edited by hand, and a
   `_unharnessed/providers/reload` re-reads the catalog when it changed in
   another agent.
-- **The settings** (`settings.rs`, `prefs/`), over the agent's `_unharnessed/settings/*`, `mcp/*`
-  and `skills/*` methods: "Settings" on the wordmark's row, `Ctrl+S` or
-  `/settings` opens their screen in the conversation's place, a tab each.
-  *General*: compaction, retries, switching providers, usage limits,
-  images; a switch flips at Enter, Space or a click, a number is typed in
-  its unit in its row (seconds and hours are stored as the file's
-  milliseconds; emptied, the default is back and the key leaves the file),
-  a model is picked from a list under its row (the image model among those
-  that read images); a group's other settings dim while its switch is off.
-  *MCP*: the user's servers (the `mcpServers` setting, each with how it
-  stands, where it is and its switch; a form to add or change one, reached
-  by a URL with its sign-in or by a command with the variables it gets,
-  what the form does not show of an entry kept; removed once asked again),
-  the catalog's services signed in to, and the Marketplace, searched,
-  whose services are added by a token (written as dots, left out of a
-  token entry). *Skills*: the skills the agent finds, the user's with a
-  switch, a form that makes one (its file is told), the folders added to
-  the ones it reads. *Instructions*: the groups of the
-  `modelInstructions` setting, each a list of models to check and a text;
-  the models of providers that are not connected stay in the file unseen.
-  A change is written at once and shows before the agent answers; refused,
-  why shows under its row. What the agent reads when it starts is told
-  from what its first answer said: "Restart agent" then starts another
-  agent on the conversation, the settings staying on the screen. The
-  arrows choose a row, Enter acts on it, Tab goes through the tabs (in a
-  form: through its fields and buttons), Esc steps back.
+- **The settings** (`settings.rs`), read from the agent's
+  `_unharnessed/settings/get` and `_unharnessed/mcp/list` methods: the
+  effective settings (the global file with its project overrides) and their
+  defaults, and the MCP servers' ids and labels, which the chat and the
+  renderer read (images, and the servers a sign-in changed). There is no
+  settings screen: the file is edited by hand, and an agent started after
+  the edit reads it.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
   `/model` opens the models over the message box: each with its
