@@ -61,8 +61,14 @@ pub(super) struct Cli {
     /// Continue the previous session
     #[arg(long = "continue", short = 'c', help_heading = "Session options")]
     continue_: bool,
-    /// Open the agents view, or resume a saved session
-    #[arg(long = "resume", short = 'r', value_name = "path|id", num_args = 0..=1, help_heading = "Session options")]
+    /// Reopen a saved session: the conversation the terminal UI, or a
+    /// client of the ACP surface, starts its agent on. An internal wire no
+    /// user spells: it is not in `--help`.
+    #[arg(
+        long = "unharnessed-resume",
+        value_name = "path|id",
+        hide = true
+    )]
     resume: Option<String>,
     /// Fork a saved session into a new session
     #[arg(

@@ -7,7 +7,7 @@ kernel; only the session directory and temp files are isolated. No faux
 provider, no scripted tool calls: the model decides what to run.
 
 Flow: ask the model to write two durable notes -> /compact with the real
-summarizer -> read them back -> --resume in a new process and read them
+summarizer -> read them back -> -c in a new process and read them
 again. Each phase writes <out-dir>/<name>.out: the command, then every ACP
 frame with its seconds since start.
 
@@ -105,7 +105,7 @@ class Agent:
         self.ids = itertools.count(1)
         threading.Thread(target=self._read, daemon=True).start()
         self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, timeout=120)
-        # ACP hosts one session per connection: with --resume, session/new
+        # ACP hosts one session per connection: with -c, session/new
         # reopens the saved conversation. `sessionId` is the ACP key for this
         # connection; `_meta.saved` names the conversation on disk.
         answer = self.request("session/new", {"cwd": str(WORK), "mcpServers": []}, timeout=120)
@@ -219,16 +219,15 @@ def scenario():
     check("the ledger is readable after a real compaction",
           any(all(note in text for note in NOTES) for text in agent.outputs()),
           agent.outputs()[-2:])
-    path = next(SESSIONS.glob("*.jsonl"))
     saved_id = agent.saved.get("sessionId")
     agent.close()
 
-    resumed = Agent("resume", args=("--resume", str(path)))
-    check("--resume reopened the same conversation",
+    resumed = Agent("resume", args=("-c",))
+    check("the new process reopened the same conversation",
           resumed.saved.get("sessionId") == saved_id,
           (resumed.saved, saved_id))
     resumed.prompt("Read the ledger with this exact Python in ipython:\n" + READ_CODE)
-    check("the ledger is readable after --resume with the real model",
+    check("the ledger is readable after -c with the real model",
           any(all(note in text for note in NOTES) for text in resumed.outputs()),
           resumed.outputs()[-2:])
     check("the resumed session announces the restored ledger",
