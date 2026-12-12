@@ -55,15 +55,28 @@ fn home_dir() -> PathBuf {
 
 /// The workspace root at compile time (source-checkout layout): uh-core
 /// lives at `<root>/crates/uh-core`.
-/// Compile-time workspace root (`<root>/crates/uh-core` ancestors), shared by
-/// every package-dir resolution that falls back to the source-checkout layout.
+///
+/// The fallback exists for a dev run (`cargo run`, a `target/…` binary) from
+/// the checkout, so it is only offered while the running executable lives
+/// inside that same checkout. A copied or installed binary keeps the
+/// compile-time path baked in, but it is no longer a source-checkout run:
+/// resolving the sidecar (or the bundled skills) from the builder's tree
+/// would let a packaged layout that lost its `unharnessed-runtime/` sidecar
+/// install silently from the developer's checkout instead of reporting the
+/// missing-sidecar failure.
 pub(crate) fn source_checkout_root() -> Option<&'static std::path::Path> {
     static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
-            .map(std::path::Path::to_path_buf)
+            .map(std::path::Path::to_path_buf)?;
+        // Symlinks on either side would otherwise defeat the containment
+        // test: canonicalize both (falling back to the plain path).
+        let exe = std::env::current_exe().ok()?;
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        exe.starts_with(&root).then_some(root)
     })
     .as_deref()
 }
