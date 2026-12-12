@@ -25,6 +25,7 @@
 // runtime boundary below (see crates/uh-cli/README.md).
 pub(crate) mod args;
 pub(crate) mod command_registry;
+pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod file_processor;
 pub(crate) mod fuzzy;
@@ -142,6 +143,13 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     // the venv is ready before the first session.
     if args.len() == 1 && args[0] == "--unharnessed-bootstrap" {
         return run_runtime_bootstrap();
+    }
+
+    // `completions <shell>` and `man` print a document generated from the clap
+    // tree and exit, before any session machinery: the two are verbs only as
+    // the first argument (`unharnessed -p "..."` still sees them as text).
+    if let Some(result) = completions::handle(args) {
+        return result;
     }
 
     // Public command routing: help requests, removed commands, management
