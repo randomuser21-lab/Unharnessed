@@ -417,6 +417,10 @@ impl Chat {
         self.nudged = None;
         self.forced = None;
         self.plan = crate::todo::Panel::default();
+        // The panel shows what this session's kernel holds: another one's
+        // commands and variables are not this conversation's, and a new one
+        // says nothing until it runs something.
+        self.kernel = Kernel::default();
     }
 
     /// Drop the trailing side turn(s); the main conversation is untouched.
