@@ -13,7 +13,7 @@ use crate::ledger::LedgerDriver;
 use crate::session::manager::SessionManager;
 use crate::todos::TodoDriver;
 
-use super::compact_session::scratchpad::handle_context_host_request;
+use super::compact_session::scratchpad::handle_scratchpad_host_request;
 use super::ledger_host_requests::handle_ledger_host_request;
 use super::todo_host_requests::handle_todo_host_request;
 
@@ -84,8 +84,10 @@ impl SessionRuntime {
         }
         // The REPL's byte scratchpad: disk-backed under the session directory,
         // so one session lock per request is enough. Not compaction (see the
-        // `compress` / `decompress` / `search_context` model tools for that).
-        for request_type in ["context.compress", "context.decompress", "context.search"] {
+        // `compress` / `decompress` / `search_context` model tools for that),
+        // and named so nobody can mistake it for it: `scratchpad.put/get/find`,
+        // never `context.compress/decompress/search`.
+        for request_type in ["scratchpad.put", "scratchpad.get", "scratchpad.find"] {
             let session = session.clone();
             handlers.register(
                 request_type,
@@ -94,7 +96,7 @@ impl SessionRuntime {
                     Box::pin(async move {
                         let session = session.lock().await;
                         let response =
-                            handle_context_host_request(request_type, &payload.data, &session)?;
+                            handle_scratchpad_host_request(request_type, &payload.data, &session)?;
                         host_ok(&response)
                     })
                 }),

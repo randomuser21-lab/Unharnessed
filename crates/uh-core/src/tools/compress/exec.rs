@@ -71,25 +71,14 @@
 //! 18. the out-of-window refusal says what to do and never a percentage.
 
 use std::collections::{HashMap, HashSet};
-
-use uh_types::ai::{AssistantContentBlock, UserContentBlock};
-use uh_types::session::AgentMessage;
+use std::fmt::Write as _;
 
 use super::content::{self, Request};
-use super::plan::{self, Media, Outcome, Role, ServedEntry};
+use super::plan::{self, Outcome, OwnedEntry, ServedEntry};
 use super::range::{self, NOTHING_TO_DO};
-use crate::context::CompressionBlock;
+use crate::context::{BlockJournal, CompressionBlock};
 use crate::session_engine::compaction_arms::WindowCredit;
 use crate::session::manager::{format_iso_now, SessionManager};
-
-/// The receipt prefixes that mark an exchange as having applied NOTHING: the
-/// next call reads them and stops protecting that exchange (objective rule 7,
-/// reference #4289/#4527). A success keeps the exchange protected.
-const FAILED_PREFIXES: [&str; 3] = [
-    "[Compression FAILED",
-    "[Compression refused",
-    "[Compression no-op",
-];
 
 /// What one `compress` call did to the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,35 +142,6 @@ pub const NO_WINDOW_REFUSAL: &str = "compress is only legitimate inside the wind
 opens. Keep working on the task; the engine nudges you when folding is worth it, and \
 `acp_status` lists the ranges available then. Nothing was folded.";
 
-/// One addressable row of the compression branch: the executor's copy, so the
-/// [`ServedEntry`] borrows below own their data.
-struct Row {
-    reference: String,
-    entry_id: String,
-    tokens: u32,
-    role: Role,
-    tool_call_id: Option<String>,
-    tool_name: Option<String>,
-    tool_failed: bool,
-    media: Option<Media>,
-    covered_by: Option<String>,
-}
-
-impl Row {
-    fn view(&self) -> ServedEntry<'_> {
-        ServedEntry {
-            id: &self.reference,
-            tokens: self.tokens,
-            role: self.role,
-            tool_call_id: self.tool_call_id.as_deref(),
-            tool_name: self.tool_name.as_deref(),
-            tool_failed: self.tool_failed,
-            media: self.media.clone(),
-            covered_by: self.covered_by.as_deref(),
-        }
-    }
-}
-
 /// Run one `compress` call against the session.
 ///
 /// `call_id` is the tool call id of the exchange: it is stored as the block's
@@ -202,6 +162,14 @@ pub fn execute(
     if !window.is_open() {
         return Ok(Receipt::refused(NO_WINDOW_REFUSAL));
     }
+    // The journal must be foldable BEFORE anything else claims it will be: a
+    // session holding two block rows with one id makes `BlockJournal::scan`
+    // refuse the whole journal, so no block masks anything and the receipt's
+    // "the next turn serves one line" would be false. `decompress` refuses the
+    // same journal with the same words; a fold must not write into it.
+    if let Err(duplicate) = BlockJournal::scan(session.retained_entries()) {
+        return Ok(Receipt::refused(duplicate));
+    }
     let request = match content::parse(content) {
         Ok(request) => request,
         Err(error) => return Ok(Receipt::refused(error)),
@@ -213,14 +181,14 @@ pub fn execute(
         entries
             .iter()
             .map(|entry| range::BranchEntry {
-                id: entry.reference.clone(),
+                id: entry.id.clone(),
                 tokens: entry.tokens,
             })
             .collect(),
         entries
             .iter()
             .filter(|entry| entry.covered_by.is_some())
-            .map(|entry| entry.reference.clone())
+            .map(|entry| entry.id.clone())
             .collect::<HashSet<_>>(),
     );
     let summary_tokens = content::tokens(&request.summary);
@@ -228,7 +196,7 @@ pub fn execute(
         Ok(decision) => decision,
         Err(error) => return Ok(Receipt::refused(error)),
     };
-    let views: Vec<ServedEntry<'_>> = entries.iter().map(Row::view).collect();
+    let views: Vec<ServedEntry<'_>> = entries.iter().map(OwnedEntry::view).collect();
     let plan = match plan::plan(&views, decision) {
         Ok(Outcome::Fold(plan)) => plan,
         Ok(Outcome::NothingToDo { notes }) => return Ok(Receipt::no_op(&notes)),
@@ -238,9 +206,9 @@ pub fn execute(
     // Every covered ref must name a row of this branch: a coverage the rebuild
     // cannot place would mask nothing or mask the wrong entry (the one silent
     // corruption a fold can commit). Refused BEFORE the write.
-    let by_ref: HashMap<&str, &Row> = entries
+    let by_ref: HashMap<&str, &OwnedEntry> = entries
         .iter()
-        .map(|entry| (entry.reference.as_str(), entry))
+        .map(|entry| (entry.id.as_str(), entry))
         .collect();
     let mut coverage: Vec<String> = Vec::with_capacity(plan.covered_ids.len());
     for reference in &plan.covered_ids {
@@ -256,6 +224,13 @@ pub fn execute(
     }
     let block_id = session.next_compression_block_id();
     let summary = summary_with_handles(&request, &plan.media_handles);
+    // The SERVED summary is the stored one: the media handles are appended
+    // mechanically, so measuring the model's summary would report an "after"
+    // smaller than the line the next turn actually pays for (and overstate the
+    // gain). `stored_tokens` is therefore what both the receipt and the fold
+    // event report; the net-gain GATE keeps using the model's own summary
+    // (refinement F: handles never count against the batch).
+    let stored_tokens = content::tokens(&summary);
     let block = CompressionBlock {
         block_id: block_id.clone(),
         run_id: call_id.to_string(),
@@ -274,14 +249,17 @@ pub fn execute(
     // this one. (A refusal returned above leaves the credit untouched.)
     window.open();
     Ok(Receipt {
-        text: fold_receipt(&block_id, &plan),
+        text: fold_receipt(&block_id, &plan, stored_tokens),
         applied: true,
         fold: Some(FoldEvent {
             block_id,
             refs: plan.covered_ids.clone(),
             tokens_before: u64::from(plan.covered_tokens),
-            tokens_after: u64::from(plan.summary_tokens),
-            gain: u64::try_from(plan.net_gain).unwrap_or_default(),
+            tokens_after: u64::from(stored_tokens),
+            // What the served bytes save: derived from the STORED summary, so
+            // the event adds up on its own (the gate above uses the model's
+            // summary, refinement F).
+            gain: u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens)),
         }),
     })
 }
@@ -293,8 +271,8 @@ pub fn execute(
 /// ([`crate::session::FoldedRow::position`]), so a two-way merge restores the
 /// journal order the grammar and the protection windows depend on — without
 /// walking the session a second time.
-fn branch(context: &crate::session::SessionContext) -> Vec<Row> {
-    let mut entries: Vec<Row> = Vec::new();
+pub(crate) fn branch(context: &crate::session::SessionContext) -> Vec<OwnedEntry> {
+    let mut entries: Vec<OwnedEntry> = Vec::new();
     let mut served = context.rows.iter().peekable();
     let mut folded = context.folded.iter().peekable();
     loop {
@@ -331,144 +309,15 @@ fn branch(context: &crate::session::SessionContext) -> Vec<Row> {
 fn entry_of(
     reference: Option<&str>,
     entry_id: &str,
-    message: &AgentMessage,
+    message: &uh_types::session::AgentMessage,
     covered_by: Option<&str>,
-) -> Option<Row> {
+) -> Option<OwnedEntry> {
     let reference = reference?;
-    let (role, tool_call_id, tool_name) = exchange_of(message);
-    Some(Row {
-        reference: reference.to_string(),
-        entry_id: entry_id.to_string(),
-        tokens: u32::try_from(crate::session_engine::compaction::estimate_tokens(message))
-            .unwrap_or(u32::MAX),
-        role,
-        tool_call_id: tool_call_id.map(str::to_string),
-        tool_name: tool_name.map(str::to_string),
-        tool_failed: acp_exchange_failed(message),
-        media: media_of(message),
-        covered_by: covered_by.map(str::to_string),
-    })
-}
-
-/// The role of a row in a tool exchange, plus the exchange id and tool name.
-fn exchange_of(message: &AgentMessage) -> (Role, Option<&str>, Option<&str>) {
-    match message {
-        AgentMessage::Assistant(assistant) => {
-            // The call half carries the exchange id: a range naming an
-            // assistant turn that called a tool must be widened to the result.
-            if let Some(call) = assistant.content.iter().find_map(|block| match block {
-                AssistantContentBlock::ToolCall(call) => Some(call),
-                _ => None,
-            }) {
-                return (Role::ToolCall, Some(call.id.as_str()), Some(call.name.as_str()));
-            }
-            (Role::Assistant, None, None)
-        }
-        AgentMessage::ToolResult(result) => (
-            Role::ToolResult,
-            Some(result.tool_call_id.as_str()),
-            (!result.tool_name.is_empty()).then_some(result.tool_name.as_str()),
-        ),
-        // Bash, custom and compaction rows render as user turns at the LLM
-        // boundary, so a fold treats them as user content.
-        _ => (Role::User, None, None),
-    }
-}
-
-/// Whether this is the result half of a `compress`/`decompress` exchange that
-/// applied NOTHING. Read from the receipt's own prefix (content only, never
-/// position): a failed exchange is not metadata and stays foldable.
-fn acp_exchange_failed(message: &AgentMessage) -> bool {
-    let AgentMessage::ToolResult(result) = message else {
-        return false;
-    };
-    if !plan::ACP_TOOLS
-        .iter()
-        .any(|tool| tool.eq_ignore_ascii_case(&result.tool_name))
-    {
-        return false;
-    }
-    let text = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            UserContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = text.trim_start();
-    FAILED_PREFIXES
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-}
-
-/// Media carried by a row, decided on CONTENT only (refinement G): a re-access
-/// handle makes it foldable, bytes still on disk make it plain text, and
-/// anything else must stay visible.
-fn media_of(message: &AgentMessage) -> Option<Media> {
-    let blocks: &[UserContentBlock] = match message {
-        AgentMessage::User(user) => match &user.content {
-            uh_types::ai::UserContent::Blocks(blocks) => blocks,
-            uh_types::ai::UserContent::Text(_) => return None,
-        },
-        AgentMessage::Custom(custom) => match &custom.content {
-            uh_types::ai::UserContent::Blocks(blocks) => blocks,
-            uh_types::ai::UserContent::Text(_) => return None,
-        },
-        AgentMessage::ToolResult(result) => &result.content,
-        _ => return None,
-    };
-    let mut handles: Vec<String> = Vec::new();
-    let mut archived = false;
-    let mut unrecoverable = false;
-    for block in blocks {
-        let UserContentBlock::Image(image) = block else {
-            continue;
-        };
-        if let Some(handle) = image_handle(&image.rest) {
-            handles.push(handle);
-        } else if image_path(&image.rest).is_some_and(|path| std::path::Path::new(&path).exists())
-        {
-            // The bytes are still on disk: folding loses nothing, and the row
-            // folds like text.
-            archived = true;
-        } else {
-            unrecoverable = true;
-        }
-    }
-    if unrecoverable {
-        return Some(Media::Unrecoverable);
-    }
-    if !handles.is_empty() {
-        return Some(Media::Handle(handles.join(", ")));
-    }
-    archived.then_some(Media::Archived)
-}
-
-/// The re-access handle an image block carries, if any (a remote URL, a Files
-/// API id, a Google file uri).
-fn image_handle(rest: &uh_types::JsonMap) -> Option<String> {
-    ["url", "fileId", "file_id", "fileUri", "file_uri"]
-        .iter()
-        .find_map(|key| {
-            rest.get(*key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
-}
-
-/// A local path an image block names, if it names one.
-fn image_path(rest: &uh_types::JsonMap) -> Option<String> {
-    ["path", "filePath", "file_path"].iter().find_map(|key| {
-        rest.get(*key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
+    let tokens = u32::try_from(crate::session_engine::compaction::estimate_tokens(message))
+        .unwrap_or(u32::MAX);
+    Some(OwnedEntry::from_message(
+        reference, entry_id, tokens, message, covered_by,
+    ))
 }
 
 /// The stored summary: what the model wrote, plus the media re-access handles
@@ -489,17 +338,42 @@ fn summary_with_handles(request: &Request, handles: &[plan::MediaHandle]) -> Str
     summary.trim_end().to_string()
 }
 
+/// How many of a stored summary's tokens come from the mechanically appended
+/// media handles (0 when there are none).
+fn handle_tokens(plan: &plan::FoldPlan, stored_tokens: u32) -> u32 {
+    if plan.media_handles.is_empty() {
+        0
+    } else {
+        stored_tokens.saturating_sub(plan.summary_tokens)
+    }
+}
+
 /// The success receipt: the block, the tokens on both sides, the net gain, the
 /// fold line the next turn serves, and every note the plan raised.
-fn fold_receipt(block_id: &str, plan: &plan::FoldPlan) -> String {
+///
+/// `stored_tokens` is the size of the summary as STORED (media handles
+/// included), not the size of the text the model wrote: the fold line the next
+/// turn pays for carries the handles, so reporting the model's summary would
+/// name an "after" smaller than what is served.
+fn fold_receipt(block_id: &str, plan: &plan::FoldPlan, stored_tokens: u32) -> String {
     let refs: Vec<String> = plan.covered_ids.clone();
     let header = crate::context::fold_header(block_id, &refs);
     let entries = refs.len();
+    let handles = handle_tokens(plan, stored_tokens);
+    let saved = u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens));
     let mut text = format!(
-        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {} tokens, \
-         {} saved.",
-        plan.covered_tokens, plan.summary_tokens, plan.net_gain
+        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {stored_tokens} \
+         tokens of stored summary, {saved} saved.",
+        plan.covered_tokens
     );
+    if handles > 0 {
+        let _ = write!(
+            text,
+            " The stored summary is {} tokens of your text plus ~{handles} of media re-access \
+             handles; the handles are excluded from the gain.",
+            plan.summary_tokens
+        );
+    }
     for adjustment in &plan.adjustments {
         text.push('\n');
         text.push_str(&adjustment.message());
@@ -512,7 +386,8 @@ fn fold_receipt(block_id: &str, plan: &plan::FoldPlan) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute, Receipt, FAILED_PREFIXES, NO_WINDOW_REFUSAL};
+    use super::plan::FAILED_PREFIXES;
+    use super::{execute, Receipt, NO_WINDOW_REFUSAL};
     use crate::session_engine::compaction_arms::window::WINDOW_TURNS;
     use crate::session_engine::compaction_arms::WindowCredit;
     use crate::context::{BlockJournal, CompressionBlock};
@@ -1057,5 +932,187 @@ mod tests {
             "{}",
             receipt.text
         );
+    }
+
+    // 19 (T5): the receipt and the fold event count the summary AS STORED, so
+    // the "after" is what the fold line really costs (media handles included),
+    // and the handles are named instead of silently inflating the gain.
+    #[test]
+    fn e19_the_receipt_counts_the_stored_summary_with_handles() {
+        let mut handled = serde_json::Map::new();
+        handled.insert(
+            "url".to_string(),
+            serde_json::Value::String("https://example.test/a.png".to_string()),
+        );
+        let mut session = new_session();
+        session.append_message(image(handled)).expect("image");
+        let refs = seed(&mut session, 12, 700);
+        let receipt = fold(
+            &mut session,
+            "call-1",
+            &format!("{}–{}", refs[0], refs[2]),
+            "several messages including one handled image",
+        );
+        assert!(receipt.applied, "{}", receipt.text);
+        let event = receipt.fold.clone().expect("a landed fold publishes its event");
+        let stored = blocks(&session).remove(0).summary;
+        let stored_tokens =
+            u64::from(crate::tools::compress::content::tokens(&stored));
+        assert!(
+            stored_tokens > event.tokens_before / 100,
+            "the fixture must produce a summary of a plausible size"
+        );
+        assert_eq!(
+            event.tokens_after, stored_tokens,
+            "the event must count the STORED summary (handles included), not the model's text"
+        );
+        assert_eq!(
+            event.gain,
+            event.tokens_before - event.tokens_after,
+            "the event must add up on its own"
+        );
+        assert!(
+            receipt
+                .text
+                .contains(&format!("→ {stored_tokens} tokens of stored summary")),
+            "{}",
+            receipt.text
+        );
+        assert!(
+            receipt.text.contains("media re-access handles"),
+            "the receipt must name the handle part: {}",
+            receipt.text
+        );
+    }
+
+    // 20 (T6): a journal this session cannot fold is refused BEFORE the write.
+    // The fold used to claim "the next turn serves one line" while the journal's
+    // duplicate id made the rebuild refuse the whole journal (nothing masked).
+    #[test]
+    fn e20_a_duplicate_block_id_refuses_the_fold() {
+        let (mut session, refs) = foldable();
+        for _ in 0..2 {
+            session
+                .append_compression_block(&CompressionBlock {
+                    block_id: "b1".to_string(),
+                    run_id: "run".to_string(),
+                    tier: 0,
+                    topic: "t".to_string(),
+                    summary: "s".to_string(),
+                    coverage: Vec::new(),
+                    compressed_tokens: 0,
+                    created_at: "1970-01-01T00:00:00Z".to_string(),
+                })
+                .expect("append the duplicate block row");
+        }
+        let before = block_rows(&session);
+        let receipt = fold(
+            &mut session,
+            "call-1",
+            &format!("{}–{}", refs[0], refs[1]),
+            "the first two messages, summarised",
+        );
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert!(
+            receipt.text.starts_with("[Compression refused:"),
+            "{}",
+            receipt.text
+        );
+        assert!(
+            receipt.text.contains("two compression blocks with id b1"),
+            "the refusal must be the journal's own message: {}",
+            receipt.text
+        );
+        assert_eq!(
+            block_rows(&session),
+            before,
+            "nothing was written into a journal that cannot be folded"
+        );
+        assert_eq!(receipt.fold, None);
+    }
+
+    // 21 (T7): the ONE foldability predicate recommends exactly what `compress`
+    // accepts — the readout can no longer hand the model a range the tool
+    // refuses.
+    #[test]
+    fn e21_the_foldable_runs_are_what_compress_accepts() {
+        let mut session = new_session();
+        let refs = seed(&mut session, 14, 700);
+        let window = open_window();
+        let first = fold_session(
+            &mut session,
+            "call-1",
+            &refs[0],
+            &refs[2],
+            &window,
+        );
+        assert!(first.applied, "{}", first.text);
+
+        let branch = super::branch(&session.active_context());
+        let runs = crate::foldable_runs(&branch);
+        assert!(!runs.is_empty(), "a foldable range must remain");
+        // The block's coverage is masked, so it is never recommended again.
+        for run in &runs {
+            assert!(
+                run.start_ref != refs[0] && run.end_ref != refs[0],
+                "the predicate recommended a covered row: {run:?}"
+            );
+            let receipt = fold_session(&mut session, "call-next", &run.start_ref, &run.end_ref, &window);
+            assert!(
+                receipt.applied,
+                "the readout recommends {}–{} but compress refused it: {}",
+                run.start_ref, run.end_ref, receipt.text
+            );
+        }
+        // …and the protected tail is never part of a recommendation.
+        let last = refs.last().expect("the branch has rows");
+        assert!(
+            !runs.iter().any(|run| &run.end_ref == last),
+            "the recent tail is protected"
+        );
+    }
+
+    // 22 (T4): the receipt of a refusal carries the wrapper's prefix ONCE. The
+    // planner used to repeat "Compression refused:" inside its own message, so
+    // the model read "[Compression refused: Compression refused: no net shrink…]".
+    #[test]
+    fn e22_a_refusal_is_prefixed_once() {
+        let (mut session, refs) = foldable();
+        // 2 rows of 700 tokens covered, and a summary LONGER than they are:
+        // the only gate left is the net-shrink one.
+        let receipt = fold(
+            &mut session,
+            "call-1",
+            &format!("{}–{}", refs[0], refs[1]),
+            &"summary ".repeat(760),
+        );
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert!(
+            receipt.text.contains("no net shrink"),
+            "{}",
+            receipt.text
+        );
+        assert_eq!(
+            receipt.text.matches("Compression refused").count(),
+            1,
+            "the refusal must be prefixed exactly once: {}",
+            receipt.text
+        );
+    }
+
+    fn fold_session(
+        session: &mut SessionManager,
+        call_id: &str,
+        start: &str,
+        end: &str,
+        window: &WindowCredit,
+    ) -> Receipt {
+        execute(
+            session,
+            call_id,
+            &format!("{start}–{end} folded\n## Summary\n{}", "s".repeat(200)),
+            window,
+        )
+        .expect("executor")
     }
 }

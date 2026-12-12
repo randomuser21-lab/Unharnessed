@@ -47,6 +47,13 @@ pub use tools::path_utils::resolve_read_path;
 // recopied list.
 pub use tools::acp::{acp_tool_contracts, ToolContract};
 
+// The ONE foldability predicate (T7): protection, ACP exchanges, masked rows,
+// unrecoverable media, pair integrity and the coverage floor, decided once and
+// consumed by every readout that recommends a range. A surface that hands the
+// model a span this function would not return is recommending a fold
+// `compress` then refuses.
+pub use tools::compress::plan::{foldable_runs, FoldableRun, OwnedEntry, ServedEntry};
+
 pub mod auth;
 pub mod context;
 pub mod kernel;

@@ -417,9 +417,11 @@ pub enum PlanError {
         /// The floor that failed.
         min: u32,
     },
-    /// The summary is not smaller than what it replaces.
+    /// The summary is not smaller than what it replaces. The text carries NO
+    /// prefix: `exec::Receipt::refused` wraps every refusal in
+    /// `[Compression refused: …]`, so repeating it here doubled it.
     #[error(
-        "Compression refused: no net shrink — the summary ({summary} tokens) is not smaller than \
+        "no net shrink — the summary ({summary} tokens) is not smaller than \
          the range it replaces ({covered} tokens). Nothing was folded. Supply a much shorter \
          summary, target a larger span, or continue your task without compressing"
     )]
