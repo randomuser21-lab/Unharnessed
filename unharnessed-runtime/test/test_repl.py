@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import queue
@@ -418,26 +419,6 @@ class ReplTest(unittest.TestCase):
             e["text"] for e in events if e.get("event") == "stdout" and e.get("id") == "bigbuf"
         )
         self.assertIn("wrote 262144", tagged)
-
-    def test_interrupt_without_pthread_kill_cancels_awaited_cell(self):
-        # Windows fallback seam: with pthread_kill absent the reader cancels
-        # the active task on the loop; an await-suspended cell still interrupts.
-        code = "\n".join(
-            [
-                "import signal",
-                "if hasattr(signal, 'pthread_kill'):",
-                "    del signal.pthread_kill",
-                "import asyncio",
-                "await asyncio.sleep(30)",
-            ]
-        )
-        self.repl.send({"type": "execute", "id": "nokill", "code": code})
-        time.sleep(0.4)
-        self.repl.send({"type": "interrupt"})
-        events = self.repl.until_done("nokill")
-        error = one(events, "error")
-        self.assertEqual(error["ename"], "KeyboardInterrupt")
-        self.assertEqual(one(events, "done")["status"], "error")
 
     def test_stdout_buffer_write_works_and_surfaces_as_null(self):
         # Libraries write bytes via sys.stdout.buffer; the tagged writer must
@@ -1525,6 +1506,23 @@ class ReplTest(unittest.TestCase):
         self.assertIsNone(event["id"])
         events = self.repl.execute("ok", "'alive'")
         self.assertEqual(one(events, "result")["text"], "'alive'")
+
+    def test_oversized_request_line_is_rejected_and_reader_survives(self):
+        # An unbounded NDJSON line would be buffered whole before parsing: the
+        # reader must cap the line, answer ProtocolError, drop the remainder
+        # and keep serving instead of dying or parsing a truncated prefix.
+        sys.path.insert(0, SRC)
+        self.addCleanup(sys.path.remove, SRC)
+        import rlm.repl as repl_module
+
+        self.repl.send_raw("x" * (repl_module._MAX_REQUEST_LINE_BYTES + 1))
+        event = self.repl.read_event(timeout=60)
+        self.assertEqual(event["event"], "error")
+        self.assertEqual(event["ename"], "ProtocolError")
+        self.assertIn(str(repl_module._MAX_REQUEST_LINE_BYTES), event["evalue"])
+        events = self.repl.execute("after-big-line", "1 + 1")
+        self.assertEqual(one(events, "result")["text"], "2")
+        self.assertEqual(one(events, "done")["status"], "ok")
 
     def test_list_names(self):
         self.repl.execute("ln1", "alpha = 1\ndef helper(n):\n    return n\n_hidden = 2\nrlm = object()")
@@ -3114,6 +3112,154 @@ class ErrorEventCapTest(unittest.TestCase):
             "an under-cap traceback passes through unchanged",
         )
 
+    def test_error_event_survives_a_hostile_traceback(self):
+        # linecache and exception attributes are cell-controlled: a formatter
+        # that raises (here MemoryError) must degrade to the minimal report.
+        import rlm.repl as repl_module
+
+        with mock.patch.object(
+            repl_module.traceback.TracebackException, "from_exception", side_effect=MemoryError
+        ):
+            event = repl_module._error_event("cell-1", RuntimeError("boom"))
+        self.assertEqual(event["event"], "error")
+        self.assertEqual(event["ename"], "RuntimeError")
+        self.assertIn("boom", event["evalue"])
+        self.assertEqual(event["traceback"], [])
+
+    def test_backstop_swallows_a_failing_error_report(self):
+        # The error report itself failing must never escape _handle_request and
+        # take the serve loop (and the kernel) down.
+        import rlm.repl as repl_module
+
+        async def broken(req, ns):
+            raise RuntimeError("cell failed")
+
+        with mock.patch.object(repl_module, "_error_event", side_effect=MemoryError), mock.patch.object(
+            repl_module, "_send", side_effect=OSError("pipe gone")
+        ):
+            asyncio.run(repl_module._handle_request(broken, {"id": "rid"}, {}))
+
+
+class ProtocolWriteTest(unittest.TestCase):
+    """A frame is written whole, and a dead protocol stops emitting for good."""
+
+    def setUp(self):
+        sys.path.insert(0, SRC)
+        self.addCleanup(sys.path.remove, SRC)
+        import rlm.repl as repl_module
+
+        self.repl = repl_module
+
+    def test_keyboard_interrupt_between_writes_completes_the_frame(self):
+        written: list[bytes] = []
+        calls: list[bytes] = []
+
+        def flaky_write(fd, view):
+            calls.append(bytes(view))
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            chunk = bytes(view[:4])
+            written.append(chunk)
+            return len(chunk)
+
+        with mock.patch.object(self.repl, "_protocol_dead", False), mock.patch.object(
+            self.repl.os, "write", side_effect=flaky_write
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.repl._write_frame(b"abcdefgh")
+        self.assertEqual(b"".join(written), b"abcdefgh", "the started frame is completed before re-raising")
+
+    def test_partial_write_failure_marks_the_protocol_dead(self):
+        calls: list[bytes] = []
+
+        def flaky_write(fd, view):
+            calls.append(bytes(view))
+            if len(calls) == 1:
+                return 2
+            raise OSError(32, "Broken pipe")
+
+        stderr = io.StringIO()
+        with mock.patch.object(self.repl, "_protocol_dead", False), mock.patch.object(
+            self.repl, "_real_stderr_fd", -1
+        ), mock.patch.object(self.repl.sys, "__stderr__", stderr), mock.patch.object(
+            self.repl.os, "write", side_effect=flaky_write
+        ):
+            self.repl._write_frame(b"abcdef")
+            self.assertTrue(self.repl._protocol_dead)
+            self.repl._write_frame(b"more")
+        self.assertIn("protocol write failed", stderr.getvalue())
+        self.assertEqual(len(calls), 2, "nothing is written once the protocol is dead")
+
+    def test_failure_diagnostic_goes_to_the_real_stderr_fd(self):
+        # sys.stderr is the tagged protocol writer; the diagnostic must use the
+        # process's original stderr fd so a dead protocol cannot swallow it.
+        read_fd, write_fd = os.pipe()
+        try:
+            with mock.patch.object(self.repl, "_protocol_dead", False), mock.patch.object(
+                self.repl, "_real_stderr_fd", write_fd
+            ):
+                self.repl._protocol_write_failed(OSError("broken pipe"))
+            os.close(write_fd)
+            write_fd = -1
+            self.assertIn(b"protocol write failed: broken pipe", os.read(read_fd, 4096))
+        finally:
+            if write_fd >= 0:
+                os.close(write_fd)
+            os.close(read_fd)
+
+
+class TaggedWriterTest(unittest.TestCase):
+    """Per-send flush state: the guard and the schedule flag must not wedge."""
+
+    def setUp(self):
+        sys.path.insert(0, SRC)
+        self.addCleanup(sys.path.remove, SRC)
+        import rlm.repl as repl_module
+
+        self.repl = repl_module
+
+    def test_flush_guard_is_per_thread(self):
+        # A flush in progress on one thread must not make another thread skip
+        # shipping its buffered output (that would reorder stdout after done).
+        flushed: list[str] = []
+        writer = mock.Mock()
+        writer.flush.side_effect = lambda: flushed.append(threading.current_thread().name)
+        inside = threading.Event()
+        release = threading.Event()
+
+        def hold_flush() -> None:
+            self.repl._tagged_flush_state.active = True
+            inside.set()
+            release.wait(5)
+
+        thread = threading.Thread(target=hold_flush)
+        with mock.patch.object(self.repl, "_tagged_writers", [writer]):
+            thread.start()
+            self.assertTrue(inside.wait(5))
+            try:
+                self.repl._flush_tagged_writers()
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertEqual(flushed, ["MainThread"])
+
+    def test_write_resets_flush_scheduled_when_call_soon_raises(self):
+        writer = self.repl._TaggedWriter("stdout", fallback_fd=-1)
+        loop = mock.Mock()
+        loop.call_soon.side_effect = RuntimeError("loop closed")
+        token = self.repl._current_cell.set("cell-1")
+        try:
+            with mock.patch.object(self.repl.asyncio, "get_running_loop", return_value=loop):
+                with self.assertRaises(RuntimeError):
+                    writer.write("pending")
+        finally:
+            self.repl._current_cell.reset(token)
+        self.assertFalse(writer._flush_scheduled, "a failed call_soon must not wedge the writer")
+        self.assertEqual(writer._pending, [("cell-1", "pending")])
+        # TextIOBase.__del__ closes (and flushes) the writer: drop the pending
+        # text so teardown never writes a frame into the test process.
+        writer._pending.clear()
+
 
 class OwnerWatchdogTest(unittest.TestCase):
     def test_owner_watchdog_exits_busy_runtime(self):
@@ -3149,61 +3295,6 @@ class OwnerWatchdogTest(unittest.TestCase):
                 if raw is None:
                     os.environ.pop("UNHARNESSED_KERNEL_OWNER_PID", None)
                 self.assertEqual(repl_module._resolve_owner_pid(), os.getppid())
-
-    def test_owner_watchdog_windows_waits_on_process_handle(self):
-        sys.path.insert(0, SRC)
-        self.addCleanup(sys.path.remove, SRC)
-        import rlm.repl as repl_module
-
-        from ctypes import wintypes
-
-        calls: list[tuple] = []
-
-        class FakeFunction:
-            def __init__(self, name, result):
-                self.name = name
-                self.result = result
-                self.argtypes = None
-                self.restype = None
-
-            def __call__(self, *args):
-                calls.append((self.name, *args))
-                return self.result
-
-        class FakeKernel32:
-            def __init__(self, open_result=1234):
-                self.OpenProcess = FakeFunction("OpenProcess", open_result)
-                self.WaitForSingleObject = FakeFunction("WaitForSingleObject", 0)
-                self.CloseHandle = FakeFunction("CloseHandle", 1)
-
-        k32 = FakeKernel32()
-        import ctypes
-
-        with mock.patch.object(ctypes, "WinDLL", create=True, return_value=k32):
-            repl_module._wait_owner_windows(777)
-        self.assertEqual(
-            calls,
-            [
-                ("OpenProcess", 0x00100000, False, 777),
-                ("WaitForSingleObject", 1234, 0xFFFFFFFF),
-                ("CloseHandle", 1234),
-            ],
-        )
-        self.assertEqual(k32.OpenProcess.argtypes, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD])
-        self.assertIs(k32.OpenProcess.restype, wintypes.HANDLE)
-        self.assertEqual(k32.WaitForSingleObject.argtypes, [wintypes.HANDLE, wintypes.DWORD])
-        self.assertIs(k32.WaitForSingleObject.restype, wintypes.DWORD)
-        self.assertEqual(k32.CloseHandle.argtypes, [wintypes.HANDLE])
-        self.assertIs(k32.CloseHandle.restype, wintypes.BOOL)
-
-        calls.clear()
-        import ctypes
-
-        with mock.patch.object(
-            ctypes, "WinDLL", create=True, return_value=FakeKernel32(open_result=0)
-        ):
-            repl_module._wait_owner_windows(778)
-        self.assertEqual(calls, [("OpenProcess", 0x00100000, False, 778)])
 
 
 if __name__ == "__main__":

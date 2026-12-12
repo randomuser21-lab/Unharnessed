@@ -53,6 +53,11 @@ _RESULT_TEXT_CAP = 1_048_576
 _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} characters ...]"
 # Oversized display and host_request payloads fail the cell instead of wedging host memory.
 _PAYLOAD_CAP = 16 * 1024 * 1024
+# Incoming NDJSON line cap, trailing newline included. The reader buffers one
+# line before parsing it, so an unbounded line (or a peer that never sends one)
+# could exhaust kernel memory; an oversized line is answered with a
+# ProtocolError and discarded instead of killing the reader.
+_MAX_REQUEST_LINE_BYTES = 16 * 1024 * 1024
 # Synthetic cell sources registered in linecache. Recent tracebacks keep their
 # source; sources for cells older than this may no longer be resolvable. The
 # source is stored lazily and dropped when the cell finishes, so an error-free
@@ -95,9 +100,15 @@ _RESTORE_SKIP = {"In", "Out", "get_ipython"}
 _last_snapshot_target: dict[str, Any] | None = None
 
 _protocol_fd: int = -1
+# The process's original stderr, saved before _setup_fds routes fd 2 into the
+# protocol pump: a dead protocol must still be able to report itself somewhere.
+_real_stderr_fd: int = -1
 _write_lock = threading.Lock()
 _tagged_writers: list[_TaggedWriter] = []
-_in_tagged_flush = False
+# Per-thread reentrancy guard: a flush running on one thread must not make
+# another thread skip shipping its own buffered output, which would put that
+# output after a later frame (stdout/done inversion).
+_tagged_flush_state = threading.local()
 _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
 # The cells' namespace, for the host's out-of-band variable requests.
@@ -161,60 +172,91 @@ def _protocol_write_failed(exc: OSError) -> None:
     if _protocol_dead:
         return
     _protocol_dead = True
-    print(f"rlm.repl: protocol write failed: {exc}", file=sys.stderr, flush=True)
+    # Never sys.stderr here: it is a _TaggedWriter that would route the
+    # diagnostic through _send, i.e. into the same dead protocol. Write to the
+    # process's original stderr so a post-mortem can still read it.
+    line = f"rlm.repl: protocol write failed: {exc}\n"
+    try:
+        if _real_stderr_fd >= 0:
+            os.write(_real_stderr_fd, line.encode("utf-8", "replace"))
+        elif sys.__stderr__ is not None:
+            sys.__stderr__.write(line)
+            sys.__stderr__.flush()
+    except BaseException:  # noqa: BLE001 - a diagnostic must never mask the failure
+        pass
+
+
+def _write_frame_parts(parts: tuple[bytes, ...]) -> None:
+    """Write one protocol frame (one or more buffers) as an indivisible unit.
+
+    Runs under the write lock and parks SIGINT/SIGVTALRM for the duration: a
+    Python handler running between two writes could raise KeyboardInterrupt
+    and leave a truncated frame that desynchronizes the host's line reader.
+    The parked signals stay pending in the kernel and are delivered right
+    after the frame. A KeyboardInterrupt from any other source still finishes
+    the frame before it is re-raised.
+    """
+    if _protocol_dead:
+        return
+    total = sum(len(part) for part in parts)
+    with _write_lock:
+        if _protocol_dead:
+            return
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGVTALRM})
+        interrupt: BaseException | None = None
+        try:
+            try:
+                if len(parts) == 1:
+                    written = os.write(_protocol_fd, parts[0])
+                else:
+                    written = os.writev(_protocol_fd, parts)
+            except KeyboardInterrupt as exc:
+                interrupt, written = exc, 0
+            except OSError as exc:
+                _protocol_write_failed(exc)
+                return
+            if written < total:
+                view = memoryview(b"".join(parts))[written:]
+                while view:
+                    try:
+                        view = view[os.write(_protocol_fd, view) :]
+                    except KeyboardInterrupt as exc:
+                        interrupt = interrupt or exc
+                    except OSError as exc:
+                        _protocol_write_failed(exc)
+                        return
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if interrupt is not None:
+            raise interrupt
 
 
 def _write_frame(data: bytes) -> None:
-    """Write one encoded frame; the locked single write keeps frames atomic."""
-    with _write_lock:
-        view = memoryview(data)
-        try:
-            while view:
-                view = view[os.write(_protocol_fd, view) :]
-        except OSError as exc:
-            _protocol_write_failed(exc)
+    """Write one encoded frame; the locked write keeps frames atomic."""
+    _write_frame_parts((data,))
 
 
 def _write_framev(parts: tuple[bytes, ...]) -> None:
     """Write one frame from several buffers without concatenating them first.
 
     POSIX writev ships the frame in a single syscall under the same lock as
-    _write_frame. A short write (or a platform without writev, e.g. Windows)
-    falls back to the contiguous retry path; that path is rare and costs one
-    copy, while the common large-payload path copies nothing.
+    _write_frame; a short write falls back to the contiguous retry path, which
+    is rare and costs one copy, while the common large-payload path copies
+    nothing.
     """
-    total = sum(len(part) for part in parts)
-    with _write_lock:
-        if hasattr(os, "writev"):
-            try:
-                written = os.writev(_protocol_fd, parts)
-            except OSError as exc:
-                _protocol_write_failed(exc)
-                return
-            if written == total:
-                return
-            data = b"".join(parts)
-            view = memoryview(data)[written:]
-        else:
-            view = memoryview(b"".join(parts))
-        try:
-            while view:
-                view = view[os.write(_protocol_fd, view) :]
-        except OSError as exc:
-            _protocol_write_failed(exc)
+    _write_frame_parts(parts)
 
 
 def _flush_tagged_writers() -> None:
     """Ship buffered stdout/stderr before any other protocol frame."""
-    global _in_tagged_flush
-    if _in_tagged_flush:
+    if getattr(_tagged_flush_state, "active", False):
         return
-    _in_tagged_flush = True
+    _tagged_flush_state.active = True
     try:
         for writer in tuple(_tagged_writers):
             writer.flush()
     finally:
-        _in_tagged_flush = False
+        _tagged_flush_state.active = False
 
 
 def _send(event: dict[str, Any]) -> None:
@@ -608,7 +650,14 @@ class _TaggedWriter(io.TextIOBase):
                 self._pending.append((cell_id, text))
                 if not self._flush_scheduled:
                     self._flush_scheduled = True
-                    loop.call_soon(self.flush)
+                    try:
+                        loop.call_soon(self.flush)
+                    except BaseException:
+                        # The flush never got scheduled: leave the pending text
+                        # for the next write (or the drain) instead of wedging
+                        # it behind a flag nothing would ever clear.
+                        self._flush_scheduled = False
+                        raise
         return len(text)
 
     def _send_chunks(self, chunks: list[tuple[str | None, str]]) -> None:
@@ -618,9 +667,8 @@ class _TaggedWriter(io.TextIOBase):
                 groups[-1][1].append(text)
             else:
                 groups.append((cell_id, [text]))
-        global _in_tagged_flush
-        was_flushing = _in_tagged_flush
-        _in_tagged_flush = True
+        was_flushing = getattr(_tagged_flush_state, "active", False)
+        _tagged_flush_state.active = True
         try:
             for cell_id, parts in groups:
                 text = "".join(parts)
@@ -633,7 +681,7 @@ class _TaggedWriter(io.TextIOBase):
                         }
                     )
         finally:
-            _in_tagged_flush = was_flushing
+            _tagged_flush_state.active = was_flushing
 
     def flush(self) -> None:
         with self._frame_lock:
@@ -749,7 +797,6 @@ def _request_interrupt(target: str | None) -> None:
     """
     global _sigint_target
     with _interrupt_lock:
-        task = _active["task"]
         rid = _active["rid"]
         if rid is not None and (target is None or target == rid):
             # Active, or in the done-task handoff before _run_guarded's finally:
@@ -770,25 +817,11 @@ def _request_interrupt(target: str | None) -> None:
             # unblock the finishing phase and let this interrupt be consumed.
         else:
             return
-    # SIGINT must land on the main thread, where cells execute. Windows has no
-    # signal.pthread_kill: fall back to cancelling the active task on the loop
-    # (sync-blocked cells and the finishing repr/drain cannot be broken there;
-    # best-effort parity).
-    if hasattr(signal, "pthread_kill"):
-        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        if _loop is not None:
-            # Wake the selector so a cancel scheduled by the handler runs promptly.
-            _loop.call_soon_threadsafe(lambda: None)
-        return
+    # SIGINT must land on the main thread, where cells execute.
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
     if _loop is not None:
-
-        def cancel_active() -> None:
-            current = _active["task"]
-            if current is task and current is not None and not current.done():
-                _active["interrupted"] = True
-                current.cancel()
-
-        _loop.call_soon_threadsafe(cancel_active)
+        # Wake the selector so a cancel scheduled by the handler runs promptly.
+        _loop.call_soon_threadsafe(lambda: None)
 
 
 def _consume_pending_interrupt(rid: str) -> bool:
@@ -924,21 +957,38 @@ def _cap_traceback_lines(lines: list[str]) -> list[str]:
 
 
 def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
-    # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
-    te = traceback.TracebackException.from_exception(exc)
-    stack = _cell_stack(te.stack)
-    if stack is None:
-        lines = traceback.format_exception_only(type(exc), exc)
-    else:
-        te.stack = stack
-        lines = list(te.format())
-    return {
-        "event": "error",
-        "id": cell_id,
-        "ename": type(exc).__name__,
-        "evalue": _cap_text(_safe_str(exc)),
-        "traceback": _cap_traceback_lines([_cap_text(line) for line in lines]),
-    }
+    """Build the error event; never raises, whatever the exception does.
+
+    Traceback formatting reads cell-controlled state (linecache, exception
+    attributes, __str__): a formatter that raises or exhausts memory must
+    degrade to the minimal report, not take the serve loop down with it.
+    """
+    try:
+        # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
+        te = traceback.TracebackException.from_exception(exc)
+        stack = _cell_stack(te.stack)
+        if stack is None:
+            lines = traceback.format_exception_only(type(exc), exc)
+        else:
+            te.stack = stack
+            lines = list(te.format())
+        return {
+            "event": "error",
+            "id": cell_id,
+            "ename": type(exc).__name__,
+            "evalue": _cap_text(_safe_str(exc)),
+            "traceback": _cap_traceback_lines([_cap_text(line) for line in lines]),
+        }
+    except BaseException:  # noqa: BLE001 - the error report must never become the error
+        try:
+            ename = type(exc).__name__
+        except BaseException:  # noqa: BLE001 - a hostile metaclass must not escape either
+            ename = "Exception"
+        try:
+            evalue = _cap_text(_safe_str(exc))
+        except BaseException:  # noqa: BLE001 - an OOM while capping degrades to no text
+            evalue = ""
+        return {"event": "error", "id": cell_id, "ename": ename, "evalue": evalue, "traceback": []}
 
 
 def _interrupt_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
@@ -1067,7 +1117,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     execution_token = _current_cell_execution.set(execution)
     cpu_budget_armed = False
     try:
-        if _CPU_BUDGET_S > 0 and hasattr(signal, "setitimer"):
+        if _CPU_BUDGET_S > 0:
             signal.setitimer(signal.ITIMER_VIRTUAL, _CPU_BUDGET_S)
             cpu_budget_armed = True
         codes, has_trailing = _compile_cell(req["code"], filename)
@@ -1966,7 +2016,7 @@ async def _handle_request(
     try:
         await handler(req, ns)
     except BaseException as exc:  # noqa: BLE001 - any per-request failure becomes error+done
-        rid = req["id"]
+        rid = req.get("id")
         with _interrupt_lock:
             # Only a still-inflight request (never reached _run_guarded, e.g. compile
             # failure) owns a parked interrupt; after _run_guarded finished it, a parked
@@ -1974,8 +2024,11 @@ async def _handle_request(
             if rid in _inflight:
                 _consume_pending_interrupt(rid)
             _finish_locked(rid)
-        _send(_error_event(rid, exc))
-        _send({"event": "done", "id": rid, "status": "error"})
+        try:
+            _send(_error_event(rid, exc))
+            _send({"event": "done", "id": rid, "status": "error"})
+        except BaseException:  # noqa: BLE001 - reporting a failure must never escape either
+            pass
 
 
 async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> None:
@@ -1988,7 +2041,7 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
         # that cell's own problem for that cell only.
         if signal.getsignal(signal.SIGINT) is not _sigint_handler:
             signal.signal(signal.SIGINT, _sigint_handler)
-        if _CPU_BUDGET_S > 0 and hasattr(signal, "SIGVTALRM"):
+        if _CPU_BUDGET_S > 0:
             if signal.getsignal(signal.SIGVTALRM) is not _cpu_budget_handler:
                 signal.signal(signal.SIGVTALRM, _cpu_budget_handler)
         rtype = req.get("type")
@@ -2233,7 +2286,20 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
 def _read_requests(stdin_fd: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
     assert _loop is not None
     with os.fdopen(stdin_fd, "rb") as stream:
-        for raw in stream:
+        while True:
+            raw = stream.readline(_MAX_REQUEST_LINE_BYTES + 1)
+            if not raw:
+                break
+            if len(raw) > _MAX_REQUEST_LINE_BYTES:
+                if not raw.endswith(b"\n"):
+                    # Discard the rest of the oversized line so it cannot be
+                    # parsed as several requests; the reader keeps serving.
+                    while True:
+                        rest = stream.readline(_MAX_REQUEST_LINE_BYTES + 1)
+                        if not rest or rest.endswith(b"\n"):
+                            break
+                _protocol_error(f"request line exceeds {_MAX_REQUEST_LINE_BYTES} bytes")
+                continue
             raw = raw.strip()
             if not raw:
                 continue
@@ -2274,39 +2340,9 @@ def _owner_alive_posix(owner: int, initial_ppid: int) -> bool:
     return True
 
 
-def _wait_owner_windows(owner: int) -> None:
-    # Blocks until the owner exits. os.kill(pid, 0) on Windows TERMINATES the
-    # target, so a SYNCHRONIZE handle wait is the only sound probe.
-    # Imported here so this module does not import ctypes eagerly. Note that
-    # rlm.bash -> _winjob still imports it on POSIX today.
-    import ctypes
-
-    from ctypes import wintypes
-
-    SYNCHRONIZE = 0x00100000
-    INFINITE = 0xFFFFFFFF
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    handle = k32.OpenProcess(SYNCHRONIZE, False, owner)
-    if not handle:
-        return  # already gone (or unprobeable): exit rather than run ownerless
-    try:
-        k32.WaitForSingleObject(handle, INFINITE)
-    finally:
-        k32.CloseHandle(handle)
-
-
 def _owner_watchdog(owner: int, initial_ppid: int) -> None:
-    if os.name == "nt":
-        _wait_owner_windows(owner)
-    else:
-        while _owner_alive_posix(owner, initial_ppid):
-            time.sleep(1.0)
+    while _owner_alive_posix(owner, initial_ppid):
+        time.sleep(1.0)
     # Event-loop-independent by design: a synchronous cell monopolizes the
     # loop, so the queued EOF shutdown can never run; hard-exit from here.
     try:
@@ -2328,9 +2364,12 @@ _pump_err: _Pump
 
 def _setup_fds() -> int:
     """Reserve stdout for the protocol; route fds 1/2 through captured pipes."""
-    global _protocol_fd, _pump_out, _pump_err
+    global _protocol_fd, _real_stderr_fd, _pump_out, _pump_err
     _protocol_fd = os.dup(1)
     os.set_inheritable(_protocol_fd, False)
+    # Keep the process's original stderr reachable: the tagged sys.stderr above
+    # fd 2 can only speak protocol, and a dead protocol needs a raw channel.
+    _real_stderr_fd = os.dup(2)
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     os.dup2(out_w, 1)
@@ -2388,7 +2427,7 @@ def main() -> None:
     _loop.set_task_factory(_task_factory)
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     signal.signal(signal.SIGINT, _sigint_handler)
-    if _CPU_BUDGET_S > 0 and hasattr(signal, "SIGVTALRM"):
+    if _CPU_BUDGET_S > 0:
         signal.signal(signal.SIGVTALRM, _cpu_budget_handler)
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
