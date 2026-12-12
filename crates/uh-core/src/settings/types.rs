@@ -60,6 +60,34 @@ pub enum QueueModeSetting {
     OneAtATime,
 }
 
+/// The dynamic-compaction preset (`compaction.preset`): which folding
+/// balance the session uses. The thresholds themselves are constants; the
+/// preset only picks where the balance sits between the summary budget and
+/// the kept tail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionPreset {
+    /// The default balance.
+    #[default]
+    Balanced,
+    /// Fold earlier and keep a smaller resident tail.
+    Aggressive,
+    /// Fold later and keep a larger resident tail.
+    Conservative,
+}
+
+/// A wrong preset value unsets the preset alone. The loader drops a whole
+/// field whose type is wrong ([`super::load`]), so without this a typo in
+/// `compaction.preset` would take `enabled` and the token budgets down with
+/// it and silently re-enable compaction.
+fn lenient_preset<'de, D>(deserializer: D) -> Result<Option<CompactionPreset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|raw| serde_json::from_value::<CompactionPreset>(raw).ok()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionSettings {
@@ -71,6 +99,14 @@ pub struct CompactionSettings {
     /// so the model summarizes consumed ranges itself. `None`/false keeps the
     /// classic automatic compaction only.
     pub agent_driven: Option<bool>,
+    /// The folding balance (`compaction.preset`; `None` means
+    /// [`CompactionPreset::Balanced`]).
+    #[serde(default, deserialize_with = "lenient_preset")]
+    pub preset: Option<CompactionPreset>,
+    /// Whether crossing the threshold may force the turn to fold ranges
+    /// (`compaction.forceTurn`; `None` means true). Turning it off leaves the
+    /// model's own judgment as the only trigger.
+    pub force_turn: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

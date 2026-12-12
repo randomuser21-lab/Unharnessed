@@ -10,20 +10,12 @@
 use std::sync::Arc;
 
 use super::tool_definition::{ExecuteFn, ToolDefinition};
-
-/// `compress`: replace consumed conversation ranges with self-contained
-/// summaries, identified by their `mNNNNN` refs. `content` is ONE plain string
-/// holding ALL ranges (line form).
-pub const COMPRESS_DESCRIPTION: &str = "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call — do not split into one call per range. Use when content is genuinely consumed.";
-
-/// `acp_status`: show context usage and compressible ranges (no args = overview).
-pub const ACP_STATUS_DESCRIPTION: &str = "Show context usage and compressible ranges. No args = overview; pass scope/view/tool/sort/limit/archiveDetail for targeted listings; protectedMass:true adds the attribution-only protected-mass line (off by default).";
-
-/// `search_context`: search stored block summaries by keyword before decompressing.
-pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search through compressed block summaries by keyword. Use BEFORE decompressing to find the right block.";
-
-/// `decompress`: restore a compressed block's original content (to context or a file).
-pub const DECOMPRESS_DESCRIPTION: &str = "Restores previously compressed content. Use when you need exact details lost in compression. By default restores one tier up. Use full:true for all the way to original messages. Use toFile to write to file instead of inflating context.";
+// The descriptions are the same text the system prompt carries: one home
+// (`prompts::compress_tools`) so the tool surface cannot contradict the prompt.
+pub use crate::prompts::compress_tools::{
+    ACP_STATUS_DESCRIPTION, COMPRESS_DESCRIPTION, DECOMPRESS_DESCRIPTION,
+    SEARCH_CONTEXT_DESCRIPTION,
+};
 
 /// The `compress` parameters schema: a single open object with one string
 /// `content` (the advertised line form).
