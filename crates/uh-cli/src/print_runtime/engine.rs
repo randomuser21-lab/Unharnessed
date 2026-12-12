@@ -141,8 +141,12 @@ async fn build_headless_engine_with(
         let resolved = registry.get_api_key_and_headers(&model, model.headers.as_ref());
         // Prebuild the image-route catalog memo so the first `decide()` call
         // hits the cache instead of doing catalog/auth resolution on the
-        // caller's thread.
-        crate::print_image_route::prebuild_image_route_catalog(&agent_dir);
+        // caller's thread. Only when a route is configured: the build resolves
+        // request auth for every catalog model, and a launch that can never
+        // route an image should not pay for it.
+        if settings.get_image_model().is_some() {
+            crate::print_image_route::prebuild_image_route_catalog(&agent_dir);
+        }
         Ok::<_, String>((model, resolved))
     })
     .await

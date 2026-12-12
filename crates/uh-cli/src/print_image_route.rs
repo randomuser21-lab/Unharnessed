@@ -243,7 +243,15 @@ pub(crate) fn headless_image_model_router(
     // the routed target the arm wrote, so the settle can tell a slot that
     // still holds the route from one a mid-run `/model` switch rewrote.
     let armed_to = armed_target;
-    let decide_agent_dir = agent_dir.clone();
+    let decide_agent_dir = agent_dir;
+    // The auth `decide()` validated for the route it accepted. The arm installs
+    // this, so the two can never disagree: re-reading the memo at arm time left
+    // a window where an auth.json write between the decision and the arm made
+    // the pair unresolvable, and the arm then installed the route with empty
+    // credentials.
+    let accepted_auth: std::sync::Arc<parking_lot::Mutex<Option<uh_core::models::ResolvedRequestAuth>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let decide_auth = std::sync::Arc::clone(&accepted_auth);
     let decide_provider_target = std::sync::Arc::clone(provider_target);
     let decide_armed_from = std::sync::Arc::clone(&armed_from);
     let decide = std::sync::Arc::new(
@@ -299,7 +307,7 @@ pub(crate) fn headless_image_model_router(
             // or models file changed mid-run, where doing the work inline on
             // this thread is the point: it is one batch, not every batch.
             let (available, resolvable_auth) = image_route_catalog(&decide_agent_dir);
-            uh_core::models::resolve_image_model_override(
+            let decision = uh_core::models::resolve_image_model_override(
                 &uh_core::models::ImageModelRoutingInputs {
                     session_model: &session_model,
                     thinking_level,
@@ -317,7 +325,18 @@ pub(crate) fn headless_image_model_router(
                     },
                     block_images,
                 },
-            )
+            );
+            // Keep the auth for the route this call accepted (and drop a stale
+            // one when it accepted none).
+            let accepted = decision
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .and_then(|resolved| {
+                    image_route_resolved_auth(&decide_agent_dir, &resolved.model)
+                });
+            *decide_auth.lock() = accepted;
+            decision
         },
     );
     let swap_target = {
@@ -325,26 +344,19 @@ pub(crate) fn headless_image_model_router(
         let armed_to = std::sync::Arc::clone(&armed_to);
         std::sync::Arc::new(move |route: Option<&uh_core::models::ResolvedImageModel>| {
             if let Some(resolved) = route {
-                // The first swap of the episode captures the session target
-                // it replaces (the later arms re-write the slot, so only the
-                // arm preceding them holds it). The capture is read with no
-                // other lock held, and `armed_from` is taken again only to
-                // store it: the auth resolution below reaches the catalog
-                // memo, which does I/O, and no lock may be held across that.
-                let captured = armed_from
-                    .lock()
-                    .is_none()
+                // The auth `decide()` validated, taken before any lock: a
+                // missing one means the route cannot be served, and a turn
+                // without credentials must not leave the process.
+                let Some(resolved_auth) = accepted_auth.lock().clone() else {
+                    return;
+                };
+                // The first swap of the episode captures the session target it
+                // replaces (the later arms re-write the slot, so only the arm
+                // preceding them holds it). The guard is dropped before the slot
+                // is read: no lock is held across another lock.
+                let unarmed = armed_from.lock().is_none();
+                let captured = unarmed
                     .then(|| crate::print_runtime::read_provider_target(&provider_target));
-                // The routed model's request auth comes from the same memo
-                // `decide()` filled (agent dir + auth.json/models.toml stat
-                // identity): the arm reuses that resolution instead of
-                // rebuilding `AuthStorage` + `ModelRegistry` (a full
-                // catalog clone) per image arm. A pair the memo lacks (only
-                // possible if the route was accepted against a catalog the
-                // memo no longer holds) resolves to no credentials, the
-                // same as a failed resolution.
-                let resolved_auth =
-                    image_route_resolved_auth(&agent_dir, &resolved.model).unwrap_or_default();
                 if let Some(session_target) = captured {
                     let mut armed_from = armed_from.lock();
                     if armed_from.is_none() {
