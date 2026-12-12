@@ -14,7 +14,7 @@ use crate::theme::{Rgb, ACCENT, INK, RAISED};
 
 use std::borrow::Cow;
 
-use crate::view::{CHANGE, DROP, EDIT, END, IMAGE, NOW, PLACEHOLDER, RESUME, STOP};
+use crate::view::{CHANGE, DROP, EDIT, END, GONE, IMAGE, NOW, PLACEHOLDER, RESUME, STOP};
 
 use super::{joined, short, Area, Edited, Ui, Waiting};
 
@@ -24,9 +24,10 @@ pub(super) fn composer(
     laid: &Laid,
     area: (u16, u16, u16, u16),
     ui: &Ui,
-    noted: Option<&(String, bool)>,
+    top_rows: u16,
     tray: &Tray,
 ) -> (Option<(u16, u16)>, Vec<Area>) {
+    let noted = super::noted(chat, ui);
     let (x, y, w, rows) = area;
     let wide = usize::from(w);
     for row in 0..rows {
@@ -44,9 +45,12 @@ pub(super) fn composer(
         spot: spot.clone(),
     }));
     let tray_rows = cells(tray.rows.len());
-    // What stands over the message, a row each.
+    // What stands over the message, a row each; the message starts under them.
     let mut top = y + 1 + tray_rows;
-    let (y, rows) = (y + tray_rows, rows - tray_rows);
+    let (y, rows) = (
+        y + tray_rows + top_rows,
+        rows.saturating_sub(tray_rows + top_rows),
+    );
     if ui.editing.is_some() {
         let (row, end) = editing_row(room, ui);
         canvas.put(x + 2, top, x + w, &row, 1.0);
@@ -69,7 +73,7 @@ pub(super) fn composer(
         }));
         top += 1;
     }
-    if let Some((said, refused)) = noted.map(|(said, refused)| (said, *refused)) {
+    if let Some((said, refused)) = noted.as_ref().map(|(said, refused)| (said, *refused)) {
         let ink = if refused { Ink::danger() } else { Ink::muted() };
         canvas.put(x + 2, top, x + w, &fit(glyphs(said, ink, 0), room), 1.0);
     }
@@ -77,7 +81,9 @@ pub(super) fn composer(
     // While the models are searched, what is typed goes to their menu: the caret is there.
     let writes = !matches!(ui.pick, Some(Pick::Models(_)));
     if laid.rows.iter().all(Vec::is_empty) {
-        let mut ask = glyphs(PLACEHOLDER, Ink::faint(), 0);
+        // An agent that is gone asks for nothing: its placeholder says so.
+        let placeholder = if chat.gone { GONE } else { PLACEHOLDER };
+        let mut ask = glyphs(placeholder, Ink::faint(), 0);
         if let Some(first) = ask.first_mut().filter(|_| writes) {
             first.ink = caret;
         }

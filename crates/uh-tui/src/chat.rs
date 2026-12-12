@@ -282,6 +282,10 @@ pub(crate) struct Chat {
     /// it could not, or could not delete one.
     pub history: Option<Vec<Saved>>,
     pub history_error: Option<String>,
+    /// The agent that held this conversation is gone: nothing more can be
+    /// sent until a new chat starts one. Set with the notice that says it
+    /// stopped, cleared by the new agent's `initialize`.
+    pub gone: bool,
     pub kernel: Kernel,
     /// The providers the agent can use, and the sign-in under way.
     pub providers: Providers,
