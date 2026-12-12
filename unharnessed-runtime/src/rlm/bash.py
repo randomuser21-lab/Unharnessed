@@ -57,6 +57,9 @@ _STATUS_FD = 9
 _OUTPUT_FD = 8
 _COMPLETION_PREFIX = b"\x1eunharnessed-complete:"
 _COMPLETION_SUFFIX = b"\x1f"
+# A failed pipe read is not a clean EOF: the text says the output is a prefix,
+# in the spirit of the bounded buffer's "bytes dropped" marker.
+_TRUNCATED_MARKER = b"\n... [output truncated: read error] ...\n"
 # Cancelled one-shot awaits: TERM grace before the group KILL, then the bounded
 # wait for a confirmed group exit before CancelledError propagates.
 _CANCEL_TERM_GRACE = 0.5
@@ -422,6 +425,7 @@ class BashHandle:
         self._timeout: float | None = None
         self._timed_out = False
         self._timeout_timer: threading.Timer | None = None
+        self._grace_timer: threading.Timer | None = None
         self._activity_id = secrets.token_hex(16)
         completion_context = _current_cell_completion_context()
         self._creating_cell_finished = completion_context[0] if completion_context else None
@@ -568,9 +572,20 @@ class BashHandle:
             if not cast("_winjob.JobProcess", self._proc).resume():
                 self._abort_spawn()
                 raise RuntimeError("bash(): Windows job containment could not be established")
-        threading.Thread(target=self._pump, daemon=True).start()
-        threading.Thread(target=self._report, daemon=True).start()
-        threading.Thread(target=self._watch, daemon=True).start()
+        started: list[str] = []
+        try:
+            # Watch first: it is the reaper, so a later start failure still
+            # leaves a thread that can reap the killed group.
+            for name, target in (
+                ("watch", self._watch),
+                ("report", self._report),
+                ("pump", self._pump),
+            ):
+                threading.Thread(target=target, daemon=True).start()
+                started.append(name)
+        except BaseException:
+            self._abort_threads(started)
+            raise
         self._schedule_background_completion_notice()
 
     @property
@@ -709,11 +724,24 @@ class BashHandle:
                     except OSError:
                         pass
             return
+        # Check-and-signal under the reap lock: once _watch reaps, this pid may
+        # already name a recycled process group.
+        with self._kill_lock:
+            if self._reaped:
+                return
+            self._signal_locked(sig, grace)
+
+    def _signal_locked(self, sig: int, grace: float) -> None:
+        """Signal the group and arm the grace timer; the caller holds _kill_lock."""
         _signal_group(self._pid, sig)
-        if sig == signal.SIGTERM:
-            timer = threading.Timer(grace, self._force_kill)
-            timer.daemon = True
-            timer.start()
+        if sig != signal.SIGTERM:
+            return
+        if self._grace_timer is not None:
+            self._grace_timer.cancel()
+        timer = threading.Timer(grace, self._force_kill)
+        timer.daemon = True
+        self._grace_timer = timer
+        timer.start()
 
     def _arm_timeout(self, timeout: float) -> None:
         # Under the reap lock: either the reap already happened (no timer), or
@@ -738,7 +766,10 @@ class BashHandle:
         self._stop()
 
     def _force_kill(self) -> None:
-        if not self._reaped:
+        # Same reap lock as _stop: a recycled pgid must never be signalled.
+        with self._kill_lock:
+            if self._reaped:
+                return
             _signal_group(self._pid, signal.SIGKILL)
 
     def _pump(self) -> None:
@@ -753,28 +784,35 @@ class BashHandle:
             stdout.close()
             self._eof.set()
             return
-        fd = stdout.fileno()
         try:
-            with selectors.DefaultSelector() as sel:
-                sel.register(fd, selectors.EVENT_READ)
-                while True:
-                    sel.select()
-                    self._pump_transfer = True
-                    try:
-                        chunk = os.read(fd, _READ_CHUNK)
-                        if not chunk:
-                            break
-                        self._consume_output(chunk)
-                    finally:
-                        self._pump_transfer = False
-        except (OSError, ValueError):
-            pass
-        self._abandon_completion()
-        try:
-            stdout.close()
-        except OSError:
-            pass
-        self._eof.set()
+            try:
+                fd = stdout.fileno()
+                with selectors.DefaultSelector() as sel:
+                    sel.register(fd, selectors.EVENT_READ)
+                    while True:
+                        sel.select()
+                        self._pump_transfer = True
+                        try:
+                            chunk = os.read(fd, _READ_CHUNK)
+                            if not chunk:
+                                break
+                            self._consume_output(chunk)
+                        finally:
+                            self._pump_transfer = False
+            except (OSError, ValueError):
+                # Not a clean EOF: the captured text is a prefix, so say it.
+                self._abandon_completion()
+                self._buffer.write(_TRUNCATED_MARKER)
+        finally:
+            # Whatever killed the pump (even an unexpected exception), the
+            # reporter must never wait for a completion that cannot arrive.
+            self._pump_transfer = False
+            self._abandon_completion()
+            try:
+                stdout.close()
+            except OSError:
+                pass
+            self._eof.set()
 
     def _consume_output(self, chunk: bytes) -> None:
         marker = self._completion_marker
@@ -861,15 +899,19 @@ class BashHandle:
         if delivered is None and not self._done.is_set():
             self._abandon_completion()
             self._drain_grace()
-            self._finalize(exit_code)
+            # A pump that parsed the sentinel already moved the pre-marker text
+            # into _completion_output; keep it instead of finalizing from the
+            # post-marker buffer alone.
+            self._finalize(exit_code, self._completion_output)
         with self._kill_lock:
             delivered = self._reap_group()
             self._reaped = True
             if not _IS_POSIX:
                 # Reaped: pid fallbacks are gone, so the handle may finally close.
                 cast("_winjob.JobProcess", self._proc).close()
-            if self._timeout_timer is not None:
-                self._timeout_timer.cancel()
+            for timer in (self._timeout_timer, self._grace_timer):
+                if timer is not None:
+                    timer.cancel()
         with self._callback_lock:
             callback, self._reap_callback = self._reap_callback, None
         if callback is not None:
@@ -1249,8 +1291,14 @@ class BashHandle:
         # concurrent raw-pid fallback stays pinned to the right process.
         try:
             self._proc.wait(timeout=5)
+            reaped = True
         except (OSError, subprocess.SubprocessError):
-            pass
+            reaped = False
+        if not reaped:
+            # A timed-out wait means the process may still run: never claim it
+            # was reaped. The handle stays tracked (and journaled) so shutdown
+            # and the host reaper can retry instead of losing it.
+            return
         with self._kill_lock:
             self._reaped = True
             if not _IS_POSIX:
@@ -1261,6 +1309,40 @@ class BashHandle:
             _activity_handles.pop(self._activity_id, None)
         if delivered:
             _record_journal(self._pid, active=False)
+
+    def _abort_threads(self, started: list[str]) -> None:
+        """A Thread.start() failed after the spawn: stop the command and unwind.
+
+        The caller gets no handle, so nothing may be left running or unreaped:
+        kill the group, release what the not-started threads owned, and let the
+        started watcher (or _abort_spawn when none started) do the reap.
+        """
+        if not started:
+            self._abort_spawn()
+            return
+        self._killed = True
+        self.kill(signal.SIGKILL if _IS_POSIX else signal.SIGTERM)
+        if "report" not in started:
+            # _watch waits on this event without a timeout.
+            self._status_known.set()
+            for attr in ("_status_read", "_wake_read"):
+                fd = getattr(self, attr)
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    setattr(self, attr, -1)
+        if "pump" not in started:
+            # Nothing will drain or close the pipe: the reporter's completion
+            # and drain waits must see a finished stream.
+            self._abandon_completion()
+            self._eof.set()
+            try:
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
+            except OSError:
+                pass
 
     def __await__(self) -> Generator[Any, None, BashResult]:
         # A handle awaited before any other API use is a one-shot command tied
