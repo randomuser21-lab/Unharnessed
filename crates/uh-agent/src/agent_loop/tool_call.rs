@@ -446,6 +446,7 @@ pub(crate) fn create_tool_result_message(
         },
         is_error: finalized.is_error,
         timestamp: crate::now_ms(),
+        rest: uh_types::JsonMap::new(),
     }
 }
 

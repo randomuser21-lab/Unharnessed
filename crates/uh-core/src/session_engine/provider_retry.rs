@@ -92,15 +92,36 @@ pub fn is_faux_provider_queue_exhausted(message: &AssistantMessage) -> bool {
 /// The session-level compact-and-retry recovery owns it instead.
 #[must_use]
 pub fn is_context_overflow_failure(message: &AssistantMessage, context_window: u64) -> bool {
-    // The shared overflow classifier works over the wire message shape;
-    // a round-trip failure means no usage/error fields to inspect.
-    let Some(wire) = serde_json::to_value(message)
-        .ok()
-        .and_then(|value| serde_json::from_value::<uh_types::ai::AssistantMessage>(value).ok())
-    else {
-        return false;
-    };
-    uh_ai::is_context_overflow(&wire, (context_window > 0).then_some(context_window))
+    uh_ai::is_context_overflow(
+        &overflow_wire_message(message),
+        (context_window > 0).then_some(context_window),
+    )
+}
+
+/// The wire shape the shared overflow classifier reads, built field by field.
+///
+/// The classifier only inspects `stop_reason`, `error_message` and `usage`, but
+/// a full serde round-trip also has to carry every other field — and a failure
+/// message's diagnostic `error` is an arbitrary JSON value on the loop side and
+/// a typed object on the wire, so the round trip failed on exactly the failure
+/// messages this classifier exists for. A failed round-trip read as "not an
+/// overflow", which disabled the compact-and-retry recovery on a real one.
+fn overflow_wire_message(message: &AssistantMessage) -> uh_types::ai::AssistantMessage {
+    uh_types::ai::AssistantMessage {
+        content: Vec::new(),
+        api: message.api.clone(),
+        provider: message.provider.clone(),
+        model: message.model.clone(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: (&message.usage).into(),
+        stop_reason: message.stop_reason.into(),
+        stop_reason_raw: None,
+        error_message: message.error_message.clone(),
+        timestamp: 0,
+        rest: uh_types::JsonMap::new(),
+    }
 }
 
 /// The model router's tool-use rejection marker (observed on

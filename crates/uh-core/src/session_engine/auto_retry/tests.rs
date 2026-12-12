@@ -16,6 +16,7 @@ fn error_message(
         content: vec![AssistantContent::Text(TextContent {
             text: String::new(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })],
         api: String::new(),
         provider: "test".to_string(),
@@ -33,6 +34,7 @@ fn error_message(
         stop_reason_raw: None,
         error_message: Some("provider down".to_string()),
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 
@@ -41,6 +43,7 @@ fn ok_message() -> AssistantMessage {
         content: vec![AssistantContent::Text(TextContent {
             text: "done".to_string(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })],
         api: String::new(),
         provider: "test".to_string(),
@@ -53,6 +56,7 @@ fn ok_message() -> AssistantMessage {
         stop_reason_raw: None,
         error_message: None,
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 

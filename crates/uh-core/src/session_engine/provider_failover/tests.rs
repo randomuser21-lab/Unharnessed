@@ -32,6 +32,7 @@ fn error_message(kind: Option<&str>, status: Option<u16>, error: &str) -> Assist
         content: vec![AssistantContent::Text(TextContent {
             text: String::new(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })],
         api: String::new(),
         provider: "primary".to_string(),
@@ -49,6 +50,7 @@ fn error_message(kind: Option<&str>, status: Option<u16>, error: &str) -> Assist
         stop_reason_raw: None,
         error_message: Some(error.to_string()),
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 
@@ -57,6 +59,7 @@ fn ok_message(text: &str) -> AssistantMessage {
         content: vec![AssistantContent::Text(TextContent {
             text: text.to_string(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })],
         api: String::new(),
         provider: "primary".to_string(),
@@ -69,6 +72,7 @@ fn ok_message(text: &str) -> AssistantMessage {
         stop_reason_raw: None,
         error_message: None,
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 
@@ -470,6 +474,7 @@ async fn partial_output_failure_never_switches_or_retries() {
     partial.content = vec![AssistantContent::Text(TextContent {
         text: "half a sentence".to_string(),
         text_signature: None,
+        rest: uh_types::JsonMap::new(),
     })];
     let harness = drive(&fast_failover(), &candidates, vec![partial]).await;
     assert_eq!(harness.attempts, 1);

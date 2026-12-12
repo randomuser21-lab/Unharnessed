@@ -437,9 +437,11 @@ pub fn autonomous_continuation_loop_row(
                 uh_agent::types::TextContent {
                     text: text.to_string(),
                     text_signature: None,
+                    rest: uh_types::JsonMap::new(),
                 },
             )]),
             timestamp: timestamp as i64,
+            rest: uh_types::JsonMap::new(),
         },
     ))
 }

@@ -115,6 +115,7 @@ pub fn process_file_arguments(
                 processed.images.push(ImageContent {
                     data: image.data,
                     mime_type: image.mime_type,
+                    rest: uh_types::JsonMap::new(),
                 });
                 let _ = writeln!(processed.text, "<file name=\"{resolved}\"></file>");
             }

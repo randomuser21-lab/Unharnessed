@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use uh_types::JsonMap;
+
 use crate::abort::AbortSignal;
 use crate::BoxFut;
 
@@ -72,6 +74,10 @@ pub struct TextContent {
         skip_serializing_if = "Option::is_none"
     )]
     pub text_signature: Option<String>,
+    /// Catch-all for wire fields this type does not model, kept so a block
+    /// survives a wire round-trip unchanged (TS spreads the raw block).
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 /// Thinking/reasoning content block.
@@ -88,6 +94,9 @@ pub struct ThinkingContent {
     /// in `thinking_signature` so it can be passed back to the API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted: Option<bool>,
+    /// Catch-all for wire fields this type does not model.
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 /// Base64-encoded image content block.
@@ -98,6 +107,9 @@ pub struct ImageContent {
     /// e.g. "image/jpeg", "image/png".
     #[serde(rename = "mimeType")]
     pub mime_type: String,
+    /// Catch-all for wire fields this type does not model.
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 /// A content block emitted by an assistant message.
@@ -123,6 +135,9 @@ pub struct ToolCall {
         skip_serializing_if = "Option::is_none"
     )]
     pub thought_signature: Option<String>,
+    /// Catch-all for wire fields this type does not model.
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 /// Token and cost usage for one assistant message.
@@ -209,6 +224,9 @@ pub struct UserMessage {
     pub content: UserContent,
     #[serde(default)]
     pub timestamp: i64,
+    /// Catch-all for wire fields this message does not model.
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -254,7 +272,10 @@ fn serialize_tagged_block<T: Serialize, S: serde::Serializer>(
         ));
     };
     let mut map = serde_json::Map::with_capacity(entries.len() + 1);
-    map.insert("type".to_string(), serde_json::Value::String(tag.to_string()));
+    map.insert(
+        "type".to_string(),
+        serde_json::Value::String(tag.to_string()),
+    );
     map.extend(entries);
     serde_json::Value::Object(map).serialize(serializer)
 }
@@ -343,6 +364,11 @@ pub struct AssistantMessage {
     pub error_message: Option<String>,
     #[serde(default)]
     pub timestamp: i64,
+    /// Catch-all for wire fields this message does not model, kept so a
+    /// message survives a wire round-trip unchanged (TS spreads the raw
+    /// message into its own shape).
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 impl AssistantMessage {
@@ -371,6 +397,9 @@ pub struct ToolResultMessage {
     pub is_error: bool,
     #[serde(default)]
     pub timestamp: i64,
+    /// Catch-all for wire fields this message does not model.
+    #[serde(flatten)]
+    pub rest: JsonMap,
 }
 
 /// Content blocks allowed in a tool result (text or image), plus preserved
@@ -417,6 +446,7 @@ impl ToolResultContent {
         ToolResultContent::Text(TextContent {
             text: s.into(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })
     }
 }
@@ -473,11 +503,9 @@ impl<'de> Deserialize<'de> for AgentMessage {
         // unknown roles become `Custom`.
         let value = serde_json::Value::deserialize(deserializer)?;
         match value.get("role").and_then(serde_json::Value::as_str) {
-            Some("user" | "assistant" | "toolResult") => {
-                serde_json::from_value::<Message>(value)
-                    .map(Self::Standard)
-                    .map_err(serde::de::Error::custom)
-            }
+            Some("user" | "assistant" | "toolResult") => serde_json::from_value::<Message>(value)
+                .map(Self::Standard)
+                .map_err(serde::de::Error::custom),
             _ => serde_json::from_value::<CustomAgentMessage>(value)
                 .map(Self::Custom)
                 .map_err(serde::de::Error::custom),
@@ -500,6 +528,7 @@ impl AgentMessage {
         AgentMessage::Standard(Message::User(UserMessage {
             content: UserContent::Text(content.into()),
             timestamp: crate::now_ms(),
+            rest: uh_types::JsonMap::new(),
         }))
     }
 

@@ -102,7 +102,11 @@ fn convert_content_blocks(
                 ))
             }
             crate::tools::tool_definition::ToolContentBlock::Image { data, mime_type } => {
-                ToolResultContent::Image(uh_agent::types::ImageContent { data, mime_type })
+                ToolResultContent::Image(uh_agent::types::ImageContent {
+                    data,
+                    mime_type,
+                    rest: uh_types::JsonMap::new(),
+                })
             }
         })
         .collect()
