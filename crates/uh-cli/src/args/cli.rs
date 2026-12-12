@@ -17,11 +17,11 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
     about = "AI coding assistant with a Python REPL tool",
     disable_help_flag = true,
     disable_version_flag = true,
-    // `help` is a word users type in a message (`help me fix the tests`); the
-    // router decides when it asks about a command, and clap must not claim it.
+    // No `help` subcommand: the flag is the only way to ask for a page, so
+    // `unharnessed help` stays a prompt like any other word.
     disable_help_subcommand = true,
     args_override_self = true,
-    after_help = "Run \"unharnessed help <command>\" for command details."
+    after_help = "Run \"unharnessed <command> --help\" for command details."
 )]
 pub(super) struct Cli {
     // ---- Run options ----
@@ -137,8 +137,8 @@ pub(super) struct Cli {
 }
 
 /// The commands clap owns. Everything that is not one of these is a message:
-/// the top-level `help` verb stays intercepted before clap so that
-/// `unharnessed help me fix this` keeps talking to the agent.
+/// `unharnessed help me fix this` talks to the agent, and `help` alone does
+/// too (there is no `help` verb; `--help` is the flag).
 #[derive(Debug, Clone, Subcommand)]
 pub(super) enum CliCommand {
     /// Manage user MCP servers

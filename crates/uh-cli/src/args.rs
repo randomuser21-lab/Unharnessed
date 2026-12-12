@@ -6,8 +6,7 @@
 //! enumerations, the EOF marker on `--background-wait-ms`).
 //!
 //! Derived helper, not a second flag list: [`agent_args`] rebuilds the child
-//! agent's command line from these parsed values, and [`help_words`] lets clap
-//! read the words after `help` through the same flag definitions.
+//! agent's command line from these parsed values.
 
 use uh_types::ai::ModelThinkingLevel;
 
@@ -387,46 +386,6 @@ pub(crate) fn command_tree() -> clap::Command {
     Cli::command()
 }
 
-/// The words a `help` request names (`help mcp list` -> `["mcp", "list"]`),
-/// with the global flags clap already knows skipped: the same flag surface,
-/// consumed by clap instead of by a second hand-written scanner.
-///
-/// `None` when the words cannot be read at all (a malformed flag), in which
-/// case the normal parse reports the error.
-#[must_use]
-pub fn help_words(args: &[String]) -> Option<Vec<String>> {
-    use clap::CommandFactory;
-    let tree = Cli::command();
-    let mut cmd = clap::Command::new("unharnessed");
-    for arg in tree.get_arguments() {
-        // Flags only: the run's own positional is what we are reading.
-        if arg.get_long().is_none() && arg.get_short().is_none() {
-            continue;
-        }
-        cmd = cmd.arg(arg.clone());
-    }
-    cmd = cmd
-        .disable_help_flag(true)
-        .disable_version_flag(true)
-        .args_override_self(true)
-        .arg(
-            clap::Arg::new("words")
-                .value_name("COMMAND")
-                .num_args(0..)
-                .trailing_var_arg(true)
-                .allow_hyphen_values(true),
-        );
-    let tokens: Vec<&str> = std::iter::once("unharnessed")
-        .chain(args.iter().map(String::as_str))
-        .collect();
-    let matches = cmd.try_get_matches_from(tokens).ok()?;
-    Some(
-        matches
-            .get_many::<String>("words")
-            .map_or_else(Vec::new, |words| words.cloned().collect()),
-    )
-}
-
 /// The top-level help, rendered by clap.
 #[must_use]
 pub fn render_top_level_help() -> String {
@@ -472,11 +431,6 @@ pub(crate) fn command_path(words: &[String]) -> Vec<String> {
     path
 }
 
-/// Whether `name` is a command clap declares, plus the `help` verb (which a
-/// message may also start with, so only the help router treats it as one).
-fn is_declared_command(name: &str) -> bool {
-    name == "help" || command_names().iter().any(|known| known == name)
-}
 
 /// The help page the argv asks for, read once: `help <command...>`, or a
 /// `--help`/`-h` before the `--` separator, which asks about the command path
@@ -487,14 +441,6 @@ fn is_declared_command(name: &str) -> bool {
 /// value still spells `--flag=-h`.
 #[must_use]
 pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
-    if args.first().map(String::as_str) == Some("help") {
-        let words = help_words(&args[1..])?;
-        // `help <word clap does not own>` asks about nothing.
-        if words.is_empty() || is_declared_command(&words[0]) {
-            return Some(words);
-        }
-        return None;
-    }
     let separator = args.iter().position(|arg| arg == "--");
     let flag = args.iter().enumerate().position(|(index, arg)| {
         (arg == "--help" || arg == "-h") && separator.is_none_or(|sep| index < sep)
@@ -502,14 +448,6 @@ pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
     Some(command_path(&args[..flag]))
 }
 
-/// Every top-level command name clap declares.
-#[must_use]
-pub fn command_names() -> Vec<String> {
-    command_tree()
-        .get_subcommands()
-        .map(|sub| sub.get_name().to_string())
-        .collect()
-}
 
 /// The subcommand names clap declares under `path` (empty for a path that is
 /// not a command, so a typo suggests nothing).

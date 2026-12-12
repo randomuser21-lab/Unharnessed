@@ -6,8 +6,10 @@ The `unharnessed` binary and composition root.
 
 - Argument parsing, mode selection and exit codes. Modes: `-p` (print, `text`
   or `json` via `--mode`), `--mode acp`, and the terminal UI when launched
-  in a terminal without either. Commands: `help`, `mcp add|list|get|remove`,
-  `model list`, `completions`, `man`. The daemon modes and their commands
+  in a terminal without either. Commands: `mcp add|list|get|remove`,
+  `model list`, `completions`, `man`. Help is a flag, never a verb:
+  `unharnessed --help` for the surface, `unharnessed <command> --help` for one
+  command, and `unharnessed help` is a prompt like any other word. The daemon modes and their commands
   (`agents`, `attach`, `status`, `doctor`, `shutdown`, `update`, `schedule`,
   ...) were removed, and their names are **not** reserved: `unharnessed
   status` is a prompt and starts a session, exactly like any other word.
