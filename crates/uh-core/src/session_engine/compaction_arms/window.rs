@@ -142,6 +142,18 @@ pub enum AcpNotification {
     },
 }
 
+impl AcpNotification {
+    /// The block id the event names, when it names one: what a dropped-event
+    /// log line has to say to be actionable.
+    #[must_use]
+    pub fn block_id(&self) -> &str {
+        match self {
+            Self::Fold { block_id, .. } => block_id,
+            Self::Nudge { .. } | Self::CompactionRequest { .. } => "",
+        }
+    }
+}
+
 /// The one-shot queue of [`AcpNotification`]s a transport drains.
 #[derive(Debug, Default)]
 pub struct NotificationSink {
@@ -152,12 +164,25 @@ impl NotificationSink {
     /// Queue one event. A full backlog drops its oldest entry: an undrained
     /// sink is a transport that does not publish them, and the newest events
     /// are the ones that describe the session it would show.
+    ///
+    /// The drop is LOGGED (errors C8): it is loss by construction, and until
+    /// now it was also loss by silence — nothing else in the build reads this
+    /// queue, so the only observable of a dropped event was the event that
+    /// never arrived.
     pub fn push(&self, notification: AcpNotification) {
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if queue.len() >= NOTIFICATION_BACKLOG {
+            if let Some(dropped) = queue.first() {
+                tracing::warn!(
+                    event = "context_notification_dropped",
+                    block_id = dropped.block_id(),
+                    backlog = NOTIFICATION_BACKLOG,
+                    "the notification backlog is full: the oldest folding event was dropped "
+                );
+            }
             queue.remove(0);
         }
         queue.push(notification);
