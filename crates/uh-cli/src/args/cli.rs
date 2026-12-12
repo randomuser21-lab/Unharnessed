@@ -17,6 +17,9 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
     about = "AI coding assistant with a Python REPL tool",
     disable_help_flag = true,
     disable_version_flag = true,
+    // `help` is a word users type in a message (`help me fix the tests`); the
+    // router decides when it asks about a command, and clap must not claim it.
+    disable_help_subcommand = true,
     args_override_self = true
 )]
 pub(super) struct Cli {

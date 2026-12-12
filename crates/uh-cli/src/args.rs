@@ -92,10 +92,6 @@ pub struct Args {
     pub file_args: Vec<String>,
     /// Where the messages and `@file` arguments stand among the arguments
     /// parsed, and the `--` before them.
-    pub positional: Vec<usize>,
-    /// Where the arguments that choose the conversation stand.
-    pub selecting: Vec<usize>,
-    pub unsaved: Vec<usize>,
     pub diagnostics: Vec<Diagnostic>,
     /// The `mcp` subcommand, when clap parsed one.
     pub mcp: Option<crate::mcp_command::McpInvocation>,
@@ -199,21 +195,28 @@ fn context_string(error: &clap::Error, kind: clap::error::ContextKind) -> Option
 pub fn parse_args(args: &[String]) -> Args {
     // clap treats the first iterator element as the binary name, so prepend a
     // dummy one (the real argv carries none: `main` already skipped argv[0]).
+    // A bare `--resume`/`-r` never takes an `@file` or another option as its
+    // selector: hand clap the bare form so those tokens stay positionals.
+    let mut given: Vec<String> = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let usable = args
+            .get(index + 1)
+            .is_some_and(|next| !next.is_empty() && !next.starts_with('-') && !next.starts_with('@'));
+        if (arg == "--resume" || arg == "-r") && !usable {
+            given.push(format!("{arg}="));
+        } else {
+            given.push(arg.clone());
+        }
+        index += 1;
+    }
     let normalized: Vec<String> = std::iter::once("unharnessed".to_string())
-        .chain(args.iter().cloned())
+        .chain(given)
         .collect();
 
     let mut result = Args::default();
-    let indices = crate::global_flags::scan_arg_indices(args);
-    result.positional = indices.positional;
-    result.selecting = indices.selecting;
-    result.unsaved = indices.unsaved;
-    result.resume_bare = indices.resume_bare;
-    result.resume = indices.resume;
-    result.messages = indices.messages;
-    result.file_args = indices.file_args;
-    let bare_dash = indices.bare_dash;
-
+    (result.resume, result.resume_bare) = resume_from_argv(args);
     let command = <Cli as clap::CommandFactory>::command();
     let matches = match command.try_get_matches_from(normalized.iter()) {
         Ok(matches) => matches,
@@ -223,13 +226,28 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     };
 
-    // A matched subcommand is not a message: its words are clap's, and the
-    // argv index sets only exist for the agent rewrite of a message run.
+    // clap reports where each positional landed in the argv it parsed; the
+    // `--` separator it consumed is the only thing it does not report, so it
+    // is read once from the raw args.
+    let separator = args.iter().position(|arg| arg == "--");
+    if let (Some(positions), Some(values)) = (
+        matches.indices_of("positional"),
+        matches.get_many::<String>("positional"),
+    ) {
+        for (raw, value) in positions.zip(values) {
+            let after_separator = separator.is_some_and(|sep| raw > sep);
+            if !after_separator && value.starts_with('@') && value.len() > 1 {
+                result.file_args.push(value[1..].to_string());
+            } else {
+                result.messages.push(value.clone());
+            }
+        }
+    }
+    let bare_dash = result.messages.iter().any(|message| message == "-");
+
+    // A matched subcommand is not a message: its words belong to clap.
     if matches.subcommand().is_some() {
         result.messages.clear();
-        result.positional.clear();
-        result.selecting.clear();
-        result.unsaved.clear();
         result.file_args.clear();
     }
     match matches.subcommand() {
@@ -330,25 +348,55 @@ pub enum AgentOn {
     Saved,
 }
 
+fn push_value(out: &mut Vec<String>, flag: &str, given: Option<&String>) {
+    if let Some(given) = given {
+        out.push(flag.to_string());
+        out.push(given.clone());
+    }
+}
+
 /// The arguments of the agent process a client starts for this launch.
 #[must_use]
 pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
+    let _ = args;
+    // An agent is started from the launch's *configuration*, never from its
+    // argv: filtering argv positions meant keeping a second, hand-written
+    // parser in step with clap, and it printed whatever spelling the user
+    // happened to type. Only the conversation choice is conditional.
     let on = match on {
         AgentOn::Launch if parsed.resume_bare => AgentOn::New,
         on => on,
     };
-    let dropped = |index: &usize| {
-        parsed.positional.contains(index)
-            || (on != AgentOn::Launch && parsed.selecting.contains(index))
-            || (on == AgentOn::Saved && parsed.unsaved.contains(index))
-    };
-    let mut out: Vec<String> = args
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !dropped(index))
-        .map(|(_, arg)| arg.clone())
-        .collect();
-    out.extend(["--mode".to_string(), "acp".to_string()]);
+    let mut out: Vec<String> = Vec::new();
+    push_value(&mut out, "--model", parsed.model.as_ref());
+    push_value(&mut out, "--provider", parsed.provider.as_ref());
+    if let Some(thinking) = parsed.thinking {
+        out.push("--thinking".to_string());
+        out.push(thinking.wire_name().to_string());
+    }
+    push_value(&mut out, "--cwd", parsed.cwd.as_ref());
+    push_value(&mut out, "--session-dir", parsed.session_dir.as_ref());
+    push_value(&mut out, "--system-prompt", parsed.system_prompt.as_ref());
+    for appended in &parsed.append_system_prompt {
+        out.push("--append-system-prompt".to_string());
+        out.push(appended.clone());
+    }
+    if let Some(wait) = parsed.background_wait_ms {
+        out.push("--background-wait-ms".to_string());
+        out.push(wait.to_string());
+    }
+    if on == AgentOn::Launch {
+        if parsed.continue_ {
+            out.push("--continue".to_string());
+        }
+        push_value(&mut out, "--resume", parsed.resume.as_ref());
+        push_value(&mut out, "--fork", parsed.fork.as_ref());
+    }
+    if parsed.no_session && on != AgentOn::Saved {
+        out.push("--no-session".to_string());
+    }
+    out.push("--mode".to_string());
+    out.push("acp".to_string());
     out
 }
 
@@ -389,4 +437,44 @@ pub fn declared_flags() -> Vec<FlagMeta> {
             }
         })
         .collect()
+}
+
+/// Read the `--resume`/`-r` selector the way the agent rewrite needs it: the
+/// selector when one is well-formed, `bare` when the option was given without a
+/// usable one.
+fn resume_from_argv(args: &[String]) -> (Option<String>, bool) {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        let taken = if let Some(value) = arg
+            .strip_prefix("--resume=")
+            .or_else(|| arg.strip_prefix("-r="))
+        {
+            Some((value.to_string(), index + 1))
+        } else if arg == "--resume" || arg == "-r" {
+            match args.get(index + 1) {
+                Some(next) if next.is_empty() => Some((String::new(), index + 2)),
+                Some(next) if !next.starts_with('-') && !next.starts_with('@') => {
+                    Some((next.clone(), index + 2))
+                }
+                _ => Some((String::new(), index + 1)),
+            }
+        } else if arg.len() > 2 && arg.starts_with("-r") && !arg.starts_with("--") {
+            Some((arg[2..].to_string(), index + 1))
+        } else {
+            None
+        };
+        if let Some((value, _next)) = taken {
+            return if value.is_empty() {
+                (None, true)
+            } else {
+                (Some(value), false)
+            };
+        }
+        index += 1;
+    }
+    (None, false)
 }

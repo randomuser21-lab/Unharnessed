@@ -105,7 +105,10 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
 
     // A message after `--` that looks like an option stays a message.
     let (out, read) = for_agent(&["-c", "--", "--no-session", "@not-a-file"]);
-    assert_eq!(out, ["-c", "--mode", "acp"]);
+    // The agent's argv is rebuilt from the parsed launch, so it carries the
+    // canonical long spelling whatever the launch typed; the choice it names
+    // (`--continue`) is the same one.
+    assert_eq!(out, ["--continue", "--mode", "acp"]);
     assert!(read.continue_ && !read.no_session && read.file_args.is_empty());
     assert_eq!(read.mode, Some(Mode::Acp));
 
