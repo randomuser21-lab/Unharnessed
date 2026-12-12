@@ -231,9 +231,48 @@ const KEPT_BYTES: usize = 1 << 20;
 /// back.
 const KEPT_COST: usize = 16 << 20;
 
-/// What a kept page is looked up by: its text, its width, and the ink it is
-/// drawn in. The ink holds floats, so it is keyed by their bits.
-type Key = (String, usize, InkKey);
+/// What a kept page is looked up by: a fingerprint of its text, the text's
+/// length, its width, and the ink it is drawn in. The text is not in the key:
+/// a lookup would copy and hash the whole answer at every frame (36-43 µs for
+/// 64 kB), so the fingerprint is a sample of it and the page kept holds the
+/// text, which a hit is confirmed against before its rows are handed over. The
+/// ink holds floats, so it is keyed by their bits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    /// [`finger`] of the text.
+    finger: u64,
+    len: usize,
+    width: usize,
+    ink: InkKey,
+}
+
+/// A fingerprint of `text` that a lookup can afford: FNV-1a over its length,
+/// its first and its last bytes, and sixteen bytes at each of eight places
+/// spread through it — some two hundred bytes, not the 64 kB of an answer.
+/// Two texts it cannot tell apart are told apart by the page kept, which holds
+/// its own text: the rows handed over are always the rows of the text asked
+/// for, and a text that merely shares a fingerprint is laid out again.
+fn finger(text: &str) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let bytes = text.as_bytes();
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |chunk: &[u8]| {
+        for byte in chunk {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    mix(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    mix(&bytes[..bytes.len().min(32)]);
+    mix(&bytes[bytes.len().saturating_sub(32)..]);
+    // What is left once both ends are counted, sampled evenly.
+    let inner = bytes.len().saturating_sub(64);
+    for at in 1..=8 {
+        let from = inner * at / 9;
+        mix(&bytes[from..(from + 16).min(bytes.len())]);
+    }
+    hash
+}
 
 /// A page is the same text at the same width in the same ink; `Ink` carries
 /// floats, which are not `Hash`, so it is hashed by their bits while still
@@ -272,6 +311,10 @@ impl Hash for InkKey {
 }
 
 struct KeptPage {
+    /// The text it was laid out from, copied once when it was laid out: a hit
+    /// is confirmed against it, so that a fingerprint two texts share costs a
+    /// layout and never a wrong page.
+    text: Rc<str>,
     /// The rows, shared with whoever was handed them: a page drawn again is
     /// not copied again.
     lines: Rc<Vec<Line>>,
@@ -337,10 +380,15 @@ impl Pages {
 
     /// The rows kept for `key`, shared rather than copied, and the page marked
     /// as drawn now; `None` when none is kept.
-    fn drawn(&mut self, key: &Key) -> Option<Rc<Vec<Line>>> {
+    fn drawn(&mut self, key: &Key, text: &str) -> Option<Rc<Vec<Line>>> {
         self.tick += 1;
         let tick = self.tick;
         let page = self.kept.get_mut(key)?;
+        // The fingerprint is not the text: a page kept under it for another
+        // text is no page of this one.
+        if page.text.as_ref() != text {
+            return None;
+        }
         page.used = tick;
         Some(Rc::clone(&page.lines))
     }
@@ -350,30 +398,32 @@ impl Pages {
     fn keep(&mut self, key: &Key, page: KeptPage) {
         while !self.kept.is_empty()
             && (self.kept.len() >= KEPT_PAGES
-                || self.bytes + key.0.len() > KEPT_BYTES
+                || self.bytes + key.len > KEPT_BYTES
                 || self.cost + page.cost > KEPT_COST)
         {
             let Some(old) = self
                 .kept
                 .iter()
                 .min_by_key(|(_, page)| page.used)
-                .map(|(key, _)| key.clone())
+                .map(|(key, _)| *key)
             else {
                 break;
             };
             if let Some(page) = self.kept.remove(&old) {
-                self.bytes -= old.0.len();
+                self.bytes -= old.len;
                 self.cost -= page.cost;
             }
         }
         let cost = page.cost;
-        if let Some(old) = self.kept.insert(key.clone(), page) {
-            // The same text kept again: its page counts once, at what it
-            // costs now.
+        if let Some(old) = self.kept.insert(*key, page) {
+            // The same text kept again — or another text whose fingerprint it
+            // shares, which is then this one's: its page counts once, at what
+            // it costs now. The one pushed out is laid out again when it is
+            // asked for, which is a frame.
             self.cost = self.cost - old.cost + cost;
             return;
         }
-        self.bytes += key.0.len();
+        self.bytes += key.len;
         self.cost += cost;
     }
 
@@ -415,7 +465,7 @@ impl Pages {
                     .sum::<usize>()
             })
             .sum();
-        let text: usize = self.kept.keys().map(|key| key.0.len()).sum();
+        let text: usize = self.kept.values().map(|page| page.text.len()).sum();
         (self.kept.len(), text, rows, glyphs)
     }
 
@@ -428,7 +478,7 @@ impl Pages {
     /// Whether every page kept is shorter than `len` bytes of text.
     #[cfg(test)]
     pub(super) fn all_shorter_than(&self, len: usize) -> bool {
-        self.kept.keys().all(|(text, ..)| text.len() < len)
+        self.kept.values().all(|page| page.text.len() < len)
     }
 }
 
@@ -450,8 +500,16 @@ pub(crate) fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Rc
 
 fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Rc<Vec<Line>> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
-    let key = (text.to_string(), width, InkKey(base));
-    if let Some(page) = pages.as_deref_mut().and_then(|pages| pages.drawn(&key)) {
+    let key = Key {
+        finger: finger(text),
+        len: text.len(),
+        width,
+        ink: InkKey(base),
+    };
+    if let Some(page) = pages
+        .as_deref_mut()
+        .and_then(|pages| pages.drawn(&key, text))
+    {
         return page;
     }
     let mut lines = laid_out(text, width, base);
@@ -472,6 +530,7 @@ fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages
     pages.keep(
         &key,
         KeptPage {
+            text: Rc::from(text),
             lines: Rc::clone(&lines),
             cost,
             plain,
@@ -1187,6 +1246,42 @@ mod tests {
         ] {
             assert_eq!(healed(streamed), shown, "{streamed:?}");
         }
+    }
+
+    // Listed before the code, how the fingerprint of a text can be the wrong
+    // key: a lookup must not copy the whole text (measured, not seen here), and
+    // two texts that differ only where the fingerprint does not look are told
+    // apart by the page kept, which holds its own text — the second is laid out,
+    // never drawn from the first's rows, and the first comes back laid out too.
+    #[test]
+    fn a_fingerprint_two_texts_share_is_no_page_of_either() {
+        let mut pages = super::Pages::default();
+        let one = "alpha bravo charlie delta echo ".repeat(20);
+        let mut bytes = one.clone().into_bytes();
+        // A byte neither end of the text nor one of the eight places the
+        // fingerprint samples covers.
+        bytes[150] = b'Z';
+        let other = String::from_utf8(bytes).expect("the byte is ASCII");
+        assert_eq!(one.len(), other.len());
+        assert_eq!(
+            super::finger(&one),
+            super::finger(&other),
+            "the two texts are told apart by the fingerprint, so nothing here is tested"
+        );
+        let first = super::kept(&mut pages, &one, 40, Ink::text());
+        let second = super::kept(&mut pages, &other, 40, Ink::text());
+        assert_eq!(
+            format!("{:?}", super::render(&other, 40, Ink::text())),
+            format!("{second:?}"),
+            "the page of one text was drawn for another"
+        );
+        assert!(!Rc::ptr_eq(&first, &second));
+        let again = super::kept(&mut pages, &one, 40, Ink::text());
+        assert_eq!(
+            format!("{:?}", super::render(&one, 40, Ink::text())),
+            format!("{again:?}"),
+            "the page of a text pushed out is laid out again"
+        );
     }
 
     // Listed before the code, how a kept page can be the wrong one: the same
