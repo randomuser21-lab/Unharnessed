@@ -1644,15 +1644,25 @@ mod facp_tests {
         let on_disk = std::fs::metadata(&target).unwrap().len();
         assert_eq!(claimed, on_disk, "{out}");
         // The rows are in branch order: b1's coverage first, then the ref, and
-        // each row is introduced by its own header line.
+        // each row is introduced by its own header line. ONE heading per row:
+        // this fixture asks for a ref that b1 already covers, so the row must
+        // appear once — the archive used to write it twice, and an archive that
+        // repeats a row is both larger than the byte count implies and harder to
+        // read. The count of 3 IS the contract (corrected 2026-xx: the previous
+        // expectation of 4 pinned the duplication).
         let written = std::fs::read_to_string(&target).unwrap();
         let headings: Vec<&str> = written
             .lines()
             .filter(|line| line.starts_with("# "))
             .collect();
-        assert_eq!(headings.len(), 4, "{headings:?}");
+        assert_eq!(headings.len(), 3, "{headings:?}");
         assert!(headings[0].starts_with("# b1 m"), "{headings:?}");
-        assert!(headings[3].starts_with("# m"), "{headings:?}");
+        assert!(headings[2].starts_with("# m"), "{headings:?}");
+        assert_eq!(
+            written.matches(&format!("# {}", refs[1])).count(),
+            1,
+            "a covered row is archived once, not twice: {headings:?}"
+        );
         assert!(
             written.contains(&format!("# {}", refs[1])),
             "the ref section is headed by its own ref: {headings:?}"
