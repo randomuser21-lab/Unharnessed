@@ -9,12 +9,21 @@ use serde::{Deserialize, Serialize};
 use uh_types::ai::{Model, ModelCompat, ModelCost, ModelInput};
 use uh_types::JsNumber;
 
+// The `alias`es are the product's original camelCase spellings (the TS
+// `models.json` shape, and what a hand-written or migrated file carries).
+// Without them such a file parses to an empty provider list and the only
+// symptom is `"base_url" is required`, i.e. "No models available" - the
+// whole config silently ignored. The `snake_case` spelling stays canonical
+// (it is what [`crate::models::local`] writes back).
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 pub struct ModelCostConfig {
     pub input: Option<f64>,
     pub output: Option<f64>,
+    #[serde(alias = "cacheRead")]
     pub cache_read: Option<f64>,
+    #[serde(alias = "cacheWrite")]
     pub cache_write: Option<f64>,
 }
 
@@ -24,12 +33,16 @@ pub struct ModelDefinition {
     pub id: String,
     pub name: Option<String>,
     pub api: Option<String>,
+    #[serde(alias = "baseUrl")]
     pub base_url: Option<String>,
     pub reasoning: Option<bool>,
+    #[serde(alias = "thinkingLevelMap")]
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     pub input: Option<Vec<String>>,
     pub cost: Option<ModelCostConfig>,
+    #[serde(alias = "contextWindow")]
     pub context_window: Option<u64>,
+    #[serde(alias = "maxTokens")]
     pub max_tokens: Option<u64>,
     pub headers: Option<BTreeMap<String, String>>,
     pub compat: Option<serde_json::Value>,
@@ -45,13 +58,17 @@ pub struct ModelOverride {
 #[serde(rename_all = "snake_case", default)]
 pub struct ProviderConfig {
     pub name: Option<String>,
+    #[serde(alias = "baseUrl")]
     pub base_url: Option<String>,
+    #[serde(alias = "apiKey")]
     pub api_key: Option<String>,
     pub api: Option<String>,
     pub headers: Option<BTreeMap<String, String>>,
     pub compat: Option<serde_json::Value>,
+    #[serde(alias = "authHeader")]
     pub auth_header: Option<bool>,
     pub models: Option<Vec<ModelDefinition>>,
+    #[serde(alias = "modelOverrides")]
     pub model_overrides: Option<BTreeMap<String, ModelOverride>>,
 }
 
@@ -584,6 +601,55 @@ mod tests {
         assert_eq!(result.models[0].id, "llama3");
         assert_eq!(result.models[0].base_url, "http://localhost:11434");
         assert_eq!(result.models[0].context_window, 128_000);
+    }
+
+    /// The product's original `models.json` spellings, which a hand-written or
+    /// migrated file carries: the `camelCase` keys must load like their
+    /// `snake_case` twins. They used to be dropped silently, so a fully valid
+    /// config parsed to an empty provider list and the only symptom was
+    /// "No models available".
+    #[test]
+    fn parses_the_camel_case_spellings_of_a_custom_config() {
+        let result = load_custom_models(
+            r#"
+            [providers.local]
+            name = "Local endpoint"
+            baseUrl = "http://localhost:8080/v1"
+            apiKey = "sk-local"
+            api = "openai-completions"
+            authHeader = false
+
+            [[providers.local.models]]
+            id = "m"
+            name = "M"
+            reasoning = true
+            contextWindow = 200000
+            maxTokens = 32000
+
+            [providers.local.models.thinkingLevelMap]
+            low = "low"
+
+            [providers.local.models.cost]
+            input = 1.5
+            cacheRead = 0.25
+            "#,
+        );
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        assert_eq!(result.models.len(), 1);
+        let model = &result.models[0];
+        assert_eq!(model.base_url, "http://localhost:8080/v1");
+        assert_eq!(model.context_window, 200_000);
+        assert_eq!(model.max_tokens, 32_000);
+        assert!(model.reasoning);
+        assert_eq!(
+            model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&uh_types::ai::ModelThinkingLevel::Low)),
+            Some(&Some("low".to_string()))
+        );
+        assert_eq!(model.cost.input, JsNumber::from(1.5));
+        assert_eq!(model.cost.cache_read, JsNumber::from(0.25));
     }
 
     /// TS `thinkingLevelMap: modelDef.thinkingLevelMap`: a model
