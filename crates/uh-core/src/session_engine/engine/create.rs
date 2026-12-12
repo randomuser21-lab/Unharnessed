@@ -19,20 +19,10 @@ async fn mcp_gating(
     settings: &crate::settings::SettingsManager,
     agent_dir: std::path::PathBuf,
 ) -> anyhow::Result<(Vec<String>, crate::mcp::McpManager)> {
-    let user_servers = settings
-        .settings()
-        .mcp_servers
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(server, config)| match serde_json::from_value(config) {
-            Ok(parsed) => Some((server, parsed)),
-            Err(error) => {
-                tracing::warn!("ignoring invalid MCP server config \"{server}\": {error}");
-                None
-            }
-        })
-        .collect::<std::collections::HashMap<String, crate::mcp::McpServerConfig>>();
+    let user_servers =
+        crate::mcp::McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
+            .into_iter()
+            .collect::<std::collections::HashMap<String, crate::mcp::McpServerConfig>>();
     // The MCP manager snapshots auth with a blocking lock; run it off the
     // async runtime (session construction is async). The manager stays
     // alive on the session: it is the source for the `mcp.*` host

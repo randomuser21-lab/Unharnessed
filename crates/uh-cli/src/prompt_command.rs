@@ -98,18 +98,11 @@ fn assemble_breakdown(
     let settings = SettingsManager::create(cwd, &agent_dir);
     // MCP gating: auth-gated built-in integrations drop their skills;
     // enabled persistent generic servers add the prompt MCP guidance.
-    let user_servers = settings
-        .settings()
-        .mcp_servers
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(server, config)| {
-            serde_json::from_value(config)
-                .ok()
-                .map(|parsed| (server, parsed))
-        })
-        .collect::<std::collections::HashMap<String, uh_core::mcp::McpServerConfig>>();
+    let user_servers = uh_core::mcp::McpServerConfig::parse_server_entries(
+        settings.settings().mcp_servers.as_ref(),
+    )
+    .into_iter()
+    .collect::<std::collections::HashMap<String, uh_core::mcp::McpServerConfig>>();
     let (generic_servers, _manager) =
         uh_core::mcp::McpManager::prompt_gating(user_servers, &agent_dir);
     let model_instructions = settings

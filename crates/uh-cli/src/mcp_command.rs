@@ -134,33 +134,20 @@ fn parse_global_mcp_servers(
     let Some(entries) = value.as_object() else {
         bail!("the mcpServers setting must be a JSON object");
     };
-    Ok(entries
-        .iter()
-        .filter_map(|(name, config)| {
-            // The warning says the server and a short category only: the
-            // serde message quotes the offending value, which may be a
-            // credential, and this line reaches the terminal and the log.
-            let Ok(parsed) = serde_json::from_value::<McpServerConfig>(config.clone()) else {
-                tracing::warn!(
-                    event = "mcp_error",
-                    server = %name,
-                    reason = "invalid config",
-                    "ignoring invalid MCP server config"
-                );
-                return None;
-            };
-            if parsed.validate(name).is_err() {
-                tracing::warn!(
-                    event = "mcp_error",
-                    server = %name,
-                    reason = "invalid config",
-                    "ignoring invalid MCP server config"
-                );
-                return None;
-            }
-            Some((name.clone(), parsed))
-        })
-        .collect())
+    let mut servers = BTreeMap::new();
+    for (name, config) in McpServerConfig::parse_server_entries(Some(entries)) {
+        if config.validate(&name).is_err() {
+            tracing::warn!(
+                event = "mcp_error",
+                server = %name,
+                reason = "invalid config",
+                "ignoring invalid MCP server config"
+            );
+            continue;
+        }
+        servers.insert(name, config);
+    }
+    Ok(servers)
 }
 
 fn get_global_mcp_servers() -> Result<BTreeMap<String, McpServerConfig>> {
@@ -351,15 +338,26 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
         "remove" => {
             require_count(args, 2, "mcp remove <name>")?;
             let name = validate_name(&args[1])?;
-            // The presence check and the deletion share one locked
-            // transaction; no unlocked pre-read can go stale here.
-            if remove_global_mcp_server(name)? == RemoveOutcome::NotFound {
-                bail!("MCP server \"{name}\" was not found.");
+            // The settings entry and the connection record are independent
+            // stores: the settings transaction goes first, then the record
+            // file (`<agent-dir>/mcp-connections.json`) is cleaned even when
+            // the settings entry was already gone (edited by hand). Each
+            // store reports its own outcome; only both-missing is an error.
+            let settings_outcome = remove_global_mcp_server(name)?;
+            let record_removed = uh_core::mcp::remove_connection_record(&get_agent_dir(), name)
+                .map_err(|error| anyhow!("{error}"))?;
+            match (settings_outcome, record_removed) {
+                (RemoveOutcome::Removed, true) => Ok(format!(
+                    "Removed MCP server \"{name}\" and its connection record."
+                )),
+                (RemoveOutcome::Removed, false) => Ok(format!("Removed MCP server \"{name}\".")),
+                (RemoveOutcome::NotFound, true) => Ok(format!(
+                    "Removed the connection record of MCP server \"{name}\"."
+                )),
+                (RemoveOutcome::NotFound, false) => {
+                    bail!("MCP server \"{name}\" was not found.")
+                }
             }
-            // Only the settings entry goes: `AuthStorage` in this binary is
-            // an in-memory shim that ignores auth.json, so nothing stored is
-            // deleted or revoked here.
-            Ok(format!("Removed MCP server \"{name}\"."))
         }
         "add" => {
             let (name, config, force) = parse_mcp_add_args(&args[1..])?;
@@ -387,13 +385,15 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
 
 fn format_mcp_server_list(servers: &BTreeMap<String, McpServerConfig>) -> String {
     if servers.is_empty() {
-        return "No user-configured MCP servers.".to_string();
+        return "No MCP servers in the global settings.".to_string();
     }
-    servers
-        .iter()
-        .map(|(name, config)| format!("{name}: {}", config.server_type()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = vec!["MCP servers (global settings):".to_string()];
+    lines.extend(
+        servers
+            .iter()
+            .map(|(name, config)| format!("{name}: {}", config.server_type())),
+    );
+    lines.join("\n")
 }
 
 fn require_count(args: &[String], count: usize, usage: &str) -> Result<()> {
@@ -525,28 +525,15 @@ fn validate_env_name(value: &str, option: &str) -> Result<String> {
 
 fn validate_http_url(value: &str) -> Result<String> {
     // Admission matches the daemon: an absolute http(s) URL with no embedded
-    // credentials. The `url` crate is the WHATWG parser `new URL()` implements,
-    // so its serialization is exactly the stored form the daemon reads back:
+    // credentials, and plain http only toward a loopback/private host. The
+    // `url` crate is the WHATWG parser `new URL()` implements, so its
+    // serialization is exactly the stored form the daemon reads back:
     // lowercase scheme/host, no default port, resolved dot segments, encoded
-    // space.
-    // The raw value is never echoed: it may carry embedded credentials,
-    // and this error lands on stderr and in the harness log.
-    let parsed = url::Url::parse(value).map_err(|_| anyhow!("Invalid MCP URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        bail!("MCP URL must be an http(s) URL without embedded credentials.");
-    }
-    // The kernel's transport policy (`_require_secure_url`): https
-    // everywhere, plain http only toward a loopback/private host, since
-    // anything else would put a bearer on the wire in cleartext.
-    if parsed.scheme() == "http"
-        && !McpServerConfig::allows_plaintext_http(parsed.host_str().unwrap_or_default())
-    {
-        bail!("MCP endpoint requires https:// (plain http is only allowed for loopback or private hosts).");
-    }
-    Ok(parsed.into())
+    // space. The raw value is never echoed: it may carry embedded
+    // credentials, and this error lands on stderr and in the harness log.
+    McpServerConfig::parse_http_url(value)
+        .map(|url| url.to_string())
+        .map_err(|error| anyhow!("{error}"))
 }
 
 #[cfg(test)]

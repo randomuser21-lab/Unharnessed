@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use uh_core::mcp::AcpMcpServerConfig;
+use uh_core::mcp::{AcpMcpServerConfig, McpServerConfig};
 
 /// Wire shape of one `session/new` `mcpServers` entry (ACP SDK
 /// `McpServer` union: stdio by `command`, http by `type`).
@@ -189,25 +189,17 @@ fn validate_http_url(server: &str, raw: &str) -> Result<String, String> {
 
 /// The kernel's transport rule (`_require_secure_url` in `mcp_base.py`):
 /// https anywhere, plain http only to a loopback/private host, so a bearer
-/// never travels in cleartext to the public internet.
+/// never travels in cleartext to the public internet. The shared
+/// [`McpServerConfig::parse_http_url`] is that rule (plus scheme and
+/// credential checks the admission already applied).
 fn require_secure_url(server: &str, url: &str) -> Result<(), String> {
-    let parsed =
-        url::Url::parse(url).map_err(|_| format!("MCP server {server} has an invalid HTTP URL"))?;
-    // `host_str` keeps the brackets of an IPv6 literal; the kernel's
-    // `urlsplit().hostname` does not.
-    let host = parsed.host_str().unwrap_or_default();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if parsed.scheme() == "https"
-        || (parsed.scheme() == "http" && super::settings::allows_plaintext_http(host))
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "MCP server {server} must use an HTTPS URL (plain http is only allowed for loopback or private hosts)"
-    ))
+    McpServerConfig::parse_http_url(url)
+        .map(|_| ())
+        .map_err(|_| {
+            format!(
+                "MCP server {server} must use an HTTPS URL (plain http is only allowed for loopback or private hosts)"
+            )
+        })
 }
 
 /// The pieces of a URL the admission checks need, as the settings-file
