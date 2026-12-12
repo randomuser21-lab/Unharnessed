@@ -8,32 +8,23 @@ methods, so the agent writes ordinary Python:
     import linear
     issues = await linear.list_issues(team="Engineering")
 
-Credentials live in the host's ``auth.json`` (single store, survives kernel
-rebuilds). This module reads that file directly for the common case; an expired
-token is unavailable (no credential refresh exists). Interactive login
-runs host-side, never here.
+Credentials come from the environment variable a server configures
+(``bearerTokenEnvVar``); there is no stored-credential file to read here and no
+credential refresh or login flow.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import ipaddress
 import json
 import os
-import time
 from contextlib import AsyncExitStack
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 __all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
-
-# Stored access tokens are treated as expired this many seconds early so a token
-# never dies mid-request. Mirrors the host's refresh buffer.
-_EXPIRY_SKEW_SECONDS = 30
-
-# The same skew in milliseconds, for expiry stamps stored in ms.
-_EXPIRY_SKEW_MS = _EXPIRY_SKEW_SECONDS * 1000
 
 # A server that accepts the transport and then goes quiet must not wedge the
 # agent's Python cell. This bounds initialize/list_tools/call_tool on the
@@ -48,83 +39,26 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 class NotEnabled(RuntimeError):
     """Raised when an integration has no usable credentials.
 
-    The integration is installed but not logged in. The message tells the agent
-    how to enable it so it can relay that to the user rather than retrying.
+    The integration is installed but not configured with a usable credential.
+    The message tells the agent how to enable it so it can relay that to the
+    user rather than retrying: there is no login flow to complete, and no
+    credential store `unharnessed mcp add` could fill for an OAuth server.
     """
 
     def __init__(self, server: str):
         self.server = server
         super().__init__(
-            f"The '{server}' integration is not enabled: no credentials found. "
-            f"Tell the user to add or configure the server with `unharnessed mcp add` "
-            f"(or in settings) and provide its credentials. "
-            f"Do not ask them to set environment variables."
+            f"The '{server}' integration is not enabled: no usable credentials. "
+            f"If the server declares a bearer token environment variable, tell the user "
+            f"to set it; otherwise tell the user to configure the server with "
+            f"`unharnessed mcp add` (or in settings). "
+            f"`unharnessed mcp add` cannot store an OAuth credential: the OAuth login "
+            f"flow was removed."
         )
 
 
 class McpToolError(RuntimeError):
     """Raised when an MCP tool call returns a result flagged as an error."""
-
-
-def _agent_dir() -> Path:
-    """Resolve the Unharnessed config dir the same way the rest of the runtime does."""
-    raw = (
-        os.environ.get("UNHARNESSED_CODING_AGENT_DIR")
-        or str(Path.home() / ".unharnessed")
-    )
-    # resolve() so a relative env override reads auth.json from the right place,
-    # not relative to the kernel's cwd.
-    return Path(raw).expanduser().resolve()
-
-
-# Cached auth.json documents, keyed by path. A hit is validated against the
-# file's stat identity (mtime, size, inode) — the same check the host's Rust
-# `FileAuthStorageBackend` uses — so an external rewrite (atomic rename or
-# in-place) misses and re-reads. Without it, every tool call re-read and
-# re-parsed the whole document.
-_AUTH_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
-
-
-def _read_auth(provider: str) -> dict[str, Any] | None:
-    """Read one credential entry from auth.json. Returns None if absent/unreadable."""
-    path = _agent_dir() / "auth.json"
-    key = str(path)
-    try:
-        stat = path.stat()
-        identity = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    except OSError:
-        _AUTH_CACHE.pop(key, None)
-        return None
-    cached = _AUTH_CACHE.get(key)
-    if cached is not None and cached[0] == identity:
-        data: Any = cached[1]
-    else:
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            _AUTH_CACHE.pop(key, None)
-            return None
-        if not isinstance(data, dict):
-            _AUTH_CACHE.pop(key, None)
-            return None
-        _AUTH_CACHE[key] = (identity, data)
-    if not isinstance(data, dict):
-        return None
-    cred = data.get(provider)
-    return cred if isinstance(cred, dict) else None
-
-
-def _resolve_config_value(value: str) -> str:
-    """Resolve a stored api_key value the way the host does.
-
-    A value may be a literal, an env-var name, or a `!command` indirection. The
-    command form can't run safely in the kernel (the host injects those resolved),
-    so skip it; otherwise treat the value as an env-var name if set, else literal.
-    """
-    value = value.strip()
-    if not value or value.startswith("!"):
-        return ""
-    return (os.environ.get(value) or value).strip()
 
 
 def _bearer_headers(headers: dict[str, str], token: str) -> dict[str, str]:
@@ -250,14 +184,13 @@ class McpIntegration:
     hatch and the hook for hand-written typed wrappers.
     """
 
-    #: Credential / config key for this integration (matches the auth.json entry
-    #: ``mcp:<server>`` and the mcpServers settings key).
+    #: Config key for this integration (matches the mcpServers settings key).
     server: str = ""
 
     #: Remote MCP endpoint. Required unless a subclass overrides ``_open_streams``.
     url: str | None = None
 
-    #: Optional env var holding a static bearer token (used instead of auth.json OAuth).
+    #: Optional env var holding the bearer token (the only credential source).
     bearer_token_env: str | None = None
 
     def __init__(self) -> None:
@@ -268,38 +201,20 @@ class McpIntegration:
 
     # -- credentials --------------------------------------------------------
 
-    @property
-    def _provider_id(self) -> str:
-        return f"mcp:{self.server}"
-
     def _token(self) -> str | None:
-        """Current usable bearer token, or None if missing/expired (needs refresh).
+        """Bearer token from the configured env var, or None when unusable.
 
-        A static bearer-token env var wins (matches the host's `isAuthed` check);
-        otherwise read auth.json. OAuth tokens are only returned while still fresh.
+        The environment variable is the only credential source (matching the
+        host's ``is_authed`` gate); an unset, empty or whitespace value means
+        there is no token.
         """
-        if self.bearer_token_env:
-            env_token = os.environ.get(self.bearer_token_env, "").strip()
-            if env_token:
-                return env_token
-        cred = _read_auth(self._provider_id)
-        if cred is None:
+        if not self.bearer_token_env:
             return None
-        if cred.get("type") == "api_key":
-            return _resolve_config_value(str(cred.get("key") or "")) or None
-        # OAuth credential: {access, refresh, expires(ms)}.
-        access = str(cred.get("access") or "")
-        expires = cred.get("expires")
-        fresh = isinstance(expires, (int, float)) and (
-            time.time() * 1000 < expires - _EXPIRY_SKEW_MS
-        )
-        if access and fresh:
-            return access
-        return None  # signal: needs refresh
+        return os.environ.get(self.bearer_token_env, "").strip() or None
 
     async def _resolve_token(self) -> str:
-        # No credential refresh exists anymore (mcp.refresh removed): a
-        # missing or expired token means the integration is not enabled.
+        # No credential refresh or login exists: a missing token means the
+        # integration is simply not enabled.
         token = self._token()
         if token:
             return token
@@ -311,11 +226,12 @@ class McpIntegration:
         """Open an initialized MCP ClientSession bound to ``stack``.
 
         Override for non-HTTP transports (e.g. stdio). The default connects over
-        streamable HTTP to the class ``url`` with a Bearer token from auth.json.
+        streamable HTTP to the class ``url`` with the bearer token from the
+        configured environment variable.
 
         Never consults user ``mcpServers`` entries: a same-named entry must not
-        repoint an authored integration, whose credentials (stored or
-        env-sourced) would follow.
+        repoint an authored integration, whose credential (env-sourced) would
+        follow.
         """
         from mcp import ClientSession  # noqa: PLC0415
 
@@ -343,7 +259,7 @@ class McpIntegration:
     async def list_tools(self) -> list[dict[str, Any]]:
         """Return the server's tools as ``[{name, description, inputSchema}]``."""
         await self._ensure_tools()
-        return [dict(t) for t in (self._tools or {}).values()]
+        return [copy.deepcopy(t) for t in (self._tools or {}).values()]
 
     async def _ensure_tools(self) -> None:
         if self._tools is not None:

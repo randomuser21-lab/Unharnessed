@@ -1,12 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import tempfile
-import time
 import unittest
 from contextlib import AsyncExitStack
-from pathlib import Path
 from unittest import mock
 
 from rlm import mcp_base
@@ -50,17 +46,15 @@ class _Integration(McpIntegration):
 
 
 class McpIntegrationTest(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.agent_dir = Path(self._tmp.name)
-        self.auth_path = self.agent_dir / "auth.json"
-        patcher = mock.patch.object(mcp_base, "_agent_dir", return_value=self.agent_dir)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.addCleanup(self._tmp.cleanup)
-
-    def _write_auth(self, cred):
-        self.auth_path.write_text(json.dumps({"mcp:demo": cred}))
+    def _use_env_token(self, token="tok-xyz"):
+        # The env var is the only credential source: arm one on the shared
+        # integration class for the duration of the test.
+        env_patch = mock.patch.dict("os.environ", {"DEMO_MCP_TOKEN": token})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        class_patch = mock.patch.object(_Integration, "bearer_token_env", "DEMO_MCP_TOKEN")
+        class_patch.start()
+        self.addCleanup(class_patch.stop)
 
     def _patch_session(self, session):
         # Replace _open_session so no real network/SDK is needed.
@@ -73,30 +67,6 @@ class McpIntegrationTest(unittest.TestCase):
         integration = _Integration()
         with self.assertRaises(NotEnabled):
             _run(integration._resolve_token())
-
-    def test_reads_oauth_access_token(self):
-        self._write_auth(
-            {"type": "oauth", "access": "tok-123", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
-        self.assertEqual(_run(_Integration()._resolve_token()), "tok-123")
-
-    def test_reads_api_key(self):
-        self._write_auth({"type": "api_key", "key": "key-abc"})
-        self.assertEqual(_run(_Integration()._resolve_token()), "key-abc")
-
-    def test_api_key_env_indirection_resolved(self):
-        self._write_auth({"type": "api_key", "key": "MY_MCP_KEY"})
-        with mock.patch.dict("os.environ", {"MY_MCP_KEY": "resolved-secret"}):
-            self.assertEqual(_run(_Integration()._resolve_token()), "resolved-secret")
-
-    def test_expired_token_is_not_enabled_without_refresh(self):
-        # mcp.refresh was removed: an expired token is simply not enabled,
-        # never returned stale and with no host request.
-        self._write_auth(
-            {"type": "oauth", "access": "stale", "refresh": "r", "expires": (time.time() - 10) * 1000}
-        )
-        with self.assertRaises(NotEnabled):
-            _run(_Integration()._resolve_token())
 
     def test_bearer_token_env_wins(self):
         class EnvIntegration(_Integration):
@@ -122,9 +92,7 @@ class McpIntegrationTest(unittest.TestCase):
             tools=[("list_issues", "List issues", {"type": "object"})],
             result=type("R", (), {"structuredContent": {"issues": [1, 2]}})(),
         )
-        self._write_auth(
-            {"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._use_env_token()
         with self._patch_session(session):
             integration = _Integration()
             out = _run(integration.list_issues(team="Eng"))
@@ -146,9 +114,7 @@ class McpIntegrationTest(unittest.TestCase):
             return resp
 
         session.list_tools = list_tools
-        self._write_auth(
-            {"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._use_env_token()
         with self._patch_session(session):
             integration = _Integration()
             tools = _run(integration.list_tools())
@@ -156,9 +122,7 @@ class McpIntegrationTest(unittest.TestCase):
 
     def test_unknown_tool_raises_with_available_list(self):
         session = _FakeSession(tools=[("list_issues", "", {})], result=None)
-        self._write_auth(
-            {"type": "oauth", "access": "t", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._use_env_token()
         with self._patch_session(session):
             integration = _Integration()
             with self.assertRaises(AttributeError) as ctx:
@@ -183,9 +147,7 @@ class McpIntegrationTest(unittest.TestCase):
         `transport` must declare its real parameters (headers= or http_client=)
         so the signature inspection in _open_session is exercised faithfully.
         """
-        self._write_auth(
-            {"type": "oauth", "access": "tok-xyz", "refresh": "r", "expires": (time.time() + 3600) * 1000}
-        )
+        self._use_env_token()
 
         with mock.patch.object(mcp_base, "_resolve_streamable_http", lambda: transport), \
              mock.patch("mcp.ClientSession") as session_cls:
