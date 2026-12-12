@@ -101,13 +101,32 @@ impl Scratchpad {
     /// Store `content` under `key` and return the record (the tombstone is
     /// built from it).
     ///
+    /// A key that is already stored is REFUSED, never overwritten. Failure
+    /// list (written before the fix): (1) the agent stashes a log under `b7`,
+    /// the tombstone for `b7` is served and survives the turn; (2) a fresh
+    /// runtime re-derives `b7` from its own counter and puts a DIFFERENT
+    /// result under it; (3) the model replays the tombstone and receives the
+    /// other result's bytes presented as its own — a silent lie about the
+    /// past, in the one place the history is supposed to be immutable. There
+    /// is no legitimate overwrite: the key names a historical position, so a
+    /// caller that wants different bytes picks a fresh key (the
+    /// [`Self::next_free_block_index`] answers which one is free).
+    ///
     /// # Errors
     ///
-    /// Returns an error when `key` is empty or the store file cannot be
-    /// written.
+    /// Returns an error when `key` is empty or already stored (the refusal
+    /// names the key), or when the store file cannot be written.
     pub fn put(&self, key: &str, content: &str) -> anyhow::Result<StoredContext> {
         if key.is_empty() {
             anyhow::bail!("scratchpad key must be a non-empty string");
+        }
+        if self.file_for(key).exists() {
+            anyhow::bail!(
+                "scratchpad key {key:?} is already stored: a tombstone in the transcript points \
+                 at it, so it cannot be replaced. Pick an unused key, e.g. the next free block \
+                 key {:?}",
+                format!("b{}", self.next_free_block_index())
+            );
         }
         let record = StoredContext {
             key: key.to_string(),
@@ -202,20 +221,29 @@ impl Scratchpad {
         Ok(hits)
     }
 
-    /// The highest `b<n>` block index currently stored, or 0 when none. Seeds
-    /// the agent-driven compaction monotonic block counter so a fresh runtime
-    /// (e.g. after a restart) never reuses a key the disk-backed store holds.
+    /// The smallest `b<n>` block index the store does not hold (`b1` for an
+    /// empty store): the key an agent should pick next.
+    ///
+    /// This is the allocator [`Self::put`]'s refusal points at. A fresh
+    /// runtime that re-derives `b<n>` from its own counter would otherwise
+    /// overwrite a blob a tombstone in the transcript still names — the model
+    /// would replay that tombstone and receive another result's bytes. Keys
+    /// that are not `b<n>` are ignored: the caller names them.
     #[must_use]
-    pub fn max_block_index(&self) -> u64 {
-        let mut max = 0u64;
+    pub fn next_free_block_index(&self) -> u64 {
+        let mut highest = 0u64;
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return 0;
+            return 1;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
+            // The file name is the key's hash, so the key itself can only come
+            // from the record. A blob that does not parse cannot claim an
+            // index here; `get` reports it, and the refusal in `put` still
+            // keeps the key it names.
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -225,12 +253,12 @@ impl Scratchpad {
             if let Some(rest) = record.key.strip_prefix('b') {
                 if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
                     if let Ok(n) = rest.parse::<u64>() {
-                        max = max.max(n);
+                        highest = highest.max(n);
                     }
                 }
             }
         }
-        max
+        highest + 1
     }
 }
 
@@ -366,6 +394,8 @@ mod tests {
     ///     `0600` -- any local account can read the verbatim conversation text;
     /// (2) a torn blob (crash mid-replace, `truncate -s 0`) makes `find` fail
     ///     for the WHOLE store, so every other key becomes unfindable;
+    /// (3) `put` on an already-stored key silently replaces the bytes a
+    ///     tombstone in the transcript still points at;
     /// (4) a store directory created by an older build is `0755` and mkdir
     ///     semantics leave it that way on every later write.
     #[cfg(unix)]
@@ -420,5 +450,18 @@ mod tests {
         pad.put("b1", "verbatim conversation text").unwrap();
         let dir_mode = std::fs::metadata(&pad.dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700, "an existing loose store must be tightened");
+    }
+
+    #[test]
+    fn a_stored_key_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Scratchpad::new(dir.path().join("scratchpad"));
+        let first = pad.put("b7", "the original bytes").unwrap();
+        assert_eq!(first.chars, "the original bytes".chars().count());
+        let error = pad.put("b7", "someone else's bytes").unwrap_err();
+        assert!(error.to_string().contains("already stored"), "{error}");
+        let served = pad.get("b7").unwrap().unwrap();
+        assert_eq!(served.content, "the original bytes");
+        assert_eq!(pad.next_free_block_index(), 8);
     }
 }
