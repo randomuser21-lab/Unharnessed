@@ -72,6 +72,7 @@ pub(crate) enum Own {
     Todo,
     Panel,
     Settings,
+    Skills,
     Btw,
     Quit,
 }
@@ -79,7 +80,7 @@ pub(crate) enum Own {
 /// The screen's own commands: which one each is, the name of each, the other
 /// names it goes by, and what it does. The one list: the menu reads it, and
 /// so does the dispatcher (`runs`).
-const OWN: [(Own, &str, &[&str], &str); 9] = [
+const OWN: [(Own, &str, &[&str], &str); 10] = [
     (Own::New, "new", &[], "Starts a new conversation."),
     (
         Own::History,
@@ -101,6 +102,12 @@ const OWN: [(Own, &str, &[&str], &str); 9] = [
         "settings",
         &[],
         "Shows the agent's settings, and writes them.",
+    ),
+    (
+        Own::Skills,
+        "skills",
+        &[],
+        "Shows the skills, and turns them on or off.",
     ),
     (
         Own::Btw,
@@ -576,6 +583,7 @@ mod tests {
                 "todo",
                 "panel",
                 "settings",
+                "skills",
                 "btw",
                 "quit"
             ]
