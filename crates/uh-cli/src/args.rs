@@ -7,14 +7,6 @@
 
 use uh_types::ai::ModelThinkingLevel;
 
-/// Marker argv token that opens the internal runtime-only argv the public
-/// command rewrite builds (`model list` -> marker + [`LIST_MODELS_VERB`]).
-pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0unharnessed-runtime-command";
-
-/// The runtime-only verb the `model list` rewrite emits behind the marker.
-/// It is not an option: nothing a user types spells it.
-pub const LIST_MODELS_VERB: &str = "list-models";
-
 /// Output mode selected by `--mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -205,11 +197,10 @@ fn context_string(error: &clap::Error, kind: clap::error::ContextKind) -> Option
 /// `global_flags::scan_arg_indices`, and the value validation mirrors the TS
 /// product's `runtimeConfigFromArgs` checks.
 pub fn parse_args(args: &[String]) -> Args {
-    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
     // clap treats the first iterator element as the binary name, so prepend a
     // dummy one (the real argv carries none: `main` already skipped argv[0]).
     let normalized: Vec<String> = std::iter::once("unharnessed".to_string())
-        .chain(args.iter().skip(usize::from(internal)).cloned())
+        .chain(args.iter().cloned())
         .collect();
 
     let mut result = Args::default();
@@ -220,20 +211,6 @@ pub fn parse_args(args: &[String]) -> Args {
     result.resume_bare = indices.resume_bare;
     result.resume = indices.resume;
     result.messages = indices.messages;
-    // The `model list` rewrite reaches the runtime as the marker plus the
-    // runtime-only verb; the operand after it is the search term.
-    if internal && result.messages.first().map(String::as_str) == Some(LIST_MODELS_VERB) {
-        result.messages.remove(0);
-        let search = result
-            .messages
-            .first()
-            .cloned()
-            .filter(|text| !text.is_empty());
-        if search.is_some() {
-            result.messages.remove(0);
-        }
-        result.list_models = Some(search);
-    }
     result.file_args = indices.file_args;
     let bare_dash = indices.bare_dash;
 
@@ -246,11 +223,30 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     };
 
-    if let Some(("mcp", sub)) = matches.subcommand() {
-        match crate::mcp_command::McpInvocation::from_matches(sub) {
+    // A matched subcommand is not a message: its words are clap's, and the
+    // argv index sets only exist for the agent rewrite of a message run.
+    if matches.subcommand().is_some() {
+        result.messages.clear();
+        result.positional.clear();
+        result.selecting.clear();
+        result.unsaved.clear();
+        result.file_args.clear();
+    }
+    match matches.subcommand() {
+        Some(("mcp", sub)) => match crate::mcp_command::McpInvocation::from_matches(sub) {
             Ok(invocation) => result.mcp = Some(invocation),
             Err(error) => result.diagnostics.push(Diagnostic::error(error.to_string())),
+        },
+        Some(("model", sub)) => {
+            if let Some(("list", list)) = sub.subcommand() {
+                result.list_models = Some(
+                    list.get_one::<String>("search")
+                        .cloned()
+                        .filter(|text| !text.is_empty()),
+                );
+            }
         }
+        _ => {}
     }
     result.print = matches.get_flag("print");
     result.continue_ = matches.get_flag("continue_");
@@ -337,7 +333,6 @@ pub enum AgentOn {
 /// The arguments of the agent process a client starts for this launch.
 #[must_use]
 pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
-    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
     let on = match on {
         AgentOn::Launch if parsed.resume_bare => AgentOn::New,
         on => on,
@@ -350,7 +345,6 @@ pub fn agent_args(args: &[String], parsed: &Args, on: AgentOn) -> Vec<String> {
     let mut out: Vec<String> = args
         .iter()
         .enumerate()
-        .skip(usize::from(internal))
         .filter(|(index, _)| !dropped(index))
         .map(|(_, arg)| arg.clone())
         .collect();

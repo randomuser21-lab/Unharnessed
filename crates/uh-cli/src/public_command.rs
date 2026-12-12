@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 
-use crate::args::{parse_args, INTERNAL_RUNTIME_COMMAND_MARKER, LIST_MODELS_VERB};
 
 use crate::command_registry::{
     format_command_help, format_top_level_help, get_child_command_specs, get_command_spec,
@@ -100,11 +99,9 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
         return print_requested_help(&get_command_path(&args[..help_index]));
     }
 
-    let rest: Vec<String> = args[1..].to_vec();
-    match command {
-        "model" => rewrite_nested_command("model", "list", LIST_MODELS_VERB, &rest),
-        _ => continue_with(args.clone()),
-    }
+    // Every command clap owns (`mcp`, `model`) is parsed there; this layer
+    // only routes `help` and hands everything else through.
+    continue_with(args.clone())
 }
 
 fn print_requested_help(path: &[String]) -> PublicCommandResult {
@@ -146,73 +143,5 @@ fn get_command_path(args: &[String]) -> Vec<String> {
     path
 }
 
-fn has_positional_arguments(args: &[String]) -> bool {
-    let parsed = parse_args(args);
-    !parsed.messages.is_empty() || !parsed.file_args.is_empty()
-}
 
-fn rewrite_nested_command(
-    parent: &str,
-    subcommand: &str,
-    flag: &str,
-    args: &[String],
-) -> PublicCommandResult {
-    if args.first().map(String::as_str) != Some(subcommand) {
-        let candidate = args.first().map(String::as_str);
-        return match candidate {
-            Some(candidate) => {
-                let suggestion = uh_types::slash_commands::find_slash_command_suggestion(
-                    candidate,
-                    &[subcommand],
-                );
-                fail(
-                    format!("Unknown {parent} command: {candidate}"),
-                    Some(suggestion.map_or_else(
-                        || format!("Run \"{APP_NAME} help {parent}\" for usage."),
-                        |s| format!("Did you mean \"{APP_NAME} {parent} {s}\"?"),
-                    )),
-                )
-            }
-            None => fail(
-                format!("Missing {parent} command."),
-                Some(format!("Run \"{APP_NAME} help {parent}\" for usage.")),
-            ),
-        };
-    }
-    let usage = get_command_spec(&[parent, subcommand]).map_or_else(
-        || format!("{APP_NAME} {parent} {subcommand}"),
-        |spec| format!("{APP_NAME} {}", spec.usage),
-    );
-    let Some((operands, options)) = split_operands_and_options(&args[1..]) else {
-        return fail(format!("Usage: {usage}"), None);
-    };
-    let valid_count = if parent == "model" {
-        operands.len() <= 1
-    } else {
-        !operands.is_empty() && operands.len() <= 2
-    };
-    if !valid_count {
-        return fail(format!("Usage: {usage}"), None);
-    }
-    let mut args: Vec<String> = vec![
-        INTERNAL_RUNTIME_COMMAND_MARKER.to_string(),
-        flag.to_string(),
-    ];
-    args.extend(operands);
-    args.extend(options);
-    continue_with(args)
-}
 
-fn split_operands_and_options(args: &[String]) -> Option<(Vec<String>, Vec<String>)> {
-    let options_start = args.iter().position(|arg| arg.starts_with('-'));
-    match options_start {
-        None => Some((args.to_vec(), vec![])),
-        Some(start) => {
-            let options = &args[start..];
-            if has_positional_arguments(options) {
-                return None;
-            }
-            Some((args[..start].to_vec(), options.to_vec()))
-        }
-    }
-}

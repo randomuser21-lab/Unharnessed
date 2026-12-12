@@ -128,13 +128,9 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
     let (_, read) = for_agent(&["--mode", "json", "hello"]);
     assert_eq!(read.mode, Some(Mode::Acp));
 
-    // The internal marker is not an argument a process can be started with.
-    let (out, _) = for_agent(&[
-        INTERNAL_RUNTIME_COMMAND_MARKER,
-        "--provider",
-        "openai",
-        "hello",
-    ]);
+    // A command's own argv never reaches the agent rewrite with a marker: the
+    // subcommands are parsed by clap and never spawn an agent.
+    let (out, _) = for_agent(&["--provider", "openai", "hello"]);
     assert_eq!(out, ["--provider", "openai", "--mode", "acp"]);
 }
 
@@ -200,19 +196,18 @@ fn bare_dash_is_unknown_option() {
 }
 
 #[test]
-fn list_models_arrives_only_through_the_internal_verb() {
-    // A user spelling the old flag gets the ordinary unknown-option error.
-    assert_eq!(last_error(&parse(&["--list-models"])), "Unknown option: --list-models");
+fn model_list_is_a_subcommand_and_the_old_flag_is_unknown() {
+    // The flag the product used to ship is gone, not hidden.
+    assert_eq!(
+        last_error(&parse(&["--list-models"])),
+        "Unknown option: --list-models"
+    );
 
-    let bare = parse(&[INTERNAL_RUNTIME_COMMAND_MARKER, LIST_MODELS_VERB]);
+    let bare = parse(&["model", "list"]);
     assert_eq!(bare.list_models, Some(None));
     assert_eq!(bare.messages.len(), 0);
 
-    let search = parse(&[
-        INTERNAL_RUNTIME_COMMAND_MARKER,
-        LIST_MODELS_VERB,
-        "gpt",
-    ]);
+    let search = parse(&["model", "list", "gpt"]);
     assert_eq!(search.list_models, Some(Some("gpt".to_string())));
     assert_eq!(search.messages.len(), 0);
 }

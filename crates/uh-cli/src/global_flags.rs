@@ -174,12 +174,9 @@ pub struct ArgIndexSets {
 }
 
 /// Compute the positional/selecting/unsaved argv indices, mirroring the index
-/// bookkeeping of `parse_args`. `args` is the post-routing argv (with the
-/// internal runtime marker at index 0 when present).
+/// bookkeeping of `parse_args`. `args` is the post-routing argv.
 pub fn scan_arg_indices(args: &[String]) -> ArgIndexSets {
-    use crate::args::INTERNAL_RUNTIME_COMMAND_MARKER;
-    let internal = args.first().map(String::as_str) == Some(INTERNAL_RUNTIME_COMMAND_MARKER);
-    let first = usize::from(internal);
+    let first = 0;
     let mut sets = ArgIndexSets::default();
     let value_flags = value_flag_spellings();
     let boolean_flags = boolean_flag_spellings();
