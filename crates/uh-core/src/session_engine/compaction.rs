@@ -90,6 +90,41 @@ pub struct SessionUsage {
     pub avg_tokens_per_sec: Option<f64>,
 }
 
+/// The folding budgets a `compaction.preset` stands for, as **defaults**: the
+/// preset only picks where the balance sits between the summary budget
+/// (`reserveTokens`) and the served tail (`keepRecentTokens`).
+///
+/// `conservative` keeps more (a larger reserve and a larger resident tail),
+/// `aggressive` folds earlier and keeps less, `balanced` is the engine's
+/// historical default. An explicitly set knob always wins over the preset (a
+/// preset is a default, never an override — see [`resolve_settings`]).
+#[must_use]
+pub fn preset_budgets(preset: crate::settings::CompactionPreset) -> (u64, u64) {
+    match preset {
+        crate::settings::CompactionPreset::Balanced => {
+            (DEFAULT_RESERVE_TOKENS, DEFAULT_KEEP_RECENT_TOKENS)
+        }
+        // Half the default reserve and tail: fold earlier, keep less resident.
+        crate::settings::CompactionPreset::Aggressive => (8_192, 10_000),
+        // 1.5x the reserve and 1.6x the tail: fold later, keep more resident.
+        crate::settings::CompactionPreset::Conservative => (24_576, 32_768),
+    }
+}
+
+/// The engine's resolved compaction settings: `compaction.preset` supplies the
+/// two budgets, and each knob the user set explicitly wins over it (left to
+/// right, independently — setting the tail must not discard the preset's
+/// reserve).
+#[must_use]
+pub fn resolve_settings(raw: &crate::settings::CompactionSettings) -> CompactionSettings {
+    let (preset_reserve, preset_keep_recent) = preset_budgets(raw.preset.unwrap_or_default());
+    CompactionSettings {
+        enabled: raw.enabled.unwrap_or(true),
+        reserve_tokens: raw.reserve_tokens.unwrap_or(preset_reserve),
+        keep_recent_tokens: raw.keep_recent_tokens.unwrap_or(preset_keep_recent),
+    }
+}
+
 // The concern children of this pure-decision module: the token estimate,
 // the threshold arithmetic, the message-anchored due check, the cut-point
 // search and the summarizer prompt templates. The facade re-exports every
@@ -101,7 +136,7 @@ mod summarization;
 mod thresholds;
 mod tokens;
 
-pub use cut_points::{find_cut_point, CutPointResult};
+pub use cut_points::{cut_point_at_or_before, find_cut_point, CutPointResult};
 pub use estimate::{
     estimate_context_tokens, measured_context_tokens, post_compaction_tokens,
     threshold_compaction_due, ContextTokensEstimate,

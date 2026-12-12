@@ -69,6 +69,42 @@ pub struct CutPointResult {
     pub is_empty_cut: bool,
 }
 
+/// The latest valid cut point at or before `max_index` (inclusive), with the
+/// same turn-start / split-turn classification [`find_cut_point`] applies.
+///
+/// This is the re-anchor the fold journal asks for
+/// ([`crate::session::blocks_stranded_by_cut`]): a cut moved *back* to a row
+/// that keeps an active block whole is still a legal cut point, so it must be
+/// classified exactly like the primary search's result (a non-split turn when
+/// it lands on a user row).
+#[must_use]
+pub fn cut_point_at_or_before(
+    entries: &[FileEntry],
+    start_index: usize,
+    max_index: usize,
+) -> Option<CutPointResult> {
+    let cut_points = find_valid_cut_points(entries, start_index, max_index.saturating_add(1));
+    let cut_index = *cut_points.last()?;
+    let is_user_message = matches!(
+        &entries[cut_index],
+        FileEntry::Message {
+            message: AgentMessage::User(_),
+            ..
+        }
+    );
+    let turn_start_index = if is_user_message {
+        None
+    } else {
+        find_turn_start_index(entries, cut_index, start_index)
+    };
+    Some(CutPointResult {
+        first_kept_entry_index: cut_index,
+        is_split_turn: !is_user_message && turn_start_index.is_some(),
+        turn_start_index,
+        is_empty_cut: false,
+    })
+}
+
 /// Find the cut point keeping approximately `keep_recent_tokens`.
 #[must_use]
 pub fn find_cut_point(

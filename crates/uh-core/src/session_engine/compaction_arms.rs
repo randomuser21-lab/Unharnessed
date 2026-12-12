@@ -284,11 +284,15 @@ impl AgentSession {
 
     /// The agent-driven turn boundary (billion-context style): over the RAW
     /// window, decide whether this boundary crosses a nudge band, and — when it
-    /// does — arm the rendered text for the next request's tail. The text is
-    /// never injected into the live loop context: it is ephemeral, so the
-    /// session file, the served context and the `mNNNNN` refs never see it, and
-    /// the next request simply does not carry it. A no-op returning `None` when
-    /// no runtime is installed. Returns the band the context sits in.
+    /// does — arm the rendered text for the next request's tail. The nudge is
+    /// **ephemeral per request**, not per context: [`with_ephemeral_nudge`]
+    /// takes it and appends it to the OUTGOING request's tail only, so the text
+    /// never enters the live loop context, the session file (JSONL) or the
+    /// served `mNNNNN` refs, and it is consumed by that one request. It fires
+    /// once per band per crossing (the crossing state is what makes it
+    /// single-shot), so consecutive boundaries inside one band arm nothing. A
+    /// no-op returning `None` when no runtime is installed. Returns the band the
+    /// context sits in.
     pub async fn acp_turn_boundary(&self, model: &uh_types::ai::Model) -> Option<NudgeBand> {
         self.acp.as_ref()?;
         let settings = self.compaction_settings();
