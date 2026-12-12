@@ -4,12 +4,10 @@
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
-/// The clap derive declaration of the full argv surface: the single source of
-/// truth for which flags exist, their arity and help grouping. `parse_args`
-/// drives clap to do the real parsing (flag recognition, values, `--`,
-/// positionals, unknown/missing-value errors) and then maps the typed matches
-/// onto the legacy `Args`, adding only the argv-index bookkeeping the agent
-/// rewrite needs and the value validation the TS product performed.
+/// The full argv surface: which flags exist, their arity, their help grouping.
+/// `parse_args` drives clap to do the parsing (flag recognition, values, `--`,
+/// positionals, unknown/missing-value errors) and maps the typed matches onto
+/// `Args`, adding the argv-index bookkeeping the agent rewrite needs.
 #[derive(Debug, Clone, Parser)]
 #[allow(clippy::struct_excessive_bools)] // the CLI flag surface mirrors the TS `Args` verbatim
 #[command(

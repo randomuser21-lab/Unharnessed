@@ -154,10 +154,8 @@ fn clap_value_forms_and_multi_char_shorts() {
         parse(&["--model=gpt-5", "hi"]).model.as_deref(),
         Some("gpt-5")
     );
-    // A value given to a boolean flag is not a clap dump, and not an unknown
-    // option either: `--print` exists, the value is what it cannot take.
-    // (This expectation changed on purpose with the surface review; the
-    // previous message sent readers looking for a misspelt flag.)
+    // A value given to a boolean flag: the flag exists, the value is what it
+    // cannot take.
     assert_eq!(
         last_error(&parse(&["--print=1"])),
         "Option --print takes no value"

@@ -128,14 +128,14 @@ fn with_image_route_catalog<R>(
 }
 
 /// The full catalog resolution over `agent_dir` (the memo's slow path): the
-/// available models, the (provider, id) pairs whose request auth resolves,
-/// and each pair's resolved request auth.
-/// Build the catalog and tag it with `stamp` — the stat identity observed
-/// BEFORE the build. A credential write landing during the resolution
-/// therefore leaves the memo looking stale, and the next call rebuilds over
-/// the refreshed file. Tagging it with the post-build stamp instead (the
-/// earlier shape) made such a catalog look fresh forever while its auth maps
-/// predated the write, so a model added mid-run never resolved.
+/// available models, the (provider, id) pairs whose request auth resolves, and
+/// each pair's resolved request auth, tagged with `stamp`.
+///
+/// `stamp` is the identity observed BEFORE the build, so a credential write
+/// landing during the resolution leaves the memo looking stale and the next
+/// call rebuilds over the refreshed file. A post-build stamp would make that
+/// catalog look fresh forever while its auth maps predate the write, and a
+/// model added mid-run would never resolve.
 fn build_image_route_catalog(
     agent_dir: &std::path::Path,
     stamp: (AuthFileStamp, AuthFileStamp),

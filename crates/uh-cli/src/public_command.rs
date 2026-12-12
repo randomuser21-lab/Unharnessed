@@ -82,10 +82,8 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
         crate::stdout_page(&help);
         return handled();
     }
-    // Unreachable today: `args::help_request` only ever names a command clap
-    // declares, so the page above always renders. Kept as one honest message
-    // instead of a suggestion pointing at the `help` verb, which no longer
-    // exists.
+    // `args::help_request` only names commands clap declares, so the page above
+    // always renders; this arm answers if that ever stops holding.
     fail(
         format!("Unknown command: {}", path.join(" ")),
         Some(format!("Run \"{APP_NAME} --help\" for the command list.")),

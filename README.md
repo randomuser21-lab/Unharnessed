@@ -211,7 +211,7 @@ Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled
 An idle session doesn't need you to start its next turn. Three events do it:
 
 1. **A background `bash()` ends** after the cell that started it. The model gets `[bash-done pid:… exit:…]` and picks up from there: start a 20-minute build, end the turn, get woken when it's done.
-2. **A background command finishes**, or a scheduled wake comes due.
+2. **A detached `ipython` cell finishes**, on the same `[ipython-done]` notice.
 3. **A provider quota resets** (see [Providers and failover](#providers-and-failover)).
 
 In the terminal UI and ACP, the agent starts the turn itself and streams it like any other. With `-p`, the process waits for them before exiting, at most `--background-wait-ms` per wait (10 minutes by default, `0` for no wait), then kills what is still running.

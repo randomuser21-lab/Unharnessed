@@ -2,12 +2,10 @@
 //! the clap derive declares, rendered as a shell completion script or a roff
 //! man page.
 //!
-//! Both are generated from `<Cli as clap::CommandFactory>::command()` (through
-//! [`ClapSurface`], implemented next to the derive), never from a hand-kept
-//! flag list: nothing in this module names a flag or a subcommand, so a flag
-//! added to the derive - and the subcommand tree a later wave turns the
-//! surface into - reaches every generated script and the man page without a
-//! line changing here.
+//! Both are generated from `<Cli as clap::CommandFactory>::command()`, never
+//! from a hand-kept flag list: nothing here names a flag or a subcommand, so a
+//! new one reaches every generated script and the man page without a line
+//! changing in this module.
 
 use std::io::Write as _;
 
