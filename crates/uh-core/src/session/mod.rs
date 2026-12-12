@@ -547,7 +547,17 @@ impl BlockMasks {
         // The rebuild's own id index (entry id -> row) is the one this pass
         // resolves coverage with; it used to build a second, identical map.
         let mut masks = Self::none();
-        for block in journal.serving_on(served) {
+        let serving = journal.serving_on(served);
+        // Which serving block masks a given rank. The overlap refusal above
+        // already guarantees at most one active block per rank, so the first
+        // writer wins and no rank is attributed twice.
+        let mut masked_by: HashMap<&str, &crate::context::Block> = HashMap::new();
+        for block in &serving {
+            for id in block.masked_on(served) {
+                masked_by.entry(id).or_insert(block);
+            }
+        }
+        for block in serving {
             // One walk of the coverage, not two: the first loop used to collect
             // the ranks, and the second repeated it to record the mask.
             let mut masked: Vec<&str> = Vec::new();
@@ -572,19 +582,49 @@ impl BlockMasks {
                 }
                 masked.push(id);
             }
-            let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
-            masks.folds.insert(
-                block.entry_id.clone(),
-                crate::context::fold_line(&header, &block.block.summary, true),
-            );
+            // The outermost block that owns this rank: a fold line is served
+            // at the block row's position, so a block whose own row another
+            // active block covers has no position left — its summary is not a
+            // rank of the branch and the parent's header never names it.
+            // Serving it anyway put a summary inside the parent's coverage and
+            // left every `covered_by` echo pointing at an invisible block.
+            let root = outermost(block, &masked_by);
+            if !masked_by.contains_key(block.entry_id.as_str()) {
+                let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
+                masks.folds.insert(
+                    block.entry_id.clone(),
+                    crate::context::fold_line(&header, &block.block.summary, true),
+                );
+            }
             for id in masked {
                 masks
                     .covered
-                    .insert(id.to_string(), block.block.block_id.clone());
+                    .insert(id.to_string(), root.block.block_id.clone());
             }
         }
         masks
     }
+}
+
+/// The outermost serving block that owns `block`: itself when no active block
+/// masks its own row, else the top of the chain that does.
+///
+/// The walk is depth-bounded by the `visited` set, not by the journal: a
+/// hand-edited file can make two blocks mask each other's row, and the rebuild
+/// is infallible by contract, so it must terminate on any journal it folded.
+fn outermost<'a>(
+    block: &'a crate::context::Block,
+    masked_by: &HashMap<&str, &'a crate::context::Block>,
+) -> &'a crate::context::Block {
+    let mut root = block;
+    let mut visited: HashSet<&str> = HashSet::new();
+    while visited.insert(root.entry_id.as_str()) {
+        match masked_by.get(root.entry_id.as_str()) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    root
 }
 
 /// The index positions of `path` a rebuild renders, in served order.
@@ -1750,6 +1790,71 @@ mod rebuild_tests {
         assert!(all.contains("body one"), "{all}");
         assert!(all.contains("body two"), "{all}");
         assert!(!all.contains("<context-fold"), "{all}");
+    }
+
+    /// ONE LINE PER SERVED RANK: a block whose own row another active block
+    /// covers has no position on the branch any more — its fold line would sit
+    /// inside the parent's coverage, and the parent's header does not name it
+    /// (that header names ranks, and the child's summary is not a rank).
+    ///
+    /// Failure list (written before the fix):
+    /// (a) both blocks serve a fold line, so the served context carries two
+    ///     summaries for one rank set and the child's sits at a position the
+    ///     branch no longer renders — the `folds`-before-`covered` precedence;
+    /// (b) the ranks the child covers stay masked but are attributed to the
+    ///     child, so every surface that echoes `covered_by`
+    ///     (`AlreadyFolded`, `search_context`) names a block the model can see
+    ///     no line for.
+    #[test]
+    fn a_block_whose_own_line_is_covered_serves_no_fold_line() {
+        let rows = vec![
+            user("u1", None, 1, "child covered body"),
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "child summary"),
+            user("u2", Some("b1row"), 3, "sibling body"),
+            block(
+                "b2row",
+                Some("u2"),
+                4,
+                "b2",
+                &["b1row", "u2"],
+                "parent summary",
+            ),
+        ];
+        let context = build_session_context(&file(&rows), None);
+
+        let folds: Vec<String> = context
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message, AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD)
+            })
+            .map(text_of)
+            .collect();
+        assert_eq!(
+            folds.len(),
+            1,
+            "one fold line for the rank set the branch serves: {folds:?}"
+        );
+        assert!(
+            folds[0].contains("parent summary"),
+            "the served line is the outermost block's: {folds:?}"
+        );
+        let all = served(&context).join("\n");
+        assert!(!all.contains("child summary"), "(a) {all}");
+        assert!(!all.contains("child covered body"), "{all}");
+        assert!(!all.contains("sibling body"), "{all}");
+        // (b) The child's ranks are the parent's now: the only block the model
+        // can address is the one whose line it can see.
+        let owners: std::collections::HashSet<&str> = context
+            .folded
+            .iter()
+            .map(|hidden| hidden.block_id.as_str())
+            .collect();
+        assert_eq!(
+            owners,
+            std::collections::HashSet::from(["b2"]),
+            "covered ranks are attributed to the outermost block"
+        );
     }
 
     /// A fold line is a rendering: it never enters the served rows' ref space,

@@ -800,14 +800,15 @@ mod tests {
 
     // 24 (arch C2): the "on the branch" domain is what the branch RETAINS.
     //
-    // The report's damage sequence (a block whose own row another block covers
-    // is declared off-branch) does NOT reproduce: `BlockMasks` serves a block's
-    // fold line when the block is served, and that lookup runs BEFORE the
-    // covered lookup, so a covered block row still renders. What the report is
-    // right about is the domain itself: a block row and a transition row are
-    // `FileEntry::Custom`, which renders NO message, so they are in neither
-    // `rows` nor `folded` — and once the journal is read per branch, dropping
-    // them would ignore every transition the branch itself wrote.
+    // The report's damage sequence did reproduce until the pagoda's first step:
+    // `BlockMasks` tested the fold map BEFORE the covered map, so a block whose
+    // own row another block covered served a fold line anyway — two summaries
+    // for one rank set, the inner one at a position the branch no longer
+    // renders. That precedence is gone; what the report is right about is the
+    // domain itself: a block row and a transition row are `FileEntry::Custom`,
+    // which renders NO message, so they are in neither `rows` nor `folded` —
+    // and once the journal is read per branch, dropping them would ignore every
+    // transition the branch itself wrote.
     #[tokio::test]
     async fn t24_the_branch_domain_is_what_it_retains_not_what_it_renders() {
         let (mut session, refs) = foldable_big();
@@ -825,17 +826,20 @@ mod tests {
             created_at: "2024-01-01T00:00:00.000Z".to_string(),
         };
         session.append_compression_block(&outer).expect("append b2");
+        let b2_row = block_row_id(&session, "b2");
         let context = session.active_context();
-        // Refutation, recorded: the nested block does not hide the inner block's
-        // row — b1 still serves its own fold line, and the branch holds it.
+        // The nested block's own row is a covered rank like any other: it
+        // serves NO fold line (its summary has no position left), the outer
+        // block's line stands in its place, and the branch still RETAINS the
+        // row — that is the domain this case is about.
         assert!(
-            context.rows.iter().any(|row| row.entry_id == b1_row),
-            "the served block keeps its fold line even under another coverage"
+            context.rows.iter().all(|row| row.entry_id != b1_row),
+            "a block whose own line is covered serves no fold line"
         );
+        assert!(context.rows.iter().any(|row| row.entry_id == b2_row));
         assert!(context.folded.iter().all(|row| row.entry_id != b1_row));
         let ids = context.branch_entry_ids();
         assert!(ids.contains(b1_row.as_str()), "the block row is retained");
-        let b2_row = block_row_id(&session, "b2");
         assert!(
             ids.contains(b2_row.as_str()),
             "a block row renders nothing and is still on the branch"
