@@ -11,7 +11,9 @@
 //! saved conversations' screen: opening one, or a new one, lets go of the
 //! agent (it saves its kernel and exits on its own) and starts another on
 //! it, one conversation at a time. The agent's effective settings are read
-//! as it starts, for how it takes images. A message goes with the images
+//! as it starts, for how it takes images, and the screen over them
+//! (`/settings`) reads and writes them through the same client. A message
+//! goes with the images
 //! attached to it (files dropped on the terminal, the paths a terminal types for them
 //! taken as such; the clipboard's image, at Ctrl+V or at a Cmd+V the
 //! terminal pastes nothing for); one that takes an
@@ -52,6 +54,7 @@ use crate::view::{Edited, Editing, Ui};
 mod events;
 mod keys;
 mod menus;
+mod setting;
 mod protocol;
 mod queue;
 mod switch;

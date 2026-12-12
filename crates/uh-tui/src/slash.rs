@@ -71,6 +71,7 @@ pub(crate) enum Own {
     Effort,
     Todo,
     Panel,
+    Settings,
     Btw,
     Quit,
 }
@@ -78,7 +79,7 @@ pub(crate) enum Own {
 /// The screen's own commands: which one each is, the name of each, the other
 /// names it goes by, and what it does. The one list: the menu reads it, and
 /// so does the dispatcher (`runs`).
-const OWN: [(Own, &str, &[&str], &str); 8] = [
+const OWN: [(Own, &str, &[&str], &str); 9] = [
     (Own::New, "new", &[], "Starts a new conversation."),
     (
         Own::History,
@@ -94,6 +95,12 @@ const OWN: [(Own, &str, &[&str], &str); 8] = [
         "panel",
         &[],
         "Shows the kernel's servers and variables.",
+    ),
+    (
+        Own::Settings,
+        "settings",
+        &[],
+        "Shows the agent's settings, and writes them.",
     ),
     (
         Own::Btw,
@@ -568,6 +575,7 @@ mod tests {
                 "effort",
                 "todo",
                 "panel",
+                "settings",
                 "btw",
                 "quit"
             ]
@@ -609,7 +617,8 @@ mod tests {
             names("/re").unwrap(),
             ["review", "regoal", "skill:review", "history"]
         );
-        assert_eq!(names("/ti").unwrap(), ["skill:tidy"]);
+        // `/settings` has "ti" further in: it comes after the name that starts with it.
+        assert_eq!(names("/ti").unwrap(), ["skill:tidy", "settings"]);
         assert_eq!(names("/lou").unwrap(), ["skill:Loud"]);
         assert_eq!(names("/ex").unwrap(), ["quit"]);
         assert_eq!(names("/auto").unwrap(), Vec::<String>::new());

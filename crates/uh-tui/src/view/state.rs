@@ -12,6 +12,7 @@ use crate::message::Attached;
 use crate::message::Message;
 use crate::past::Past;
 use crate::pick::Pick;
+use crate::settings::Sheet;
 use crate::slash::{self, Slash};
 
 /// The files offered for the `@` word being written in the message box.
@@ -140,6 +141,8 @@ pub(crate) struct Ui {
     pub hover: Option<Fold>,
     /// The saved conversations' screen, while it does.
     pub history: Option<History>,
+    /// The agent's settings, in the conversation's place (`/settings`).
+    pub sheet: Option<Sheet>,
     /// The menu open over the message box: the models, or the reasoning effort.
     pub pick: Option<Pick>,
     /// The read-only plan panel is open over the conversation (`/todo`, Ctrl+Y).
@@ -180,6 +183,7 @@ impl Default for Ui {
             top: None,
             hover: None,
             history: None,
+            sheet: None,
             pick: None,
             todo: false,
             slid: None,

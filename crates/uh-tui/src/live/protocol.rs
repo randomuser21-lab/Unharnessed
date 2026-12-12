@@ -66,6 +66,11 @@ impl Session {
                     }
                 }
                 self.chat.received(now, frame);
+                // A write the screen made was taken: what the agent now has
+                // is read from it, not from what the screen hoped.
+                if self.chat.settings.takes_reread() {
+                    self.read_settings();
+                }
                 self.offer();
                 self.rewound(now);
                 if matches!(self.stage, Stage::Opening(_)) {

@@ -9,7 +9,7 @@ use crate::chat::Chat;
 use crate::connect::Spot;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
-use crate::models::{connected, maker, matching, specs, Model, NO_KEY};
+use crate::models::{connected, maker, matching, reference, specs, Model, NO_KEY};
 use crate::motion::progress;
 use crate::providers::Provider;
 use crate::text::{fit, glyphs, width, width_of, Glyph, Ink};
@@ -40,6 +40,10 @@ pub(crate) struct Models {
 #[derive(Clone)]
 pub(crate) enum Pick {
     Models(Models),
+    /// The models' menu opened from the settings screen, for one of the
+    /// agent's keys: what it picks is written to that key instead of the
+    /// session's model.
+    Setting { key: String, models: Models },
     Effort,
 }
 
@@ -50,6 +54,18 @@ impl Models {
         let mut models = Models::default();
         let shown = models.shown(chat);
         let current = |model: &&Model| Some(&model.value) == chat.chosen.as_ref();
+        models.at = shown.iter().position(current).unwrap_or(0);
+        models.reveal(shown.len());
+        models
+    }
+
+    /// The menu opens on the model a setting holds (`provider/model-id`),
+    /// or on the first when that key holds none of them.
+    #[must_use]
+    pub(crate) fn holding(chat: &Chat, held: &str) -> Models {
+        let mut models = Models::default();
+        let shown = models.shown(chat);
+        let current = |model: &&Model| reference(model) == held;
         models.at = shown.iter().position(current).unwrap_or(0);
         models.reveal(shown.len());
         models
@@ -184,7 +200,7 @@ pub(crate) fn draw(
 ) -> Option<(u16, Vec<Area>)> {
     let column = usize::from(area.3);
     match pick {
-        Pick::Models(models) => {
+        Pick::Models(models) | Pick::Setting { models, .. } => {
             let (wide, entries) = models_entries(models, chat, ui, column, room(area));
             frame(canvas, area, wide, entries)
         }

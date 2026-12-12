@@ -319,6 +319,10 @@ impl Desk {
             history.show(to);
             return;
         }
+        if let Some(sheet) = &mut self.ui.sheet {
+            sheet.show(to);
+            return;
+        }
         // At its end, it follows what comes.
         self.ui.top = (to < self.screen.most).then_some(to);
     }
