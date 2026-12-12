@@ -27,6 +27,7 @@ use engine::{build_headless_engine, build_headless_engine_parts_with_lease};
 use prompts::run_prompts_and_emit;
 
 pub use engine::ProviderTargetSlot;
+pub(crate) use engine::{read_provider_target, write_provider_target};
 /// The two engine pieces the scripted-provider seam borrows; nothing else
 /// reaches them through this module, and the seam is debug-only.
 #[cfg(debug_assertions)]

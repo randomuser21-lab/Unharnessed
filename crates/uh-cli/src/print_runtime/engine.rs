@@ -3,7 +3,6 @@
 //! modes share. The faux-script seam (`UNHARNESSED_FAUX_SCRIPT`) drives the
 //! same assembly without the network (verification harness only).
 
-use std::sync::PoisonError;
 
 use uh_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use uh_agent::types::Model as AgentModel;
@@ -23,6 +22,31 @@ use crate::mode::RunOptions;
 /// The switchable provider target the session's stream reads per call
 /// (shared with the ACP mode, whose picker model switches swap it live).
 pub use uh_core::session_engine::provider_adapter::ProviderTargetSlot;
+
+/// Read the shared provider-target slot.
+///
+/// The slot is `uh-core`'s type and the ACP daemon shares it, so it uses
+/// `std`'s lock, which poisons when a thread panicked mid-access. The value is
+/// still readable in that case, and every lock this crate owns (all
+/// `parking_lot`) recovers instead of propagating a panic — so this crate does
+/// the same with the one lock it does not own. `expect` here would only add a
+/// second panic path to a slot another component writes.
+pub(crate) fn read_provider_target(
+    slot: &ProviderTargetSlot,
+) -> Option<uh_core::session_engine::provider_adapter::ProviderTarget> {
+    slot.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Replace the shared provider-target slot's value (same policy as
+/// [`read_provider_target`]).
+pub(crate) fn write_provider_target(
+    slot: &ProviderTargetSlot,
+    target: Option<uh_core::session_engine::provider_adapter::ProviderTarget>,
+) {
+    *slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = target;
+}
 
 /// The assembled headless engine plus the model and request auth it runs
 /// on, so host transports can drive session-command executors
@@ -238,16 +262,8 @@ fn route_authoritative_stream_fn(
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target.lock().clone();
-            // The provider-target slot is uh-core's type (the daemon shares
-            // it), so its lock policy is not this crate's to change: every
-            // lock this crate owns is a `parking_lot` one that cannot poison.
             let target = armed
-                .or_else(|| {
-                    provider_target
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone()
-                })
+                .or_else(|| read_provider_target(&provider_target))
                 .expect("provider target set before the first stream");
             let ProviderTarget {
                 api_key,

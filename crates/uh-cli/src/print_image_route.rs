@@ -270,9 +270,7 @@ pub(crate) fn headless_image_model_router(
                 );
             let session_model = armed_capture
                 .or_else(|| {
-                    decide_provider_target
-                        .read()
-                        .expect("provider target lock")
+                    crate::print_runtime::read_provider_target(&decide_provider_target)
                         .as_ref()
                         .map(|target| target.model.clone())
                 })
@@ -294,6 +292,12 @@ pub(crate) fn headless_image_model_router(
             // (TS resolves the auth at request time and fails the turn
             // before any request leaves; the port refuses the reference
             // up front).
+            // The memo hit costs two `stat`s (the auth.json/models.toml
+            // identity) and a clone per batch; the expensive resolution it
+            // skips ran once, inside the engine build's `spawn_blocking` — see
+            // `prebuild_image_route_catalog`. A rebuild here means a credential
+            // or models file changed mid-run, where doing the work inline on
+            // this thread is the point: it is one batch, not every batch.
             let (available, resolvable_auth) = image_route_catalog(&decide_agent_dir);
             uh_core::models::resolve_image_model_override(
                 &uh_core::models::ImageModelRoutingInputs {
@@ -327,12 +331,10 @@ pub(crate) fn headless_image_model_router(
                 // other lock held, and `armed_from` is taken again only to
                 // store it: the auth resolution below reaches the catalog
                 // memo, which does I/O, and no lock may be held across that.
-                let captured = armed_from.lock().is_none().then(|| {
-                    provider_target
-                        .read()
-                        .expect("provider target lock")
-                        .clone()
-                });
+                let captured = armed_from
+                    .lock()
+                    .is_none()
+                    .then(|| crate::print_runtime::read_provider_target(&provider_target));
                 // The routed model's request auth comes from the same memo
                 // `decide()` filled (agent dir + auth.json/models.toml stat
                 // identity): the arm reuses that resolution instead of
@@ -360,7 +362,7 @@ pub(crate) fn headless_image_model_router(
                 // still holds from one a mid-run `/model` switch rewrote
                 // (without this write the guard always passes).
                 *armed_to.lock() = Some(target.clone());
-                *provider_target.write().expect("provider target lock") = Some(target);
+                crate::print_runtime::write_provider_target(&provider_target, Some(target));
             } else {
                 // Restore the captured session target ONLY when the slot
                 // still holds the routed target the arm wrote: a mid-run
@@ -369,10 +371,7 @@ pub(crate) fn headless_image_model_router(
                 // the pre-route model.
                 let captured = armed_from.lock().take();
                 let routed = armed_to.lock().take();
-                let current = provider_target
-                    .read()
-                    .expect("provider target lock")
-                    .clone();
+                let current = crate::print_runtime::read_provider_target(&provider_target);
                 // The full serving target, credentials included: an ACP
                 // model switch may keep the same model id while rotating
                 // its api key or headers, and the guard must treat that
@@ -388,7 +387,7 @@ pub(crate) fn headless_image_model_router(
                 };
                 if still_routed {
                     if let Some(target) = captured.or(current) {
-                        *provider_target.write().expect("provider target lock") = Some(target);
+                        crate::print_runtime::write_provider_target(&provider_target, Some(target));
                     }
                 }
             }
