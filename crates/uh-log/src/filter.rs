@@ -31,12 +31,23 @@ impl Filter {
                 continue;
             }
             if let Some((target, level)) = part.split_once('=') {
+                // A trailing `::` names the same subtree as the prefix alone:
+                // `uh_core::=debug` must not become a prefix no target can
+                // match (`uh_core::` plus a segment boundary).
+                let target = target.trim().trim_end_matches("::");
+                if target.is_empty() || target.contains('[') {
+                    // EnvFilter's span/field syntax (`uh_core[span]=debug`) and
+                    // an empty target (`=trace`) name nothing a module path
+                    // here can match: keeping them would only raise the level
+                    // hint for the whole process.
+                    rejected.push(part.to_string());
+                    continue;
+                }
                 match parse_level(level.trim()) {
                     // The last directive for a target wins, so appending a more
                     // restrictive one can switch a subtree off:
                     // `info,uh_core=debug,uh_core=off` ends at `off`.
                     Some(level) => {
-                        let target = target.trim();
                         match directives.iter_mut().find(|(name, _)| name == target) {
                             Some(slot) => slot.1 = level,
                             None => directives.push((target.to_string(), level)),
