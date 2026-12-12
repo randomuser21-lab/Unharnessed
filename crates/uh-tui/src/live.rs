@@ -209,6 +209,10 @@ enum Job {
 /// Where the session is with the agent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    /// Nothing asked yet: the session is built before its first request, and
+    /// no answer can be meant for it. A stage carrying an id here would be a
+    /// placeholder matching a real request one day.
+    Fresh,
     /// `initialize` asked: its request.
     Starting(i64),
     /// The saved conversation the agent holds is looked for (`session/list`).
@@ -515,7 +519,7 @@ fn new_session(start: Start, agent: Agent, tell: Tell, comes: Receiver<Came>, ui
         desk: Desk::new(ui),
         chat: Chat::default(),
         agent: Some(agent),
-        stage: Stage::Opening(0),
+        stage: Stage::Fresh,
         owed: start.choose,
         commands: Arc::default(),
         edit: None,
