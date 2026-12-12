@@ -10,8 +10,7 @@ methods, so the agent writes ordinary Python:
 
 Credentials live in the host's ``auth.json`` (single store, survives kernel
 rebuilds). This module reads that file directly for the common case; an expired
-token is unavailable (no credential refresh exists). Interactive login
-runs host-side, never here.
+token is unavailable (no credential refresh exists).
 """
 
 from __future__ import annotations
@@ -56,7 +55,8 @@ class NotEnabled(RuntimeError):
         self.server = server
         super().__init__(
             f"The '{server}' integration is not enabled: no credentials found. "
-            f"Tell the user to run `/mcp login {server}` in Unharnessed to connect it. "
+            f"Tell the user to configure credentials for '{server}' in the MCP settings "
+            f"(mcpServers / auth.json) to connect it. "
             f"Do not ask them to set environment variables."
         )
 
@@ -66,14 +66,21 @@ class McpToolError(RuntimeError):
 
 
 def _agent_dir() -> Path:
-    """Resolve the Unharnessed config dir the same way the rest of the runtime does."""
-    raw = (
-        os.environ.get("UNHARNESSED_CODING_AGENT_DIR")
-        or str(Path.home() / ".unharnessed")
-    )
-    # resolve() so a relative env override reads auth.json from the right place,
-    # not relative to the kernel's cwd.
-    return Path(raw).expanduser().resolve()
+    """The Unharnessed config dir, resolved exactly like the host.
+
+    Mirrors crates/uh-types/src/platform/dirs.rs: a leading ``~``/``~/`` in the
+    env override is expanded, any other value passes through untouched (a
+    relative override stays relative; no ``resolve()``), and the default is
+    ``<home>/.unharnessed``.
+    """
+    raw = os.environ.get("UNHARNESSED_CODING_AGENT_DIR")
+    if raw:
+        if raw == "~":
+            return Path.home()
+        if raw.startswith("~/"):
+            return Path.home() / raw[2:]
+        return Path(raw)
+    return Path.home() / ".unharnessed"
 
 
 # Cached auth.json documents, keyed by path. A hit is validated against the
@@ -203,29 +210,33 @@ def _open_http_transport(
     """
     import inspect  # noqa: PLC0415
 
-    if "headers" in inspect.signature(transport).parameters:
+    parameters = inspect.signature(transport).parameters
+    if "http_client" in parameters:
+        # Preferred even when headers= also exists: only an explicit client
+        # lets us keep redirects disabled (a redirecting endpoint must not
+        # receive the bearer header).
+        import httpx2  # noqa: PLC0415
+
+        # SDK-factory timeouts; the read cap must outlast the caller's own deadline.
+        client = stack.enter_async_context(
+            httpx2.AsyncClient(
+                headers=headers,
+                timeout=httpx2.Timeout(30.0, read=read_timeout),
+                follow_redirects=False,
+            )
+        )
+
+        async def _streams() -> Any:
+            return await stack.enter_async_context(transport(url, http_client=await client))
+
+        return _streams()
+    if "headers" in parameters:
+        # This SDK shape owns its httpx client and always follows redirects:
+        # there is no hook to disable them. Best effort only.
         return stack.enter_async_context(transport(url, headers=headers))
-    if "http_client" not in inspect.signature(transport).parameters:
-        raise RuntimeError(
-            f"unsupported mcp streamable-HTTP client signature: {tuple(inspect.signature(transport).parameters)}"
-        )
-    # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
-    import httpx2  # noqa: PLC0415
-
-    # SDK-factory timeouts; the read cap must outlast the caller's own deadline.
-    # No redirects: a redirecting endpoint must not receive the bearer header.
-    client = stack.enter_async_context(
-        httpx2.AsyncClient(
-            headers=headers,
-            timeout=httpx2.Timeout(30.0, read=read_timeout),
-            follow_redirects=False,
-        )
+    raise RuntimeError(
+        f"unsupported mcp streamable-HTTP client signature: {tuple(parameters)}"
     )
-
-    async def _streams() -> Any:
-        return await stack.enter_async_context(transport(url, http_client=await client))
-
-    return _streams()
 
 
 def _tool_row(tool: Any) -> dict[str, Any]:
@@ -253,10 +264,11 @@ class McpIntegration:
     #: ``mcp:<server>`` and the mcpServers settings key).
     server: str = ""
 
-    #: Remote MCP endpoint. Required unless a subclass overrides ``_open_streams``.
+    #: Remote MCP endpoint. Required unless a subclass overrides ``_open_session``.
     url: str | None = None
 
-    #: Optional env var holding a static bearer token (used instead of auth.json OAuth).
+    #: Optional env var holding a static bearer token (used instead of a stored
+    #: credential in auth.json).
     bearer_token_env: str | None = None
 
     def __init__(self) -> None:

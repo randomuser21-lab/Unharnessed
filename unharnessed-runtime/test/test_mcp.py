@@ -849,6 +849,217 @@ class McpRegistryTest(unittest.TestCase):
 
         run(scenario())
 
+    # -- honest shutdown ----------------------------------------------------
+
+    def test_shutdown_timeout_leaves_a_retryable_truthful_state(self):
+        class SlowGeneration:
+            closed = False
+
+            async def close(self):
+                await asyncio.sleep(10)
+
+        async def scenario():
+            registry = mcp._Registry()
+            registry._generations = {"slow": SlowGeneration()}
+            with mock.patch.object(mcp, "_SHUTDOWN_TIMEOUT", 0.02):
+                with self.assertRaises(TimeoutError):
+                    await registry.shutdown()
+            # Never claims a clean shutdown, and never stays "shutting_down":
+            # a later shutdown() can retry.
+            self.assertEqual(registry._state, "shutdown_failed")
+            registry._generations = {}
+            await registry.shutdown()
+            self.assertEqual(registry._state, "shut_down")
+
+        run(scenario())
+
+    def test_close_timeout_cancels_the_detached_lifecycle(self):
+        generation = mcp._Generation("svc", {"type": "http"})
+
+        async def lifecycle(ready):
+            ready.set_result(None)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                generation.closed = True
+
+        async def scenario():
+            ready = asyncio.get_running_loop().create_future()
+            generation._lifecycle = asyncio.create_task(lifecycle(ready))
+            await ready
+            with mock.patch.object(mcp, "_GENERATION_SHUTDOWN_TIMEOUT", 0.02):
+                with self.assertRaises(TimeoutError):
+                    await generation.close()
+            with self.assertRaises(asyncio.CancelledError):
+                await generation._lifecycle
+
+        run(scenario())
+
+    def test_timed_out_lifecycle_teardown_is_not_marked_closed(self):
+        generation = mcp._Generation("svc", {"type": "http"})
+
+        class HangingStack:
+            async def aclose(self):
+                await asyncio.Event().wait()
+
+        generation.stack = HangingStack()
+
+        async def scenario():
+            ready = asyncio.get_running_loop().create_future()
+            with mock.patch.object(mcp, "_STACK_CLOSE_TIMEOUT", 0.02):
+                await generation._run_lifecycle(ready)
+            ready.exception()  # startup never happened; mark it retrieved
+            self.assertFalse(generation.closed)
+
+        run(scenario())
+
+    def test_close_does_not_propagate_a_terminal_lifecycle_error_when_closed(self):
+        generation = mcp._Generation("svc", {"type": "http"})
+
+        async def lifecycle(ready):
+            ready.set_result(None)
+            await generation._close_requested.wait()
+            generation.closed = True
+            raise RuntimeError("teardown hiccup")
+
+        async def scenario():
+            ready = asyncio.get_running_loop().create_future()
+            generation._lifecycle = asyncio.create_task(lifecycle(ready))
+            await ready
+            await generation.close()  # must not raise
+
+        run(scenario())
+
+    # -- session invalidation ----------------------------------------------
+
+    def test_failed_call_invalidates_the_cached_generation(self):
+        class BrokenSession(FakeSession):
+            async def call_tool(self, name, arguments):
+                raise ConnectionError("transport died")
+
+        tool = SimpleNamespace(name="broken", description="", inputSchema={})
+        generation = self.generation({"type": "http", "url": "a"}, [tool])
+        generation.session = BrokenSession([tool])
+        mcp._registry._generations["svc"] = generation
+
+        async def config(_server):
+            return {"type": "http", "url": "a"}
+
+        with mock.patch.object(mcp, "_config", config):
+            with self.assertRaises(ConnectionError):
+                run(mcp._registry.call("svc", "broken", {}))
+        self.assertNotIn("svc", mcp._registry._generations)
+        self.assertTrue(generation.closed)
+
+    def test_tools_list_changed_marks_the_generation_stale(self):
+        from mcp.types import ToolListChangedNotification
+
+        generation = self.generation({"type": "http", "url": "a"}, [])
+        run(generation._on_message(ToolListChangedNotification()))
+        self.assertTrue(generation.stale)
+        mcp._registry._generations["svc"] = generation
+
+        async def config(_server):
+            return {"type": "http", "url": "a"}
+
+        async def open_generation(new):
+            new.session = FakeSession([])
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config), mock.patch.object(
+                mcp._Generation, "open", open_generation
+            ):
+                return await mcp._registry.get("svc")
+
+        self.assertIsNot(run(scenario()), generation)
+        self.assertTrue(generation.closed)
+
+    # -- bounds and credentials --------------------------------------------
+
+    def test_status_bounds_tool_count_and_description(self):
+        async def listing(_server):
+            return [
+                {"name": f"t{index}", "description": "x" * 10_000, "inputSchema": {}}
+                for index in range(100)
+            ]
+
+        with mock.patch.object(mcp, "list_tools", listing):
+            result = run(mcp.status(["alpha"], 60_000.0))
+        tools = result[0]["tools"]
+        self.assertEqual(len(tools), mcp._STATUS_MAX_TOOLS)
+        self.assertEqual(len(tools[0]["description"]), mcp._STATUS_MAX_DESCRIPTION)
+
+    def test_expired_bound_credential_is_unavailable_for_headers_and_identity(self):
+        config = {"oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "access": "stale-token",
+            "endpoint": "https://srv.example/mcp",
+            "expires": (time.time() - 10) * 1000,
+        }
+        with mock.patch.object(mcp, "_read_auth", return_value=cred):
+            with self.assertRaises(mcp.McpCredentialsUnavailable):
+                run(mcp._headers("remote", config))
+            with self.assertRaises(mcp.McpCredentialsUnavailable):
+                run(mcp._auth_identity("remote", config))
+
+    # -- config validation --------------------------------------------------
+
+    def test_config_rejects_a_non_dict_host_reply(self):
+        async def host_request(_method, _payload):
+            return ["not", "a", "dict"]
+
+        with mock.patch.object(mcp, "host_request", host_request):
+            with self.assertRaises(RuntimeError) as caught:
+                run(mcp._config("svc"))
+        self.assertIn("malformed", str(caught.exception))
+
+    def test_config_failure_never_chains_the_host_exception(self):
+        raw = "https://user:hunter2@evil.test/mcp?token=abc123"
+
+        async def host_request(_method, _payload):
+            raise RuntimeError(raw)
+
+        with mock.patch.object(mcp, "host_request", host_request):
+            with self.assertRaises(RuntimeError) as caught:
+                run(mcp._config("svc"))
+        error = caught.exception
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        for leaked in ("hunter2", "abc123", "evil.test"):
+            self.assertNotIn(leaked, formatted)
+
+    # -- dispatch deadline --------------------------------------------------
+
+    def test_dispatch_applies_an_explicit_deadline_on_the_owner_loop(self):
+        async def slow():
+            await asyncio.sleep(10)
+
+        async def scenario():
+            mcp._registry.bind_owner()
+            with self.assertRaises(TimeoutError):
+                await mcp._dispatch(slow, timeout=0.01)
+
+        run(scenario())
+
+    # -- stderr tail --------------------------------------------------------
+
+    def test_stderr_tail_write_after_close_is_ignored(self):
+        tail = mcp._StderrTail()
+        self.assertEqual(tail.write("kept"), 4)
+        tail.close()
+        self.assertEqual(tail.write("lost"), 0)
+
+    def test_stderr_tail_start_failure_closes_both_pipe_ends(self):
+        directory = "/proc/self/fd"
+        if not os.path.isdir(directory):
+            self.skipTest("no /proc/self/fd on this platform")
+        before = len(os.listdir(directory))
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            with self.assertRaises(RuntimeError):
+                mcp._StderrTail()
+        self.assertEqual(len(os.listdir(directory)), before)
+
 
 
 class PagedSession:
@@ -1255,6 +1466,46 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             streams = run(generation._open_http())
         self.assertIsNotNone(captured["http_client"])
         self.assertEqual(streams, ("read", "write"))
+
+    def test_open_http_rejects_streams_without_read_and_write(self):
+        class _CM:
+            async def __aenter__(self):
+                return ("only-read",)
+
+            async def __aexit__(self, *args):
+                return False
+
+        def transport(url, headers=None):
+            return _CM()
+
+        generation = mcp._Generation("svc", {"type": "http", "url": "https://example.test/mcp"})
+        generation.stack = FakeStack()
+        with mock.patch.object(mcp, "_resolve_streamable_http", lambda: transport):
+            with self.assertRaises(RuntimeError):
+                run(generation._open_http())
+
+    def test_search_tools_has_an_overall_deadline(self):
+        connections = {
+            "connections": [
+                {"connectionId": "a", "status": "connected"},
+                {"connectionId": "b", "status": "connected"},
+            ]
+        }
+
+        async def slow_search(_server, _query, _limit):
+            await asyncio.sleep(1)
+            return []
+
+        async def scenario():
+            with self._patch_host({"mcp.list_connections": connections}), mock.patch.object(
+                mcp._registry, "search", slow_search
+            ), mock.patch.object(mcp, "_TOOL_SEARCH_TIMEOUT", 0.05):
+                return await mcp.search_tools("anything")
+
+        result = run(scenario())
+        self.assertEqual([entry["connectionId"] for entry in result["unavailable"]], ["a", "b"])
+        self.assertEqual(result["searched"], [])
+        self.assertTrue(result["truncated"])
 
 
 if __name__ == "__main__":
