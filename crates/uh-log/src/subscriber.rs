@@ -24,6 +24,10 @@ struct SpanData {
     name: String,
     fields: Map<String, Value>,
     start: Instant,
+    /// How many live handles `tracing` holds on this span. `new_span` opens
+    /// it with one, `clone_span` adds one per clone, `try_close` drops one:
+    /// only the last drop emits the `span_end`.
+    refs: u64,
 }
 
 /// The process-wide subscriber: filter the event, serialize its fields.
@@ -82,6 +86,7 @@ impl Subscriber for HarnessSubscriber {
                 name: span.metadata().name().to_string(),
                 fields,
                 start: Instant::now(),
+                refs: 1,
             },
         );
         Id::from_u64(id)
@@ -99,6 +104,17 @@ impl Subscriber for HarnessSubscriber {
         }
     }
 
+    fn clone_span(&self, id: &Id) -> Id {
+        // A cloned handle (`Span::clone`, a span carried into another task)
+        // outlives the handle it came from: the sink must not close the span
+        // on the first drop, or the remaining clone loses its fields and the
+        // `span_end` reports a truncated duration.
+        if let Some(data) = self.spans().get_mut(&id.into_u64()) {
+            data.refs = data.refs.saturating_add(1);
+        }
+        id.clone()
+    }
+
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn enter(&self, _span: &Id) {}
@@ -106,11 +122,25 @@ impl Subscriber for HarnessSubscriber {
     fn exit(&self, _span: &Id) {}
 
     fn try_close(&self, id: Id) -> bool {
+        // One handle was dropped. Until the last one goes the span stays open:
+        // report it as still alive so `tracing` does not treat the span as
+        // closed while a clone can still record into it.
+        let data = {
+            let mut spans = self.spans();
+            let Some(data) = spans.get_mut(&id.into_u64()) else {
+                return false;
+            };
+            data.refs = data.refs.saturating_sub(1);
+            if data.refs > 0 {
+                return false;
+            }
+            let Some(data) = spans.remove(&id.into_u64()) else {
+                return false;
+            };
+            data
+        };
         // The span's last reference is gone: emit one `span_end` line with
         // its duration, then report the span as closed.
-        let Some(data) = self.spans().remove(&id.into_u64()) else {
-            return false;
-        };
         let mut entry = Map::new();
         entry.insert("ts".to_string(), Value::String(timestamp()));
         entry.insert("event".to_string(), Value::String("span_end".to_string()));
