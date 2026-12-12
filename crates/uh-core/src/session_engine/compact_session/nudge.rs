@@ -240,10 +240,14 @@ pub fn decide_boundary(
         state.last_nudge_tokens = input.estimate_tokens;
         return (state, BoundaryOutcome::default());
     };
-    // Honor the last forced turn: the model folded, or the context dropped out
-    // of the band the turn was issued in.
+    // Honor the last forced turn: the model folded. A context that DROPPED out
+    // of the band is not "honored", it is dropped — the `band < last` arm below
+    // clears `state.forced` outright, which is a different thing from honoring
+    // it (and the reason this test used to carry a second, unreachable term:
+    // `forced` is only ever set while `band == last`, so `band < forced.band`
+    // could only be true on a descent, which that arm erases).
     if let Some(forced) = state.forced.as_mut() {
-        if !forced.honored && (input.folds > forced.folds || band < forced.band) {
+        if !forced.honored && input.folds > forced.folds {
             forced.honored = true;
         }
     }
@@ -350,7 +354,7 @@ pub use crate::prompts::compress_tools::{COMPRESS_PHILOSOPHY, ONE_CALL_HINT};
 /// pivots, purpose, open questions, anchor refs, media URLs/file ids —, the
 /// PRIORITY order and the Format). Guarded by
 /// `tests/prompt_guards.rs::acp_writing_rules_reach_the_model_at_the_fold`.
-pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n\nYour summary is the ONLY record of the replaced conversation — a later reader must continue without the original, so every user request, purpose and task in the range must be captured. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.\n\nINTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.\n\nKEEP VERBATIM — never paraphrase or abbreviate:\n- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.\n- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).\n- Error messages and stack traces (exact text — needed to grep later).\n- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").\n- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").\n- Exact values: versions, config keys, thresholds, magic numbers; media URLs and file ids verbatim.\n- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase and mark it as a paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.\n- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").\n- Purpose behind significant actions (hypothesis, question, goal — not just what was done).\n- Open questions and unresolved TODOs.\n- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.\n- Message refs of key anchors (m00420, m00510–m00520) for decompress.\n\nDROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.\n\nPRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).\n\nFormat: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
+pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n\nThe originals stay in the session log, and `decompress` or `search_context` can bring them back — but reading them costs context again, so the summary must stand alone: every user request, purpose and task in the range is captured there, once. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.\n\nINTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.\n\nKEEP VERBATIM — never paraphrase or abbreviate:\n- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.\n- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).\n- Error messages and stack traces (exact text — needed to grep later).\n- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").\n- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").\n- Exact values: versions, config keys, thresholds, magic numbers; media URLs and file ids verbatim.\n- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase and mark it as a paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.\n- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").\n- Purpose behind significant actions (hypothesis, question, goal — not just what was done).\n- Open questions and unresolved TODOs.\n- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore in every later summary — carrying is not a directive to re-execute unconfirmed.\n- Message refs of key anchors (m00420, m00510–m00520) for decompress.\n\nDROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.\n\nPRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).\n\nFormat: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
 
 /// The gentle efficiency header (billion-context `efficiencyNote`, MIT): a
 /// nudge to compress early, not an overflow warning.
@@ -360,10 +364,30 @@ pub const GENTLE_HEADER: &str = "This is an efficiency nudge to compress early a
 pub const EMERGENCY_HEADER: &str =
     "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.";
 
+/// The engine-issued frame both voices share: the nudge rides the request tail,
+/// i.e. AFTER the user's own message, so without this line the model reads a
+/// fresh instruction and abandons the turn it was in.
+pub const NOT_A_NEW_TASK: &str =
+    "This is an efficiency nudge (engine-issued, not a new task): keep working on the task you were on.";
+
+/// The one way out of a fold request, in every voice: a model that can fold
+/// nothing legally must be able to say so instead of inventing a summary or a
+/// range. Without it the only sanctioned answer is a fold.
+pub const REFUSAL_RIGHT: &str =
+    "If nothing can be folded safely, say so in one line and continue the task.";
+
+/// What the engine asks for when it wants a fold, in one place: the passive
+/// nudge and the FORCED turn both render it, so no rule can live in one path
+/// and be missing from the other (the escalation used to ask for a summary
+/// with none of the writing rules).
+pub const FOLD_REQUEST: &str = "FOLD REQUEST (engine-issued, not a new task; keep recent work unfolded): call `compress` on the oldest consumed ranges you are done with — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below. Fold a whole consumed range, never a sliver, and never a range you are still working from, and never a range under 1 250 tokens. Never write a `<context-fold …>` line yourself: only the harness renders a fold, and a hand-written one folds nothing.";
+
 /// The forced turn's request text: the engine's one escalation when a nudge was
-/// ignored. It is a NORMAL model-facing turn (journaled as a visible
-/// `context_compaction_request` row), so it repeats the actionable contract and
-/// nothing about the consumed percentage.
+/// ignored, and the text `/compact` admits in agent-driven mode. It is a NORMAL
+/// model-facing turn (journaled as a visible `context_compaction_request` row),
+/// so it carries the SAME rules as the nudge — the fold it asks for is the
+/// worst moment to write a summary blind — and nothing about the consumed
+/// percentage.
 pub const FORCED_TURN_REQUEST: &str = "Context compaction request (engine-issued, not a new task): the conversation has grown enough that consumed work should be folded now. Use the compress tool on the oldest consumed ranges you are done with — a self-contained summary plus the refs it covers — and keep recent work unfolded. If nothing can be folded safely, say so in one line and continue the task; do not answer this request with a summary of it.";
 
 /// Format a token count the billion-context way (`1.2K`).
@@ -373,6 +397,44 @@ fn format_k(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// Render the compressible ranges as the lines a fold request carries, oldest
+/// first. Empty when no span is offered.
+#[must_use]
+pub fn render_ranges(compressible_ranges: &[(String, String, usize, u64)]) -> String {
+    if compressible_ranges.is_empty() {
+        return "[No specific ranges detected — compress any consumed content.]".to_string();
+    }
+    let lines = compressible_ranges
+        .iter()
+        .map(|(start, end, msgs, tokens)| format!("  {start}–{end}  {msgs} msgs  {}", format_k(*tokens)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Compressible ranges ({}, oldest first):\n{lines}",
+        compressible_ranges.len()
+    )
+}
+
+/// The fold request both paths share: the philosophy, the writing rules and the
+/// caller's range list. `breakdown` (the raw-window line) is optional because
+/// the forced-turn row is journaled once and never carries it.
+fn fold_request(breakdown: &str, ranges: &str) -> String {
+    let mut parts: Vec<&str> = vec![
+        FOLD_REQUEST,
+        "",
+        COMPRESS_PHILOSOPHY,
+        "",
+        NUDGE_HOW_TO_COMPRESS,
+        "",
+    ];
+    if !breakdown.is_empty() {
+        parts.push(breakdown);
+        parts.push("");
+    }
+    parts.push(ranges);
+    parts.join("\n")
 }
 
 /// Render the model-visible nudge text for `voice`.
@@ -389,28 +451,13 @@ fn format_k(n: u64) -> String {
 /// The text never states a percentage: the model is asked to fold, not told
 /// how full it is.
 #[must_use]
-#[allow(clippy::needless_pass_by_value)]
 pub fn render_nudge(
     voice: NudgeVoice,
     breakdown: &str,
     compressible_ranges: Vec<(String, String, usize, u64)>,
     block_map: &str,
 ) -> String {
-    let ranges = if compressible_ranges.is_empty() {
-        "[No specific ranges detected — compress any consumed content.]".to_string()
-    } else {
-        let lines = compressible_ranges
-            .iter()
-            .map(|(start, end, msgs, tokens)| {
-                format!("  {start}–{end}  {msgs} msgs  {}", format_k(*tokens))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Compressible ranges ({}, oldest first):\n{lines}",
-            compressible_ranges.len()
-        )
-    };
+    let ranges = render_ranges(&compressible_ranges);
     let (header, closer) = match voice {
         NudgeVoice::Emergency => (
             EMERGENCY_HEADER,
@@ -421,11 +468,9 @@ pub fn render_nudge(
     let mut parts: Vec<&str> = vec![
         header,
         "",
-        breakdown,
+        NOT_A_NEW_TASK,
         "",
-        COMPRESS_PHILOSOPHY,
-        "",
-        NUDGE_HOW_TO_COMPRESS,
+        REFUSAL_RIGHT,
         "",
         &ranges,
     ];
@@ -433,8 +478,38 @@ pub fn render_nudge(
         parts.push("");
         parts.push(block_map);
     }
+    // The rules come LAST so nothing standing between them and the ranges can
+    // make the model fold before it has read how to write the summary.
+    let rules = fold_request(breakdown, "");
+    parts.push("");
+    parts.push(&rules);
     parts.push("");
     parts.push(closer);
+    parts.join("\n")
+}
+
+/// The one fold request the forced turn carries — the same rules and the same
+/// ranges as the nudge, plus the forced turn's own frame (why this turn exists,
+/// and that it must not be answered with a summary of itself).
+///
+/// The passive nudge is ephemeral and the escalation is the last request before
+/// the engine's generic summarizer takes over, so a rule that lives in only one
+/// of the two disappears at the moment a summary is actually written. Both go
+/// through [`fold_request`] and the same range renderer for that reason.
+#[must_use]
+pub fn render_fold_request(
+    window: u64,
+    compressible_ranges: &[(String, String, usize, u64)],
+    block_map: &str,
+) -> String {
+    let ranges = render_ranges(compressible_ranges);
+    let breakdown = format!("Context window: {window} tokens");
+    let rules = fold_request(&breakdown, &ranges);
+    let mut parts: Vec<&str> = vec![FORCED_TURN_REQUEST, "", &rules];
+    if !block_map.is_empty() {
+        parts.push("");
+        parts.push(block_map);
+    }
     parts.join("\n")
 }
 
@@ -645,6 +720,39 @@ mod tests {
         let (state, second) = decide_boundary(state, input(780_000, 1_000_000, 0, false));
         assert!(!second.force);
         assert_eq!(state.forced, None);
+    }
+
+    // Failure list for the honour bookkeeping (failures first):
+    //  a. a descent out of the band a forced turn was issued in leaves
+    //     `forced` set, so the escalation is blocked for the rest of the
+    //     session — it must be CLEARED, and clearing is not "honoring";
+    //  b. a fold at any later boundary fails to mark the turn honored, so the
+    //     next band may never escalate;
+    //  c. a turn is marked honored by a descent (the unreachable term this test
+    //     used to encode): "dropped out" and "was honored" are different
+    //     decisions for the NEXT band.
+    #[test]
+    fn a_descent_clears_the_forced_turn_instead_of_honoring_it() {
+        let (state, _) = decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, true));
+        let (state, forced) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        assert_eq!(
+            state.forced,
+            Some(ForcedTurn { band: NudgeBand::Eager, folds: 0, honored: false })
+        );
+        // Down into the early-growth band, no fold: the turn is gone, not
+        // honored (case a + c).
+        let (state, dropped) = decide_boundary(state, input(500_000, 1_000_000, 0, true));
+        assert_eq!(dropped.band, Some(NudgeBand::EarlyGrowth));
+        assert_eq!(dropped.nudge, None, "the way down never nudges");
+        assert_eq!(state.forced, None, "a descent must clear the forced turn");
+        // A fold inside the ORIGINAL band does mark it honored (case b): the
+        // next band is then free to escalate.
+        let (state, _) = decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, true));
+        let (state, forced) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        let (state, _) = decide_boundary(state, input(800_000, 1_000_000, 1, true));
+        assert!(state.forced.is_some_and(|turn| turn.honored));
     }
 
     #[test]
