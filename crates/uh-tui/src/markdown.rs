@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 
-use crate::cell::python;
+use crate::cell::{python_line, Open};
 use crate::line::Line;
 use crate::text::{glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{code, code_head, INK};
@@ -86,12 +86,31 @@ enum Container {
     },
 }
 
-/// A fenced block being read.
+/// A fenced block being read. Its rows go to the page as its lines are whole,
+/// so that a block still being written costs what came and not what it is.
 #[derive(Clone)]
 struct Fence {
     language: String,
-    text: String,
+    /// The block's first byte in the text, known with its first line: its
+    /// glyphs are timed from there.
     src: u32,
+    /// Whether its language band and the surface its code sits on are on the
+    /// page.
+    opened: bool,
+    /// The line of code being read, its newline not in yet, and the whole line
+    /// before it, whose rows wait for the one after: the last line of a block
+    /// is read whole.
+    text: String,
+    prev: Option<(u32, String)>,
+    /// The bytes of the block before `text`.
+    off: usize,
+    /// The column its code starts at and ends before, and the cells it gets;
+    /// no cells when the page cannot hold it, and then none of it is drawn.
+    from: usize,
+    to: usize,
+    room: usize,
+    /// The string its lines left open, when it is Python.
+    quote: Open,
 }
 
 /// A table being read: its rows of cells, the head's first.
@@ -427,8 +446,7 @@ fn dim(lines: &mut [Line], leaves: usize) {
 }
 
 /// The Markdown this screen reads.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn options() -> Options {
+fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
@@ -521,11 +539,40 @@ impl Growing {
         // copied from: a block that starts after it needs it to decide its gap.
         let mut held = false;
         for (event, start, end) in read {
-            if end <= *done {
+            let src = u32::try_from(start).unwrap_or(u32::MAX);
+            // A text arrives whole and leaves in pieces: a line of code still
+            // being written is one event, and the place the text is whole at
+            // can fall in the middle of it. What is whole of it is settled,
+            // the rest is laid out with the tail.
+            if matches!(&event, Event::Text(_)) {
+                if end <= *done {
+                    continue;
+                }
+                let from = start.max(*done);
+                let cut = next.min(end);
+                if from < cut {
+                    settled.event(Event::Text(CowStr::Borrowed(&text[from..cut])), src);
+                }
+                let after = next.max(start);
+                if after < end {
+                    start_tail(&mut tail, settled, &mut held);
+                    let tail = tail.as_mut().expect("a tail was made above");
+                    let rest = Event::Text(CowStr::Borrowed(&text[after..end]));
+                    tail.event(rest, src);
+                }
                 continue;
             }
-            let src = u32::try_from(start).unwrap_or(u32::MAX);
-            if end <= next {
+            // A block opens where it starts and closes where it ends: a block
+            // opened before the settled point and closed after it is open on
+            // both sides of it, as the page it is a row of is.
+            let pos = match &event {
+                Event::End(_) => end,
+                _ => start,
+            };
+            if pos < *done {
+                continue;
+            }
+            if pos < next {
                 settled.event(event, src);
                 continue;
             }
@@ -539,6 +586,13 @@ impl Growing {
             out.extend(tail.out.into_iter().skip(usize::from(held)));
         }
         out
+    }
+
+    /// How many bytes of the text are laid out whole, for a test of what is
+    /// drawn being what the whole page would draw.
+    #[cfg(test)]
+    pub(super) fn done(&self) -> usize {
+        self.0.as_ref().map_or(0, |grown| grown.done)
     }
 }
 
@@ -578,9 +632,23 @@ fn read(text: &str) -> Read<'_> {
 /// what is laid out before, and never before `done`, which was whole already.
 /// `None` when there is nowhere it can prove: then the page is laid out whole.
 fn settle(text: &str, read: &Read<'_>, done: usize) -> Option<usize> {
+    // The end of an item the text went on past, the next block of its list
+    // begun there: nothing that comes can renumber it, nor re-indent it.
+    let item = read
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, (event, _, end))| {
+            let next = read.get(at + 1)?;
+            (matches!(event, Event::End(TagEnd::Item)) && next.1 == *end).then_some(*end)
+        });
     let mut places: Vec<usize> = lines_settled(text).into_iter().flatten().collect();
+    places.extend(item);
     places.sort_unstable();
     places.dedup();
+    // The latest place that is whole, the text going on past it — so that a
+    // block it has closed there is closed by what came after it and not by the
+    // text ending there — else the one it was whole at a frame ago.
     let proven = places
         .into_iter()
         .rev()
@@ -592,20 +660,48 @@ fn settle(text: &str, read: &Read<'_>, done: usize) -> Option<usize> {
     }
 }
 
-/// The last blank lines of the text: where a block ends and the next one has
-/// not begun. Two of them, since the last is often the text's own end, which
-/// is no place to stop at.
-fn lines_settled(text: &str) -> [Option<usize>; 2] {
+/// The two places the text's own lines say are whole: the last blank line
+/// outside a code fence, which is where a block ends and the next one has not
+/// begun, and the last line of a fence that has a line after it — a line of a
+/// block that is still open never changes, and the block's last rows do.
+fn lines_settled(text: &str) -> [Option<usize>; 4] {
+    // Two of each: the last is often the text's own end, which is no place to
+    // stop at, and the one before it then is.
     let mut blank = [None; 2];
+    let mut fence_line = [None; 2];
+    let mut fence = false;
+    // The end of the last whole line of the fence read so far, and of the one
+    // before it: the line being written may still change, so one is held back.
+    let mut last = None;
+    let mut before = None;
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         let end = at + line.len();
-        if empty(line) {
+        if line.trim_start().starts_with("```") {
+            if fence {
+                // Its closing fence: its code is whole to its last line.
+                if let Some(at) = last.or(before) {
+                    fence_line = [fence_line[1], Some(at)];
+                }
+            }
+            fence = !fence;
+            last = None;
+            before = None;
+        } else if fence {
+            let whole = line.ends_with('\n');
+            if whole {
+                before = last;
+                last = Some(end);
+            }
+            if let Some(at) = if whole { before } else { last } {
+                fence_line = [fence_line[1], Some(at)];
+            }
+        } else if empty(line) {
             blank = [blank[1], Some(end)];
         }
         at = end;
     }
-    blank
+    [blank[0], blank[1], fence_line[0], fence_line[1]]
 }
 
 /// Whether a line of the text holds none of the page's rows: blank, or nothing
@@ -614,11 +710,30 @@ fn empty(line: &str) -> bool {
     (line.chars()).all(|ch| matches!(ch, '>' | '\n' | '\r' | ' ' | '\t'))
 }
 
-/// Whether `at` is a place the text stops being whole at: no event of its
-/// reading runs across it, so no block of it has rows laid out on both sides.
+/// Whether `at` is a place the text stops being whole at: no row laid out so
+/// far belongs to a block that runs across it, and what is open there is open
+/// in a longer text too.
 fn whole(read: &Read<'_>, at: usize) -> bool {
-    read.iter()
-        .all(|(_, start, end)| !(*start < at && at < *end))
+    // A line of code still being written: the one event a place inside it
+    // splits, its rows before `at` being whole all the same.
+    let fence = read.iter().any(|(event, start, end)| {
+        *start < at && at < *end && matches!(event, Event::Start(Tag::CodeBlock(_)))
+    });
+    read.iter().all(|(event, start, end)| {
+        if !(*start < at && at < *end) {
+            return true;
+        }
+        match event {
+            // A block or a list that goes on after the place: the rows it has
+            // laid out are rows of it still, and its state holds what follows.
+            Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote(_) | Tag::CodeBlock(_))
+            | Event::End(TagEnd::List(_) | TagEnd::Item | TagEnd::BlockQuote(_) | TagEnd::CodeBlock) => {
+                true
+            }
+            Event::Text(_) => fence,
+            _ => false,
+        }
+    })
 }
 
 impl Page {
@@ -684,14 +799,9 @@ impl Page {
     }
 
     fn event(&mut self, event: Event<'_>, src: u32) {
-        if let Some(fence) = &mut self.fence {
+        if self.fence.is_some() {
             match event {
-                Event::Text(text) => {
-                    if fence.text.is_empty() {
-                        fence.src = src;
-                    }
-                    fence.text.push_str(&text);
-                }
+                Event::Text(text) => self.code(&text, src),
                 Event::End(TagEnd::CodeBlock) => self.fenced(),
                 _ => {}
             }
@@ -764,10 +874,21 @@ impl Page {
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.gap();
+                // Where its code sits: after the bars of what holds it, and
+                // two cells in from the surface it sits on.
+                let from = width(&self.prefix(false));
+                let to = self.width;
                 self.fence = Some(Fence {
                     language,
-                    text: String::new(),
                     src,
+                    opened: false,
+                    text: String::new(),
+                    prev: None,
+                    off: 0,
+                    from,
+                    to,
+                    room: to.saturating_sub(from + 4),
+                    quote: Open::default(),
                 });
             }
             Tag::List(first) => {
@@ -876,18 +997,19 @@ impl Page {
         }
     }
 
-    /// The fenced block read: its language on a band, when the model gave
-    /// one, then its code on a face of its own, the page's width.
-    fn fenced(&mut self) {
-        let Some(fence) = self.fence.take() else {
+    /// The language band of the fence being read and the surface its code sits
+    /// on, the page's width: they come with its first line, which is where the
+    /// block's bytes are known.
+    fn fence_open(&mut self, src: u32) {
+        let Some(fence) = self.fence.as_mut() else {
             return;
         };
-        let from = width(&self.prefix(false));
-        let to = self.width;
-        let room = to.saturating_sub(from + 4);
-        if room == 0 {
+        if fence.opened {
             return;
         }
+        fence.opened = true;
+        fence.src = src;
+        let (from, to) = (fence.from, fence.to);
         // Its language on a band; then, as under every title, a row before the code.
         if !fence.language.is_empty() {
             let label = glyphs(&fence.language, Ink::faint(), fence.src);
@@ -895,22 +1017,87 @@ impl Page {
                 .push(Line::at(from + 2, label).on(code_head(), from, to));
         }
         self.out.push(Line::surface(code(), from, to));
-        let text = fence.text.strip_suffix('\n').unwrap_or(&fence.text);
-        let coloured = if matches!(fence.language.as_str(), "python" | "py") {
-            python(text, fence.src)
-        } else {
-            glyphs(text, Ink::text(), fence.src)
+    }
+
+    /// A line of the fence being read: its rows go to the page as it is whole,
+    /// so that a block still being written costs the lines that came.
+    fn code(&mut self, text: &str, src: u32) {
+        if self.fence.as_ref().is_none_or(|fence| fence.room == 0) {
+            return;
+        }
+        self.fence_open(src);
+        let Some(fence) = self.fence.as_mut() else {
+            return;
         };
-        for row in wrap_hard(coloured, room) {
-            self.out.push(Line::at(from + 2, row).on(code(), from, to));
+        fence.text.push_str(text);
+        // Everything before the line still being written is whole, and the one
+        // before that is read whole with it: the last line of the block is
+        // laid out with the fence's closing row.
+        let Some(last) = fence.text.rfind('\n') else {
+            return;
+        };
+        let rest = fence.text.split_off(last + 1);
+        let whole = std::mem::replace(&mut fence.text, rest);
+        for line in whole.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let at = fence.src.saturating_add(u32::try_from(fence.off).unwrap_or(u32::MAX));
+            fence.off += line.len();
+            if let Some((was, prev)) = fence.prev.replace((at, body.to_string())) {
+                code_rows(fence, &mut self.out, was, &prev);
+            }
+        }
+    }
+
+    /// The fenced block read: its last line, then the surface under its code.
+    fn fenced(&mut self) {
+        let Some(fence) = self.fence.take() else {
+            return;
+        };
+        if fence.room == 0 {
+            return;
+        }
+        let (from, to, src) = (fence.from, fence.to, fence.src);
+        self.fence = Some(fence);
+        // A block of nothing is read with no line at all: its band and its
+        // surface come with its end, and a row of no code under them.
+        self.fence_open(src);
+        let Some(fence) = self.fence.as_mut() else {
+            return;
+        };
+        let had = fence.prev.is_some();
+        if let Some((at, prev)) = fence.prev.take() {
+            code_rows(fence, &mut self.out, at, &prev);
+        }
+        // The line its newline never came for: nothing of it when the block
+        // ended on one and had lines before.
+        let last = std::mem::take(&mut fence.text);
+        let at = fence
+            .src
+            .saturating_add(u32::try_from(fence.off).unwrap_or(u32::MAX));
+        if !last.is_empty() || !had {
+            code_rows(fence, &mut self.out, at, &last);
         }
         self.out.push(Line::surface(code(), from, to));
     }
 }
 
+/// One whole line of a fence's code goes to the page: its glyphs, coloured the
+/// way this terminal colours code, on the surface the block sits on, as many
+/// rows as the page is narrow. `at` is its first byte in the text.
+fn code_rows(fence: &mut Fence, out: &mut Vec<Line>, at: u32, line: &str) {
+    let coloured = if matches!(fence.language.as_str(), "python" | "py") {
+        python_line(line, at, &mut fence.quote)
+    } else {
+        glyphs(line, Ink::text(), at)
+    };
+    for row in wrap_hard(coloured, fence.room) {
+        out.push(Line::at(fence.from + 2, row).on(code(), fence.from, fence.to));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{healed, render};
+    use super::{healed, render, Growing};
     use crate::text::Ink;
 
     // Listed before the code: Python's power operator in a fenced block, in
@@ -1016,6 +1203,102 @@ mod tests {
         let back = super::kept(&mut pages, three, 40, Ink::text());
         let unkept = render(three, 40, Ink::text());
         assert_eq!(format!("{unkept:?}"), format!("{back:?}"));
+    }
+
+    // Listed before the code, how a settled point can be the wrong one: a
+    // line of code still being written (its last line may grow, its block may
+    // close), an item of a list that a longer text renumbers or re-indents, a
+    // table whose columns the rows after it widen, a quote a blank line does
+    // not end, and a text a carriage return rewrote shorter. At every prefix,
+    // at three widths, the page laid out as it grows is the page laid out whole.
+    #[test]
+    fn a_page_laid_out_as_it_grows_is_the_page_laid_out_whole() {
+        // A table can only be whole at its end (a row after it widens a column
+        // before it), so it is the one that settles nowhere.
+        let texts = [
+            (
+                format!("```python\n{}\nprint(x)", "x = compute(1, 2)\n".repeat(8)),
+                true,
+            ),
+            (
+                format!("```\n{}\\n", "plain words that wrap around the page\n".repeat(8)),
+                true,
+            ),
+            ("- a list item with several words in it\n".repeat(10), true),
+            ("1. an ordered item with words\n".repeat(10), true),
+            (
+                format!("| a | b |\n|---|---|\n{}", "| 1 | 2 |\n".repeat(10)),
+                false,
+            ),
+            ("| a |\n|---|\n".to_string(), false),
+            // A quote of one block has no place that is whole: not even a
+            // blank line, and its own rows depend on what quotes them.
+            ("> quoted words that wrap\n".repeat(10), false),
+            ("> quoted words\n>\n> more of them\n".repeat(4), true),
+            ("prose paragraph with words\n\n".repeat(8), true),
+            (TABLE.to_string(), false),
+            (
+                "- item with a fence\n  ```py\n  x = 1\n  y = 2\n  ```\n- next\n".to_string(),
+                true,
+            ),
+            ("1. one\n\n2. two\n\n3. three\n".to_string(), true),
+            ("- item\n\n  more of it\n".to_string(), true),
+            // A carriage return rewrites the line it ends: one paragraph, and
+            // no place in it is whole.
+            ("prose one\nprose two\rrewritten line\n".to_string(), false),
+            // One line of code is the whole block: nothing of it is before it.
+            ("```python\nprint('x')\n".to_string(), false),
+            // A string three quotes open goes on past the line it opened on.
+            ("```py\ns = \"\"\"a\nb\nc\"\"\"\nx = 1\n".to_string(), true),
+        ];
+        for (text, settles) in texts {
+            for wide in [12, 30, 60] {
+                let mut growing = Growing::default();
+                for end in 0..=text.len() {
+                    if !text.is_char_boundary(end) {
+                        continue;
+                    }
+                    let prefix = &text[..end];
+                    let whole = render(prefix, wide, Ink::text());
+                    let grown = growing.lines(prefix, wide, Ink::text());
+                    assert_eq!(
+                        format!("{whole:?}"),
+                        format!("{grown:?}"),
+                        "{wide} cells, {end} bytes: {prefix:?}"
+                    );
+                }
+                // And the settled point is not always 0: the page really was
+                // laid out as it grew.
+                if settles {
+                    assert!(
+                        growing.done() > 0,
+                        "{wide} cells, nothing of {:?} was settled",
+                        &text[..text.len().min(40)]
+                    );
+                }
+            }
+        }
+        // A line rewritten with a carriage return is another text: the page
+        // grown from the one before it is the page of the new one, whatever it
+        // was settled at.
+        let mut growing = Growing::default();
+        for text in [
+            "prose one\n\nprose two is long and wraps\n",
+            "prose one\n\nprose two is\r",
+            "prose one\n\nprose two\nis short\n",
+            "prose one\n\nprose two\nis short and long again\n\n",
+            "prose one\n\nprose two\nis\r",
+        ] {
+            for wide in [12, 30, 60] {
+                let whole = render(text, wide, Ink::text());
+                let grown = growing.lines(text, wide, Ink::text());
+                assert_eq!(
+                    format!("{whole:?}"),
+                    format!("{grown:?}"),
+                    "{wide} cells: {text:?}"
+                );
+            }
+        }
     }
 
     // Listed before the code, how a table can fail: a row runs past the
