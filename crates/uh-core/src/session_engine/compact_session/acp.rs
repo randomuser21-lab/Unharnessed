@@ -1,40 +1,83 @@
-//! Agent-driven dynamic compaction (billion-context style): reversible,
-//! range-based context editing the model drives itself.
+//! Agent-driven dynamic compaction (billion-context style), on the session
+//! journal: `compress` folds a range into a summary, `decompress` unmasks a
+//! block (or renders one folded entry), `search_context` greps the folded
+//! originals and the block summaries, and `acp_status` reports the real
+//! numbers.
 //!
-//! The model-visible messages are annotated with `<acp tokens=".." type="..">mNNNNN</acp>`
-//! tags whose refs are the rows' PERSISTED `seq` (see
-//! `session_engine::messages::loop_convert_to_llm_ai_with_context`); the agent
-//! then calls the `compress` tool with a one-string block form naming the
-//! ranges to fold, plus the summary it writes. The executor
-//! ([`crate::tools::compress::exec`]) journals ONE `compression_block` row and
-//! the live loop context is rebuilt, so the next turn serves a single
-//! `<context-fold bN …>` line where the coverage used to be. Nothing is copied
-//! to a side store, nothing is renumbered: the originals stay in the JSONL and
-//! `decompress` simply stops masking them (that tool's block-journal wiring is
-//! the next change; today it still reads the side store).
-//! `acp_status` reports the context estimate, window, threshold and the
-//! compressible range.
+//! Design from billion-context (MIT,
+//! <https://github.com/ranxianglei/billion-context> @935d3ae); no code is
+//! ported.
 //!
-//! Agent-driven compaction + nudge adapted from billion-context
-//! (<https://github.com/ranxianglei/billion-context>, MIT).
+//! All four read the SESSION, never a side store. A `compression_block` row
+//! plus the journaled `expanded` / `retired` transitions are the whole state:
+//! masking happens at rebuild time
+//! ([`crate::session::build_session_context`]), so "decompressing" is
+//! appending one transition row — nothing is restored, and a restart renders
+//! exactly what the previous process rendered (objective C6).
+//!
+//! `compress` is the fifth entry point ([`acp_compress`]); its decision and
+//! commit live in [`crate::tools::compress::exec`].
+//!
+//! # Failure list (written BEFORE the code; one test per family)
+//!
+//! Transitions:
+//! 1. `decompress b1` twice appends the `expanded` transition twice (the
+//!    second one is a journal write for a state that is already served);
+//! 2. the expansion lives in memory only: a restart masks the block again;
+//! 3. an unknown block id is answered with the whole call failing AFTER a
+//!    valid block in the same call was already expanded (partial effect);
+//! 4. a `retired` block is resurrected by `decompress` (it must stay
+//!    audit-only: no transition route exists in the tool contract);
+//! 5. a block whose coverage left the branch (a rewind) is reported as
+//!    expanded while nothing can come back.
+//!
+//! Entry refs:
+//! 6. a ref renders ANOTHER entry's content (the ref → message map is built
+//!    off the served rows only, so a folded entry resolves to its neighbour);
+//! 7. an unknown ref is answered with an empty body instead of a named error;
+//! 8. an elided tool result is rendered as if its full output came back (the
+//!    entry only holds the source-truncated text plus its note — the note is
+//!    part of what is returned);
+//! 9. `decompress({refs})` also unmasks the block the entry belongs to,
+//!    inflating the context behind the caller's back;
+//! 10. `toFile` silently overwrites an existing file;
+//! 11. `toFile` writes the file AND inflates the context anyway.
+//!
+//! Search:
+//! 12. only block summaries are searched, so a motif that exists only in a
+//!     folded original is reported missing;
+//! 13. a hit in a folded entry does not say which block hides it;
+//! 14. an empty query matches everything;
+//! 15. the hit set is not deterministic / `limit` is not applied.
+//!
+//! Status:
+//! 16. the context estimate is recomputed from the MASKED rows (the folded
+//!     tokens are counted as if they were served);
+//! 17. the folded/foldable numbers are labelled with positions (`m{start:05}`)
+//!     instead of the rows' persisted refs;
+//! 18. a foldable run that spans an active block is offered as foldable (the
+//!     batch would then be refused as straddling the block).
 
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use uh_agent::agent::Agent;
+use uh_types::ai::{AssistantContentBlock, UserContentBlock};
 use uh_types::session::AgentMessage as SessionAgentMessage;
 
-use super::super::compaction::{compaction_threshold, estimate_context_tokens, CompactionSettings};
-use super::context_store::ContextSideStore;
+use super::super::compaction::{
+    compaction_threshold, estimate_context_tokens, estimate_tokens, CompactionSettings,
+};
+use crate::context::{BlockJournal, CompressionBlockState};
 use crate::session::manager::SessionManager;
-use std::fmt::Write as _;
+use crate::session::SessionContext;
 
 /// The shared runtime the ACP tools reach: the live session (the served branch
-/// and the block append), the side store (`search_context`/`decompress` still
-/// read it; `compress` never writes it any more), the agent (context rebuild),
-/// the model window and the recent-keep budget.
+/// and the block append), the agent (context rebuild), the model window and the
+/// recent-keep budget.
 pub struct AcpRuntime {
     pub session: Arc<tokio::sync::Mutex<SessionManager>>,
-    pub store: ContextSideStore,
     pub agent: OnceLock<Arc<Agent>>,
     pub window: u64,
     pub keep_recent: u64,
@@ -44,13 +87,11 @@ impl AcpRuntime {
     #[must_use]
     pub fn new(
         session: Arc<tokio::sync::Mutex<SessionManager>>,
-        store: ContextSideStore,
         window: u64,
         keep_recent: u64,
     ) -> Self {
         Self {
             session,
-            store,
             agent: OnceLock::new(),
             window,
             keep_recent,
@@ -63,31 +104,76 @@ impl AcpRuntime {
     }
 }
 
-/// The served context's addressable messages paired with their entry ids, in
-/// model order.
+/// One addressable row of the served branch, in branch order: the served rows
+/// and the rows an active block hides, merged back by the ordinal they had in
+/// the branch walk ([`crate::session::FoldedRow::position`]).
+struct BranchEntry {
+    /// The row's persisted `seq` as `mNNNNN` (always present: a row without one
+    /// — the compaction summary and a fold line — is not addressable).
+    reference: String,
+    /// Entry id of the row (what a block's coverage names).
+    entry_id: String,
+    /// The message the row serves, or would serve if it were visible.
+    message: SessionAgentMessage,
+    /// The block whose coverage hides this row; `None` when it is served.
+    covered_by: Option<String>,
+    tokens: u64,
+}
+
+/// The branch both the model and the tools address: served rows plus the rows
+/// active blocks hide, in branch order.
 ///
-/// ONE walk, and it is the served one: [`SessionManager::active_context`] is
-/// the single rebuild (`SessionContext.rows`) that the `<acp>` tags and the
-/// large-result pointers also read. This used to be a private second walk from
-/// the DURABLE leaf, while the served context walks from the SERVED leaf (a
-/// retained row whose disk write failed is served but not durable) — one row
-/// apart, which made every index in this space off by one, silently once refs
-/// replaced positions.
-///
-/// The drop predicate is the one the provider conversion applies
-/// (`messages::is_context_message`), so the surviving list is exactly the
-/// served one, compaction summary included.
-fn addressable(session: &SessionManager) -> Vec<(String, SessionAgentMessage)> {
-    let context = session.active_context();
-    context
-        .rows
-        .iter()
-        .filter_map(|row| {
-            let message = context.messages.get(row.message_index)?;
-            super::super::messages::is_context_message(message)
-                .then(|| (row.entry_id.clone(), message.clone()))
-        })
-        .collect()
+/// [`crate::tools::compress::exec`] merges the same two lists for the
+/// planner; this is the read-only twin the three readout tools need, and it
+/// owns each message so a caller can render it.
+fn branch_entries(context: &SessionContext) -> Vec<BranchEntry> {
+    let mut entries: Vec<BranchEntry> = Vec::new();
+    let mut served = context.rows.iter().peekable();
+    let mut folded = context.folded.iter().peekable();
+    loop {
+        let take_folded = match (served.peek(), folded.peek()) {
+            (Some(row), Some(hidden)) => hidden.position <= row.position,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if take_folded {
+            let Some(hidden) = folded.next() else { break };
+            let Some(reference) = hidden.reference.clone() else {
+                continue;
+            };
+            entries.push(BranchEntry {
+                reference,
+                entry_id: hidden.entry_id.clone(),
+                tokens: estimate_tokens(&hidden.message),
+                message: hidden.message.clone(),
+                covered_by: Some(hidden.block_id.clone()),
+            });
+            continue;
+        }
+        let Some(row) = served.next() else { break };
+        let Some(message) = context.messages.get(row.message_index) else {
+            continue;
+        };
+        let Some(reference) = row.reference.clone() else {
+            continue;
+        };
+        entries.push(BranchEntry {
+            reference,
+            entry_id: row.entry_id.clone(),
+            tokens: estimate_tokens(message),
+            message: message.clone(),
+            covered_by: None,
+        });
+    }
+    entries
+}
+
+/// Serve a rebuilt context to the live loop, after a journal transition.
+async fn install_rebuilt(rt: &AcpRuntime, rebuilt: Vec<SessionAgentMessage>) {
+    if let Some(agent) = rt.agent.get() {
+        let loop_messages = super::super::compaction_arms::rebuilt_loop_messages_typed(rebuilt);
+        agent.set_messages(loop_messages).await;
+    }
 }
 
 /// Run a `compress` call: journal ONE compression block over the ranges the
@@ -117,55 +203,71 @@ pub async fn acp_compress(
     }
     let rebuilt = super::rebuilt_context_after_compaction(&session);
     drop(session);
-    if let Some(agent) = rt.agent.get() {
-        let loop_messages = super::super::compaction_arms::rebuilt_loop_messages_typed(rebuilt);
-        agent.set_messages(loop_messages).await;
-    }
+    install_rebuilt(rt, rebuilt).await;
     Ok(receipt.text)
 }
 
-/// One compressible span: 1-based inclusive message range, the message count,
-/// and the summed token estimate. The index space is the `mNNNNN` tags name.
+/// One foldable span of the served branch: the persisted refs of its first and
+/// last row, the message count and the summed token estimate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompressibleSpan {
-    pub start: usize,
-    pub end: usize,
+    pub start_ref: String,
+    pub end_ref: String,
     pub msgs: usize,
     pub tokens: u64,
 }
 
-/// The compressible spans of the live context: everything outside the recent-keep
-/// tail (by token budget). The single source of truth the `acp_status` readout
-/// and the agent-driven nudge both build their `mNNNNN-mNNNNN` ranges from.
+/// The foldable spans of the live context: maximal runs of served rows outside
+/// the recent-keep tail (by token budget), split at every row an active block
+/// already hides.
+///
+/// The single source of truth the `acp_status` readout and the agent-driven
+/// nudge both build their `mNNNNN–mNNNNN` ranges from. The refs are the rows'
+/// persisted ones, and a run never straddles a block: a range spanning one
+/// would be refused by `compress` as an already-covered straddle, so offering
+/// it would be advice the tool cannot honour.
 #[must_use]
 pub fn compressible_spans(rt: &AcpRuntime, session: &SessionManager) -> Vec<CompressibleSpan> {
-    let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
+    let context = session.active_context();
+    let entries = branch_entries(&context);
     // The recent-keep tail (by token budget) is not compressible.
     let mut kept_tokens = 0u64;
-    let mut keep_from = messages.len();
-    for (index, message) in messages.iter().enumerate().rev() {
-        let tokens = super::super::compaction::estimate_tokens(message);
-        if kept_tokens + tokens > rt.keep_recent {
+    let mut keep_from = entries.len();
+    for (index, entry) in entries.iter().enumerate().rev() {
+        if kept_tokens + entry.tokens > rt.keep_recent {
             break;
         }
-        kept_tokens += tokens;
+        kept_tokens += entry.tokens;
         keep_from = index;
     }
-    // messages [0, keep_from) are compressible; one span over that head.
-    if keep_from == 0 {
-        return Vec::new();
+    let mut spans: Vec<CompressibleSpan> = Vec::new();
+    let mut run: Option<(usize, usize, u64)> = None;
+    for (index, entry) in entries.iter().enumerate().take(keep_from) {
+        if entry.covered_by.is_some() {
+            if let Some((start, end, tokens)) = run.take() {
+                spans.push(span_of(&entries, start, end, tokens));
+            }
+            continue;
+        }
+        run = Some(match run {
+            Some((start, _, tokens)) => (start, index, tokens + entry.tokens),
+            None => (index, index, entry.tokens),
+        });
     }
-    let tokens: u64 = messages[..keep_from]
-        .iter()
-        .map(super::super::compaction::estimate_tokens)
-        .sum();
-    vec![CompressibleSpan {
-        start: 1,
-        end: keep_from,
-        msgs: keep_from,
+    if let Some((start, end, tokens)) = run {
+        spans.push(span_of(&entries, start, end, tokens));
+    }
+    spans
+}
+
+/// The span naming the persisted refs of `entries[start..=end]`.
+fn span_of(entries: &[BranchEntry], start: usize, end: usize, tokens: u64) -> CompressibleSpan {
+    CompressibleSpan {
+        start_ref: entries[start].reference.clone(),
+        end_ref: entries[end].reference.clone(),
+        msgs: end - start + 1,
         tokens,
-    }]
+    }
 }
 
 /// The live context estimate and the compressible spans, the inputs the
@@ -173,115 +275,466 @@ pub fn compressible_spans(rt: &AcpRuntime, session: &SessionManager) -> Vec<Comp
 /// [`super::nudge`]).
 #[must_use]
 pub fn nudge_inputs(rt: &AcpRuntime, session: &SessionManager) -> (u64, Vec<CompressibleSpan>) {
-    let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
-    let estimate = estimate_context_tokens(&messages).tokens;
+    let context = session.active_context();
+    let estimate = estimate_context_tokens(&context.messages).tokens;
     (estimate, compressible_spans(rt, session))
 }
 
-/// Report the context estimate, window, compaction threshold, and the
-/// compressible range (everything outside the recent-keep tail).
+/// Report the context estimate, the window, the compaction threshold, what the
+/// active blocks mask and what is left foldable.
+///
+/// Every ref is a row's persisted `mNNNNN`; no count is positional. The
+/// estimate is the one the served loop pays (masked rows are not served, so a
+/// fold lowers it), and the masked/served token counts are read from the same
+/// walk the rebuild serves.
 #[must_use]
 pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
-    let items = addressable(session);
-    let messages: Vec<SessionAgentMessage> = items.iter().map(|(_, m)| m.clone()).collect();
-    let estimate = estimate_context_tokens(&messages);
+    let context = session.active_context();
+    let estimate = estimate_context_tokens(&context.messages);
     let settings = CompactionSettings {
         enabled: true,
         reserve_tokens: super::super::compaction::DEFAULT_RESERVE_TOKENS,
         keep_recent_tokens: rt.keep_recent,
     };
     let threshold = compaction_threshold(rt.window, 0, &settings);
-    let range = match compressible_spans(rt, session).first() {
-        Some(span) => format!("m{:05}-m{:05}", span.start, span.end),
-        None => "(none)".to_string(),
-    };
-    format!(
-        "context: ~{} tokens / window {} (threshold {})\nmessages: {} (compressible: {})",
+    let masked_tokens: u64 = context
+        .folded
+        .iter()
+        .map(|row| estimate_tokens(&row.message))
+        .sum();
+    let masked_blocks: HashSet<&str> = context
+        .folded
+        .iter()
+        .map(|row| row.block_id.as_str())
+        .collect();
+    let summary_tokens: u64 = context
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                SessionAgentMessage::Custom(custom)
+                    if custom.custom_type == crate::context::CONTEXT_FOLD
+            )
+        })
+        .map(estimate_tokens)
+        .sum();
+    let mut out = format!(
+        "context: ~{} tokens / window {} (threshold {})\nmessages: {} served\ncompressed: {} active block(s) mask {} entr{} (~{} tokens) behind ~{} tokens of summaries",
         estimate.tokens,
         rt.window,
         threshold,
-        messages.len(),
-        range
-    )
+        context.messages.len(),
+        masked_blocks.len(),
+        context.folded.len(),
+        if context.folded.len() == 1 { "y" } else { "ies" },
+        masked_tokens,
+        summary_tokens
+    );
+    let spans = compressible_spans(rt, session);
+    if spans.is_empty() {
+        out.push_str("\nfoldable: (none)");
+    } else {
+        for span in &spans {
+            let _ = write!(
+                out,
+                "\nfoldable: {}–{} ({} msg(s), ~{} tokens)",
+                span.start_ref, span.end_ref, span.msgs, span.tokens
+            );
+        }
+    }
+    out
 }
 
-/// Run a `search_context` call: grep every stored block summary for `query`
-/// (case-insensitive) and return up to `limit` hits (default 5), each a key, a
-/// size, and a snippet around the first match. Use this BEFORE `decompress` to
-/// find the right block. An empty query matches nothing.
+/// One `search_context` hit, in report order.
+struct Hit {
+    label: String,
+    snippet: String,
+}
+
+/// Run a `search_context` call: grep the **folded originals** and the block
+/// summaries for `query` (case-insensitive).
+///
+/// A hit in a folded entry names the block that hides it (it is out of the
+/// served context but still readable through `decompress({refs})`); a hit in a
+/// summary names its block and the block's journal state. The served messages
+/// are deliberately not searched — the model can already see them.
 #[must_use]
-pub fn acp_search(rt: &AcpRuntime, query: &str, limit: Option<usize>) -> String {
-    let limit = limit.unwrap_or(5);
-    let hits = match rt.store.search(query) {
-        Ok(hits) => hits,
+pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -> String {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return "search_context: empty query matches nothing".to_string();
+    }
+    let context = session.active_context();
+    let entries = branch_entries(&context);
+    let journal = match BlockJournal::scan(session.retained_entries()) {
+        Ok(journal) => journal,
         Err(error) => return format!("search_context: {error}"),
     };
-    if hits.is_empty() {
-        return if query.trim().is_empty() {
-            "search_context: empty query matches nothing".to_string()
+    let mut hits: Vec<Hit> = Vec::new();
+    // Blocks first (journal order), then the folded originals (branch order):
+    // both derive from the file, so the same session answers the same list.
+    for block in journal.blocks() {
+        let state = if block.retired {
+            "retired"
+        } else if block.expanded {
+            "expanded"
         } else {
-            format!("search_context: no stored block matches {query:?}")
+            "active"
         };
+        if let Some(snippet) = snippet_around(&block.block.summary, &needle) {
+            hits.push(Hit {
+                label: format!(
+                    "block {} ({state}, {} covered entr{}, {} chars)",
+                    block.block.block_id,
+                    block.block.coverage.len(),
+                    if block.block.coverage.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                    block.block.summary.chars().count()
+                ),
+                snippet,
+            });
+        }
     }
+    for entry in entries.iter().filter(|entry| entry.covered_by.is_some()) {
+        let text = entry_text(&entry.message);
+        let Some(snippet) = snippet_around(&text, &needle) else {
+            continue;
+        };
+        let block = entry.covered_by.as_deref().unwrap_or_default();
+        hits.push(Hit {
+            label: format!(
+                "{} (folded into {block}, {} chars)",
+                entry.reference,
+                text.chars().count()
+            ),
+            snippet,
+        });
+    }
+    if hits.is_empty() {
+        return format!("search_context: no folded block or summary matches {query:?}");
+    }
+    let limit = limit.unwrap_or(5).max(1);
+    let total = hits.len();
     let shown = hits.iter().take(limit).collect::<Vec<_>>();
     let mut out = format!(
-        "search_context: {} match(es) for {:?}{} (showing {})",
-        hits.len(),
-        query,
-        if hits.len() > shown.len() {
-            format!(", {} more", hits.len() - shown.len())
+        "search_context: {total} match(es) for {query:?}{} (showing {})",
+        if total > shown.len() {
+            format!(", {} more", total - shown.len())
         } else {
             String::new()
         },
         shown.len()
     );
     for hit in shown {
-        let _ = write!(
-            out,
-            "\n- {} ({} chars): {}",
-            hit.key, hit.chars, hit.snippet
-        );
+        let _ = write!(out, "\n- {}: {}", hit.label, hit.snippet);
     }
     out
 }
 
-/// Run a `decompress` call: restore the block stored under `blockId` (e.g.
-/// `b5`). With `toFile`, the content is written to that path and a short note
-/// is returned instead of inflating the context; otherwise the stored content
-/// is returned verbatim. `full` is accepted for the billion-context contract
-/// (restore all the way to original messages); the reversible store keeps only
-/// one tier, so the originals are returned either way.
+/// A window of `content` around the first match of `needle` (already
+/// lowercased), bounded to keep the snippet short.
+fn snippet_around(content: &str, needle: &str) -> Option<String> {
+    const RADIUS: usize = 80;
+    let lower = content.to_lowercase();
+    let at = lower.find(needle)?;
+    // Lowercasing can change byte lengths, so the offset is mapped back to a
+    // char boundary of the original on a best-effort basis (exact for ASCII).
+    let start = char_boundary_at(content, at.saturating_sub(RADIUS));
+    let end = char_boundary_at(content, (at + needle.len() + RADIUS).min(content.len()));
+    let mut snippet = content[start..end].to_string();
+    if start > 0 {
+        snippet.insert_str(0, "...");
+    }
+    if end < content.len() {
+        snippet.push_str("...");
+    }
+    Some(snippet)
+}
+
+/// The nearest char boundary at or before `index`.
+fn char_boundary_at(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The text an entry holds, exactly as the row stores it.
+///
+/// A tool result that was truncated AT THE SOURCE keeps its
+/// `[... N chars omitted ...]` note: nothing here can recover bytes the
+/// session never held, and pretending otherwise is the one lie a restore path
+/// must not tell. Images render as a placeholder line (their bytes are not
+/// text and are already archived on disk or behind a handle).
+fn entry_text(message: &SessionAgentMessage) -> String {
+    fn blocks(content: &[UserContentBlock]) -> String {
+        content
+            .iter()
+            .filter_map(|block| match block {
+                UserContentBlock::Text(text) => Some(text.text.clone()),
+                UserContentBlock::Image(image) => Some(format!("[image {}]", image.mime_type)),
+                UserContentBlock::Raw(raw) => raw
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    match message {
+        SessionAgentMessage::User(user) => match &user.content {
+            uh_types::ai::UserContent::Text(text) => text.clone(),
+            uh_types::ai::UserContent::Blocks(content) => blocks(content),
+        },
+        SessionAgentMessage::Custom(custom) => match &custom.content {
+            uh_types::ai::UserContent::Text(text) => text.clone(),
+            uh_types::ai::UserContent::Blocks(content) => blocks(content),
+        },
+        SessionAgentMessage::ToolResult(result) => blocks(&result.content),
+        SessionAgentMessage::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContentBlock::Text(text) => Some(text.text.clone()),
+                AssistantContentBlock::ToolCall(call) => {
+                    Some(format!("[tool call: {} {}]", call.name, call.id))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        SessionAgentMessage::BashExecution(bash) => bash.output.clone(),
+        SessionAgentMessage::CompactionSummary(summary) => summary.summary.clone(),
+    }
+}
+
+/// What one requested block resolved to, before anything is written.
+enum BlockOutcome {
+    /// Active and entirely on this branch: appending `expanded` restores it.
+    Expand { maskable: bool },
+    /// Already expanded: the coverage is already served.
+    AlreadyExpanded,
+    /// Audit-only: it never masks again, and no tool route makes it mask.
+    Retired,
+    /// A block row this build cannot parse (its id is still owned).
+    Unparsable,
+}
+
+impl BlockOutcome {
+    fn line(&self, block_id: &str, coverage: usize) -> String {
+        match self {
+            Self::Expand { maskable: true } => format!(
+                "- {block_id} expanded: its {coverage} covered entr{} come back in place of the \
+                 <context-fold {block_id} …> line",
+                if coverage == 1 { "y" } else { "ies" }
+            ),
+            Self::Expand { maskable: false } => format!(
+                "- {block_id} covers rows this branch no longer holds — nothing to bring back"
+            ),
+            Self::AlreadyExpanded => format!(
+                "- {block_id} was already expanded — its coverage is already served, nothing written"
+            ),
+            Self::Retired => format!(
+                "- {block_id} is retired (kept for audit, it never masks again) — nothing written"
+            ),
+            Self::Unparsable => format!(
+                "- {block_id} has a journal row this build cannot parse — nothing to expand"
+            ),
+        }
+    }
+}
+
+/// Run a `decompress` call.
+///
+/// Two selectors, two behaviours:
+/// - `blockIds` journal an `expanded` transition per block, so the NEXT
+///   rebuild serves the coverage in place of that block's `<context-fold …>`
+///   line. Nothing is copied or restored: the originals never left the file.
+/// - `refs` render the ORIGINAL content of one entry each — whether it is
+///   folded or not — without changing what is masked. This is the recovery
+///   path for a row whose bytes were elided at the source (the note travels
+///   with it: the session never held more).
+///
+/// `toFile` writes that content to a file instead of returning it, and then
+/// nothing is unmasked either: the point is not to re-inflate the context.
+///
+/// Every id and every ref is resolved BEFORE the first write, so a call naming
+/// one unknown target writes nothing at all.
 ///
 /// # Errors
 ///
-/// Returns an error when the store read fails or the `toFile` write fails.
-#[allow(clippy::unused_async)]
+/// Returns an error for an empty selector, an unknown block id or an unknown
+/// ref (named), a `toFile` target that already exists, a file write failure, or
+/// a journal append failure.
 pub async fn acp_decompress(
     rt: &AcpRuntime,
-    block_id: &str,
+    block_ids: &[String],
+    refs: &[String],
     to_file: Option<&str>,
-    _full: bool,
 ) -> anyhow::Result<String> {
-    let block_id = block_id.trim();
-    if block_id.is_empty() {
-        anyhow::bail!("decompress: blockId must be a non-empty string (e.g. b5)");
+    let block_ids: Vec<String> = block_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let refs: Vec<String> = refs
+        .iter()
+        .map(|reference| reference.trim().to_string())
+        .filter(|reference| !reference.is_empty())
+        .collect();
+    if block_ids.is_empty() && refs.is_empty() {
+        anyhow::bail!(
+            "decompress: pass blockIds (unfold blocks, e.g. [\"b3\"]) or refs (restore one \
+             entry, e.g. [\"m00123\"])"
+        );
     }
-    let record = rt.store.decompress(block_id)?;
-    let Some(record) = record else {
-        return Ok(format!("decompress: no block stored under {block_id:?}"));
-    };
+    let to_file = to_file.map(str::trim).filter(|path| !path.is_empty());
+
+    let mut session = rt.session.lock().await;
+    let context = session.active_context();
+    let entries = branch_entries(&context);
+    let journal = BlockJournal::scan(session.retained_entries())
+        .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
+    let branch_ids: HashSet<&str> = context
+        .rows
+        .iter()
+        .map(|row| row.entry_id.as_str())
+        .chain(context.folded.iter().map(|row| row.entry_id.as_str()))
+        .collect();
+    let by_ref: HashMap<&str, &BranchEntry> = entries
+        .iter()
+        .map(|entry| (entry.reference.as_str(), entry))
+        .collect();
+
+    // Phase 1: resolve everything, write nothing.
+    let mut outcomes: Vec<(String, BlockOutcome)> = Vec::with_capacity(block_ids.len());
+    for block_id in &block_ids {
+        let outcome = match journal.get(block_id) {
+            Some(block) if block.retired => BlockOutcome::Retired,
+            Some(block) if block.expanded => BlockOutcome::AlreadyExpanded,
+            Some(block) => BlockOutcome::Expand {
+                maskable: block.coverage_is_on(&branch_ids),
+            },
+            None if journal.tombstones().iter().any(|id| id == block_id) => {
+                BlockOutcome::Unparsable
+            }
+            None => anyhow::bail!(
+                "decompress: no block {block_id} in this session's journal ({})",
+                known_blocks(&journal)
+            ),
+        };
+        outcomes.push((block_id.clone(), outcome));
+    }
+    let mut restored: Vec<(&BranchEntry, String)> = Vec::with_capacity(refs.len());
+    for reference in &refs {
+        let Some(entry) = by_ref.get(reference.as_str()) else {
+            anyhow::bail!(
+                "decompress: no entry with ref {reference} on the served branch \
+                 (the refs are the ones the <acp> tags name)"
+            );
+        };
+        restored.push((entry, entry_text(&entry.message)));
+    }
+
+    // `toFile`: the bytes go to disk and the context is left as it is.
     if let Some(path) = to_file {
-        let path = path.trim();
-        if path.is_empty() {
-            anyhow::bail!("decompress: toFile must be a non-empty path");
+        if std::path::Path::new(path).exists() {
+            anyhow::bail!(
+                "decompress: {path} already exists — pass a new path (decompress never \
+                 overwrites a file)"
+            );
         }
-        std::fs::write(path, &record.content)
+        let mut body = String::new();
+        for (block_id, outcome) in &outcomes {
+            let Some(block) = journal.get(block_id) else {
+                continue;
+            };
+            if !matches!(outcome, BlockOutcome::Expand { maskable: true }) {
+                continue;
+            }
+            for entry in &entries {
+                if block.block.coverage.contains(&entry.entry_id) {
+                    if !body.is_empty() {
+                        body.push_str("\n\n");
+                    }
+                    let _ = writeln!(body, "# {block_id} {}", entry.reference);
+                    body.push_str(&entry_text(&entry.message));
+                }
+            }
+        }
+        for (entry, text) in &restored {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            let _ = writeln!(body, "# {}", entry.reference);
+            body.push_str(text);
+        }
+        let bytes = body.len();
+        std::fs::write(path, &body)
             .map_err(|error| anyhow::anyhow!("decompress: write {path}: {error}"))?;
         return Ok(format!(
-            "decompress: {} chars from {} written to {}",
-            record.chars, record.key, path
+            "decompress: {bytes} byte(s) written to {path} (the context was not inflated)"
         ));
     }
-    Ok(record.content)
+
+    // In place: journal one transition per active block, then rebuild once.
+    let mut lines: Vec<String> = Vec::with_capacity(outcomes.len());
+    let mut applied = false;
+    for (block_id, outcome) in &outcomes {
+        if let BlockOutcome::Expand { maskable: true } = outcome {
+            let state = CompressionBlockState::expanded(block_id);
+            session
+                .append_compression_block_state(&state)
+                .map_err(|error| anyhow::anyhow!("decompress: journal {block_id}: {error}"))?;
+            applied = true;
+        }
+        let coverage = journal
+            .get(block_id)
+            .map_or(0, |block| block.block.coverage.len());
+        lines.push(outcome.line(block_id, coverage));
+    }
+    if applied {
+        let rebuilt = super::rebuilt_context_after_compaction(&session);
+        drop(session);
+        install_rebuilt(rt, rebuilt).await;
+    } else {
+        drop(session);
+    }
+    let mut out = lines.join("\n");
+    for (entry, text) in &restored {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let block = entry.covered_by.as_deref().map_or_else(String::new, |block_id| {
+            format!("folded into {block_id}, ")
+        });
+        let _ = write!(
+            out,
+            "decompress: {} ({block}{} chars)\n{text}",
+            entry.reference,
+            text.chars().count()
+        );
+    }
+    Ok(out)
+}
+
+/// The blocks a session journal holds, for an unknown-id refusal to name them.
+fn known_blocks(journal: &BlockJournal) -> String {
+    let mut ids: Vec<&str> = journal
+        .blocks()
+        .iter()
+        .map(|block| block.block.block_id.as_str())
+        .collect();
+    ids.extend(journal.tombstones().iter().map(String::as_str));
+    ids.sort_unstable();
+    if ids.is_empty() {
+        "the journal holds no block yet".to_string()
+    } else {
+        format!("known: {}", ids.join(", "))
+    }
 }

@@ -171,12 +171,15 @@ impl AgentSession {
         let Some(voice) = decision else {
             return;
         };
+        // The spans carry the rows' PERSISTED refs (`mNNNNN`): after a fold a
+        // message position is no longer its ref, so a positional label here
+        // would point the model at an unrelated row.
         let ranges = spans
             .iter()
             .map(|span| {
                 (
-                    format!("m{:05}", span.start),
-                    format!("m{:05}", span.end),
+                    span.start_ref.clone(),
+                    span.end_ref.clone(),
                     span.msgs,
                     span.tokens,
                 )

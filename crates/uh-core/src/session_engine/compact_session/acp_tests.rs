@@ -1,7 +1,31 @@
 #[cfg(test)]
 mod tests {
+    //! The three readout tools on the session journal.
+    //!
+    //! Failure list (written BEFORE the code; each `tNN` names the way it can
+    //! go wrong — `acp.rs` carries the full list):
+    //!  1. an `expanded` transition is journaled twice;
+    //!  2. the expansion only lives in memory (a re-scan masks again);
+    //!  3. an unknown block id aborts the call after a valid one was written;
+    //!  4. a `retired` block is resurrected by `decompress`;
+    //!  5. a block whose coverage left the branch claims to restore it;
+    //!  6. a ref renders another entry's content;
+    //!  7. an unknown ref yields an empty body instead of a named error;
+    //!  8. an elided tool result is rendered as if nothing was lost;
+    //!  9. `decompress({refs})` also unmasks the block;
+    //! 10. `toFile` overwrites an existing file;
+    //! 11. `toFile` writes the file and inflates the context anyway;
+    //! 12. search reads only the summaries;
+    //! 13. a hit in a folded entry does not name its block;
+    //! 14. an empty query matches everything;
+    //! 15. the hit set is not deterministic / `limit` is ignored;
+    //! 16. the status estimate counts the masked rows;
+    //! 17. the status/nudge ranges are positional;
+    //! 18. a foldable run straddles an active block.
     use crate::session_engine::compact_session::acp::*;
-    use crate::session_engine::compact_session::context_store::ContextSideStore;
+    use crate::session::manager::SessionManager;
+    use std::sync::Arc;
+    use uh_types::session::AgentMessage;
 
     // The positional parser, the positional `annotate` and their tests went
     // with the positional `compress` path: the call's `content` string is read
@@ -9,79 +33,450 @@ mod tests {
     // there), and the `<acp>` tags are built from the served rows' persisted
     // refs by `session_engine::messages`, not from a per-request position.
 
-    // ---- acp_search / acp_decompress (failure list) ----
-    // search: a stored block is found by keyword; limit caps the hits; an empty
-    // query matches nothing; a missing keyword reports no match.
-    // decompress: restores the stored content; toFile writes it to disk; an
-    // unknown blockId reports not-found; an empty blockId is rejected.
+    /// The summary every successful fold writes: long enough to clear the
+    /// 50-char floor, short enough to keep the net gain positive.
+    const SUMMARY: &str = "The user asked for the opening rows, the assistant read them, and \
+         every marker value was reported back in full.";
 
-    fn test_runtime(tmp: &tempfile::TempDir) -> AcpRuntime {
-        let session = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::session::manager::SessionManager::in_memory(tmp.path()),
-        ));
-        let store = ContextSideStore::under_session(tmp.path());
-        AcpRuntime::new(session, store, 100_000, 8_000)
+    fn test_runtime(session: SessionManager) -> AcpRuntime {
+        // A tiny recent-keep budget: the spans below are about the BRANCH
+        // geometry (runs split at blocks), not about the tail.
+        AcpRuntime::new(Arc::new(tokio::sync::Mutex::new(session)), 100_000, 100)
     }
 
-    #[test]
-    fn search_finds_a_stored_block_by_keyword() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let rt = test_runtime(&tmp);
-        rt.store
-            .compress("b1", "the quick brown fox jumped")
+    fn session() -> SessionManager {
+        SessionManager::in_memory(std::path::Path::new("/tmp/uh-acp-tools"))
+    }
+
+    /// `tokens`-token rows (chars/4), the way every ACP fixture sizes content.
+    fn row(text: &str) -> AgentMessage {
+        AgentMessage::User(uh_types::ai::UserMessage {
+            content: uh_types::ai::UserContent::Text(text.to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn tool_result(call_id: &str, text: &str) -> AgentMessage {
+        AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+            tool_call_id: call_id.to_string(),
+            tool_name: "ipython".to_string(),
+            content: vec![uh_types::ai::UserContentBlock::Text(
+                uh_types::ai::TextContent {
+                    text: text.to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    /// Append `count` rows of `tokens` tokens each, with a marker unique to the
+    /// row (`marker-<index>`) so a rendering assertion names one row only.
+    fn seed(session: &mut SessionManager, count: usize, tokens: usize) -> Vec<String> {
+        for index in 0..count {
+            let mut text = format!("row {index} marker-{index}");
+            while text.chars().count() < tokens * 4 {
+                text.push_str(" filler");
+            }
+            session.append_message(row(&text)).expect("append");
+        }
+        refs(session)
+    }
+
+    fn refs(session: &SessionManager) -> Vec<String> {
+        session
+            .retained_entries()
+            .iter()
+            .filter_map(uh_types::session::FileEntry::ref_id)
+            .collect()
+    }
+
+    /// Fold `range` through the real `compress` executor, so the block, its
+    /// coverage and the masking are the ones production writes.
+    fn fold(session: &mut SessionManager, range: &str, summary: &str) -> String {
+        let content = format!("{range} topic\n{summary}");
+        let receipt = crate::tools::compress::exec::execute(session, "call-1", &content)
+            .expect("executor");
+        assert!(receipt.applied, "{}", receipt.text);
+        receipt.text
+    }
+
+    fn block_rows(session: &SessionManager) -> usize {
+        session
+            .retained_entries()
+            .iter()
+            .filter(|entry| crate::context::CompressionBlock::from_entry(entry).is_some())
+            .count()
+    }
+
+    fn state_rows(session: &SessionManager) -> usize {
+        session
+            .retained_entries()
+            .iter()
+            .filter(|entry| crate::context::CompressionBlockState::from_entry(entry).is_some())
+            .count()
+    }
+
+    /// 12 rows of 700 tokens, so `refs[0..2]` fold (the 1 000-token recent tail
+    /// keeps the last row served).
+    fn foldable() -> (SessionManager, Vec<String>) {
+        let mut session = session();
+        let refs = seed(&mut session, 12, 700);
+        (session, refs)
+    }
+
+    fn folded() -> (SessionManager, Vec<String>) {
+        let (mut session, refs) = foldable();
+        fold(&mut session, &format!("{}–{}", refs[0], refs[2]), SUMMARY);
+        (session, refs)
+    }
+
+    // 1: a second `decompress b1` writes no second transition.
+    #[tokio::test]
+    async fn t01_a_second_expanded_transition_is_not_written() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let first = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
             .unwrap();
-        rt.store.compress("b2", "a lazy dog slept").unwrap();
-        let out = acp_search(&rt, "brown", None);
-        assert!(out.contains("b1"), "{out}");
-        assert!(out.contains("quick brown fox"), "{out}");
-        assert!(!out.contains("b2"), "only the matching block: {out}");
+        assert!(first.contains("b1 expanded"), "{first}");
+        {
+            let session = rt.session.lock().await;
+            assert_eq!(state_rows(&session), 1);
+        }
+        let again = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(again.contains("already expanded"), "{again}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 1, "one transition, not two");
+        assert_eq!(block_rows(&session), 1);
     }
 
-    #[test]
-    fn search_respects_limit_and_empty_query() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let rt = test_runtime(&tmp);
-        rt.store.compress("b1", "shared token one").unwrap();
-        rt.store.compress("b2", "shared token two").unwrap();
-        rt.store.compress("b3", "shared token three").unwrap();
-        let limited = acp_search(&rt, "shared", Some(1));
-        assert!(limited.contains("showing 1"), "{limited}");
-        assert!(limited.contains("2 more"), "{limited}");
-        // Empty query matches nothing (it would otherwise return the whole store).
-        assert!(acp_search(&rt, "   ", None).contains("empty query"));
-        // A keyword no block carries reports no match.
-        assert!(acp_search(&rt, "absent", None).contains("no stored block"));
-    }
-
+    // 2: the transition is on disk, so the rebuild serves the coverage again.
     #[tokio::test]
-    async fn decompress_restores_stored_content() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let rt = test_runtime(&tmp);
-        rt.store.compress("b5", "exact original bytes").unwrap();
-        let out = acp_decompress(&rt, "b5", None, false).await.unwrap();
-        assert_eq!(out, "exact original bytes");
+    async fn t02_the_expansion_survives_a_rescan() {
+        let (session, refs) = folded();
+        let before = {
+            let context = session.active_context();
+            context.folded.len()
+        };
+        assert_eq!(before, 3, "the block masks the three rows");
+        let rt = test_runtime(session);
+        acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        let session = rt.session.lock().await;
+        let context = session.active_context();
+        assert!(context.folded.is_empty(), "nothing is masked any more");
+        let served: Vec<String> = context
+            .rows
+            .iter()
+            .filter_map(|row| row.reference.clone())
+            .collect();
+        assert_eq!(
+            served[..3].to_vec(),
+            refs[..3].to_vec(),
+            "the coverage is served again, with its own refs"
+        );
     }
 
+    // 3: an unknown id in the batch writes nothing, even after a valid one.
     #[tokio::test]
-    async fn decompress_to_file_writes_without_inflating_context() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let rt = test_runtime(&tmp);
-        rt.store.compress("b5", "file body here").unwrap();
-        let target = tmp.path().join("restored.txt");
-        let target_str = target.to_str().unwrap();
-        let out = acp_decompress(&rt, "b5", Some(target_str), true)
+    async fn t03_an_unknown_block_aborts_before_any_write() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let error = acp_decompress(
+            &rt,
+            &["b1".to_string(), "b99".to_string()],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no block b99"), "{error}");
+        assert!(error.contains("known: b1"), "the error names what exists: {error}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "nothing was written");
+    }
+
+    // 4: a retired block stays audit-only.
+    #[tokio::test]
+    async fn t04_a_retired_block_is_not_resurrected() {
+        let (mut session, _refs) = folded();
+        let state = crate::context::CompressionBlockState::retired("b1");
+        session.append_compression_block_state(&state).unwrap();
+        let rt = test_runtime(session);
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("is retired"), "{out}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 1, "only the retired row exists");
+        let journal = crate::context::BlockJournal::scan(session.retained_entries()).unwrap();
+        let block = journal.get("b1").unwrap();
+        assert!(block.retired);
+        assert!(!block.expanded, "no expansion was journaled");
+    }
+
+    // 5: a block whose coverage is off-branch says so instead of pretending.
+    #[tokio::test]
+    async fn t05_off_branch_coverage_is_reported_not_restored() {
+        let (session, refs) = folded();
+        let rt = test_runtime(session);
+        {
+            let mut session = rt.session.lock().await;
+            // Rewind INTO the coverage: the last two covered rows leave the
+            // branch, so the block could neither mask nor restore the whole
+            // range.
+            let inside = session
+                .retained_entries()
+                .iter()
+                .find(|entry| entry.ref_id().as_deref() == Some(refs[0].as_str()))
+                .expect("the first covered row")
+                .id()
+                .expect("row id")
+                .to_string();
+            session.branch(&inside);
+        }
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("no longer holds"), "{out}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "no pointless transition");
+    }
+
+    // 6 + 9: a ref renders exactly ITS entry, and masks nothing.
+    #[tokio::test]
+    async fn t06_a_ref_renders_its_own_entry_without_unmasking() {
+        let (session, refs) = folded();
+        let rt = test_runtime(session);
+        let out = acp_decompress(&rt, &[], &[refs[1].clone()], None)
+            .await
+            .unwrap();
+        assert!(out.contains("marker-1"), "the ref's own row:\n{out}");
+        assert!(!out.contains("marker-0"), "not its neighbour:\n{out}");
+        assert!(!out.contains("marker-3"), "{out}");
+        assert!(out.contains("folded into b1"), "it says what hides it: {out}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "a ref never unmasks a block");
+    }
+
+    // 7: an unknown ref is a named error, not an empty body.
+    #[tokio::test]
+    async fn t07_an_unknown_ref_is_a_named_error() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let error = acp_decompress(&rt, &[], &["m99999".to_string()], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no entry with ref m99999"), "{error}");
+    }
+
+    // 8: a source-truncated tool result keeps its note verbatim.
+    #[tokio::test]
+    async fn t08_an_elided_tool_result_keeps_its_truncation_note() {
+        let mut session = session();
+        let body = "head of the log\n\n[... 9000 chars omitted (total 20000 bytes) ...]\n\ntail";
+        session
+            .append_message(tool_result("call-9", body))
+            .expect("append");
+        let refs = refs(&session);
+        let rt = test_runtime(session);
+        let out = acp_decompress(&rt, &[], &[refs[0].clone()], None)
+            .await
+            .unwrap();
+        assert!(out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"), "{out}");
+        assert!(out.contains("head of the log"), "{out}");
+    }
+
+    // 10 + 11: `toFile` refuses to overwrite and does not inflate the context.
+    #[tokio::test]
+    async fn t10_to_file_never_overwrites_and_never_inflates() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("restored.txt");
+        std::fs::write(&target, "keep me").unwrap();
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+
+        let fresh = dir.path().join("fresh.txt");
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], fresh.to_str())
             .await
             .unwrap();
         assert!(out.contains("written to"), "{out}");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "file body here");
+        let written = std::fs::read_to_string(&fresh).unwrap();
+        assert!(written.contains("marker-0"), "{written}");
+        assert!(written.contains("marker-2"), "{written}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "toFile does not unmask");
+        assert_eq!(session.active_context().folded.len(), 3, "nothing came back");
     }
 
+    // 12 + 13: search reads folded originals (not just summaries) and names
+    // the block that hides each hit.
+    #[test]
+    fn t12_search_reads_the_originals_and_names_their_block() {
+        let (mut session, _refs) = folded();
+        // A motif that exists ONLY inside a folded original.
+        let original = session
+            .retained_entries()
+            .iter()
+            .filter(|entry| entry.ref_id().is_some())
+            .find_map(|entry| match entry {
+                uh_types::session::FileEntry::Message { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("a folded row");
+        let _ = original;
+        let out = acp_search(&session, "marker-0", None);
+        assert!(out.contains("folded into b1"), "{out}");
+        assert!(out.contains("m00001"), "the hit names the row's ref: {out}");
+
+        // The summary is searched too, and the hit names the block.
+        session
+            .append_compression_block(&crate::context::CompressionBlock {
+                block_id: "b2".to_string(),
+                run_id: "call-2".to_string(),
+                tier: 0,
+                topic: "second".to_string(),
+                summary: "a summary mentioning xylophone-unique".to_string(),
+                coverage: Vec::new(),
+                compressed_tokens: 0,
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            })
+            .unwrap();
+        let out = acp_search(&session, "xylophone-unique", None);
+        assert!(out.contains("block b2"), "{out}");
+    }
+
+    // 14 + 15: an empty query matches nothing; `limit` caps and the order is
+    // stable across calls.
+    #[test]
+    fn t14_empty_query_and_limit_are_honoured() {
+        let (session, _refs) = folded();
+        let empty = acp_search(&session, "   ", None);
+        assert!(empty.contains("empty query"), "{empty}");
+        let first = acp_search(&session, "filler", None);
+        let second = acp_search(&session, "filler", None);
+        assert_eq!(first, second, "the same session answers the same list");
+        let limited = acp_search(&session, "filler", Some(1));
+        assert!(limited.contains("showing 1"), "{limited}");
+        assert!(limited.contains("more"), "{limited}");
+    }
+
+    // 16: the status estimate is the SERVED one: folding lowers it.
     #[tokio::test]
-    async fn decompress_unknown_block_and_empty_id() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let rt = test_runtime(&tmp);
-        let missing = acp_decompress(&rt, "b99", None, false).await.unwrap();
-        assert!(missing.contains("no block stored"), "{missing}");
-        assert!(acp_decompress(&rt, "  ", None, false).await.is_err());
+    async fn t16_the_status_estimate_is_the_served_one() {
+        let (session, refs) = foldable();
+        let rt = test_runtime(session);
+        let mut session = rt.session.lock().await;
+        let before = crate::session_engine::compaction::estimate_context_tokens(
+            &session.active_context().messages,
+        )
+        .tokens;
+        let status = acp_status(&rt, &session);
+        assert!(
+            status.contains(&format!("context: ~{before} tokens")),
+            "{status}"
+        );
+        assert!(status.contains("compressed: 0 active block(s)"), "{status}");
+        fold(&mut session, &format!("{}–{}", refs[0], refs[2]), SUMMARY);
+        let after = crate::session_engine::compaction::estimate_context_tokens(
+            &session.active_context().messages,
+        )
+        .tokens;
+        assert!(
+            after < before,
+            "masking lowers the estimate: {before} -> {after}"
+        );
+        let status = acp_status(&rt, &session);
+        assert!(
+            status.contains(&format!("context: ~{after} tokens")),
+            "{status}"
+        );
+        assert!(status.contains("compressed: 1 active block(s)"), "{status}");
+        assert!(
+            status.contains("mask 3 entries"),
+            "the masked count comes from the served walk: {status}"
+        );
+    }
+
+    // 17: every range the status offers is named by its rows' real refs, and a
+    // fold moves the positions away from the refs it prints.
+    #[tokio::test]
+    async fn t17_the_foldable_ranges_are_real_refs() {
+        let (session, refs) = foldable();
+        let rt = test_runtime(session);
+        let mut session = rt.session.lock().await;
+        let status = acp_status(&rt, &session);
+        assert!(
+            status.contains(&format!("foldable: {}–{}", refs[0], refs[11])),
+            "{status}"
+        );
+        // Fold the middle rows: a fold line now holds a POSITION no ref names,
+        // so a positional label would drift.
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        let status = acp_status(&rt, &session);
+        assert!(
+            status.contains(&format!("foldable: {}–{}", refs[3], refs[11])),
+            "{status}"
+        );
+        assert!(
+            !status.contains("foldable: m00001–m00009"),
+            "the range is named by refs, never by position: {status}"
+        );
+    }
+
+    // 18: a run never straddles an active block: the head before it and the
+    // body after it are offered on their own.
+    #[tokio::test]
+    async fn t18_a_run_never_straddles_an_active_block() {
+        let (session, refs) = foldable();
+        let rt = test_runtime(session);
+        let mut session = rt.session.lock().await;
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        let spans = compressible_spans(&rt, &session);
+        let ranges: Vec<(String, String)> = spans
+            .iter()
+            .map(|span| (span.start_ref.clone(), span.end_ref.clone()))
+            .collect();
+        assert!(
+            ranges.contains(&(refs[0].clone(), refs[0].clone())),
+            "{ranges:?}"
+        );
+        assert!(
+            ranges.contains(&(refs[3].clone(), refs[11].clone())),
+            "{ranges:?}"
+        );
+        for (start, end) in ranges {
+            assert!(
+                !(start <= refs[1] && end >= refs[2]),
+                "a span covers the folded rows: {start}–{end}"
+            );
+        }
+    }
+
+    // An empty selector is a named error, not a silent no-op.
+    #[tokio::test]
+    async fn an_empty_selector_is_an_error() {
+        let (session, _refs) = folded();
+        let rt = test_runtime(session);
+        let error = acp_decompress(&rt, &[], &[], None).await.unwrap_err().to_string();
+        assert!(error.contains("blockIds"), "{error}");
+        assert!(error.contains("refs"), "{error}");
     }
 }

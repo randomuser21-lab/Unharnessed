@@ -1,7 +1,7 @@
 //! The session runtime: shared driver state with kernel host-handler
 //! registration. This is the wiring layer that binds the todo, ledger, and
-//! reversible-context host requests (kernel bridge) to a live session, the
-//! Rust equivalent of the `AgentSession` host-request controllers.
+//! scratchpad host requests (kernel bridge) to a live session, the Rust
+//! equivalent of the `AgentSession` host-request controllers.
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::ledger::LedgerDriver;
 use crate::session::manager::SessionManager;
 use crate::todos::TodoDriver;
 
-use super::compact_session::context_store::handle_context_host_request;
+use super::compact_session::scratchpad::handle_context_host_request;
 use super::ledger_host_requests::handle_ledger_host_request;
 use super::todo_host_requests::handle_todo_host_request;
 
@@ -82,8 +82,9 @@ impl SessionRuntime {
                 }),
             );
         }
-        // Reversible context editing: the side store is disk-backed under the
-        // session directory, so one session lock per request is enough.
+        // The REPL's byte scratchpad: disk-backed under the session directory,
+        // so one session lock per request is enough. Not compaction (see the
+        // `compress` / `decompress` / `search_context` model tools for that).
         for request_type in ["context.compress", "context.decompress", "context.search"] {
             let session = session.clone();
             handlers.register(

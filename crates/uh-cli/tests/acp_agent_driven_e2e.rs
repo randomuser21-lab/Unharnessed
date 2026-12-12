@@ -18,10 +18,10 @@
 //! It replaced the two tests this file used to carry: both encoded the removed
 //! positional contract (a sequence index as the `mNNNNN` ref, a tiny session
 //! where `m00007` was the newest tag, and a `decompress`/`search_context`
-//! round trip through the side store `compress` used to write). The store's
-//! fold round trip belongs to the change that moves `decompress` onto the
-//! block journal; the assertions here are strictly stronger for the part this
-//! change owns.
+//! round trip through the side store `compress` used to write). The fold round
+//! trip of the OTHER three tools — `decompress` by block id and by ref,
+//! `search_context` over the folded originals, and the journaled expansion
+//! across restarts — lives in `acp_tools_e2e.rs`.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 

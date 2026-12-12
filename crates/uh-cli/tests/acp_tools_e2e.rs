@@ -1,0 +1,572 @@
+//! E2E: the THREE readout tools of the dynamic compaction, on the real binary
+//! and the scripted faux provider — `decompress`, `search_context` and
+//! `acp_status` after `compress` moved onto the session journal.
+//!
+//! Four proofs, one per test:
+//! (a) `compress` then `decompress {"blockIds": ["b1"]}` serves the coverage
+//!     again, and the history before the fold is byte-for-byte what it was
+//!     (`restored.starts_with(&before_fold)`);
+//! (b) `decompress {"refs": ["mNNNNN"]}` on a source-truncated tool result
+//!     returns its bytes WITH the `[... N chars omitted ...]` note — the
+//!     session never held more, and the tool says so instead of pretending;
+//! (c) `search_context` finds a motif that exists ONLY inside a folded entry,
+//!     names the block that hides it, and reports a summary-only motif as a
+//!     block hit;
+//! (d) an expansion is journaled, so a RESTART still serves the expanded
+//!     context (the transition is on disk, not in memory).
+//!
+//! A note on (a): the fold is a rendering, so the assertion is on the served
+//! context, not on the file — the JSONL keeps every original either way.
+
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn run_in_home(home: &Path, args: &[&str], script: &serde_json::Value) -> (String, String, i32) {
+    let bin = env!("CARGO_BIN_EXE_unharnessed");
+    let output = Command::new(bin)
+        .args(args)
+        .env("HOME", home)
+        .env("UNHARNESSED_FAUX_SCRIPT", script.to_string())
+        .env_remove("UNHARNESSED_CODING_AGENT_DIR")
+        .env_remove("UNHARNESSED_SESSION_DIR")
+        .env_remove("UNHARNESSED_CODING_AGENT_SESSION_DIR")
+        .env_remove("RLM_DEPTH")
+        .current_dir(home)
+        .output()
+        .expect("binary present");
+    (
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+fn write_agent_driven_settings(home: &Path) {
+    let agent_dir = home.join(".unharnessed");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        // The resident tail is pinned small so a six-row session already has a
+        // foldable head (the production default keeps 20 000 tokens), and the
+        // bodies stay small enough that the whole file runs in seconds: this
+        // battery spawns real processes and must not starve the suite it
+        // shares a machine with.
+        serde_json::json!({ "compaction": { "agentDriven": true, "keepRecentTokens": 3_000 } })
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// The session JSONL the runs wrote (the newest one under `HOME`).
+fn session_file(home: &Path) -> PathBuf {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+                let is_session = std::fs::read_to_string(&path)
+                    .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
+                if is_session {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&home.join(".unharnessed"), &mut found);
+    found.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    });
+    found.pop().expect("a session file was written")
+}
+
+fn events(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .expect("json events")
+}
+
+/// The `message_end` of one assistant echo (the faux `echoContext`), which
+/// carries the model-visible context as `role:text` lines.
+fn echoed_context(events: &[serde_json::Value]) -> String {
+    events
+        .iter()
+        .filter(|event| {
+            event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["message"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<acp tokens="))
+        })
+        .find_map(|event| event["message"]["content"][0]["text"].as_str())
+        .unwrap_or_else(|| {
+            let roles: Vec<String> = events
+                .iter()
+                .filter(|event| event["type"] == "message_end")
+                .map(|event| {
+                    format!(
+                        "{}:{}",
+                        event["message"]["role"],
+                        event["message"]["content"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                    )
+                })
+                .collect();
+            panic!("an echoContext turn carrying the tagged context; saw {roles:?}")
+        })
+        .to_string()
+}
+
+/// Every tool result text of the run.
+fn tool_results(events: &[serde_json::Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| {
+            event["type"] == "message_end" && event["message"]["role"] == "toolResult"
+        })
+        .filter_map(|event| event["message"]["content"][0]["text"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A prompt of about `chars` characters with a distinctive head and a filler
+/// token unique to THIS row.
+fn blob(label: &str, filler: &str, chars: usize) -> String {
+    let mut text = label.to_string();
+    while text.chars().count() < chars {
+        text.push_str(" lorem ipsum ");
+        text.push_str(filler);
+    }
+    text
+}
+
+/// The `custom` rows of `kind` (`compression_block`, `compression_block_state`)
+/// in the session file, as JSON.
+fn custom_rows(file: &Path, kind: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(file)
+        .expect("session file")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|row| row["customType"] == kind)
+        .collect()
+}
+
+/// A tool-call turn for the faux provider.
+fn call(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "content": [ { "type": "toolCall", "name": name, "arguments": arguments } ] })
+}
+
+/// The first foldable range `acp_status` reports (`m00004–m00008`) and the
+/// number of messages it covers. The refs are the file's own (`seq`), so the
+/// scripts below never guess one.
+fn foldable_range(home: &Path, prompt: &str) -> (String, usize) {
+    let script = serde_json::json!({
+        "responses": [ call("acp_status", &serde_json::json!({})), { "text": "checked" } ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home,
+        &["--continue", "--mode", "json", "-p", prompt],
+        &script,
+    );
+    assert_eq!(code, 0, "status stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let status = results
+        .iter()
+        .find(|text| text.contains("foldable: "))
+        .unwrap_or_else(|| panic!("an acp_status readout with a foldable range: {results:?}"));
+    let line = status
+        .split("foldable: ")
+        .nth(1)
+        .expect("the foldable line")
+        .lines()
+        .next()
+        .expect("one line");
+    let range = line.split_whitespace().next().expect("the range").to_string();
+    let msgs = line
+        .split('(')
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse::<usize>().ok())
+        .expect("the message count");
+    (range, msgs)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
+    let home = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(home.path());
+    // A CONTROL copy of the same session, taken before the fold and never
+    // folded: its echo is the pre-fold rendering the restored one must match
+    // octet for octet.
+    let control = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(control.path());
+
+    // Three 3 000-token exchanges: the protected tail (last 3 messages / 5 000
+    // tokens) keeps the newest rows visible, so the opening ones fold.
+    let first = blob("FIRST PROMPT", "folded-row-1", 8_000);
+    let first_answer = blob("FIRST ANSWER", "folded-row-2", 8_000);
+    let second = blob("SECOND PROMPT", "folded-row-3", 8_000);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 8_000);
+    let third = blob("THIRD PROMPT", "visible-prompt", 8_000);
+    let third_answer = blob("THIRD ANSWER", "later-answer", 8_000);
+    let bodies = [
+        ("folded-row-1", &first),
+        ("folded-row-2", &first_answer),
+        ("folded-row-3", &second),
+        ("visible-answer", &second_answer),
+        ("visible-prompt", &third),
+        ("later-answer", &third_answer),
+    ];
+    let script = serde_json::json!({
+        "responses": [
+            { "text": first_answer },
+            { "text": second_answer },
+            { "text": third_answer },
+        ]
+    });
+    let (_, stderr, code) = run_in_home(
+        home.path(),
+        &["--mode", "json", "-p", &first, &second, &third],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let (range, _foldable) = foldable_range(home.path(), "how is the context?");
+    // The control session: the same rows, no fold, no ACP call.
+    copy_session(home.path(), control.path());
+
+    // The fold.
+    let summary = "## Summary\nThe user opened with FIRST PROMPT, the assistant answered \
+        FIRST ANSWER, and the second prompt was acknowledged; the FRENCH-OMELETTE is mentioned \
+        nowhere else.";
+    let script = serde_json::json!({
+        "responses": [
+            call("compress", &serde_json::json!({ "content": format!("{range} the opening\n{summary}") })),
+            { "text": "folded" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "fourth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "fold stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let receipt = results
+        .iter()
+        .find(|text| text.contains("into b1"))
+        .unwrap_or_else(|| panic!("a compress receipt: {results:?}"));
+    // What the fold actually covered: the status range is trimmed at the
+    // protected tail, and the receipt reports the final count.
+    let covered: usize = receipt
+        .split("Compressed ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("the covered count: {receipt}"));
+    assert!(
+        (1..bodies.len()).contains(&covered),
+        "the fold covers opening rows only: {covered}"
+    );
+
+    // The folded rendering: ONE line where the block sits, and none of the
+    // covered bodies (no earlier echo row exists in this session).
+    let prompt = "the same next prompt";
+    let script = serde_json::json!({ "responses": [ { "echoContext": true } ] });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", prompt],
+        &script,
+    );
+    assert_eq!(code, 0, "folded echo stderr: {stderr}");
+    let folded = echoed_context(&events(&stdout));
+    assert!(
+        folded.contains("user:<context-fold b1 "),
+        "the block is served as ONE line:\n{folded}"
+    );
+    for (filler, _) in &bodies[..covered] {
+        assert!(!folded.contains(filler), "{filler} is masked:\n{folded}");
+    }
+    for (filler, _) in &bodies[covered..] {
+        assert!(folded.contains(filler), "{filler} stays visible:\n{folded}");
+    }
+
+    // The control's rendering: the SAME history, folded never. It echoes the
+    // "fourth prompt" turn — the one the tested session turned into a fold —
+    // so its whole output is exactly the context the fold replaced.
+    let script = serde_json::json!({ "responses": [ { "echoContext": true } ] });
+    let (stdout, stderr, code) = run_in_home(
+        control.path(),
+        &["--continue", "--mode", "json", "-p", "fourth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "control stderr: {stderr}");
+    let before = echoed_context(&events(&stdout));
+    assert!(before.contains("folded-row-1"), "{before}");
+    assert!(!before.contains("<context-fold"), "{before}");
+
+    // (a) `decompress b1` journals the expansion, in place.
+    let script = serde_json::json!({
+        "responses": [
+            call("decompress", &serde_json::json!({ "blockIds": ["b1"] })),
+            { "text": "unfolded" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "fifth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "decompress stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let expanded_receipt = results
+        .iter()
+        .find(|text| text.contains("b1 expanded"))
+        .unwrap_or_else(|| panic!("a decompress receipt: {results:?}"));
+    assert!(
+        expanded_receipt.contains(&format!("{covered} covered entries")),
+        "{expanded_receipt}"
+    );
+
+    // The restored rendering, from a fresh process (the transition is on disk).
+    let script = serde_json::json!({ "responses": [ { "echoContext": true } ] });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", prompt],
+        &script,
+    );
+    assert_eq!(code, 0, "restored echo stderr: {stderr}");
+    let restored = echoed_context(&events(&stdout));
+    for (filler, body) in &bodies[..covered] {
+        assert!(restored.contains(*body), "{filler} is back, byte for byte");
+    }
+    // BYTE FOR BYTE: the whole pre-fold rendering — the "fourth prompt" turn
+    // included — is a PREFIX of the restored one, unchanged. (A fold line may
+    // still be quoted inside the history of an earlier echo row: what matters
+    // is that the served context itself carries none, which is what the prefix
+    // equality proves.)
+    assert!(
+        restored.starts_with(&before),
+        "the pre-fold context is restored byte for byte:\n--- before ---\n{before}\n--- after ---\n{restored}"
+    );
+
+    // (d) the expansion is not in memory: the echo above is a SEPARATE process
+    // from the one that journaled it, and the transition is one row on disk.
+    let file = session_file(home.path());
+    let states = custom_rows(&file, "compression_block_state");
+    assert_eq!(states.len(), 1, "one journaled transition: {states:?}");
+    assert_eq!(states[0]["data"]["blockId"], "b1");
+    assert_eq!(states[0]["data"]["expanded"], true);
+    assert_eq!(custom_rows(&file, "compression_block").len(), 1);
+}
+
+/// Copy the newest session file of `from` into `to`, so a second HOME resumes
+/// the very same history (the control of a before/after comparison).
+fn copy_session(from: &Path, to: &Path) {
+    let source = session_file(from);
+    let dir = to.join(".unharnessed").join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = source.file_name().expect("a file name");
+    let body = std::fs::read_to_string(&source).expect("read the session");
+    let mut lines = body.lines();
+    // `--continue` resolves the session for the CURRENT cwd, which the header
+    // records: a plain copy would be invisible to the control HOME.
+    let mut header: serde_json::Value =
+        serde_json::from_str(lines.next().expect("a header")).expect("a session header");
+    header["cwd"] = serde_json::json!(to.display().to_string());
+    let mut rest = String::new();
+    for line in lines {
+        rest.push_str(line);
+        rest.push('\n');
+    }
+    std::fs::write(
+        dir.join(name),
+        format!("{}\n{rest}", serde_json::to_string(&header).expect("header")),
+    )
+    .expect("copy the session");
+}
+
+#[test]
+fn decompress_refs_renders_a_truncated_tool_result_with_its_note() {
+    let home = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(home.path());
+    // A plain run, only to get a session on disk.
+    let script = serde_json::json!({ "responses": [ { "text": "a first answer" } ] });
+    let (_, stderr, code) = run_in_home(
+        home.path(),
+        &["--mode", "json", "-p", "hello there"],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    // A tool result truncated AT THE SOURCE, exactly as the ipython tool writes
+    // one when the output is cut: the row holds the head, the note and the
+    // tail, and nothing else. Written as the next row of the session so the
+    // refs stay the ones the file minted.
+    let file = session_file(home.path());
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .expect("session file")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    let last = rows
+        .iter()
+        .rfind(|row| row["type"] == "message")
+        .expect("a message row");
+    let parent = last["id"].as_str().expect("row id").to_string();
+    let seq = rows
+        .iter()
+        .filter_map(|row| row["seq"].as_u64())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let body = "printed 20000 bytes; first line: elided-marker-head\n\n[... 9000 chars omitted \
+                (total 20000 bytes) ...]\n\nlast line: elided-marker-tail";
+    let row = serde_json::json!({
+        "type": "message",
+        "id": "e2e-elided-row",
+        "parentId": parent,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "seq": seq,
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "call-elided",
+            "toolName": "ipython",
+            "content": [ { "type": "text", "text": body } ],
+            "isError": false,
+            "timestamp": 0,
+        }
+    });
+    let mut text = std::fs::read_to_string(&file).expect("session file");
+    text.push_str(&row.to_string());
+    text.push('\n');
+    std::fs::write(&file, text).expect("append the row");
+
+    let reference = format!("m{seq:05}");
+    let script = serde_json::json!({
+        "responses": [
+            call("decompress", &serde_json::json!({ "refs": [reference] })),
+            { "text": "recalled" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "recall that output"],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let recalled = results
+        .iter()
+        .find(|text| text.contains("elided-marker-head"))
+        .unwrap_or_else(|| panic!("the ref's content: {results:?}"));
+    assert!(recalled.contains(&format!("decompress: {reference}")), "{recalled}");
+    assert!(recalled.contains("elided-marker-tail"), "{recalled}");
+    // The note travels with it: the session never held the omitted bytes, and
+    // the tool does not pretend it did.
+    assert!(
+        recalled.contains("[... 9000 chars omitted (total 20000 bytes) ...]"),
+        "the truncation note is kept verbatim: {recalled}"
+    );
+    // A ref never unmasks anything: no block was touched.
+    let file = session_file(home.path());
+    assert_eq!(custom_rows(&file, "compression_block_state").len(), 0);
+}
+
+#[test]
+fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
+    let home = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(home.path());
+
+    let first = blob("FIRST PROMPT", "needle-in-the-original", 8_000);
+    let answer = blob("FIRST ANSWER", "folded-row-2", 8_000);
+    let second = blob("SECOND PROMPT", "folded-row-3", 8_000);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 8_000);
+    let third = blob("THIRD PROMPT", "visible-prompt", 8_000);
+    let script = serde_json::json!({
+        "responses": [
+            { "text": answer },
+            { "text": second_answer },
+            { "text": "noted" },
+        ]
+    });
+    let (_, stderr, code) = run_in_home(
+        home.path(),
+        &["--mode", "json", "-p", &first, &second, &third],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let (range, _covered) = foldable_range(home.path(), "how is the context?");
+    // The fold, whose summary mentions a motif the ORIGINALS do not carry.
+    let script = serde_json::json!({
+        "responses": [
+            call("compress", &serde_json::json!({ "content": format!(
+                "{range} the opening\n## Summary\nThe user opened with FIRST PROMPT and the \
+                 assistant answered; the summary mentions summary-only-xylophone, a word no \
+                 original row carries.") })),
+            { "text": "folded" },
+        ]
+    });
+    let (_, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "fourth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "fold stderr: {stderr}");
+
+    // (c) A motif that lives ONLY in the folded original.
+    let script = serde_json::json!({
+        "responses": [
+            call("search_context", &serde_json::json!({ "query": "needle-in-the-original" })),
+            { "text": "found" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "find the original"],
+        &script,
+    );
+    assert_eq!(code, 0, "search stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let hit = results
+        .iter()
+        .find(|text| text.contains("needle-in-the-original"))
+        .unwrap_or_else(|| panic!("a search hit: {results:?}"));
+    assert!(hit.contains("search_context: 1 match"), "{hit}");
+    assert!(hit.contains("folded into b1"), "it says what hides it: {hit}");
+    let first_ref = range.split('\u{2013}').next().expect("the range start");
+    assert!(hit.contains(first_ref), "the hit names its ref ({first_ref}): {hit}");
+    assert!(!hit.contains("visible-answer"), "{hit}");
+
+    // A motif that lives ONLY in the summary is a block hit, not a miss.
+    let script = serde_json::json!({
+        "responses": [
+            call("search_context", &serde_json::json!({ "query": "summary-only-xylophone" })),
+            { "text": "found" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "find the summary"],
+        &script,
+    );
+    assert_eq!(code, 0, "search stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let hit = results
+        .iter()
+        .find(|text| text.contains("summary-only-xylophone"))
+        .unwrap_or_else(|| panic!("a summary hit: {results:?}"));
+    assert!(hit.contains("block b1 (active"), "{hit}");
+}

@@ -1,21 +1,23 @@
-//! Reversible context editing: a disk-backed side store of removed tool
-//! results the agent can compress into, restore from, and search.
+//! A generic byte scratchpad for the REPL: a disk-backed key -> content map
+//! the agent can stash bulk text in and read back, exposed as three host
+//! requests (`context.compress` / `context.decompress` / `context.search`).
 //!
-//! The agent, working in the `ipython` REPL, can move a bulky tool result out
-//! of its live context and into this store with `compress`, getting back a
-//! short tombstone that names the key; `decompress` restores the exact bytes
-//! later, and `search_context` greps every stored blob so a result the agent
-//! only half-remembers is still recallable. The store is keyed by compaction id
-//! (the `key` the caller chooses) and lives under the session directory, so it
-//! survives the compaction that rebuilds the model context and the kernel
-//! restart that can follow it.
+//! This is NOT the compaction mechanism. Dynamic compaction lives on the
+//! session journal (`compress` / `decompress` / `search_context` /
+//! `acp_status` model tools, see `super::acp`): a block masks its coverage at
+//! rebuild time and `decompress` unmasks it, with no side store involved.
+//! What is left here is a plain scratchpad - the caller picks a key, stores
+//! content under it, reads it back, greps it - because a 3 000-line log the
+//! model needs twice is cheaper to park on disk than to carry in context
+//! (objective decision D10: the handlers survive as a byte utility, and the
+//! prompt presents them that way).
 //!
-//! The three operations are exposed to the REPL as the `compress` /
-//! `decompress` / `search_context` coroutines (the `ipython` tool surface
-//! injects them); each is a thin `rlm.host_request` over the `context.*` host
-//! handlers in `handle_context_host_request`, which call the
-//! `ContextSideStore` methods here. The logic is host-side and disk-backed so a
-//! fresh handler call (a new cell, a restored kernel) reads the same store.
+//! The store is keyed by an arbitrary caller string (hashed into the file
+//! name, so it can never escape the directory) and lives under the session
+//! directory, so a new cell or a restored kernel reads the same blobs. The
+//! logic is host-side and disk-backed; each REPL coroutine is a thin
+//! `rlm.host_request` over the `context.*` handlers in
+//! [`handle_context_host_request`].
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,8 +26,8 @@ use crate::session::manager::SessionManager;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
-/// Directory name, under the session directory, that holds the side store.
-pub const CONTEXT_STORE_DIR: &str = "context-store";
+/// Directory name, under the session directory, that holds the scratchpad.
+pub const SCRATCHPAD_DIR: &str = "scratchpad";
 
 /// One stored blob's on-disk record (one JSON file per key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +42,7 @@ pub struct StoredContext {
     pub created_at_millis: u64,
 }
 
-/// One `ContextSideStore::search` hit.
+/// One `Scratchpad::search` hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchHit {
     pub key: String,
@@ -49,30 +51,30 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-/// The side store rooted at one directory (one JSON file per key).
+/// The scratchpad rooted at one directory (one JSON file per key).
 #[derive(Debug, Clone)]
-pub struct ContextSideStore {
+pub struct Scratchpad {
     dir: PathBuf,
 }
 
-impl ContextSideStore {
+impl Scratchpad {
     /// A store rooted at `dir` (created lazily on first write).
     #[must_use]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
-    /// The session's store: `context-store/` under `session_dir`. An in-memory
+    /// The session's store: `scratchpad/` under `session_dir`. An in-memory
     /// session (empty dir) falls back to a process-temp location so the
     /// operations still work within the run.
     #[must_use]
     pub fn under_session(session_dir: &Path) -> Self {
         let base = if session_dir.as_os_str().is_empty() {
-            std::env::temp_dir().join("unharnessed-context-store")
+            std::env::temp_dir().join("unharnessed-scratchpad")
         } else {
             session_dir.to_path_buf()
         };
-        Self::new(base.join(CONTEXT_STORE_DIR))
+        Self::new(base.join(SCRATCHPAD_DIR))
     }
 
     /// The file a key lives in. The key is hashed for the file name so an
@@ -267,7 +269,7 @@ pub fn handle_context_host_request(
     payload: &serde_json::Value,
     session: &SessionManager,
 ) -> anyhow::Result<serde_json::Value> {
-    let store = ContextSideStore::under_session(session.get_session_dir());
+    let scratchpad = Scratchpad::under_session(session.get_session_dir());
     let record = payload.as_object().cloned().unwrap_or_default();
     match request_type {
         "context.compress" => {
@@ -279,7 +281,7 @@ pub fn handle_context_host_request(
                 .get("content")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let stored = store.compress(key, content)?;
+            let stored = scratchpad.compress(key, content)?;
             Ok(serde_json::json!({
                 "key": stored.key,
                 "chars": stored.chars,
@@ -292,7 +294,7 @@ pub fn handle_context_host_request(
                 .get("key")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            match store.decompress(key)? {
+            match scratchpad.decompress(key)? {
                 Some(stored) => Ok(serde_json::json!({
                     "found": true,
                     "key": stored.key,
@@ -307,7 +309,7 @@ pub fn handle_context_host_request(
                 .get("query")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let hits = store.search(query)?;
+            let hits = scratchpad.search(query)?;
             Ok(serde_json::json!({ "hits": hits }))
         }
         _ => anyhow::bail!("unknown context request type \"{request_type}\""),
