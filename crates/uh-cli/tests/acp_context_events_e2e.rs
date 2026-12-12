@@ -240,14 +240,23 @@ fn status_numbers(status: &str) -> (u64, u64) {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn the_three_events_and_the_context_meta_are_published_once() {
-    // Three ten-thousand-token prompts: the estimate carries ~5 800 tokens of
-    // system prompt and tool schemas on top, so the third turn lands at ~78 %
-    // of the raw window — the eager band, safely under the 95 % backstop and
+    // Three fourteen-thousand-token prompts: the estimate carries ~5 800 tokens
+    // of system prompt and tool schemas on top, so the third turn lands at
+    // ~77 % of the raw window — the eager band, under the 95 % backstop and
     // under the combined input+output ceiling.
-    let window = 44_000;
-    let task_one = blob("FIRST TASK", "first-task-body", 40_000);
-    let task_two = blob("SECOND TASK", "second-task-body", 40_000);
-    let task_three = blob("THIRD TASK", "third-task-body", 40_000);
+    //
+    // The window was 44 000 with 40 000-character blobs, and the `/compact`
+    // row now carries the fold contract (the writing rules, the ranges and the
+    // block map, ~1 170 tokens) instead of the bare request. That fixture was
+    // 700 tokens from the trigger with the small row and crossed it with the
+    // real one, so the engine compacted a turn earlier and the script ran dry
+    // ("No more faux responses queued"). The band is what this test is about,
+    // so the fixture is what moved: 77 % either way, with 2 500 tokens of room
+    // under the combined ceiling at the last turn.
+    let window = 60_000;
+    let task_one = blob("FIRST TASK", "first-task-body", 56_000);
+    let task_two = blob("SECOND TASK", "second-task-body", 56_000);
+    let task_three = blob("THIRD TASK", "third-task-body", 56_000);
     let script = json!({
         "contextWindow": window,
         "maxTokens": 512,
@@ -311,6 +320,35 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     assert_eq!(requests[0]["escalation"], false, "{}", requests[0]);
     assert_eq!(requests[0]["band"], 75, "{}", requests[0]);
 
+    // The row this command journaled is the ONLY thing the model keeps: the
+    // passive nudge is ephemeral. At HEAD its whole body was the bare
+    // `FORCED_TURN_REQUEST` (362 chars, none of the writing rules), so the one
+    // summary written under pressure was written blind. Read it back from the
+    // real session file.
+    let journaled = custom_rows(&session_file(client.home().path()), "context_compaction_request");
+    assert_eq!(journaled.len(), 1, "one journaled request: {journaled:?}");
+    let body = journaled[0]["content"]
+        .as_str()
+        .or_else(|| journaled[0]["content"]["text"].as_str())
+        .unwrap_or_else(|| panic!("the request row carries text: {}", journaled[0]));
+    for clause in [
+        "Context compaction request",
+        "FOLD REQUEST (engine-issued, not a new task",
+        "Compression Philosophy",
+        "INTEGRITY — record facts and state only",
+        "KEEP VERBATIM — never paraphrase or abbreviate",
+        "PRIORITY when compacting: 1.",
+        "Format: dense scannable bullets",
+        "Compressible ranges",
+        "Context window: ",
+    ] {
+        assert!(
+            body.contains(clause),
+            "the forced turn asks for a summary without {clause:?}:\n{body}"
+        );
+    }
+    assert!(!body.contains('%'), "the forced turn leaks a percentage:\n{body}");
+
     // The next turn calls `compress` with an empty body, so the call is
     // REFUSED — and a refusal is never announced as a fold.
     let updates = prompt(&mut client, &session_id, "continue");
@@ -334,6 +372,10 @@ fn the_three_events_and_the_context_meta_are_published_once() {
         0,
         "nothing was folded"
     );
+    // No second request row appeared: the forced turn does not replay, and the
+    // one it did admit still carries the contract (nothing rewrote it).
+    let journaled = custom_rows(&file, "context_compaction_request");
+    assert_eq!(journaled.len(), 1, "one request for one crossing: {journaled:?}");
 }
 
 #[test]
@@ -358,7 +400,19 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
         .find(|text| text.starts_with("[Compression refused"))
         .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
     assert!(refusal.contains("nudge"), "it says what opens the window: {refusal}");
-    assert!(refusal.contains("acp_status"), "{refusal}");
+    // This used to assert `contains("acp_status")` — i.e. it pinned the loop:
+    // `compressible_spans` never reads the runtime, so the readout lists the
+    // same ranges with the window open or closed, and a model that obeyed the
+    // refusal resent the range and was refused again. What reopens the window
+    // is the next nudge, and that is what the refusal must say.
+    assert!(
+        refusal.contains("only a new nudge opens the window"),
+        "the refusal names no way out of the loop: {refusal}"
+    );
+    assert!(
+        !refusal.contains("acp_status"),
+        "the refusal sends the model to a readout that cannot answer: {refusal}"
+    );
     // No percentage of the context leaks into the refusal.
     assert!(!refusal.contains('%'), "{refusal}");
     // Nothing was written, and nothing was announced.

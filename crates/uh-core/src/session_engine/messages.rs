@@ -280,11 +280,22 @@ pub fn create_output_limit_message() -> uh_types::session::CustomMessage {
 /// `message_end` persistence — never written by the escalation seam itself.
 #[must_use]
 pub fn create_context_compaction_request_message() -> uh_types::session::CustomMessage {
+    create_context_compaction_request_message_with(
+        crate::session_engine::compact_session::nudge::FORCED_TURN_REQUEST,
+    )
+}
+
+/// The same row carrying `body`: the forced turn's text as the engine rendered
+/// it (`nudge::render_fold_request` — the writing rules, the ranges and the
+/// active-block map the passive nudge carries too). The row itself is the only
+/// thing journaled, so the rules must ride in it or the fold is written blind.
+#[must_use]
+pub fn create_context_compaction_request_message_with(
+    body: &str,
+) -> uh_types::session::CustomMessage {
     uh_types::session::CustomMessage {
         custom_type: CONTEXT_COMPACTION_REQUEST_CUSTOM_TYPE.to_string(),
-        content: UserContent::Text(
-            crate::session_engine::compact_session::nudge::FORCED_TURN_REQUEST.to_string(),
-        ),
+        content: UserContent::Text(body.to_string()),
         display: true,
         details: None,
         timestamp: now_millis(),

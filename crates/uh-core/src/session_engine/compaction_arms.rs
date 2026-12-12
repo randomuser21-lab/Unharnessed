@@ -48,7 +48,7 @@ async fn boundary_decision(
     policy: ForcingPolicy,
     settings: &compaction::CompactionSettings,
     runtime: Option<&super::compact_session::acp::AcpRuntime>,
-) -> nudge::BoundaryOutcome {
+) -> (nudge::BoundaryOutcome, helpers::NudgeView) {
     let view = {
         let session = session.lock().await;
         helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
@@ -89,7 +89,12 @@ async fn boundary_decision(
         // the text the model computes the consumed ratio at every crossing,
         // which "never reveal the percentage" forbids.
         let breakdown = format!("Context window: {window} tokens");
-        let text = nudge::render_nudge(band.voice(), &breakdown, view.ranges, &view.block_map);
+        let text = nudge::render_nudge(
+            band.voice(),
+            &breakdown,
+            view.ranges.clone(),
+            &view.block_map,
+        );
         if let Some(runtime) = runtime {
             // One event per crossing (the crossing state above is what makes
             // this fire once), and the window the model may fold in opens
@@ -103,7 +108,12 @@ async fn boundary_decision(
         next.pending = Some(text);
     }
     *state = next;
-    outcome
+    // The view goes back to the caller: the forced turn names the SAME ranges
+    // and the same active-block map the nudge measured (a range rendered from a
+    // second walk could cross an active block and be refused whole), and it is
+    // rendered there, only when a forced turn is actually admitted — this runs
+    // at EVERY turn boundary.
+    (outcome, view)
 }
 
 /// The request-build seam of the passive nudge: the pending nudge (if any) is
@@ -299,7 +309,7 @@ impl AgentSession {
         if !settings.enabled {
             return None;
         }
-        let outcome = boundary_decision(
+        let (outcome, _) = boundary_decision(
             &self.nudge,
             &self.session,
             model.context_window,
@@ -367,7 +377,7 @@ impl AgentSession {
                     if model.context_window == 0 {
                         return Ok(Vec::new());
                     }
-                    let outcome = boundary_decision(
+                    let (outcome, view) = boundary_decision(
                         &nudge_state,
                         &session,
                         model.context_window,
@@ -395,8 +405,17 @@ impl AgentSession {
                         });
                         runtime.window_credit().open();
                     }
+                    // The forced turn carries the SAME rules and the same
+                    // ranges as the nudge it escalates from: it is journaled
+                    // (unlike the ephemeral nudge), so the rules must be in the
+                    // row, not only in a request tail the model already lost.
+                    let body = nudge::render_fold_request(
+                        model.context_window,
+                        &view.ranges,
+                        &view.block_map,
+                    );
                     let row = crate::session_engine::messages::
-                        create_context_compaction_request_message();
+                        create_context_compaction_request_message_with(&body);
                     Ok(session_message_to_loop(&SessionAgentMessage::Custom(row))
                         .into_iter()
                         .collect())
@@ -432,19 +451,26 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |model| model.context_window);
-        let (band, folds) = {
+        let (band, folds, body) = {
             let view = {
                 let session = self.session.lock().await;
                 helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
             };
+            // `/compact` asks for the same fold the passive nudge and the
+            // escalation ask for, so it carries the same rules and the same
+            // ranges instead of a bare request: the user just paid a turn for
+            // that summary.
+            let body = nudge::render_fold_request(window, &view.ranges, &view.block_map);
             let mut state = self.nudge.lock().await;
             // The queued nudge belongs to the context the user just overrode:
             // serving it after the folding turn would name ranges the command
             // already handed to the model as a request.
             state.pending = None;
-            (nudge::band_for(view.estimate_tokens, window), view.folds)
+            (nudge::band_for(view.estimate_tokens, window), view.folds, body)
         };
-        let row = crate::session_engine::messages::create_context_compaction_request_message();
+        let row = crate::session_engine::messages::create_context_compaction_request_message_with(
+            &body,
+        );
         let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) else {
             anyhow::bail!("the folding request row could not be built");
         };
