@@ -39,7 +39,7 @@ _PREVIEW_DEPTH = 4
 _PREVIEW_TIMEOUT = 2.0
 # The listing formats every value it shows; one odd value must not stall it.
 _DESCRIBE_TIMEOUT = 2.0
-# How many preview workers that missed their deadline may pile up before the
+# How many preview workers may be in flight or abandoned at once before the
 # next request is refused instead of leaking another daemon thread.
 _MAX_ABANDONED = 4
 _SHAPE_MODULES = {"numpy", "pandas", "polars", "torch", "xarray", "jax", "jaxlib"}
@@ -56,12 +56,13 @@ _SIZED: tuple[tuple[type, str], ...] = (
     (collections.deque, "items"),
 )
 _SCALARS = (bool, int, float, complex, type(None))
-_CONTAINERS = (dict, list, tuple, set, frozenset, collections.deque)
 # A C data descriptor cannot run Python when read; a property can.
 _C_DESCRIPTORS = (types.GetSetDescriptorType, types.MemberDescriptorType)
 _MISSING = object()
-# Workers that missed their deadline and are still running. A thread cannot
-# be killed, so they are only ever pruned once they finish.
+# Workers in flight, or that missed their deadline and are still running. A
+# slot is reserved before the thread starts and released when it ends; a
+# thread cannot be killed, so abandoned ones are only ever pruned once they
+# finish.
 _ABANDONED: set[threading.Thread] = set()
 _ABANDONED_LOCK = threading.Lock()
 
@@ -162,22 +163,34 @@ def _run_bounded(name: str, timeout: float, run: Any) -> bool:
     """Run `run` on a daemon worker and wait at most `timeout` seconds.
 
     Returns True when the worker is still running: it is then abandoned (a
-    Python thread cannot be killed), and at most _MAX_ABANDONED abandoned
-    workers are tolerated before a TimeoutError refuses to leak another one.
+    Python thread cannot be killed). Its slot is reserved before the thread
+    starts and released when it ends, so at most _MAX_ABANDONED workers are in
+    flight or abandoned at once; past that a TimeoutError refuses to leak
+    another one.
     """
+
+    def body() -> None:
+        try:
+            run()
+        finally:
+            with _ABANDONED_LOCK:
+                _ABANDONED.discard(threading.current_thread())
+
     with _ABANDONED_LOCK:
-        _ABANDONED.difference_update(worker for worker in _ABANDONED if not worker.is_alive())
+        _ABANDONED.difference_update(worker for worker in list(_ABANDONED) if not worker.is_alive())
         if len(_ABANDONED) >= _MAX_ABANDONED:
             raise TimeoutError("Too many previews are stuck; restart the kernel to reclaim them")
-    worker = threading.Thread(target=run, name=name, daemon=True)
-    worker.start()
+        worker = threading.Thread(target=body, name=name, daemon=True)
+        # Reserve the slot before starting, still under the lock: a concurrent
+        # caller must count this worker even though it has not run yet.
+        _ABANDONED.add(worker)
+        try:
+            worker.start()
+        except BaseException:
+            _ABANDONED.discard(worker)
+            raise
     worker.join(timeout)
-    if not worker.is_alive():
-        return False
-    with _ABANDONED_LOCK:
-        if worker.is_alive():
-            _ABANDONED.add(worker)
-    return True
+    return worker.is_alive()
 
 
 def describe(ns: dict[str, Any], skip: set[str]) -> list[dict[str, Any]]:

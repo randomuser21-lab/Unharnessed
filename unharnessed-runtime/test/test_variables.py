@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 import types
 import unittest
@@ -119,6 +120,39 @@ class CapTest(unittest.TestCase):
         self.assertTrue(truncated)
 
         self.assertEqual(_cap("short"), ("short", False))
+
+
+class RunBoundedTest(unittest.TestCase):
+    def setUp(self):
+        with variables._ABANDONED_LOCK:
+            variables._ABANDONED.clear()
+
+    def tearDown(self):
+        with variables._ABANDONED_LOCK:
+            variables._ABANDONED.clear()
+
+    def test_a_finished_worker_is_pruned_without_breaking_the_listing(self):
+        finished = threading.Thread(target=lambda: None)
+        finished.start()
+        finished.join()
+        with variables._ABANDONED_LOCK:
+            variables._ABANDONED.add(finished)
+        rows = describe({"a": 1}, set())
+        self.assertEqual([row["name"] for row in rows], ["a"])
+        self.assertNotIn(finished, variables._ABANDONED)
+
+    def test_the_cap_counts_a_worker_that_is_still_running(self):
+        caught = []
+
+        def nested():
+            try:
+                variables._run_bounded("inner", 1.0, lambda: None)
+            except TimeoutError as exc:
+                caught.append(exc)
+
+        with mock.patch.object(variables, "_MAX_ABANDONED", 1):
+            self.assertFalse(variables._run_bounded("outer", 1.0, nested))
+        self.assertEqual(len(caught), 1)
 
 
 class PreviewTest(unittest.TestCase):
