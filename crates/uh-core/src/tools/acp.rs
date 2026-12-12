@@ -93,6 +93,12 @@ pub fn search_context_definition() -> ToolDefinition {
 }
 
 /// Build the `decompress` tool definition (model-facing contract only).
+///
+/// The schema is exactly what the prose teaches and what the executor can
+/// honour: `blockIds` (unfold blocks) or `refs` (restore one folded entry,
+/// V0 decision H), plus `toFile`. The reference's `full` tier switch and its
+/// singular `blockId` are gone: a block is unmasked, never restored from a
+/// store, so there is nothing to restore "all the way".
 #[must_use]
 pub fn decompress_definition() -> ToolDefinition {
     ToolDefinition {
@@ -103,11 +109,21 @@ pub fn decompress_definition() -> ToolDefinition {
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
-                "blockId": { "type": "string", "description": "Block ID to decompress (e.g. b5)" },
-                "toFile": { "type": "string", "description": "Optional: write content to file instead of context" },
-                "full": { "type": "boolean", "description": "Restore all the way to original messages" }
-            },
-            "required": ["blockId"]
+                "blockIds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Block ids to unfold, e.g. [\"b3\"]"
+                },
+                "refs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Entry refs to restore one folded entry, e.g. [\"m00123\"]"
+                },
+                "toFile": {
+                    "type": "string",
+                    "description": "Write the restored content to this file instead of inflating the context"
+                }
+            }
         }),
         execution_mode: None,
         prepare_arguments: None,
@@ -115,8 +131,36 @@ pub fn decompress_definition() -> ToolDefinition {
     }
 }
 
+/// One model-facing tool contract as this crate publishes it outward: the
+/// name, the prose description and the JSON parameter schema. A
+/// [`ToolDefinition`] also carries an executor and stays crate-internal, so
+/// the prompt guards (prose vs schema) need this executor-free view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolContract {
+    /// The registered tool name.
+    pub name: String,
+    /// The description the model reads.
+    pub description: String,
+    /// The JSON schema the provider validates the arguments against.
+    pub parameters: serde_json::Value,
+}
+
+/// The four ACP tool definitions as [`ToolContract`]s: what the prompt guard
+/// compares the prose against, and what any layer needs without an executor.
+#[must_use]
+pub fn acp_tool_contracts() -> Vec<ToolContract> {
+    create_acp_tool_definitions()
+        .into_iter()
+        .map(|definition| ToolContract {
+            name: definition.name,
+            description: definition.description,
+            parameters: definition.parameters,
+        })
+        .collect()
+}
+
 /// The ACP tool definitions the engine registers when agent-driven compaction
-/// is on: `compress` and `acp_status`.
+/// is on: `compress`, `acp_status`, `search_context` and `decompress`.
 #[must_use]
 pub fn create_acp_tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -148,11 +192,20 @@ mod tests {
         // search_context requires a query; limit is optional.
         assert_eq!(defs[2].parameters["required"][0], "query");
         assert_eq!(defs[2].parameters["properties"]["query"]["type"], "string");
-        // decompress requires a blockId; toFile/full are optional.
-        assert_eq!(defs[3].parameters["required"][0], "blockId");
+        // decompress advertises exactly what the executor can honour:
+        // blockIds OR refs, plus toFile — no required list (either selector
+        // may carry the call) and no phantom `full` tier switch.
+        assert!(defs[3].parameters["required"].is_null());
         assert_eq!(
-            defs[3].parameters["properties"]["blockId"]["type"],
+            defs[3].parameters["properties"]["blockIds"]["type"],
+            "array"
+        );
+        assert_eq!(defs[3].parameters["properties"]["refs"]["type"], "array");
+        assert_eq!(
+            defs[3].parameters["properties"]["toFile"]["type"],
             "string"
         );
+        assert!(defs[3].parameters["properties"]["full"].is_null());
+        assert!(defs[3].parameters["properties"]["blockId"].is_null());
     }
 }

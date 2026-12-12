@@ -22,24 +22,27 @@
 //!   historical range is the `mNNNNN–mNNNNN` header we do teach (no
 //!   `startId`/`endId` parameters exist here). This fork has no subagents, so
 //!   the "delegate completion notifications" example is dropped.
-//! - `decompress` takes block ids and an optional `toFile` target (no `full`,
-//!   no tiers — a block is unmasked, not restored from a store), `acp_status`
-//!   takes no arguments, and a folded range renders as a
+//! - `decompress` takes block ids or entry refs and an optional `toFile`
+//!   target (no `full`, no tiers — a block is unmasked, not restored from a
+//!   store), `acp_status` takes no arguments, and a folded range renders as a
 //!   `<context-fold bN mNNNNN–mNNNNN>` line.
 //!
-//! # Promised parameters the executor does not have yet (phase C)
+//! # Prose ↔ schema
 //!
-//! Three descriptions promise something the code does not deliver. They are
-//! written down here, NOT corrected: each one needs the executor.
-//! (i) every example teaches `decompress({ blockIds: ["b3"] })`, but the
-//!     registered schema is `blockId` (string, required) plus a phantom `full`:
-//!     `crates/uh-core/src/tools/acp.rs:101-111`.
-//! (ii) `acp_status` promises "the real compaction threshold with the output
-//!     budget", and the implementation displays neither: `acp_status` at
-//!     `crates/uh-core/src/session_engine/compact_session/acp.rs:450-472`.
-//! (iii) `decompress` promises the range comes back "in place of its
-//!     <context-fold b3 ...> line", but `fold_header` still has no caller:
-//!     `crates/uh-core/src/context/mod.rs:38`.
+//! The descriptions below and the registered schemas
+//! (`crates/uh-core/src/tools/acp.rs`) are one contract, checked both ways by
+//! `crates/uh-core/tests/prompt_guards.rs`: the prose never cites a parameter
+//! the schema does not declare, and the schema never advertises a parameter
+//! the prose never names. Three gaps the review found are closed here:
+//! (i) the examples teach `decompress({ blockIds: ["b3"] })` and the schema
+//!     now declares `blockIds` and `refs` (V0 decision H), with the phantom
+//!     `full` removed;
+//! (ii) `acp_status` no longer promises a threshold "with the output budget":
+//!     the readout is window minus reserve, capped by the compaction ratio,
+//!     and the output budget is not part of it (the alternative — completing
+//!     the output — lives in `compact_session`, outside this change);
+//! (iii) the `decompress` promise now spells the real `<context-fold …>`
+//!     header, count included, so a holey coverage is visible to the reader.
 
 /// The ACP tag section (billion-context `FUNCTION_ACP_TAGS_DEFAULT`,
 /// `kernel/src/compress-tools.ts:196-204`, MIT), adapted as declared above:
@@ -128,13 +131,16 @@ pub const COMPRESS_DESCRIPTION: &str = "Replace consumed conversation ranges wit
 /// `decompress`: stop masking blocks by id, optionally writing their content
 /// to a file. Adapted from billion-context `DECOMPRESS_TOOL_OPENAI` (MIT): no
 /// `full`, no tiers — the originals never leave the session log.
-pub const DECOMPRESS_DESCRIPTION: &str = "Restores previously compressed content. Use when you need exact details lost in compression. Takes the block ids to unfold — decompress({ blockIds: [\"b3\"] }) — and the folded range comes back in place of its <context-fold b3 ...> line. Use toFile to write the content to a file instead of inflating context.";
+pub const DECOMPRESS_DESCRIPTION: &str = "Restores previously compressed content. Use when you need exact details lost in compression. Pass blockIds to unfold blocks — decompress({ blockIds: [\"b3\"] }) — or refs to restore one folded entry — decompress({ refs: [\"m00123\"] }). The content comes back in place of the block's <context-fold b3 ...> line: that line is <context-fold b3 m00012–m00019> (18 entries) for a multi-entry block, so a count lower than the ref span means the coverage has holes, and <context-fold b3 m00012> for a single entry. Use toFile to write the content to a file instead of inflating context.";
 
 /// `search_context`: find a block by keyword, in summaries AND in the folded
 /// originals. Adapted from billion-context `SEARCH_CONTEXT_TOOL_OPENAI` (MIT).
-pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search through compressed block summaries and folded-away original messages by keyword — NOT your currently visible messages. A message hit names the block it was folded into. Use BEFORE decompressing to find the right block.";
+pub const SEARCH_CONTEXT_DESCRIPTION: &str = "Search through compressed block summaries and folded-away original messages by keyword — NOT your currently visible messages. Pass query with the words you remember; limit caps how many hits come back (default 5). A message hit names the block it was folded into. Use BEFORE decompressing to find the right block.";
 
-/// `acp_status`: context usage, the real threshold and the compressible
-/// ranges. Adapted from billion-context `ACP_STATUS_TOOL_OPENAI` (MIT): this
-/// fork takes no argument at all, so no knob is advertised.
-pub const ACP_STATUS_DESCRIPTION: &str = "Show context usage, the real compaction threshold with the output budget, and the compressible ranges. No args.";
+/// `acp_status`: context usage, the threshold this readout applies and the
+/// compressible range. Adapted from billion-context `ACP_STATUS_TOOL_OPENAI`
+/// (MIT): this fork takes no argument at all, so no knob is advertised, and
+/// the description states what the readout really shows (window minus the
+/// reserve, capped by the compaction ratio) rather than a threshold "with the
+/// output budget" that no code path computes here.
+pub const ACP_STATUS_DESCRIPTION: &str = "Show context usage, the compaction threshold this readout applies (window minus the reserve, capped by the compaction ratio — the model's output budget is not part of this readout), and the compressible range. No args.";
