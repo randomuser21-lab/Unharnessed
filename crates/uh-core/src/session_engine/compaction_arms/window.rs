@@ -118,6 +118,9 @@ pub enum AcpNotification {
     /// One block was journaled: what it covers, what it cost, what it saved.
     Fold {
         block_id: String,
+        /// The tool call id that produced the block (the journal row's
+        /// `runId`), so a transport can tie the event to its receipt.
+        run_id: String,
         /// The covered rows' persisted refs, in branch order.
         refs: Vec<String>,
         /// The covered rows' token estimate.
@@ -235,6 +238,7 @@ mod tests {
         let sink = NotificationSink::default();
         sink.push(AcpNotification::Fold {
             block_id: "b1".to_string(),
+            run_id: "call_7".to_string(),
             refs: vec!["m00004".to_string()],
             tokens_before: 1_400,
             tokens_after: 40,

@@ -99,6 +99,10 @@ pub struct Receipt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoldEvent {
     pub block_id: String,
+    /// The tool call id that produced the block (the block row's `runId`):
+    /// the only identity that ties a fold event to the receipt and to the
+    /// journal row a later audit reads (errors C5).
+    pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
     pub refs: Vec<String>,
     /// The covered rows' token estimate.
@@ -274,6 +278,7 @@ pub fn execute(
         applied: true,
         fold: Some(FoldEvent {
             block_id,
+            run_id: call_id.to_string(),
             refs: plan.covered_ids.clone(),
             tokens_before: u64::from(plan.covered_tokens),
             tokens_after: served_tokens,

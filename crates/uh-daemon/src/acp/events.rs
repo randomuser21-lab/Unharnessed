@@ -104,6 +104,9 @@ pub enum AcpEngineEvent {
     /// One compression block was journaled (the dynamic compaction's fold).
     ContextFold {
         block_id: String,
+        /// The tool call id that journaled the block (its `runId`): two folds
+        /// in one turn are otherwise indistinguishable on the wire.
+        run_id: String,
         refs: Vec<String>,
         tokens_before: u64,
         tokens_after: u64,
@@ -291,6 +294,7 @@ pub fn acp_updates_for_event(
         }
         AcpEngineEvent::ContextFold {
             block_id,
+            run_id,
             refs,
             tokens_before,
             tokens_after,
@@ -299,6 +303,7 @@ pub fn acp_updates_for_event(
             vec![session_info_update(&UnharnessedSessionMeta {
                 context_fold: Some(super::meta::UnharnessedContextFoldMeta {
                     block_id: block_id.clone(),
+                    run_id: run_id.clone(),
                     refs: refs.clone(),
                     tokens_before: *tokens_before,
                     tokens_after: *tokens_after,
@@ -736,6 +741,7 @@ mod tests {
     fn a_journaled_fold_maps_to_one_context_fold_update() {
         let values = update_values(&AcpEngineEvent::ContextFold {
             block_id: "b3".into(),
+            run_id: "call_42".into(),
             refs: vec!["m00012".into(), "m00019".into()],
             tokens_before: 9_000,
             tokens_after: 400,
@@ -747,6 +753,9 @@ mod tests {
             meta_of(&values[0])["context_fold"],
             json!({
                 "blockId": "b3",
+                // errors C5: the tool call id that produced the block, so two
+                // folds in one turn are not two indistinguishable events.
+                "runId": "call_42",
                 "refs": ["m00012", "m00019"],
                 "tokensBefore": 9_000,
                 "tokensAfter": 400,
@@ -755,7 +764,7 @@ mod tests {
         );
         // No summary, no entry text: an event carries ids and counts only.
         let payload = meta_of(&values[0])["context_fold"].clone();
-        assert_eq!(payload.as_object().map(serde_json::Map::len), Some(5));
+        assert_eq!(payload.as_object().map(serde_json::Map::len), Some(6));
     }
 
     #[test]

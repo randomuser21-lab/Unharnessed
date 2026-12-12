@@ -62,12 +62,14 @@ pub(super) async fn publish_context_notifications(
         let event = match notification {
             AcpNotification::Fold {
                 block_id,
+                run_id,
                 refs,
                 tokens_before,
                 tokens_after,
                 gain,
             } => AcpEngineEvent::ContextFold {
                 block_id,
+                run_id,
                 refs,
                 tokens_before,
                 tokens_after,

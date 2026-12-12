@@ -227,6 +227,19 @@ fn custom_rows(file: &Path, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The `toolCallId`s a turn's updates carry, in order (the `tool_call` start
+/// and its `tool_call_update` both name it).
+fn tool_call_ids(updates: &[Value]) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            update["params"]["update"]["toolCallId"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 /// A tool-call turn for the faux provider.
 fn call(name: &str, arguments: &Value) -> Value {
     json!({ "content": [ { "type": "toolCall", "name": name, "arguments": arguments } ] })
@@ -664,6 +677,17 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     let before = folds[0]["tokensBefore"].as_u64().expect("the before count");
     let after = folds[0]["tokensAfter"].as_u64().expect("the after count");
     assert_eq!(before.saturating_sub(after), gain, "{}", folds[0]);
+    // errors C5: the event names the tool call that produced it, so an
+    // auditor can tie the gain to one call (and to one journal row) without
+    // parsing the receipt text.
+    let run_id = folds[0]["runId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the fold names its call: {}", folds[0]));
+    let calls = tool_call_ids(&updates);
+    assert!(
+        calls.iter().any(|call| call == run_id),
+        "the fold's runId is the id of a call this turn ran: {run_id} not in {calls:?}"
+    );
     let meta = last_context_meta(&updates);
     assert_eq!(meta["blocks"], json!(["b1"]), "{meta}");
     // Two walks measure the same saving (the status re-estimates every masked
@@ -692,7 +716,24 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     let folds = metas(&updates, "context_fold");
     assert_eq!(folds.len(), 1, "one event per block: {updates:?}");
     assert_eq!(folds[0]["blockId"], "b2", "{}", folds[0]);
+    // The second fold's id is the SECOND call's: two folds in one session are
+    // two different calls, never one reused id.
+    let second_run = folds[0]["runId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the second fold names its call: {}", folds[0]))
+        .to_string();
+    assert_ne!(second_run, run_id, "two folds, two run ids");
+    // And the journal rows carry the same ids the events named.
     let file = session_file(client.home().path());
+    let journaled: Vec<String> = custom_rows(&file, "compression_block")
+        .iter()
+        .filter_map(|row| row["data"]["runId"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        journaled,
+        vec![run_id.to_string(), second_run],
+        "the events and the block rows agree on which call made which block"
+    );
     assert_eq!(
         custom_rows(&file, "compression_block").len(),
         2,

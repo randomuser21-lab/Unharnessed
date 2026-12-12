@@ -131,6 +131,11 @@ pub struct UnharnessedSessionMeta {
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedContextFoldMeta {
     pub block_id: String,
+    /// The tool call id that produced the block (the journal row's `runId`).
+    /// Two `compress` calls in one turn used to publish two
+    /// indistinguishable `context_fold` events; this is the key that ties
+    /// each one to its call, its receipt and its block row.
+    pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
     pub refs: Vec<String>,
     /// The covered rows' token estimate.
