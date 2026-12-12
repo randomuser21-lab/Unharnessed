@@ -239,6 +239,19 @@ pub fn execute(
     // event report; the net-gain GATE keeps using the model's own summary
     // (refinement F: handles never count against the batch).
     let stored_tokens = content::tokens(&summary);
+    // WHAT THE NEXT TURN ACTUALLY PAYS (errors C7). The rebuild does not serve
+    // the summary alone: it serves a fold LINE — the `<context-fold bN refs>`
+    // header, a blank separator and the summary's own bracket — so the event
+    // reports that line. Counting only the summary overstated every gain by
+    // its header (a constant for one span, and one span more for every hole in
+    // a torn coverage), while `acp_status` measured the whole line: two
+    // surfaces of one saving disagreed by exactly that term.
+    let served_line = crate::context::fold_line(
+        &crate::context::fold_header(&block_id, &plan.covered_ids),
+        &summary,
+        true,
+    );
+    let served_tokens = u64::from(content::tokens(&served_line));
     let block = CompressionBlock {
         block_id: block_id.clone(),
         run_id: call_id.to_string(),
@@ -257,17 +270,17 @@ pub fn execute(
     // this one. (A refusal returned above leaves the credit untouched.)
     window.open();
     Ok(Receipt {
-        text: fold_receipt(&block_id, &plan, stored_tokens),
+        text: fold_receipt(&block_id, &plan, stored_tokens, served_tokens),
         applied: true,
         fold: Some(FoldEvent {
             block_id,
             refs: plan.covered_ids.clone(),
             tokens_before: u64::from(plan.covered_tokens),
-            tokens_after: u64::from(stored_tokens),
-            // What the served bytes save: derived from the STORED summary, so
-            // the event adds up on its own (the gate above uses the model's
+            tokens_after: served_tokens,
+            // What the served bytes save: derived from the SERVED fold line,
+            // so the event adds up on its own (the gate above uses the model's
             // summary, refinement F).
-            gain: u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens)),
+            gain: u64::from(plan.covered_tokens).saturating_sub(served_tokens),
         }),
     })
 }
@@ -363,15 +376,20 @@ fn handle_tokens(plan: &plan::FoldPlan, stored_tokens: u32) -> u32 {
 /// included), not the size of the text the model wrote: the fold line the next
 /// turn pays for carries the handles, so reporting the model's summary would
 /// name an "after" smaller than what is served.
-fn fold_receipt(block_id: &str, plan: &plan::FoldPlan, stored_tokens: u32) -> String {
+fn fold_receipt(
+    block_id: &str,
+    plan: &plan::FoldPlan,
+    stored_tokens: u32,
+    served_tokens: u64,
+) -> String {
     let refs: Vec<String> = plan.covered_ids.clone();
     let header = crate::context::fold_header(block_id, &refs);
     let entries = refs.len();
     let handles = handle_tokens(plan, stored_tokens);
-    let saved = u64::from(plan.covered_tokens).saturating_sub(u64::from(stored_tokens));
+    let saved = u64::from(plan.covered_tokens).saturating_sub(served_tokens);
     let mut text = format!(
-        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {stored_tokens} \
-         tokens of stored summary, {saved} saved.",
+        "Compressed {entries} message(s) into {block_id} ({header}): {} tokens → {served_tokens} \
+         tokens served (the fold line, its header included), {saved} saved.",
         plan.covered_tokens
     );
     if handles > 0 {
@@ -964,9 +982,20 @@ mod tests {
         );
     }
 
-    // 19 (T5): the receipt and the fold event count the summary AS STORED, so
-    // the "after" is what the fold line really costs (media handles included),
-    // and the handles are named instead of silently inflating the gain.
+    // 19 (T5, and errors C7): the receipt and the fold event count what the
+    // next turn actually SERVES — the stored summary including its media
+    // handles, on the fold line its header and bracket make — and the handles
+    // are named instead of silently inflating the gain.
+    //
+    // Failure list for the C7 half (before the code):
+    //  a. the event reports the bare summary, so it overstates the gain by the
+    //     header (`<context-fold b1 m00001–m00003>`, one span per hole in a
+    //     torn coverage) plus the summary bracket — the state at HEAD;
+    //  b. the event counts the header but not the bracket, leaving a residual
+    //     constant offset against `acp_status`, which measures the whole line;
+    //  c. the event's own arithmetic breaks (`tokensBefore - tokensAfter !=
+    //     gain`);
+    //  d. the receipt and the event disagree, so one saving has two numbers.
     #[test]
     fn e19_the_receipt_counts_the_stored_summary_with_handles() {
         let mut handled = serde_json::Map::new();
@@ -992,9 +1021,22 @@ mod tests {
             stored_tokens > event.tokens_before / 100,
             "the fixture must produce a summary of a plausible size"
         );
+        // (a) to (d): the served fold LINE — stored summary and handles
+        // included — is the "after", so `acp_status` (which measures the whole
+        // line) and the event agree on one saving.
+        let served_line = crate::context::fold_line(
+            &crate::context::fold_header(&event.block_id, &event.refs),
+            &stored,
+            true,
+        );
+        let served_tokens = u64::from(crate::tools::compress::content::tokens(&served_line));
+        assert!(
+            served_tokens > stored_tokens,
+            "the fixture must exercise the header term: {served_tokens} vs {stored_tokens}"
+        );
         assert_eq!(
-            event.tokens_after, stored_tokens,
-            "the event must count the STORED summary (handles included), not the model's text"
+            event.tokens_after, served_tokens,
+            "the event must count the SERVED fold line (header and bracket included), not the bare summary"
         );
         assert_eq!(
             event.gain,
@@ -1004,7 +1046,7 @@ mod tests {
         assert!(
             receipt
                 .text
-                .contains(&format!("→ {stored_tokens} tokens of stored summary")),
+                .contains(&format!("→ {served_tokens} tokens served")),
             "{}",
             receipt.text
         );
