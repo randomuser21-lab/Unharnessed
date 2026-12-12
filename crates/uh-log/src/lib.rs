@@ -117,22 +117,30 @@ pub fn init_with_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Install the sink for an explicit log directory. Returns the log file path,
-/// or `None` when logging is off. Idempotent: the first call wins.
+/// or `None` when logging is off. The file itself is created by the first
+/// event, so a returned path does not promise the file exists yet.
+/// Idempotent: the first call wins.
 #[must_use]
 pub fn init_in(dir: &Path) -> Option<PathBuf> {
-    let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
-    install(filter, Arc::new(Writer::new(log_file(dir))))
+    install(env_filter(), Arc::new(Writer::new(log_file(dir))))
 }
 
 /// Install the sink with an explicit rotation cap and archive count: the seam
 /// the E2E rotation check drives without writing 20 MiB.
 #[must_use]
 pub fn init_in_with(dir: &Path, max_bytes: u64, keep: u32) -> Option<PathBuf> {
-    let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
     install(
-        filter,
+        env_filter(),
         Arc::new(Writer::with_limits(log_file(dir), max_bytes, keep)),
     )
+}
+
+/// `UNHARNESSED_LOG`, parsed. The sink is built by one of the `init_*` entry
+/// points and the slot keeps the first verdict, so the environment is read once
+/// per process: the loser of that race reads it too, then throws its own sink
+/// away rather than installing a second one.
+fn env_filter() -> Filter {
+    Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()))
 }
 
 /// Install the global default, then publish the sink. A second global default
