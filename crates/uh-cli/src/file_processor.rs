@@ -1,10 +1,9 @@
-//! `@file` argument expansion for the initial prompt, ported from
-//! `cli/file-processor.ts` (`processFileArguments`): each argument becomes
+//! `@file` argument expansion for the initial prompt: each argument becomes
 //! either a `<file name>` text block or a base64 image attachment.
 //!
-//! The image path is the `utils/mime.ts` sniff (magic bytes, never the
-//! extension) plus the same 4.5MB inline limit TS enforces on the base64
-//! payload. TS resizes oversized images through its Photon converter; this
+//! The image path is a magic-byte sniff (never the extension) plus a 4.5MB
+//! inline limit on the base64 payload. The TypeScript product resized
+//! oversized images through its Photon converter; this
 //! build has no resize engine, so an oversized image under the auto-resize
 //! setting falls back to the converter-unavailable text TS emits
 //! (`[Image omitted: ...]`) instead of attaching an unusable payload. With
@@ -22,6 +21,13 @@ use uh_agent::types::ImageContent;
 /// expansion: the payload summed across every argument (text bytes plus
 /// base64 image bytes) never exceeds it, however many files are named.
 const DEFAULT_MAX_BYTES: usize = 4_500_000;
+
+/// The largest raw image whose base64 payload still fits
+/// [`DEFAULT_MAX_BYTES`]: base64 expands 3 bytes to 4, so three quarters of
+/// the budget is the raw ceiling. An image read with this cap can never
+/// exceed the budget afterwards, which is why the size re-check that used to
+/// sit behind the capped read was unreachable.
+const MAX_RAW_IMAGE_BYTES: usize = (DEFAULT_MAX_BYTES / 4) * 3;
 
 /// Why an image was left out of the expanded prompt.
 const OMITTED_UNRESIZED: &str = "could not be resized below the inline image size limit.";
@@ -98,15 +104,11 @@ pub fn process_file_arguments(
         // is never pulled whole into RAM just to be dropped. With
         // auto-resize off the raw payload attaches regardless of size, so
         // the read stays unbounded on that arm.
-        let image_cap = auto_resize_images.then_some((DEFAULT_MAX_BYTES / 4) * 3);
+        let image_cap = auto_resize_images.then_some(MAX_RAW_IMAGE_BYTES);
         match crate::image_load::load_image_from_file_capped(&mut file, image_cap) {
             // An image: attach the payload (the same sniff the paste path
             // uses), with the auto-resize setting gating the size limit.
             Ok(crate::image_load::ImageLoadOutcome::Image(image)) => {
-                if auto_resize_images && image.data.len() > DEFAULT_MAX_BYTES {
-                    note_omitted_image(&mut processed, &resolved, OMITTED_UNRESIZED);
-                    continue;
-                }
                 if auto_resize_images && embedded_bytes + image.data.len() > DEFAULT_MAX_BYTES {
                     note_omitted_image(&mut processed, &resolved, OMITTED_AGGREGATE);
                     continue;
@@ -131,8 +133,7 @@ pub fn process_file_arguments(
                 // Read at most the per-file cap and at most what remains of
                 // the aggregate budget, and note the truncation, keeping
                 // this expansion O(cap) instead of O(file size).
-                let read_limit =
-                    DEFAULT_MAX_BYTES.min(DEFAULT_MAX_BYTES.saturating_sub(embedded_bytes));
+                let read_limit = DEFAULT_MAX_BYTES.saturating_sub(embedded_bytes);
                 // The sniff read a prefix of this same handle; rewind it
                 // instead of reopening the path for the text arm.
                 file.seek(SeekFrom::Start(0))

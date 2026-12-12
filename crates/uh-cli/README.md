@@ -6,11 +6,11 @@ The `unharnessed` binary and composition root.
 
 - Argument parsing, mode selection and exit codes. Modes: `-p` (print, `text`
   or `json` via `--mode`), `--mode acp`, and the terminal UI when launched
-  in a terminal without either. Public commands: `help`,
-  `mcp add|list|get|remove`, `model list`, `prompt`. The
-  old TUI, the daemon modes and their commands (`agents`, `attach`, `status`, `doctor`,
-  `shutdown`, `update`, `schedule`, ...) were removed; the old names print
-  removal guidance.
+  in a terminal without either. Commands: `help`, `mcp add|list|get|remove`,
+  `model list`, `completions`, `man`. The daemon modes and their commands
+  (`agents`, `attach`, `status`, `doctor`, `shutdown`, `update`, `schedule`,
+  ...) were removed, and their names are **not** reserved: `unharnessed
+  status` is a prompt and starts a session, exactly like any other word.
 - **Print runtime** (`print_runtime.rs`): drives the in-process session engine
   for `-p`. It admits the prompts, runs the turn-boundary compaction checks
   (`print_boundary.rs`: provider retry/failover, overflow compact-and-retry,
@@ -21,7 +21,8 @@ The `unharnessed` binary and composition root.
   wakes (a background `bash()` completion, a quota reset) as further
   turns, waiting at most `--background-wait-ms` (default 10 minutes) each
   time. The kernel shuts down before the process exits: a persisted
-  session flushes its snapshot, so `-c`/`-r` revive the Python namespace, and
+  session flushes its snapshot, so `-c` (and the internal
+  `--unharnessed-resume` the terminal UI passes) revives the Python namespace, and
   the background commands still running die with it.
 - **Session slash commands** (`print_session_command.rs`): prompts that are
   `/compact` run through the uh-core session-command executor instead of
@@ -59,13 +60,22 @@ their public APIs.
 ## Public API
 
 The `unharnessed` executable surface (flags, subcommands, exit codes);
-`print_runtime` is public for the integration verifiers. Everything else is
-`pub(crate)`.
+`print_runtime` is the crate's public module; everything else is `pub(crate)`.
 
 ## Depends on
 
 uh-types, uh-ai, uh-agent, uh-core, uh-daemon, uh-tui (one-way, composition root).
-Verifiers: `tests/print_runtime_e2e.rs`, `tests/acp_mode_e2e.rs`,
-`tests/acp_config_option_e2e.rs`, `tests/continue_guard_e2e.rs`,
-`tests/eval_composition_e2e.rs`, `tests/lock_compat_e2e.rs`,
-`tests/packaged_layout_e2e.rs`.
+Verifiers (binary-level E2E, each driven against the real executable):
+`tests/acp_agent_driven_e2e.rs`, `tests/acp_config_option_e2e.rs`,
+`tests/acp_mode_e2e.rs`, `tests/context_fold_e2e.rs`,
+`tests/large_tool_result_e2e.rs`, `tests/lock_compat_e2e.rs`,
+`tests/packaged_layout_e2e.rs`, `tests/print_runtime_e2e.rs`,
+`tests/tool_usage_log_rotate_e2e.rs`.
+
+## A note on `TS` references
+
+Comments name the TypeScript product this CLI was ported from
+(`main.ts`, `cli/*.ts`) as the origin of a behaviour, never as a source file
+in this repository: no `.ts` file exists here. They are the reason a
+counterintuitive arm does what it does, and the Rust code is the
+specification.

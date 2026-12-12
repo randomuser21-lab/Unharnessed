@@ -1,6 +1,6 @@
 //! The headless print runtime: single-shot prompt -> answer over the uh-core
-//! session engine with a real uh-ai provider. Port of the text-mode half of
-//! modes/print-mode.ts wired onto `create_session` (the Rust engine facade).
+//! session engine with a real uh-ai provider, wired onto `create_session`
+//! (the engine facade).
 
 use crate::mode::{AppMode, RunOptions};
 
@@ -82,7 +82,7 @@ fn run_interactive(options: &RunOptions) -> i32 {
         }
     };
     // The argv copies are built here, not at startup: only this mode
-    // starts an agent, so `-p`/`--json`/ACP never clone the command line.
+    // starts an agent, so `-p`/`--mode json`/ACP never clone the command line.
     let (agent_args, fresh, saved) = options.agent.launch.expand();
     uh_tui::live::run(uh_tui::live::Start {
         launch: uh_tui::agent::Launch {
@@ -177,7 +177,7 @@ async fn print_mode_main(options: &RunOptions) -> Result<i32, String> {
     .await;
     // The kernel shutdown (TS session dispose): a persisted session takes
     // its final namespace snapshot here (the debounced flush cannot outlive
-    // this process) for the next `-c`/`-r` run to revive, and the
+    // this process) for the next `-c` run to revive, and the
     // background `bash()` commands still alive die with the kernel
     // (UNHARNESSED_PLAN.md Q7), with or without a session.
     engine.dispose_kernel().await;

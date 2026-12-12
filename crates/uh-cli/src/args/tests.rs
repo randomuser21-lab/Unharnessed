@@ -6,10 +6,9 @@ fn parse(args: &[&str]) -> Args {
 }
 
 fn last_error(args: &Args) -> &str {
+    // Every diagnostic is fatal, so the last one is the one the launch exits on.
     args.diagnostics
-        .iter()
-        .rev()
-        .find(|d| d.is_error)
+        .last()
         .map_or_default(|d| d.message.as_str())
 }
 

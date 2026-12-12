@@ -35,17 +35,17 @@ impl Mode {
     }
 }
 
-/// A parse-time diagnostic: warnings are printed, errors also exit 1.
+/// A parse-time diagnostic. Every one of them fails the launch, so there is
+/// no severity field: an `is_error: bool` used to exist and was `true` in
+/// every construction, which left a `Warning` branch nobody could reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    pub is_error: bool,
     pub message: String,
 }
 
 impl Diagnostic {
     fn error(message: impl Into<String>) -> Self {
         Diagnostic {
-            is_error: true,
             message: message.into(),
         }
     }
@@ -86,8 +86,8 @@ pub struct Args {
 
     /// `--background-wait-ms`: how long `-p` waits for pending wakes.
     pub background_wait_ms: Option<u64>,
-    /// The `--list-models` tri-state (None = absent, Some(None) = bare,
-    /// Some(Some(x)) = with a value).
+    /// The `model list` request: `None` when the subcommand is absent,
+    /// `Some(None)` for a bare `model list`, `Some(Some(x))` with a search.
     #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
     pub messages: Vec<String>,
@@ -137,7 +137,7 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
         ),
         // Missing subcommand under a known command (`unharnessed mcp`): the
         // usage line, not clap's about text.
-        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+        ErrorKind::MissingSubcommand => {
             "A command is required: add, list, get, remove".to_string()
         }
         // clap lists the missing arguments on the lines after "not provided:".
@@ -448,7 +448,7 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
     }
     let mut found = command
         .get_subcommands()
-        .find(|sub| sub.get_name() == *last || sub.get_all_aliases().any(|a| a == *last))
+        .find(|sub| sub.get_name() == *last)
         .cloned()?;
     Some(found.render_help().to_string())
 }

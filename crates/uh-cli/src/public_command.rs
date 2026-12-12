@@ -1,5 +1,5 @@
-//! Public command routing, ported from `cli/public-command.ts`: the help
-//! pages, and nothing else (every command clap owns is parsed there).
+//! Public command routing: the help pages, and nothing else (every command
+//! clap owns is parsed there).
 
 use crate::config::APP_NAME;
 

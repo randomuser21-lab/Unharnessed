@@ -1,6 +1,5 @@
-//! Piped-stdin read for the initial prompt, ported from
-//! `utils/piped-stdin.ts`: read a piped (non-terminal) stdin without ever
-//! hanging a non-interactive boot.
+//! Piped-stdin read for the initial prompt: read a piped (non-terminal)
+//! stdin without ever hanging a non-interactive boot.
 //!
 //! Daemon workers, agent harnesses, and CI runners spawn this CLI with a
 //! stdin pipe they never write to and never close; an unbounded read would

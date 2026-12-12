@@ -15,11 +15,14 @@
     clippy::cast_precision_loss
 )]
 
-//! uh-cli: the `unharnessed` binary. The argument surface, command routing,
-//! help output, and validation are faithful ports of the TypeScript product's
-//! `packages/coding-agent/src/main.ts` and `src/cli/*.ts`. Runtime execution
-//! lives behind the typed [`mode::RunOptions`] boundary, driven by
-//! [`main_with_runtime`] over the mode dispatch in [`print_runtime`].
+//! uh-cli: the `unharnessed` binary. It owns the argument surface, command
+//! routing, help output and validation. Runtime execution lives behind the
+//! typed [`mode::RunOptions`] boundary, driven by [`main_with_runtime`] over
+//! the mode dispatch in [`print_runtime`].
+//!
+//! The CLI was ported from a TypeScript product; comments still name its
+//! files (`main.ts`, `cli/*.ts`) to explain where a counterintuitive
+//! behaviour comes from. None of them is a file in this repository.
 
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/uh-cli/README.md).
@@ -159,17 +162,12 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
 
     let parsed = args::parse_args(&args);
     if !parsed.diagnostics.is_empty() {
+        // Every parse diagnostic is fatal: print them all, then stop, so a
+        // launch never runs with half a command line.
         for diagnostic in &parsed.diagnostics {
-            let label = if diagnostic.is_error {
-                "Error"
-            } else {
-                "Warning"
-            };
-            crate::stderr_line(&format!("{label}: {}", diagnostic.message));
+            crate::stderr_line(&format!("Error: {}", diagnostic.message));
         }
-        if parsed.diagnostics.iter().any(|d| d.is_error) {
-            return Ok(1);
-        }
+        return Ok(1);
     }
 
     // A clap subcommand runs and exits before any session is assembled.
@@ -303,7 +301,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         stdin_content.as_deref(),
     );
     // Only the terminal UI starts an agent, so the launch keeps its argv
-    // unexpanded: the `-p`/`--json`/ACP paths never clone the command line
+    // unexpanded: the `-p`/`--mode json`/ACP paths never clone the command line
     // three times before their first output.
     let agent_launch = AgentLaunchArgs::capture(&parsed);
     let agent = mode::AgentLaunch {
@@ -336,11 +334,11 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
 /// for them.
 ///
 /// `args::agent_args` builds three child command lines, so building them up
-/// front made every `-p`/`--json`/ACP run pay for an agent it never starts.
+/// front made every `-p`/`--mode json`/ACP run pay for an agent it never starts.
 /// The expansion is a pure function of the parsed options, so deferring it
 /// to `run_interactive` - the one mode that starts an agent - produces
 /// exactly what the eager version did.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentLaunchArgs {
     parsed: Box<args::Args>,
 }

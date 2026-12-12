@@ -1,5 +1,5 @@
-//! User MCP server management, ported from `core/mcp/mcp-command.ts` together
-//! with the minimal `mcpServers` settings store it reads and writes.
+//! User MCP server management: the `mcp add|list|get|remove` subcommands and
+//! the minimal `mcpServers` settings store they read and write.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -279,7 +279,7 @@ impl McpCommand {
         };
         tracing::info!(
             target: "harness.cli",
-            event = "mcp_login",
+            event = "mcp_command",
             action,
             service = %service,
         );

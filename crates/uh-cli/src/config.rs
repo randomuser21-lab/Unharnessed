@@ -1,5 +1,4 @@
-//! Product-wide constants and environment handling, ported from
-//! `packages/coding-agent/src/config.ts`.
+//! Product-wide constants and environment handling.
 
 use std::path::PathBuf;
 

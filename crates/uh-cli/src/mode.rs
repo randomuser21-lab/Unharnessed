@@ -110,7 +110,7 @@ pub struct RunOptions {
 /// with the launch's own options, in the folder it was launched in (a
 /// relative `--cwd` then names the same folder again). The argv is
 /// deferred to the interactive mode, the only one that starts an agent.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentLaunch {
     /// The launch's argv, still unexpanded: only the mode that starts an
     /// agent pays the three command-line clones (see
