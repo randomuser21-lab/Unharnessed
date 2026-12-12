@@ -8,33 +8,7 @@ use crate::mode::RunOptions;
 /// dir, refresh available models, and print the models table. The TS
 /// product exits 0 after listing (including the no-models message).
 pub fn run(options: &RunOptions) -> Result<i32, String> {
-    crate::runtime::block_on(list(options))
-}
-
-async fn list(options: &RunOptions) -> Result<i32, String> {
-    let started = std::time::Instant::now();
-    tracing::info!(
-        target: "harness.cli",
-        event = "list_models",
-        search = options.launch.cli.list_models.clone().flatten().unwrap_or_default(),
-    );
-    let outcome = list_inner(options).await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match &outcome {
-        Ok(code) => tracing::info!(
-            target: "harness.cli",
-            event = "list_models",
-            duration_ms,
-            exit_code = *code,
-        ),
-        Err(error) => tracing::error!(
-            target: "harness.cli",
-            event = "list_models",
-            duration_ms,
-            error = %error,
-        ),
-    }
-    outcome
+    crate::runtime::block_on(crate::timed::timed_run("list_models", list_inner(options)))
 }
 
 async fn list_inner(options: &RunOptions) -> Result<i32, String> {

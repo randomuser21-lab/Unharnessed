@@ -16,6 +16,18 @@ pub enum AppMode {
 }
 
 impl AppMode {
+    /// The name this mode carries in the run's telemetry (`run_start`/
+    /// `run_end`): the same lowercase vocabulary as the run's other labels.
+    #[must_use]
+    pub fn log_name(self) -> &'static str {
+        match self {
+            AppMode::Interactive => "interactive",
+            AppMode::Print => "print",
+            AppMode::Json => "json",
+            AppMode::Acp => "acp",
+        }
+    }
+
     /// Resolve the execution mode from parsed args and stdin TTY state: an
     /// explicit `--mode` wins, then `-p` (or anything reading piped stdin),
     /// then the terminal UI.

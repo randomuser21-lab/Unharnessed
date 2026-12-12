@@ -65,7 +65,7 @@ fn run_inner(options: &RunOptions) -> i32 {
 /// process exit code.
 #[must_use]
 pub fn run(options: &RunOptions) -> i32 {
-    crate::timed::timed_run_sync(&format!("{:?}", options.app_mode), || run_inner(options))
+    crate::timed::timed_run_sync(options.app_mode.log_name(), || run_inner(options))
 }
 
 /// The terminal UI (crates/uh-tui): it starts this binary again as its
