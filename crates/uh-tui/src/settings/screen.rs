@@ -92,6 +92,9 @@ pub(crate) struct Row {
 
 /// A value as the screen says it: a switch on or off, a count, a choice's
 /// word, a model's reference, how many servers the file names.
+///
+/// The value stays a `Value`: it is the user's own settings JSON, a key of
+/// every shape the file holds, and the screen says whichever shape came.
 #[must_use]
 pub(crate) fn shown(value: Option<&Value>, name: &str) -> String {
     match value {

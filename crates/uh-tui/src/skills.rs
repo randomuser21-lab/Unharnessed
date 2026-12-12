@@ -12,7 +12,10 @@
 
 use std::collections::HashMap;
 
+use serde::Deserialize;
 use serde_json::Value;
+
+use crate::settings::{Given, Object};
 
 pub(crate) mod screen;
 
@@ -85,47 +88,101 @@ pub(crate) struct Skills {
     asked: HashMap<i64, Asked>,
 }
 
+/// The answer to `skills/list` — and to `skills/set`, which answers alike —
+/// as the agent writes it (`crates/uh-daemon/src/acp/skills.rs`).
+#[derive(Debug, Default, Deserialize)]
+struct Answer {
+    /// Every skill the agent resolves. Absent, or not a list, means the
+    /// answer is no list of skills at all.
+    #[serde(default)]
+    skills: Given<Vec<Object<Entry>>>,
+    /// The folders the global `skills` setting adds.
+    #[serde(default)]
+    folders: Given<Vec<Given<String>>>,
+    /// What keeps a skill from loading.
+    #[serde(default)]
+    problems: Given<Vec<Object<Trouble>>>,
+    /// The next start loads other skills than the running agent has.
+    #[serde(default)]
+    restart: Given<bool>,
+}
+
+/// One skill, as the agent lists it.
+#[derive(Debug, Default, Deserialize)]
+struct Entry {
+    #[serde(default)]
+    name: Given<String>,
+    #[serde(default)]
+    description: Given<String>,
+    #[serde(default)]
+    path: Given<String>,
+    #[serde(default)]
+    location: Given<String>,
+    #[serde(default)]
+    source: Given<String>,
+    #[serde(default)]
+    enabled: Given<bool>,
+    #[serde(default)]
+    active: Given<bool>,
+}
+
+/// One thing keeping a skill from loading, as the agent lists it.
+#[derive(Debug, Default, Deserialize)]
+struct Trouble {
+    #[serde(default)]
+    message: Given<String>,
+    #[serde(default)]
+    path: Given<String>,
+}
+
+/// A text field, made safe for the screen; nothing when the agent wrote
+/// something that is not a string.
+fn said(given: &Given<String>) -> Option<String> {
+    given
+        .0
+        .as_deref()
+        .map(|text| crate::text::one_line(&crate::text::clean(text)))
+}
+
 /// The answer as the screen reads it: `None` when it is not a list of
 /// skills at all.
 fn view(result: &Value) -> Option<View> {
-    let listed = result.get("skills")?.as_array()?;
-    let said = |from: Option<&Value>| {
-        (from?.as_str()).map(|text| crate::text::one_line(&crate::text::clean(text)))
-    };
-    let skills = (listed.iter())
-        .filter_map(|skill| {
+    let answer = Object::<Answer>::deserialize(result).ok()?.0?;
+    let skills = (answer.skills.0?)
+        .into_iter()
+        .filter_map(|entry| {
+            let skill = entry.0?;
             Some(Skill {
-                name: said(skill.get("name")).filter(|name| !name.is_empty())?,
-                description: said(skill.get("description")).unwrap_or_default(),
-                path: said(skill.get("path")).filter(|path| !path.is_empty())?,
-                location: said(skill.get("location")).unwrap_or_default(),
-                source: said(skill.get("source")).unwrap_or_default(),
-                enabled: skill.get("enabled").and_then(Value::as_bool)?,
-                active: skill.get("active").and_then(Value::as_bool)?,
+                name: said(&skill.name).filter(|name| !name.is_empty())?,
+                description: said(&skill.description).unwrap_or_default(),
+                path: said(&skill.path).filter(|path| !path.is_empty())?,
+                location: said(&skill.location).unwrap_or_default(),
+                source: said(&skill.source).unwrap_or_default(),
+                enabled: skill.enabled.0?,
+                active: skill.active.0?,
             })
         })
         .collect();
-    let problems = (result.get("problems").and_then(Value::as_array))
+    let problems = (answer.problems.0.unwrap_or_default())
         .into_iter()
-        .flatten()
         .filter_map(|problem| {
+            let trouble = problem.0?;
             Some(Problem {
-                message: said(problem.get("message"))?,
-                path: said(problem.get("path")).filter(|path| !path.is_empty()),
+                message: said(&trouble.message)?,
+                path: said(&trouble.path).filter(|path| !path.is_empty()),
             })
         })
         .collect();
-    let folders = (result.get("folders").and_then(Value::as_array))
+    let folders = (answer.folders.0.unwrap_or_default())
         .into_iter()
-        .flatten()
-        .filter_map(|folder| said(Some(folder)))
+        .filter_map(|folder| said(&folder))
         .filter(|folder| !folder.is_empty())
         .collect();
     Some(View {
         skills,
         folders,
         problems,
-        restart: result.get("restart").and_then(Value::as_bool) == Some(true),
+        restart: answer.restart.0 == Some(true),
     })
 }
 
@@ -135,6 +192,8 @@ impl Skills {
         let asked = match method {
             LIST => Asked::Read,
             // A toggle names the skill's file: the refusal is kept for it.
+            // The params are the ones this client built (`live/skills.rs`), so
+            // they are the user's own JSON.
             SET => Asked::Wrote(
                 params
                     .get("path")
@@ -155,6 +214,10 @@ impl Skills {
             return None;
         }
         self.asked.remove(&id);
+        // The envelope itself (`result`, `error`) stays a `Value`: it belongs
+        // to the frames' owner. What `result` carries is read by `view`; the
+        // `error` member's shape is the contract's `JsonRpcError`, of which
+        // only its presence is read here (its words are `json::why`'s).
         let read = view(frame.get("result").unwrap_or(&Value::Null));
         self.unread = read
             .is_none()
@@ -175,6 +238,7 @@ impl Skills {
             return None;
         };
         self.asked.remove(&id);
+        // The envelope, as in `answered`: a refusal is the `error` member.
         if frame.get("error").is_none() {
             if let Some(view) = frame.get("result").and_then(view) {
                 self.view = Some(view);

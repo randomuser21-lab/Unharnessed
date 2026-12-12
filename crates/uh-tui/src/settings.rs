@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 pub(crate) mod screen;
@@ -68,30 +70,102 @@ pub(crate) struct Settings {
     asked: HashMap<i64, Asked>,
 }
 
+/// A field of one of the agent's answers, read so that a value of another
+/// type is absent rather than fatal: the agent writes these shapes, and one
+/// it wrote otherwise costs the field — or the row — never the answer around
+/// it. An answer the client cannot read whole would show as an agent that
+/// said nothing at all.
+///
+/// This is the one reader the three answer screens share; it belongs beside
+/// the other answer accessors in `json.rs`, which another lot holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Given<T>(pub(crate) Option<T>);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Given<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(Given(serde_json::from_value(value).ok()))
+    }
+}
+
+impl Given<String> {
+    /// The text it carried, empty when the agent wrote none: a field it may
+    /// leave out reads as the empty string it does not show.
+    pub(crate) fn said(&self) -> &str {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+/// One of the agent's answers, or one row of one: an object, as it writes
+/// them. A list written where an object belongs names none (serde would
+/// otherwise fill the fields in order from it), and a field of another type
+/// is absent rather than fatal, as [`Given`] reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Object<T>(pub(crate) Option<T>);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(Object(if value.is_object() {
+            serde_json::from_value(value).ok()
+        } else {
+            None
+        }))
+    }
+}
+
+/// The answer to `settings/get` — and to `settings/set`, which answers alike
+/// — as the agent writes it (`crates/uh-daemon/src/acp/settings.rs`).
+#[derive(Debug, Default, Deserialize)]
+struct Answer {
+    /// Each key's value in the file; `null` when unset. The values stay
+    /// raw: they are the user's own settings JSON, in every shape a key has.
+    #[serde(default)]
+    values: Given<Map<String, Value>>,
+    /// What the agent uses for an unset key.
+    #[serde(default)]
+    defaults: Given<Map<String, Value>>,
+    /// The keys whose change applies on the next start, as the agent lists
+    /// them.
+    #[serde(default)]
+    restart: Given<Vec<Given<String>>>,
+    #[serde(default)]
+    errors: Given<Vec<Object<Failure>>>,
+}
+
+/// A settings file the agent could not read whole.
+#[derive(Debug, Default, Deserialize)]
+struct Failure {
+    #[serde(default)]
+    scope: Given<String>,
+    #[serde(default)]
+    message: Given<String>,
+}
+
+/// The answer's `result`, once read: the agent's answer is a `Value` at the
+/// frame it arrived in, and nothing else here is.
 fn view(result: &Value) -> Option<View> {
-    let map = |key: &str| result.get(key).and_then(Value::as_object).cloned();
-    let listed = |key: &str| {
-        (result.get(key).and_then(Value::as_array))
+    let answer = Object::<Answer>::deserialize(result).ok()?.0?;
+    let listed = |rows: Given<Vec<Given<String>>>| -> Vec<String> {
+        (rows.0.unwrap_or_default())
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
+            .filter_map(|entry| entry.0)
             .collect()
     };
-    let errors = (result.get("errors").and_then(Value::as_array))
+    let errors = (answer.errors.0.unwrap_or_default())
         .into_iter()
-        .flatten()
         .filter_map(|error| {
+            let error = error.0?;
             Some(LoadError {
-                scope: error.get("scope").and_then(Value::as_str)?.to_string(),
-                message: crate::text::clean(error.get("message").and_then(Value::as_str)?),
+                scope: error.scope.0?,
+                message: crate::text::clean(error.message.0.as_deref()?),
             })
         })
         .collect();
     Some(View {
-        values: map("values")?,
-        defaults: map("defaults")?,
-        restart: listed("restart"),
+        values: answer.values.0?,
+        defaults: answer.defaults.0?,
+        restart: listed(answer.restart),
         errors,
     })
 }
@@ -120,7 +194,8 @@ impl Settings {
         let asked = match method {
             GET => Asked::Read,
             // A write the screen made names its key: the answer is kept for
-            // that row alone.
+            // that row alone. The params are the ones this client built
+            // (`live/setting.rs`), so they are the user's own JSON.
             SET => Asked::Wrote(
                 params
                     .get("key")
@@ -141,6 +216,10 @@ impl Settings {
             return None;
         }
         self.asked.remove(&id);
+        // The envelope itself (`result`, `error`) stays a `Value`: it belongs
+        // to the frames' owner. What `result` carries is read by `view`; the
+        // `error` member's shape is the contract's `JsonRpcError`, of which
+        // only its presence is read here (its words are `json::why`'s).
         let result = frame.get("result").unwrap_or(&Value::Null);
         let read = view(result);
         self.unread = read
@@ -160,6 +239,7 @@ impl Settings {
             return None;
         };
         self.asked.remove(&id);
+        // The envelope, as in `answered`: a refusal is the `error` member.
         if frame.get("error").is_none() {
             if let Some(view) = frame.get("result").and_then(view) {
                 self.view = Some(view);

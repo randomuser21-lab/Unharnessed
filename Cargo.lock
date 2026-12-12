@@ -2688,6 +2688,7 @@ dependencies = [
  "ignore",
  "pulldown-cmark",
  "ratatui",
+ "serde",
  "serde_json",
  "tracing",
  "uh-core",
