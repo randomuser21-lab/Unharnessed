@@ -7,10 +7,11 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
+use std::sync::{Mutex, PoisonError};
 
 use url::Url;
 
-use crate::r#match::subsequence;
+use crate::r#match::subsequence_at;
 
 /// The files the `@` menu offers at most.
 pub(crate) const SHOWN: usize = 50;
@@ -125,14 +126,150 @@ pub(crate) fn word_at(text: &str, caret: usize) -> Option<Word> {
 
 /// The folder's files as the `@` menu has them, and its subfolders: a
 /// mention may also name a folder (ending with `/`).
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct Paths {
     files: Vec<String>,
     /// `files` lower-cased, parallel to `files`: computed once, not per keystroke.
     lower: Vec<String>,
     /// `files`' indices, the least deep first: computed once, not per keystroke.
     by_depth: Vec<usize>,
+    /// The characters each of `lower` holds, as `mask_of` reads them: a query
+    /// asking for one a path does not hold never matches it.
+    masks: Vec<u32>,
     known: HashSet<String>,
+    /// A stamp of the names: two listings that print the same offer the same
+    /// files, which is all that is asked of a folder listed again.
+    print: u64,
+    /// The query `find` ranked last, and what matched it: a query typed a
+    /// letter at a time re-ranks only those files.
+    ranked: Mutex<Ranked>,
+}
+
+
+/// A file of the folder that matches the query `find` ranked, and how well.
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    /// 0: its name starts with the query; 1: its name holds it; 2: its path
+    /// holds it; 3: its letters are there in order.
+    grade: u8,
+    /// Where the letters of the query ended, when `grade` is 3: the next
+    /// query goes on from there rather than from the path's start.
+    at: usize,
+    /// Its index in `Paths::lower`.
+    file: usize,
+}
+
+/// The folder as `find` last ranked it: the query, the files that match it
+/// with their rank, and the best of them as the menu shows them.
+#[derive(Debug, Default)]
+struct Ranked {
+    /// The query `hits` and `offered` were made for, lower-cased.
+    query: String,
+    /// The files that match it, in no order.
+    hits: Vec<Hit>,
+    /// `SHOWN` of those, in the order the menu shows them.
+    offered: Vec<String>,
+    /// Whether every file was asked for the letters in order too: a menu that
+    /// filled up without them has not asked the others.
+    whole: bool,
+    /// The files that hold no part of the query as text, to ask for its
+    /// letters: kept from one pass to the next, not made per keystroke.
+    rest: Vec<usize>,
+}
+
+impl Ranked {
+    /// The files of `paths` that match `query` (lower-cased), the best `SHOWN`
+    /// first, as the menu shows them.
+    ///
+    /// A query that only adds letters to the one ranked before keeps the files
+    /// that matched it — a file that does not hold the shorter word cannot hold
+    /// the longer one — and ranks only those again, each from where the shorter
+    /// query left it; the same query again is answered from what was ranked for
+    /// it. Only the best `SHOWN` of what matches are ever put in order.
+    fn offer<'a>(&'a mut self, paths: &Paths, query: &str) -> &'a [String] {
+        if query == self.query {
+            return &self.offered;
+        }
+        let grew = !self.query.is_empty()
+            && query.len() > self.query.len()
+            && query.starts_with(self.query.as_str());
+        let asked = Asked {
+            query,
+            need: mask_of(query),
+            done: if grew { self.query.len() } else { 0 },
+        };
+        if grew {
+            let lower = &paths.lower;
+            self.hits.retain_mut(|hit| {
+                match rank_from(&lower[hit.file], paths.masks[hit.file], hit.at, hit.grade, &asked)
+                {
+                    Some((grade, at)) => {
+                        (hit.grade, hit.at) = (grade, at);
+                        true
+                    }
+                    None => false,
+                }
+            });
+            // The menu went from full to not: the files whose letters were only
+            // in order were never asked about, and they may be what is left.
+            if !self.whole && self.hits.len() < SHOWN {
+                self.rank_all(paths, &asked);
+            }
+        } else {
+            self.rank_all(paths, &asked);
+        }
+        let files = &paths.files;
+        let order = |a: &Hit, b: &Hit| {
+            (a.grade.cmp(&b.grade))
+                .then(files[a.file].len().cmp(&files[b.file].len()))
+                .then(files[a.file].cmp(&files[b.file]))
+        };
+        // A folder where everything matches sorts nothing but its first fifty.
+        let shown = self.hits.len().min(SHOWN);
+        if shown < self.hits.len() {
+            self.hits.select_nth_unstable_by(shown - 1, order);
+        }
+        let best = &mut self.hits[..shown];
+        best.sort_by(order);
+        self.offered.clear();
+        self.offered
+            .extend(best.iter().map(|hit| files[hit.file].clone()));
+        self.query.clear();
+        self.query.push_str(query);
+        &self.offered
+    }
+
+    /// Ranks every file of `paths` against `asked`, from cold: the ones that
+    /// hold the query as text, then — only while the menu is not full of those —
+    /// the ones whose letters are there in order, which is the pass that costs.
+    fn rank_all(&mut self, paths: &Paths, asked: &Asked) {
+        self.hits.clear();
+        self.rest.clear();
+        for (file, path) in paths.lower.iter().enumerate() {
+            let have = paths.masks[file];
+            if asked.need & !have != 0 {
+                continue;
+            }
+            match rank_text(path, 0, asked) {
+                Some(grade) => self.hits.push(Hit { grade, at: 0, file }),
+                None => self.rest.push(file),
+            }
+        }
+        if self.hits.len() >= SHOWN {
+            // The menu is full of files that hold the query: one whose letters
+            // are only in order sorts after all of them, so the rest are not
+            // asked, and a longer query that empties the menu asks them then.
+            self.whole = false;
+        } else {
+            for &file in &self.rest {
+                if let Some(at) = subsequence_at(&paths.lower[file], 0, asked.query) {
+                    self.hits.push(Hit { grade: 3, at, file });
+                }
+            }
+            self.whole = true;
+        }
+        self.rest.clear();
+    }
 }
 
 impl Paths {
@@ -149,14 +286,27 @@ impl Paths {
         }
         known.extend(files.iter().cloned());
         let lower: Vec<String> = files.iter().map(|file| file.to_lowercase()).collect();
+        let masks: Vec<u32> = lower.iter().map(|file| mask_of(file)).collect();
         let mut by_depth: Vec<usize> = (0..files.len()).collect();
         by_depth.sort_by_key(|&at| files[at].split('/').count());
+        let print = print_of(&files);
         Paths {
             files,
             lower,
             by_depth,
+            masks,
             known,
+            print,
+            ranked: Mutex::new(Ranked::default()),
         }
+    }
+
+    /// Whether this listing offers what `other` does — the folder listed again,
+    /// which is the same folder while its names are (a stamp, not a walk of
+    /// every path: this is asked on the loop, once per menu opening).
+    #[must_use]
+    pub(crate) fn same_as(&self, other: &Paths) -> bool {
+        self.print == other.print
     }
 
     #[must_use]
@@ -173,6 +323,11 @@ impl Paths {
     /// The files matching what is typed after the `@`, best first: by
     /// name, then anywhere in the path, then by its letters in order.
     /// Nothing typed: the least deep first.
+    ///
+    /// The folder is ranked once per word and not once per letter: a query
+    /// that grows what was ranked before ranks only the files that matched it,
+    /// the same query again costs nothing, and only the best `SHOWN` of what
+    /// matches are ever put in order.
     #[must_use]
     pub(crate) fn find(&self, query: &str) -> Vec<String> {
         let query = query.to_lowercase();
@@ -181,32 +336,91 @@ impl Paths {
                 .map(|&at| self.files[at].clone())
                 .collect();
         }
-        let mut ranked: Vec<(u8, usize)> = (self.lower.iter().enumerate())
-            .filter_map(|(at, path)| Some((rank(path, &query)?, at)))
-            .collect();
-        ranked.sort_by(|(a, one), (b, other)| {
-            (a.cmp(b))
-                .then(self.files[*one].len().cmp(&self.files[*other].len()))
-                .then(self.files[*one].cmp(&self.files[*other]))
-        });
-        (ranked.into_iter().take(SHOWN))
-            .map(|(_, at)| self.files[at].clone())
-            .collect()
+        let mut ranked = self.ranked.lock().unwrap_or_else(PoisonError::into_inner);
+        ranked.offer(self, &query).to_vec()
     }
 }
 
-fn rank(path: &str, query: &str) -> Option<u8> {
+/// What a query asks of a path: its letters, and how many bytes of it the
+/// shorter query this one grew from already asked.
+struct Asked<'a> {
+    query: &'a str,
+    /// The characters it needs, as `mask_of` reads them.
+    need: u32,
+    /// How many bytes of `query` were ranked before.
+    done: usize,
+}
+
+/// The characters `text` holds: the letters of the alphabet it has, and one
+/// mark for having any other character at all.
+fn mask_of(text: &str) -> u32 {
+    let mut mask = 0u32;
+    for ch in text.chars() {
+        mask |= match ch {
+            'a'..='z' => 1 << (ch as u32 - 'a' as u32),
+            _ => 1 << 31,
+        };
+    }
+    mask
+}
+
+/// A stamp of `files`: the count and the names, eight bytes at a time (a large
+/// folder's list is hashed on the thread that listed it, not on the loop).
+fn print_of(files: &[String]) -> u64 {
+    let mut print = (files.len() as u64) ^ 0xcbf2_9ce4_8422_2325;
+    for file in files {
+        print = (print ^ (file.len() as u64)).wrapping_mul(0x100_0000_01b3);
+        for chunk in file.as_bytes().chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            print = (print ^ u64::from_le_bytes(word)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    print
+}
+
+/// `path`'s grade when it holds the query as text, knowing it was `from`
+/// against the shorter query this one grew from: a grade only stays or gets
+/// worse, so the checks below `from` are skipped.
+fn rank_text(path: &str, from: u8, asked: &Asked) -> Option<u8> {
+    let query = asked.query;
     let name = name_of(path);
-    if name.starts_with(query) {
+    if from == 0 && name.starts_with(query) {
         return Some(0);
     }
-    if name.contains(query) {
+    if from < 2 && name.contains(query) {
         return Some(1);
     }
-    if path.contains(query) {
+    if from < 3 && path.contains(query) {
         return Some(2);
     }
-    subsequence(path, query).then_some(3)
+    None
+}
+
+/// `path`'s rank against `asked`, knowing it was `from` against the shorter
+/// query this one grew from — a rank only stays or gets worse, so the checks
+/// below `from` are skipped, and the letters found before are not looked for
+/// again (they ended at `at`). `have` is the characters the path holds.
+fn rank_from(
+    path: &str,
+    have: u32,
+    at: usize,
+    from: u8,
+    asked: &Asked,
+) -> Option<(u8, usize)> {
+    // A path without one of the query's characters holds no part of it.
+    if asked.need & !have != 0 {
+        return None;
+    }
+    if let Some(grade) = rank_text(path, from, asked) {
+        return Some((grade, 0));
+    }
+    let (start, added) = if from == 3 {
+        (at, &asked.query[asked.done..])
+    } else {
+        (0, asked.query)
+    };
+    subsequence_at(path, start, added).map(|end| (3, end))
 }
 
 /// A path's last part: a folder keeps its `/`.
@@ -434,6 +648,68 @@ mod tests {
         assert_eq!(name_of("src/view/"), "view/");
         assert_eq!(name_of("src/a.rs"), "a.rs");
         assert_eq!(name_of("a.rs"), "a.rs");
+    }
+
+    // How ranking the folder once per word can fail (no screen shows it):
+    // - a file whose rank gets worse as the query grows keeps its old place;
+    // - the letters of the shorter query are looked for again and another
+    //   place is found than the first time;
+    // - a query that is not the one ranked last with letters added (a
+    //   backspace, the caret moved to another `@` word) answers from the old
+    //   ranking;
+    // - the same query twice gives a different answer;
+    // - the fifty offered are not the fifty a folder ranked from cold offers.
+    #[test]
+    fn a_query_typed_a_letter_at_a_time_offers_what_ranking_from_cold_offers() {
+        let files: Vec<String> = [
+            "src/view/main.rs",
+            "README.md",
+            "src/main.rs",
+            "docs/remain.md",
+            "main/x.rs",
+            "src/mod.rs",
+            "é/ü.md",
+            "src/view/drain.rs",
+            "a/very/deep/path/that/holds/m-r-a-i-n/everywhere.rs",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let typed = [
+            "m", "ma", "mai", "main", "main/", "main/x", "m", "ma", "", "r", "re", "rea",
+            "read", "d", "dr", "dra", "drai", "drain", "é", "é/", "ü",
+        ];
+        let growing = Paths::of(files.clone());
+        for query in typed {
+            assert_eq!(
+                growing.find(query),
+                Paths::of(files.clone()).find(query),
+                "{query}"
+            );
+        }
+        // More files match than the menu shows: the fifty are still the best fifty.
+        let many: Vec<String> = (0..SHOWN + 20).map(|at| format!("f{at:03}.rs")).collect();
+        let growing = Paths::of(many.clone());
+        for query in ["f", "f0", "f00", "f000", "f0", "f"] {
+            assert_eq!(
+                growing.find(query),
+                Paths::of(many.clone()).find(query),
+                "{query}"
+            );
+        }
+        // A menu that filled up on files holding the query, then emptied as it
+        // grew: the file whose letters are only in order is still offered.
+        let mut thinned: Vec<String> = (0..SHOWN + 20).map(|at| format!("abc/{at:03}.rs")).collect();
+        thinned.push("a/x/b/c/d.rs".to_string());
+        let growing = Paths::of(thinned.clone());
+        for query in ["abc", "abcd", "abc", "a", "ab", "abc"] {
+            assert_eq!(
+                growing.find(query),
+                Paths::of(thinned.clone()).find(query),
+                "{query}"
+            );
+        }
+        assert_eq!(growing.find("abcd"), ["a/x/b/c/d.rs"]);
     }
 
     // How a prompt that comes back can fail:

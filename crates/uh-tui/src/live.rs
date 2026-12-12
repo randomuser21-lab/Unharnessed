@@ -133,8 +133,9 @@ enum Came {
     Agent(u64, Told),
     /// The agent started `n`th, let go of, has exited.
     Left(u64),
-    /// The session's folder was listed: its files.
-    Files(Vec<String>),
+    /// The session's folder was listed: its files, ranked on the thread that
+    /// listed them.
+    Files(Arc<Paths>),
     /// The clipboard was read: its image, or why there is none; and the
     /// paste that asked, a file's name, written when the clipboard does
     /// not hold that file.
@@ -650,7 +651,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{Came, Tell};
+    use super::{Came, Paths, Tell};
 
     /// A queue with no room left: one frame in it, and a capacity of one. The
     /// session it belongs to is still playing.
@@ -670,7 +671,7 @@ mod tests {
         let (comes, left, tell) = full();
         let (done, went) = mpsc::channel();
         let sending = thread::spawn(move || {
-            let sent = tell.send(Came::Files(Vec::new()));
+            let sent = tell.send(Came::Files(Arc::new(Paths::default())));
             let _ = done.send(sent);
         });
         // While the screen plays, the frame waits for room: it is not dropped.
@@ -701,7 +702,7 @@ mod tests {
         let (comes, _left, tell) = full();
         let (done, went) = mpsc::channel();
         let sending = thread::spawn(move || {
-            let _ = done.send(tell.send(Came::Files(Vec::new())));
+            let _ = done.send(tell.send(Came::Files(Arc::new(Paths::default()))));
         });
         assert!(
             went.recv_timeout(Duration::from_millis(50)).is_err(),
