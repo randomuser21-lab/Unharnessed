@@ -202,11 +202,7 @@ pub(crate) fn load_entries_reporting_damage(
     if !file_path.exists() {
         return Ok((Vec::new(), false));
     }
-    let damaged = if repair {
-        repair_jsonl_damage(file_path)
-    } else {
-        false
-    };
+    let damaged = repair && repair_jsonl_damage(file_path);
     let content = std::fs::read_to_string(file_path)?;
     let entries = finalize_loaded_entries(parse_session_entries(&content));
     validate_entry_refs(&entries).map_err(|message| {
