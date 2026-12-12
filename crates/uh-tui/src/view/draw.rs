@@ -511,12 +511,9 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.extend(wrap(glyphs(question, Ink::text(), 0), inner));
     }
     let mut answer = String::new();
-    let mut thought = false;
     for item in &turn.items {
-        match &item.kind {
-            Kind::Text(stream) => answer.push_str(&stream.text),
-            Kind::Thought { .. } => thought = true,
-            _ => {}
+        if let Kind::Text(stream) = &item.kind {
+            answer.push_str(&stream.text);
         }
     }
     let answer = answer.trim();
@@ -524,7 +521,6 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.push(Vec::new());
         rows.extend(wrap(glyphs(answer, Ink::text(), 0), inner));
     } else if turn.running() {
-        let _ = thought;
         rows.push(fit(glyphs("thinking…", Ink::faint(), 0), inner));
     }
     let shown = rows.len().min(room);
