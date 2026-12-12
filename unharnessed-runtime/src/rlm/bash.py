@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import fcntl
 import functools
 import json
 import os
@@ -19,6 +20,7 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import termios
 import threading
 import time
 import uuid
@@ -27,15 +29,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, cast
-
-from . import _winjob
-
-_IS_POSIX = os.name == "posix"
-
-if _IS_POSIX:
-    import fcntl
-    import termios
+from typing import Any
 
 
 def _token_hex(nbytes: int) -> str:
@@ -416,7 +410,7 @@ class BashHandle:
     them.
     """
 
-    def __init__(self, command: str, shell: str | None = None) -> None:
+    def __init__(self, command: str) -> None:
         self.command = command
         # Set by _arm_timeout; stopped by it: the notice says so.
         self._timeout: float | None = None
@@ -456,70 +450,54 @@ class BashHandle:
         self._kill_lock = threading.Lock()
         self._started = time.monotonic()
         self._started_at = datetime.now(timezone.utc).isoformat()
-        # POSIX: own process group so kill() signals the whole pipeline; Windows
-        # contains the tree in a kill-on-close job object.
+        # Own process group so kill() signals the whole pipeline.
         self._status_read = -1
         self._wake_read = -1
         self._wake_write = -1
         # True only while the pump moves a chunk from the pipe into the buffer.
         self._pump_transfer = False
-        self._job: int | None = None
         self._completion_marker: bytes | None = None
         status_write = -1
-        if _IS_POSIX:
-            # Full-duplex status channel: the child end rides in as stdin (fd 0)
-            # and the script remaps it to _STATUS_FD before swapping in /dev/null
-            # (dash rejects multi-digit fds in redirections at parse time). The
-            # parent end doubles as the gate: the child blocks on it until the
-            # pid is journaled, so a kernel kill in that window cannot leak an
-            # unjournaled command (parent death closes the socket -> child exits).
-            parent_sock, child_sock = socket.socketpair()
-            self._status_read = parent_sock.detach()
-            status_write = child_sock.detach()
-            try:
-                self._wake_read, self._wake_write = os.pipe()
-            except BaseException:
-                os.close(self._status_read)
-                os.close(status_write)
-                raise
-            completion_token = secrets.token_hex(32)
-            # Halves stop passive echoes; a deliberate forgery freezes only this call while later bytes stay live.
-            token_midpoint = len(completion_token) // 2
-            self._completion_marker = (
-                _COMPLETION_PREFIX + completion_token.encode("ascii") + _COMPLETION_SUFFIX
-            )
-            script = _status_script(
-                _with_prefix(command),
-                completion_token[:token_midpoint],
-                completion_token[token_midpoint:],
-            )
-        else:
-            # Windows lacks a foreground-status channel, so its exit drain stays best-effort.
-            argv = _windows_argv(command, shell)
-            self._job = _winjob.create_job()
-            if self._job is None:
-                # Nothing spawned yet, so nothing can leak: refuse to start.
-                raise RuntimeError("bash(): Windows job containment could not be established")
+        # Full-duplex status channel: the child end rides in as stdin (fd 0)
+        # and the script remaps it to _STATUS_FD before swapping in /dev/null
+        # (dash rejects multi-digit fds in redirections at parse time). The
+        # parent end doubles as the gate: the child blocks on it until the
+        # pid is journaled, so a kernel kill in that window cannot leak an
+        # unjournaled command (parent death closes the socket -> child exits).
+        parent_sock, child_sock = socket.socketpair()
+        self._status_read = parent_sock.detach()
+        status_write = child_sock.detach()
         try:
-            if _IS_POSIX:
-                self._proc = subprocess.Popen(
-                    [_shell(), "-c", script],
-                    cwd=os.getcwd(),
-                    env=_child_env(),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    stdin=status_write,
-                )
-            else:
-                self._proc = _winjob.spawn_in_job(self._job, argv, cwd=os.getcwd(), env=_child_env())
+            self._wake_read, self._wake_write = os.pipe()
+        except BaseException:
+            os.close(self._status_read)
+            os.close(status_write)
+            raise
+        completion_token = secrets.token_hex(32)
+        # Halves stop passive echoes; a deliberate forgery freezes only this call while later bytes stay live.
+        token_midpoint = len(completion_token) // 2
+        self._completion_marker = (
+            _COMPLETION_PREFIX + completion_token.encode("ascii") + _COMPLETION_SUFFIX
+        )
+        script = _status_script(
+            _with_prefix(command),
+            completion_token[:token_midpoint],
+            completion_token[token_midpoint:],
+        )
+        try:
+            self._proc = subprocess.Popen(
+                [_shell(), "-c", script],
+                cwd=os.getcwd(),
+                env=_child_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                stdin=status_write,
+            )
         except BaseException:
             for fd in (self._status_read, self._wake_read, self._wake_write):
                 if fd >= 0:
                     os.close(fd)
-            if self._job is not None:
-                job, self._job = self._job, None
-                _winjob.close(job)
             raise
         finally:
             if status_write >= 0:
@@ -553,21 +531,13 @@ class BashHandle:
                 "bash(): orphan-journal enrollment failed (journal configured but the "
                 "pid could not be recorded); the spawned process was killed"
             )
-        if _IS_POSIX:
-            # Journal first, then open the gate: the child does not run the user
-            # command until this byte arrives. A failed write means the child
-            # already died; the status/EOF paths report that normally.
-            try:
-                os.write(self._status_read, b"\n")
-            except OSError:
-                pass
-        else:
-            # The child is already job-contained and journaled; resume is the
-            # last step. A failed resume would strand a permanently suspended
-            # child: fail closed via the assigned job.
-            if not cast("_winjob.JobProcess", self._proc).resume():
-                self._abort_spawn()
-                raise RuntimeError("bash(): Windows job containment could not be established")
+        # Journal first, then open the gate: the child does not run the user
+        # command until this byte arrives. A failed write means the child
+        # already died; the status/EOF paths report that normally.
+        try:
+            os.write(self._status_read, b"\n")
+        except OSError:
+            pass
         threading.Thread(target=self._pump, daemon=True).start()
         threading.Thread(target=self._report, daemon=True).start()
         threading.Thread(target=self._watch, daemon=True).start()
@@ -696,19 +666,6 @@ class BashHandle:
         if self._reaped:
             return
         self._killed = True
-        if not _IS_POSIX:
-            with self._kill_lock:
-                if self._reaped:  # re-check: _watch may have reaped while we waited
-                    return
-                if self._job is not None and _winjob.terminate(self._job):
-                    return
-                # TerminateJobObject failed or reap raced: taskkill fallback.
-                if not _taskkill_tree(self._pid):
-                    try:
-                        self._proc.kill()
-                    except OSError:
-                        pass
-            return
         _signal_group(self._pid, sig)
         if sig == signal.SIGTERM:
             timer = threading.Timer(grace, self._force_kill)
@@ -744,15 +701,6 @@ class BashHandle:
     def _pump(self) -> None:
         stdout = self._proc.stdout
         assert stdout is not None
-        if not _IS_POSIX:
-            try:
-                while chunk := stdout.read1(_READ_CHUNK):
-                    self._buffer.write(chunk)
-            except (OSError, ValueError):
-                pass
-            stdout.close()
-            self._eof.set()
-            return
         fd = stdout.fileno()
         try:
             with selectors.DefaultSelector() as sel:
@@ -865,9 +813,6 @@ class BashHandle:
         with self._kill_lock:
             delivered = self._reap_group()
             self._reaped = True
-            if not _IS_POSIX:
-                # Reaped: pid fallbacks are gone, so the handle may finally close.
-                cast("_winjob.JobProcess", self._proc).close()
             if self._timeout_timer is not None:
                 self._timeout_timer.cancel()
         with self._callback_lock:
@@ -891,16 +836,6 @@ class BashHandle:
     def _reap_group(self) -> bool:
         # Group liveness, not leader death, gates the inactive record: members
         # that outlive the leader would leak behind a stale journal anchor.
-        if not _IS_POSIX:
-            # Terminate then close the last handle: kill-on-close reaps
-            # stragglers. An unproven terminate falls back to taskkill; if
-            # that also fails the record stays active for the host reaper.
-            delivered = False
-            if self._job is not None:
-                delivered = _winjob.terminate(self._job)
-                job, self._job = self._job, None
-                _winjob.close(job)
-            return delivered or _taskkill_tree(self._pid)
         try:
             os.killpg(self._pid, 0)
         except ProcessLookupError:
@@ -954,9 +889,8 @@ class BashHandle:
             size = current
 
     def _pipe_pending(self) -> bool:
-        # POSIX only: FIONREAD on the capture pipe; Windows keeps the
-        # quiescence heuristic (best-effort parity).
-        if not _IS_POSIX or self._eof.is_set():
+        # FIONREAD on the capture pipe.
+        if self._eof.is_set():
             return False
         stdout = self._proc.stdout
         if stdout is None:
@@ -1034,7 +968,7 @@ class BashHandle:
         try:
             task = loop.create_task(notice)
         except BaseException:
-            self.kill(signal.SIGKILL if _IS_POSIX else signal.SIGTERM)
+            self.kill(signal.SIGKILL)
             notice.close()
             repl.emit({"application/vnd.unharnessed.bash-activity+json": {**activity, "active": False}})
             raise
@@ -1183,22 +1117,10 @@ class BashHandle:
 
     async def _confirm_group_exit(self) -> None:
         if not await self._await_group_death(_CANCEL_TERM_GRACE):
-            if _IS_POSIX:
-                _signal_group(self._pid, signal.SIGKILL)
-            else:
-                # kill() holds the escalation lock; to_thread keeps the loop free.
-                await asyncio.to_thread(self.kill)
+            _signal_group(self._pid, signal.SIGKILL)
             await self._await_group_death(_CANCEL_KILL_WAIT)
 
     def _group_alive(self) -> bool:
-        if not _IS_POSIX:
-            job = self._job  # snapshot: _watch may clear it concurrently
-            if job is not None:
-                # Job accounting sees detached descendants a dead leader hides.
-                empty = _winjob.is_empty(job)
-                if empty is not None:
-                    return not empty
-            return self._proc.poll() is None
         try:
             os.killpg(self._pid, 0)
         except ProcessLookupError:
@@ -1216,46 +1138,26 @@ class BashHandle:
         return True
 
     def _abort_spawn(self) -> None:
-        # Enrollment or containment failed before the gate opened (POSIX) or
-        # while the child is still suspended, before resume (Windows): kill
-        # the child and unwind the handle before threads start.
-        if _IS_POSIX:
-            for fd in (self._status_read, self._wake_read, self._wake_write):
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            self._status_read = self._wake_read = self._wake_write = -1
-            delivered = _signal_group(self._pid, signal.SIGKILL)
-        else:
-            with self._kill_lock:
-                delivered = False
-                if self._job is not None:
-                    delivered = _winjob.terminate(self._job)
-                    job, self._job = self._job, None
-                    _winjob.close(job)
-                if not delivered:
-                    # Pre-resume abort: the never-run leader has no descendants, so a
-                    # delivered kill retires the journal record.
-                    try:
-                        self._proc.kill()
-                        delivered = True
-                    except OSError:
-                        pass
+        # Enrollment failed before the gate opened: kill the child and unwind
+        # the handle before threads start.
+        for fd in (self._status_read, self._wake_read, self._wake_write):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._status_read = self._wake_read = self._wake_write = -1
+        delivered = _signal_group(self._pid, signal.SIGKILL)
         if self._proc.stdout is not None:
             self._proc.stdout.close()
-        # The blocking wait stays outside the lock: hProcess is still open, so a
-        # concurrent raw-pid fallback stays pinned to the right process.
+        # The blocking wait stays outside the lock: kill() and _watch
+        # serialize on the reaped flag, so no signal lands after the reap.
         try:
             self._proc.wait(timeout=5)
         except (OSError, subprocess.SubprocessError):
             pass
         with self._kill_lock:
             self._reaped = True
-            if not _IS_POSIX:
-                # Reaped commits before close: later lock holders skip raw-pid fallbacks.
-                cast("_winjob.JobProcess", self._proc).close()
         with _live_lock:
             _live_handles.discard(self)
             _activity_handles.pop(self._activity_id, None)
@@ -1335,15 +1237,10 @@ class BashHandle:
         return f"<BashHandle pid={self._pid} {state} command={self.command!r}>"
 
 
-def bash(
-    command: str, timeout: float | None = _DEFAULT_TIMEOUT, shell: str | None = None
-) -> BashHandle:
+def bash(command: str, timeout: float | None = _DEFAULT_TIMEOUT) -> BashHandle:
     """Start a shell command immediately; await the handle for the result.
 
-    The command runs in bash on POSIX. On Windows it runs in PowerShell (the
-    host's UNHARNESSED_POWERSHELL), and `shell="bash"` runs it in Git Bash
-    instead (UNHARNESSED_BASH_SHELL), as does a host that found no PowerShell;
-    POSIX accepts `shell="bash"` as a no-op.
+    The command runs in bash.
 
     A command whose process group still runs after `timeout` seconds (10 min
     by default) gets SIGTERM, then SIGKILL after 5 s; a line in its output and
@@ -1354,10 +1251,8 @@ def bash(
     kills the command's process group. `h = bash(cmd)` used as a background
     handle (any .pid/.running/.output()/.tail()/.poll()/.kill() access before
     the first await) survives cancellation; awaiting it only waits. Leak
-    containment is per-platform: process groups plus the orphan journal on
-    POSIX; a kill-on-close job object on Windows entered while the child is
-    still suspended, so no descendant can escape it and kill()/crash cleanup
-    are unconditional -- bash() raises if containment cannot be established.
+    containment is the process group plus the orphan journal: bash() raises
+    if containment cannot be established.
     Output written after the completion fence (e.g. by an EXIT trap or a
     background job) is not in BashResult.output but stays visible via
     handle.output()/tail().
@@ -1370,11 +1265,8 @@ def bash(
         # Also refuses NaN and inf: threading.Timer cannot wait past TIMEOUT_MAX.
         if not 0 < timeout <= threading.TIMEOUT_MAX:
             raise ValueError("timeout must be a positive number of seconds, or None for no limit")
-    if shell not in (None, "bash"):
-        raise ValueError('shell must be None (the default shell) or "bash"')
     _install_shutdown_hook()
-    # POSIX always runs bash: only Windows takes the shell choice.
-    handle = BashHandle(command) if _IS_POSIX else BashHandle(command, shell)
+    handle = BashHandle(command)
     if timeout is not None:
         handle._arm_timeout(timeout)
     return handle
@@ -1387,44 +1279,10 @@ def _shell() -> str:
         if not os.path.isabs(override):
             raise ValueError("UNHARNESSED_BASH_SHELL must be an absolute path")
         return override
-    if not _IS_POSIX:
-        # Never consult PATH on Windows: a repo-controlled PATH could supply
-        # the shell. The host injects UNHARNESSED_BASH_SHELL when one exists.
-        raise RuntimeError(
-            'bash(command, shell="bash") needs Git Bash on Windows: install Git for '
-            "Windows in its default location (C:\\Program Files\\Git) and start a new "
-            "session, or set UNHARNESSED_BASH_SHELL to the absolute path of a bash"
-        )
     # PATH fallback only serves bare/standalone POSIX runtime use: the host
     # always injects UNHARNESSED_BASH_SHELL (an absolute path) when a shell exists.
     shell = shutil.which("bash")
     return shell or "/bin/sh"
-
-
-# One line, so an error's line number is the command's plus one. Progress bars
-# only garble captured output; UTF-8 matches how the output is decoded.
-_POWERSHELL_PRELUDE = (
-    "$ProgressPreference = 'SilentlyContinue'; "
-    "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}; "
-    "$OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
-)
-# -Command exits 0 or 1 from $?; a failed native program's own code is kept.
-_POWERSHELL_EXIT = "\nexit $(if ($?) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 })\n"
-
-
-def _windows_argv(command: str, shell: str | None) -> list[str]:
-    # Same trust rule as _shell(): the host injects absolute paths, never PATH.
-    powershell = os.environ.get("UNHARNESSED_POWERSHELL")
-    if shell == "bash" or not powershell:
-        return [_shell(), "-c", _with_prefix(command)]
-    if not os.path.isabs(powershell):
-        raise ValueError("UNHARNESSED_POWERSHELL must be an absolute path")
-    # Bypass applies to this process only: a project's .ps1 scripts run under
-    # a Restricted machine policy too.
-    return [
-        powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-Command", _POWERSHELL_PRELUDE + command + _POWERSHELL_EXIT,
-    ]
 
 
 def _with_prefix(command: str) -> str:
@@ -1533,55 +1391,7 @@ def _signal_group(pid: int, sig: int) -> bool:
     return True
 
 
-def _system32(*parts: str) -> str:
-    # Absolute paths for Windows helper binaries: PATH (and CWD on Windows
-    # CPython) lookup could resolve a planted taskkill.exe/powershell.exe.
-    root = os.environ.get("SystemRoot", r"C:\Windows")
-    return os.path.join(root, "System32", *parts)
-
-
-def _helper_env() -> dict[str, str]:
-    return {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
-
-
-def _taskkill_tree(pid: int) -> bool:
-    # Windows has no process groups to signal; taskkill /T kills the whole tree.
-    try:
-        return (
-            subprocess.run(
-                [_system32("taskkill.exe"), "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                timeout=10,
-                env=_helper_env(),
-            ).returncode
-            == 0
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def _process_start_id(pid: int) -> str | None:
-    if os.name == "nt":
-        # Mirrors getWindowsProcessStartId in session-lease.ts byte-for-byte so
-        # the host's identity comparison matches the journaled string.
-        try:
-            out = subprocess.run(
-                [
-                    _system32("WindowsPowerShell", "v1.0", "powershell.exe"),
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"([System.Diagnostics.Process]::GetProcessById({pid})).StartTime.ToUniversalTime().Ticks",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=_helper_env(),
-            ).stdout.strip()
-            return f"win:{out}" if out.isdigit() else None
-        except (OSError, subprocess.SubprocessError):
-            return None
     try:
         with open(f"/proc/{pid}/stat", "r") as f:
             stat = f.read()
@@ -1675,22 +1485,7 @@ def _kill_live_handles() -> None:
     with _live_lock:
         handles = list(_live_handles)
     for handle in handles:
-        if _IS_POSIX:
-            delivered = _signal_group(handle._pid, signal.SIGKILL)
-        else:
-            with handle._kill_lock:
-                if handle._reaped:
-                    continue
-                delivered = handle._job is not None and _winjob.terminate(handle._job)
-                if not delivered:
-                    delivered = _taskkill_tree(handle._pid)
-                if not delivered:
-                    # Leader-only fallback cannot prove the tree died: never
-                    # justifies an inactive record.
-                    try:
-                        handle._proc.kill()
-                    except OSError:
-                        pass
+        delivered = _signal_group(handle._pid, signal.SIGKILL)
         if delivered:
             _record_journal(handle._pid, active=False)
 
