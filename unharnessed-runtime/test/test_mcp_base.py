@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -233,6 +234,50 @@ class McpIntegrationTest(unittest.TestCase):
 
         self._run_open_session_with_transport(transport)
         self.assertIsNotNone(captured["http_client"])
+
+    def test_http_client_signature_wins_when_both_are_accepted(self):
+        # Only the explicit client keeps redirects disabled: prefer it even
+        # when this SDK also accepts headers=.
+        captured = {}
+
+        class _CM:
+            async def __aenter__(self_inner):
+                return ("read", "write", None)
+
+            async def __aexit__(self_inner, *a):
+                return False
+
+        def transport(url, headers=None, http_client=None):
+            captured["headers"] = headers
+            captured["http_client"] = http_client
+            return _CM()
+
+        self._run_open_session_with_transport(transport)
+        self.assertIsNone(captured["headers"])
+        client = captured["http_client"]
+        self.assertFalse(client.follow_redirects)
+        self.assertEqual(client.headers["Authorization"], "Bearer tok-xyz")
+
+
+class _AgentDirTest(unittest.TestCase):
+    """The kernel resolves the config dir exactly like the host (dirs.rs)."""
+
+    def test_agent_dir_matches_host_expansion(self):
+        home = Path.home()
+        cases = [
+            ("~/custom", home / "custom"),
+            ("~", home),
+            # Only a leading ~ expands; a relative override stays relative
+            # (no resolve() against the kernel's cwd).
+            ("relative/dir", Path("relative/dir")),
+            ("~someone/dir", Path("~someone/dir")),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                with mock.patch.dict(os.environ, {"UNHARNESSED_CODING_AGENT_DIR": raw}):
+                    self.assertEqual(mcp_base._agent_dir(), expected)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(mcp_base._agent_dir(), home / ".unharnessed")
 
 
 class _RequireSecureUrlTest(unittest.TestCase):
