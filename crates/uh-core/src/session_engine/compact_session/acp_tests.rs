@@ -855,13 +855,38 @@ mod tests {
         );
         drop(context);
         let rt = test_runtime(session);
-        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+        let rows_before_refusal = {
+            let session = rt.session.lock().await;
+            session.retained_entries().len()
+        };
+        // §2.4 D1a: the child alone is NOT addressable — b2's line is the one
+        // the branch serves, so unfolding b1 by itself would journal a
+        // transition whose effect cannot happen. The refusal names the root and
+        // the batch that does work.
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        assert!(error.contains("\"b2\",\"b1\""), "{error}");
+        {
+            let session = rt.session.lock().await;
+            assert_eq!(
+                session.retained_entries().len(),
+                rows_before_refusal,
+                "the refusal wrote nothing"
+            );
+            assert_eq!(state_rows(&session), 0, "no transition was journaled");
+        }
+        // The chain, in one call: both lines go, one rebuild.
+        let out = acp_decompress(&rt, &["b1".to_string(), "b2".to_string()], &[], None)
             .await
             .unwrap();
         assert!(!out.contains("no longer holds"), "{out}");
         assert!(out.contains("b1 expanded"), "{out}");
-        // The transition the call just wrote renders nothing either, and the
-        // NEXT call must still read it as this branch's.
+        assert!(out.contains("b2 expanded"), "{out}");
+        // ... and the transitions are read back from the branch, and a second
+        // call lands on "already expanded" for BOTH.
         let again = acp_decompress(&rt, &["b1".to_string()], &[], None)
             .await
             .unwrap();
@@ -869,8 +894,196 @@ mod tests {
         let session = rt.session.lock().await;
         assert_eq!(
             state_rows(&session),
-            1,
-            "one transition, read back from the branch"
+            2,
+            "one transition per block, read back from the branch"
+        );
+    }
+
+    /// A session with `b1` covering two rows and `b2` covering b1's ROW (plus
+    /// one row of its own): the pagoda, one level deep.
+    fn nested() -> (SessionManager, Vec<String>, String) {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        let b1_row = block_row_id(&session, "b1");
+        session
+            .append_compression_block(&crate::context::CompressionBlock::new(
+                "b2",
+                "call-2",
+                0,
+                "the parent",
+                "The opening rows were folded into a block of their own, and this says so.",
+                vec![b1_row.clone(), refs[3].clone()],
+                4_001,
+            ))
+            .expect("append b2");
+        let b2_row = block_row_id(&session, "b2");
+        let _ = b2_row;
+        (session, refs, b1_row)
+    }
+
+    /// D1 — `decompress` on a hierarchy. Failure list, written before the code:
+    /// 1. `decompress b1` (covered) journals a transition and the context does
+    ///    not change (a lying receipt) — refused atomically instead;
+    /// 2. the refusal names b1 itself, or a block whose line is covered too, so
+    ///    the address it gives the model is unusable (D1a: the ROOT);
+    /// 3. `decompress b2` folds b1 away as well (an implicit cascade: the
+    ///    model loses a summary it never asked to lose) — one level only, and
+    ///    the receipt says what stays folded;
+    /// 4. `["b2","b1"]` applies one and loses the other, or the order changes
+    ///    the answer;
+    /// 5. `refs` on a row of a covered block returns nothing, leaving the
+    ///    refusal with no exit.
+    #[tokio::test]
+    async fn t36_decompress_addresses_only_the_lines_the_branch_serves() {
+        // (1) + (2): the child alone is refused, and the address is the root.
+        let (session, _refs, b1_row) = nested();
+        let rt = test_runtime(session);
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        assert!(
+            !error.contains("decompress(\"b1\")") && error.contains("[\"b2\",\"b1\"]"),
+            "the usable batch is named, root first: {error}"
+        );
+        {
+            let session = rt.session.lock().await;
+            assert_eq!(state_rows(&session), 0, "(1) nothing was written");
+        }
+
+        // (3) + (5): the parent unfolds ONE level; b1 stays folded and the
+        // receipt says so; its rows are still readable by `refs`.
+        let out = acp_decompress(&rt, &["b2".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("b2 expanded"), "{out}");
+        assert!(
+            out.contains("b1 stays folded (it is a source of b2)"),
+            "(3) the receipt names what stayed folded: {out}"
+        );
+        {
+            let session = rt.session.lock().await;
+            let context = session.active_context();
+            let served: Vec<&str> = context
+                .rows
+                .iter()
+                .filter_map(|row| row.reference.as_deref())
+                .collect();
+            assert!(
+                !served.contains(&"m00003"),
+                "b1's rows are still folded: {served:?}"
+            );
+            assert!(
+                context.folded.iter().any(|row| row.entry_id == b1_row || row.block_id == "b1"),
+                "b1 masks its ranks again, at its own row"
+            );
+        }
+        let restored = acp_decompress(&rt, &[], &["m00003".to_string()], None)
+            .await
+            .unwrap();
+        assert!(
+            restored.contains("marker-1"),
+            "(5) the `refs` escape still reads a covered row"
+        );
+
+        // (4) the chain in one call, both orders, one transition each.
+        for order in [["b2", "b1"], ["b1", "b2"]] {
+            let (session, _refs, _row) = nested();
+            let rt = test_runtime(session);
+            let ids: Vec<String> = order.iter().map(|id| (*id).to_string()).collect();
+            let out = acp_decompress(&rt, &ids, &[], None).await.unwrap();
+            assert!(out.contains("b1 expanded"), "{order:?}: {out}");
+            assert!(out.contains("b2 expanded"), "{order:?}: {out}");
+            let session = rt.session.lock().await;
+            assert_eq!(state_rows(&session), 2, "{order:?}: one transition each");
+            assert!(
+                session.active_context().folded.is_empty(),
+                "{order:?}: the whole subtree is served"
+            );
+        }
+    }
+
+    /// D1.10 / §4: a `toFile` naming a covered block is refused ATOMICALLY —
+    /// no file is created, not an empty one.
+    #[tokio::test]
+    async fn t37_to_file_of_a_covered_block_writes_nothing() {
+        let (session, _refs, _row) = nested();
+        let rt = test_runtime(session);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("b1.md");
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], target.to_str())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        assert!(
+            !target.exists(),
+            "an archive that cannot hold the subtree is not created at all"
+        );
+    }
+
+    /// D5.1 — the three surfaces name ONE block. Failure list (before the
+    /// code): `search_context` says "active" for a covered block, `decompress`
+    /// refuses it by naming the root, and `compress` refuses the same rows by
+    /// naming... whoever built the mask. Three surfaces, two answers, and the
+    /// model loops.
+    #[tokio::test]
+    async fn t38_every_surface_names_the_block_the_model_can_address() {
+        let (session, refs, _b1_row) = nested();
+        // 1. search: the covered block is reported as INSIDE its root.
+        let hits = acp_search(&session, "the opening rows were folded", None);
+        assert!(
+            hits.contains("block b2 (active,"),
+            "the root is plainly active: {hits}"
+        );
+        let rt = test_runtime(session);
+        // The child's own summary is a different needle: it must be found and
+        // labelled `inside b2`.
+        {
+            let session = rt.session.lock().await;
+            let journal = crate::context::BlockJournal::scan(session.retained_entries())
+                .expect("journal");
+            let b1_summary = journal.get("b1").expect("b1").block.summary.clone();
+            let hits = acp_search(&session, &b1_summary, None);
+            assert!(
+                hits.contains("block b1 (active, inside b2,"),
+                "the child's hit names the root it is inside: {hits}"
+            );
+        }
+        // 2. decompress: the same root, in a refusal.
+        let error = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b1 is a source of b2"), "{error}");
+        // 3. compress: folding a row that is already covered names the root,
+        //    never the child (the model would be sent to an unusable block).
+        let receipt = {
+            let mut session = rt.session.lock().await;
+            let window = crate::session_engine::compaction_arms::WindowCredit::default();
+            window.open();
+            crate::tools::compress::exec::execute(
+                &mut session,
+                "call-3",
+                &format!(
+                    "{}–{}\ntopic\nA summary spanning rows that are already folded and \
+                     rows that are not.",
+                    refs[1], refs[5]
+                ),
+                &window,
+            )
+            .expect("executor")
+        };
+        assert!(
+            receipt.text.contains("b2"),
+            "the stale-range refusal names the addressable block: {}",
+            receipt.text
+        );
+        assert!(
+            !receipt.text.contains("decompress b1"),
+            "and never sends the model to a block decompress refuses: {}",
+            receipt.text
         );
     }
 

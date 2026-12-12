@@ -562,12 +562,19 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
             .iter()
             .filter(|id| addressable.contains(**id))
             .count();
-        let state = if block.retired {
-            "retired"
-        } else if block.expanded {
-            "expanded"
-        } else {
-            "active"
+        // §5: a block whose own line is covered is (still) active, but it is
+        // INSIDE another block: the id to unfold is the root, so the hit names
+        // it. Without that the model read "active" and called
+        // `decompress b1`, which the hierarchy refuses — three surfaces, two
+        // answers.
+        let inside = journal
+            .covering_block(&block.block.block_id, &branch_ids)
+            .map(|_| journal.root_block(&block.block.block_id, &branch_ids).to_string());
+        let state = match (&inside, block.retired, block.expanded) {
+            (_, true, _) => "retired".to_string(),
+            (_, _, true) => "expanded".to_string(),
+            (Some(root), _, _) => format!("active, inside {root}"),
+            (None, _, _) => "active".to_string(),
         };
         if let Some(snippet) = snippet_around(&block.block.summary, &needle) {
             hits.push(Hit {
@@ -706,6 +713,80 @@ fn char_boundary_at(text: &str, index: usize) -> usize {
 /// told the model "2 entries" for an archive holding 12 of them — and it has to
 /// be restricted to ADDRESSABLE rows: a block row renders nothing, so counting
 /// it inflated every parent by one per child.
+/// §2.4 — is this block's fold line addressable on this branch?
+///
+/// ONE rule: the branch serves the line, or a block requested in the SAME call
+/// uncovers it. The chain is walked up (a block may be covered by a covered
+/// block), so `["b1","b2"]` is not enough when `b3` covers `b2` — the answer is
+/// then a refusal naming `b3`, never a half-applied call.
+fn addressable(
+    journal: &BlockJournal,
+    block_id: &str,
+    requested: &HashSet<&str>,
+    ids: &HashSet<&str>,
+) -> bool {
+    let mut id = block_id.to_string();
+    let mut visited: HashSet<String> = HashSet::new();
+    while visited.insert(id.clone()) {
+        let Some(parent) = journal.covering_block(&id, ids) else {
+            return true;
+        };
+        if !requested.contains(parent) {
+            return false;
+        }
+        id = parent.to_string();
+    }
+    // A cycle: the fold refuses one (I3a), and refusing the call is the safe
+    // answer for a hand-edited journal.
+    false
+}
+
+/// The chain of a block up to the root, ROOT FIRST: the ids a call has to name,
+/// in one batch, to uncover it.
+fn chain_to_root(journal: &BlockJournal, block_id: &str, ids: &HashSet<&str>) -> Vec<String> {
+    let mut chain = vec![block_id.to_string()];
+    let mut guard: HashSet<String> = HashSet::new();
+    while guard.insert(chain.last().cloned().unwrap_or_default()) {
+        let Some(parent) = journal
+            .covering_block(chain.last().map_or("", String::as_str), ids)
+        else {
+            break;
+        };
+        if chain.iter().any(|id| id == parent) {
+            break;
+        }
+        chain.push(parent.to_string());
+    }
+    chain.reverse();
+    chain
+}
+
+/// The blocks a `decompress` of `block_id` leaves folded: its direct coverage
+/// names their rows, so they were only there as a source and their own fold
+/// line comes back (§2.4 D1b) — unless the same call unfolds them too.
+fn stays_folded(
+    journal: &BlockJournal,
+    block_id: &str,
+    unfolding: &HashSet<&str>,
+) -> Vec<String> {
+    let Some(block) = journal.get(block_id) else {
+        return Vec::new();
+    };
+    block
+        .block
+        .direct_coverage()
+        .iter()
+        .filter(|id| !unfolding.contains(id.as_str()))
+        .filter_map(|id| {
+            journal
+                .blocks()
+                .iter()
+                .find(|child| child.entry_id == *id && child.is_active())
+                .map(|child| child.block.block_id.clone())
+        })
+        .collect()
+}
+
 fn subtree_written<'a>(
     journal: &'a BlockJournal,
     block_id: &str,
@@ -932,6 +1013,36 @@ pub async fn acp_decompress(
         .cloned()
         .collect();
 
+    // §2.4, before anything else is decided: a fold line is addressable only
+    // when the branch serves it or when a block expanded in THIS call uncovers
+    // it. A call naming a covered child alone used to journal a transition whose
+    // effect could not happen (the parent went on masking the child's row), so
+    // the receipt said "done" and the context did not change — a lie of receipt,
+    // and the exact class the review reports as arch C2 / invariants C1.
+    let requested: HashSet<&str> = block_ids.iter().map(String::as_str).collect();
+    if let Some(covered) = block_ids.iter().find(|block_id| {
+        journal.get(block_id).is_some_and(crate::context::Block::is_active)
+            && !addressable(&journal, block_id, &requested, &branch_ids)
+    }) {
+        let chain = chain_to_root(&journal, covered, &branch_ids);
+        let root = chain
+            .first()
+            .map_or(covered.as_str(), String::as_str)
+            .to_string();
+        let batch = chain
+            .iter()
+            .map(|id| format!("\"{id}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        anyhow::bail!(
+            "decompress: {covered} is a source of {root} — its own fold line is inside \
+             {root}'s coverage, so unfolding it alone would change nothing the branch serves. \
+             Nothing was written. Unfold the chain in one call \
+             (`decompress({{\"blockIds\": [{batch}]}})`), or read single rows with \
+             `decompress({{\"refs\": [\"m…\"]}})`."
+        );
+    }
+
     // Phase 1: resolve everything, write nothing.
     let mut outcomes: Vec<(String, BlockOutcome)> = Vec::with_capacity(block_ids.len());
     for block_id in &block_ids {
@@ -1154,16 +1265,32 @@ pub async fn acp_decompress(
     let (applied, failure) = apply_expansions(&transitions, |block_id| {
         session.append_compression_block_state(&CompressionBlockState::expanded(block_id))
     });
-    // §3: the receipt counts the rows that come back — the block's whole
-    // subtree, not its direct list.
     let addressable: HashSet<&str> = entries
         .iter()
         .map(|entry| entry.entry_id.as_str())
         .collect();
+    let unfolding: HashSet<&str> = applied.iter().copied().collect();
     let mut lines: Vec<String> = Vec::with_capacity(outcomes.len());
     for (block_id, outcome) in &outcomes {
-        let (coverage, _) = subtree_written(&journal, block_id, &branch_ids, &addressable);
-        lines.push(outcome.line(block_id, coverage));
+        // What comes back is ONE level (§2.4 D1b): the rows this block covers
+        // directly that render on the branch. Rows a covered child hides stay
+        // folded, and the next line says so — counting the subtree here would
+        // promise rows the call does not bring back.
+        let coverage = journal.get(block_id).map_or(0, |block| {
+            block
+                .masked_on(&branch_ids)
+                .filter(|id| addressable.contains(*id))
+                .count()
+        });
+        let mut line = outcome.line(block_id, coverage);
+        for child in stays_folded(&journal, block_id, &unfolding) {
+            let _ = write!(
+                line,
+                "\n  {child} stays folded (it is a source of {block_id}) — decompress \
+                 {{\"blockIds\": [\"{child}\"]}} to bring its rows back"
+            );
+        }
+        lines.push(line);
     }
     // The rebuild only runs when a transition actually landed, and the receipt
     // says exactly that: it used to claim "the context was rebuilt from the
