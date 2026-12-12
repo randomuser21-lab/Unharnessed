@@ -1,3 +1,5 @@
+use crate::slash::{self, Own};
+
 use super::{json, merge_images, Edit, Edited, Editing, Message, Session, Stage};
 
 impl Session {
@@ -8,14 +10,14 @@ impl Session {
     /// goes on.
     pub(super) fn submit(&mut self, now: bool) -> bool {
         let raw = self.desk.ui.draft.text().trim().to_string();
-        let own = matches!(
-            raw.as_str(),
-            "/quit" | "/exit" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
-        );
+        let own = slash::runs(&raw);
+        // A side question carries one and needs the agent: it is asked below,
+        // and with no agent it keeps the message below.
+        let runs = own.filter(|own| *own != Own::Btw);
         // Without an agent there is no one to send anything to, a side
         // question included: it stays written, and the message box says why,
         // and what does work.
-        if self.stage == Stage::Over && !own {
+        if self.stage == Stage::Over && runs.is_none() {
             let ui = &mut self.desk.ui;
             ui.said = Some((
                 ui.wall,
@@ -32,16 +34,17 @@ impl Session {
         self.chat.dismiss_side();
         let text = self.desk.ui.draft.take();
         let text = text.trim();
-        match text {
-            "/quit" | "/exit" => return false,
-            "/new" => self.new_chat(),
-            "/resume" | "/history" => self.history(),
-            "/model" => self.models(),
-            "/effort" => self.effort(),
-            "/todo" => self.toggle_todo(),
-            _ => {}
+        match own {
+            Some(Own::Quit) => return false,
+            Some(Own::New) => self.new_chat(),
+            Some(Own::History) => self.history(),
+            Some(Own::Model) => self.models(),
+            Some(Own::Effort) => self.effort(),
+            Some(Own::Todo) => self.toggle_todo(),
+            // A side question is asked above, before the box is emptied.
+            Some(Own::Btw) | None => {}
         }
-        if own {
+        if runs.is_some() {
             return true;
         }
         let ui = &mut self.desk.ui;
