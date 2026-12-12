@@ -353,6 +353,13 @@ const IMAGE_ESTIMATE_CHARS: u64 = 4_800;
 const FULL_OUTPUT_NOTE: &str = "full output at: ";
 const FULL_OUTPUT_NOTE_END: &str = " \u{2014} read it with: ";
 
+/// The marker `ipython_jobs::truncate_tool_output` writes when the MIDDLE of a
+/// foreground result was dropped at capture time (only a background cell gets a
+/// capture file). A pointer that meets it must not promise the session entry
+/// keeps the whole result: it does not, and no `decompress` can bring back a
+/// byte that was never written.
+const OMITTED_MIDDLE_NOTE: &str = " chars omitted (total ";
+
 /// The capture path named by a truncation note (`full output at: <path> —
 /// read it with: ...`), or `None` when the text carries no note.
 fn note_output_path(text: &str) -> Option<String> {
@@ -382,11 +389,19 @@ fn named_output_path(details: Option<&serde_json::Value>, texts: &[&str]) -> Opt
 /// model context: the tool, its stable `mNNNNN` ref when known, its size, and
 /// the `ipython` capture path it names (with the read hint the model needs).
 /// Plain content math, never the turn index or the clock.
+///
+/// The no-capture arm has two truths, and the pointer must tell the one that
+/// holds: a result that fit `truncate_tool_output`'s cap is kept whole in the
+/// session entry, while a foreground result over it was cut at the source —
+/// the entry holds the head and the tail only, so no ref can recover the
+/// middle. Promising otherwise teaches the model to elide output it can never
+/// read back.
 fn large_tool_result_placeholder(
     tool_name: &str,
     chars: u64,
     reference: Option<&str>,
     output_path: Option<&str>,
+    middle_captured: bool,
 ) -> String {
     let tool_name = if tool_name.is_empty() {
         "tool"
@@ -400,58 +415,98 @@ fn large_tool_result_placeholder(
             "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
              full output at: {path} \u{2014} read it with: print(open('{path}', encoding='utf-8').read())]"
         ),
-        None => format!(
+        None if middle_captured => format!(
             "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
              the session entry keeps it]"
+        ),
+        None => format!(
+            "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
+             the session entry keeps its head and tail only \u{2014} the middle was dropped at \
+             capture and no ref can restore it]"
         ),
     }
 }
 
-/// The chars a session tool result counts as (text blocks, a flat image
-/// weight, un-modeled blocks zero) and the text blocks it carries.
-fn session_tool_result_chars(result: &uh_types::ai::ToolResultMessage) -> (u64, Vec<&str>) {
-    let mut chars = 0u64;
-    let mut texts = Vec::new();
+/// Whether a tool result's text carries the at-capture truncation note, i.e.
+/// the middle never reached the session entry.
+fn middle_was_dropped(texts: &[&str]) -> bool {
+    texts.iter().any(|text| text.contains(OMITTED_MIDDLE_NOTE))
+}
+
+/// What one tool result weighs and what the elision decision may look at.
+struct ToolResultWeight {
+    /// Text plus the flat image weight: what the pointer reports as the size.
+    chars: u64,
+    /// Text chars only. An image block is never replaced by the pointer (its
+    /// blocks are kept verbatim), so an image-only result has nothing to
+    /// elide and must not claim an elision that did not happen.
+    text_chars: u64,
+    texts: Vec<String>,
+}
+
+/// The weight of a session tool result.
+fn session_tool_result_weight(result: &uh_types::ai::ToolResultMessage) -> ToolResultWeight {
+    let mut weight = ToolResultWeight {
+        chars: 0,
+        text_chars: 0,
+        texts: Vec::new(),
+    };
     for block in &result.content {
         match block {
             UserContentBlock::Text(text) => {
-                chars = chars.saturating_add(text.text.chars().count() as u64);
-                texts.push(text.text.as_str());
+                let chars = text.text.chars().count() as u64;
+                weight.chars = weight.chars.saturating_add(chars);
+                weight.text_chars = weight.text_chars.saturating_add(chars);
+                weight.texts.push(text.text.clone());
             }
-            UserContentBlock::Image(_) => chars = chars.saturating_add(IMAGE_ESTIMATE_CHARS),
+            UserContentBlock::Image(_) => {
+                weight.chars = weight.chars.saturating_add(IMAGE_ESTIMATE_CHARS);
+            }
             UserContentBlock::Raw(_) => {}
         }
     }
-    (chars, texts)
+    weight
 }
 
-/// Whether a session tool result is over [`LARGE_TOOL_RESULT_TOKENS`].
-fn is_large_tool_result(result: &uh_types::ai::ToolResultMessage) -> bool {
-    session_tool_result_chars(result).0.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
-}
-
-/// The same test for a loop-wire tool result.
-fn is_large_loop_tool_result(result: &uh_agent::types::ToolResultMessage) -> bool {
-    loop_tool_result_chars(result).0.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
-}
-
-/// The chars a loop-wire tool result counts as and the text blocks it carries.
-fn loop_tool_result_chars(result: &uh_agent::types::ToolResultMessage) -> (u64, Vec<&str>) {
-    let mut chars = 0u64;
-    let mut texts = Vec::new();
+/// The weight of a loop-wire tool result.
+fn loop_tool_result_weight(result: &uh_agent::types::ToolResultMessage) -> ToolResultWeight {
+    let mut weight = ToolResultWeight {
+        chars: 0,
+        text_chars: 0,
+        texts: Vec::new(),
+    };
     for block in &result.content {
         match block {
             uh_agent::types::ToolResultContent::Text(text) => {
-                chars = chars.saturating_add(text.text.chars().count() as u64);
-                texts.push(text.text.as_str());
+                let chars = text.text.chars().count() as u64;
+                weight.chars = weight.chars.saturating_add(chars);
+                weight.text_chars = weight.text_chars.saturating_add(chars);
+                weight.texts.push(text.text.clone());
             }
             uh_agent::types::ToolResultContent::Image(_) => {
-                chars = chars.saturating_add(IMAGE_ESTIMATE_CHARS);
+                weight.chars = weight.chars.saturating_add(IMAGE_ESTIMATE_CHARS);
             }
             uh_agent::types::ToolResultContent::Raw(_) => {}
         }
     }
-    (chars, texts)
+    weight
+}
+
+/// Whether a session tool result is over [`LARGE_TOOL_RESULT_TOKENS`] in the
+/// text the pointer would actually replace.
+fn is_large_tool_result(result: &uh_types::ai::ToolResultMessage) -> bool {
+    session_tool_result_weight(result)
+        .text_chars
+        .div_ceil(4)
+        > LARGE_TOOL_RESULT_TOKENS
+}
+
+/// The same test for a loop-wire tool result.
+fn is_large_loop_tool_result(result: &uh_agent::types::ToolResultMessage) -> bool {
+    loop_tool_result_weight(result)
+        .text_chars
+        .div_ceil(4)
+        > LARGE_TOOL_RESULT_TOKENS
 }
 
 /// Replace the text blocks of a session tool result with `placeholder`, keeping
@@ -587,16 +642,19 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
             }),
             AgentMessage::ToolResult(result) => {
                 if is_large_tool_result(result) {
-                    let (chars, texts) = session_tool_result_chars(result);
+                    let weight = session_tool_result_weight(result);
+                    let texts: Vec<&str> = weight.texts.iter().map(String::as_str).collect();
                     let path = named_output_path(result.details.as_ref(), &texts);
-                    // TODO(integration: ref): `convert_to_llm` sees messages,
-                    // not entries, so it has no persisted `seq` yet; the ref
-                    // joins here once the rebuild passes it.
+                    // The ref is named on the loop path
+                    // ([`loop_convert_to_llm_ai_with_context`]), the one the
+                    // live provider request goes through: this conversion sees
+                    // messages only, no served rows.
                     let placeholder = large_tool_result_placeholder(
                         &result.tool_name,
-                        chars,
+                        weight.chars,
                         None,
                         path.as_deref(),
+                        !middle_was_dropped(&texts),
                     );
                     AgentMessage::ToolResult(session_tool_result_with_placeholder(
                         result,
@@ -639,14 +697,61 @@ fn session_llm_row_to_loop(message: &AgentMessage) -> Option<uh_agent::types::Me
 /// The loop-boundary conversion that produces the shared AI wire messages
 /// directly, so the provider can move them into the request without a second
 /// per-message pass. Standard rows convert by reference; custom rows keep the
-/// exact session-wire rules of [`loop_convert_to_llm_ai`] and are converted
-/// after those rules have produced a loop message.
+/// exact session-wire rules of [`convert_to_llm`] and are converted after
+/// those rules have produced a loop message.
+///
+/// No served rows, so no refs: a large result's pointer cannot name its
+/// `mNNNNN`. The live provider path goes through
+/// [`loop_convert_to_llm_ai_with_context`], which does.
 #[must_use]
 pub fn loop_convert_to_llm_ai(
     messages: Vec<uh_agent::types::AgentMessage>,
 ) -> Vec<uh_types::ai::Message> {
+    loop_convert_to_llm_ai_with_context(messages, None, false)
+}
+
+/// Whether the boundary pass needs the served rows: the `<acp>` tags are on,
+/// or a result is big enough to become a pointer (the pointer names its ref).
+/// Lets the non-ACP path skip the session read entirely.
+#[must_use]
+pub fn boundary_needs_rows(
+    messages: &[uh_agent::types::AgentMessage],
+    tag_acp: bool,
+) -> bool {
+    tag_acp
+        || messages.iter().any(|message| match message {
+            uh_agent::types::AgentMessage::Standard(
+                uh_agent::types::Message::ToolResult(result),
+            ) => is_large_loop_tool_result(result),
+            _ => false,
+        })
+}
+
+/// The loop-boundary conversion with the session's served rows in hand: the
+/// placeholder for a large tool result names its `mNNNNN` ref, and (when
+/// `tag_acp`) every addressable message carries its `<acp ...>mNNNNN</acp>`
+/// history tag.
+///
+/// The refs come from ONE rebuild ([`crate::session::SessionContext::rows`]),
+/// which is also the space the `compress` tool resolves against: nothing is
+/// renumbered per request, so a ref names the same row before and after a
+/// restart. A row and its wire message are paired by INPUT index (a loop
+/// message that converts to nothing consumes its own row and shifts nothing),
+/// and the pairing is verified on the row's role — and on the `toolCallId` for
+/// a tool result, the case where a wrong ref would make `decompress` return
+/// another entry. On a mismatch the row is left UNTAGGED and the refusal is
+/// logged: a ref that is missing is honest, a ref that names the wrong row is
+/// silent corruption.
+#[must_use]
+pub fn loop_convert_to_llm_ai_with_context(
+    messages: Vec<uh_agent::types::AgentMessage>,
+    context: Option<&crate::session::SessionContext>,
+    tag_acp: bool,
+) -> Vec<uh_types::ai::Message> {
     let mut out = Vec::new();
-    for message in messages {
+    for (index, message) in messages.into_iter().enumerate() {
+        let reference = context.and_then(|context| served_reference(context, index, &message));
+        let mut produced: Vec<uh_types::ai::Message> = Vec::new();
         match message {
             uh_agent::types::AgentMessage::Standard(message) => {
                 // The live provider path is this one (the session rules above
@@ -656,15 +761,16 @@ pub fn loop_convert_to_llm_ai(
                     uh_agent::types::Message::ToolResult(result)
                         if is_large_loop_tool_result(&result) =>
                     {
-                        let (chars, texts) = loop_tool_result_chars(&result);
+                        let weight = loop_tool_result_weight(&result);
+                        let texts: Vec<&str> =
+                            weight.texts.iter().map(String::as_str).collect();
                         let path = named_output_path(result.details.as_ref(), &texts);
-                        // TODO(integration: ref): no persisted `seq` here yet;
-                        // the rebuild passes the ref once it lands.
                         let placeholder = large_tool_result_placeholder(
                             &result.tool_name,
-                            chars,
-                            None,
+                            weight.chars,
+                            reference.as_ref().map(|(reference, _)| reference.as_str()),
                             path.as_deref(),
+                            !middle_was_dropped(&texts),
                         );
                         uh_agent::types::Message::ToolResult(loop_tool_result_with_placeholder(
                             &result,
@@ -674,7 +780,7 @@ pub fn loop_convert_to_llm_ai(
                     other => other,
                 };
                 match uh_types::ai::Message::try_from(&message) {
-                    Ok(ai) => out.push(ai),
+                    Ok(ai) => produced.push(ai),
                     Err(error) => {
                         tracing::error!(error = %error, "agent-to-wire message conversion failed; dropping LLM row");
                     }
@@ -687,7 +793,7 @@ pub fn loop_convert_to_llm_ai(
                 for converted in convert_to_llm(std::slice::from_ref(&session_message)) {
                     if let Some(message) = session_llm_row_to_loop(&converted) {
                         match uh_types::ai::Message::try_from(&message) {
-                            Ok(ai) => out.push(ai),
+                            Ok(ai) => produced.push(ai),
                             Err(error) => {
                                 tracing::error!(error = %error, "agent-to-wire message conversion failed; dropping LLM row");
                             }
@@ -696,12 +802,155 @@ pub fn loop_convert_to_llm_ai(
                 }
             }
         }
+        if tag_acp {
+            if let Some((reference, tokens)) = reference {
+                produced = produced
+                    .into_iter()
+                    .map(|message| annotate_with_ref(message, &reference, tokens))
+                    .collect();
+            }
+        }
+        out.extend(produced);
     }
     out
 }
 
+/// The served row at `index` and its stable ref, when the pairing checks out.
+fn served_reference(
+    context: &crate::session::SessionContext,
+    index: usize,
+    message: &uh_agent::types::AgentMessage,
+) -> Option<(String, u64)> {
+    let row = context.rows.get(index)?;
+    let reference = row.reference.clone()?;
+    let session_message = context.messages.get(row.message_index)?;
+    if !row_agrees_with(session_message, message) {
+        tracing::warn!(
+            event = "acp_ref_row_mismatch",
+            reference = %reference,
+            entry_id = %row.entry_id,
+            index,
+            "served row and model message disagree: leaving this message untagged \
+             rather than naming the wrong row"
+        );
+        return None;
+    }
+    // The tag's size figure: the same chars/4 estimate compaction uses.
+    let tokens = crate::session_engine::compaction::estimate_tokens(session_message);
+    Some((reference, tokens))
+}
+
+/// Whether a served row and the loop message built from it are the same row:
+/// same role, and the same `toolCallId` when both are tool results. An
+/// unmodeled loop row (a custom agent message) cannot be checked and is given
+/// the benefit of the doubt — its ref is still the row's own persisted one.
+fn row_agrees_with(session: &AgentMessage, message: &uh_agent::types::AgentMessage) -> bool {
+    let uh_agent::types::AgentMessage::Standard(message) = message else {
+        return true;
+    };
+    let (wire_role, wire_tool_call_id) = match message {
+        uh_agent::types::Message::User(_) => (WireRole::User, None),
+        uh_agent::types::Message::Assistant(_) => (WireRole::Assistant, None),
+        uh_agent::types::Message::ToolResult(result) => {
+            (WireRole::ToolResult, Some(result.tool_call_id.as_str()))
+        }
+    };
+    let (row_role, row_tool_call_id) = match session {
+        AgentMessage::User(_)
+        | AgentMessage::Custom(_)
+        | AgentMessage::BashExecution(_)
+        | AgentMessage::CompactionSummary(_) => (WireRole::User, None),
+        AgentMessage::Assistant(_) => (WireRole::Assistant, None),
+        AgentMessage::ToolResult(result) => {
+            (WireRole::ToolResult, Some(result.tool_call_id.as_str()))
+        }
+    };
+    row_role == wire_role && row_tool_call_id == wire_tool_call_id
+}
+
+/// The three roles an addressable message plays on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireRole {
+    User,
+    Assistant,
+    ToolResult,
+}
+
+/// Prepend one `<acp ...>mNNNNN</acp>` history tag to a wire message's first
+/// text block (or as a new first block). Same vocabulary as the ACP runtime's
+/// tag, with the row's persisted ref in place of a per-request ordinal.
+fn annotate_with_ref(
+    message: uh_types::ai::Message,
+    reference: &str,
+    tokens: u64,
+) -> uh_types::ai::Message {
+    use uh_types::ai::{AssistantContentBlock, Message};
+    let tag = |kind: &str| format!("<acp tokens=\"{tokens}\" type=\"{kind}\">{reference}</acp>");
+    match message {
+        Message::User(user) => {
+            let mut content = match &user.content {
+                UserContent::Text(text) => vec![text_block(text.clone())],
+                UserContent::Blocks(blocks) => blocks.clone(),
+            };
+            prepend_tag(&mut content, &tag("user"));
+            Message::User(uh_types::ai::UserMessage {
+                content: UserContent::Blocks(content),
+                ..user
+            })
+        }
+        Message::Assistant(assistant) => {
+            let mut content = assistant.content.clone();
+            if let Some(first) = content.iter_mut().find_map(|block| match block {
+                AssistantContentBlock::Text(text) => Some(text),
+                _ => None,
+            }) {
+                first.text = format!("{}{}", tag("assistant"), first.text);
+            } else {
+                content.insert(
+                    0,
+                    AssistantContentBlock::Text(TextContent {
+                        text: tag("assistant"),
+                        text_signature: None,
+                        rest: serde_json::Map::default(),
+                    }),
+                );
+            }
+            Message::Assistant(uh_types::ai::AssistantMessage {
+                content,
+                ..assistant
+            })
+        }
+        Message::ToolResult(result) => {
+            let kind = if result.tool_name.is_empty() {
+                "tool".to_string()
+            } else {
+                format!("tool:{}", result.tool_name)
+            };
+            let mut content = result.content.clone();
+            prepend_tag(&mut content, &tag(&kind));
+            Message::ToolResult(uh_types::ai::ToolResultMessage { content, ..result })
+        }
+        // An un-modeled row keeps its bytes and gets no invented role tag.
+        Message::Raw(value) => Message::Raw(value),
+    }
+}
+
+/// Prepend `tag` to the first text block of `content`, or as a new first block
+/// when the content carries no text yet.
+fn prepend_tag(content: &mut Vec<UserContentBlock>, tag: &str) {
+    if let Some(first) = content.iter_mut().find_map(|block| match block {
+        UserContentBlock::Text(text) => Some(text),
+        _ => None,
+    }) {
+        first.text = format!("{tag}{}", first.text);
+    } else {
+        content.insert(0, text_block(tag.to_string()));
+    }
+}
+
 /// The `ConvertToLlmFn` handed to the uh-agent loop: infallible by contract
 /// (a failed wire round-trip drops the row, mirroring the TS default arm).
+/// Ref-less: the engine wires the row-aware pass itself.
 #[must_use]
 pub fn engine_convert_to_llm() -> uh_agent::agent_loop::ConvertToLlmFn {
     std::sync::Arc::new(|messages: Vec<uh_agent::types::AgentMessage>| {
@@ -1111,5 +1360,226 @@ state
             .join("\n");
         assert!(text.starts_with("[tool result elided: ipython"), "{text}");
         assert!(text.contains("20000 chars (~5000 tokens)"), "{text}");
+    }
+    // -- Refs at the LLM boundary (C3/S5/N4) -------------------------------
+    //
+    // Failure list written before the code:
+    // R1 the pointer promises "the session entry keeps it" for a result whose
+    //    middle `truncate_tool_output` already dropped at capture;
+    // R2 the pointer names no ref although the served row carries one;
+    // R3 an image-only result is "elided" although every block is kept;
+    // R4 a row and its wire message disagree and the message still gets the
+    //    row's ref (a wrong ref is worse than none: `decompress` would return
+    //    another entry);
+    // R5 the same session state annotates differently on a second pass.
+
+    fn served_row(
+        reference: Option<&str>,
+        entry_id: &str,
+        index: usize,
+    ) -> crate::session::ContextRow {
+        crate::session::ContextRow {
+            reference: reference.map(str::to_string),
+            entry_id: entry_id.to_string(),
+            message_index: index,
+        }
+    }
+
+    fn context(messages: Vec<AgentMessage>, rows: Vec<crate::session::ContextRow>) -> crate::session::SessionContext {
+        crate::session::SessionContext {
+            messages,
+            rows,
+            thinking_level: "off".to_string(),
+            service_tier: None,
+            model: None,
+        }
+    }
+
+    fn loop_tool_result(tool_call_id: &str, text: &str) -> uh_agent::types::AgentMessage {
+        serde_json::from_value(serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": tool_call_id,
+            "toolName": "ipython",
+            "content": [ { "type": "text", "text": text } ],
+            "isError": false,
+            "timestamp": 1
+        }))
+        .expect("loop tool result")
+    }
+
+    fn loop_user(text: &str) -> uh_agent::types::AgentMessage {
+        serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": text,
+            "timestamp": 1
+        }))
+        .expect("loop user message")
+    }
+
+    fn wire_text(message: &uh_types::ai::Message) -> String {
+        match message {
+            uh_types::ai::Message::User(user) => match &user.content {
+                UserContent::Text(text) => text.clone(),
+                UserContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        UserContentBlock::Text(text) => Some(text.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            },
+            uh_types::ai::Message::ToolResult(result) => result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    UserContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => serde_json::to_string(other).expect("message serializes"),
+        }
+    }
+
+    /// R1: a result cut at capture says so; nothing promises the whole body.
+    #[test]
+    fn a_result_cut_at_capture_does_not_promise_the_whole_entry() {
+        let cut = format!(
+            "{}{}",
+            "head".repeat(5_000),
+            "\n\n[... 9000 chars omitted (total 20000 bytes) ...]\n\n"
+        );
+        let rendered = rendered_text(&convert_to_llm(std::slice::from_ref(&tool_result(
+            "ipython", &cut, None,
+        )))[0]);
+        assert!(
+            rendered.contains("the middle was dropped at capture"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("the session entry keeps it]"),
+            "the pointer must not deny the truncation: {rendered}"
+        );
+        // A result that fit the cap keeps the plain promise.
+        let whole = rendered_text(&convert_to_llm(std::slice::from_ref(&tool_result(
+            "ipython",
+            &"k".repeat(20_000),
+            None,
+        )))[0]);
+        assert!(whole.contains("the session entry keeps it"), "{whole}");
+    }
+
+    /// R2/R5: with the served rows in hand the pointer names the row's ref and
+    /// the tags name the same refs on every pass — no per-request numbering.
+    #[test]
+    fn the_boundary_tags_and_pointers_name_the_served_refs() {
+        let body = "g".repeat(20_000);
+        let row_tool = AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "ipython".to_string(),
+            content: vec![text_block(body.clone())],
+            details: None,
+            is_error: false,
+            timestamp: 1,
+            rest: serde_json::Map::default(),
+        });
+        let row_user = AgentMessage::User(uh_types::ai::UserMessage {
+            content: UserContent::Text("first".to_string()),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        });
+        let context = context(
+            vec![row_user, row_tool],
+            vec![
+                served_row(Some("m00007"), "u1", 0),
+                served_row(Some("m00008"), "t1", 1),
+            ],
+        );
+        let messages = vec![loop_user("first"), loop_tool_result("call-1", &body)];
+        let first = loop_convert_to_llm_ai_with_context(messages.clone(), Some(&context), true);
+        assert_eq!(first.len(), 2);
+        let tagged_user = wire_text(&first[0]);
+        assert!(
+            tagged_user.starts_with("<acp tokens=") && tagged_user.contains(">m00007</acp>"),
+            "{tagged_user}"
+        );
+        let pointer = wire_text(&first[1]);
+        assert!(pointer.contains(", ref m00008,"), "{pointer}");
+        assert!(
+            pointer.starts_with("<acp tokens=") && pointer.contains(">m00008</acp>"),
+            "{pointer}"
+        );
+        assert!(!pointer.contains("gggg"), "the body leaked: {pointer}");
+        // R5: a second pass over the same state is byte-identical.
+        let second = loop_convert_to_llm_ai_with_context(messages, Some(&context), true);
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+    }
+
+    /// R3: an image-only result is never elided — its blocks are all kept, so
+    /// a pointer would announce an elision that did not happen.
+    #[test]
+    fn an_image_only_result_is_not_elided() {
+        let image_only = AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+            tool_call_id: "call-img".to_string(),
+            tool_name: "screenshot".to_string(),
+            content: vec![
+                UserContentBlock::Image(uh_types::ai::ImageContent {
+                    data: "png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+                UserContentBlock::Image(uh_types::ai::ImageContent {
+                    data: "png2".to_string(),
+                    mime_type: "image/png".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+            ],
+            details: None,
+            is_error: false,
+            timestamp: 1,
+            rest: serde_json::Map::default(),
+        });
+        let converted = convert_to_llm(std::slice::from_ref(&image_only));
+        let AgentMessage::ToolResult(result) = &converted[0] else {
+            panic!("expected a tool result");
+        };
+        assert_eq!(result.content.len(), 2);
+        assert!(result
+            .content
+            .iter()
+            .all(|block| matches!(block, UserContentBlock::Image(_))));
+    }
+
+    /// R4: a row that does not match its wire message is left untagged rather
+    /// than named by a ref that points at another entry.
+    #[test]
+    fn a_disagreeing_row_is_left_untagged() {
+        let body = "h".repeat(20_000);
+        let context = context(
+            vec![AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+                tool_call_id: "call-A".to_string(),
+                tool_name: "ipython".to_string(),
+                content: vec![text_block(body.clone())],
+                details: None,
+                is_error: false,
+                timestamp: 1,
+                rest: serde_json::Map::default(),
+            })],
+            vec![served_row(Some("m00042"), "t1", 0)],
+        );
+        // The loop message belongs to another tool call: the served row does
+        // not describe it.
+        let converted = loop_convert_to_llm_ai_with_context(
+            vec![loop_tool_result("call-B", &body)],
+            Some(&context),
+            true,
+        );
+        let text = wire_text(&converted[0]);
+        assert!(!text.contains("m00042"), "a wrong ref was named: {text}");
+        assert!(!text.contains("<acp"), "an unverified row was tagged: {text}");
     }
 }

@@ -245,10 +245,125 @@ pub fn migrate_to_current_version(entries: &mut [FileEntry]) -> bool {
 /// Reconstructed conversation state at a leaf.
 #[derive(Debug, Clone)]
 pub struct SessionContext {
+    /// The model-visible messages, in served order.
     pub messages: Vec<AgentMessage>,
+    /// The identity of every message above: `rows[i]` names the served row
+    /// `messages[i]` came from. The two vectors are produced by ONE walk and
+    /// always have the same length and the same order, so a ref can never
+    /// drift by one row against the message it names.
+    ///
+    /// This is the single addressable space of the session: the `<acp>` tags,
+    /// the tool-result pointers and the `compress` index space all consume it
+    /// (see [`ContextRow`]). Nothing renumbers per request: `reference` is the
+    /// row's persisted `seq`, so the same session state renders the same refs
+    /// before and after a restart.
+    pub rows: Vec<ContextRow>,
     pub thinking_level: String,
     pub service_tier: Option<uh_types::ai::ServiceTier>,
     pub model: Option<(String, String)>,
+}
+
+/// One served row of the model context: its stable ref, the entry id it came
+/// from, and where its message sits in [`SessionContext::messages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextRow {
+    /// The persisted `seq` as `mNNNNN`, or `None` for a row that is not a
+    /// session entry: the compaction boundary summary and the inline
+    /// `<context-fold>` line are renderings, and folding them again would
+    /// mean folding a summary into itself.
+    pub reference: Option<String>,
+    /// Entry id of the row (the block row's own id for a fold line).
+    pub entry_id: String,
+    /// Index of this row's message in [`SessionContext::messages`].
+    pub message_index: usize,
+}
+
+impl SessionContext {
+    /// The `(ref, message)` couples of the served context, in model order:
+    /// exactly what the boundary pass annotates.
+    pub fn refs_and_messages(
+        &self,
+    ) -> impl Iterator<Item = (Option<&str>, &AgentMessage)> + '_ {
+        self.rows.iter().map(|row| {
+            (
+                row.reference.as_deref(),
+                &self.messages[row.message_index],
+            )
+        })
+    }
+}
+
+/// The masking state of one served branch: which rows an active block hides,
+/// and the one inline line each active block serves at its own position.
+struct BlockMasks {
+    covered: std::collections::HashSet<String>,
+    folds: HashMap<String, String>,
+}
+
+impl BlockMasks {
+    /// No masking: no block journal, or a journal this build refuses to fold.
+    fn none() -> Self {
+        Self {
+            covered: std::collections::HashSet::new(),
+            folds: HashMap::new(),
+        }
+    }
+
+    /// Fold the journal of `entries` onto the branch at `path`.
+    ///
+    /// A block masks only when it is active (neither `expanded` nor
+    /// `retired`), its own row is on the branch (that is where its fold line
+    /// is served) and its whole coverage is on the branch (masking a hole
+    /// would hide rows the model still needs).
+    ///
+    /// A journal with a duplicated block id is not foldable at all: the fold
+    /// would have to pick one of the two rows for every transition. The
+    /// rebuild then serves the **unmasked** context (every original visible, a
+    /// louder but never lossy rendering) and logs the refusal, because a
+    /// served context is by contract infallible.
+    fn for_branch(entries: &[FileEntry], branch: &[&FileEntry]) -> Self {
+        let journal = match crate::context::BlockJournal::scan(entries) {
+            Ok(journal) => journal,
+            Err(error) => {
+                tracing::error!(
+                    event = "session_block_journal_invalid",
+                    block_id = %error.block_id,
+                    "{error}: serving the context unmasked"
+                );
+                return Self::none();
+            }
+        };
+        if journal.is_empty() {
+            return Self::none();
+        }
+        let ids: std::collections::HashSet<&str> = crate::context::branch_ids(branch);
+        let ordinals: HashMap<&str, u64> = branch
+            .iter()
+            .filter_map(|entry| Some((entry.id()?, entry.seq()?)))
+            .collect();
+        let mut masks = Self::none();
+        for block in journal.active_on(&ids) {
+            // The coverage refs, ascending, as the header must name them.
+            let mut coverage: Vec<u64> = block
+                .block
+                .coverage
+                .iter()
+                .filter_map(|id| ordinals.get(id.as_str()).copied())
+                .collect();
+            coverage.sort_unstable();
+            let coverage_refs: Vec<String> = coverage
+                .into_iter()
+                .map(uh_types::session::entry_ref)
+                .collect();
+            let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
+            masks.folds.insert(
+                block.entry_id.clone(),
+                format!("{header}\n\n{}", block.block.summary),
+            );
+            masks.covered.extend(block.block.coverage.iter().cloned());
+        }
+        masks
+    }
 }
 
 /// Walk the parent chain from the leaf, reconstructing the model context
@@ -311,14 +426,10 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         }
     }
 
+    let branch: Vec<&FileEntry> = path.iter().map(|&index| &entries[index]).collect();
+    let masks = BlockMasks::for_branch(entries, &branch);
     let mut messages: Vec<AgentMessage> = Vec::new();
-    let append_message = |entry: &FileEntry, target: &mut Vec<AgentMessage>| match entry {
-        FileEntry::Message { message, .. } => target.push(message.clone()),
-        FileEntry::CustomMessage { payload, .. } => {
-            target.push(AgentMessage::Custom(create_custom_message(payload, entry)));
-        }
-        _ => {}
-    };
+    let mut rows: Vec<ContextRow> = Vec::new();
 
     if let Some(compaction_index) = compaction {
         let payload = match &entries[compaction_index] {
@@ -326,7 +437,8 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             _ => unreachable!("compaction index checked above"),
         };
         let first_kept_id = payload.first_kept_entry_id.clone();
-        let mut retained: Vec<AgentMessage> = Vec::new();
+        let mut retained_messages: Vec<AgentMessage> = Vec::new();
+        let mut retained_rows: Vec<ContextRow> = Vec::new();
         let mut found_first_kept = false;
         for &index in &path[..path.partition_point(|&i| i < compaction_index)] {
             if Some(entries[index].id().unwrap_or_default().to_string())
@@ -335,34 +447,104 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
                 found_first_kept = true;
             }
             if found_first_kept {
-                append_message(&entries[index], &mut retained);
+                push_context_row(
+                    &entries[index],
+                    &masks,
+                    &mut retained_messages,
+                    &mut retained_rows,
+                );
             }
         }
+        // The boundary summary is a rendering of the compaction row: it
+        // carries no ref, so it can never be folded into itself.
         messages.push(AgentMessage::CompactionSummary(CompactionSummaryMessage {
             summary: payload.summary,
             tokens_before: payload.tokens_before,
-            retained_message_count: Some(retained.len() as u64),
+            retained_message_count: Some(retained_messages.len() as u64),
             custom_instructions: payload.custom_instructions,
             harness_digest: None,
             harness_state_fingerprint: None,
             timestamp: timestamp_to_millis(entries[compaction_index].timestamp()),
         }));
-        messages.extend(retained);
+        rows.push(ContextRow {
+            reference: None,
+            entry_id: entries[compaction_index]
+                .id()
+                .unwrap_or_default()
+                .to_string(),
+            message_index: messages.len() - 1,
+        });
+        let retained_offset = messages.len();
+        messages.extend(retained_messages);
+        rows.extend(retained_rows.into_iter().map(|mut row| {
+            row.message_index += retained_offset;
+            row
+        }));
         for &index in &path[path.partition_point(|&i| i <= compaction_index)..] {
-            append_message(&entries[index], &mut messages);
+            push_context_row(&entries[index], &masks, &mut messages, &mut rows);
         }
     } else {
         for &index in &path {
-            append_message(&entries[index], &mut messages);
+            push_context_row(&entries[index], &masks, &mut messages, &mut rows);
         }
     }
 
+    debug_assert_eq!(rows.len(), messages.len());
+    debug_assert!(rows
+        .iter()
+        .enumerate()
+        .all(|(index, row)| row.message_index == index));
     SessionContext {
         messages,
+        rows,
         thinking_level,
         service_tier,
         model,
     }
+}
+
+/// Serve one branch row into the context: masked rows are dropped, an active
+/// block's own row becomes the single inline fold line, and every other row
+/// appends its message plus the row's identity.
+fn push_context_row(
+    entry: &FileEntry,
+    masks: &BlockMasks,
+    messages: &mut Vec<AgentMessage>,
+    rows: &mut Vec<ContextRow>,
+) {
+    let entry_id = entry.id().unwrap_or_default();
+    if let Some(fold) = masks.folds.get(entry_id) {
+        messages.push(AgentMessage::Custom(CustomMessage {
+            custom_type: crate::context::CONTEXT_FOLD.to_string(),
+            content: uh_types::ai::UserContent::Text(fold.clone()),
+            display: false,
+            details: None,
+            timestamp: timestamp_to_millis(entry.timestamp()),
+            rest: JsonMap::new(),
+        }));
+        rows.push(ContextRow {
+            reference: None,
+            entry_id: entry_id.to_string(),
+            message_index: messages.len() - 1,
+        });
+        return;
+    }
+    if masks.covered.contains(entry_id) {
+        return;
+    }
+    let message = match entry {
+        FileEntry::Message { message, .. } => message.clone(),
+        FileEntry::CustomMessage { payload, .. } => {
+            AgentMessage::Custom(create_custom_message(payload, entry))
+        }
+        _ => return,
+    };
+    messages.push(message);
+    rows.push(ContextRow {
+        reference: entry.ref_id(),
+        entry_id: entry_id.to_string(),
+        message_index: messages.len() - 1,
+    });
 }
 
 pub(crate) fn create_custom_message(
@@ -382,6 +564,7 @@ pub(crate) fn create_custom_message(
 fn empty_context() -> SessionContext {
     SessionContext {
         messages: Vec::new(),
+        rows: Vec::new(),
         thinking_level: "off".to_string(),
         service_tier: None,
         model: None,
@@ -505,5 +688,375 @@ mod context_tests {
         } else {
             panic!("assistant entry missing");
         }
+    }
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    //! The C3/C6 battery: one rebuild, masking, stable refs.
+    //!
+    //! Failure list these cases come from (written before the implementation):
+    //!
+    //! (1) covered rows are still served (masking not applied) — context grows
+    //!     instead of shrinking;
+    //! (2) the fold line is served once per covered row, or at the wrong
+    //!     position, instead of once at the block's own row;
+    //! (3) an inactive block (expanded / retired) still masks;
+    //! (4) a block whose own row is off the branch (a rewind past it) masks
+    //!     anyway — the summary would vanish with no position to sit at;
+    //! (5) a partly-covered block masks the surviving rows and hides the hole;
+    //! (6) a sparse coverage claims a contiguous `mNNNNN–mNNNNN` span it
+    //!     cannot back;
+    //! (7) the summary / fold line gets a ref, so the model can fold its own
+    //!     summary;
+    //! (8) two restarts (two parses of the same file) renumber a ref;
+    //! (9) the same session state renders different bytes on a second build;
+    //! (10) a duplicated block id is silently resolved to one of the two rows.
+    use super::{build_session_context, parse_session_entries, SessionContext};
+    use serde_json::Value;
+    use uh_types::session::AgentMessage;
+
+    const HEADER: &str =
+        r#"{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}"#;
+
+    fn file(rows: &[Value]) -> Vec<uh_types::session::FileEntry> {
+        let mut body = String::from(HEADER);
+        for row in rows {
+            body.push('\n');
+            body.push_str(&row.to_string());
+        }
+        parse_session_entries(&body)
+    }
+
+    fn row(id: &str, parent: Option<&str>, seq: u64, rest: &Value) -> Value {
+        let mut value = serde_json::json!({
+            "id": id,
+            "parentId": parent,
+            "timestamp": "2024-01-01T00:00:00.000Z",
+            "seq": seq,
+        });
+        let object = value.as_object_mut().expect("object");
+        for (key, value) in rest.as_object().expect("object") {
+            object.insert(key.clone(), value.clone());
+        }
+        value
+    }
+
+    fn user(id: &str, parent: Option<&str>, seq: u64, text: &str) -> Value {
+        row(
+            id,
+            parent,
+            seq,
+            &serde_json::json!({
+                "type": "message",
+                "message": {"role": "user", "content": text, "timestamp": 0},
+            }),
+        )
+    }
+
+    fn assistant(id: &str, parent: Option<&str>, seq: u64, text: &str) -> Value {
+        row(
+            id,
+            parent,
+            seq,
+            &serde_json::json!({
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                    "api": "openai-completions",
+                    "provider": "openai",
+                    "model": "m",
+                    "usage": {
+                        "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0,
+                        "totalTokens": 2,
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+                    },
+                    "stopReason": "stop",
+                    "timestamp": 0
+                },
+            }),
+        )
+    }
+
+    fn block(
+        id: &str,
+        parent: Option<&str>,
+        seq: u64,
+        block_id: &str,
+        coverage: &[&str],
+        summary: &str,
+    ) -> Value {
+        row(
+            id,
+            parent,
+            seq,
+            &serde_json::json!({
+                "type": "custom",
+                "customType": "compression_block",
+                "data": {
+                    "blockId": block_id,
+                    "runId": "r1",
+                    "tier": 0,
+                    "topic": "setup",
+                    "summary": summary,
+                    "coverage": coverage,
+                    "compressedTokens": 6000,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                },
+            }),
+        )
+    }
+
+    fn state(id: &str, parent: Option<&str>, seq: u64, block_id: &str, expanded: bool) -> Value {
+        row(
+            id,
+            parent,
+            seq,
+            &serde_json::json!({
+                "type": "custom",
+                "customType": "compression_block_state",
+                "data": {"blockId": block_id, "expanded": expanded},
+            }),
+        )
+    }
+
+    /// The text of every served message, in order.
+    fn served(context: &SessionContext) -> Vec<String> {
+        context
+            .messages
+            .iter()
+            .map(|message| serde_json::to_string(message).expect("message serializes"))
+            .collect()
+    }
+
+    fn text_of(message: &AgentMessage) -> String {
+        match message {
+            AgentMessage::User(user) => user.content.text(),
+            AgentMessage::Custom(custom) => custom.content.text(),
+            AgentMessage::Assistant(assistant) => assistant
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    uh_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => serde_json::to_string(other).expect("message serializes"),
+        }
+    }
+
+    /// (1)(2)(7): one active block replaces its whole coverage with ONE inline
+    /// line at its own position, carries no ref, and leaves the originals in
+    /// the file.
+    #[test]
+    fn an_active_block_serves_exactly_one_fold_line() {
+        let rows = vec![
+            user("u1", None, 1, "please look at the logs"),
+            assistant("a1", Some("u1"), 2, "reading them now"),
+            user("u2", Some("a1"), 3, "and the second file"),
+            block(
+                "b1row",
+                Some("u2"),
+                4,
+                "b1",
+                &["u1", "a1"],
+                "The user asked for the logs; the assistant read them.",
+            ),
+            user("u3", Some("b1row"), 5, "after the fold"),
+        ];
+        let entries = file(&rows);
+        let context = build_session_context(&entries, None);
+
+        let folds: Vec<&AgentMessage> = context
+            .messages
+            .iter()
+            .filter(|message| matches!(message, AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD))
+            .collect();
+        assert_eq!(folds.len(), 1, "exactly one fold line");
+        let fold = text_of(folds[0]);
+        assert!(
+            fold.starts_with("<context-fold b1 m00001\u{2013}m00002>\n\n"),
+            "header names the covered span: {fold}"
+        );
+        assert!(
+            fold.contains("The user asked for the logs"),
+            "the summary is served: {fold}"
+        );
+        // The covered bodies are masked ...
+        let all = served(&context).join("\n");
+        assert!(!all.contains("please look at the logs"), "{all}");
+        assert!(!all.contains("reading them now"), "{all}");
+        // ... the rows after the block are not.
+        assert!(all.contains("and the second file"), "{all}");
+        assert!(all.contains("after the fold"), "{all}");
+        // The fold row and the covered rows are not addressable; the surviving
+        // rows keep their persisted refs.
+        let refs: Vec<Option<&str>> = context
+            .refs_and_messages()
+            .map(|(reference, _)| reference)
+            .collect();
+        // u2 sits between the covered span and the block row; the fold takes
+        // the block row's own position, right after it.
+        assert_eq!(refs, vec![Some("m00003"), None, Some("m00005")]);
+        // Nothing was removed from the input (masking is a rendering).
+        assert_eq!(entries.len(), 6);
+    }
+
+    /// (3): an expanded block stops masking, and re-compressing it re-masks.
+    #[test]
+    fn an_expanded_block_stops_masking() {
+        let rows = vec![
+            user("u1", None, 1, "covered body"),
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "summary one"),
+            state("s1", Some("b1row"), 3, "b1", true),
+        ];
+        let context = build_session_context(&file(&rows), None);
+        let all = served(&context).join("\n");
+        assert!(all.contains("covered body"), "{all}");
+        assert!(!all.contains("<context-fold"), "{all}");
+
+        let mut remasked = rows;
+        remasked.push(state("s2", Some("s1"), 4, "b1", false));
+        let context = build_session_context(&file(&remasked), None);
+        let all = served(&context).join("\n");
+        assert!(!all.contains("covered body"), "{all}");
+        assert!(all.contains("<context-fold b1 m00001>"), "{all}");
+    }
+
+    /// (4)(5): a rewind past the block row leaves the coverage visible — the
+    /// fold line has no position on that branch, so masking would drop the
+    /// summary silently. A coverage with a hole on the branch does the same.
+    #[test]
+    fn a_block_off_the_branch_or_with_a_hole_does_not_mask() {
+        let rows = vec![
+            user("u1", None, 1, "first body"),
+            user("u2", Some("u1"), 2, "second body"),
+            block("b1row", Some("u2"), 3, "b1", &["u1", "u2"], "summary"),
+        ];
+        // Rewound to u1: the block row (and u2) are off the branch.
+        let context = build_session_context(&file(&rows), Some("u1"));
+        let all = served(&context).join("\n");
+        assert!(all.contains("first body"), "{all}");
+        assert!(!all.contains("<context-fold"), "{all}");
+        // Coverage intact but the block row itself off-branch: a sibling
+        // appended after the rewind is the served leaf.
+        let mut extended = rows;
+        extended.push(user("u3", Some("u1"), 4, "third body"));
+        let context = build_session_context(&file(&extended), Some("u3"));
+        let all = served(&context).join("\n");
+        assert!(!all.contains("<context-fold"), "{all}");
+        assert!(all.contains("third body"), "{all}");
+        // A coverage with one row on another branch is a hole: masking it
+        // would hide the rows it still covers, so nothing masks and the fold
+        // line is not served either.
+        let holed = vec![
+            user("u1", None, 1, "first body"),
+            user("side", Some("u1"), 2, "side branch body"),
+            block("b1row", Some("u1"), 3, "b1", &["u1", "side"], "summary"),
+        ];
+        let context = build_session_context(&file(&holed), Some("b1row"));
+        let all = served(&context).join("\n");
+        assert!(!all.contains("<context-fold"), "{all}");
+        assert!(all.contains("first body"), "{all}");
+    }
+
+    /// (6): a coverage whose refs are not consecutive names every real span
+    /// and never a first–last bound it cannot back.
+    #[test]
+    fn a_sparse_coverage_lists_its_real_spans() {
+        let rows = vec![
+            user("u1", None, 1, "one"),
+            user("u2", Some("u1"), 2, "two"),
+            // seq 3 is the tool result the block does not cover.
+            user("u3", Some("u2"), 3, "three"),
+            user("u4", Some("u3"), 4, "four"),
+            block("b1row", Some("u4"), 5, "b7", &["u1", "u2", "u4"], "summary"),
+        ];
+        let context = build_session_context(&file(&rows), None);
+        let all = served(&context).join("\n");
+        assert!(
+            all.contains("<context-fold b7 m00001\u{2013}m00002,m00004>"),
+            "the hole is named, not papered over: {all}"
+        );
+        assert!(!all.contains("one"), "covered body masked: {all}");
+        assert!(all.contains("three"), "the hole stays visible: {all}");
+        assert!(!all.contains("four"), "covered body masked: {all}");
+    }
+
+    /// (8)(9): the same session file renders the same bytes, refs included,
+    /// on every rebuild — and a second parse of the same bytes (a restart) is
+    /// that same rebuild.
+    #[test]
+    fn a_rebuild_is_byte_identical_across_restarts() {
+        let rows = vec![
+            user("u1", None, 1, "first"),
+            assistant("a1", Some("u1"), 2, "answer"),
+            block("b1row", Some("a1"), 3, "b1", &["u1"], "summary of the first"),
+            user("u2", Some("b1row"), 4, "second"),
+        ];
+        let first = build_session_context(&file(&rows), None);
+        let second = build_session_context(&file(&rows), None);
+        assert_eq!(served(&first), served(&second));
+        let refs = |context: &SessionContext| {
+            context
+                .refs_and_messages()
+                .map(|(reference, _)| reference.map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(refs(&first), refs(&second));
+        assert_eq!(
+            refs(&first),
+            vec![Some("m00002".to_string()), None, Some("m00004".to_string())]
+        );
+    }
+
+    /// (10): two rows claiming one block id are refused, and the rebuild then
+    /// serves every original instead of guessing one of the two.
+    #[test]
+    fn a_duplicated_block_id_never_masks() {
+        let rows = vec![
+            user("u1", None, 1, "body one"),
+            user("u2", Some("u1"), 2, "body two"),
+            block("b1row", Some("u2"), 3, "b1", &["u1"], "first summary"),
+            block("b1row-2", Some("b1row"), 4, "b1", &["u2"], "second summary"),
+        ];
+        let context = build_session_context(&file(&rows), None);
+        let all = served(&context).join("\n");
+        assert!(all.contains("body one"), "{all}");
+        assert!(all.contains("body two"), "{all}");
+        assert!(!all.contains("<context-fold"), "{all}");
+    }
+
+    /// A fold line is a rendering: it never enters the served rows' ref space,
+    /// so the model's own summary cannot be folded into itself, and the rows
+    /// after it keep the refs the file gave them.
+    #[test]
+    fn a_fold_line_is_never_addressable() {
+        let rows = vec![
+            user("u1", None, 1, "covered"),
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "summary"),
+            user("u2", Some("b1row"), 3, "after"),
+        ];
+        let entries = file(&rows);
+        let context = build_session_context(&entries, None);
+        let fold_row = context
+            .rows
+            .iter()
+            .find(|row| row.entry_id == "b1row")
+            .expect("the block row serves a fold line");
+        assert!(fold_row.reference.is_none(), "a fold line carries no ref");
+        assert!(
+            matches!(
+                &context.messages[fold_row.message_index],
+                AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD
+            ),
+            "the block row serves the fold rendering"
+        );
+        assert_eq!(
+            context.rows.last().expect("last row").reference.as_deref(),
+            Some("m00003")
+        );
     }
 }

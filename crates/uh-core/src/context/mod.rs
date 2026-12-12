@@ -24,27 +24,66 @@ use uh_types::session::FileEntry;
 
 /// The entry ids of one served branch, root-first.
 #[must_use]
-pub fn branch_ids(branch: &[FileEntry]) -> HashSet<&str> {
-    branch
-        .iter()
-        .filter_map(FileEntry::id)
-        .collect::<HashSet<_>>()
+pub fn branch_ids<'a>(branch: &[&'a FileEntry]) -> HashSet<&'a str> {
+    branch.iter().filter_map(|entry| entry.id()).collect()
 }
 
+/// `customType` of the inline fold row a rebuild serves in place of a
+/// block's coverage. It is a rendering, never a session row: nothing on disk
+/// carries this type, and the covered originals stay in the JSONL.
+pub const CONTEXT_FOLD: &str = "context_fold";
+
 /// The inline line a rebuild serves in place of a block's coverage:
-/// `<context-fold b3 m00012–m00019>` when the coverage is one contiguous
-/// stretch of refs, `<context-fold b3 4 entries>` otherwise.
+/// `<context-fold b3 m00012–m00019>`.
+///
+/// A coverage is a list of **entry ids**, and the refs those ids carry are
+/// not necessarily consecutive: a rewind leaves the block covering a sparse
+/// stretch (`m00012..m00015` then `m00021..m00023`), and a tool result
+/// between two covered turns owns a ref of its own. The header therefore
+/// names every real span, comma separated, and never a first–last bound it
+/// cannot back: a header that claims `m00012–m00023` while `m00016..` are
+/// not folded is a lie the model cannot detect.
+///
+/// `coverage_refs` may arrive in any order (it is the journal's coverage
+/// order); the spans are sorted and merged here so the same coverage always
+/// renders the same header — byte-for-byte, which is the prefix-stability
+/// invariant.
 #[must_use]
-pub fn fold_header(block: &CompressionBlock, coverage_refs: &[String]) -> String {
-    if let (Some(first), Some(last)) = (coverage_refs.first(), coverage_refs.last()) {
-        if coverage_refs.len() > 1 {
-            return format!(
-                "<context-fold {} {first}–{last}> ({} entries)",
-                block.block_id,
-                coverage_refs.len()
-            );
-        }
-        return format!("<context-fold {} {first}>", block.block_id);
+pub fn fold_header(block_id: &str, coverage_refs: &[String]) -> String {
+    let mut ordinals: Vec<u64> = coverage_refs
+        .iter()
+        .filter_map(|reference| reference.strip_prefix('m')?.parse().ok())
+        .collect();
+    if ordinals.is_empty() {
+        return format!("<context-fold {block_id}>");
     }
-    format!("<context-fold {}>", block.block_id)
+    ordinals.sort_unstable();
+    ordinals.dedup();
+    let mut spans: Vec<String> = Vec::new();
+    let mut start = ordinals[0];
+    let mut end = ordinals[0];
+    for &ordinal in &ordinals[1..] {
+        if ordinal == end + 1 {
+            end = ordinal;
+            continue;
+        }
+        spans.push(span(start, end));
+        start = ordinal;
+        end = ordinal;
+    }
+    spans.push(span(start, end));
+    format!("<context-fold {block_id} {}>", spans.join(","))
+}
+
+/// One `mNNNNN` (single) or `mNNNNN–mNNNNN` (span) token of a fold header.
+fn span(start: u64, end: u64) -> String {
+    if start == end {
+        uh_types::session::entry_ref(start)
+    } else {
+        format!(
+            "{}\u{2013}{}",
+            uh_types::session::entry_ref(start),
+            uh_types::session::entry_ref(end)
+        )
+    }
 }
