@@ -77,7 +77,7 @@ impl PickerModel {
 /// The opaque model value the picker hands to clients: the serialized
 /// `[provider, model-id]` pair (TS `modelValue`).
 pub fn model_value(provider: &str, model_id: &str) -> String {
-    serde_json::json!([provider, model_id]).to_string()
+    uh_types::acp::config_options::ModelPair::new(provider, model_id).to_wire()
 }
 
 /// The identity of one per-turn refresh's *inputs* (the TS `refreshConfig`

@@ -46,16 +46,17 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
         }
         let said = |key: &str| meta?.get(key)?.as_str().map(clean);
         // Without details, the value is the `["provider", "id"]` pair.
-        let pair: Vec<String> = serde_json::from_str(value).unwrap_or_default();
+        let pair = uh_types::acp::config_options::ModelPair::from_wire(value);
         let name = choice.get("name").and_then(Value::as_str).map(clean);
         let cost = |key: &str| meta?.pointer(&format!("/cost/{key}"))?.as_f64();
         Some(Model {
             value: value.to_string(),
-            id: (said("id").or_else(|| pair.get(1).map(|id| clean(id))))
+            id: (said("id").or_else(|| pair.as_ref().map(|pair| clean(&pair.model))))
                 .unwrap_or_else(|| clean(value)),
             name: (said("name").or(name)).unwrap_or_else(|| clean(value)),
-            provider: (said("provider").or_else(|| pair.first().map(|id| clean(id))))
-                .unwrap_or_default(),
+            provider: (said("provider")
+                .or_else(|| pair.as_ref().map(|pair| clean(&pair.provider))))
+            .unwrap_or_default(),
             window: (meta.and_then(|meta| meta.get("contextWindow")))
                 .map_or(0, |window| window.as_u64().unwrap_or(0)),
             cost: cost("input").zip(cost("output")),
@@ -73,10 +74,12 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
 
 /// A model as the agent's settings name one: `provider/model-id`, the
 /// reference `_unharnessed/settings/set` takes (`Kind::Model` in the
-/// daemon). Not the option value, which is a JSON pair.
+/// daemon). Not the option value, which is a JSON pair; both spellings are
+/// [`uh_types::acp::config_options::ModelPair`]'s to define.
 #[must_use]
 pub(crate) fn reference(model: &Model) -> String {
-    format!("{}/{}", model.provider, model.id)
+    uh_types::acp::config_options::ModelPair::new(model.provider.clone(), model.id.clone())
+        .reference()
 }
 
 /// The row of provider `id` that is in use.

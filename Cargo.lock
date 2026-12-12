@@ -2691,6 +2691,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "uh-core",
+ "uh-types",
  "unicode-segmentation",
  "unicode-width",
  "url",

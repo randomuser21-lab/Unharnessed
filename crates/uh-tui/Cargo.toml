@@ -22,6 +22,8 @@ ignore = "0.4"
 url = "2"
 # The thread plan model (`todos`), read back for the `/todo` panel.
 uh-core = { path = "../uh-core" }
+# The ACP wire contract (`uh_types::acp`), typed on both ends of it.
+uh-types = { path = "../uh-types" }
 
 [lints]
 workspace = true
