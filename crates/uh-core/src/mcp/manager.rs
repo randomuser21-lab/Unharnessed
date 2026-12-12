@@ -28,19 +28,22 @@ pub(crate) struct ResolvedIntegration {
 pub struct McpManagerOptions {
     /// Reads the current `mcpServers` setting. Called once at construction
     /// (and again only by the test-only [`McpManager::refresh`]).
-    pub get_user_servers: Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
+    pub get_user_servers: Box<dyn Fn() -> HashMap<String, McpServerConfig> + Send + Sync>,
     /// The agent dir: connection records (`mcp-connections.json`) live
-    /// here. `None` in embedded hosts (in-memory records).
-    pub agent_dir: Option<std::path::PathBuf>,
+    /// here.
+    pub agent_dir: std::path::PathBuf,
 }
 
 /// Host-side MCP manager: auth gating, config resolution, `mcp.*` host
 /// requests, and ACP session servers.
 pub struct McpManager {
     pub(crate) get_user_servers:
-        Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
+        Box<dyn Fn() -> HashMap<String, McpServerConfig> + Send + Sync>,
     pub(crate) integrations: HashMap<String, ResolvedIntegration>,
     pub(crate) connection_store: std::sync::Arc<std::sync::Mutex<McpConnectionStore>>,
+    /// The ACP session servers. Lock order: this mutex first, then
+    /// [`Self::acp_owner_id`] - the admission fence reads and writes the
+    /// owner while holding it.
     acp_servers: std::sync::Arc<std::sync::Mutex<HashMap<String, AcpMcpServerConfig>>>,
     acp_owner_id: std::sync::Mutex<Option<String>>,
 }
@@ -48,11 +51,9 @@ pub struct McpManager {
 impl McpManager {
     #[must_use]
     pub fn new(options: McpManagerOptions) -> Self {
-        let agent_dir = options.agent_dir;
-        let connection_store = std::sync::Arc::new(std::sync::Mutex::new(match &agent_dir {
-            Some(dir) => McpConnectionStore::open(dir.join("mcp-connections.json")),
-            None => McpConnectionStore::in_memory(),
-        }));
+        let connection_store = std::sync::Arc::new(std::sync::Mutex::new(
+            McpConnectionStore::open(options.agent_dir.join("mcp-connections.json")),
+        ));
         let mut manager = Self {
             get_user_servers: options.get_user_servers,
             integrations: HashMap::new(),
@@ -74,28 +75,26 @@ impl McpManager {
             get_user_servers: Box::new(move || {
                 let settings =
                     crate::settings::SettingsManager::create(&servers_cwd, &servers_agent_dir);
-                Some(
-                    McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
-                        .into_iter()
-                        .filter(|(name, config)| {
-                            // The same shape rule the CLI applies. The reason
-                            // stays fixed: a validate message names a field,
-                            // and this line reaches logs and terminals.
-                            let valid = config.validate(name).is_ok();
-                            if !valid {
-                                tracing::warn!(
-                                    event = "mcp_error",
-                                    server = %name,
-                                    reason = "invalid config",
-                                    "ignoring invalid MCP server config"
-                                );
-                            }
-                            valid
-                        })
-                        .collect(),
-                )
+                McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
+                    .into_iter()
+                    .filter(|(name, config)| {
+                        // The same shape rule the CLI applies. The reason
+                        // stays fixed: a validate message names a field,
+                        // and this line reaches logs and terminals.
+                        let valid = config.validate(name).is_ok();
+                        if !valid {
+                            tracing::warn!(
+                                event = "mcp_error",
+                                server = %name,
+                                reason = "invalid config",
+                                "ignoring invalid MCP server config"
+                            );
+                        }
+                        valid
+                    })
+                    .collect()
             }),
-            agent_dir: Some(agent_dir.to_path_buf()),
+            agent_dir: agent_dir.to_path_buf(),
         })
     }
 
@@ -154,8 +153,8 @@ impl McpManager {
         agent_dir: &std::path::Path,
     ) -> (Vec<String>, McpManager) {
         let manager = McpManager::new(McpManagerOptions {
-            get_user_servers: Box::new(move || Some(user_servers.clone())),
-            agent_dir: Some(agent_dir.to_path_buf()),
+            get_user_servers: Box::new(move || user_servers.clone()),
+            agent_dir: agent_dir.to_path_buf(),
         });
         (manager.get_enabled_persistent_generic_servers(), manager)
     }
@@ -183,7 +182,7 @@ impl McpManager {
     /// Resolve integrations from the user-declared servers only (the
     /// external service catalog was removed).
     pub(crate) fn resolve_integrations(&mut self) {
-        let user_servers = (self.get_user_servers)().unwrap_or_default();
+        let user_servers = (self.get_user_servers)();
         let mut integrations: HashMap<String, ResolvedIntegration> = HashMap::new();
         for (server, config) in user_servers {
             integrations.insert(server.clone(), ResolvedIntegration { server, config });
@@ -253,12 +252,4 @@ impl McpManager {
             .remove(server)
             .map_err(|error| format!("connection record write failed: {error}"))
     }
-}
-
-/// Test-only alias for the manager test module, which still names the
-/// pre-consolidation helper; the grammar itself is
-/// [`McpServerConfig::is_valid_server_name`].
-#[cfg(test)]
-fn is_generic_server_name(name: &str) -> bool {
-    McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX)
 }

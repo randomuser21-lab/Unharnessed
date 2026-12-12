@@ -24,6 +24,10 @@ impl McpManager {
     /// `false` when nothing changed (or when clearing servers the owner does
     /// not own), and `true` after a replacement.
     ///
+    /// The owner fence is read and written under the ACP server lock, so the
+    /// check and the replacement are one critical section: two owners cannot
+    /// both pass the fence.
+    ///
     /// # Errors
     ///
     /// Returns an error when `owner_id` is empty, another client owns the
@@ -31,7 +35,7 @@ impl McpManager {
     ///
     /// # Panics
     ///
-    /// Panics if the ACP owner or ACP server mutexes are poisoned.
+    /// Panics if the ACP server or ACP owner mutexes are poisoned.
     pub fn replace_acp_servers(
         &self,
         servers: &[AcpMcpServerConfig],
@@ -40,17 +44,6 @@ impl McpManager {
         if owner_id.is_empty() {
             anyhow::bail!("ACP MCP owner id is required");
         }
-        let owner_fence = self.acp_owner_id.lock().unwrap().clone();
-        if servers.is_empty() && owner_fence.as_deref() != Some(owner_id) {
-            return Ok(false);
-        }
-        if !servers.is_empty()
-            && owner_fence
-                .as_deref()
-                .is_some_and(|owner| owner != owner_id)
-        {
-            anyhow::bail!("ACP MCP configuration is owned by another client");
-        }
         let mut next: HashMap<String, AcpMcpServerConfig> = HashMap::new();
         for server in servers {
             if next.contains_key(server.name()) {
@@ -58,7 +51,16 @@ impl McpManager {
             }
             next.insert(server.name().to_string(), server.clone());
         }
+        // Lock order: the servers mutex, then the owner mutex. Every other
+        // reader takes at most one of the two.
         let mut acp_servers = self.acp_servers.lock().unwrap();
+        let mut owner = self.acp_owner_id.lock().unwrap();
+        if servers.is_empty() && owner.as_deref() != Some(owner_id) {
+            return Ok(false);
+        }
+        if !servers.is_empty() && owner.as_deref().is_some_and(|current| current != owner_id) {
+            anyhow::bail!("ACP MCP configuration is owned by another client");
+        }
         let unchanged = next.len() == acp_servers.len()
             && next.iter().all(|(name, config)| {
                 acp_servers
@@ -69,10 +71,12 @@ impl McpManager {
             return Ok(false);
         }
         *acp_servers = next;
-        *self.acp_owner_id.lock().unwrap() = (!servers.is_empty()).then(|| owner_id.to_string());
+        *owner = (!servers.is_empty()).then(|| owner_id.to_string());
         Ok(true)
     }
 
+    /// The ACP session servers currently admitted, one config per server
+    /// name.
     ///
     /// # Panics
     ///

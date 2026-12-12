@@ -329,7 +329,7 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             config
                 .validate(name)
                 .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
-            Ok(format!("{name}: {}", config.server_type()))
+            Ok(format_mcp_server(name, config))
         }
         "remove" => {
             require_count(args, 2, "mcp remove <name>")?;
@@ -389,6 +389,103 @@ fn format_mcp_server_list(servers: &BTreeMap<String, McpServerConfig>) -> String
             .iter()
             .map(|(name, config)| format!("{name}: {}", config.server_type())),
     );
+    lines.join("\n")
+}
+
+/// One server's settings for `mcp get`: the transport and endpoint, then the
+/// optional settings that are set. Credential-bearing fields show only where
+/// they come from - the bearer env var's name, the env refs' names, the
+/// header names - never a value.
+fn format_mcp_server(name: &str, config: &McpServerConfig) -> String {
+    let mut lines = vec![format!("{name}: {}", config.server_type())];
+    let (enabled, enabled_tools, disabled_tools, startup_timeout_ms, call_timeout_ms) = match config
+    {
+        McpServerConfig::Http {
+            url,
+            headers,
+            bearer_token_env_var,
+            oauth,
+            enabled,
+            enabled_tools,
+            disabled_tools,
+            startup_timeout_ms,
+            call_timeout_ms,
+        } => {
+            lines.push(format!("  url: {url}"));
+            if let Some(headers) = headers {
+                let mut names: Vec<&str> = headers.keys().map(String::as_str).collect();
+                names.sort_unstable();
+                if !names.is_empty() {
+                    lines.push(format!("  headers: {}", names.join(", ")));
+                }
+            }
+            if let Some(env_var) = bearer_token_env_var {
+                lines.push(format!("  bearer token env var: {env_var}"));
+            }
+            if *oauth == Some(true) {
+                lines.push("  oauth: required".to_string());
+            }
+            (
+                enabled,
+                enabled_tools,
+                disabled_tools,
+                startup_timeout_ms,
+                call_timeout_ms,
+            )
+        }
+        McpServerConfig::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+            enabled,
+            enabled_tools,
+            disabled_tools,
+            startup_timeout_ms,
+            call_timeout_ms,
+        } => {
+            let invocation = std::iter::once(command.as_str())
+                .chain(args.iter().flatten().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!("  command: {invocation}"));
+            if let Some(cwd) = cwd {
+                lines.push(format!("  cwd: {cwd}"));
+            }
+            if let Some(env) = env {
+                let mut refs: Vec<String> = env
+                    .iter()
+                    .map(|(child, source)| format!("{child} (from {})", source.env))
+                    .collect();
+                refs.sort();
+                if !refs.is_empty() {
+                    lines.push(format!("  env: {}", refs.join(", ")));
+                }
+            }
+            (
+                enabled,
+                enabled_tools,
+                disabled_tools,
+                startup_timeout_ms,
+                call_timeout_ms,
+            )
+        }
+    };
+    if *enabled == Some(false) {
+        lines.push("  enabled: false".to_string());
+    }
+    if let Some(tools) = enabled_tools.as_ref().filter(|tools| !tools.is_empty()) {
+        lines.push(format!("  enabled tools: {}", tools.join(", ")));
+    }
+    if let Some(tools) = disabled_tools.as_ref().filter(|tools| !tools.is_empty()) {
+        lines.push(format!("  disabled tools: {}", tools.join(", ")));
+    }
+    if let Some(timeout) = startup_timeout_ms {
+        lines.push(format!("  startup timeout: {timeout} ms"));
+    }
+    if let Some(timeout) = call_timeout_ms {
+        lines.push(format!("  call timeout: {timeout} ms"));
+    }
     lines.join("\n")
 }
 
@@ -701,6 +798,68 @@ mod tests {
             settings["mcpServers"]["s"],
             serde_json::json!({"type": "stdio", "command": "new"})
         );
+    }
+
+    /// `mcp get` must summarize a server honestly without printing a
+    /// credential value: bearer/env/header entries show their NAMES only,
+    /// and the optional settings appear exactly when they are set.
+    #[test]
+    fn server_detail_names_credentials_without_their_values() {
+        let http = McpServerConfig::Http {
+            url: "https://example.test/mcp".to_string(),
+            headers: Some(std::collections::HashMap::from([
+                ("X-Api-Key".to_string(), "header-secret".to_string()),
+                ("X-Team".to_string(), "team-secret".to_string()),
+            ])),
+            bearer_token_env_var: Some("MCP_TOKEN".to_string()),
+            oauth: None,
+            enabled: Some(false),
+            enabled_tools: Some(vec!["search".to_string()]),
+            disabled_tools: Some(vec!["delete".to_string()]),
+            startup_timeout_ms: Some(5000),
+            call_timeout_ms: Some(1500),
+        };
+        let text = format_mcp_server("remote", &http);
+        assert!(text.starts_with("remote: http\n"), "{text}");
+        for expected in [
+            "url: https://example.test/mcp",
+            "headers: X-Api-Key, X-Team",
+            "bearer token env var: MCP_TOKEN",
+            "enabled: false",
+            "enabled tools: search",
+            "disabled tools: delete",
+            "startup timeout: 5000 ms",
+            "call timeout: 1500 ms",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        assert!(!text.contains("header-secret"), "{text}");
+        assert!(!text.contains("team-secret"), "{text}");
+
+        let stdio = McpServerConfig::Stdio {
+            command: "npx".to_string(),
+            args: Some(vec!["-y".to_string(), "server".to_string()]),
+            cwd: Some("/tmp".to_string()),
+            env: Some(std::collections::HashMap::from([(
+                "TOKEN".to_string(),
+                EnvRef {
+                    env: "API_TOKEN".to_string(),
+                },
+            )])),
+            enabled: None,
+            enabled_tools: Some(vec![]),
+            disabled_tools: None,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+        };
+        let text = format_mcp_server("local", &stdio);
+        assert!(text.starts_with("local: stdio\n"), "{text}");
+        for expected in ["command: npx -y server", "cwd: /tmp", "env: TOKEN (from API_TOKEN)"] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        // Unset settings (and an empty tool filter) stay out.
+        assert!(!text.contains("enabled"), "{text}");
+        assert!(!text.contains("timeout"), "{text}");
     }
 
     #[test]

@@ -252,13 +252,11 @@ pub fn build_plugin_views(
 pub struct McpConnectionView {
     /// The dispatch id: `mcp.config` + `list_tools`/`call_tool` address this.
     pub connection_id: String,
-    pub service_id: Option<String>,
     pub label: String,
     pub status: McpConnectionStatus,
     pub uses_oauth: bool,
     /// The transport (`http` / `stdio`).
     pub transport: String,
-    pub login_pending: Option<bool>,
     pub source: ViewSource,
     pub setup_hint: Option<String>,
 }
@@ -308,14 +306,10 @@ pub fn build_connection_views(
         }
         views.push(McpConnectionView {
             connection_id: name.clone(),
-            service_id: None,
             label: name.clone(),
             status: plugin.connection_status,
             uses_oauth: plugin.uses_oauth,
             transport: config.server_type().to_string(),
-            // Kept in the kernel host-request contract, but no login flow
-            // exists to own a pending attempt.
-            login_pending: None,
             source: ViewSource::User,
             setup_hint: plugin.setup_hint,
         });
@@ -329,12 +323,10 @@ pub fn build_connection_views(
         }
         views.push(McpConnectionView {
             connection_id: server.name.clone(),
-            service_id: None,
             label: server.name.clone(),
             status: McpConnectionStatus::Connected,
             uses_oauth: false,
             transport: server.transport.clone(),
-            login_pending: None,
             source: ViewSource::Acp,
             setup_hint: None,
         });
