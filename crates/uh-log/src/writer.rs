@@ -50,8 +50,9 @@ struct Sink {
 /// the live file, one `write_all` per line.
 pub(crate) struct Writer {
     pub(crate) path: PathBuf,
-    /// The open live file. The file's own length is the byte counter: every
-    /// `append` reads it, so no cached total can drift from the disk.
+    /// The live file and its backoff latches, only touched with this mutex
+    /// held. The file's own length is the byte counter: every `append` reads
+    /// it, so no cached total can drift from the disk (or from a peer process).
     state: Mutex<Sink>,
     max_bytes: u64,
     keep: u32,
