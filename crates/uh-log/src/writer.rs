@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES, MAX_KEEP};
 
@@ -72,10 +72,10 @@ impl Writer {
     /// Append one line. Every failure is swallowed: a broken log must never
     /// break the operation being logged.
     pub(crate) fn append(&self, line: &str) {
-        let Ok(mut sink) = self.state.lock() else {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
+        // A panic under the lock (the filesystem calls are the only code that
+        // can panic there) used to poison the mutex and switch the whole sink
+        // off for the rest of the process: recover the guard and keep logging.
+        let mut sink = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.append_locked(&mut sink, line) {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
