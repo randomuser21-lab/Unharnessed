@@ -69,10 +69,6 @@ pub const ENV_LOG_MAX_BYTES: &str = "UNHARNESSED_LOG_MAX_BYTES";
 /// `UNHARNESSED_LOG_KEEP`: how many numbered archives survive a rotation.
 pub const ENV_LOG_KEEP: &str = "UNHARNESSED_LOG_KEEP";
 
-/// `UNHARNESSED_LOG_MAX_ARCHIVES`: how many archives a rotation reads back
-/// before resuming the live file (the retention is `ENV_LOG_KEEP`).
-const ENV_LOG_MAX_ARCHIVES: &str = "UNHARNESSED_LOG_MAX_ARCHIVES";
-
 /// The rotation cap (the TS `AGENT_LOG_MAX_BYTES`).
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
 

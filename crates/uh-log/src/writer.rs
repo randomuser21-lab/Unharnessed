@@ -1,24 +1,24 @@
-//! The append-only sink file: opened on the first record, rotated by the byte
-//! counter, one `write_all` per line.
+//! The append-only sink file: opened on the first record, rotated by the size
+//! of the live file, one `write_all` per line.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_ARCHIVES, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES};
+use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES};
 
 // ---------------------------------------------------------------------------
 // Sink
 // ---------------------------------------------------------------------------
 
-/// The append-only file: opened on the first record, rotated by the byte
-/// counter, one `write_all` per line.
+/// The append-only file: opened on the first record, rotated by the size of
+/// the live file, one `write_all` per line.
 pub(crate) struct Writer {
     pub(crate) path: PathBuf,
-    file: Mutex<Option<Arc<File>>>,
-    bytes: AtomicU64,
+    /// The open live file. The file's own length is the byte counter: every
+    /// `append` reads it, so no cached total can drift from the disk.
+    file: Mutex<Option<File>>,
     max_bytes: u64,
     keep: u32,
 }
@@ -35,7 +35,6 @@ impl Writer {
         Self {
             path,
             file: Mutex::new(None),
-            bytes: AtomicU64::new(0),
             max_bytes,
             keep,
         }
@@ -47,22 +46,36 @@ impl Writer {
         let Ok(mut guard) = self.file.lock() else {
             return;
         };
-        let len = line.len() as u64;
-        if self.bytes.fetch_add(len, Ordering::Relaxed) + len > self.max_bytes {
-            self.rotate(&mut guard);
-        }
         if guard.is_none() && !self.open(&mut guard) {
             return;
+        }
+        if self.over_cap(&guard, line.len() as u64) {
+            self.rotate(&mut guard);
+            if !self.open(&mut guard) {
+                return;
+            }
         }
         let Some(file) = guard.as_ref() else {
             return;
         };
-        let mut handle = &**file;
+        let mut handle = file;
         let _ = handle.write_all(line.as_bytes());
     }
 
+    /// Whether `len` more bytes would pass the cap. The live file's own length
+    /// is the counter, so the first line of a freshly opened file is counted
+    /// and the archives are not; an empty live file never rotates, so a record
+    /// longer than the cap costs one oversized line instead of a rotation per
+    /// line.
+    fn over_cap(&self, guard: &Option<File>, len: u64) -> bool {
+        guard.as_ref().is_some_and(|file| {
+            let size = file.metadata().map_or(0, |meta| meta.len());
+            size > 0 && size.saturating_add(len) > self.max_bytes
+        })
+    }
+
     /// Open the log, creating its directory. `false` when it stays closed.
-    fn open(&self, guard: &mut Option<Arc<File>>) -> bool {
+    fn open(&self, guard: &mut Option<File>) -> bool {
         if let Some(parent) = self.path.parent() {
             if std::fs::create_dir_all(parent).is_err() {
                 return false;
@@ -74,26 +87,7 @@ impl Writer {
             .open(&self.path)
         {
             Ok(file) => {
-                let size = file.metadata().map_or(0, |meta| meta.len());
-                *guard = Some(Arc::new(file));
-                // A restart must not re-rotate the archives it inherits: the
-                // counter resumes at the size the archives already occupy,
-                // capped so a huge history cannot delay the first rotation
-                // forever.
-                let archives = env_u64(ENV_LOG_MAX_ARCHIVES, u64::from(self.keep));
-                let mut inherited: u64 = 0;
-                for index in 1..=archives {
-                    let Some(slot) = u32::try_from(index).ok() else {
-                        break;
-                    };
-                    inherited = inherited.saturating_add(
-                        std::fs::metadata(self.archive(slot)).map_or(0, |meta| meta.len()),
-                    );
-                }
-                self.bytes.store(
-                    size.saturating_add(inherited).min(self.max_bytes),
-                    Ordering::Relaxed,
-                );
+                *guard = Some(file);
                 true
             }
             Err(_) => false,
@@ -103,7 +97,7 @@ impl Writer {
     /// Move the full log to the next numbered archive (`.1` newest, `.keep`
     /// oldest) and drop the one past the retention. A failed rotation keeps
     /// appending: the log is never lost, only capped.
-    fn rotate(&self, guard: &mut Option<Arc<File>>) {
+    fn rotate(&self, guard: &mut Option<File>) {
         *guard = None;
         for index in (1..=self.keep).rev() {
             let from = self.archive(index - 1);
@@ -116,7 +110,6 @@ impl Writer {
                 break;
             }
         }
-        self.bytes.store(0, Ordering::Relaxed);
     }
 
     /// The archive path for a generation: `harness.jsonl.1` .. `.keep`, and
