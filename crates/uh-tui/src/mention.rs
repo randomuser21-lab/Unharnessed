@@ -137,19 +137,14 @@ pub(crate) struct Paths {
     /// asking for one a path does not hold never matches it.
     masks: Vec<u32>,
     known: HashSet<String>,
+    /// A stamp of the names: two listings that print the same offer the same
+    /// files, which is all that is asked of a folder listed again.
+    print: u64,
     /// The query `find` ranked last, and what matched it: a query typed a
     /// letter at a time re-ranks only those files.
     ranked: Mutex<Ranked>,
 }
 
-impl PartialEq for Paths {
-    /// A folder's paths are its files: the rest is read off them.
-    fn eq(&self, other: &Paths) -> bool {
-        self.files == other.files
-    }
-}
-
-impl Eq for Paths {}
 
 /// A file of the folder that matches the query `find` ranked, and how well.
 #[derive(Clone, Copy, Debug)]
@@ -294,14 +289,24 @@ impl Paths {
         let masks: Vec<u32> = lower.iter().map(|file| mask_of(file)).collect();
         let mut by_depth: Vec<usize> = (0..files.len()).collect();
         by_depth.sort_by_key(|&at| files[at].split('/').count());
+        let print = print_of(&files);
         Paths {
             files,
             lower,
             by_depth,
             masks,
             known,
+            print,
             ranked: Mutex::new(Ranked::default()),
         }
+    }
+
+    /// Whether this listing offers what `other` does — the folder listed again,
+    /// which is the same folder while its names are (a stamp, not a walk of
+    /// every path: this is asked on the loop, once per menu opening).
+    #[must_use]
+    pub(crate) fn same_as(&self, other: &Paths) -> bool {
+        self.print == other.print
     }
 
     #[must_use]
@@ -357,6 +362,21 @@ fn mask_of(text: &str) -> u32 {
         };
     }
     mask
+}
+
+/// A stamp of `files`: the count and the names, eight bytes at a time (a large
+/// folder's list is hashed on the thread that listed it, not on the loop).
+fn print_of(files: &[String]) -> u64 {
+    let mut print = (files.len() as u64) ^ 0xcbf2_9ce4_8422_2325;
+    for file in files {
+        print = (print ^ (file.len() as u64)).wrapping_mul(0x100_0000_01b3);
+        for chunk in file.as_bytes().chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            print = (print ^ u64::from_le_bytes(word)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    print
 }
 
 /// `path`'s grade when it holds the query as text, knowing it was `from`

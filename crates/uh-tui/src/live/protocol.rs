@@ -128,24 +128,27 @@ impl Session {
     }
 
     /// The session's folder is listed again, for the `@` menu and the
-    /// mentions it marks: from a thread, a large folder takes a moment.
+    /// mentions it marks: from a thread, a large folder takes a moment — the
+    /// walk, and the ranking read off it both.
     pub(super) fn list(&mut self) {
         if std::mem::replace(&mut self.reading.folder, true) {
             return;
         }
         let (folder, tell) = (PathBuf::from(&self.start.cwd), self.tell.clone());
         std::thread::spawn(move || {
-            let _ = tell.send(Came::Files(files::list(&folder)));
+            let files = Paths::of(files::list(&folder));
+            let _ = tell.send(Came::Files(Arc::new(files)));
         });
     }
 
     /// The folder's files, as just listed.
-    pub(super) fn listed(&mut self, files: Vec<String>) {
+    pub(super) fn listed(&mut self, files: Arc<Paths>) {
         self.reading.folder = false;
-        let files = Paths::of(files);
         let ui = &mut self.desk.ui;
-        if ui.files.as_deref() != Some(&files) {
-            ui.files = Some(Arc::new(files));
+        // The same folder listed again keeps the listing it has: its ranking,
+        // and the menu's place in it, are still good.
+        if !ui.files.as_ref().is_some_and(|known| known.same_as(&files)) {
+            ui.files = Some(files);
             ui.listed += 1;
         }
         self.desk.suggest();
