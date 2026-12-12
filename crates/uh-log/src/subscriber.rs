@@ -86,7 +86,15 @@ impl Subscriber for HarnessSubscriber {
     fn new_span(&self, span: &Attributes<'_>) -> Id {
         // Mint a unique id and remember the span so `try_close` can emit its
         // latency: the `#[tracing::instrument]` sites are otherwise lost.
-        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed) + 1;
+        // Ids start at 1 and only ever grow. The wrap is unreachable in
+        // practice (2^64 spans), but the sink must not be the one place that
+        // panics inside the code it is logging: arithmetic wraps, and the 0
+        // that `Id::from_u64` rejects is skipped.
+        let id = self
+            .next_span_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
         let fields = visit(|visitor| span.record(visitor));
         let mut spans = self.spans();
         if spans.len() >= MAX_OPEN_SPANS {
