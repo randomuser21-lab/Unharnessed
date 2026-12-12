@@ -402,7 +402,7 @@ impl AgentTool for AcpToolDefinitionBridge {
 
     fn execute(
         self: Arc<Self>,
-        _tool_call_id: String,
+        tool_call_id: String,
         params: serde_json::Value,
         _signal: AbortSignal,
         _on_update: AgentToolUpdateCallback,
@@ -416,7 +416,11 @@ impl AgentTool for AcpToolDefinitionBridge {
                         .get("content")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    super::compact_session::acp::acp_compress(&runtime, content).await?
+                    // The exchange's own tool call id is the block's `runId`:
+                    // V0 journals one block per call, so the call IS the run
+                    // (and the id ties the block to the receipt a reader sees).
+                    super::compact_session::acp::acp_compress(&runtime, &tool_call_id, content)
+                        .await?
                 }
                 "acp_status" => {
                     let session = runtime.session.lock().await;

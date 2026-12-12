@@ -1,20 +1,34 @@
-//! E2E: agent-driven dynamic compaction (billion-context style) over the real
-//! binary and the scripted faux provider. The session enables
-//! `compaction.agentDriven`; the model calls `compress` on a range, then
-//! `acp_status`; a second prompt's `echoContext` step returns the model-visible
-//! messages so the test asserts the `<acp>` history tags appear and the range
-//! collapsed to the summary (the loop rebuilds its context per run, so the
-//! collapse is observed on the next run).
+//! E2E: the `compress` tool end to end, on the real binary and the scripted
+//! faux provider.
+//!
+//! The session enables `compaction.agentDriven`; the model calls `compress`
+//! with real `mNNNNN` refs over content big enough to pass the coverage floor
+//! (1 250 tokens) and to leave the recent tail (3 messages / 5 000 tokens)
+//! outside the fold. The battery pins the whole slice:
+//!
+//! (a) the next turn contains ONE `<context-fold b1 …>` line and no longer the
+//!     covered bodies (masking, not truncation);
+//! (b) the JSONL holds the `compression_block` row, with `coverage` naming
+//!     ENTRY ids and `compressedTokens` the covered size;
+//! (c) a restart renders the same context BYTE FOR BYTE and the block id is
+//!     unchanged (the prefix-stability invariant);
+//! (d) a second `compress` on already-covered refs is the documented success
+//!     no-op — not a second block, and not a refusal.
+//!
+//! It replaced the two tests this file used to carry: both encoded the removed
+//! positional contract (a sequence index as the `mNNNNN` ref, a tiny session
+//! where `m00007` was the newest tag, and a `decompress`/`search_context`
+//! round trip through the side store `compress` used to write). The store's
+//! fold round trip belongs to the change that moves `decompress` onto the
+//! block journal; the assertions here are strictly stronger for the part this
+//! change owns.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn run_in_home(
-    home: &std::path::Path,
-    args: &[&str],
-    script: &serde_json::Value,
-) -> (String, String, i32) {
+fn run_in_home(home: &Path, args: &[&str], script: &serde_json::Value) -> (String, String, i32) {
     let bin = env!("CARGO_BIN_EXE_unharnessed");
     let output = Command::new(bin)
         .args(args)
@@ -34,8 +48,7 @@ fn run_in_home(
     )
 }
 
-fn write_agent_driven_settings(home: &std::path::Path) {
-    // The default agent dir is `HOME/.unharnessed` (no `UNHARNESSED_CODING_AGENT_DIR`).
+fn write_agent_driven_settings(home: &Path) {
     let agent_dir = home.join(".unharnessed");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -45,40 +58,46 @@ fn write_agent_driven_settings(home: &std::path::Path) {
     .unwrap();
 }
 
-#[test]
-fn agent_driven_compaction_tags_and_collapses_a_range() {
-    let home = tempfile::TempDir::new().unwrap();
-    write_agent_driven_settings(home.path());
-    // Run 1 (prompt "hello there"): compress the seed user message (m00001)
-    // into a summary (keeping the in-flight assistant tool call so its result
-    // is not orphaned), then acp_status, then a closing text turn. Run 2
-    // (prompt "second prompt"): echo the model-visible messages (post-
-    // compaction) as text, then a closing text turn.
-    let script = serde_json::json!({
-        "responses": [
-            { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
-                "content": "m00001-m00001 consumed exchange\nThe user greeted and the assistant acknowledged."
-            } } ] },
-            { "content": [ { "type": "toolCall", "name": "acp_status", "arguments": {} } ] },
-            { "text": "done turning one" },
-            { "echoContext": true },
-            { "text": "done" },
-        ]
+/// The session JSONL the runs wrote (the newest one under `HOME`).
+fn session_file(home: &Path) -> PathBuf {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+                let is_session = std::fs::read_to_string(&path)
+                    .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
+                if is_session {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&home.join(".unharnessed"), &mut found);
+    found.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
     });
-    let (stdout, stderr, code) = run_in_home(
-        home.path(),
-        &["--mode", "json", "-p", "hello there", "second prompt"],
-        &script,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    let events: Vec<serde_json::Value> = stdout
+    found.pop().expect("a session file was written")
+}
+
+fn events(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()
-        .unwrap();
+        .expect("json events")
+}
 
-    // The model-visible messages carry the `<acp>` tags (m00001.. in order).
-    let echoed = events
+/// The `message_end` of the assistant echo the faux provider produces.
+fn echoed_context(events: &[serde_json::Value]) -> String {
+    events
         .iter()
         .find(|event| {
             event["type"] == "message_end"
@@ -87,60 +106,205 @@ fn agent_driven_compaction_tags_and_collapses_a_range() {
                     .as_str()
                     .is_some_and(|text| text.contains("<acp tokens="))
         })
-        .expect("an echoContext turn with <acp> tags");
-    let echoed_text = echoed["message"]["content"][0]["text"].as_str().unwrap();
-    assert!(echoed_text.contains("m00001"), "first tag: {echoed_text}");
-    assert!(
-        echoed_text.contains("m00007"),
-        "tags in order: {echoed_text}"
-    );
+        .and_then(|event| event["message"]["content"][0]["text"].as_str())
+        .expect("an echoContext turn carrying the tagged context")
+        .to_string()
+}
 
-    // The compressed summary is present in the post-compaction context ...
-    assert!(
-        echoed_text.contains("The user greeted and the assistant acknowledged."),
-        "summary collapsed in: {echoed_text}"
-    );
-    // ... and the original consumed range text is gone.
-    assert!(
-        !echoed_text.contains("hello there"),
-        "original range collapsed away: {echoed_text}"
-    );
-
-    // acp_status ran and reported the context/window/threshold line.
-    let status = events
+/// Every tool result text of the run.
+fn tool_results(events: &[serde_json::Value]) -> Vec<String> {
+    events
         .iter()
-        .find(|event| {
-            event["type"] == "message_end"
-                && event["message"]["role"] == "toolResult"
-                && event["message"]["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("context:"))
+        .filter(|event| {
+            event["type"] == "message_end" && event["message"]["role"] == "toolResult"
         })
-        .expect("the acp_status tool result");
-    let status_text = status["message"]["content"][0]["text"].as_str().unwrap();
-    assert!(status_text.contains("window"), "{status_text}");
+        .filter_map(|event| event["message"]["content"][0]["text"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A prompt of about `chars` characters with a distinctive head and a filler
+/// token unique to THIS row, so a mask assertion can name the row's body
+/// without matching its label inside the served summary.
+fn blob(label: &str, filler: &str, chars: usize) -> String {
+    let mut text = label.to_string();
+    while text.chars().count() < chars {
+        text.push_str(" lorem ipsum ");
+        text.push_str(filler);
+    }
+    text
+}
+
+/// The `compression_block` rows of the session file, as JSON.
+fn block_rows(file: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(file)
+        .expect("session file")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|row| row["customType"] == "compression_block")
+        .collect()
 }
 
 #[test]
-fn agent_driven_search_and_decompress_round_trip() {
+fn compress_folds_in_place_and_survives_restarts() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
-    // Run 1 (prompt "hello there"): compress the seed user message (m00001)
-    // into a summary, keeping the in-flight assistant tool call so its result
-    // is not orphaned, then a closing text turn. Run 2 (prompt "second
-    // prompt"): search_context for the original text (finds block b1), then
-    // decompress b1 (restores the original bytes), then a closing text turn.
+
+    // Three prompts, three long answers: ~3 000 tokens per row, so the recent
+    // tail (5 000 tokens) ends inside the third row and the opening exchange
+    // is foldable.
+    let first = blob("FIRST PROMPT", "folded-row-1", 12_000);
+    let second = blob("SECOND PROMPT", "folded-row-2", 12_000);
+    let third = blob("THIRD PROMPT", "visible-prompt", 12_000);
+    let first_answer = blob("FIRST ANSWER", "folded-row-3", 12_000);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 12_000);
     let script = serde_json::json!({
         "responses": [
+            { "text": first_answer },
+            { "text": second_answer },
             { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
-                "content": "m00001-m00001 consumed exchange\nThe user greeted and the assistant acknowledged."
+                "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
             } } ] },
-            { "text": "done turning one" },
-            { "content": [ { "type": "toolCall", "name": "search_context", "arguments": {
-                "query": "hello"
+            { "text": "done compressing" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--mode", "json", "-p", &first, &second, &third],
+        &script,
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    // The receipt reaches the model: the block id, the fold line, the gain.
+    let receipts = tool_results(&events(&stdout));
+    let receipt = receipts
+        .iter()
+        .find(|text| text.contains("into b1"))
+        .unwrap_or_else(|| panic!("a compress receipt: {receipts:?}"));
+    assert!(
+        receipt.starts_with("Compressed 3 message(s) into b1"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("<context-fold b1 m00004\u{2013}m00006>"), "{receipt}");
+
+    // (b) the journal carries the block, with entry ids in its coverage.
+    let file = session_file(home.path());
+    let rows = block_rows(&file);
+    assert_eq!(rows.len(), 1, "exactly one block row: {rows:?}");
+    let data = &rows[0]["data"];
+    assert_eq!(data["blockId"], "b1");
+    assert_eq!(data["tier"], 0);
+    let coverage = data["coverage"].as_array().expect("coverage");
+    assert_eq!(coverage.len(), 3, "{coverage:?}");
+    assert!(
+        coverage
+            .iter()
+            .all(|id| id.as_str().is_some_and(|id| !id.starts_with('m'))),
+        "coverage names entry ids, not refs: {coverage:?}"
+    );
+    assert!(
+        data["compressedTokens"].as_u64().unwrap_or_default() >= 6_000,
+        "{data:?}"
+    );
+
+    // Run 2 (restart): the next turn sees one fold line and no covered body.
+    let script = serde_json::json!({
+        "responses": [ { "echoContext": true }, { "text": "done" } ]
+    });
+    let (stdout_c, stderr_c, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "fourth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "run C stderr: {stderr_c}");
+    let echoed_c = echoed_context(&events(&stdout_c));
+    // ONE fold line, serving its summary in place of the coverage (the
+    // receipt row keeps its own historical mention, hence the exact shape).
+    assert!(
+        echoed_c.contains(
+            "<context-fold b1 m00004\u{2013}m00006>\n\nm00004\u{2013}m00006 the opening\n## Summary"
+        ),
+        "one fold line with its summary:\n{echoed_c}"
+    );
+    assert!(
+        echoed_c.contains("The user opened with FIRST PROMPT"),
+        "the summary is served:\n{echoed_c}"
+    );
+    for covered in ["folded-row-1", "folded-row-2", "folded-row-3"] {
+        assert!(!echoed_c.contains(covered), "{covered} is masked:\n{echoed_c}");
+    }
+    // The rows after the block are still visible, with their own refs.
+    assert!(echoed_c.contains("visible-answer"), "{echoed_c}");
+    assert!(echoed_c.contains("visible-prompt"), "{echoed_c}");
+
+    // (c) a SECOND restart renders the same state byte for byte, and the
+    // block id did not change.
+    let (stdout_d, stderr_d, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "fifth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "run D stderr: {stderr_d}");
+    let echoed_d = echoed_context(&events(&stdout_d));
+    assert!(
+        echoed_d.starts_with(&echoed_c),
+        "the second restart renders the same state byte for byte:\n--- C ---\n{echoed_c}\n--- D ---\n{echoed_d}"
+    );
+    assert_eq!(block_rows(&session_file(home.path())).len(), 1);
+    // The originals never left the file: masking is a rendering.
+    let body = std::fs::read_to_string(session_file(home.path())).expect("session file");
+    assert!(body.contains("folded-row-1"), "the original row is kept");
+
+    // (d) a second compress on the SAME refs is the success no-op: no second
+    // block, no refusal.
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "acp_status", "arguments": {} } ] },
+            { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
+                "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER."
             } } ] },
-            { "content": [ { "type": "toolCall", "name": "decompress", "arguments": {
-                "blockId": "b1"
+            { "text": "done" },
+        ]
+    });
+    let (stdout_e, stderr_e, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "sixth prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "run E stderr: {stderr_e}");
+    let results = tool_results(&events(&stdout_e));
+    let status = results
+        .iter()
+        .find(|text| text.contains("context:"))
+        .unwrap_or_else(|| panic!("an acp_status readout: {results:?}"));
+    assert!(status.contains("window"), "{status}");
+    let no_op = results
+        .iter()
+        .find(|text| text.contains("Compression no-op"))
+        .unwrap_or_else(|| panic!("a no-op receipt: {results:?}"));
+    assert!(
+        no_op.contains("do not resend these ranges"),
+        "the no-op receipt says why: {no_op}"
+    );
+    assert_eq!(
+        block_rows(&session_file(home.path())).len(),
+        1,
+        "a resubmission creates no second block"
+    );
+}
+
+#[test]
+fn a_range_inside_the_recent_tail_is_refused_and_writes_nothing() {
+    let home = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(home.path());
+
+    // One short exchange: every message sits inside the protected tail, so the
+    // fold has nothing to do and must say so without touching the journal.
+    let script = serde_json::json!({
+        "responses": [
+            { "text": "the first answer" },
+            { "content": [ { "type": "toolCall", "name": "compress", "arguments": {
+                "content": "m00004–m00005 the only exchange\nA summary nobody needs here."
             } } ] },
             { "text": "done" },
         ]
@@ -151,45 +315,14 @@ fn agent_driven_search_and_decompress_round_trip() {
         &script,
     );
     assert_eq!(code, 0, "stderr: {stderr}");
-    let events: Vec<serde_json::Value> = stdout
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()
-        .unwrap();
-
-    // search_context found the compressed block b1 by the original keyword.
-    let search = events
+    let results = tool_results(&events(&stdout));
+    let refusal = results
         .iter()
-        .find(|event| {
-            event["type"] == "message_end"
-                && event["message"]["role"] == "toolResult"
-                && event["message"]["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("search_context:"))
-        })
-        .expect("the search_context tool result");
-    let search_text = search["message"]["content"][0]["text"].as_str().unwrap();
+        .find(|text| text.starts_with("[Compression refused"))
+        .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
+    assert!(refusal.contains("too small"), "{refusal}");
     assert!(
-        search_text.contains("b1"),
-        "search found block b1: {search_text}"
-    );
-
-    // decompress restored the original message bytes (the consumed range).
-    let decompress = events
-        .iter()
-        .find(|event| {
-            event["type"] == "message_end"
-                && event["message"]["role"] == "toolResult"
-                && event["message"]["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("hello there"))
-        })
-        .expect("the decompress tool result restoring the original");
-    let decompress_text = decompress["message"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    assert!(
-        decompress_text.contains("hello there"),
-        "decompress restored the original: {decompress_text}"
+        block_rows(&session_file(home.path())).is_empty(),
+        "a refusal journals no block"
     );
 }

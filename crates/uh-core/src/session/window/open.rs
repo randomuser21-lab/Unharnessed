@@ -404,6 +404,7 @@ impl WindowedSessionStore {
             settings: SessionContext {
                 messages: Vec::new(),
                 rows: Vec::new(),
+                folded: Vec::new(),
                 thinking_level: thinking.unwrap_or_else(|| "off".to_owned()),
                 service_tier: tier.flatten(),
                 model,
@@ -491,6 +492,7 @@ impl WindowedSessionStore {
             settings: SessionContext {
                 messages: Vec::new(),
                 rows: Vec::new(),
+                folded: Vec::new(),
                 thinking_level: snapshot.thinking.clone(),
                 service_tier: snapshot.tier,
                 model: snapshot.model.clone(),
