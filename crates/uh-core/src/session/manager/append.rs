@@ -229,6 +229,39 @@ impl SessionManager {
         Ok(id)
     }
 
+    /// Journal a compression block: the row a rebuild reads to mask its
+    /// coverage. The payload is the typed block, so the block travels with
+    /// the session (resume, fork, compaction) instead of a side store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error when the durable append fails.
+    pub fn append_compression_block(
+        &mut self,
+        block: &crate::context::CompressionBlock,
+    ) -> std::io::Result<String> {
+        let data = block.to_payload().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        self.append_custom_entry(crate::context::COMPRESSION_BLOCK, Some(data))
+    }
+
+    /// Journal a block transition (`expanded` / `retired`): a block is never
+    /// mutated in place, so the whole history of a block stays readable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error when the durable append fails.
+    pub fn append_compression_block_state(
+        &mut self,
+        state: &crate::context::CompressionBlockState,
+    ) -> std::io::Result<String> {
+        let data = state.to_payload().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        self.append_custom_entry(crate::context::COMPRESSION_BLOCK_STATE, Some(data))
+    }
+
     /// Append a custom message entry (compaction notices, prompts).
     ///
     /// # Errors
