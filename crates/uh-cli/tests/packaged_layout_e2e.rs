@@ -187,10 +187,13 @@ impl Sandbox {
 }
 
 /// The turn script: one ipython cell that proves the kernel runs, then the
-/// closing text turn.
+/// closing text turn. The cell asserts the kernel's live surface the way the
+/// Rust readiness probe does (`rlm.host_request`, `rlm.repl.main`): the
+/// kernel-side `rlm.rlm` module and its `spawn` were removed with the
+/// continual harness, so naming them would prove nothing but an `ImportError`.
 fn kernel_boot_script(receipt: &Path) -> serde_json::Value {
     let cell = format!(
-        "import json\nfrom rlm import rlm as _r\npayload = {{\n  \"kernel_boot\": True,\n  \"rlm_available\": _r is not None,\n  \"spawn\": callable(_r.spawn),\n}}\nopen({receipt:?}, \"w\").write(json.dumps(payload))\nprint(\"KERNEL_BOOT_OK\")",
+        "import json\nimport rlm\nimport rlm.repl as _repl\npayload = {{\n  \"kernel_boot\": True,\n  \"rlm_available\": rlm is not None,\n  \"host_request\": callable(rlm.host_request),\n  \"repl_main\": callable(_repl.main),\n}}\nopen({receipt:?}, \"w\").write(json.dumps(payload))\nprint(\"KERNEL_BOOT_OK\")",
         receipt = receipt.display().to_string(),
     );
     serde_json::json!({
@@ -277,7 +280,12 @@ fn packaged_session_boots_kernel_without_pi_package_dir() {
         "receipt: {payload}"
     );
     assert_eq!(
-        payload["spawn"],
+        payload["host_request"],
+        serde_json::Value::Bool(true),
+        "receipt: {payload}"
+    );
+    assert_eq!(
+        payload["repl_main"],
         serde_json::Value::Bool(true),
         "receipt: {payload}"
     );
