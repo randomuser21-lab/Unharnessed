@@ -106,11 +106,6 @@ impl WindowedSessionStore {
     pub fn todo_state(&self) -> Option<&crate::todos::TodoState> {
         self.snapshot.todo.as_ref()
     }
-    /// The compacted branch's hydrated task ledger (latest older-path row).
-    #[must_use]
-    pub fn ledger_state(&self) -> Option<&crate::ledger::LedgerState> {
-        self.snapshot.ledger.as_ref()
-    }
     #[must_use]
     pub fn has_thinking_level(&self) -> bool {
         self.snapshot.thinking_present

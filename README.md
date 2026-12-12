@@ -218,19 +218,6 @@ await todo.list()          # items plus the current goal, if any
 
 Items carry an integer `id` and a status (`pending`, `in_progress`, `done`). Ids are never reused after `remove` or `clear`. A list is capped at 50 items of at most 500 characters each; invalid ids, types and statuses are rejected with an explicit error. No goal is required, and `goal.*` is unchanged — `todo.list()` simply reports the active goal alongside the items. The skill is pre-imported in the kernel like `goal`, so no tool schema reaches the model.
 
-### Task ledger
-
-A todo list says *what* remains; it does not say *why*. For decisions that would be expensive to re-derive, the model can keep a durable ledger in the same host-side store. A compaction summary is lossy by design — the ledger is not: it is spliced into the committed summary **verbatim**, and shown again on `--resume`, instead of being left to the summarizer's paraphrase.
-
-```python
-await ledger.decide("Use the v2 API — v1 fails above 8k tokens")
-await ledger.rule_out("JSON round-trip", "loses Decimal, see test_inventory.py:42")
-await ledger.exact("normalize_sku raises ValueError on an empty string")
-await ledger.list()
-```
-
-Entries have an integer `id`, a `kind` (`goal`, `constraint`, `decision`, `ruled_out`, `exact_string`, `open_question`, `artifact`) and verbatim `text`. Ids are never reused; at most 24 entries of 300 characters each. The ledger is written from the kernel like `todo`, survives compaction, `--resume` and a rewind to the current branch, and an explicit `/compact <instructions>` still takes precedence over its compaction guidance.
-
 ## Wake-ups
 
 An idle session doesn't need you to start its next turn. Three events do it:
@@ -465,9 +452,8 @@ Credentials live in `~/.unharnessed/models.json` (per provider) or in the provid
 - `scripts/unharnessed-smoke.sh <dir>`: drives the real binary end to end against a real model.
 - `benchmarks/run.py benchmarks/suite.json`: benchmark a real binary against the fixed suite (`--binary target/release/unharnessed`, `--suite benchmarks/suite.json`, `--repeats`, `--jobs`, `--offline`); writes per-version `runs.jsonl`/`summary.json`/`meta.json` under `benchmarks/results/`, standard library only, nothing installed or uploaded.
 - `scripts/unharnessed-wakes-e2e.py <dir>`: provider retry and wake-ups, in `-p` and ACP, with the faux provider.
+- `scripts/unharnessed-compaction-empty-summary-e2e.py <dir>`: the base engine's empty-summary guard on the real binary — a summarizer that answers with no text fails `/compact` and commits nothing (the summary and its commit are covered by the `driven-off` case of the forcing E2E).
 - `scripts/unharnessed-todo-e2e.py <dir>`: the todo skill on the real binary — create, update and complete items, validation errors, the goal link, then survival across `/compact` and `--resume` in a new process.
-- `scripts/unharnessed-ledger-e2e.py <dir>`: the ledger skill on the real binary — durable notes, validation errors and the entry cap, verbatim splicing into the compaction summary, then survival across `/compact` and `--resume` in a new process.
-- `scripts/unharnessed-ledger-real-e2e.py <dir>`: the same path against the **real configured model** (global `~/.unharnessed` model/provider, no faux provider): the model writes the notes, the real summarizer receives the ledger as guidance and the notes come back verbatim, then `--resume` in a new process. The global model config is copied into an isolated agent dir with a narrow `keepRecentTokens` so a short session can be summarised.
 - `scripts/unharnessed-terminal-path-e2e.py <dir>`: a full ACP prompt with the `ipython` tool, then a terminal relaunch with `--continue` and the same `--session-dir`, which must load that conversation and not start a new one.
 - `scripts/unharnessed-skill-loading.sh <dir>`: skill loading, no model needed.
 - A pushed tag `v<version>` releases the terminal's archives: [`terminal-release.yml`](.github/workflows/terminal-release.yml) builds the `unharnessed-<target>.tar.gz` of macOS, Linux and Windows, checks their SHA-256 and attaches them to a GitHub release. Run by hand, the workflow only builds them.

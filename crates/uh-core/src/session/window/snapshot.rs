@@ -17,9 +17,6 @@ pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileE
     if let Some(todo) = crate::todos::persisted_todo_state(entry) {
         snapshot.todo = Some(todo);
     }
-    if let Some(ledger) = crate::ledger::persisted_ledger_state(entry) {
-        snapshot.ledger = Some(ledger);
-    }
     match entry {
         FileEntry::ThinkingLevelChange { payload, .. } => {
             snapshot.thinking.clone_from(&payload.thinking_level);

@@ -57,7 +57,6 @@ pub use tools::compress::plan::{foldable_runs, FoldableRun, OwnedEntry, ServedEn
 pub mod auth;
 pub mod context;
 pub mod kernel;
-pub mod ledger;
 pub mod mcp;
 pub mod models;
 pub mod platform;
