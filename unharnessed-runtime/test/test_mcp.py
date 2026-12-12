@@ -1033,6 +1033,79 @@ class McpRegistryTest(unittest.TestCase):
 
         run(scenario())
 
+    def test_shutdown_bounds_a_teardown_that_ignores_cancellation(self):
+        # A transport whose __aexit__ swallows the teardown deadline's
+        # cancellation keeps its lifecycle alive past _TEARDOWN_TIMEOUT. The
+        # shutdown must still hand the loop back inside its budgets, go
+        # terminal, and bound the join of the lifecycle it leaves running.
+        release = asyncio.Event()
+        entered = asyncio.Event()
+
+        class LiveSession(FakeSession):
+            async def initialize(self):
+                return None
+
+        class ResistantContext:
+            async def __aenter__(self):
+                return LiveSession([])
+
+            async def __aexit__(self, *_args):
+                entered.set()
+                # Swallow every cancel (the teardown timeout, then any
+                # repeated interrupt) and keep waiting until the test ends it.
+                while not release.is_set():
+                    try:
+                        await asyncio.wait_for(release.wait(), timeout=0.05)
+                    except (asyncio.CancelledError, TimeoutError):
+                        continue
+                return False
+
+        class ResistantStack(FakeStack):
+            async def aclose(self):
+                self.closed += 1
+                for context in reversed(self.entered):
+                    await context.__aexit__(None, None, None)
+
+        generation = mcp._Generation("svc", {"type": "http"})
+        generation.stack = ResistantStack()
+
+        async def open_transport():
+            return object(), object()
+
+        async def scenario():
+            with mock.patch.object(generation, "_open_transport", open_transport), mock.patch(
+                "mcp.ClientSession", return_value=ResistantContext()
+            ):
+                await generation.open()
+            registry = mcp._Registry()
+            registry._generations = {"svc": generation}
+            # Budgets wide enough for the resistant teardown to start, far
+            # below its own wait, so every bound fires deterministically.
+            with mock.patch.object(mcp, "_SHUTDOWN_TIMEOUT", 0.2), mock.patch.object(
+                mcp, "_TEARDOWN_TIMEOUT", 0.05
+            ), mock.patch.object(mcp, "_LIFECYCLE_JOIN_TIMEOUT", 0.05):
+                started = time.monotonic()
+                # The outer bound turns a regressed (unbounded) join into a
+                # measured failure instead of a hung test.
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(registry.shutdown(), 5)
+                elapsed = time.monotonic() - started
+            self.assertTrue(entered.is_set())
+            self.assertEqual(registry._state, "shut_down")
+            with self.assertRaises(RuntimeError):
+                await registry.get("new")
+            # The bounded lifecycle join gave up instead of waiting for the
+            # resistant teardown...
+            self.assertFalse(generation._lifecycle.done())
+            # ...and the lifecycle completes once the teardown finally yields.
+            release.set()
+            await asyncio.wait_for(generation._lifecycle, 1.0)
+            return elapsed
+
+        elapsed = run(scenario())
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(generation.closed)
+
 
 class PagedSession:
     """Session stand-in that answers tools/list with cursor-driven pages."""

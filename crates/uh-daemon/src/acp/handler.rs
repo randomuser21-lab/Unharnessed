@@ -10,7 +10,14 @@ use agent_client_protocol::Responder;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::connection::{TEARDOWN_TIMEOUT, TURN_ABORT_TIMEOUT};
+#[cfg(not(test))]
+use super::connection::TEARDOWN_TIMEOUT;
+use super::connection::TURN_ABORT_TIMEOUT;
+// The close batteries force the teardown timeout on purpose; the production
+// 10s bound would make each of them wait in real time. Only the test build
+// swaps in the tests' short stand-in; production reads connection.rs.
+#[cfg(test)]
+use self::tests::timeouts::TEARDOWN_TIMEOUT;
 use super::in_process_config::admit_session_config;
 use super::meta::UnharnessedSessionMeta;
 use super::producer::UpdateProducer;
@@ -734,8 +741,17 @@ async fn handle_session_close(
 mod tests {
     use serde_json::json;
 
-    use super::super::test_bed::{AcpBed, BedPersistence};
+    use super::super::test_bed::{blocked_stream_fn, AcpBed, BedPersistence};
     use super::*;
+
+    /// Short stand-in for the production teardown bound, swapped in for this
+    /// module's test build only (see the import at the top of the file): the
+    /// close batteries force the timeout and must not wait 10s for it.
+    /// Production keeps connection.rs's value.
+    pub(super) mod timeouts {
+        pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_millis(50);
+    }
 
     fn stdio(name: &str) -> Value {
         json!({ "name": name, "type": "stdio", "command": "cat", "args": [], "env": [] })
@@ -793,7 +809,7 @@ mod tests {
 
     /// `session/close` releases the servers before the first await that can
     /// stall, so a teardown that times out still releases them. Holds the
-    /// config queue to force the timeout (the real 10s bound).
+    /// config queue to force the timeout (the bounded teardown).
     #[tokio::test]
     async fn a_timed_out_close_teardown_releases_the_mcp_servers() {
         let _faux = faux_lock();
@@ -832,6 +848,104 @@ mod tests {
             "a timed-out teardown releases the servers"
         );
         drop(config);
+    }
+
+    /// A close whose run never honors the abort must still answer, and its
+    /// bounded watcher must keep the slot reserved until it gives the lease
+    /// up as abandoned: a replacement is then refused, never admitted as a
+    /// second writer.
+    ///
+    /// The run is held open by a provider that blocks instead of yielding to
+    /// the abort; the waits are the (test-shortened) teardown bounds, and the
+    /// polling below is only there to observe the watcher's own deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_close_watcher_abandons_the_lease() {
+        let _faux = faux_lock();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let mut bed = AcpBed::with_stream_fn(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            BedPersistence::None,
+            Some(blocked_stream_fn(entered, release_rx)),
+        )
+        .await;
+        let mode = bed.mode().clone();
+        // A held lease: the close gives it up or abandons it, and only an
+        // abandoned one is still held afterwards.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "{}").unwrap();
+        let held =
+            crate::lease::acquire_runtime_session_lease(&path, mode.agent_dir.as_path()).unwrap();
+        *mode.session_lease.lock().await = super::super::AcpSessionLease::new(Some(held));
+
+        bed.fire_prompt("hold the run".to_string()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered_rx)
+            .await
+            .expect("the run reaches the provider")
+            .expect("the provider is entered");
+
+        handle_session_close(
+            json!(99),
+            json!({ "sessionId": bed.session_id() }),
+            bed.state().clone(),
+            mode.clone(),
+            bed.tx().clone(),
+        )
+        .await;
+
+        // The close answered even though the run ignored the abort.
+        let response = bed.response(&json!(99)).await;
+        assert_eq!(response.get("result"), Some(&json!({})));
+        // The old writer is not provably gone: the slot stays reserved while
+        // the watcher runs, and only its own deadline gives it up (the flag
+        // is cleared after the lease is abandoned, never before).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while bed.state().lock().await.session_close_in_flight {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the bounded watcher never released the slot"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            mode.session_lease.lock().await.abandoned,
+            "a run that never went idle abandons the lease"
+        );
+        // A replacement session must not join the possibly-live writer under
+        // the stale hold: the admission refuses it, naming the abandoned
+        // writer.
+        let replacement = session_new(
+            &json!(100),
+            json!({ "mcpServers": [stdio("capture")] }),
+            &mode,
+            bed.tx().clone(),
+            None,
+        )
+        .await;
+        assert!(
+            replacement.is_err(),
+            "an abandoned lease refuses a replacement session"
+        );
+        let refused = bed.response(&json!(100)).await;
+        let details = refused["error"]["data"]["details"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            details.contains("writer never stopped"),
+            "the refusal names the abandoned writer: {refused}"
+        );
+
+        // Let the blocked provider return so the detached run can settle.
+        release.send(()).expect("the provider is still blocked");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            bed.engine.session.agent().wait_for_idle(),
+        )
+        .await
+        .expect("the released run settles");
     }
 
     /// `SessionServersGuard` releases the servers it admitted when it drops,

@@ -10,6 +10,7 @@
 
 use serde_json::json;
 use tokio::sync::Mutex;
+use uh_agent::stream::{ModelStream, StreamFn};
 use uh_core::session::manager::SessionManager;
 use uh_core::session_engine::engine::{create_session, SessionEngineConfig};
 use uh_core::session_engine::provider_adapter::real_stream_fn;
@@ -40,6 +41,32 @@ pub(super) enum BedPersistence {
 /// fails the battery instead of hanging it.
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A provider stream that blocks its run until the test releases it and
+/// never yields to the daemon's abort: `abort()` is only a request, so the
+/// run stays registered for as long as the block lasts. `entered` fires once
+/// the run is inside the provider (the run slot is registered by then).
+///
+/// It blocks the calling worker, so use it from a multi-thread runtime
+/// (`block_in_place` panics on the current-thread one).
+pub(super) fn blocked_stream_fn(
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) -> StreamFn {
+    let release = std::sync::Mutex::new(release);
+    let entered = std::sync::Mutex::new(Some(entered));
+    std::sync::Arc::new(move |_model, _context, _options| {
+        if let Some(entered) = entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        tokio::task::block_in_place(|| {
+            let _ = release.lock().unwrap().recv();
+        });
+        Box::pin(async {
+            Err::<Box<dyn ModelStream>, _>(anyhow::anyhow!("the provider ignored the abort"))
+        })
+    })
+}
+
 /// One armed ACP prompt turn over an in-process faux engine. The faux
 /// provider registry is process-global, so every test holds the shared
 /// lock like the daemon engine tests.
@@ -66,6 +93,26 @@ impl AcpBed {
         keep_recent_tokens: u64,
         persistence: BedPersistence,
     ) -> AcpBed {
+        Self::with_stream_fn(
+            script,
+            reserve_tokens,
+            keep_recent_tokens,
+            persistence,
+            None,
+        )
+        .await
+    }
+
+    /// The same bed over an injected provider stream: a battery that must
+    /// hold a run open past a daemon bound passes one that blocks instead of
+    /// the faux provider's real stream.
+    pub(super) async fn with_stream_fn(
+        script: serde_json::Value,
+        reserve_tokens: u64,
+        keep_recent_tokens: u64,
+        persistence: BedPersistence,
+        stream_fn: Option<StreamFn>,
+    ) -> AcpBed {
         let dir = tempfile::TempDir::new().unwrap();
         let agent_dir = dir.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
@@ -87,7 +134,7 @@ impl AcpBed {
         let registration = uh_ai::faux::script::register_faux_provider_from_script(&parsed);
         let model = registration.get_model();
         let agent_model: uh_agent::types::Model = uh_agent::types::Model::from(model.clone());
-        let stream_fn = real_stream_fn(None, model.clone());
+        let stream_fn = stream_fn.unwrap_or_else(|| real_stream_fn(None, model.clone()));
         let session_manager = match persistence {
             BedPersistence::None => None,
             BedPersistence::Materialized => {
@@ -281,6 +328,28 @@ impl AcpBed {
                 })
                 .unwrap_or_else(|| panic!("ACP frame channel closed before the response"));
             if frame.get("id") == Some(&id)
+                && (frame.get("result").is_some() || frame.get("error").is_some())
+            {
+                return frame;
+            }
+        }
+    }
+
+    /// Read the next frame, failing the battery after `RESPONSE_TIMEOUT`
+    /// instead of hanging it (the channel stays open, so `recv()` alone
+    /// would await indefinitely).
+    pub(super) async fn next_frame(&mut self) -> serde_json::Value {
+        tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no ACP frame within {RESPONSE_TIMEOUT:?}"))
+            .unwrap_or_else(|| panic!("ACP frame channel closed"))
+    }
+
+    /// Read frames until the response (result or error) carrying `id`.
+    pub(super) async fn response(&mut self, id: &serde_json::Value) -> serde_json::Value {
+        loop {
+            let frame = self.next_frame().await;
+            if frame.get("id") == Some(id)
                 && (frame.get("result").is_some() || frame.get("error").is_some())
             {
                 return frame;
