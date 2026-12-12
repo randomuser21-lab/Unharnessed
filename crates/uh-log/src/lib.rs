@@ -79,13 +79,34 @@ const MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// How many archives a rotation keeps (`.1` .. `.keep`, oldest first).
 const KEEP: u32 = 5;
 
-/// The installed subscriber, kept so a second `init` is a no-op that still
-/// reports the path.
-static SUBSCRIBER: OnceLock<Arc<HarnessSubscriber>> = OnceLock::new();
+/// The sink slot: the first `init_*` call claims it, `off` included, so a
+/// second call neither installs (the environment is read once) nor reports a
+/// path that does not write.
+enum Installed {
+    /// Logging was off at the first call: no subscriber is ever installed.
+    Off,
+    /// The installed sink.
+    On(Arc<HarnessSubscriber>),
+}
+
+impl Installed {
+    /// The log file this slot writes to, if it has one.
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Off => None,
+            Self::On(subscriber) => Some(subscriber.path()),
+        }
+    }
+}
+
+/// The claimed slot, kept so a second `init` is a no-op that still reports the
+/// path.
+static INSTALLED: OnceLock<Installed> = OnceLock::new();
 
 /// Install the sink for the agent directory, unless `UNHARNESSED_LOG_DIR`
-/// redirects it. Returns the log file path, or `None` when logging is off or
-/// no directory resolves. Idempotent: the first call wins.
+/// redirects it. Returns the log file path, or `None` when logging is off (or
+/// a subscriber installed by someone else already owns the global default).
+/// Idempotent: the first call wins.
 #[must_use]
 pub fn init_with_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
     let dir = std::env::var(ENV_LOG_DIR)
@@ -100,13 +121,7 @@ pub fn init_with_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn init_in(dir: &Path) -> Option<PathBuf> {
     let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
-    if filter.is_off() {
-        return None;
-    }
-    install(Arc::new(HarnessSubscriber::new(
-        filter,
-        Arc::new(Writer::new(dir.join(LOG_FILE))),
-    )))
+    install(filter, Arc::new(Writer::new(dir.join(LOG_FILE))))
 }
 
 /// Install the sink with an explicit rotation cap and archive count: the seam
@@ -114,22 +129,26 @@ pub fn init_in(dir: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn init_in_with(dir: &Path, max_bytes: u64, keep: u32) -> Option<PathBuf> {
     let filter = Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()));
-    if filter.is_off() {
-        return None;
-    }
-    install(Arc::new(HarnessSubscriber::new(
+    install(
         filter,
         Arc::new(Writer::with_limits(dir.join(LOG_FILE), max_bytes, keep)),
-    )))
+    )
 }
 
 /// Install the global default, then publish the sink. A second global default
 /// is impossible, so the first call wins; the path is only reported once the
 /// subscriber `tracing` dispatches to is the one it names.
-fn install(subscriber: Arc<HarnessSubscriber>) -> Option<PathBuf> {
-    if let Some(installed) = SUBSCRIBER.get() {
-        return Some(installed.path());
+fn install(filter: Filter, writer: Arc<Writer>) -> Option<PathBuf> {
+    // The slot is claimed on the first call, whatever the verdict: reading the
+    // environment twice must not let a second call install a sink the first
+    // one refused, and a second call still learns what the first installed.
+    if let Some(installed) = INSTALLED.get() {
+        return installed.path();
     }
+    if filter.is_off() {
+        return claim(Installed::Off);
+    }
+    let subscriber = Arc::new(HarnessSubscriber::new(filter, writer));
     // The global default is a one-shot slot owned by `tracing`: when another
     // subscriber already holds it (an embedding host, a test harness), ours
     // is unreachable through the API and no path may be reported for it — a
@@ -137,12 +156,17 @@ fn install(subscriber: Arc<HarnessSubscriber>) -> Option<PathBuf> {
     if tracing::subscriber::set_global_default(Arc::clone(&subscriber)).is_err() {
         return None;
     }
-    let _ = SUBSCRIBER.set(subscriber);
-    log_path()
+    claim(Installed::On(subscriber))
+}
+
+/// Claim the slot; on a lost race, report what the winner installed.
+fn claim(state: Installed) -> Option<PathBuf> {
+    let _ = INSTALLED.set(state);
+    INSTALLED.get().and_then(Installed::path)
 }
 
 /// The log file the process writes to, once the sink is installed.
 #[must_use]
 pub fn log_path() -> Option<PathBuf> {
-    SUBSCRIBER.get().map(|installed| installed.path())
+    INSTALLED.get().and_then(Installed::path)
 }
