@@ -7,9 +7,13 @@
 
 use uh_types::ai::ModelThinkingLevel;
 
-/// Marker argv token that re-enables the internal runtime-only flag
-/// (`--list-models`) after the public command rewrite.
+/// Marker argv token that opens the internal runtime-only argv the public
+/// command rewrite builds (`model list` -> marker + [`LIST_MODELS_VERB`]).
 pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0unharnessed-runtime-command";
+
+/// The runtime-only verb the `model list` rewrite emits behind the marker.
+/// It is not an option: nothing a user types spells it.
+pub const LIST_MODELS_VERB: &str = "list-models";
 
 /// Output mode selected by `--mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +181,20 @@ pub fn parse_args(args: &[String]) -> Args {
     result.resume_bare = indices.resume_bare;
     result.resume = indices.resume;
     result.messages = indices.messages;
+    // The `model list` rewrite reaches the runtime as the marker plus the
+    // runtime-only verb; the operand after it is the search term.
+    if internal && result.messages.first().map(String::as_str) == Some(LIST_MODELS_VERB) {
+        result.messages.remove(0);
+        let search = result
+            .messages
+            .first()
+            .cloned()
+            .filter(|text| !text.is_empty());
+        if search.is_some() {
+            result.messages.remove(0);
+        }
+        result.list_models = Some(search);
+    }
     result.file_args = indices.file_args;
     let bare_dash = indices.bare_dash;
 
@@ -206,28 +224,6 @@ pub fn parse_args(args: &[String]) -> Args {
         .map_or_default(|values| values.cloned().collect());
 
     // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.
-    // `--list-models`: only meaningful after the internal command rewrite.
-    if let Some(search) = matches.get_one::<String>("list_models") {
-        if internal {
-            result.list_models = Some(if search.is_empty() {
-                None
-            } else {
-                Some(search.clone())
-            });
-        } else {
-            result.diagnostics.push(Diagnostic::error(
-                "--list-models was removed. Use \"unharnessed model list [search]\".",
-            ));
-        }
-    } else if matches.indices_of("list_models").is_some() {
-        if internal {
-            result.list_models = Some(None);
-        } else {
-            result.diagnostics.push(Diagnostic::error(
-                "--list-models was removed. Use \"unharnessed model list [search]\".",
-            ));
-        }
-    }
 
     if let Some(value) = matches.get_one::<String>("mode") {
         if let Some(mode) = Mode::parse(value) {

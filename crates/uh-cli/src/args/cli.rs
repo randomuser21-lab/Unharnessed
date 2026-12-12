@@ -109,10 +109,6 @@ pub(super) struct Cli {
     #[arg(long = "help", short = 'h', help_heading = "Help")]
     help: bool,
 
-    /// Internal runtime-only model listing (set by the public command rewrite).
-    #[arg(long = "list-models", value_name = "search", num_args = 0..=1, hide = true)]
-    list_models: Option<String>,
-
     /// Messages and `@file` arguments (and anything after `--`).
     #[arg(value_name = "message", num_args = 0..)]
     positional: Vec<String>,
