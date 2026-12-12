@@ -210,7 +210,7 @@ impl Subscriber for HarnessSubscriber {
             Value::from(metadata.line().unwrap_or(0)),
         );
         for (key, value) in fields {
-            if is_reserved(&key) {
+            if is_event_reserved(&key) {
                 continue;
             }
             entry.insert(key, value);
@@ -230,6 +230,12 @@ fn is_reserved(key: &str) -> bool {
         key,
         "ts" | "level" | "target" | "msg" | "pid" | "file" | "line"
     )
+}
+
+/// The event line's keys, plus the `message` field the sink already folded
+/// into `msg`: keeping it too would put the same text in every line twice.
+fn is_event_reserved(key: &str) -> bool {
+    key == "message" || is_reserved(key)
 }
 
 /// Record one set of fields under a panic guard. Every value goes through the
