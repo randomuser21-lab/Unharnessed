@@ -354,6 +354,13 @@ impl Visit for Visitor<'_> {
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.0.insert(field.name().to_string(), Value::from(value));
+        // `Value::from(f64)` turns NaN and ±infinity into `null`, which a
+        // reader cannot tell from a field that was never recorded.
+        let value = if value.is_finite() {
+            Value::from(value)
+        } else {
+            Value::String(value.to_string())
+        };
+        self.0.insert(field.name().to_string(), value);
     }
 }
