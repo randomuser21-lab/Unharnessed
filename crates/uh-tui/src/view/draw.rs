@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::canvas::Canvas;
 use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
-use crate::connect::Spot;
+use crate::connect::{self, Spot};
 use crate::draft::Laid;
 use crate::float::{self, Row};
 use crate::fold::Fold;
@@ -22,6 +22,7 @@ use crate::mention::{mentions, name_of, Paths};
 use crate::message::Attached;
 use crate::motion::{breathe, progress, spinner, FADE_IN, FOLD};
 use crate::pick::{self, Entry};
+use crate::settings;
 use crate::slash;
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{sunk, ACCENT, INK, PYTHON_BLUE, RAISED, RAISED_2};
@@ -61,6 +62,18 @@ pub(crate) fn draw(
     if let Some(history) = &ui.history {
         header(canvas, ui, false);
         return history::draw(canvas, chat, ui, history, now);
+    }
+    if let Some(sheet) = &ui.sheet {
+        header(canvas, ui, false);
+        let mut screen = settings::draw(canvas, chat, ui, sheet);
+        // The models' menu opens over the page, for a key that holds a model.
+        if let Some(pick) = &ui.pick {
+            let area = (MARGIN, TOP + 2, h.saturating_sub(1), connect::column(canvas));
+            if let Some((_, spots)) = pick::draw(canvas, pick, chat, ui, area) {
+                screen.spots.extend(spots);
+            }
+        }
+        return screen;
     }
     // The rows the pointer can lift are taken again as this page is painted.
     kept.heads.clear();

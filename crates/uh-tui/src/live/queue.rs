@@ -42,6 +42,7 @@ impl Session {
             Some(Own::Effort) => self.effort(),
             Some(Own::Todo) => self.toggle_todo(),
             Some(Own::Panel) => self.desk.toggle_panel(),
+            Some(Own::Settings) => self.settings(),
             // A side question is asked above, before the box is emptied.
             Some(Own::Btw) | None => {}
         }

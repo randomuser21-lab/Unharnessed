@@ -52,6 +52,7 @@ use crate::view::{Edited, Editing, Ui};
 mod events;
 mod keys;
 mod menus;
+mod setting;
 mod protocol;
 mod queue;
 mod switch;
