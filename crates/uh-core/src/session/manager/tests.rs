@@ -788,10 +788,27 @@ fn the_end_of_the_ref_space_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sessions");
     let mut manager = SessionManager::persisted(tmp.path(), &dir);
-    // A resumed session can already be at the ceiling; stand there directly.
-    manager.next_seq = uh_types::session::MAX_ENTRY_SEQ;
-    let last = manager.append_message(ref_user("last addressable")).unwrap();
-    assert_eq!(manager.get_leaf_id(), Some(last.as_str()));
+    // A resumed session can already be near the ceiling; stand there directly.
+    manager.next_seq = uh_types::session::MAX_ENTRY_SEQ - 2;
+    for index in 0..3 {
+        let id = manager
+            .append_message(ref_user(&format!("last addressable {index}")))
+            .unwrap();
+        assert_eq!(manager.get_leaf_id(), Some(id.as_str()));
+    }
+    // The tail of the space is never claimed by a reservation row (a chunk is
+    // claimed whole, and the row that claims it spends the chunk's top
+    // ordinal), so no content row can collide with one.
+    let seqs: Vec<u64> = manager
+        .get_entries()
+        .iter()
+        .filter_map(FileEntry::seq)
+        .collect();
+    let mut distinct = seqs.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(seqs.len(), distinct.len(), "no ordinal is handed out twice");
+    assert_eq!(distinct.last().copied(), Some(uh_types::session::MAX_ENTRY_SEQ));
     let error = manager
         .append_message(ref_user("one too many"))
         .expect_err("the ref space is spent");

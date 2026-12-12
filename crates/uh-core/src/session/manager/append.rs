@@ -148,7 +148,15 @@ impl SessionManager {
         } else {
             self.next_seq.max(self.seq_reserved_through + 1)
         };
-        let through = (start + SEQ_RESERVATION - 1).min(uh_types::session::MAX_ENTRY_SEQ);
+        let through = start + SEQ_RESERVATION - 1;
+        // The tail of the ref space (the last, partial chunk below
+        // `MAX_ENTRY_SEQ`) is never claimed: a chunk is claimed whole, because
+        // the row that claims it spends the chunk's top ordinal. The few last
+        // ordinals are handed out without a claim, which only matters to a crash
+        // repair of a session already at the end of its addressable life.
+        if through > uh_types::session::MAX_ENTRY_SEQ {
+            return;
+        }
         self.reserving_seq = true;
         let result = self.append_seq_reservation(through);
         self.reserving_seq = false;
