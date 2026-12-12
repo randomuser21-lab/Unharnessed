@@ -244,7 +244,7 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     // system prompt and tool schemas on top, so the third turn lands at ~78 %
     // of the raw window — the eager band, safely under the 95 % backstop and
     // under the combined input+output ceiling.
-    let window = 46_000;
+    let window = 44_000;
     let task_one = blob("FIRST TASK", "first-task-body", 40_000);
     let task_two = blob("SECOND TASK", "second-task-body", 40_000);
     let task_three = blob("THIRD TASK", "third-task-body", 40_000);

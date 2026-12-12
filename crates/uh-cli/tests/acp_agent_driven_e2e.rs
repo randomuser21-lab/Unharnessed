@@ -160,8 +160,9 @@ fn compress_folds_in_place_and_survives_restarts() {
 
     // Three prompts, three long answers (~3 000 tokens per row), then a fourth
     // prompt whose turn carries the fold: the third turn's boundary crosses the
-    // eager band of the 30 000-token window (~79 % of it), which arms the
-    // nudge and opens the window the fourth turn folds in. The same turn asks
+    // eager band of the 28 000-token window while staying under the effective
+    // threshold (window minus the 4 096 reserve), which arms the nudge and opens
+    // the window the fourth turn folds in. The same turn asks
     // for the SAME range twice, so the second call is the documented no-op.
     let first = blob("FIRST PROMPT", "folded-row-1", 12_000);
     let second = blob("SECOND PROMPT", "folded-row-2", 12_000);
@@ -174,7 +175,7 @@ fn compress_folds_in_place_and_survives_restarts() {
         "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
     } });
     let script = serde_json::json!({
-        "contextWindow": 30_000,
+        "contextWindow": 28_000,
         "maxTokens": 512,
         "responses": [
             { "text": first_answer },
