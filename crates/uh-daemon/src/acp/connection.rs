@@ -194,8 +194,10 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         .is_ok();
     // The final namespace snapshot (TS session dispose): the next process
     // that resumes this session revives it. It writes the session, so the
-    // lease is given up only after it (a timed-out teardown leaves the
-    // release to the dead-owner reclaim at process exit).
+    // lease is given up only after it (a timed-out teardown skips the
+    // release here). An abandoned lease is never given up: its writer may
+    // still be alive, and the release keeps the hold for the dead-pid
+    // reclaim.
     mode.engine.dispose_kernel().await;
     if settled {
         mode.release_session_lease().await;
@@ -214,6 +216,18 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         writer.abort();
         let _ = writer.await;
     }
+    // Whatever the teardown left held is given up on the blocking pool:
+    // `SessionLease::drop` runs an fsync and may sleep on guard retries,
+    // which must not happen on a runtime worker. An abandoned lease keeps
+    // its hold (release forgets it) for the dead-pid reclaim.
+    let lease = Arc::clone(&mode.session_lease);
+    let _ = tokio::task::spawn_blocking(move || {
+        lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release();
+    })
+    .await;
     Ok(0)
 }
 

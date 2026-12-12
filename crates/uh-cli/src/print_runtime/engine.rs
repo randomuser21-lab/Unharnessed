@@ -378,7 +378,7 @@ async fn build_session_manager_with_lease(
         // writes it (the fresh-session rule): another process resuming
         // the new file can never become a second writer while this
         // engine appends — the source was only read, never leased.
-        return Ok(lease_fresh_manager(manager));
+        return Ok(lease_fresh_manager(manager).await);
     }
     // main.ts `explicitCwdOverride`: with --cwd, the flag's directory wins
     // over the stored session cwd on resume.
@@ -388,7 +388,7 @@ async fn build_session_manager_with_lease(
             .map_err(|error| render_selector_error(&error))?;
         return match resolved {
             ResolvedSession::Path(path) | ResolvedSession::Local(path) => {
-                let lease = session_open_guard(&path)?;
+                let lease = session_open_guard(&path).await?;
                 // A failed open's early return drops the lease (released),
                 // never leaving an orphaned hold behind.
                 let manager =
@@ -411,22 +411,22 @@ async fn build_session_manager_with_lease(
         let most_recent = find_most_recent_session_for_cwd(&session_dir, &cwd);
         return match most_recent {
             Some(path) => {
-                let lease = session_open_guard(&path)?;
+                let lease = session_open_guard(&path).await?;
                 let manager =
                     open_session_file(&path, &session_dir, &cwd, explicit_cwd_override).await?;
                 Ok((manager, Some(lease)))
             }
-            None => Ok(fresh_session_with_lease(&cwd, &session_dir)),
+            None => Ok(fresh_session_with_lease(&cwd, &session_dir).await),
         };
     }
-    Ok(fresh_session_with_lease(&cwd, &session_dir))
+    Ok(fresh_session_with_lease(&cwd, &session_dir).await)
 }
 
 /// Build a FRESH persisted manager and lease its eagerly selected file
 /// before the engine can write it (the replacement `New` path's rule —
 /// TS leases the freshly created session too, `acquireReplacementLease`):
 /// another process can never claim the first lease while this one writes.
-fn fresh_session_with_lease(
+async fn fresh_session_with_lease(
     cwd: &std::path::Path,
     session_dir: &std::path::Path,
 ) -> (
@@ -434,7 +434,7 @@ fn fresh_session_with_lease(
     Option<uh_daemon::lease::SessionLease>,
 ) {
     let manager = uh_core::session::manager::SessionManager::persisted(cwd, session_dir);
-    lease_fresh_manager(manager)
+    lease_fresh_manager(manager).await
 }
 
 /// Lease a freshly materialized session file before the engine can write
@@ -445,7 +445,7 @@ fn fresh_session_with_lease(
 /// unleased. A fresh file's lease cannot be contended (its uuid is new);
 /// an acquire failure here is environmental (the lease directory), so
 /// the session proceeds with a warning instead of failing startup.
-fn lease_fresh_manager(
+async fn lease_fresh_manager(
     manager: uh_core::session::manager::SessionManager,
 ) -> (
     uh_core::session::manager::SessionManager,
@@ -453,14 +453,26 @@ fn lease_fresh_manager(
 ) {
     let lease = match manager.get_session_file() {
         Some(path) => {
-            match uh_daemon::lease::acquire_runtime_session_lease(
-                path,
-                &crate::config::get_agent_dir(),
-            ) {
-                Ok(lease) => Some(lease),
-                Err(error) => {
+            let path = path.to_path_buf();
+            let agent_dir = crate::config::get_agent_dir();
+            // The acquire sweeps the lease table, takes the guard and may
+            // wait out a slow holder (file I/O and sleeps): keep it off the
+            // async worker, like the ACP admission path.
+            match tokio::task::spawn_blocking(move || {
+                uh_daemon::lease::acquire_runtime_session_lease(&path, &agent_dir)
+            })
+            .await
+            {
+                Ok(Ok(lease)) => Some(lease),
+                Ok(Err(error)) => {
                     crate::stderr_line(&format!(
                         "unharnessed: could not lease the fresh session file: {error:#}"
+                    ));
+                    None
+                }
+                Err(error) => {
+                    crate::stderr_line(&format!(
+                        "unharnessed: could not lease the fresh session file: {error}"
                     ));
                     None
                 }
@@ -480,7 +492,7 @@ fn lease_fresh_manager(
 /// (the one-shot print paths forget it for the process lifetime; a
 /// long-lived ACP connection holds it per session and releases it on
 /// `session/close`).
-fn session_open_guard(
+async fn session_open_guard(
     session_path: &std::path::Path,
 ) -> Result<uh_daemon::lease::SessionLease, String> {
     // The session store is shared between processes (and with the
@@ -498,7 +510,16 @@ fn session_open_guard(
     // writer and forgets it for the process lifetime, whose dead pid
     // the liveness probes treat as released; ACP instead releases it on
     // `session/close`).
-    match uh_daemon::lease::acquire_runtime_session_lease(session_path, &agent_dir) {
+    // The acquire sweeps the lease table, takes the guard and may wait out
+    // a slow holder (seconds of file I/O and sleeps): keep it off the
+    // async worker, like the ACP admission path.
+    let path = session_path.to_path_buf();
+    let acquired = tokio::task::spawn_blocking(move || {
+        uh_daemon::lease::acquire_runtime_session_lease(&path, &agent_dir)
+    })
+    .await
+    .map_err(|error| format!("session lease task failed: {error}"))?;
+    match acquired {
         Ok(lease) => Ok(lease),
         Err(error) => {
             let Some(active) = error.downcast_ref::<uh_daemon::lease::SessionAlreadyActiveError>()

@@ -184,7 +184,18 @@ impl AcpSessionLease {
     /// Drop our hold. `SessionLease::release` is token-checked, so a
     /// replacement lease acquired by another process in the gap is never
     /// removed here.
-    fn release(&mut self) {
+    pub(super) fn release(&mut self) {
+        if self.abandoned {
+            // The abandoned lease may still guard a live writer: giving it
+            // up would admit a second writer on the same file. Leak the
+            // hold so its `Drop` cannot release it either; once this
+            // process is gone, the next acquisition's dead-pid reclaim
+            // removes the directory.
+            if let Some(held) = self.held.take() {
+                std::mem::forget(held);
+            }
+            return;
+        }
         if let Some(held) = self.held.take() {
             held.release();
         }
@@ -238,6 +249,15 @@ impl AcpSessionLease {
                 ))
             }
         }
+    }
+}
+
+impl Drop for AcpSessionLease {
+    fn drop(&mut self) {
+        // Route the field's drop through `release`: an abandoned lease must
+        // not be released by `SessionLease`'s own `Drop` (a live writer may
+        // still own the file; the dead-pid reclaim handles it later).
+        self.release();
     }
 }
 
