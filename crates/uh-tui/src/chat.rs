@@ -27,6 +27,7 @@ use crate::models::{self, Model};
 use crate::motion::{Wave, THOUGHT_COOL, WAVE_FADE};
 use crate::providers::Providers;
 use crate::settings::Settings;
+use crate::skills::Skills;
 use crate::slash::{self, Command};
 use crate::text::{clean, Strip};
 
@@ -327,6 +328,8 @@ pub(crate) struct Chat {
     pub providers: Providers,
     /// The agent's settings.
     pub settings: Settings,
+    /// The skills the agent resolves, and the toggles the screen makes.
+    pub skills: Skills,
     /// The turn the next going back cuts the conversation at, and how the
     /// last one went: the turn it cut at, or why it was refused.
     cut: Option<usize>,

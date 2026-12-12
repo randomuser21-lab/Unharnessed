@@ -146,9 +146,12 @@ impl Chat {
         self.asked.insert(id, Asked::Prompt(turn));
     }
 
-    /// A request about the settings, or about the providers.
+    /// A request about the settings, the skills, or the providers.
     pub(super) fn other(&mut self, id: i64, method: &str, params: &Value) {
         if self.settings.sent(id, method, params) {
+            return;
+        }
+        if self.skills.sent(id, method, params) {
             return;
         }
         self.providers.sent(id, method);
