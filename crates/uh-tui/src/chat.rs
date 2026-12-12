@@ -8,8 +8,10 @@
 //! for
 //! now: one prompt at a time, the messages sent into its turn, the turns
 //! the agent starts on its own, a saved conversation coming back, where
-//! the conversation was compacted. A new agent is a new conversation: it
-//! starts again from nothing when one says who the client is (`initialize`).
+//! the conversation was compacted. A new agent is a new conversation, and so
+//! is a session that opens: it starts again from nothing when one begins
+//! (`anew`, or `Session::begin` for a fresh agent) — never because a frame was
+//! sent.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -318,7 +320,7 @@ pub(crate) struct Chat {
     pub history_error: Option<String>,
     /// The agent that held this conversation is gone: nothing more can be
     /// sent until a new chat starts one. Set with the notice that says it
-    /// stopped, cleared by the new agent's `initialize`.
+    /// stopped, cleared when a conversation begins (`anew`).
     pub gone: bool,
     pub kernel: Kernel,
     /// The providers the agent can use, and the sign-in under way.
@@ -379,6 +381,42 @@ impl Chat {
             .last()
             .filter(|turn| turn.side)
             .map(|_| self.turns.len() - 1)
+    }
+
+    /// A conversation begins: the screen keeps no turn of another one, and the
+    /// session the agent gave for it is not this one's. What was asked of the
+    /// agent itself — its settings, its providers, its commands, the folder's
+    /// saved conversations, the requests still waiting for an answer — is not a
+    /// conversation and stays, so this can run on an agent the screen has
+    /// already talked to. Idempotent: a screen with no conversation is already
+    /// so.
+    pub(crate) fn anew(&mut self) {
+        self.turns.clear();
+        self.usage = None;
+        self.model = None;
+        self.effort = None;
+        self.efforts.clear();
+        self.models.clear();
+        self.chosen = None;
+        self.maker = None;
+        self.session = None;
+        self.saved = None;
+        self.loading = false;
+        self.restored = false;
+        self.cut = None;
+        self.rewound = None;
+        self.sent_turn = None;
+        self.live = None;
+        self.ids.clear();
+        self.streaming = None;
+        self.thinking = None;
+        self.compacting = None;
+        self.steering.clear();
+        self.back.clear();
+        self.gone = false;
+        self.nudged = None;
+        self.forced = None;
+        self.plan = crate::todo::Panel::default();
     }
 
     /// Drop the trailing side turn(s); the main conversation is untouched.

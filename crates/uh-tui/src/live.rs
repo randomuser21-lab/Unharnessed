@@ -285,8 +285,11 @@ impl Session {
         self.out(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
     }
 
-    /// The first request: who the client is.
+    /// The first request: who the client is. A new agent holds no conversation,
+    /// so what the screen kept of the last one goes here, as the agent starts —
+    /// not with the handshake, which says hello more than once.
     pub(super) fn begin(&mut self) {
+        self.chat = Chat::default();
         let id = self.ask(
             "initialize",
             &json!({
