@@ -1,6 +1,6 @@
 //! A generic byte scratchpad for the REPL: a disk-backed key -> content map
 //! the agent can stash bulk text in and read back, exposed as three host
-//! requests (`context.compress` / `context.decompress` / `context.search`).
+//! requests (`scratchpad.put` / `scratchpad.get` / `scratchpad.find`).
 //!
 //! This is NOT the compaction mechanism. Dynamic compaction lives on the
 //! session journal (`compress` / `decompress` / `search_context` /
@@ -16,8 +16,16 @@
 //! name, so it can never escape the directory) and lives under the session
 //! directory, so a new cell or a restored kernel reads the same blobs. The
 //! logic is host-side and disk-backed; each REPL coroutine is a thin
-//! `rlm.host_request` over the `context.*` handlers in
-//! [`handle_context_host_request`].
+//! `rlm.host_request` over the `scratchpad.*` handlers in
+//! [`handle_scratchpad_host_request`].
+//!
+//! The names are `put`/`get`/`find` on purpose: the byte utility used to be
+//! called `compress`/`decompress`/`search_context`, i.e. three of the four ACP
+//! tool names, so `rlm.compress(key, content)` looked like the compaction
+//! tool, succeeded, returned a tombstone and folded NOTHING. A silent false
+//! success is the worst failure a tool name can cause, so the scratchpad is
+//! not reachable under a compaction name any more — on the wire
+//! (`scratchpad.*`) or in Python (`rlm.stash.*`).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -42,7 +50,7 @@ pub struct StoredContext {
     pub created_at_millis: u64,
 }
 
-/// One `Scratchpad::search` hit.
+/// One [`Scratchpad::find`] hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchHit {
     pub key: String,
@@ -97,9 +105,9 @@ impl Scratchpad {
     ///
     /// Returns an error when `key` is empty or the store file cannot be
     /// written.
-    pub fn compress(&self, key: &str, content: &str) -> anyhow::Result<StoredContext> {
+    pub fn put(&self, key: &str, content: &str) -> anyhow::Result<StoredContext> {
         if key.is_empty() {
-            anyhow::bail!("compress key must be a non-empty string");
+            anyhow::bail!("scratchpad key must be a non-empty string");
         }
         let record = StoredContext {
             key: key.to_string(),
@@ -119,7 +127,7 @@ impl Scratchpad {
     ///
     /// Returns an error when the store file exists but cannot be read or
     /// parsed.
-    pub fn decompress(&self, key: &str) -> anyhow::Result<Option<StoredContext>> {
+    pub fn get(&self, key: &str) -> anyhow::Result<Option<StoredContext>> {
         if key.is_empty() {
             anyhow::bail!("decompress key must be a non-empty string");
         }
@@ -140,7 +148,7 @@ impl Scratchpad {
     /// # Errors
     ///
     /// Returns an error when a store file cannot be read or parsed.
-    pub fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+    pub fn find(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
@@ -209,7 +217,7 @@ impl Scratchpad {
 #[must_use]
 pub fn tombstone(record: &StoredContext) -> String {
     format!(
-        "[compressed {:?}: {} chars stored. await decompress({:?}) to restore, \\\nawait search_context({:?}) to find it]",
+        "[stashed {:?}: {} chars stored on disk, out of context. await rlm.stash.get({:?}) to \\\nrestore, await rlm.stash.find({:?}) to find it]",
         record.key, record.chars, record.key, record.key
     )
 }
@@ -258,13 +266,13 @@ fn write_record_atomic(file: &Path, record: &StoredContext) -> anyhow::Result<()
     Ok(())
 }
 
-/// Handle a `context.*` host request from the kernel REPL.
+/// Handle a `scratchpad.*` host request from the kernel REPL.
 ///
 /// # Errors
 ///
 /// Returns an error on an unknown request type, a malformed payload, or a store
 /// IO/parse failure.
-pub fn handle_context_host_request(
+pub fn handle_scratchpad_host_request(
     request_type: &str,
     payload: &serde_json::Value,
     session: &SessionManager,
@@ -272,7 +280,7 @@ pub fn handle_context_host_request(
     let scratchpad = Scratchpad::under_session(session.get_session_dir());
     let record = payload.as_object().cloned().unwrap_or_default();
     match request_type {
-        "context.compress" => {
+        "scratchpad.put" => {
             let key = record
                 .get("key")
                 .and_then(serde_json::Value::as_str)
@@ -281,7 +289,7 @@ pub fn handle_context_host_request(
                 .get("content")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let stored = scratchpad.compress(key, content)?;
+            let stored = scratchpad.put(key, content)?;
             Ok(serde_json::json!({
                 "key": stored.key,
                 "chars": stored.chars,
@@ -289,12 +297,12 @@ pub fn handle_context_host_request(
                 "placeholder": tombstone(&stored),
             }))
         }
-        "context.decompress" => {
+        "scratchpad.get" => {
             let key = record
                 .get("key")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            match scratchpad.decompress(key)? {
+            match scratchpad.get(key)? {
                 Some(stored) => Ok(serde_json::json!({
                     "found": true,
                     "key": stored.key,
@@ -304,14 +312,14 @@ pub fn handle_context_host_request(
                 None => Ok(serde_json::json!({ "found": false, "key": key })),
             }
         }
-        "context.search" => {
+        "scratchpad.find" => {
             let query = record
                 .get("query")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let hits = scratchpad.search(query)?;
+            let hits = scratchpad.find(query)?;
             Ok(serde_json::json!({ "hits": hits }))
         }
-        _ => anyhow::bail!("unknown context request type \"{request_type}\""),
+        _ => anyhow::bail!("unknown scratchpad request type \"{request_type}\""),
     }
 }

@@ -345,7 +345,14 @@ fn os_name() -> &'static str {
 /// compression rules, the guard against reading a summary as a live
 /// instruction, and the four tools. Every borrowed text lives in
 /// [`super::compress_tools`] (billion-context, MIT); this function only
-/// assembles it, so nothing here can drift from the tool descriptions.
+/// assembles it.
+///
+/// The four tool DESCRIPTIONS are deliberately NOT copied here: the provider
+/// already sends each tool's description with its schema, so reciting them in
+/// the system prompt charged the same ~370 tokens twice per request (measured
+/// in `tests/prompt_guards.rs::acp_section_stays_cheap`). The roster names the
+/// four tools and points at their descriptions; every literal argument form
+/// lives in the one description that owns it.
 fn acp_section() -> String {
     format!(
         "# Dynamic Context Compaction (ACP)\n\n\
@@ -354,21 +361,16 @@ fn acp_section() -> String {
 {when_not}\n\n\
 {how_to}\n\n\
 TOOLS\n\n\
-You have four context-management tools:\n\n\
-- `compress` — {compress}\n\
-- `decompress` — {decompress} Example: decompress({{ blockIds: [\"b3\"] }}) or decompress({{ blockIds: [\"b3\"], toFile: \"path\" }}).\n\
-- `search_context` — {search} Example: search_context({{ query: \"auth token refresh\" }}).\n\
-- `acp_status` — {status}\n\n\
+Four context-management tools — `compress` folds consumed ranges into a summary \
+(its description holds the content form), `decompress` brings content back, \
+`search_context` finds a block by keyword, `acp_status` reads context usage and \
+what is still foldable.\n\n\
 {one_call}\n\n\
 {summaries}\n",
         tags = compress_tools::ACP_TAGS,
         philosophy = compress_tools::COMPRESS_PHILOSOPHY,
         when_not = compress_tools::WHEN_NOT_TO_COMPRESS,
         how_to = compress_tools::HOW_TO_COMPRESS_SHORT,
-        compress = compress_tools::COMPRESS_DESCRIPTION,
-        decompress = compress_tools::DECOMPRESS_DESCRIPTION,
-        search = compress_tools::SEARCH_CONTEXT_DESCRIPTION,
-        status = compress_tools::ACP_STATUS_DESCRIPTION,
         one_call = compress_tools::ONE_CALL_HINT,
         summaries = compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
     )
