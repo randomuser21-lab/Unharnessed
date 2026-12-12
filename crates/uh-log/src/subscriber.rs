@@ -259,6 +259,26 @@ fn render(value: &Value) -> String {
     }
 }
 
+/// The longest field value the sink keeps, in bytes. A value is whatever the
+/// caller passed (`#[instrument]` fields carry whole payloads — an ipython
+/// tool's source, a prompt), it is held for the span's lifetime and written on
+/// a single line, so past this bound it is cut and marked.
+const MAX_FIELD_BYTES: usize = 4096;
+
+/// Cut a formatted value to [`MAX_FIELD_BYTES`] on a character boundary.
+fn bounded(mut text: String) -> String {
+    if text.len() <= MAX_FIELD_BYTES {
+        return text;
+    }
+    let mut end = MAX_FIELD_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...(truncated)");
+    text
+}
+
 /// The event's fields. `record_debug` covers the `message` field (recorded as
 /// `format_args!`) and every non-primitive value.
 struct Visitor<'a>(&'a mut Map<String, Value>);
@@ -267,13 +287,13 @@ impl Visit for Visitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         self.0.insert(
             field.name().to_string(),
-            Value::String(format!("{value:?}")),
+            Value::String(bounded(format!("{value:?}"))),
         );
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
         self.0
-            .insert(field.name().to_string(), Value::String(value.to_string()));
+            .insert(field.name().to_string(), Value::String(bounded(value.to_string())));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
