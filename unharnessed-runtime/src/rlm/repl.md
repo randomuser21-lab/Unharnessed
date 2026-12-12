@@ -1,10 +1,10 @@
 # REPL runtime protocol
 
-`python -m rlm.repl` starts a CPython REPL runtime that executes code cells in
-one persistent `__main__` namespace on a single asyncio event loop. The wire
-format is newline-delimited JSON: one object per line, UTF-8, no other framing.
-The current protocol version is `3`; the runtime announces it in the `ready`
-event.
+`python -m rlm.repl` starts a CPython REPL runtime (Python 3.11+) that executes
+code cells in one persistent `__main__` namespace on a single asyncio event
+loop. The wire format is newline-delimited JSON: one object per line, UTF-8, no
+other framing. The current protocol version is `3`; the runtime announces it in
+the `ready` event.
 
 ## Channels
 
@@ -23,6 +23,14 @@ event.
 - fd 0 is rebound to `/dev/null` after the reader thread takes it, so user
   `input()` sees EOF instead of consuming protocol frames.
 
+## Wire encoding
+
+Frames are UTF-8 JSON objects, one per line. The runtime serializes its event
+frames compactly (no spaces after `,` or `:`), except the `data` payload of
+`display` and `host_request` events, which is serialized separately with
+Python's default separators (`", "` and `": "`) and shipped verbatim. The host
+may format requests freely; the runtime parses any valid JSON.
+
 ## Requests
 
 | Request | Fields |
@@ -31,22 +39,28 @@ event.
 | `interrupt` | `{"type":"interrupt","id"?:str}` — no reply |
 | `host_reply` | `{"type":"host_reply","id":str,"data":{"status":"ok","result":{...}}}` or an error envelope — no reply |
 | `snapshot` | `{"type":"snapshot","id":str,"path":str,"manifest_path":str,"max_bytes"?:int,"max_variable_bytes"?:int,"prune_oversized"?:bool}` |
-| `restore` | `{"type":"restore","id":str,"path":str}` |
+| `restore` | `{"type":"restore","id":str,"path":str,"max_bytes"?:int,"max_variable_bytes"?:int,"replace"?:bool}` |
 | `list_names` | `{"type":"list_names","id":str}` |
-| `mcp_status` | `{"type":"mcp_status","id":str,"servers":[str,...],"timeout_ms"?:number}` — host-side view query: per-server tool listing (opens each server on demand, bounded by `timeout_ms` per server; default 10s); the `done` frame carries `connections: [{server, tools: [{name, description}] | null, error: str | null}]` |
-| `bash_activity` | `{"type":"bash_activity","id":str,"action":"list"|"tail"|"kill"|"kill_all","activityId"?:str,"lines"?:int}` — out-of-band even during a running cell; tail lines 1–200, response capped at 16 KiB; opaque IDs resolve only against this kernel’s handles |
-| `cwd` | `{"type":"cwd","id":str}` — out-of-band even during a running cell; the `done` frame carries `cwd: str`, the kernel's current working directory (tracks `os.chdir()`), so host-side tools that shell out run where the kernel actually is |
+| `mcp_status` | `{"type":"mcp_status","id":str,"servers":[str,...],"timeout_ms"?:number}` — host-side view query: per-server tool listing (opens each server on demand). At most 8 servers are listed (the rest of the list is ignored), `timeout_ms` is clamped to 1 ms–60 s per server (default 10 s), and the whole request is bounded by a 120 s deadline; the `done` frame carries `connections: [{server, tools: [{name, description}] | null, error: str | null}]` |
+| `bash_activity` | `{"type":"bash_activity","id":str,"action":"list"|"tail"|"kill"|"kill_all","activityId"?:str,"lines"?:int}` — out-of-band even during a running cell; tail lines 1–200 (default 50), every response capped at 16 KiB; `id` and `activityId` are limited to 256 characters; opaque IDs resolve only against this kernel’s handles |
+| `task_activity` | `{"type":"task_activity","id":str,"action":"list"|"cancel"|"kill_all","target"?:str}` — out-of-band even during a running cell; `target` is required for `cancel`; `id` and `target` are limited to 256 characters |
+| `variables` | `{"type":"variables","id":str}` — out-of-band; the `done` frame carries `variables`, one row per user-defined name |
+| `variable_preview` | `{"type":"variable_preview","id":str,"name":str}` — out-of-band; the `done` frame carries `preview`, `style` (`"text"` or `"code"`) and `truncated`; `id` and `name` are limited to 256 characters |
 | `shutdown` | `{"type":"shutdown","id"?:str}` |
 
-Requests other than `interrupt`, `host_reply`, `bash_activity`, and `cwd` run strictly in order, one at
-a time. A malformed line
+Requests other than `interrupt`, `host_reply`, `bash_activity`,
+`task_activity`, `variables`, and `variable_preview` run strictly in order, one
+at a time. The out-of-band requests bypass the cell FIFO so they answer even
+while a cell (or a detached task holding the loop) runs. A malformed line
 produces `{"event":"error","id":null,"ename":"ProtocolError",...}` and the
-runtime keeps serving. Closing stdin is equivalent to `shutdown`.
+runtime keeps serving. Closing stdin is an EOF shutdown: like `shutdown`, but
+the runtime first flushes a final best-effort snapshot (see `Shutdown`).
 
 ## Events
 
-- `{"event":"ready","protocol":3,"python":"3.13.11"}` — sent once at startup;
-  the handshake. No banner precedes it.
+- `{"event":"ready","protocol":3,"python":"3.12.4"}` — sent once at startup;
+  the handshake. `python` is the running interpreter's version (`3.11+`). No
+  banner precedes it.
 - `{"event":"stdout"|"stderr","id":str|null,"text":str}` — captured output.
   `id` is the cell whose Python execution context performed the write; asyncio
   tasks inherit the spawning cell's id (even after that cell finished). `null`
@@ -79,17 +93,28 @@ runtime keeps serving. Closing stdin is equivalent to `shutdown`.
   adds `saved`, `skipped`, `pruned`, `bytes`, and `background` (a task, loop
   callback or thread a cell started may still change the namespace, so the
   host must not reuse this snapshot later); a restore `done` adds `restored`,
-  `failed`; a `list_names` `done` adds `names`; a failed snapshot/restore adds
-  `reason`. An `execute` `done` also carries an optional `resource` object when
-  `UH_RESOURCE_STATS=1` (see the `Resource stats` section below). Bash activity
-  `done` carries `activities` (list), `tail` (tail) or `killed` (kill);
-  `status:"error"` with `reason` on unknown IDs.
-  The daemon advertises `kernel_bash_activity`; clients poll `list_kernel_bash`
-  for updates (no push events). Each row contains opaque `id`, `command`,
-  `pid`, `durationMs`, and `status` (`running` or `finished`). Finished rows
-  are retained for the latest 64 completions within a live kernel only; restart
-  invalidates all IDs. `tail_kernel_bash` returns `{id,tail}`, and
-  `kill_kernel_bash` returns `{id,killed}`. Neither action accepts a PID.
+  `failed`; a `list_names` `done` adds `names`; an `mcp_status` `done` adds
+  `connections`; a failed snapshot/restore adds `reason`. An `execute` `done`
+  also carries an optional `resource` object when `UH_RESOURCE_STATS=1` (see
+  the `Resource stats` section below).
+  Bash activity `done` carries `activities` (list), or `activityId` plus `tail`
+  (tail), or `activityId` plus `killed` (kill), or `killed` (kill_all, an
+  integer count); `status:"error"` with `reason` on an unknown ID or invalid
+  action. A list row is
+  `{id, command, pid, startedAt, durationMs, status: "running"|"finished", exitCode, background, killed}`.
+  Finished rows are retained for the latest 64 completions within a live
+  kernel only; restart invalidates all IDs. Neither action accepts a PID.
+  Task activity `done` carries `background` (list) for `list`, `cancelled`
+  (bool) for `cancel`, and `cancelled` (the list of stopped IDs) for
+  `kill_all`. A background row is
+  `{id, kind: "task"|"thread"|"bash", state, createdByCell, detached, cancellable}`,
+  and a bash row also carries `command`; threads report `cancellable: false`.
+  A `variables` `done` carries `variables`, rows of `{name, type, rev}` plus
+  `value`, `signature`, or `len`+`unit`, and `shape`+`dtype` for array/frame
+  types, in creation order and capped at 200 rows. A `variable_preview` `done`
+  carries `preview`, `style` and `truncated`; it is refused (`status:"error"`
+  with a `reason`) while a cell runs (`busy`), for an unknown variable, or when
+  the value cannot be shown within 2 s.
   Restoring a missing file reports `status:"ok"` with empty
   `restored`/`failed` lists and `reason:"snapshot not found"`.
 
@@ -99,6 +124,22 @@ with a marker byte sequence awaited in the pumps, so every byte the cell wrote
 synchronously — including direct fd writes — precedes its `done`. Ordering
 between a cell's Python-level writes and its raw fd writes is not guaranteed
 (two channels).
+
+## Errors
+
+Protocol errors are answered with
+`{"event":"error","id":null,"ename":"ProtocolError","evalue":str,"traceback":[]}`
+and no `done`: a malformed line, a non-object request, an unknown `type`,
+missing or mistyped required fields, an unknown action, oversized IDs, or a
+duplicate in-flight request ID. The runtime keeps serving.
+
+A handler failure is reported differently. A queued request gets an `error`
+event under its own ID followed by `done` with `status:"error"`
+(snapshot/restore add a `reason`). Out-of-band requests (`bash_activity`,
+`task_activity`, `variables`, `variable_preview`) answer with `done`
+`status:"error"` and a `reason` only. A cell's own exception is reported
+through its `execute` ID as an `error` event followed by `done`
+`status:"error"`, and the kernel keeps serving.
 
 ## Resource stats (opt-in)
 
@@ -121,6 +162,14 @@ in `linecache` under `<cell-N>`, so tracebacks show the offending source line.
 Tracebacks are plain `traceback` formatting with the runtime's own frames
 stripped, keeping cell and library frames; no colors, no decoration.
 
+`UH_CELL_CPU_BUDGET_S` (seconds, default `0` = disabled) bounds a cell's CPU
+use: when set, the runtime arms `ITIMER_VIRTUAL` for each execute and routes
+`SIGVTALRM` through the interrupt path, so an over-budget cell ends with a
+`KeyboardInterrupt` error and `done` `status:"error"` while the kernel keeps
+serving. The timer counts process CPU across all threads, excludes time spent
+sleeping, and is disarmed when the cell finishes. It requires
+`setitimer`/`SIGVTALRM` (POSIX).
+
 ## Interrupt
 
 `{"type":"interrupt"}` raises `KeyboardInterrupt` in the running cell. Without
@@ -135,9 +184,6 @@ or unknown requests are dropped.
 
 Delivery: the reader thread sends SIGINT to the main thread (also the loop
 thread); the handler asks asyncio which task's step the signal interrupted.
-On Windows (no `signal.pthread_kill`) the reader instead cancels the active
-cell task on the loop, so await-suspended cells interrupt normally but cells
-blocked in synchronous code cannot be broken (best-effort parity):
 
 - The active cell's own task is mid-step (sync bytecode such as a `time.sleep`
   loop, or a blocking syscall such as `selectors.select()` woken by EINTR):
@@ -175,31 +221,77 @@ in-flight execute. Replies for unknown ids, or for a request whose awaiting
 cell was cancelled, are dropped. `rlm.repl.is_active()` reports whether the
 process is serving the protocol (importing the module does not count).
 
+## Background work
+
+`rlm.repl.background(action, target=None)` inspects or stops work a cell left
+running after its `done`: `list` returns rows with IDs usable by `cancel`;
+`cancel` takes one such ID; `kill_all` cancels every cell-spawned task and
+stops every running bash handle. Threads expose their state but cannot be
+killed cooperatively, so they are reported with `cancellable: false` and never
+claimed as stopped. The `task_activity` request is the out-of-band wire form of
+the same API.
+
 ## Snapshot / restore
 
-`snapshot` serializes the user namespace with `dill` (recurse mode), one name
-at a time: `_`-prefixed names and
-`{rlm, mcp, bash, asyncio, In, Out, get_ipython, exit, quit, open}` are always
-skipped; a name whose pickle exceeds `max_variable_bytes` or would push the
-total over `max_bytes` is skipped and reported. With `prune_oversized`, only
-names exceeding the per-variable cap (`max_variable_bytes`) are also deleted
-from the namespace and listed in `pruned`; names skipped for the aggregate
-`max_bytes` cap are reported in `skipped` but kept in the namespace. The
-payload is written atomically (tmp file + `os.replace`) and a JSON manifest
-(`version`, `savedNames`, `skipped`, `pruned`, `bytes`, `pythonVersion`,
-`timestamp`) is written to `manifest_path`. A manifest write failure fails the
-snapshot (and nothing is pruned).
+`snapshot` serializes the user namespace one name at a time with `dill`
+(recurse mode), or with `cloudpickle` for large builtin containers of atoms:
+`_`-prefixed names and
+`{rlm, mcp, bash, bg, asyncio, In, Out, get_ipython, exit, quit, open}` are
+always skipped; a name whose pickle exceeds `max_variable_bytes` or would push
+the total over `max_bytes` is skipped and reported (`skipped` rows are
+`{name, reason}`). With `prune_oversized`,
+only names exceeding the per-variable cap (`max_variable_bytes`) are also
+deleted from the namespace and listed in `pruned`; names skipped for the
+aggregate `max_bytes` cap are reported in `skipped` but kept in the namespace.
 
-`restore` loads the payload and revives each name independently; a missing
-file yields an ok empty restore with `reason:"snapshot not found"`, a corrupt
-file fails with a `reason`, and per-name failures are listed in `failed`.
-Names `In`, `Out`, and `get_ipython` in a payload are never restored. `dill` is imported lazily; when unavailable, snapshot and restore
-fail with `status:"error"` and a `reason`.
+The payload is framed: the magic line `UNHARNESSED-KERNEL-SNAPSHOT-V1`,
+followed by records `[4-byte little-endian name length][name UTF-8][8-byte
+little-endian blob length][blob]`. Each blob starts with a one-byte codec tag:
+`c` (cloudpickle) or `d` (dill); an untagged blob is a legacy dill pickle. The
+defaults are `max_bytes` = 256 MiB (aggregate) and `max_variable_bytes` = 16
+MiB (per variable). The payload is written atomically (tmp file +
+`os.replace`) and a JSON manifest (`version`, `savedNames`, `skipped`,
+`pruned`, `bytes`, `pythonVersion`, `timestamp`) is written to
+`manifest_path`; `path` and `manifest_path` must differ after symlink
+resolution. A manifest write failure fails the snapshot (and nothing is
+pruned).
+
+`restore` reads the payload under the same caps (`max_bytes` /
+`max_variable_bytes` bound each record read, defaulting to the snapshot
+defaults) and revives each name independently; a file without the magic is
+treated as one legacy dill-pickled dict. A missing file yields an ok empty
+restore with `reason:"snapshot not found"`, a corrupt or truncated file fails
+with a `reason`, and per-name failures are listed in `failed` as
+`{name, reason}` rows. Names `In`,
+`Out`, and `get_ipython` in a payload are never restored; the injected surface
+and `_`-prefixed names are preserved. `dill` is imported lazily; when
+unavailable, snapshot and restore fail with `status:"error"` and a `reason`.
+
+`replace` (bool, default `false`) is validated, but this runtime applies a
+restore the same way in both modes: user-defined names absent from the snapshot
+are dropped before the revived names are applied. (The host contract describes
+`replace: false` as a merge; the runtime's wholesale clear is what keeps a new
+session from inheriting a prior session's phantom variables.)
 
 `list_names` replies with `done` carrying `names`: the sorted user-defined
 top-level names under the same filter the snapshot applies.
 
 ## Shutdown
 
-`shutdown` (or stdin EOF) kills live `rlm.bash` child process groups, replies
-`done` (when the request carried an id), stops the loop, and exits 0.
+`shutdown` (or stdin EOF) closes MCP children, kills live `rlm.bash` child
+process groups, replies `done` (when the request carried an id), stops the
+loop, and exits 0. EOF additionally flushes the current namespace to the
+last committed snapshot target (best effort, atomically staged, and only when
+this process already committed a snapshot) so a host that died without a
+graceful dispose loses nothing after its last debounced snapshot; an explicit
+`shutdown` does not, because the host is expected to have flushed its own
+final snapshot first. Both fail pending `host_request` calls.
+
+## Owner watchdog
+
+A daemon thread watches the process that owns the kernel
+(`UNHARNESSED_KERNEL_OWNER_PID`, defaulting to the parent at startup). When
+that process disappears, the watchdog kills the live bash handles and
+terminates the runtime with `os._exit(1)` from the watchdog thread itself, so
+a synchronous cell monopolizing the loop cannot delay it. This is the backstop
+for a host crash; a graceful host sends `shutdown`.
