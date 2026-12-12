@@ -316,7 +316,7 @@ async fn subscribe_engine_events(
                         let update = AcpSessionUpdate::SessionInfoUpdate {
                             meta: super::meta::unharnessed_meta(&UnharnessedSessionMeta {
                                 turn_start: Some(super::meta::UnharnessedTurnStartMeta {
-                                    origin: "steer".to_string(),
+                                    origin: uh_types::acp::meta::turn_origin::STEER.to_string(),
                                     wake: None,
                                     rewind_to,
                                 }),

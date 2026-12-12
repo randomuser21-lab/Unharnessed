@@ -129,7 +129,7 @@ impl Chat {
         let rewind = start.rewind_to.clone();
         // A turn of the conversation the agent replays: its prompt follows.
         let ours = if self.loading { None } else { self.sent_turn };
-        if origin == wire::ORIGIN_STEER && !self.loading {
+        if origin == uh_types::acp::meta::turn_origin::STEER && !self.loading {
             return self.joined(now, agent_turn, rewind);
         }
         if origin == turn_origin::PROMPT {

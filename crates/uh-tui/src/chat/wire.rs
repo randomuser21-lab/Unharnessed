@@ -42,11 +42,6 @@ pub(super) const WAKE_BASH: &str = "bash";
 pub(super) const WAKE_IPYTHON: &str = "ipython";
 pub(super) const WAKE_QUOTA: &str = "quota";
 
-/// A turn a steered message joined: the fourth `turnStart.origin`, which
-/// `uh_types::acp::meta::turn_origin` does not name yet (the daemon writes it
-/// by hand in `crates/uh-daemon/src/acp/session.rs`).
-pub(super) const ORIGIN_STEER: &str = "steer";
-
 // The kernel's own requests and notifications (`crates/uh-daemon/src/acp/kernel.rs`).
 pub(super) const KERNEL_CHANGED: &str = "_unharnessed/kernel/changed";
 pub(super) const KERNEL_RESTORED: &str = "_unharnessed/kernel/restored";

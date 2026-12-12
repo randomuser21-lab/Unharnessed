@@ -296,6 +296,9 @@ pub mod turn_origin {
     pub const WAKE: &str = "wake";
     /// A side question (`/btw`): answered, but not written to the session log.
     pub const SIDE: &str = "side";
+    /// A message steered into the running turn (`_unharnessed/session/steer`)
+    /// joined it here.
+    pub const STEER: &str = "steer";
 }
 
 /// What the session has used, for the panel's context gauge: published
@@ -363,8 +366,8 @@ pub struct UnharnessedThinkingMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedTurnStartMeta {
-    /// What started the turn: [`turn_origin`]'s values -- a prompt, a wake, or
-    /// a side question (`/btw`).
+    /// What started the turn: [`turn_origin`]'s four values -- a prompt, a
+    /// wake, a side question (`/btw`), or a message steered into the turn.
     pub origin: String,
     /// What woke the agent: `bash` (a detached `bash()` finished) or `quota`
     /// (a provider usage limit reset).
