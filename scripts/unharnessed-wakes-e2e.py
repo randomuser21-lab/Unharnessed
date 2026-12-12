@@ -194,7 +194,7 @@ check("-p wakes on a background bash() completion",
 marker = f"wake-limit-{os.getpid()}"
 code, seconds, _ = run_print("print_wait_limit", [
     call(f'h = bash("sleep 60; echo {marker}")'), "started a long command"],
-    ["--mode", "text", "--no-session", "--background-wait-ms", "1500", "start a long command"])
+    ["--no-session", "--background-wait-ms", "1500", "start a long command"])
 time.sleep(1)
 deadline = time.time() + 10
 alive = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()

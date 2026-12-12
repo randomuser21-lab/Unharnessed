@@ -67,11 +67,11 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
         &["--fork", "abc"],
         &["--resume", ""],
     ] {
-        let launch = [chose, &["--verbose"]].concat();
+        let launch = [chose, &["--provider", "openai"]].concat();
         for on in [AgentOn::New, AgentOn::Saved] {
             assert_eq!(
                 for_agent_on(&launch, on),
-                ["--verbose", "--mode", "acp"],
+                ["--provider", "openai", "--mode", "acp"],
                 "{chose:?}"
             );
         }
@@ -81,8 +81,8 @@ fn agent_args_for_another_conversation_drop_what_chose_the_first() {
     // starts on a new conversation, and the option after it stays.
     for on in [AgentOn::Launch, AgentOn::New, AgentOn::Saved] {
         assert_eq!(
-            for_agent_on(&["--resume", "--verbose"], on),
-            ["--verbose", "--mode", "acp"]
+            for_agent_on(&["--resume", "--provider", "openai"], on),
+            ["--provider", "openai", "--mode", "acp"]
         );
     }
     assert_eq!(for_agent_on(&["-r"], AgentOn::Launch), ["--mode", "acp"]);
@@ -129,8 +129,13 @@ fn agent_args_keep_the_options_and_drop_what_the_client_sends() {
     assert_eq!(read.mode, Some(Mode::Acp));
 
     // The internal marker is not an argument a process can be started with.
-    let (out, _) = for_agent(&[INTERNAL_RUNTIME_COMMAND_MARKER, "--verbose", "hello"]);
-    assert_eq!(out, ["--verbose", "--mode", "acp"]);
+    let (out, _) = for_agent(&[
+        INTERNAL_RUNTIME_COMMAND_MARKER,
+        "--provider",
+        "openai",
+        "hello",
+    ]);
+    assert_eq!(out, ["--provider", "openai", "--mode", "acp"]);
 }
 
 #[test]
@@ -157,7 +162,7 @@ fn print_consumes_next_message() {
 #[test]
 fn resume_accepts_selector_bare_and_equals() {
     assert_eq!(parse(&["-r", "abc"]).resume.as_deref(), Some("abc"));
-    assert!(parse(&["--resume", "--verbose"]).resume_bare);
+    assert!(parse(&["--resume", "--provider", "openai"]).resume_bare);
     assert_eq!(parse(&["--resume=abc"]).resume.as_deref(), Some("abc"));
     assert!(parse(&["--resume="]).resume_bare);
     // A selector starting with - or @ stays bare.
@@ -226,13 +231,13 @@ fn value_flag_consumes_at_value_and_fork_equals_selects() {
     assert_eq!(parsed.model.as_deref(), Some("@x"));
     assert_eq!(parsed.file_args.len(), 0);
     // `--fork=<id>` is a selecting argument (dropped for New/Saved).
-    let launch = ["--fork=abc", "--verbose"];
+    let launch = ["--fork=abc", "--provider", "openai"];
     let args: Vec<String> = launch
         .iter()
         .map(std::string::ToString::to_string)
         .collect();
     let out = agent_args(&args, &parse_args(&args), AgentOn::New);
-    assert_eq!(out, ["--verbose", "--mode", "acp"]);
+    assert_eq!(out, ["--provider", "openai", "--mode", "acp"]);
 }
 
 #[test]

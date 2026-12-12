@@ -138,14 +138,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         argc = args.len(),
         log = uh_log::log_path().map_or_else(|| "-".to_string(), |path| path.display().to_string()),
     );
-    let offline_mode = args.iter().any(|arg| arg == "--offline")
-        || crate::config::is_truthy_env_flag(
-            std::env::var(crate::config::ENV_OFFLINE).ok().as_deref(),
-        );
-    if offline_mode {
-        std::env::set_var(crate::config::ENV_OFFLINE, "1");
-    }
-
     // Install-time kernel preparation (TS cli-main.ts): the installer invokes
     // `unharnessed --unharnessed-bootstrap` after extracting a release, so
     // the venv is ready before the first session.

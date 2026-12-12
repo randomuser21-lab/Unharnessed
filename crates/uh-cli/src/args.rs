@@ -70,8 +70,6 @@ pub struct Args {
     pub version: bool,
     pub no_session: bool,
     pub print: bool,
-    pub offline: bool,
-    pub verbose: bool,
     /// `true` when `--resume` was given without a selector.
     pub resume_bare: bool,
     // ---- Value and list options ----
@@ -131,7 +129,7 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
         error
             .get(ContextKind::InvalidArg)
             .and_then(|value| match value {
-                // clap records `--mode <text|json|acp>`; the TS product named only
+                // clap records `--mode <json|acp>`; the TS product named only
                 // the flag, so keep the part before the first space.
                 clap::error::ContextValue::String(text) => Some(
                     text.split_once(' ')
@@ -193,8 +191,6 @@ pub fn parse_args(args: &[String]) -> Args {
     };
 
     result.print = matches.get_flag("print");
-    result.offline = matches.get_flag("offline");
-    result.verbose = matches.get_flag("verbose");
     result.continue_ = matches.get_flag("continue_");
     result.no_session = matches.get_flag("no_session");
     result.version = matches.get_flag("version");
@@ -288,8 +284,6 @@ fn finish(result: Args) -> Args {
         continue_ = result.continue_,
         resume = result.has_resume(),
         no_session = result.no_session,
-        verbose = result.verbose,
-        offline = result.offline,
         list_models = result.list_models.is_some(),
         messages = result.messages.len(),
         file_args = result.file_args.len(),

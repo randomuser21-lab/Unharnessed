@@ -27,7 +27,7 @@ pub(super) struct Cli {
     /// Select the output mode (default: text)
     #[arg(
         long = "mode",
-        value_name = "text|json|acp",
+        value_name = "json|acp",
         help_heading = "Run options"
     )]
     mode: Option<String>,
@@ -41,12 +41,6 @@ pub(super) struct Cli {
         help_heading = "Run options"
     )]
     background_wait_ms: Option<String>,
-    /// Disable startup network operations
-    #[arg(long = "offline", help_heading = "Run options")]
-    offline: bool,
-    /// Force verbose startup
-    #[arg(long = "verbose", help_heading = "Run options")]
-    verbose: bool,
 
     // ---- Model options ----
     /// Select a model provider

@@ -104,7 +104,7 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         options: &[
             ("-p, --print", "Print a response and exit"),
             (
-                "--mode <text|json|acp>",
+                "--mode <json|acp>",
                 "Select the output mode (default: text)",
             ),
             ("--cwd <dir>", "Use a specific working directory"),
@@ -112,8 +112,6 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
                 "--background-wait-ms <n>",
                 "With -p, wait up to <n> ms for pending background bash()/ipython wakes (default: 600000); at the limit, remaining work stops with the kernel",
             ),
-            ("--offline", "Disable startup network operations"),
-            ("--verbose", "Force verbose startup"),
         ],
     },
     OptionGroup {
