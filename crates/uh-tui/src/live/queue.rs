@@ -235,6 +235,10 @@ mod tests {
     use super::*;
 
     fn session() -> Session {
+        // One channel: the session writes to `tell` and reads from `comes`, so
+        // the two ends must be the same queue -- two would make every test here
+        // pass without exercising the path it claims to.
+        let (frames, comes) = mpsc::sync_channel::<Came>(4);
         let mut chat = Chat::default();
         chat.session = Some("s1".to_string());
         Session {
@@ -265,10 +269,7 @@ mod tests {
             drawn_clock: None,
             said: Vec::new(),
             failed: None,
-            tell: Tell::new(
-                mpsc::sync_channel::<Came>(4).0,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ),
+            tell: Tell::new(frames, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
             reading: Reading::default(),
             run: 1,
             leaving: Vec::new(),
@@ -277,7 +278,7 @@ mod tests {
             commands: std::sync::Arc::default(),
             edit: None,
             pending_side: None,
-            comes: mpsc::sync_channel::<Came>(4).1,
+            comes,
             closing: false,
         }
     }
