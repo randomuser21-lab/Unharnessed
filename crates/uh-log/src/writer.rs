@@ -99,6 +99,13 @@ impl Writer {
     /// appending: the log is never lost, only capped.
     fn rotate(&self, guard: &mut Option<File>) {
         *guard = None;
+        if self.keep == 0 {
+            // No archive wanted: the live file itself is the generation that
+            // goes, otherwise the empty rename range below makes the rotation
+            // a no-op and the live file grows without bound after the cap.
+            let _ = std::fs::remove_file(&self.path);
+            return;
+        }
         for index in (1..=self.keep).rev() {
             let from = self.archive(index - 1);
             let to = self.archive(index);
