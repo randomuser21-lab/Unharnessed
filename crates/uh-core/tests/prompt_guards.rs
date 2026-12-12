@@ -522,7 +522,7 @@ fn bundled_skills_match_the_ts_packaged_set() {
     );
     assert_eq!(
         mcp_skill.description,
-        "Use this to call tools on the user's MCP services."
+        "Use this to call tools on the user's MCP servers."
     );
 }
 
