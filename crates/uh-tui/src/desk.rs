@@ -791,8 +791,7 @@ impl Desk {
             io::stdout().execute(BeginSynchronizedUpdate)?;
             // The page the terminal already shows: only the rows this frame
             // changed are written into its buffer.
-            let shown = self.shown.as_ref();
-            terminal.draw(|frame| self.scratch.render(shown, frame.buffer_mut(), self.depth))?;
+            terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
             io::stdout().execute(EndSynchronizedUpdate)?;
             // Keep the drawn page as what the terminal shows; the page it
             // replaces becomes the scratch for the next frame, already sized.
