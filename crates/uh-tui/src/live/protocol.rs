@@ -1,6 +1,8 @@
+use uh_types::acp::types::JsonRpcError;
+
 use super::{
-    chat, files, json, mention, providers, settings, slash, Arc, Attached, Came, Duration, Message,
-    Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
+    chat, files, history, json, mention, providers, settings, slash, Arc, Attached, Came, Duration,
+    Message, Path, PathBuf, Paths, Session, Stage, Value, REWIND, STEER, TAIL_LINES, UNNAMED,
 };
 
 impl Session {
@@ -10,10 +12,13 @@ impl Session {
         match self.stage {
             Stage::Starting(id) if answers == Some(id) => {
                 if let Some(error) = frame.get("error") {
-                    let message = error.get("message").and_then(Value::as_str);
+                    // The error member is the contract's; a frame whose error it
+                    // cannot read is a refusal that did not say why.
+                    let message = (serde_json::from_value::<JsonRpcError>(error.clone()).ok())
+                        .map(|error| error.message);
                     let why = format!(
                         "The agent refused to start: {}",
-                        message.unwrap_or("it did not say why")
+                        message.as_deref().unwrap_or("it did not say why")
                     );
                     self.chat.stopped(now, &why, &[]);
                     self.stage = Stage::Over;
@@ -34,18 +39,12 @@ impl Session {
                 }
             }
             Stage::Finding(id) if answers == Some(id) => {
-                // The conversation the agent holds, once something was asked in it.
-                let held = frame
-                    .pointer("/result/sessions")
-                    .and_then(Value::as_array)
+                // The conversation the agent holds, once something was asked in it:
+                // the same rows the conversations' screen reads.
+                let held = (frame.get("result").map_or_default(history::rows))
                     .into_iter()
-                    .flatten()
-                    .find(|session| {
-                        session.pointer("/_meta/unharnessed/current") == Some(&json!(true))
-                    })
-                    .and_then(|session| session.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                    .find(|row| (row.meta.as_ref()).is_some_and(|meta| meta.unharnessed.current))
+                    .map(|row| row.session_id);
                 self.open_session(held.as_deref());
             }
             _ => {
@@ -54,10 +53,12 @@ impl Session {
                 if let Stage::Opening(id) = self.stage {
                     if answers == Some(id) {
                         if let Some(error) = frame.get("error") {
-                            let message = error.get("message").and_then(Value::as_str);
+                            let message = (serde_json::from_value::<JsonRpcError>(error.clone())
+                                .ok())
+                            .map(|error| error.message);
                             let why = format!(
                                 "The session could not open: {}",
-                                message.unwrap_or("it did not say why")
+                                message.as_deref().unwrap_or("it did not say why")
                             );
                             self.chat.stopped(now, &why, &[]);
                             self.stage = Stage::Over;

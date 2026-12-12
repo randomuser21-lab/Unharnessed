@@ -8,6 +8,10 @@
 use unicode_width::UnicodeWidthStr;
 
 use serde_json::Value;
+use uh_types::acp::meta::{
+    command_kind, skill_source, UnharnessedCommandListMeta, UNHARNESSED_META_NAMESPACE,
+};
+use uh_types::acp::types::AvailableCommand;
 
 use crate::canvas::Canvas;
 use crate::connect::Spot;
@@ -172,30 +176,46 @@ impl Command {
     }
 }
 
+/// What the agent says of a command, on one line and made safe to show.
+///
+/// The contract names the fields; this is only what the screen does with
+/// them: an escape sequence never reaches a row, and a word wrapped over
+/// two lines counts as one.
+fn saying(text: Option<&str>) -> Option<String> {
+    let said = clean(text?);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!said.is_empty()).then_some(said)
+}
+
 /// The commands an `available_commands_update` lists: the agent's
 /// commands, the prompt templates and the skills, in its order. Its
 /// built-in skills are its own business.
 #[must_use]
 pub(crate) fn listed(update: &Value) -> Vec<Command> {
-    let entries = update.get("availableCommands").and_then(Value::as_array);
-    let commands = entries.into_iter().flatten().filter_map(|entry| {
-        let meta = entry.pointer("/_meta/unharnessed");
-        let said = |from: Option<&Value>, key: &str| {
-            let said = clean(from?.get(key)?.as_str()?);
-            let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!said.is_empty()).then_some(said)
-        };
-        if said(meta, "source").as_deref() == Some("builtin") {
+    // The update's own key is the envelope the chat lot dispatches on; the
+    // entries are the contract's, read one at a time so an entry it cannot
+    // read is left out rather than costing the list.
+    let entries = (update.get("availableCommands").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| serde_json::from_value::<AvailableCommand>(entry.clone()).ok());
+    let commands = (entries).filter_map(|entry| {
+        let meta = (entry.meta.get(UNHARNESSED_META_NAMESPACE)).and_then(|meta| {
+            serde_json::from_value::<UnharnessedCommandListMeta>(meta.clone()).ok()
+        });
+        if saying((meta.as_ref()).and_then(|meta| meta.source.as_deref())).as_deref()
+            == Some(skill_source::BUILTIN)
+        {
             return None;
         }
         // A name is one word: what follows it is written for the command.
-        let name = clean(entry.get("name")?.as_str()?);
+        let name = clean(&entry.name);
         if name.is_empty() || name.contains(char::is_whitespace) {
             return None;
         }
-        let kind = match said(meta, "kind").as_deref() {
-            Some("prompt") => Kind::Prompt,
-            Some("skill") => Kind::Skill,
+        let kind = match saying((meta.as_ref()).map(|meta| meta.kind.as_str())).as_deref() {
+            Some(command_kind::PROMPT) => Kind::Prompt,
+            Some(command_kind::SKILL) => Kind::Skill,
             _ => Kind::Command,
         };
         let told = (TOLD.iter()).find(|told| kind == Kind::Command && told.0 == name);
@@ -204,11 +224,13 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
                 .map(|told| told.1.to_string())
                 .filter(|takes| !takes.is_empty()),
             // A template says what it takes itself.
-            Kind::Prompt => said(entry.get("input"), "hint"),
+            Kind::Prompt => {
+                (entry.input.as_ref()).and_then(|input| saying(Some(input.hint.as_str())))
+            }
             Kind::Skill | Kind::Own => Some(TAKES.to_string()),
         };
         let about = (told.map(|told| told.2.to_string()))
-            .or_else(|| said(Some(entry), "description"))
+            .or_else(|| saying(Some(entry.description.as_str())))
             .unwrap_or_else(|| {
                 match kind {
                     Kind::Prompt => "A prompt template: its text goes as your message.",

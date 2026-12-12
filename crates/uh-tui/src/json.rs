@@ -1,19 +1,9 @@
-//! Reading the agent's JSON answers: the few accessors its settings
-//! screen and its providers list share, so both read a field the same way.
+//! Reading the agent's JSON answers: the one accessor the frames still need,
+//! for the refusal an error carries.
 
 use serde_json::Value;
 
 use crate::text::clean;
-
-/// The text under `key`, made safe to put on the screen.
-pub(crate) fn text(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).map(clean)
-}
-
-/// Whether the flag under `key` is set to true.
-pub(crate) fn flag(value: &Value, key: &str) -> bool {
-    value.get(key).and_then(Value::as_bool) == Some(true)
-}
 
 /// Why the agent refused a request: its own words (`data.details`, or
 /// `data.reason`), else the error's message, else `otherwise`.
