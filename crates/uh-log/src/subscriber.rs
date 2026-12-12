@@ -50,6 +50,11 @@ impl HarnessSubscriber {
     pub(crate) fn path(&self) -> PathBuf {
         self.writer.path.clone()
     }
+
+    /// The lines the file sink dropped.
+    pub(crate) fn lost_lines(&self) -> u64 {
+        self.writer.lost_lines()
+    }
 }
 
 impl Subscriber for HarnessSubscriber {

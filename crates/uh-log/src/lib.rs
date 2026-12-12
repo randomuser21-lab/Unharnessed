@@ -137,3 +137,11 @@ fn install(subscriber: Arc<HarnessSubscriber>) -> Option<PathBuf> {
 pub fn log_path() -> Option<PathBuf> {
     SUBSCRIBER.get().map(|installed| installed.path())
 }
+
+/// The lines the sink dropped so far (an unwritable log directory, a full
+/// disk, a failed rotation), so a caller can tell an empty-looking log from a
+/// dead one. Zero until the sink is installed.
+#[must_use]
+pub fn lost_lines() -> u64 {
+    SUBSCRIBER.get().map_or(0, |installed| installed.lost_lines())
+}
