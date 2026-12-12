@@ -35,8 +35,8 @@ pub(crate) fn faux_script_active() -> bool {
 mod commands;
 mod compaction_arms;
 mod config_options;
-mod context_events;
 mod connection;
+mod context_events;
 mod events;
 mod handler;
 mod history;

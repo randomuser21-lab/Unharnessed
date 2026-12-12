@@ -18,8 +18,8 @@
 //! 7. the block line's ranges per block are not the block's first/last ref.
 use super::helpers::{active_block_map_from, nudge_view};
 use crate::session::manager::SessionManager;
-use crate::tools::compress::exec;
 use crate::session::{ContextRow, FoldedRow, SessionContext};
+use crate::tools::compress::exec;
 use uh_types::ai::{UserContent, UserMessage};
 use uh_types::session::{AgentMessage, CompactionSummaryMessage, CustomMessage};
 
@@ -68,7 +68,10 @@ fn folded(block_id: &str, reference: Option<&str>, position: usize) -> FoldedRow
         reference: reference.map(str::to_string),
         entry_id: format!("e{position}"),
         block_id: block_id.to_string(),
-        message: user(&format!("covered row {position}"), u64::try_from(position).unwrap()),
+        message: user(
+            &format!("covered row {position}"),
+            u64::try_from(position).unwrap(),
+        ),
         position,
     }
 }
@@ -138,7 +141,10 @@ fn the_estimate_covers_the_lines_that_carry_no_ref() {
     // the task statement, and they stop at the planner's recent tail.
     assert_eq!(view.ranges.len(), 1, "{:?}", view.ranges);
     let (start, end, count, _) = &view.ranges[0];
-    assert_eq!((start.as_str(), end.as_str(), *count), ("m00002", "m00005", 4));
+    assert_eq!(
+        (start.as_str(), end.as_str(), *count),
+        ("m00002", "m00005", 4)
+    );
 }
 
 #[test]
@@ -167,7 +173,11 @@ fn five_active_blocks_are_named_with_their_ref_ranges() {
     let mut position = 0;
     for block in 1..=5 {
         for _ in 0..2 {
-            rows.push(folded(&format!("b{block}"), Some(&format!("m{position:05}")), position));
+            rows.push(folded(
+                &format!("b{block}"),
+                Some(&format!("m{position:05}")),
+                position,
+            ));
             position += 1;
         }
     }
@@ -184,7 +194,10 @@ fn five_active_blocks_are_named_with_their_ref_ranges() {
     // (6): nothing folded prints nothing at all, and a block whose coverage
     // has no ref contributes no range.
     assert_eq!(active_block_map_from(&[]), "");
-    assert_eq!(active_block_map_from(&[folded("b1", None, 0)]), "Active blocks (1): b1");
+    assert_eq!(
+        active_block_map_from(&[folded("b1", None, 0)]),
+        "Active blocks (1): b1"
+    );
 }
 
 #[test]
@@ -238,18 +251,30 @@ fn the_nudge_never_recommends_a_ref_an_active_block_masks() {
     let folded = exec::execute(
         &mut session,
         "call-1",
-        &format!("{}\u{2013}{} the middle\n## Summary\n{}", refs[1], refs[5], "s".repeat(200)),
+        &format!(
+            "{}\u{2013}{} the middle\n## Summary\n{}",
+            refs[1],
+            refs[5],
+            "s".repeat(200)
+        ),
         &window,
     )
     .expect("executor");
     assert!(folded.applied, "{}", folded.text);
 
     let context = session.active_context();
-    let hidden: Vec<String> = context.folded.iter().filter_map(|r| r.reference.clone()).collect();
+    let hidden: Vec<String> = context
+        .folded
+        .iter()
+        .filter_map(|r| r.reference.clone())
+        .collect();
     assert_eq!(hidden.len(), 5, "the block masks five refs: {hidden:?}");
 
     let view = nudge_view(&context, 0);
-    assert!(!view.ranges.is_empty(), "the fresh rows must still be recommended");
+    assert!(
+        !view.ranges.is_empty(),
+        "the fresh rows must still be recommended"
+    );
     for reference in &hidden {
         assert!(
             !claims(&view.ranges, reference),
@@ -269,12 +294,10 @@ fn the_nudge_never_recommends_a_ref_an_active_block_masks() {
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let receipt = exec::execute(&mut session, "call-2", &batch, &window)
-    .expect("executor");
+    let receipt = exec::execute(&mut session, "call-2", &batch, &window).expect("executor");
     assert!(
         receipt.applied,
         "the nudge recommended {:?} but compress refused the batch: {}",
-        view.ranges,
-        receipt.text
+        view.ranges, receipt.text
     );
 }

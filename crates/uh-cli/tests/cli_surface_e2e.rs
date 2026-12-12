@@ -66,18 +66,45 @@ fn each_command_page_names_its_own_command() {
     // "contains" alone would pass if the routing picked the wrong page. The
     // usage line is what names the page asked for.
     let cases = [
-        (vec!["mcp", "--help"], "Manage user MCP servers", "Usage: unharnessed mcp"),
-        (vec!["mcp", "-h"], "Manage user MCP servers", "Usage: unharnessed mcp"),
-        (vec!["mcp", "list", "--help"], "List user MCP servers", "Usage: unharnessed mcp list"),
-        (vec!["model", "--help"], "Inspect available models", "Usage: unharnessed model"),
+        (
+            vec!["mcp", "--help"],
+            "Manage user MCP servers",
+            "Usage: unharnessed mcp",
+        ),
+        (
+            vec!["mcp", "-h"],
+            "Manage user MCP servers",
+            "Usage: unharnessed mcp",
+        ),
+        (
+            vec!["mcp", "list", "--help"],
+            "List user MCP servers",
+            "Usage: unharnessed mcp list",
+        ),
+        (
+            vec!["model", "--help"],
+            "Inspect available models",
+            "Usage: unharnessed model",
+        ),
         // A page must not be blocked by an argument the page describes.
-        (vec!["mcp", "add", "--help"], "Add an HTTP or stdio MCP server", "Usage: unharnessed mcp add"),
-        (vec!["mcp", "get", "--help"], "Show a user MCP server", "Usage: unharnessed mcp get"),
+        (
+            vec!["mcp", "add", "--help"],
+            "Add an HTTP or stdio MCP server",
+            "Usage: unharnessed mcp add",
+        ),
+        (
+            vec!["mcp", "get", "--help"],
+            "Show a user MCP server",
+            "Usage: unharnessed mcp get",
+        ),
     ];
     for (args, about, usage) in cases {
         let (stdout, _, code) = run(&args);
         assert_eq!(code, 0, "{args:?} exits 0");
-        assert!(stdout.contains(about), "{args:?} prints its own page, got: {stdout}");
+        assert!(
+            stdout.contains(about),
+            "{args:?} prints its own page, got: {stdout}"
+        );
         assert!(
             stdout.contains(usage),
             "{args:?} is the page for `{usage}`, got: {stdout}"
@@ -299,7 +326,10 @@ fn a_sub_page_usage_line_names_the_binary() {
     for (args, expected) in [
         (vec!["mcp", "--help"], "Usage: unharnessed mcp <COMMAND>"),
         (vec!["mcp", "list", "--help"], "Usage: unharnessed mcp list"),
-        (vec!["model", "--help"], "Usage: unharnessed model <COMMAND>"),
+        (
+            vec!["model", "--help"],
+            "Usage: unharnessed model <COMMAND>",
+        ),
     ] {
         let (stdout, _, code) = run(&args);
         assert_eq!(code, 0, "{args:?} exits 0");
@@ -342,5 +372,8 @@ fn a_misspelt_option_gets_claps_suggestion() {
     // suggestion that would name an option nobody typed.
     let (_, stderr, code) = run(&["mcp", "list", "extra"]);
     assert_eq!(code, 1);
-    assert!(stderr.contains("Unexpected argument: extra"), "got: {stderr}");
+    assert!(
+        stderr.contains("Unexpected argument: extra"),
+        "got: {stderr}"
+    );
 }

@@ -106,7 +106,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 // Session rows only: the run also writes `logs/*.jsonl`.
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
@@ -155,9 +158,7 @@ fn echoed_context(events: &[Value]) -> String {
                     format!(
                         "{}:{}",
                         event["message"]["role"],
-                        event["message"]["content"]
-                            .as_array()
-                            .map_or(0, Vec::len)
+                        event["message"]["content"].as_array().map_or(0, Vec::len)
                     )
                 })
                 .collect();
@@ -281,7 +282,10 @@ fn copy_session(from: &Path, to: &Path) {
     }
     std::fs::write(
         dir.join(name),
-        format!("{}\n{rest}", serde_json::to_string(&header).expect("header")),
+        format!(
+            "{}\n{rest}",
+            serde_json::to_string(&header).expect("header")
+        ),
     )
     .expect("copy the session");
 }
@@ -320,7 +324,10 @@ fn copy_session_verbatim(from: &Path, to: &Path) {
     }
     std::fs::write(
         dir.join(name),
-        format!("{}\n{rest}", serde_json::to_string(&header).expect("header")),
+        format!(
+            "{}\n{rest}",
+            serde_json::to_string(&header).expect("header")
+        ),
     )
     .expect("copy the session");
 }
@@ -332,8 +339,11 @@ fn foldable_range(home: &Path, prompt: &str) -> (String, usize) {
     let script = serde_json::json!({
         "responses": [ call("acp_status", &json!({})), { "text": "checked" } ]
     });
-    let (stdout, stderr, code) =
-        run_in_home(home, &["--continue", "--mode", "json", "-p", prompt], &script);
+    let (stdout, stderr, code) = run_in_home(
+        home,
+        &["--continue", "--mode", "json", "-p", prompt],
+        &script,
+    );
     assert_eq!(code, 0, "status stderr: {stderr}");
     let results = tool_results(&events(&stdout));
     let status = results
@@ -347,7 +357,11 @@ fn foldable_range(home: &Path, prompt: &str) -> (String, usize) {
         .lines()
         .next()
         .expect("one line");
-    let range = line.split_whitespace().next().expect("the range").to_string();
+    let range = line
+        .split_whitespace()
+        .next()
+        .expect("the range")
+        .to_string();
     let msgs = line
         .split('(')
         .nth(1)
@@ -422,7 +436,12 @@ fn a_fold_journals_the_summary_and_the_covered_bodies_byte_for_byte() {
     let third = blob("THIRD PROMPT", "visible-prompt", 16_450);
     let third_answer = blob("THIRD ANSWER", "later-answer", 16_450);
     let sent = [
-        &first, &first_answer, &second, &second_answer, &third, &third_answer,
+        &first,
+        &first_answer,
+        &second,
+        &second_answer,
+        &third,
+        &third_answer,
     ];
     let script = serde_json::json!({
         "responses": [ { "text": first_answer }, { "text": second_answer }, { "text": third_answer } ]
@@ -495,7 +514,9 @@ fn a_fold_journals_the_summary_and_the_covered_bodies_byte_for_byte() {
             "a covered body is not byte-identical to what was sent (len {} vs the sent ones \
              {:?}):\n{}",
             text.chars().count(),
-            sent.iter().map(|body| body.chars().count()).collect::<Vec<_>>(),
+            sent.iter()
+                .map(|body| body.chars().count())
+                .collect::<Vec<_>>(),
             text.chars().take(120).collect::<String>()
         );
         matched += 1;
@@ -1000,10 +1021,7 @@ fn f_an_invalid_compress_writes_nothing_and_renders_the_same_rows() {
             ),
             "not on the served branch",
         ),
-        (
-            format!("m00004\u{2013}m00004 tiny\n{summary}"),
-            "too small",
-        ),
+        (format!("m00004\u{2013}m00004 tiny\n{summary}"), "too small"),
     ];
 
     for (content, expected) in &invalid {
@@ -1114,7 +1132,13 @@ fn f_an_invalid_compress_writes_nothing_and_renders_the_same_rows() {
     });
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &["--continue", "--mode", "json", "-p", "attempt the reversed range"],
+        &[
+            "--continue",
+            "--mode",
+            "json",
+            "-p",
+            "attempt the reversed range",
+        ],
         &script,
     );
     assert_eq!(code, 0, "reversed stderr: {stderr}");
@@ -1399,7 +1423,10 @@ fn probe_geometry(tasks: [&str; 3], answers: &[Value], window: u64) -> Geometry 
         threshold: status_threshold(&status),
     };
     let _ = client.request("session/close", &json!({ "sessionId": session_id }));
-    assert!(geometry.estimate > 0, "the probe measured an estimate: {status:?}");
+    assert!(
+        geometry.estimate > 0,
+        "the probe measured an estimate: {status:?}"
+    );
     geometry
 }
 
@@ -1477,20 +1504,28 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     // is then derived from it, and a second probe measures the turn again under
     // exactly that window — with the nudge it arms. The fold fixture's window is
     // therefore measured, not typed.
-    let unbounded = probe_geometry([&task_one, &task_two, &task_three], &answers, UNBOUNDED_WINDOW);
+    let unbounded = probe_geometry(
+        [&task_one, &task_two, &task_three],
+        &answers,
+        UNBOUNDED_WINDOW,
+    );
     let candidate = eager_floor_window(&unbounded);
     let measured = probe_geometry([&task_one, &task_two, &task_three], &answers, candidate);
     let window = derived_window(&measured);
     // The run itself, under the derived window: its own readout is the last
     // measurement, and it has to print exactly the geometry the probe predicted.
     let geometry = probe_geometry([&task_one, &task_two, &task_three], &answers, window);
-    assert_eq!(geometry.window, window, "the probe ran under the derived window");
+    assert_eq!(
+        geometry.window, window,
+        "the probe ran under the derived window"
+    );
     assert!(
         geometry.under_threshold(),
         "the fold turn's own usage {} is above the threshold {} the derived window {window} \
          prints: the engine would auto-compact and spend a scripted response. Shorten the \
          scripted exchanges; do not re-point this arithmetic.",
-        geometry.peak_usage, geometry.threshold
+        geometry.peak_usage,
+        geometry.threshold
     );
     let summary = "## Summary\nThe opening: the user asked for the first two tasks and the \
                    assistant acknowledged both. Nothing else matters here.";
@@ -1503,7 +1538,10 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         // The fold starts at m00005: m00004 is the session's first user
         // message, the task statement, which the planner never folds
         // (fidelity C7).
-        call("compress", &json!({ "content": format!("m00005\u{2013}m00006 the opening\n{summary}") })),
+        call(
+            "compress",
+            &json!({ "content": format!("m00005\u{2013}m00006 the opening\n{summary}") }),
+        ),
         json!({ "text": "folded once" }),
         call("acp_status", &json!({})),
         json!({ "text": "checked again" }),
@@ -1573,7 +1611,8 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     assert!(
         estimate.abs_diff(geometry.estimate) <= 64,
         "the run reaches the estimate the probe measured ({} vs {}): {status}",
-        estimate, geometry.estimate
+        estimate,
+        geometry.estimate
     );
     assert!(
         geometry.peak_usage <= threshold,
@@ -1674,7 +1713,10 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         .iter()
         .filter(|text| text.contains("mask "))
         .collect();
-    assert!(statuses.len() >= 2, "two acp_status readouts around the expansion: {results:?}");
+    assert!(
+        statuses.len() >= 2,
+        "two acp_status readouts around the expansion: {results:?}"
+    );
     let (masked_status, served_status) = (statuses[0], statuses[1]);
     let (after_estimate, _window, after_entries, after_masked, after_summary) =
         status_numbers(masked_status);

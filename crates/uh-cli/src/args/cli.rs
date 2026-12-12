@@ -30,7 +30,12 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 pub(super) struct Cli {
     // ---- Run options ----
     /// Print a response and exit
-    #[arg(global = true, long = "print", short = 'p', help_heading = "Run options")]
+    #[arg(
+        global = true,
+        long = "print",
+        short = 'p',
+        help_heading = "Run options"
+    )]
     print: bool,
     /// Select the output mode (without it, the answer is written as text)
     #[arg(
@@ -58,10 +63,20 @@ pub(super) struct Cli {
 
     // ---- Model options ----
     /// Select a model provider
-    #[arg(global = true, long = "provider", value_name = "name", help_heading = "Model options")]
+    #[arg(
+        global = true,
+        long = "provider",
+        value_name = "name",
+        help_heading = "Model options"
+    )]
     provider: Option<String>,
     /// Select a model
-    #[arg(global = true, long = "model", value_name = "id", help_heading = "Model options")]
+    #[arg(
+        global = true,
+        long = "model",
+        value_name = "id",
+        help_heading = "Model options"
+    )]
     model: Option<String>,
     /// Set reasoning: off, minimal, low, medium, high, xhigh, max
     #[arg(
@@ -74,16 +89,17 @@ pub(super) struct Cli {
 
     // ---- Session options ----
     /// Continue the previous session
-    #[arg(global = true, long = "continue", short = 'c', help_heading = "Session options")]
+    #[arg(
+        global = true,
+        long = "continue",
+        short = 'c',
+        help_heading = "Session options"
+    )]
     continue_: bool,
     /// Reopen a saved session: the conversation the terminal UI, or a
     /// client of the ACP surface, starts its agent on. An internal wire no
     /// user spells: it is not in `--help`.
-    #[arg(
-        long = "unharnessed-resume",
-        value_name = "path|id",
-        hide = true
-    )]
+    #[arg(long = "unharnessed-resume", value_name = "path|id", hide = true)]
     resume: Option<String>,
     /// Fork a saved session into a new session
     #[arg(

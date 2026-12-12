@@ -249,8 +249,9 @@ pub(crate) fn headless_image_model_router(
     // a window where an auth.json write between the decision and the arm made
     // the pair unresolvable, and the arm then installed the route with empty
     // credentials.
-    let accepted_auth: std::sync::Arc<parking_lot::Mutex<Option<uh_core::models::ResolvedRequestAuth>>> =
-        std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let accepted_auth: std::sync::Arc<
+        parking_lot::Mutex<Option<uh_core::models::ResolvedRequestAuth>>,
+    > = std::sync::Arc::new(parking_lot::Mutex::new(None));
     let decide_auth = std::sync::Arc::clone(&accepted_auth);
     let decide_provider_target = std::sync::Arc::clone(provider_target);
     let decide_armed_from = std::sync::Arc::clone(&armed_from);
@@ -268,14 +269,11 @@ pub(crate) fn headless_image_model_router(
             // session model; un-armed, the live slot is the session
             // target (a mid-run model switch rewrote it). The build-time
             // pair is the fallback only when both are somehow empty.
-            let armed_capture = decide_armed_from
-                .lock()
-                .as_ref()
-                .map(
-                    |target: &uh_core::session_engine::provider_adapter::ProviderTarget| {
-                        target.model.clone()
-                    },
-                );
+            let armed_capture = decide_armed_from.lock().as_ref().map(
+                |target: &uh_core::session_engine::provider_adapter::ProviderTarget| {
+                    target.model.clone()
+                },
+            );
             let session_model = armed_capture
                 .or_else(|| {
                     crate::print_runtime::read_provider_target(&decide_provider_target)
@@ -332,9 +330,7 @@ pub(crate) fn headless_image_model_router(
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .and_then(|resolved| {
-                    image_route_resolved_auth(&decide_agent_dir, &resolved.model)
-                });
+                .and_then(|resolved| image_route_resolved_auth(&decide_agent_dir, &resolved.model));
             *decide_auth.lock() = accepted;
             decision
         },
@@ -350,8 +346,8 @@ pub(crate) fn headless_image_model_router(
                 // missing answer means the route cannot be served, and a turn
                 // without credentials must not leave the process.
                 let accepted = accepted_auth.lock().clone();
-                let Some(resolved_auth) = accepted
-                    .or_else(|| image_route_resolved_auth(&arm_agent_dir, &resolved.model))
+                let Some(resolved_auth) =
+                    accepted.or_else(|| image_route_resolved_auth(&arm_agent_dir, &resolved.model))
                 else {
                     return;
                 };
@@ -360,8 +356,8 @@ pub(crate) fn headless_image_model_router(
                 // preceding them holds it). The guard is dropped before the slot
                 // is read: no lock is held across another lock.
                 let unarmed = armed_from.lock().is_none();
-                let captured = unarmed
-                    .then(|| crate::print_runtime::read_provider_target(&provider_target));
+                let captured =
+                    unarmed.then(|| crate::print_runtime::read_provider_target(&provider_target));
                 if let Some(session_target) = captured {
                     let mut armed_from = armed_from.lock();
                     if armed_from.is_none() {

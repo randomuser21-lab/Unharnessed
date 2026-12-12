@@ -226,7 +226,10 @@ mod tests {
         assert!(matches_search(model, "sonnet claude"), "tokens, any order");
         assert!(!matches_search(model, "sonnet zzz"), "every token must hit");
         // `model list ""` filters on nothing, so it shows everything.
-        assert!(matches_search(model, ""), "an empty query matches everything");
+        assert!(
+            matches_search(model, ""),
+            "an empty query matches everything"
+        );
         // A model pressed out of order: letters and digits swapped.
         assert!(matches_search("model1", "1m"));
         assert!(matches_search("model1", "1model"));

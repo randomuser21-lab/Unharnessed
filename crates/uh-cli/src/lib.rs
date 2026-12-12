@@ -254,9 +254,8 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     // The launch's settings, loaded once: the session dir and the image
     // handling below read this manager, and the runtime reads the same one
     // instead of building its own copies.
-    let settings = std::sync::Arc::new(uh_core::settings::SettingsManager::create(
-        &cwd, &agent_dir,
-    ));
+    let settings =
+        std::sync::Arc::new(uh_core::settings::SettingsManager::create(&cwd, &agent_dir));
     // No whole-table lease sweep here: it walked (and, for every provably
     // dead owner, guard-locked and renamed) the shared lease table before
     // the first byte of output, on every mode's startup path - the `-p` and
@@ -389,11 +388,9 @@ impl AgentLaunchArgs {
 /// retry happens on first Python use).
 fn run_runtime_bootstrap() -> Result<i32, String> {
     let python = crate::runtime::block_on(async {
-        uh_core::kernel::ensure_kernel_python(
-            uh_core::kernel::EnsureKernelPythonOptions::default(),
-        )
-        .await
-        .map_err(|error| format!("{error:#}"))
+        uh_core::kernel::ensure_kernel_python(uh_core::kernel::EnsureKernelPythonOptions::default())
+            .await
+            .map_err(|error| format!("{error:#}"))
     })?;
     crate::stdout_line(&format!("kernel python: {}", python.display()));
     Ok(0)

@@ -195,7 +195,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -350,7 +353,10 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     // `FORCED_TURN_REQUEST` (362 chars, none of the writing rules), so the one
     // summary written under pressure was written blind. Read it back from the
     // real session file.
-    let journaled = custom_rows(&session_file(client.home().path()), "context_compaction_request");
+    let journaled = custom_rows(
+        &session_file(client.home().path()),
+        "context_compaction_request",
+    );
     assert_eq!(journaled.len(), 1, "one journaled request: {journaled:?}");
     let body = journaled[0]["content"]
         .as_str()
@@ -372,7 +378,10 @@ fn the_three_events_and_the_context_meta_are_published_once() {
             "the forced turn asks for a summary without {clause:?}:\n{body}"
         );
     }
-    assert!(!body.contains('%'), "the forced turn leaks a percentage:\n{body}");
+    assert!(
+        !body.contains('%'),
+        "the forced turn leaks a percentage:\n{body}"
+    );
 
     // The next turn calls `compress` with an empty body, so the call is
     // REFUSED — and a refusal is never announced as a fold. The absence of a
@@ -416,7 +425,11 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     // No second request row appeared: the forced turn does not replay, and the
     // one it did admit still carries the contract (nothing rewrote it).
     let journaled = custom_rows(&file, "context_compaction_request");
-    assert_eq!(journaled.len(), 1, "one request for one crossing: {journaled:?}");
+    assert_eq!(
+        journaled.len(),
+        1,
+        "one request for one crossing: {journaled:?}"
+    );
 }
 
 #[test]
@@ -440,7 +453,10 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
         .iter()
         .find(|text| text.starts_with("[Compression refused"))
         .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
-    assert!(refusal.contains("nudge"), "it says what opens the window: {refusal}");
+    assert!(
+        refusal.contains("nudge"),
+        "it says what opens the window: {refusal}"
+    );
     // This used to assert `contains("acp_status")` — i.e. it pinned the loop:
     // `compressible_spans` never reads the runtime, so the readout lists the
     // same ranges with the window open or closed, and a model that obeyed the
@@ -552,7 +568,11 @@ fn a_fold_journaled_in_a_cancelled_turn_never_reaches_the_next_one() {
     // describe exists on disk. Without this the test could pass vacuously.
     let file = session_file(client.home().path());
     let blocks = custom_rows(&file, "compression_block");
-    assert_eq!(blocks.len(), 1, "the fold landed before the cancel: {blocks:?}");
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the fold landed before the cancel: {blocks:?}"
+    );
     let block_id = blocks[0]["data"]["blockId"]
         .as_str()
         .unwrap_or_else(|| panic!("a block id: {}", blocks[0]))
@@ -727,7 +747,11 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
 
     // One more task, so the rows after the block are outside the protected
     // tail again (3 messages + 5 000 tokens).
-    let updates = prompt(&mut client, &session_id, &blob("FOURTH TASK", "task-row-4", 8_000));
+    let updates = prompt(
+        &mut client,
+        &session_id,
+        &blob("FOURTH TASK", "task-row-4", 8_000),
+    );
     assert!(metas(&updates, "context_fold").is_empty(), "{updates:?}");
 
     // The second fold right after it: the credit was refreshed, not spent.

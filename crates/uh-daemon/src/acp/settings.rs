@@ -46,7 +46,9 @@ enum Kind {
     /// The `modelInstructions` list: groups of models and their text.
     ModelInstructions,
     /// One of a fixed set of strings.
-    Choice { values: &'static [&'static str] },
+    Choice {
+        values: &'static [&'static str],
+    },
 }
 
 struct Key {

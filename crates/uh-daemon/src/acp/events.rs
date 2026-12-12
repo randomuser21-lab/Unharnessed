@@ -113,7 +113,10 @@ pub enum AcpEngineEvent {
         gain: u64,
     },
     /// A context nudge was armed for the next request.
-    ContextNudge { band: u64, text: String },
+    ContextNudge {
+        band: u64,
+        text: String,
+    },
     /// The forced compaction turn was admitted.
     ContextCompactionRequest {
         band: Option<u64>,
@@ -712,10 +715,16 @@ mod tests {
         let skipped = meta_of(&skipped[0].to_bare_value())["compaction"].clone();
         let cancelled = meta_of(&cancelled[0].to_bare_value())["compaction"].clone();
         assert_ne!(failed, skipped, "a failure still renders a skip: {failed}");
-        assert_ne!(failed, cancelled, "a failure still renders a cancel: {failed}");
+        assert_ne!(
+            failed, cancelled,
+            "a failure still renders a cancel: {failed}"
+        );
         assert_ne!(skipped, cancelled, "{skipped} vs {cancelled}");
         assert_eq!(failed["outcome"], "failed", "{failed}");
-        assert_eq!(failed["error"], "Auto-compaction failed: HTTP 429", "{failed}");
+        assert_eq!(
+            failed["error"], "Auto-compaction failed: HTTP 429",
+            "{failed}"
+        );
         assert_eq!(skipped["outcome"], "skipped", "{skipped}");
         assert_eq!(cancelled["outcome"], "cancelled", "{cancelled}");
         // 3: a ran compaction keeps its result AND its outcome.

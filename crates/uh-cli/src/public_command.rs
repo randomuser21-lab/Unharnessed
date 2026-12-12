@@ -89,4 +89,3 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
         Some(format!("Run \"{APP_NAME} --help\" for the command list.")),
     )
 }
-

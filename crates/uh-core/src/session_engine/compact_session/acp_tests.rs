@@ -53,8 +53,8 @@ mod tests {
     //!     call site);
     //! 34. a block row this build cannot parse is announced as an expansion, so
     //!     a ghost transition is journaled for a block that never came back.
-    use crate::session_engine::compact_session::acp::*;
     use crate::session::manager::SessionManager;
+    use crate::session_engine::compact_session::acp::*;
     use std::sync::Arc;
     use uh_types::session::AgentMessage;
 
@@ -117,7 +117,9 @@ mod tests {
     fn seed(session: &mut SessionManager, count: usize, tokens: usize) -> Vec<String> {
         // One short row, so the statement costs a ref without moving the token
         // geometry the thresholds below are tuned on.
-        session.append_message(row("the task statement")).expect("append");
+        session
+            .append_message(row("the task statement"))
+            .expect("append");
         for index in 0..count {
             let mut text = format!("row {index} marker-{index}");
             while text.chars().count() < tokens * 4 {
@@ -258,17 +260,15 @@ mod tests {
     async fn t03_an_unknown_block_aborts_before_any_write() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let error = acp_decompress(
-            &rt,
-            &["b1".to_string(), "b99".to_string()],
-            &[],
-            None,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let error = acp_decompress(&rt, &["b1".to_string(), "b99".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("no block b99"), "{error}");
-        assert!(error.contains("known: b1"), "the error names what exists: {error}");
+        assert!(
+            error.contains("known: b1"),
+            "the error names what exists: {error}"
+        );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "nothing was written");
     }
@@ -332,7 +332,10 @@ mod tests {
         assert!(out.contains("marker-0"), "the ref's own row:\n{out}");
         assert!(!out.contains("marker-1"), "not its neighbour:\n{out}");
         assert!(!out.contains("marker-3"), "{out}");
-        assert!(out.contains("folded into b1"), "it says what hides it: {out}");
+        assert!(
+            out.contains("folded into b1"),
+            "it says what hides it: {out}"
+        );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "a ref never unmasks a block");
     }
@@ -362,7 +365,10 @@ mod tests {
         let out = acp_decompress(&rt, &[], &[refs[0].clone()], None)
             .await
             .unwrap();
-        assert!(out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"), "{out}");
+        assert!(
+            out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"),
+            "{out}"
+        );
         assert!(out.contains("head of the log"), "{out}");
     }
 
@@ -396,7 +402,11 @@ mod tests {
         );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "toFile does not unmask");
-        assert_eq!(session.active_context().folded.len(), 3, "nothing came back");
+        assert_eq!(
+            session.active_context().folded.len(),
+            3,
+            "nothing came back"
+        );
     }
 
     // 12 + 13: search reads folded originals (not just summaries) and names
@@ -506,7 +516,10 @@ mod tests {
             "{status}"
         );
         for protected in &refs[10..] {
-            assert!(!status.contains(protected), "the protected tail is offered: {status}");
+            assert!(
+                !status.contains(protected),
+                "the protected tail is offered: {status}"
+            );
         }
         assert!(
             !status.contains(&format!("foldable: {}–", refs[0])),
@@ -525,7 +538,10 @@ mod tests {
             status.contains(&format!("foldable: {}–{}", refs[4], refs[9])),
             "{status}"
         );
-        assert!(!status.contains("foldable: m00002–m00010"), "no positional label: {status}");
+        assert!(
+            !status.contains("foldable: m00002–m00010"),
+            "no positional label: {status}"
+        );
     }
 
     // 18 (R6): a run never straddles an active block: the visible rows before
@@ -562,7 +578,10 @@ mod tests {
     async fn an_empty_selector_is_an_error() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let error = acp_decompress(&rt, &[], &[], None).await.unwrap_err().to_string();
+        let error = acp_decompress(&rt, &[], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("blockIds"), "{error}");
         assert!(error.contains("refs"), "{error}");
     }
@@ -724,12 +743,18 @@ mod tests {
             let mut session = rt.session.lock().await;
             let target = block_row_id(&session, "b1");
             session.branch(&target);
-            session.append_message(row("the edited prompt")).expect("append");
+            session
+                .append_message(row("the edited prompt"))
+                .expect("append");
         }
         let (rows_before, states_before) = {
             let session = rt.session.lock().await;
             let context = session.active_context();
-            assert_eq!(context.folded.len(), 3, "the branch masks the coverage again");
+            assert_eq!(
+                context.folded.len(),
+                3,
+                "the branch masks the coverage again"
+            );
             (context.rows.len(), state_rows(&session))
         };
         let status = {
@@ -751,7 +776,10 @@ mod tests {
             "the call journals exactly one new transition: {out}"
         );
         let context = session.active_context();
-        assert!(context.folded.is_empty(), "the coverage is served again: {out}");
+        assert!(
+            context.folded.is_empty(),
+            "the coverage is served again: {out}"
+        );
         // One row per covered entry back, and the fold line that served in
         // their place is gone: rows_before + 3 - 1.
         let served: Vec<&str> = context
@@ -760,7 +788,10 @@ mod tests {
             .filter_map(|row| row.reference.as_deref())
             .collect();
         for reference in &refs[1..4] {
-            assert!(served.contains(&reference.as_str()), "{reference} is served again");
+            assert!(
+                served.contains(&reference.as_str()),
+                "{reference} is served again"
+            );
         }
         assert_eq!(context.rows.len(), rows_before + 2, "{out}");
         let status = acp_status(&rt, &session);
@@ -835,7 +866,11 @@ mod tests {
             .unwrap();
         assert!(again.contains("already expanded"), "{again}");
         let session = rt.session.lock().await;
-        assert_eq!(state_rows(&session), 1, "one transition, read back from the branch");
+        assert_eq!(
+            state_rows(&session),
+            1,
+            "one transition, read back from the branch"
+        );
     }
 
     // 25 (security C1): a fold summary reaches the model bracketed, so a
@@ -890,8 +925,14 @@ mod tests {
             },
             _ => String::new(),
         };
-        assert!(rendered.contains(crate::context::CONTEXT_FOLD_OPEN), "{rendered}");
-        assert!(rendered.contains(crate::context::CONTEXT_FOLD_CLOSE), "{rendered}");
+        assert!(
+            rendered.contains(crate::context::CONTEXT_FOLD_OPEN),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(crate::context::CONTEXT_FOLD_CLOSE),
+            "{rendered}"
+        );
     }
 
     // 25b (security C1, the other half): a summary CANNOT place its own
@@ -990,15 +1031,10 @@ mod tests {
             assert_eq!(status.threshold, 21_804, "window - output - reserve");
             assert!(status.estimate_tokens < status.threshold);
         }
-        let error = acp_decompress(
-            &rt,
-            &["b1".to_string(), "b2".to_string()],
-            &[],
-            None,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let error = acp_decompress(&rt, &["b1".to_string(), "b2".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("threshold"), "{error}");
         assert!(error.contains("stay folded: b2"), "{error}");
         assert!(error.contains("Nothing was written"), "{error}");
@@ -1018,14 +1054,9 @@ mod tests {
     async fn t28_a_duplicated_block_id_is_one_transition() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let out = acp_decompress(
-            &rt,
-            &["b1".to_string(), "b1".to_string()],
-            &[],
-            None,
-        )
-        .await
-        .unwrap();
+        let out = acp_decompress(&rt, &["b1".to_string(), "b1".to_string()], &[], None)
+            .await
+            .unwrap();
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 1, "one transition: {out}");
         assert_eq!(out.matches("b1 expanded").count(), 1, "{out}");
@@ -1152,9 +1183,16 @@ mod tests {
         // lowercased copy is 100 bytes LONGER than the original and the old
         // offset slicing started AFTER the match (RADIUS 80) and never
         // contained it.
-        let content = format!("{}{} needle lives here", "x".repeat(10), "\u{130}".repeat(100));
+        let content = format!(
+            "{}{} needle lives here",
+            "x".repeat(10),
+            "\u{130}".repeat(100)
+        );
         let snippet = snippet_around(&content, "needle").expect("a match");
-        assert!(snippet.contains("needle"), "the window missed the match: {snippet}");
+        assert!(
+            snippet.contains("needle"),
+            "the window missed the match: {snippet}"
+        );
         // The window is BOUNDED (`snippet_around`'s contract: ±80 bytes around
         // the match, plus the two ellipses). `is_char_boundary(0)` used to sit
         // here and was true for every possible `&str`, i.e. no value of

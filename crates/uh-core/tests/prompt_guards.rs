@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use uh_core::prompts::compress_tools;
-use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::compress_tools::COMPRESS_DESCRIPTION;
+use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::layers::{self, CORE_LAYER};
 use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
@@ -1033,10 +1033,12 @@ fn acp_guards_reject_a_parameter_type_lie() {
         "decompress({ blockIds: \"b3\" })",
     );
     assert_ne!(lying, DECOMPRESS_DESCRIPTION, "the example must exist");
-    let errors = check_prose_against_schemas(&contracts, &lying).expect_err(
-        "teaching blockIds as a string while the schema declares an array must fail",
+    let errors = check_prose_against_schemas(&contracts, &lying)
+        .expect_err("teaching blockIds as a string while the schema declares an array must fail");
+    assert!(
+        errors.iter().any(|error| error.contains("blockIds")),
+        "{errors:?}"
     );
-    assert!(errors.iter().any(|error| error.contains("blockIds")), "{errors:?}");
 }
 
 /// Re-injection: a required parameter that the executor needs but the schema
@@ -1051,7 +1053,10 @@ fn acp_guards_reject_a_missing_required_parameter() {
     compress.parameters["required"] = serde_json::json!([]);
     let errors = check_required_matches_executor(&contracts, &tool_bridge_source())
         .expect_err("a schema that stops requiring `content` must fail");
-    assert!(errors.iter().any(|error| error.contains("content")), "{errors:?}");
+    assert!(
+        errors.iter().any(|error| error.contains("content")),
+        "{errors:?}"
+    );
 }
 
 /// T1: the prose teaches the header `fold_header` really renders — one span
@@ -1095,7 +1100,11 @@ fn decompress_prose_teaches_the_real_fold_header() {
         vec!["m00012–m00019".to_string(), "m00021".to_string()],
         "the prose must show a holey coverage as comma-separated ref spans"
     );
-    assert_eq!(taught.len(), rendered.len(), "taught {taught:?}, rendered {rendered:?}");
+    assert_eq!(
+        taught.len(),
+        rendered.len(),
+        "taught {taught:?}, rendered {rendered:?}"
+    );
     for span in &taught {
         assert!(
             span.starts_with('m')
@@ -1203,8 +1212,10 @@ fn acp_section_stays_cheap() {
     // NOT in the section, and they are NOT free either — measure both.
     let contracts = uh_core::acp_tool_contracts();
     assert_eq!(contracts.len(), 4, "the ACP surface is four tools");
-    let description_tokens: usize =
-        contracts.iter().map(|c| c.description.chars().count() / 4).sum();
+    let description_tokens: usize = contracts
+        .iter()
+        .map(|c| c.description.chars().count() / 4)
+        .sum();
     let total = section_tokens + description_tokens;
     // Only the descriptions the model is NOT already given may be absent; the
     // roster must still name all four tools.
@@ -1291,10 +1302,7 @@ fn the_repl_byte_utility_does_not_use_the_compaction_names() {
         "the host request types are scratchpad.*: `context.*` collided with the tool surface"
     );
     // `stash` is reachable from the module the kernel binds (`rlm`).
-    assert!(
-        init.contains("stash"),
-        "rlm must expose the stash module"
-    );
+    assert!(init.contains("stash"), "rlm must expose the stash module");
 }
 // ---------------------------------------------------------------------
 // ACP: the writing rules of a fold reach the model WHEREVER they live
@@ -1540,8 +1548,14 @@ fn the_forced_turn_carries_the_whole_fold_contract() {
     else {
         panic!("the bare forced turn must be text");
     };
-    assert!(bare.contains("compress"), "the bare request must still name the tool");
-    assert!(bare.contains("say so in one line"), "the bare request must still offer the way out");
+    assert!(
+        bare.contains("compress"),
+        "the bare request must still name the tool"
+    );
+    assert!(
+        bare.contains("say so in one line"),
+        "the bare request must still offer the way out"
+    );
 }
 
 /// The nudge and the forced turn must agree on the rights of a model that
@@ -1566,14 +1580,32 @@ fn the_nudge_states_the_frame_and_the_way_out() {
     // One voice, one header — and never the promise of a stronger alert this
     // fork has no band left to send.
     assert!(text.contains(GENTLE_HEADER));
-    assert!(!text.contains("stronger alert"), "the nudge promises an alert that cannot come");
+    assert!(
+        !text.contains("stronger alert"),
+        "the nudge promises an alert that cannot come"
+    );
     let forced = rendered_forced_turn();
     assert!(forced.contains("engine-issued, not a new task"));
-    assert!(forced.contains(compress_tools::COMPRESS_PHILOSOPHY), "the forced turn drops the philosophy");
-    assert!(forced.contains("Context window: 200000 tokens"), "the forced turn drops the window line");
-    assert!(forced.contains("m00001–m00042  42 msgs  12.0K"), "the forced turn drops the ranges");
-    assert!(forced.contains("Active blocks (1)"), "the forced turn drops the block map");
-    assert!(!forced.contains('%'), "the forced turn states a percentage:\n{forced}");
+    assert!(
+        forced.contains(compress_tools::COMPRESS_PHILOSOPHY),
+        "the forced turn drops the philosophy"
+    );
+    assert!(
+        forced.contains("Context window: 200000 tokens"),
+        "the forced turn drops the window line"
+    );
+    assert!(
+        forced.contains("m00001–m00042  42 msgs  12.0K"),
+        "the forced turn drops the ranges"
+    );
+    assert!(
+        forced.contains("Active blocks (1)"),
+        "the forced turn drops the block map"
+    );
+    assert!(
+        !forced.contains('%'),
+        "the forced turn states a percentage:\n{forced}"
+    );
     // The two paths must agree on the rules, not merely both be non-empty.
     let nudge = rendered_nudge();
     for (clause, needle) in ACP_FOLD_CLAUSES {
@@ -1609,7 +1641,10 @@ fn the_fold_prose_names_no_tier_and_no_percentage() {
     let texts = fold_texts();
     for (where_, text) in texts {
         assert!(!text.contains('%'), "{where_} states a percentage");
-        assert!(!text.contains("tier"), "{where_} promises tiers this fork has not got");
+        assert!(
+            !text.contains("tier"),
+            "{where_} promises tiers this fork has not got"
+        );
     }
 }
 

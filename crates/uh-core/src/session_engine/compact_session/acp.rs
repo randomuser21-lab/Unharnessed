@@ -250,11 +250,7 @@ async fn install_rebuilt(rt: &AcpRuntime, rebuilt: Vec<SessionAgentMessage>) {
 /// # Errors
 ///
 /// Returns an error when the block row cannot be appended to the session file.
-pub async fn acp_compress(
-    rt: &AcpRuntime,
-    call_id: &str,
-    content: &str,
-) -> anyhow::Result<String> {
+pub async fn acp_compress(rt: &AcpRuntime, call_id: &str, content: &str) -> anyhow::Result<String> {
     let mut session = rt.session.lock().await;
     let receipt =
         crate::tools::compress::exec::execute(&mut session, call_id, content, rt.window_credit())?;
@@ -457,7 +453,9 @@ fn context_status(rt: &AcpRuntime, session: &SessionManager, with_foldable: bool
         .zip(estimate.last_usage_index)
         .is_some_and(|(fold, anchor)| fold > anchor);
     let estimate_tokens = if folded_after_anchor {
-        estimate.tokens.saturating_sub(masked_tokens.saturating_sub(summary_tokens))
+        estimate
+            .tokens
+            .saturating_sub(masked_tokens.saturating_sub(summary_tokens))
     } else {
         estimate.tokens
     };
@@ -790,9 +788,9 @@ impl BlockOutcome {
             Self::Retired => format!(
                 "- {block_id} NOT written: it is retired (kept for audit, it never masks again)"
             ),
-            Self::Unparsable => format!(
-                "- {block_id} NOT written: it has a journal row this build cannot parse"
-            ),
+            Self::Unparsable => {
+                format!("- {block_id} NOT written: it has a journal row this build cannot parse")
+            }
         }
     }
 }
@@ -898,11 +896,7 @@ pub async fn acp_decompress(
                     maskable: block.coverage_is_on(&branch_ids),
                 }
             }
-        } else if file_journal
-            .tombstones()
-            .iter()
-            .any(|id| id == block_id)
-        {
+        } else if file_journal.tombstones().iter().any(|id| id == block_id) {
             BlockOutcome::Unparsable
         } else {
             // The file holds the block row; this branch does not fold it, so a
@@ -1084,8 +1078,7 @@ pub async fn acp_decompress(
     let transitions: Vec<&str> = outcomes
         .iter()
         .filter_map(|(block_id, outcome)| {
-            matches!(outcome, BlockOutcome::Expand { maskable: true })
-                .then_some(block_id.as_str())
+            matches!(outcome, BlockOutcome::Expand { maskable: true }).then_some(block_id.as_str())
         })
         .collect();
     let (applied, failure) = apply_expansions(&transitions, |block_id| {
@@ -1118,9 +1111,10 @@ pub async fn acp_decompress(
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        let block = entry.covered_by.as_deref().map_or_else(String::new, |block_id| {
-            format!("folded into {block_id}, ")
-        });
+        let block = entry
+            .covered_by
+            .as_deref()
+            .map_or_else(String::new, |block_id| format!("folded into {block_id}, "));
         let _ = write!(
             out,
             "decompress: {} ({block}{} chars)\n{text}",
@@ -1231,9 +1225,7 @@ fn inflation_refusal(
             .filter(|row| row.block_id == *block_id)
             .map(|row| estimate_tokens(&row.message))
             .sum();
-        let grown = running
-            .saturating_add(restored)
-            .saturating_sub(line);
+        let grown = running.saturating_add(restored).saturating_sub(line);
         if grown > status.threshold {
             left_out.push(block_id);
         } else {

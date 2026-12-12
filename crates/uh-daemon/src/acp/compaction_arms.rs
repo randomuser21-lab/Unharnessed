@@ -476,9 +476,9 @@ async fn end_compaction_unsuccessfully(
         .err()
         .map(|error| format!("{error:#}"));
     let error = match write_error {
-        Some(write_error) => format!(
-            "{message} (the disclosure row was not persisted: {write_error})"
-        ),
+        Some(write_error) => {
+            format!("{message} (the disclosure row was not persisted: {write_error})")
+        }
         None => message.to_string(),
     };
     publish_compaction_end(

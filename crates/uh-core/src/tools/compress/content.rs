@@ -43,7 +43,8 @@
 
 /// The literal how-to the refusals restate, so a model that sent the wrong
 /// shape is told the right one.
-pub const CONTENT_HOW_TO: &str = "compress takes ONE 'content' STRING holding every range: each block starts with its \
+pub const CONTENT_HOW_TO: &str =
+    "compress takes ONE 'content' STRING holding every range: each block starts with its \
 'mNNNNN–mNNNNN optional topic' header line followed by that block's summary \
 markdown, and blocks are separated by ONE BLANK LINE (one header line per range). \
 Batch every range into one call.";
@@ -273,10 +274,7 @@ fn header(line: &str) -> Result<Option<(String, Option<String>)>, ParseError> {
             header: trimmed.to_string(),
         });
     }
-    Ok(Some((
-        refs,
-        (!topic.is_empty()).then(|| topic.to_string()),
-    )))
+    Ok(Some((refs, (!topic.is_empty()).then(|| topic.to_string()))))
 }
 
 /// Whether a header line's tail opens another range instead of a topic: an
@@ -357,7 +355,9 @@ fn one_ref(line: &str, from: usize) -> Option<usize> {
 
 /// Strip one accepted separator, longest first (the grammar's own set).
 fn strip_separator(text: &str) -> Option<&str> {
-    for separator in ["...", "..", "\u{2026}", "\u{2013}", "\u{2014}", "\u{2212}", "\u{ff0d}", "-", "~"] {
+    for separator in [
+        "...", "..", "\u{2026}", "\u{2013}", "\u{2014}", "\u{2212}", "\u{ff0d}", "-", "~",
+    ] {
         if let Some(rest) = text.strip_prefix(separator) {
             return Some(rest);
         }
@@ -421,7 +421,11 @@ mod tests {
     // 2: a first line with no ref is not a compress call.
     #[test]
     fn c02_prose_without_a_header_is_refused() {
-        for content in ["hello", "## Notes\nsummary text", "no refs here at all\nsummary"] {
+        for content in [
+            "hello",
+            "## Notes\nsummary text",
+            "no refs here at all\nsummary",
+        ] {
             assert_eq!(parse(content).expect_err("refused"), ParseError::NoHeader);
         }
     }
@@ -496,9 +500,8 @@ mod tests {
     fn c08_several_blocks() {
         // The blocks are separated by a blank line: a header only opens a block
         // at the content's start or after a blank line (c16).
-        let request = request(
-            "m00100–m00110 part A\n## A\nsummary A\n\nm00200–m00220 part B\nsummary B",
-        );
+        let request =
+            request("m00100–m00110 part A\n## A\nsummary A\n\nm00200–m00220 part B\nsummary B");
         assert_eq!(request.ranges, "m00100–m00110, m00200–m00220");
         assert_eq!(request.topic, "part A");
         assert_eq!(
@@ -563,7 +566,6 @@ mod tests {
         ));
     }
 
-
     // 14: two ranges on one header line are refused, never narrowed: the
     // stored header line would claim a coverage the block does not hold.
     // Failure list: comma, semicolon, a second range with a topic, a block id
@@ -601,7 +603,6 @@ mod tests {
         let deeper = request("m00001\u{2013}m00005, then m00009 was the culprit\nbody");
         assert_eq!(deeper.topic, ", then m00009 was the culprit");
     }
-
 
     // 16: a summary line that merely STARTS with an anchor ref is body text,
     // not a second block: promoting it folds a range the model never asked to
@@ -642,7 +643,6 @@ mod tests {
         let request = request("\n\nm00001\u{2013}m00005 head\nbody");
         assert_eq!(request.ranges, "m00001\u{2013}m00005");
     }
-
 
     // 20: the coverage a stored header DECLARES is exactly the coverage the
     // block holds. The header line is the only thing a later reader (and the
@@ -686,8 +686,7 @@ mod tests {
                             .filter_map(|token| token.strip_prefix('m'))
                             .filter_map(|digits| digits.parse().ok())
                             .collect();
-                        if let (Some(low), Some(high)) =
-                            (values.iter().min(), values.iter().max())
+                        if let (Some(low), Some(high)) = (values.iter().min(), values.iter().max())
                         {
                             out.extend(*low..=*high);
                         }
@@ -739,8 +738,15 @@ mod tests {
                 "the stored header of {content:?} claims {claimed:?} but the block covers \
                  {covered:?}"
             );
-            assert_eq!(covered, expected.iter().copied().collect::<BTreeSet<u32>>(), "{content:?}");
-            assert!(!claimed.contains(&uncvrd), "{content:?} claims the hole at m{uncvrd:05}");
+            assert_eq!(
+                covered,
+                expected.iter().copied().collect::<BTreeSet<u32>>(),
+                "{content:?}"
+            );
+            assert!(
+                !claimed.contains(&uncvrd),
+                "{content:?} claims the hole at m{uncvrd:05}"
+            );
         }
     }
 

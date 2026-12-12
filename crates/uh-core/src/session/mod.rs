@@ -383,15 +383,10 @@ impl SessionContext {
 
     /// The `(ref, message)` couples of the served context, in model order:
     /// exactly what the boundary pass annotates.
-    pub fn refs_and_messages(
-        &self,
-    ) -> impl Iterator<Item = (Option<&str>, &AgentMessage)> + '_ {
-        self.rows.iter().map(|row| {
-            (
-                row.reference.as_deref(),
-                &self.messages[row.message_index],
-            )
-        })
+    pub fn refs_and_messages(&self) -> impl Iterator<Item = (Option<&str>, &AgentMessage)> + '_ {
+        self.rows
+            .iter()
+            .map(|row| (row.reference.as_deref(), &self.messages[row.message_index]))
     }
 }
 
@@ -458,7 +453,9 @@ impl BlockMasks {
             // the header promises exactly what disappears from the transcript.
             let mut coverage_refs: Vec<String> = Vec::new();
             for id in block.masked_on(served) {
-                let Some(&index) = by_id.get(id) else { continue };
+                let Some(&index) = by_id.get(id) else {
+                    continue;
+                };
                 let entry = &entries[index];
                 // Only the QUESTION "does this row render a message" is asked
                 // here: `served_message` builds (and used to clone) the whole
@@ -494,11 +491,7 @@ impl BlockMasks {
 /// row itself, then every row after it. Those — and only those — are the rows
 /// the branch renders, so they are the domain every block's coverage is judged
 /// on.
-fn rendered_path(
-    entries: &[FileEntry],
-    path: &[usize],
-    compaction: Option<usize>,
-) -> Vec<usize> {
+fn rendered_path(entries: &[FileEntry], path: &[usize], compaction: Option<usize>) -> Vec<usize> {
     let Some(compaction_index) = compaction else {
         return path.to_vec();
     };
@@ -1010,8 +1003,7 @@ mod rebuild_tests {
     use serde_json::Value;
     use uh_types::session::AgentMessage;
 
-    const HEADER: &str =
-        r#"{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}"#;
+    const HEADER: &str = r#"{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}"#;
 
     fn file(rows: &[Value]) -> Vec<uh_types::session::FileEntry> {
         let mut body = String::from(HEADER);
@@ -1102,12 +1094,7 @@ mod rebuild_tests {
         )
     }
 
-    fn compaction(
-        id: &str,
-        parent: Option<&str>,
-        seq: u64,
-        first_kept_entry_id: &str,
-    ) -> Value {
+    fn compaction(id: &str, parent: Option<&str>, seq: u64, first_kept_entry_id: &str) -> Value {
         row(
             id,
             parent,
@@ -1283,7 +1270,10 @@ mod rebuild_tests {
             "the header names the only rank really masked: {all}"
         );
         assert!(!all.contains("side branch body"), "{all}");
-        assert!(!all.contains("first body"), "the covered row is masked: {all}");
+        assert!(
+            !all.contains("first body"),
+            "the covered row is masked: {all}"
+        );
         // `decompress` asks the same question of the same domain: unmasking
         // would change what this branch serves.
         let ids = context.branch_entry_ids();
@@ -1308,7 +1298,14 @@ mod rebuild_tests {
             user("u2", Some("u1"), 2, "before the boundary two"),
             user("u3", Some("u2"), 3, "kept one"),
             user("u4", Some("u3"), 4, "kept two"),
-            block("b1row", Some("u4"), 5, "b1", &["u1", "u2", "u3", "u4"], "summary"),
+            block(
+                "b1row",
+                Some("u4"),
+                5,
+                "b1",
+                &["u1", "u2", "u3", "u4"],
+                "summary",
+            ),
             compaction("c1", Some("b1row"), 6, "u3"),
             user("u5", Some("c1"), 7, "after the boundary"),
         ];
@@ -1326,21 +1323,18 @@ mod rebuild_tests {
         // The rows before the boundary are not part of the branch at all, so
         // they are not in the domain and the block cannot claim them.
         let domain = context.branch_entry_ids();
-        assert!(!domain.contains("u1") && !domain.contains("u2"), "{domain:?}");
+        assert!(
+            !domain.contains("u1") && !domain.contains("u2"),
+            "{domain:?}"
+        );
         assert!(domain.contains("u3") && domain.contains("u4"), "{domain:?}");
         assert!(all.contains("after the boundary"), "{all}");
         // And `decompress` gets the SAME answer on that SAME domain: unmasking
         // changes what the branch serves, so a transition can be written.
-        let journal = crate::context::BlockJournal::scan_on_branch(
-            entries.as_slice(),
-            &domain,
-        )
-        .expect("foldable journal");
+        let journal = crate::context::BlockJournal::scan_on_branch(entries.as_slice(), &domain)
+            .expect("foldable journal");
         assert!(
-            journal
-                .get("b1")
-                .expect("block b1")
-                .coverage_is_on(&domain),
+            journal.get("b1").expect("block b1").coverage_is_on(&domain),
             "the two predicates must agree, or the mask becomes permanent"
         );
     }
@@ -1365,12 +1359,11 @@ mod rebuild_tests {
             "the header names the only rank really masked: {all}"
         );
         assert!(all.contains("the summary"), "the summary is served: {all}");
-        assert!(!all.contains("the survivor"), "the survivor is masked: {all}");
-        assert_eq!(
-            context.folded.len(),
-            1,
-            "the masked row stays addressable"
+        assert!(
+            !all.contains("the survivor"),
+            "the survivor is masked: {all}"
         );
+        assert_eq!(context.folded.len(), 1, "the masked row stays addressable");
     }
 
     /// J4 — a transition written on an abandoned branch must not change the
@@ -1408,7 +1401,14 @@ mod rebuild_tests {
             user("u1", None, 1, "body one"),
             user("u2", Some("u1"), 2, "body two"),
             block("b1row", Some("u2"), 3, "b1", &["u1"], "first summary"),
-            block("b2row", Some("b1row"), 4, "b2", &["u1", "u2"], "second summary"),
+            block(
+                "b2row",
+                Some("b1row"),
+                4,
+                "b2",
+                &["u1", "u2"],
+                "second summary",
+            ),
         ];
         let base = file(&rows);
         let journal = crate::context::BlockJournal::scan_on_branch(
@@ -1421,7 +1421,10 @@ mod rebuild_tests {
         );
         let context = build_session_context(&base, None);
         let all = served(&context).join("\n");
-        assert!(all.contains("body one") && all.contains("body two"), "{all}");
+        assert!(
+            all.contains("body one") && all.contains("body two"),
+            "{all}"
+        );
         assert!(!all.contains("<context-fold"), "{all}");
         assert!(context.folded.is_empty(), "{all}");
     }
@@ -1443,7 +1446,10 @@ mod rebuild_tests {
         assert_eq!(blocks_stranded_by_cut(&entries, "u3"), ["b1"]);
         // A cut at u1 keeps the whole coverage: nothing is stranded.
         assert_eq!(blocks_stranded_by_cut(&entries, "u1"), Vec::<String>::new());
-        assert_eq!(blocks_stranded_by_cut(&entries, "missing-row"), Vec::<String>::new());
+        assert_eq!(
+            blocks_stranded_by_cut(&entries, "missing-row"),
+            Vec::<String>::new()
+        );
         // An expanded block is not active: a cut may cross its coverage.
         let mut unfolded = rows;
         unfolded.push(state("s1", Some("u3"), 5, "b1", true));
@@ -1492,7 +1498,14 @@ mod rebuild_tests {
         let rows = vec![
             user("u1", None, 1, "first"),
             assistant("a1", Some("u1"), 2, "answer"),
-            block("b1row", Some("a1"), 3, "b1", &["u1"], "summary of the first"),
+            block(
+                "b1row",
+                Some("a1"),
+                3,
+                "b1",
+                &["u1"],
+                "summary of the first",
+            ),
             user("u2", Some("b1row"), 4, "second"),
         ];
         let first = build_session_context(&file(&rows), None);

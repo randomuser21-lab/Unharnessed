@@ -29,15 +29,15 @@
 //! ported.
 
 use uh_core::session_engine::compact_session::acp::acp_context_status_for_meta;
-use uh_core::session_engine::compaction_arms::AcpNotification;
 use uh_core::session_engine::compact_session::nudge::NudgeBand;
+use uh_core::session_engine::compaction_arms::AcpNotification;
 use uh_core::session_engine::engine::SessionEngine;
 
 use super::events::AcpEngineEvent;
+use super::meta::UnharnessedEventPhase;
 use super::meta::{self, UnharnessedContextMeta, UnharnessedSessionMeta};
 use super::producer::UpdateProducer;
 use super::types::AcpSessionUpdate;
-use super::meta::UnharnessedEventPhase;
 
 /// The band as the threshold it is: `45` or `75`. Never the context's fill —
 /// the percentage of the context consumed is not an observable.

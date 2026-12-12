@@ -903,9 +903,7 @@ fn item_lines(
                 .collect()
         }
         Kind::Compaction { .. } => compaction(item, Fold::Item(index, at), ui, width, now),
-        Kind::ContextFold { .. } => {
-            context_fold(item, Fold::Item(index, at), ui, width)
-        }
+        Kind::ContextFold { .. } => context_fold(item, Fold::Item(index, at), ui, width),
         Kind::Kernel { restored: true } => {
             let words = glyphs("Python kernel restored", Ink::text(), 0);
             wrap(words, width).into_iter().map(Line::of).collect()
@@ -1028,7 +1026,11 @@ fn context_fold(item: &Item, fold: Fold, ui: &Ui, width: usize) -> Vec<Line> {
         chevron(open > 0.5),
         glyphs(
             &format!(" {block_id}"),
-            if *expanded { Ink::muted() } else { Ink::accent() },
+            if *expanded {
+                Ink::muted()
+            } else {
+                Ink::accent()
+            },
             0,
         ),
     ]);

@@ -265,9 +265,7 @@ pub fn decide_boundary(
             // a lower band silence every later band of the session — the one
             // model that had just proved it ignores nudges never got the
             // firmer ask.
-            let blocked = state
-                .forced
-                .is_some_and(|forced| forced.band == band);
+            let blocked = state.forced.is_some_and(|forced| forced.band == band);
             if input.force_turn && !blocked {
                 outcome.force = true;
                 state.forced = Some(ForcedTurn {
@@ -285,7 +283,9 @@ pub fn decide_boundary(
         }
         // A fresh crossing (no band yet, or one below this one).
         _ => {
-            let growth = input.estimate_tokens.saturating_sub(state.last_nudge_tokens);
+            let growth = input
+                .estimate_tokens
+                .saturating_sub(state.last_nudge_tokens);
             let fire = band != NudgeBand::EarlyGrowth || growth >= growth_floor(input.window);
             if fire {
                 outcome.nudge = Some(band);
@@ -412,7 +412,9 @@ pub fn render_ranges(compressible_ranges: &[(String, String, usize, u64)]) -> St
     }
     let lines = compressible_ranges
         .iter()
-        .map(|(start, end, msgs, tokens)| format!("  {start}–{end}  {msgs} msgs  {}", format_k(*tokens)))
+        .map(|(start, end, msgs, tokens)| {
+            format!("  {start}–{end}  {msgs} msgs  {}", format_k(*tokens))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     format!(
@@ -624,16 +626,14 @@ mod tests {
         let (state, first) =
             decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         assert_eq!(first.nudge, Some(NudgeBand::EarlyGrowth));
-        let (_, second) =
-            decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        let (_, second) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
         assert_eq!(second.nudge, None);
         assert_eq!(second.band, Some(NudgeBand::EarlyGrowth));
     }
 
     #[test]
     fn eager_band_fires_on_crossing_regardless_of_growth() {
-        let (state, _) =
-            decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         let (_, second) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         // No fold, 1 token of growth: the crossing itself is the trigger.
         assert_eq!(second.nudge, Some(NudgeBand::Eager));
@@ -806,7 +806,11 @@ mod tests {
         assert!(forced.force);
         assert_eq!(
             state.forced,
-            Some(ForcedTurn { band: NudgeBand::Eager, folds: 0, honored: false })
+            Some(ForcedTurn {
+                band: NudgeBand::Eager,
+                folds: 0,
+                honored: false
+            })
         );
         // Down into the early-growth band, no fold: the turn is gone, not
         // honored (case a + c).

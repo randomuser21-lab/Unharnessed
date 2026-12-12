@@ -109,20 +109,15 @@ fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
     assert_eq!(session_files(sandbox.path()).len(), 1, "one session file");
 
     // The holder: a run whose answer is delayed, so it keeps the lease.
-    let mut holder = command_of(
-        &binary,
-        sandbox.path(),
-        &["-c", "-p", "slow"],
-        false,
-    )
-    .env(
-        "UNHARNESSED_FAUX_SCRIPT",
-        "{\"responses\":[{\"delayMs\":20000,\"text\":\"slow\"}]}",
-    )
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-    .expect("failed to spawn the holder");
+    let mut holder = command_of(&binary, sandbox.path(), &["-c", "-p", "slow"], false)
+        .env(
+            "UNHARNESSED_FAUX_SCRIPT",
+            "{\"responses\":[{\"delayMs\":20000,\"text\":\"slow\"}]}",
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn the holder");
 
     let sandbox_path: &Path = sandbox.path();
     // Wait for the lease artifact rather than for a fixed delay: the run is
@@ -132,9 +127,9 @@ fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let held = || {
         std::fs::read_dir(&leases).is_ok_and(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                entry.path().is_dir() && entry.path().join("owner.json").exists()
-            })
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| entry.path().is_dir() && entry.path().join("owner.json").exists())
         })
     };
     while !held() {
@@ -146,11 +141,20 @@ fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (code, _, stderr) = run(&binary, sandbox.path(), &["-c", "-p", "concurrent"], &script("other"));
+    let (code, _, stderr) = run(
+        &binary,
+        sandbox.path(),
+        &["-c", "-p", "concurrent"],
+        &script("other"),
+    );
     let _ = holder.kill();
     let _ = holder.wait();
 
-    assert_eq!(code, Some(1), "a refused run must not pretend to work: {stderr}");
+    assert_eq!(
+        code,
+        Some(1),
+        "a refused run must not pretend to work: {stderr}"
+    );
     assert!(
         stderr.contains("This session is currently open in another Unharnessed process"),
         "the refusal must say what is open; got: {stderr}"

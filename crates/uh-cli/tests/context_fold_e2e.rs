@@ -57,7 +57,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 // Session rows only: the run also writes `logs/*.jsonl`.
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
@@ -120,6 +123,7 @@ fn row_ref(file: &Path, needle: &str) -> (String, u64) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Four numbered phases against the journal.
 fn a_journaled_block_masks_its_coverage_and_refs_survive_restarts() {
     let home = tempfile::TempDir::new().unwrap();
     write_settings(home.path());
@@ -220,7 +224,10 @@ fn a_journaled_block_masks_its_coverage_and_refs_survive_restarts() {
     // (d) the originals never left the file: masking is a rendering.
     let body = std::fs::read_to_string(&file).expect("session file");
     assert!(body.contains("first question"), "the original row is kept");
-    assert!(body.contains("the first answer"), "the original row is kept");
+    assert!(
+        body.contains("the first answer"),
+        "the original row is kept"
+    );
 
     // Run D (restart again): the same state renders the same bytes.
     let script = serde_json::json!({

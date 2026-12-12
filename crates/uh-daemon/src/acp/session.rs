@@ -335,10 +335,8 @@ async fn subscribe_engine_events(
                 // The dynamic compaction's own events (a fold journaled, a
                 // nudge armed, the forced turn admitted) ride the same turn,
                 // as soon as the seam that made them ran.
-                super::context_events::publish_context_notifications(
-                    &engine, &producer, turn_id,
-                )
-                .await;
+                super::context_events::publish_context_notifications(&engine, &producer, turn_id)
+                    .await;
                 // Each settled message grows the context; a reply also
                 // measures it and adds what it cost. An assistant message
                 // also carries the dynamic compaction state beside it.
@@ -347,10 +345,8 @@ async fn subscribe_engine_events(
                         message: AgentMessage::Standard(Message::Assistant(_)),
                     } = &event
                     {
-                        super::context_events::publish_context_meta(
-                            &engine, &producer, turn_id,
-                        )
-                        .await;
+                        super::context_events::publish_context_meta(&engine, &producer, turn_id)
+                            .await;
                     }
                     usage.changed().await;
                 }

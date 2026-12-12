@@ -271,7 +271,9 @@ fn fork_from_copies_the_branch_under_a_fresh_header() {
     // A git_state row: dropped by the fork, its child re-linked.
     // The row goes through the manager's single attribution point, like
     // every row a real writer produces (id, parent, seq).
-    let git_state_base = source.next_base().expect("the fixture is far from the ref ceiling");
+    let git_state_base = source
+        .next_base()
+        .expect("the fixture is far from the ref ceiling");
     source
         .append_entry(FileEntry::GitState {
             payload: uh_types::session::GitStateEntry {
@@ -808,7 +810,10 @@ fn the_end_of_the_ref_space_is_refused() {
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(seqs.len(), distinct.len(), "no ordinal is handed out twice");
-    assert_eq!(distinct.last().copied(), Some(uh_types::session::MAX_ENTRY_SEQ));
+    assert_eq!(
+        distinct.last().copied(),
+        Some(uh_types::session::MAX_ENTRY_SEQ)
+    );
     let error = manager
         .append_message(ref_user("one too many"))
         .expect_err("the ref space is spent");

@@ -4,9 +4,9 @@
 
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
-    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version, AgentMessage,
-    FileEntry, HashMap,
-    NewSessionOptions, Path, PathBuf, SessionHeader, SessionManager, CURRENT_SESSION_VERSION,
+    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version,
+    AgentMessage, FileEntry, HashMap, NewSessionOptions, Path, PathBuf, SessionHeader,
+    SessionManager, CURRENT_SESSION_VERSION,
 };
 
 /// The fork's branch copy (TS `forkFrom`'s entry loop): drop the source
@@ -414,10 +414,7 @@ impl SessionManager {
                     // the transcription over a transient EIO, and starting a
                     // silent in-memory session would fake a successful resume.
                     // The refusal is therefore unstoppable on this path too.
-                    Err(error) => panic!(
-                        "refusing to open session {}: {error}",
-                        path.display()
-                    ),
+                    Err(error) => panic!("refusing to open session {}: {error}", path.display()),
                 },
             };
             self.refresh_has_assistant_entry(&entries);

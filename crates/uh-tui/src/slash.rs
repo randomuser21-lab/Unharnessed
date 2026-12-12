@@ -597,12 +597,7 @@ mod tests {
         assert_eq!(alone("/review x"), Some(("review".to_string(), 1)));
         assert_eq!(alone("/resume "), Some(("history".to_string(), 0)));
         assert_eq!(alone("/new "), Some(("new".to_string(), 0)));
-        for text in [
-            "/new and more",
-            "/go ",
-            "/zzz x",
-            "/goa l",
-        ] {
+        for text in ["/new and more", "/go ", "/zzz x", "/goa l"] {
             assert_eq!(alone(text), None, "{text:?}");
         }
     }
@@ -658,10 +653,7 @@ mod tests {
         };
         assert_eq!(found("/con"), ["context"]);
         assert_eq!(found("/dec"), ["decompress"]);
-        assert_eq!(
-            offer("/decompress b3", &commands).unwrap().written,
-            Some(2)
-        );
+        assert_eq!(offer("/decompress b3", &commands).unwrap().written, Some(2));
     }
 
     #[test]

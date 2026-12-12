@@ -125,8 +125,7 @@ pub fn with_ephemeral_nudge(
             let pending = { state.lock().await.pending.take() };
             if let Some(text) = pending {
                 let row = crate::session_engine::messages::create_agent_nudge_message(text);
-                if let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row))
-                {
+                if let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) {
                     messages.push(message);
                 }
             }
@@ -180,7 +179,8 @@ impl AgentSession {
         self.agent
             .mutate_messages(|messages| {
                 // The 0.95 backstop (combined input+output ceiling included).
-                let threshold = threshold_due(messages.as_slice(), model, thinking_level, &settings);
+                let threshold =
+                    threshold_due(messages.as_slice(), model, thinking_level, &settings);
                 // Early trigger: past COMPACT_TRIGGER_RATIO of the window AND
                 // grown by at least COMPACT_GROWTH_FLOOR_TOKENS since the last
                 // compaction. The 0.95 backstop above stays as the net.
@@ -394,10 +394,12 @@ impl AgentSession {
                         // The escalation's one event, emitted where the turn
                         // is actually admitted (a boundary that merely decided
                         // force admits nothing).
-                        runtime.notifications().push(AcpNotification::CompactionRequest {
-                            band: outcome.band,
-                            escalation: true,
-                        });
+                        runtime
+                            .notifications()
+                            .push(AcpNotification::CompactionRequest {
+                                band: outcome.band,
+                                escalation: true,
+                            });
                         runtime.window_credit().open();
                     }
                     // The forced turn carries the SAME rules and the same
@@ -461,11 +463,14 @@ impl AgentSession {
             // serving it after the folding turn would name ranges the command
             // already handed to the model as a request.
             state.pending = None;
-            (nudge::band_for(view.estimate_tokens, window), view.folds, body)
+            (
+                nudge::band_for(view.estimate_tokens, window),
+                view.folds,
+                body,
+            )
         };
-        let row = crate::session_engine::messages::create_context_compaction_request_message_with(
-            &body,
-        );
+        let row =
+            crate::session_engine::messages::create_context_compaction_request_message_with(&body);
         let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) else {
             anyhow::bail!("the folding request row could not be built");
         };
@@ -475,10 +480,12 @@ impl AgentSession {
             // It opens the window like a nudge does — the user asked for
             // exactly that fold, and the folding turn's own `compress` calls
             // need the credit while it runs.
-            runtime.notifications().push(AcpNotification::CompactionRequest {
-                band,
-                escalation: false,
-            });
+            runtime
+                .notifications()
+                .push(AcpNotification::CompactionRequest {
+                    band,
+                    escalation: false,
+                });
             runtime.window_credit().open();
         }
         // The explicit command is not an escalation: `forceTurn = false`
@@ -515,7 +522,10 @@ impl AgentSession {
         let stopped = Arc::clone(&self.threshold_stop);
         // The compress window's clock: this hook runs exactly once per
         // completed model turn, so it is where a turn of the credit is spent.
-        let window = self.acp.as_ref().map(|runtime| Arc::clone(runtime.window_credit()));
+        let window = self
+            .acp
+            .as_ref()
+            .map(|runtime| Arc::clone(runtime.window_credit()));
         // The in-run boundary's own handles (see the hook body): the same
         // session state the host boundary reads, plus the turn clock that
         // throttles it.

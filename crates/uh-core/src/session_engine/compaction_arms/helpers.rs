@@ -34,10 +34,7 @@ pub(super) struct NudgeView {
 /// The addressable rows of a served context with their persisted refs, the
 /// anchored estimate over them, and the compressible head (everything outside
 /// the recent-keep tail) as one oldest-first span.
-pub(super) fn nudge_view(
-    context: &crate::session::SessionContext,
-    keep_recent: u64,
-) -> NudgeView {
+pub(super) fn nudge_view(context: &crate::session::SessionContext, keep_recent: u64) -> NudgeView {
     // TWO accumulators, because the nudge needs two different sets: the
     // estimate covers EVERY served line (a `<context-fold>` line and a
     // compaction summary are served context too, they just carry no ref), while
@@ -147,8 +144,7 @@ fn foldable_head(
             owned.push(OwnedEntry::from_message(
                 reference,
                 &hidden.entry_id,
-                u32::try_from(compaction::estimate_tokens(&hidden.message))
-                    .unwrap_or(u32::MAX),
+                u32::try_from(compaction::estimate_tokens(&hidden.message)).unwrap_or(u32::MAX),
                 &hidden.message,
                 Some(&hidden.block_id),
             ));
@@ -227,7 +223,9 @@ pub(super) fn active_block_map_from(folded: &[crate::session::FoldedRow]) -> Str
     let entries = blocks
         .iter()
         .map(|(block_id, (first, last))| match (first, last) {
-            (Some(first), Some(last)) if first != last => format!("{block_id}={first}\u{2013}{last}"),
+            (Some(first), Some(last)) if first != last => {
+                format!("{block_id}={first}\u{2013}{last}")
+            }
             (Some(reference), _) => format!("{block_id}={reference}"),
             _ => (*block_id).to_string(),
         })

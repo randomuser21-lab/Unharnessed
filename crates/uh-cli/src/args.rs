@@ -449,7 +449,10 @@ fn relax_subcommand_requirements(command: clap::Command) -> clap::Command {
     let mut command = command.subcommand_required(false);
     // Make every argument optional for the probe: a required positional must
     // not abort the parse of `cmd sub --help` before the help flag is seen.
-    let arg_names: Vec<String> = command.get_arguments().map(|a| a.get_id().to_string()).collect();
+    let arg_names: Vec<String> = command
+        .get_arguments()
+        .map(|a| a.get_id().to_string())
+        .collect();
     for name in arg_names {
         command = command.mut_arg(name, |arg| arg.required(false));
     }
@@ -520,5 +523,3 @@ pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
     }
     Some(path)
 }
-
-

@@ -156,7 +156,9 @@ pub fn bracket_fold_body(text: &str) -> String {
 /// disagree with the journal that keeps the summary verbatim.
 #[must_use]
 pub fn defuse_fold_delimiters(summary: &str) -> String {
-    summary.replace("</context-fold", "&lt;/context-fold").replace("<context-fold", "&lt;context-fold")
+    summary
+        .replace("</context-fold", "&lt;/context-fold")
+        .replace("<context-fold", "&lt;context-fold")
 }
 
 /// The inline line a rebuild serves in place of a block's coverage:

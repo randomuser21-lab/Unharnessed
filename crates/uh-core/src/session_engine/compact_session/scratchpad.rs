@@ -417,7 +417,10 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 
     #[test]
@@ -428,7 +431,9 @@ mod tests {
         pad.put("b2", "another blob").unwrap();
         // (2) The disk died mid-replace: the file is there and empty.
         std::fs::write(pad.file_for("b2"), "").unwrap();
-        let hits = pad.find("needle").expect("one torn blob must not fail find");
+        let hits = pad
+            .find("needle")
+            .expect("one torn blob must not fail find");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, "b1");
         // Reading the torn blob itself still reports the parse error rather
