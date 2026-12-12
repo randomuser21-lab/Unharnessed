@@ -284,7 +284,6 @@ pub(crate) fn draw(
         rows.extend(field(
             &history.query,
             "Search conversations",
-            false,
             true,
             0,
             inner,
