@@ -195,7 +195,22 @@ fn open_repairs_and_resumes() {
     let content = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, content.trim_end()).unwrap();
     let reopened = SessionManager::open(tmp.path(), &dir, &file);
-    assert_eq!(reopened.get_entries().len(), 1); // assistant (header excluded)
+    // The header is excluded, and so is the ordinal reservation the writer
+    // journals before the first attribution (W17): the payload rows are the
+    // assistant row alone.
+    let entries = reopened.get_entries();
+    let payload: Vec<&FileEntry> = entries
+        .iter()
+        .filter(|entry| crate::session::seq_watermark_through(entry).is_none())
+        .collect();
+    assert_eq!(payload.len(), 1);
+    assert!(matches!(
+        payload[0],
+        FileEntry::Message {
+            message: AgentMessage::Assistant(_),
+            ..
+        }
+    ));
     assert_eq!(reopened.get_session_id(), manager.get_session_id());
 }
 
@@ -256,7 +271,7 @@ fn fork_from_copies_the_branch_under_a_fresh_header() {
     // A git_state row: dropped by the fork, its child re-linked.
     // The row goes through the manager's single attribution point, like
     // every row a real writer produces (id, parent, seq).
-    let git_state_base = source.next_base();
+    let git_state_base = source.next_base().expect("the fixture is far from the ref ceiling");
     source
         .append_entry(FileEntry::GitState {
             payload: uh_types::session::GitStateEntry {
@@ -514,11 +529,22 @@ fn appends_attribute_distinct_increasing_seqs() {
     let first = manager.append_message(ref_user("one")).unwrap();
     let second = manager.append_message(ref_user("two")).unwrap();
     manager.append_session_info("named").unwrap();
-    let seqs: Vec<Option<u64>> = manager.get_entries().iter().map(FileEntry::seq).collect();
+    // The writer journals its ordinal reservation before the first content
+    // row (W17 J1), so the file opens with a `seq_watermark` row that owns a
+    // bookkeeping ordinal. It is not content: the payload refs are still dense
+    // and start at m00001.
+    let payload = |entry: &&FileEntry| crate::session::seq_watermark_through(entry).is_none();
+    let seqs: Vec<Option<u64>> = manager
+        .get_entries()
+        .iter()
+        .filter(payload)
+        .map(FileEntry::seq)
+        .collect();
     assert_eq!(seqs, vec![Some(1), Some(2), Some(3)]);
     let by_id: Vec<Option<String>> = manager
         .get_entries()
         .iter()
+        .filter(payload)
         .map(uh_types::session::FileEntry::ref_id)
         .collect();
     assert_eq!(
@@ -622,47 +648,160 @@ fn the_next_block_id_sees_the_rows_before_the_retained_suffix() {
     );
 }
 
+/// J7 — the whole-file scan behind the block-id allocator is memoized by file
+/// length: a `compress` whose batch is refused never touches the file, so the
+/// retry must not pay a full parse to learn the same number.
+#[test]
+fn the_block_id_scan_is_memoized_by_file_length() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    manager.append_message(ref_assistant()).unwrap();
+    manager
+        .append_compression_block(&test_block("b1", &["m1"]))
+        .unwrap();
+    let file = manager.get_session_file().unwrap().to_path_buf();
+    assert_eq!(manager.next_compression_block_id(), "b2");
+    // The same LENGTH, a different claim: only a re-parse could see `b7`.
+    let content = std::fs::read_to_string(&file).unwrap();
+    let rewritten = content.replace("\"blockId\":\"b1\"", "\"blockId\":\"b7\"");
+    assert_eq!(rewritten.len(), content.len(), "the edit keeps the length");
+    std::fs::write(&file, &rewritten).unwrap();
+    assert_eq!(
+        manager.next_compression_block_id(),
+        "b2",
+        "the memo answers for an unchanged length instead of re-parsing"
+    );
+    // A length change invalidates it: the scan runs again and sees `b7`.
+    std::fs::write(&file, format!("{rewritten}\n")).unwrap();
+    assert_eq!(manager.next_compression_block_id(), "b8");
+}
+
 #[test]
 fn crash_repair_never_reuses_a_reserved_ordinal() {
+    // Fails before W17: a session shorter than one reservation chunk journaled
+    // no watermark at all (the first claim waited for ordinal 64), so a repair
+    // that dropped the tail seeded `next_seq` from the highest SURVIVING row and
+    // handed the dropped ordinal out again.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sessions");
     let mut manager = SessionManager::persisted(tmp.path(), &dir);
     // The bootstrap rule defers the first writes until an assistant row
     // exists; without one nothing would reach the file.
     manager.append_message(ref_assistant()).unwrap();
-    // 64 allocations is where the attribution point journals its first
-    // reservation (through 127).
-    for index in 0..70 {
+    // Five rows: far below the chunk boundary that used to gate the first claim.
+    for index in 0..5 {
         manager
             .append_message(ref_user(&format!("turn {index}")))
             .unwrap();
     }
     let file = manager.get_session_file().unwrap().to_path_buf();
     let content = std::fs::read_to_string(&file).unwrap();
-    let mut kept = String::new();
-    let mut reservation_seq = None;
-    for line in content.lines() {
-        let entry: FileEntry = serde_json::from_str(line).unwrap();
-        if entry.seq().unwrap_or(0) > 64 {
-            break;
-        }
-        if crate::session::seq_watermark_through(&entry).is_some() {
-            reservation_seq = entry.seq();
-        }
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    // A torn tail: the repair drops every row above the reservation, so the
-    // highest `seq` left on disk is below the ordinals those rows carried.
+    let reservation = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<FileEntry>(line).ok())
+        .filter_map(|entry| crate::session::seq_watermark_through(&entry))
+        .max();
+    assert!(
+        reservation.is_some(),
+        "the first chunk is claimed before the first attribution, so even a \
+         five-row session journals a floor"
+    );
+    let reservation = reservation.unwrap();
+    // A torn tail: the repair drops the last complete row and the torn one, so
+    // the highest `seq` left on disk is below the ordinals those rows carried.
+    let mut lines: Vec<&str> = content.lines().collect();
+    lines.pop();
+    let mut kept = lines.join("\n");
+    kept.push('\n');
     kept.push_str("{\"type\":\"message\",\"id\":\"tor");
     std::fs::write(&file, &kept).unwrap();
-    assert!(reservation_seq.is_some(), "the fixture journals a reservation");
 
     let mut reopened = SessionManager::open(tmp.path(), &dir, &file);
     reopened.append_message(ref_assistant()).unwrap();
-    let next = reopened.get_entries().last().and_then(FileEntry::seq);
+    let next = reopened
+        .get_entries()
+        .last()
+        .and_then(FileEntry::seq)
+        .unwrap_or(0);
     assert!(
-        next.unwrap_or(0) > 127,
-        "ordinals up to the reservation are never handed out again, got {next:?}"
+        next > reservation,
+        "ordinals up to the journaled reservation (m{reservation:05}) are never \
+         handed out again, got m{next:05}"
     );
+}
+
+/// A fork reads its source without repairing it, so an unparsable row is simply
+/// absent from the copy while its ordinal stays spent in the source: the fork
+/// must not re-issue it.
+#[test]
+fn fork_never_reuses_an_ordinal_the_source_spent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut source = SessionManager::persisted(tmp.path(), &dir);
+    source.append_message(ref_assistant()).unwrap();
+    for index in 0..4 {
+        source
+            .append_message(ref_user(&format!("turn {index}")))
+            .unwrap();
+    }
+    let source_file = source.get_session_file().unwrap().to_path_buf();
+    let content = std::fs::read_to_string(&source_file).unwrap();
+    let spent = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<FileEntry>(line).ok())
+        .filter_map(|entry| entry.seq())
+        .max()
+        .expect("the fixture journals rows");
+    // A torn tail on the source: the fork's parse skips it (no repair of a
+    // live file), so the copy's highest ordinal is below the one the source
+    // already spent.
+    let mut lines: Vec<&str> = content.lines().collect();
+    lines.pop();
+    std::fs::write(
+        &source_file,
+        format!("{}\n{{\"type\":\"message\",\"id\":\"tor", lines.join("\n")),
+    )
+    .unwrap();
+
+    let target_dir = tmp.path().join("fork-sessions");
+    let mut forked = SessionManager::fork_from(&source_file, tmp.path(), &target_dir)
+        .expect("fork copies what parses");
+    forked.append_message(ref_user("after the fork")).unwrap();
+    let next = forked
+        .get_entries()
+        .last()
+        .and_then(FileEntry::seq)
+        .unwrap_or(0);
+    assert!(
+        next > spent,
+        "the fork re-issued m{next:05} though its source had already spent it \
+         (highest spent m{spent:05})"
+    );
+}
+
+/// The ref space ends at `m99999`: past it a ref renders six digits and
+/// `compress` (which requires exactly five) could never target the row again, so
+/// the append refuses instead of minting an unaddressable row.
+#[test]
+fn the_end_of_the_ref_space_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    // A resumed session can already be at the ceiling; stand there directly.
+    manager.next_seq = uh_types::session::MAX_ENTRY_SEQ;
+    let last = manager.append_message(ref_user("last addressable")).unwrap();
+    assert_eq!(manager.get_leaf_id(), Some(last.as_str()));
+    let error = manager
+        .append_message(ref_user("one too many"))
+        .expect_err("the ref space is spent");
+    assert!(
+        error.to_string().contains("m99999"),
+        "the refusal names the last addressable ref: {error}"
+    );
+    let rows = manager.get_entries().len();
+    let (id, retained_error) = manager.append_message_retained(ref_user("also too many"));
+    assert!(id.is_empty(), "a refused ordinal writes nothing");
+    assert!(retained_error.is_some());
+    assert_eq!(manager.get_entries().len(), rows);
 }
