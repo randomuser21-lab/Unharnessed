@@ -65,9 +65,9 @@ pub(super) async fn run_prompt_turn(
     // prompt from a wake by it.
     let turn_start = meta::UnharnessedTurnStartMeta {
         origin: match &start {
-            TurnStart::Prompt { side: true, .. } => "side",
-            TurnStart::Prompt { .. } => "prompt",
-            TurnStart::Wake(_) => "wake",
+            TurnStart::Prompt { side: true, .. } => uh_types::acp::meta::turn_origin::SIDE,
+            TurnStart::Prompt { .. } => uh_types::acp::meta::turn_origin::PROMPT,
+            TurnStart::Wake(_) => uh_types::acp::meta::turn_origin::WAKE,
         }
         .to_string(),
         wake: match &start {

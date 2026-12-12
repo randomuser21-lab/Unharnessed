@@ -285,6 +285,17 @@ pub struct UnharnessedSavedMeta {
     pub path: Option<String>,
 }
 
+/// The `origin` values a turn start carries.
+pub mod turn_origin {
+    /// The user's own prompt.
+    pub const PROMPT: &str = "prompt";
+    /// A wake: a detached `bash()` finished, or a quota reset (`wake` says
+    /// which).
+    pub const WAKE: &str = "wake";
+    /// A side question (`/btw`): answered, but not written to the session log.
+    pub const SIDE: &str = "side";
+}
+
 /// What the session has used, for the panel's context gauge: published
 /// when the session opens, after each message the loop settles, around a
 /// compaction and after a picker change, whenever it changed.
@@ -350,8 +361,8 @@ pub struct UnharnessedThinkingMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedTurnStartMeta {
-    /// `prompt`, `wake`, or `steer`: a message steered into the running
-    /// turn (`_unharnessed/session/steer`) joined it here.
+    /// What started the turn: [`turn_origin`]'s values -- a prompt, a wake, or
+    /// a side question (`/btw`).
     pub origin: String,
     /// What woke the agent: `bash` (a detached `bash()` finished) or `quota`
     /// (a provider usage limit reset).
