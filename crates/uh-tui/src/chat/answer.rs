@@ -10,19 +10,21 @@ impl Chat {
         };
         let Some(asked) = self.asked.remove(&id) else {
             match self.settings.answered(id, frame) {
-                Some(false) => self.line(
-                    now,
-                    vec![(
-                        Tone::Warning,
-                        "The agent's settings could not be read.".to_string(),
-                    )],
-                ),
+                Some(false) => {
+                    let why = (self.settings.unread.clone())
+                        .unwrap_or_else(|| "The agent's settings could not be read.".to_string());
+                    self.line(now, vec![(Tone::Warning, why)]);
+                }
                 Some(true) => {}
+                // A write: whether the agent took it is the screen's to show,
+                // its refusal kept by the key it was for.
                 None => {
-                    // The agent's provider rows say which providers have a
-                    // key: the bar says it again of the model in use.
-                    if self.providers.answered(id, frame) {
-                        self.remark();
+                    if self.settings.wrote(id, frame).is_none() {
+                        // The agent's provider rows say which providers have a
+                        // key: the bar says it again of the model in use.
+                        if self.providers.answered(id, frame) {
+                            self.remark();
+                        }
                     }
                 }
             }
