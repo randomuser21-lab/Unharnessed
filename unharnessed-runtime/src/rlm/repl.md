@@ -178,7 +178,7 @@ process is serving the protocol (importing the module does not count).
 
 `snapshot` serializes the user namespace with `dill` (recurse mode), one name
 at a time: `_`-prefixed names and
-`{rlm, mcp, bash, asyncio, In, Out, get_ipython, exit, quit, open}` are always
+`{rlm, mcp, bash, bg, asyncio, In, Out, get_ipython, exit, quit, open}` are always
 skipped; a name whose pickle exceeds `max_variable_bytes` or would push the
 total over `max_bytes` is skipped and reported. With `prune_oversized`, only
 names exceeding the per-variable cap (`max_variable_bytes`) are also deleted

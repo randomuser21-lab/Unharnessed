@@ -4,8 +4,11 @@
 use serde::Serialize;
 use serde_json::Value;
 
-/// One request frame.
-#[derive(Debug, Clone)]
+/// One request frame. This is the single wire definition: variant and field
+/// order are the contract (`type` tag first, fields in declaration order, the
+/// request id added last by [`Self::to_frame`]).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Execute {
         code: String,
@@ -39,37 +42,6 @@ pub enum Request {
     Shutdown,
 }
 
-/// The borrowed wire view of one [`Request`]: the single definition behind
-/// both [`Request::to_frame`] (production) and [`Request::to_json`] (tests),
-/// so the two cannot drift. Variant and field order are the wire contract:
-/// the `type` tag first, the request id (added by `to_frame`) last.
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Frame<'a> {
-    Execute {
-        code: &'a str,
-    },
-    Interrupt,
-    HostReply {
-        data: &'a Value,
-    },
-    Snapshot {
-        path: &'a str,
-        manifest_path: &'a str,
-        max_bytes: u64,
-        max_variable_bytes: u64,
-        prune_oversized: bool,
-    },
-    Restore {
-        path: &'a str,
-        max_bytes: u64,
-        max_variable_bytes: u64,
-        replace: bool,
-    },
-    ListNames,
-    Shutdown,
-}
-
 impl Request {
     #[must_use]
     pub fn type_name(&self) -> &'static str {
@@ -84,41 +56,6 @@ impl Request {
         }
     }
 
-    /// Borrow the request as its wire view.
-    fn frame(&self) -> Frame<'_> {
-        match self {
-            Request::Execute { code } => Frame::Execute { code },
-            Request::Interrupt => Frame::Interrupt,
-            Request::HostReply { data } => Frame::HostReply { data },
-            Request::Snapshot {
-                path,
-                manifest_path,
-                max_bytes,
-                max_variable_bytes,
-                prune_oversized,
-            } => Frame::Snapshot {
-                path,
-                manifest_path,
-                max_bytes: *max_bytes,
-                max_variable_bytes: *max_variable_bytes,
-                prune_oversized: *prune_oversized,
-            },
-            Request::Restore {
-                path,
-                max_bytes,
-                max_variable_bytes,
-                replace,
-            } => Frame::Restore {
-                path,
-                max_bytes: *max_bytes,
-                max_variable_bytes: *max_variable_bytes,
-                replace: *replace,
-            },
-            Request::ListNames => Frame::ListNames,
-            Request::Shutdown => Frame::Shutdown,
-        }
-    }
-
     /// The frame as a JSON `Value`, without its request id: the reference the
     /// byte-level [`Self::to_frame`] test compares against.
     ///
@@ -129,13 +66,12 @@ impl Request {
     #[cfg(test)]
     #[must_use]
     pub fn to_json(&self) -> Value {
-        serde_json::to_value(self.frame()).expect("request frames serialize")
+        serde_json::to_value(self).expect("request frames serialize")
     }
 
     /// Serialize one wire frame, including its request id, in the exact field
-    /// order `to_json` plus `frame["id"]` produces. Borrowing the payloads and
-    /// writing straight into the output buffer avoids building a `Value` (and
-    /// cloning the cell code or the host reply payload) for every request.
+    /// order `to_json` plus `frame["id"]` produces. Writing straight into the
+    /// output buffer avoids building a `Value` for every request.
     ///
     /// # Errors
     ///
@@ -145,12 +81,9 @@ impl Request {
         #[derive(Serialize)]
         struct WithId<'a> {
             #[serde(flatten)]
-            frame: Frame<'a>,
+            frame: &'a Request,
             id: &'a str,
         }
-        serde_json::to_string(&WithId {
-            frame: self.frame(),
-            id,
-        })
+        serde_json::to_string(&WithId { frame: self, id })
     }
 }

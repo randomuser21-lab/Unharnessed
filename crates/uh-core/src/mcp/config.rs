@@ -357,7 +357,11 @@ pub enum AcpMcpServerConfig {
         command: String,
         #[serde(default)]
         args: Vec<String>,
-        cwd: String,
+        /// The session cwd, when it is valid UTF-8: a non-UTF-8 path is left
+        /// out and the kernel child inherits the kernel's own cwd. `None`
+        /// stays off the wire (the kernel reads a missing cwd as inherit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
         #[serde(default)]
         env: HashMap<String, String>,
     },
