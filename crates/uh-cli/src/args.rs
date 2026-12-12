@@ -84,8 +84,7 @@ pub struct Args {
     pub mode: Option<Mode>,
     pub fork: Option<String>,
     pub session_dir: Option<String>,
-    pub skills: Vec<String>,
-    pub prompt_templates: Vec<String>,
+
     /// `--background-wait-ms`: how long `-p` waits for pending wakes.
     pub background_wait_ms: Option<u64>,
     /// The `--list-models` tri-state (None = absent, Some(None) = bare,
@@ -204,12 +203,6 @@ pub fn parse_args(args: &[String]) -> Args {
     result.system_prompt = matches.get_one::<String>("system_prompt").cloned();
     result.append_system_prompt = matches
         .get_many::<String>("append_system_prompt")
-        .map_or_default(|values| values.cloned().collect());
-    result.skills = matches
-        .get_many::<String>("skill")
-        .map_or_default(|values| values.cloned().collect());
-    result.prompt_templates = matches
-        .get_many::<String>("prompt_template")
         .map_or_default(|values| values.cloned().collect());
 
     // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.

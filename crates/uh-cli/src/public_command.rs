@@ -53,16 +53,6 @@ fn handled() -> PublicCommandResult {
     }
 }
 
-/// A handled invocation whose driver already printed everything, with its own
-/// process exit code (shutdown failures exit 1).
-fn handled_with_exit(exit_code: i32) -> PublicCommandResult {
-    PublicCommandResult {
-        handled: true,
-        args: vec![],
-        exit_code: Some(exit_code),
-    }
-}
-
 /// Route the argv through the public command layer, mirroring
 /// `handlePublicCommand`. All errors are printed directly; the result reports
 /// whether the invocation was fully handled and with which exit code.
@@ -119,7 +109,6 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
     match command {
         "mcp" => run_mcp(&rest),
         "model" => rewrite_nested_command("model", "list", "--list-models", &rest),
-        "prompt" => handled_with_exit(crate::prompt_command::run_prompt_command(&rest)),
         _ => continue_with(args.clone()),
     }
 }

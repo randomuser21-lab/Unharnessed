@@ -123,7 +123,7 @@ You have one tool, `ipython`: a persistent CPython REPL where top-level `await` 
 - When you are done, stop calling tools and give the final answer, with any assumption you made.
 ```
 
-After it come only the dynamic parts: the pre-installed packages, the skills inventory, the MCP servers, the environment, and your `AGENTS.md`. `unharnessed prompt` prints the assembled prompt with its layer breakdown.
+After it come only the dynamic parts: the pre-installed packages, the skills inventory, the MCP servers, the environment, and your `AGENTS.md`.
 
 ### `bash()`: async by default
 
@@ -283,7 +283,7 @@ A skill is a folder with a `SKILL.md` (a name, a one-line description, then inst
 | `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
 
-Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skills`, `.agents/skills` in the project and its parent directories, and the `skills` setting. `--skill <path>` adds one.
+Skills are discovered from `~/.unharnessed/skills`, `<project>/.unharnessed/skills`, `.agents/skills` in the project and its parent directories, and the `skills` setting.
 
 ### `AGENTS.md` / `CLAUDE.md`
 
@@ -379,7 +379,6 @@ unharnessed -c -p "..."                           # continue the last session
 unharnessed -p --goal "Port the test suite to pytest" --goal-token-budget 2000000
 unharnessed model list                            # every model you have credentials for
 unharnessed --model <id> --thinking high -p "..."
-unharnessed prompt                                # the assembled system prompt
 ```
 
 `--mode json` streams every event: message deltas, tool calls, `compaction_start`/`compaction_end`, `goal_update`. Built for benchmarks and scripts.

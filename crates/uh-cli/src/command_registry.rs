@@ -9,7 +9,6 @@ pub struct CommandSpec {
     pub usage: &'static str,
     pub summary: &'static str,
     pub description: Option<&'static str>,
-    pub options: &'static [&'static str],
 }
 
 impl CommandSpec {
@@ -23,7 +22,6 @@ impl CommandSpec {
             usage,
             summary,
             description: None,
-            options: &[],
         }
     }
 
@@ -32,10 +30,6 @@ impl CommandSpec {
         self
     }
 
-    const fn options(mut self, options: &'static [&'static str]) -> Self {
-        self.options = options;
-        self
-    }
 }
 
 /// All public command specs, in registry order.
@@ -57,20 +51,6 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["mcp", "remove"], "mcp remove <name>", "Remove a user MCP server"),
     CommandSpec::new(&["model"], "model list [search]", "Inspect available models"),
     CommandSpec::new(&["model", "list"], "model list [search]", "List available models"),
-    CommandSpec::new(
-        &["prompt"],
-        "prompt [--model <selector>] [--cwd <dir>] [--json]",
-        "Print the assembled system prompt with its layer breakdown",
-    )
-    .description(
-        "Assembles the effective system prompt the way a fresh root session does \
-and prints the per-layer breakdown (cached static layers, then the dynamic tail) followed by the full prompt text.",
-    )
-    .options(&[
-        "--model <selector>  Assemble for this provider/id model, with its instructions",
-        "--cwd <dir>         Assemble for this working directory (default: current)",
-        "--json              Print segments and prompt as JSON",
-    ]),
 ];
 
 /// Command names that once existed and now print removal guidance.
@@ -139,16 +119,6 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
             ),
             ("--session-dir <dir>", "Use a custom session directory"),
             ("--no-session", "Do not save the session"),
-        ],
-    },
-    OptionGroup {
-        heading: "Tool and resource options",
-        options: &[
-            ("--skill <path>", "Load a skill (repeatable)"),
-            (
-                "--prompt-template <path>",
-                "Load a prompt template (repeatable)",
-            ),
         ],
     },
     OptionGroup {
@@ -316,13 +286,6 @@ pub fn format_command_help(path: &[&str]) -> Option<String> {
                 pad_end(child.path[child.path.len() - 1], width),
                 child.summary
             ));
-        }
-    }
-    if !spec.options.is_empty() {
-        sections.push(String::new());
-        sections.push("Options:".to_string());
-        for option in spec.options {
-            sections.push(format!("  {option}"));
         }
     }
     Some(sections.join("\n"))

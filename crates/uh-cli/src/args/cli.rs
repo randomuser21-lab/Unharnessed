@@ -83,21 +83,6 @@ pub(super) struct Cli {
     no_session: bool,
 
     // ---- Tool and resource options ----
-    /// Load a skill (repeatable)
-    #[arg(
-        long = "skill",
-        value_name = "path",
-        help_heading = "Tool and resource options"
-    )]
-    skill: Vec<String>,
-    /// Load a prompt template (repeatable)
-    #[arg(
-        long = "prompt-template",
-        value_name = "path",
-        help_heading = "Tool and resource options"
-    )]
-    prompt_template: Vec<String>,
-
     // ---- Prompt options ----
     /// Replace the default system prompt
     #[arg(

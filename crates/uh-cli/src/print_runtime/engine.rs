@@ -192,16 +192,10 @@ async fn build_headless_engine_with(
             custom_system_prompt: config.system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
             session_manager,
-            additional_skill_paths: config
-                .skills
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
-            additional_prompt_paths: config
-                .prompt_templates
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
+            // Skills and prompt templates come from discovery and the settings
+            // arrays only; the per-launch CLI overrides were removed.
+            additional_skill_paths: Vec::new(),
+            additional_prompt_paths: Vec::new(),
             extra_builtin_skill_overrides: vec![],
             model_info: Some(model.clone()),
             // TS print/headless sessions build through the same
