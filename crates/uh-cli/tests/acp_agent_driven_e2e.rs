@@ -146,6 +146,7 @@ fn block_rows(file: &Path) -> Vec<serde_json::Value> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn compress_folds_in_place_and_survives_restarts() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());

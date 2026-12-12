@@ -1040,8 +1040,7 @@ fn quoted(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        plan, Adjustment, Coverage, FoldPlan, Media, MediaHandle, Outcome, Refusal, Role,
-        ServedEntry,
+        plan, Adjustment, FoldPlan, Media, MediaHandle, Outcome, Refusal, Role, ServedEntry,
     };
     use crate::tools::compress::range;
 
@@ -1177,10 +1176,6 @@ mod tests {
 
     fn ids(plan: &FoldPlan) -> Vec<&str> {
         plan.covered_ids.iter().map(String::as_str).collect()
-    }
-
-    fn coverage(plan: &FoldPlan) -> &[Coverage] {
-        &plan.coverage
     }
 
     // 1: a call inside the range and its result outside widens the range.
