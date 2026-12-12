@@ -56,17 +56,20 @@ pub fn models_from_v1_response(provider: &str, base_url: &str, body: &str) -> Di
             }
         }
     };
-    let entries: &[Value] = match parsed.get("data").and_then(Value::as_array) {
-        Some(entries) => entries,
-        None if parsed.is_array() => parsed.as_array().unwrap_or_default(),
-        None => {
-            return DiscoveredModels {
-                error: Some(format!(
-                    "Provider {provider}: /models returned no \"data\" list"
-                )),
-                ..Default::default()
-            }
-        }
+    let entries: &[Value] = if let Some(entries) = parsed.get("data").and_then(Value::as_array)
+    {
+        entries
+    } else if let Some(entries) = parsed.as_array() {
+        // A bare entry array (several OpenAI-compatible servers serve one)
+        // is tolerated: the catalog is the array itself.
+        entries
+    } else {
+        return DiscoveredModels {
+            error: Some(format!(
+                "Provider {provider}: /models returned no \"data\" list"
+            )),
+            ..Default::default()
+        };
     };
     let models = entries
         .iter()
