@@ -3,11 +3,16 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES, MAX_KEEP};
+
+/// How often one append reopens and relocks when a peer process rotated the log
+/// between our `open()` and our lock.
+const LOCK_ATTEMPTS: u32 = 4;
 
 /// Appends skipped before a rotation that failed is retried: a rotation that
 /// cannot rename (a directory in the way, a read-only archive) used to pay the
@@ -71,41 +76,72 @@ impl Writer {
             self.lost.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if !self.open(&mut sink) {
+        if !self.append_locked(&mut sink, line) {
             self.lost.fetch_add(1, Ordering::Relaxed);
-            return;
         }
-        if self.over_cap(&sink, line.len() as u64) {
-            if sink.rotate_backoff > 0 {
-                sink.rotate_backoff -= 1;
-            } else {
-                let rotated = self.rotate(&mut sink);
-                sink.rotate_backoff = if rotated { 0 } else { ROTATE_BACKOFF };
-                // The rotation closed the live file whether it renamed
-                // anything or not: reopen before writing the line.
-                if !self.open(&mut sink) {
-                    self.lost.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
+    }
+
+    /// One append under the process mutex and the advisory file lock. `false`
+    /// when the line was dropped.
+    fn append_locked(&self, sink: &mut Sink, line: &str) -> bool {
+        for _ in 0..LOCK_ATTEMPTS {
+            if !self.open(sink) {
+                return false;
             }
+            // The TUI and the ACP child it spawns are the same binary with the
+            // same agent directory, so two processes append here: the lock
+            // keeps their writes and their rotations apart.
+            if !self.lock_live(sink) {
+                // A peer rotated the file away from under our descriptor.
+                sink.live = None;
+                continue;
+            }
+            if self.over_cap(sink, line.len() as u64) {
+                if sink.rotate_backoff == 0 {
+                    let rotated = self.rotate(sink);
+                    sink.rotate_backoff = if rotated { 0 } else { ROTATE_BACKOFF };
+                    // The rotation closed the live file whether it renamed
+                    // anything or not: the next attempt reopens and relocks.
+                    continue;
+                }
+                // A rotation just failed: keep appending (the log is never
+                // lost) and retry the chain in `ROTATE_BACKOFF` events.
+                sink.rotate_backoff -= 1;
+            }
+            let Some(live) = sink.live.as_mut() else {
+                return false;
+            };
+            let wrote = write_line(live, line);
+            // The advisory lock must never outlive the append: a peer would
+            // wait on it until this process exits.
+            let _ = live.unlock();
+            if !wrote {
+                // A failed write may have left a partial record (a full disk
+                // cuts mid-line) and the descriptor may be dead: drop it so the
+                // next append reopens, and count the line instead of losing it
+                // silently.
+                sink.live = None;
+            }
+            return wrote;
         }
-        let wrote = match sink.live.as_mut() {
-            Some(file) => write_line(file, line),
-            None => false,
-        };
-        if !wrote {
-            // A failed write may have left a partial record (a full disk cuts
-            // mid-line) and the descriptor may be dead: drop it so the next
-            // append reopens, and count the line instead of losing it silently.
-            sink.live = None;
-            self.lost.fetch_add(1, Ordering::Relaxed);
-        }
+        false
     }
 
     /// The lines this sink dropped: an unwritable directory, a full disk, a
     /// failed rotation. Zero while every event landed.
     pub(crate) fn lost_lines(&self) -> u64 {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Take the exclusive advisory lock on the live file and confirm the
+    /// descriptor is still the path. `false` when a peer rotated the log since
+    /// we opened it (appending to the archive would hide the line from every
+    /// reader of the directory).
+    fn lock_live(&self, sink: &mut Sink) -> bool {
+        let Some(live) = sink.live.as_ref() else {
+            return false;
+        };
+        live.lock().is_ok() && is_live(&self.path, live)
     }
 
     /// Whether `len` more bytes would pass the cap. The live file's own length
@@ -208,6 +244,14 @@ impl Writer {
         name.push(format!(".{index}"));
         PathBuf::from(name)
     }
+}
+
+/// Whether the open descriptor is still the file the path names.
+fn is_live(path: &Path, live: &File) -> bool {
+    let (Ok(opened), Ok(current)) = (live.metadata(), std::fs::metadata(path)) else {
+        return false;
+    };
+    opened.dev() == current.dev() && opened.ino() == current.ino()
 }
 
 /// One line, and on failure one newline so a partial record cannot swallow the
