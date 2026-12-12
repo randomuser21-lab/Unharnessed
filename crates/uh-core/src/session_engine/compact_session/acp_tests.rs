@@ -40,6 +40,11 @@ mod tests {
     //!     next request overflows into the emergency compaction;
     //! 28. ``decompress({"blockIds":["b1","b1"]})`` journals two transitions
     //!     for one state;
+    //! 29. a `toFile` archive silently drops the blocks it did not write, so the
+    //!     model believes it saved two and has one;
+    //! 30. the failure receipt of `decompress` claims a rebuild that never ran;
+    //! 32. `toFile` leaves its archive world-readable and can truncate a file
+    //!     that appeared between its own check and its write;
     //! 31. `search_context` names a block the branch does not hold, and
     //!     `decompress` then refuses it.
     use crate::session_engine::compact_session::acp::*;
@@ -993,6 +998,57 @@ mod tests {
         assert_eq!(out.matches("b1 expanded").count(), 1, "{out}");
     }
 
+    // 29 (errors C4): a `toFile` archive says which block it did NOT write.
+    // The write loop skipped every outcome but `Expand{maskable:true}` and the
+    // receipt only counted bytes, so a dump of two blocks that held one looked
+    // like a complete archive.
+    #[tokio::test]
+    async fn t29_to_file_names_the_blocks_it_did_not_write() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[0], refs[1]), SUMMARY);
+        fold(&mut session, &format!("{}–{}", refs[2], refs[3]), SUMMARY);
+        let rt = test_runtime(session);
+        // b1 is expanded first, so the archive cannot hold it: its rows are
+        // served in the context instead.
+        acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("dump.md");
+        let out = acp_decompress(
+            &rt,
+            &["b1".to_string(), "b2".to_string()],
+            &[],
+            target.to_str(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("b1 NOT written") && out.contains("already expanded"),
+            "the receipt names the block the file does not hold: {out}"
+        );
+        assert!(out.contains("b2 written"), "{out}");
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("marker-2"), "b2's coverage is in the file");
+        assert!(!written.contains("marker-0"), "b1's coverage is NOT: {out}");
+    }
+
+    // 30 (errors C6): the failure receipt does not claim a rebuild that never
+    // ran. `install_rebuilt` runs only when at least one transition landed, and
+    // the message has to say the same thing in both cases.
+    #[test]
+    fn t30_the_failure_receipt_only_claims_a_rebuild_that_ran() {
+        let none = expansion_failure_receipt("decompress: write b1: disk full", &[]);
+        assert!(!none.contains("rebuilt"), "{none}");
+        assert!(none.contains("unchanged"), "{none}");
+        let some = expansion_failure_receipt("decompress: write b2: disk full", &["b1"]);
+        assert!(some.contains("rebuilt"), "{some}");
+        assert!(some.contains("applied before the failure: b1"), "{some}");
+    }
+
+    // 31 (arch C7): `search_context` searches the BRANCH's journal. A rewind
+    // before the block leaves the summary of a block the branch does not hold,
+    // and listing it promised text `decompress` then refused.
     #[tokio::test]
     async fn t31_search_does_not_name_a_block_the_branch_does_not_hold() {
         let (session, refs) = folded();
@@ -1026,6 +1082,37 @@ mod tests {
         assert!(status.contains("compressed: 0 active block(s)"), "{status}");
     }
 
+    // 32 (security C5): `toFile` creates its file exclusively and privately.
+    // The old `exists()` + `fs::write` pair left a window onto a file another
+    // writer created between the two calls, and left the archive at 0644 while
+    // the rest of the session is 0600.
+    #[test]
+    fn t32_to_file_creates_its_file_exclusively_and_privately() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("dump.md");
+        write_new_file(&target, "first").expect("the first write creates the file");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the archive is as private as the session file");
+        // The exclusivity is the SECOND half of the promise: nothing, including
+        // a file that appeared in the window, is ever truncated.
+        let error = write_new_file(&target, "second").unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "first",
+            "the refused call wrote nothing"
+        );
+        // A write that cannot even open leaves no file behind either.
+        let missing = dir.path().join("no-such-dir").join("dump.md");
+        assert!(write_new_file(&missing, "x").is_err());
+        assert!(!missing.exists());
+    }
+
+    // 22 (R9): a character whose lowercase is LONGER in bytes (U+0130) sits
+    // before the match; the snippet still contains the matched needle instead
+    // of drifting by the bytes the lowercase copy added.
     #[test]
     fn t22_a_lowercasing_length_change_does_not_shift_the_snippet() {
         // 100 U+0130 before the match: each lowercases to two bytes, so the

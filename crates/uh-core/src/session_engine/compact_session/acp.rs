@@ -755,6 +755,30 @@ impl BlockOutcome {
             ),
         }
     }
+
+    /// The `toFile` line for a block this call did NOT write, so the receipt
+    /// names what the file is missing instead of silently shipping a partial
+    /// archive.
+    fn skipped_line(&self, block_id: &str) -> String {
+        match self {
+            Self::Expand { maskable: true } => String::new(),
+            Self::Expand { maskable: false } => format!(
+                "- {block_id} NOT written: it covers rows this branch no longer holds, so the \
+                 branch holds none of its text"
+            ),
+            Self::AlreadyExpanded => format!(
+                "- {block_id} NOT written: it was already expanded, so its rows are already \
+                 served in the context — read them there (or `decompress {{\"refs\":[…]}}` \
+                 for one of them)"
+            ),
+            Self::Retired => format!(
+                "- {block_id} NOT written: it is retired (kept for audit, it never masks again)"
+            ),
+            Self::Unparsable => format!(
+                "- {block_id} NOT written: it has a journal row this build cannot parse"
+            ),
+        }
+    }
 }
 
 /// Run a `decompress` call.
@@ -885,12 +909,6 @@ pub async fn acp_decompress(
 
     // `toFile`: the bytes go to disk and the context is left as it is.
     if let Some(path) = to_file {
-        if std::path::Path::new(path).exists() {
-            anyhow::bail!(
-                "decompress: {path} already exists — pass a new path (decompress never \
-                 overwrites a file)"
-            );
-        }
         let mut body = String::new();
         for (block_id, outcome) in &outcomes {
             let Some(block) = journal.get(block_id) else {
@@ -917,10 +935,38 @@ pub async fn acp_decompress(
             body.push_str(text);
         }
         let bytes = body.len();
-        std::fs::write(path, &body)
-            .map_err(|error| anyhow::anyhow!("decompress: write {path}: {error}"))?;
+        write_new_file(std::path::Path::new(path), &body)?;
+        // The receipt is the surface the model reads as a FACT, so it says what
+        // the file holds and what it does not: a skipped block (already
+        // expanded, retired, unparsable, off this branch) used to vanish from
+        // the answer, and the caller believed it had archived two blocks while
+        // the file held one.
+        let mut receipt = String::new();
+        for (block_id, outcome) in &outcomes {
+            let coverage = journal
+                .get(block_id)
+                .map_or(0, |block| block.block.coverage.len());
+            if matches!(outcome, BlockOutcome::Expand { maskable: true }) {
+                let _ = writeln!(
+                    receipt,
+                    "- {block_id} written: its {coverage} covered entr{}",
+                    if coverage == 1 { "y" } else { "ies" }
+                );
+            } else {
+                let _ = writeln!(receipt, "{}", outcome.skipped_line(block_id));
+            }
+        }
+        for (entry, text) in &restored {
+            let _ = writeln!(
+                receipt,
+                "- {} written ({} chars)",
+                entry.reference,
+                text.chars().count()
+            );
+        }
         return Ok(format!(
-            "decompress: {bytes} byte(s) written to {path} (the context was not inflated)"
+            "decompress: {bytes} byte(s) written to {path} (the file holds exactly these rows; \
+             the context was not inflated)\n{receipt}"
         ));
     }
 
@@ -963,21 +1009,20 @@ pub async fn acp_decompress(
             .map_or(0, |block| block.block.coverage.len());
         lines.push(outcome.line(block_id, coverage));
     }
-    let rebuilt = super::rebuilt_context_after_compaction(&session);
+    // The rebuild only runs when a transition actually landed, and the receipt
+    // says exactly that: it used to claim "the context was rebuilt from the
+    // journal" on a call whose FIRST append failed, when `install_rebuilt` was
+    // never called and the live loop still served the pre-call context.
+    let mut rebuilt = Vec::new();
+    if !applied.is_empty() {
+        rebuilt = super::rebuilt_context_after_compaction(&session);
+    }
     drop(session);
     if !applied.is_empty() {
         install_rebuilt(rt, rebuilt).await;
     }
     if let Some(failure) = failure {
-        anyhow::bail!(
-            "{failure} \u{2014} the context was rebuilt from the journal; applied before the \
-             failure: {}",
-            if applied.is_empty() {
-                "none".to_string()
-            } else {
-                applied.join(", ")
-            }
-        );
+        anyhow::bail!("{}", expansion_failure_receipt(&failure, &applied));
     }
     let mut out = lines.join("\n");
     for (entry, text) in &restored {
@@ -1002,6 +1047,29 @@ pub async fn acp_decompress(
 /// failure path is testable: the caller rebuilds whenever `applied` is
 /// non-empty, even when `failure` is set, so the journal and the live loop can
 /// never diverge (R7).
+/// The error a `decompress` returns when a transition could not be written,
+/// saying exactly what the call did to the live context.
+///
+/// It used to say "the context was rebuilt from the journal" unconditionally,
+/// including when the FIRST append failed and `install_rebuilt` was never
+/// called: the one message an operator reads while looking for what landed
+/// described an effect that had not happened. There are two cases, and they are
+/// named separately.
+pub(crate) fn expansion_failure_receipt(failure: &str, applied: &[&str]) -> String {
+    if applied.is_empty() {
+        format!(
+            "{failure} \u{2014} no transition reached the journal and the live context is \
+             unchanged"
+        )
+    } else {
+        format!(
+            "{failure} \u{2014} the live context was rebuilt from the journal; applied before \
+             the failure: {}",
+            applied.join(", ")
+        )
+    }
+}
+
 pub(crate) fn apply_expansions<'a>(
     transitions: &[&'a str],
     mut append: impl FnMut(&str) -> std::io::Result<String>,
@@ -1124,6 +1192,48 @@ fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
     };
     let rest = text.strip_prefix("<context-fold ")?;
     Some(rest.split([' ', '>']).next().unwrap_or_default())
+}
+
+/// Write `body` to `path` WITHOUT ever replacing an existing file, and leave
+/// nothing behind on a failed write.
+///
+/// Two guarantees, both from the tool's own promise ("decompress never
+/// overwrites a file"):
+///
+/// - the file is created with `create_new(true)` (and the house private mode),
+///   so a file that appears between any earlier check and this call makes the
+///   write FAIL instead of being truncated — a `Path::exists()` test followed by
+///   a plain `fs::write` is a TOCTOU window onto anything that writes the same
+///   path concurrently;
+/// - a write that fails part-way (a full disk) removes what it created: the
+///   partial file used to stay, and the next attempt on that path was refused
+///   with "already exists" for bytes the failed call had written itself.
+pub(crate) fn write_new_file(path: &std::path::Path, body: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    crate::platform::perms::set_private_mode(&mut options);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!(
+                "decompress: {} already exists — pass a new path (decompress never overwrites \
+                 a file)",
+                path.display()
+            );
+        }
+        Err(error) => {
+            anyhow::bail!("decompress: create {}: {error}", path.display());
+        }
+    };
+    if let Err(error) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+        // The body is incomplete: a partial archive that answers "already
+        // exists" to its own retry is worse than no file at all.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        anyhow::bail!("decompress: write {}: {error}", path.display());
+    }
+    Ok(())
 }
 
 /// The blocks a session journal holds, for an unknown-id refusal to name them.
