@@ -543,7 +543,7 @@ pub async fn execute_compaction(
 
     // The summarizer resolved while the run was aborted: the compaction is
     // cancelled before it commits (TS `_performCompaction`'s
-    // `if (signal.aborted) throw` between the summary and the ledger).
+    // `if (signal.aborted) throw` between the summary and the persist).
     if options
         .abort
         .is_some_and(uh_agent::abort::AbortSignal::is_aborted)
@@ -567,10 +567,6 @@ pub async fn execute_compaction(
     // flush through the sink here, in the final summary's own order. A
     // client accumulating every delta therefore holds precisely the text
     // the settled `compaction_end` carries.
-    // The task ledger is spliced MECHANICALLY: the summarizer was told to
-    // preserve it, but its output is lossy by design. What the model wrote
-    // with `ledger.*` comes back verbatim, not as the summarizer's guess.
-    let ledger_block = crate::ledger::ledger_block(session.active_ledger_state().as_ref());
     if let Some(sink) = options.summary_delta.as_ref() {
         let mut remainder = match &turn_prefix_slice {
             Some(prefix) => split_summary("", &prefix.summary),
@@ -580,10 +576,6 @@ pub async fn execute_compaction(
             &details.read_files,
             &details.modified_files,
         ));
-        if let Some(block) = &ledger_block {
-            remainder.push_str("\n\n");
-            remainder.push_str(block);
-        }
         if !remainder.is_empty() {
             sink(&remainder);
         }
@@ -599,10 +591,6 @@ pub async fn execute_compaction(
         &details.read_files,
         &details.modified_files,
     ));
-    if let Some(block) = &ledger_block {
-        summary.push_str("\n\n");
-        summary.push_str(block);
-    }
     let mut slices = vec![history_slice];
     if let Some(prefix) = turn_prefix_slice {
         slices.push(prefix);

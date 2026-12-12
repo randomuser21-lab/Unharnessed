@@ -42,7 +42,7 @@ async fn execute_compaction_with_pre_aborted_signal_never_runs_the_summarizer() 
 
 /// A signal that aborts while the summarizer is in flight cancels the
 /// run before it commits (TS `_performCompaction`'s
-/// `if (signal.aborted) throw` between the summary and the ledger):
+/// `if (signal.aborted) throw` between the summary and the persist):
 /// the summarizer's resolved summary never lands as a compaction
 /// entry.
 #[tokio::test]

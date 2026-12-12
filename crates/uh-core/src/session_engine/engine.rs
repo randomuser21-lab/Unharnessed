@@ -85,9 +85,6 @@ pub struct SessionEngine {
     /// The same shared todo driver the kernel `todo.*` handlers reach, so
     /// rewinds can adopt the plan of the branch they switch to.
     pub todo_driver: std::sync::Arc<tokio::sync::Mutex<crate::todos::TodoDriver>>,
-    /// The same shared task-ledger driver the kernel `ledger.*` handlers
-    /// reach, so rewinds and compaction guidance observe one state.
-    pub ledger_driver: std::sync::Arc<tokio::sync::Mutex<crate::ledger::LedgerDriver>>,
     /// The session's MCP manager: host-side auth gating and the source the
     /// `mcp.*` kernel host handlers (config/refresh) resolve against. The
     /// daemon's `replace_acp_mcp_servers` wire command reaches it through

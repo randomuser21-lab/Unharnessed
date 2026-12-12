@@ -783,22 +783,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // boots (a lazy first-call start) push straight into the live
     // session's queue.
     session.adopt_next_turn_rows(boot_notice_rows);
-    // A durable ledger survives the process that wrote it. Show it before
-    // the first turn of a reopened session, so the model doesn't discover
-    // the notes a turn late. This goes straight into the session's queue:
-    // the kernel-state notice fires only when a snapshot was revived, and
-    // a ledger can be restored without one.
-    if let Some(ledger) = wiring.session.lock().await.active_ledger_state() {
-        if let Some(row) = crate::ledger::restored_notice(&ledger) {
-            session.queue_next_turn_row(row);
-        }
-    }
-
     // Bind the model facts `model.info` reports.
     turn_boundary.bind(model_info);
 
     let todo_driver = wiring.runtime.todo_driver().clone();
-    let ledger_driver = wiring.runtime.ledger_driver().clone();
     Ok(SessionEngine {
         session,
         skills: resources.skills,
@@ -808,7 +796,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         agents_files: resources.agents_files,
         system_prompt,
         todo_driver,
-        ledger_driver,
         mcp_manager,
         provisioner,
         wakes,

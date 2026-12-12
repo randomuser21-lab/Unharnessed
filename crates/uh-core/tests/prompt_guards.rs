@@ -481,10 +481,9 @@ fn core_layer_documents_the_real_tool_surface() {
 /// (`packages/coding-agent/skills/`) reduced to the three Unharnessed keeps,
 /// the kernel's API to the runtime (the generic `mcp` doc skill in, the
 /// per-service linear/notion pair out, `compact` out: the harness compacts
-/// on its own), plus the Unharnessed-only `todo` planning skill and the
-/// `ledger` skill for durable decisions across compactions. Keep this
+/// on its own), plus the Unharnessed-only `todo` planning skill. Keep this
 /// inventory in sync when adding or removing a bundled skill.
-const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "ledger", "mcp", "todo"];
+const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "mcp", "todo"];
 
 /// The bundled skills directory matches the TS packaged set name-for-name:
 /// the generic `mcp` skill is present and markdown-only, and the retired
