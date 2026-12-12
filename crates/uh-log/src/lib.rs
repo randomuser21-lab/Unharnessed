@@ -15,7 +15,13 @@
 //!   would corrupt the screen. Errors never surface to the user through this
 //!   sink.
 //! - **Never fatal.** A read-only or missing log directory disables the sink;
-//!   the operation being logged is unaffected.
+//!   the operation being logged is unaffected. The lines the sink dropped are
+//!   counted ([`lost_lines`]), so a silent log is distinguishable from a dead
+//!   one.
+//! - **Best-effort durability.** Every line is one unbuffered write: a normal
+//!   return or a panic loses nothing already accepted, but nothing is
+//!   `fsync`ed and there is no flush at exit, so a power loss can drop the
+//!   tail of the file and the last rename.
 //! - **Zero cost when off.** `UNHARNESSED_LOG=off` installs no subscriber at
 //!   all, and a filtered-out event allocates nothing.
 //! - **Reserved keys.** `ts`, `level`, `target`, `msg`, `pid`, `file`,

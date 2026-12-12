@@ -1,5 +1,13 @@
 //! The append-only sink file: opened on the first record, rotated by the size
 //! of the live file, one `write_all` per line.
+//!
+//! Durability is best effort, on purpose. Each line is one unbuffered
+//! `write_all` to the kernel, so a panic or a normal return loses nothing the
+//! sink had already accepted - but nothing is `fsync`ed, no `Drop` runs and
+//! there is no flush at exit: a power loss can lose the tail of the file, and a
+//! rename that never reached the disk. That matches a `RollingFileAppender`
+//! (whose `flush` on a `File` is a no-op) and is the trade a diagnostic log
+//! wants, not an oversight to "fix" by adding a `BufWriter` later.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
