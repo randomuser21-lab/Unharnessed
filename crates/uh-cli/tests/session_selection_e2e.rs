@@ -93,7 +93,7 @@ fn a_selector_that_matches_no_session_names_it_and_points_at_the_picker() {
         "the message must name the selector it could not resolve; got: {stderr}"
     );
     assert!(
-        stderr.contains("press left-arrow to browse sessions"),
+        stderr.contains("press Ctrl+R to browse sessions"),
         "the message must say where the picker is; got: {stderr}"
     );
 }

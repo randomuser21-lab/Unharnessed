@@ -6,6 +6,12 @@
 //! from a hand-kept flag list: nothing here names a flag or a subcommand, so a
 //! new one reaches every generated script and the man page without a line
 //! changing in this module.
+//!
+//! Known gap: `clap_complete` 4 does not honour `hide = true` for flags, so the
+//! scripts still offer the internal `--unharnessed-resume` selector (the man
+//! page and `--help` do not). Removing it would mean rebuilding the tree without
+//! that argument, which `clap::Command` cannot do; the flag's own help says it
+//! is internal.
 
 use std::io::Write as _;
 

@@ -465,9 +465,6 @@ pub fn render_top_level_help() -> String {
 #[must_use]
 pub fn render_command_help(path: &[&str]) -> Option<String> {
     let mut command = command_tree();
-    // Build the tree so clap propagates the global flags into every
-    // subcommand: Sub-pages render the flags they accept, like the leaves do.
-    command.build();
     let (last, parents) = path.split_last()?;
     for parent in parents {
         let next = command

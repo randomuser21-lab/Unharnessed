@@ -297,9 +297,9 @@ fn a_document_verb_still_prints_after_a_global_flag() {
 #[test]
 fn a_sub_page_usage_line_names_the_binary() {
     for (args, expected) in [
-        (vec!["mcp", "--help"], "Usage: unharnessed mcp [OPTIONS] <COMMAND>"),
-        (vec!["mcp", "list", "--help"], "Usage: unharnessed mcp list [OPTIONS]"),
-        (vec!["model", "--help"], "Usage: unharnessed model [OPTIONS] <COMMAND>"),
+        (vec!["mcp", "--help"], "Usage: unharnessed mcp <COMMAND>"),
+        (vec!["mcp", "list", "--help"], "Usage: unharnessed mcp list"),
+        (vec!["model", "--help"], "Usage: unharnessed model <COMMAND>"),
     ] {
         let (stdout, _, code) = run(&args);
         assert_eq!(code, 0, "{args:?} exits 0");

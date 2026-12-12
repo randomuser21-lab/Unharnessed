@@ -577,7 +577,7 @@ async fn open_session_file(
 /// plus the browse hint.
 pub(crate) fn render_selector_error(error: &SessionSelectorError) -> String {
     format!(
-        "{}.{}\nOpen unharnessed and press left-arrow to browse sessions.",
+        "{}.{}\nOpen unharnessed and press Ctrl+R to browse sessions.",
         error.message(),
         error.suggestion().unwrap_or_default()
     )

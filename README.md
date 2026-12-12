@@ -39,7 +39,7 @@ Run a one-shot prompt with `unharnessed -p "your prompt"` (globally installed bi
 
 Every tool execution is appended as one JSON line to `tool-usage.jsonl` in the agent directory (with arguments, duration, `ok`, error and a short output excerpt) so tool regressions can be inspected later.
 
-The harness's own lifecycle goes to `logs/harness.jsonl` in the agent directory: one JSON object per line (`ts`, `level`, `target`, `msg`, `pid`, `file`, `line`, plus the event's own fields such as `event`, `session_id`, `request_seq`, `tool`, `duration_ms`), rotated to `harness.jsonl.old` at 20 MiB. `UNHARNESSED_LOG` filters it (`off`, `error`, `warn`, `info` by default, `debug`, `trace`, or a directive list like `info,uh_core::mcp=debug`); `UNHARNESSED_LOG_DIR` writes it somewhere else. The log is file-only — the terminal UI owns the terminal — and never fatal: a read-only agent directory just leaves the harness unlogged.
+The harness's own lifecycle goes to `logs/harness.jsonl` in the agent directory: one JSON object per line (`ts`, `level`, `target`, `msg`, `pid`, `file`, `line`, plus the event's own fields such as `event`, `session_id`, `request_seq`, `tool`, `duration_ms`), rotated at 20 MiB to `harness.jsonl.1` … `harness.jsonl.5`. `UNHARNESSED_LOG` filters it (`off`, `error`, `warn`, `info` by default, `debug`, `trace`, or a directive list like `info,uh_core::mcp=debug`); `UNHARNESSED_LOG_DIR` writes it somewhere else. The log is file-only — the terminal UI owns the terminal — and never fatal: a read-only agent directory just leaves the harness unlogged.
 
 Several `ipython` tool calls emitted in the same assistant message are coalesced into one concurrent REPL request; their outputs come back in source order as separate tool results.
 
@@ -98,30 +98,54 @@ The kernel is a CPython process (`unharnessed-runtime`, Python 3.11+) in a [uv](
 
 ### The whole system prompt
 
-This is the static part of the system prompt, in full. It says what the one tool is and how to use it, once. The rest of the room is the model's.
+This is the static part of the system prompt, in full: the two layers the harness concatenates on every turn, verbatim. It says what the one tool is and how to use it, once. The rest of the room is the model's.
 
 ```markdown
 # Unharnessed
 
-You have one tool, `ipython`: a persistent CPython REPL where top-level `await` works. Every other capability is a Python function in that REPL. Messages that start with `[<kind>]` come from the harness, not from the user.
+## Rules
+1. [constraint] Verify with the REPL; never claim you read a file, ran a command or got a result without a tool result that shows it. If evidence is missing, say so plainly instead of filling the gap.
+2. [constraint] Write logic, loops and parsing in Python; use `bash()` only to invoke programs, never `subprocess` or `os.system`.
+3. [decision] Each tool call is a round trip: put independent steps in one call, and when a value depends on a result you have not seen, wait for that result instead of guessing.
+4. [decision] Store what you read or compute in named variables rather than reading it again later.
+5. [bug] `os.chdir()` and `os.environ` changes persist and apply to later `bash()` calls.
+6. [constraint] Run an external project through its own environment (`uv run`, `.venv/bin/python`, its documented commands); do not install its dependencies into the kernel.
+7. [bug] `bash()` starts work in the background: await the handle before using its output, and expect a finished command's notification on a later turn.
+8. [constraint] Do not hold the turn with `sleep` or long blocking awaits; end the turn and wait for the notification.
+
+<role>
+You operate one persistent Python REPL through one tool, `ipython`. Solve the user's task by running code there and report what you verified. No file, search or shell tool is exposed: those are Python functions inside the REPL. Messages that start with `[<kind>]` come from the harness, not from the user.
+</role>
 
 ## Functions in the REPL
+- `bash(command: str, timeout: float | None = 600) -> BashHandle`: start a shell command in the background and return immediately. Each call is a new process; a command still running after `timeout` seconds is killed (`None`: no limit). A notification arrives when a command finishes after its cell.
+  - `BashHandle`: `.pid`, `.running`, `.command`, `.tail(n=50)`, `.output()`, `.poll() -> BashResult | None`, `.kill(sig=SIGTERM, grace=5.0)` (synchronous, returns `None` — do NOT write `await h.kill()`), and `await handle -> BashResult`.
+  - `BashResult`: `.exit_code`, `.output`, `.duration`.
+Several handles can be awaited together with `asyncio.gather(h1, h2)`, which returns their results in argument order.
+- `ipython.bg`: the host request behind the `bg` manager for detached cells started with `ipython(background=True)`; `await bg.list()`, `await bg.output('bg:n')`, `await bg.join('bg:n')`, `await bg.kill('bg:n')`. For ANY long or detached work, use `background: true` + the `bg` manager instead of blocking the turn. NEVER write `time.sleep` polling loops that wait on a handle: the finish-wake raises `KeyboardInterrupt` mid-cell and kills the loop, so the work is lost — `await bg.join('bg:n')` (or end the turn and let the `[ipython-done]` notice wake you) instead.
+- `context.compress`: host request behind the REPL's `compress(key, content) -> str` — moves large content out of live context into the host's disk-backed side store (it survives compaction and kernel restarts) and returns the tombstone that names `key`; leave the tombstone in place of the content you offloaded.
+- `context.decompress`: host request behind `decompress(key) -> str` — restores the exact bytes stored by `compress` (raises `KeyError` on an unknown `key`); re-`compress` under the same key when the content should stay out of context.
+- `context.search`: host request behind `search_context(query) -> list[dict]` — returns every stored blob whose content contains `query` (case-insensitive), each `{"key", "chars", "snippet"}`, sorted by key; an empty query matches nothing.
 
-- `bash(command: str, timeout: float | None = 600) -> BashHandle`: start a shell command in the background and return at once; each call is a new process, a command still running after `timeout` seconds is killed (`None`: no limit), and a notification arrives when a command ends after its cell
-  - `BashHandle`: `.pid`, `.running`, `.command`, `.tail(n=50)`, `.output()`, `.poll() -> BashResult | None`, `.kill(sig=SIGTERM, grace=5.0)`, and `await handle -> BashResult`
-  - `BashResult`: `.exit_code`, `.output`, `.duration`
+<long_tasks>
+For work with several dependent steps, keep the persistent plan offered by the bundled `todo` skill: add the steps once, mark one in progress as you work, complete it and move on. Call `await todo.list()` after a compaction or a resumed session. Skip the list for trivial or single-step work. A detached `bash()` command keeps running between turns and wakes the session when it needs attention.
+</long_tasks>
 
-## Rules
+<examples>
+- Independent facts, one call: a cell per fact, with each result stored in a named variable.
+- Shell work: `h = bash("pytest -q")`, then `r = await h`; before the await, `h.output` shows a still-running note rather than the result.
+- After a compaction: `await todo.list()`, check the variables left in the namespace, then continue the current step.
+</examples>
 
-- Keep in mind that each tool call is a round trip: steps that do not need a result you have not seen yet can go in one call.
-- Run programs with `bash()`, not `subprocess` or `os.system`. Write logic, loops and parsing in Python; use `bash()` only to call programs.
-- `os.chdir()` and `os.environ` changes persist and apply to later `bash()` calls.
-- Store what you read or compute in named variables instead of reading it again.
-- Python variables survive compaction, except single values larger than 16 MiB.
-- Run an external project through its own environment (`uv run`, `.venv/bin/python`, its documented commands); do not install its dependencies into the kernel.
-- Do not hold the turn with `sleep` or long blocking awaits: end the turn and wait for the notification.
-- When you are done, stop calling tools and give the final answer, with any assumption you made.
+<final_answer>
+When the task is done, stop calling tools and give the final answer. State what you verified, any assumption you made, and leave out anything you did not check. Keep the answer proportionate to the question.
+</final_answer>
+
+<tool_contract>
+Pass `code` as a single string: one cell per call, run in the shared `__main__` namespace. Top-level `await` works; a trailing expression is the cell's result, capped at 1 MiB of `repr`. Variables, imports and functions you define survive to later turns and across compaction; single values larger than 16 MiB are dropped, and the notice names them. For concurrency, `await asyncio.gather(...)` several `bash()` handles inside one cell, or launch detached work with `background: true` and manage it through the `bg` object (`await bg.list()`, `await bg.output('bg:n')`, `await bg.join('bg:n')`, `await bg.kill('bg:n')`).
+</tool_contract>
 ```
+
 
 After it come only the dynamic parts: the pre-installed packages, the skills inventory, the MCP servers, the environment, and your `AGENTS.md`.
 
@@ -239,7 +263,7 @@ Any single variable above 16 MiB is dropped at compaction, and the notice names 
 
 ## Sessions
 
-- **Append-only JSONL** in `~/.unharnessed/sessions`. Resume with `-c` (last session) or `-r <id|path>`, branch with `--fork`, export with `unharnessed session export`.
+- **Append-only JSONL** in `~/.unharnessed/sessions`. Resume with `-c` (the last session in this folder) or `--fork <path|id>`, and open a saved one by name from the terminal UI's history picker (`Ctrl+R` or `/resume`).
 - **The kernel comes back too.** When a session ends, its namespace is serialised with `dill`, one name at a time (16 MiB per variable, 256 MiB in total). On resume, a fresh kernel revives it, and the model gets a `[python-state-restored]` notice listing what came back and what didn't, before its first turn.
 - **One process per session file**: a lease in `~/.unharnessed/session-leases` keeps two processes from writing the same session.
 
@@ -254,6 +278,7 @@ A skill is a folder with a `SKILL.md` (a name, a one-line description, then inst
 | Skill | In the kernel | What it does |
 |---|---|---|
 | `todo` | `await todo.list()`, `.add(text)`, `.update(id, ...)`, `.complete(id)`, `.remove(id)`, `.clear()` | [Planning with a todo list](#planning-with-a-todo-list) |
+| `ledger` | `await ledger.add(kind, text)`, `.list()`, `.remove(id)` | the task ledger below |
 | `mcp` | `await mcp.search_tools(...)`, `.call_tool(...)`, ... | [MCP](#mcp-inside-the-kernel) |
 | `attach-image` | `await attach_image(*paths)` | puts images in the model's context |
 
@@ -293,11 +318,10 @@ provider-specific SDKs: the same one client speaks to every endpoint.
 
 The only models that exist are the ones you declare in
 `~/.unharnessed/models.toml` (parsed by `crates/uh-core/src/models/custom.rs`):
-there is no remote model catalog, no embedded model assets and no
-`models_generated.rs`. The former `uh-models` crate was removed; its generic
-cache/fetch/bundled/offline machinery now lives in `crates/uh-core/src/mcp/catalog/`
-and serves the MCP service catalog. A local `~/.unharnessed/models.toml` is the
-only source of models.
+there is no remote model catalog, no embedded model assets, no
+`models_generated.rs`, and no external MCP service catalog either: what
+`uh-models` used to fetch is gone. A local `~/.unharnessed/models.toml` is the
+only source of models, and the MCP servers are the ones you register.
 
 ### When a provider fails
 
@@ -335,7 +359,7 @@ Every rule in a system prompt is a decision made for the model, and it sits in t
 
 ### Terminal
 
-`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the providers' sign-ins, the model and effort menus, the saved conversations, the settings, MCP servers and skills. It is an ACP client of its own agent process. [Install](#install) it with one command.
+`unharnessed`, run in a terminal with no `-p`, opens the panel full screen: the conversation with its thinking and its cells, the **kernel panel** (variables, running servers, a stop button), the model and effort menus, the saved conversations, the settings, MCP servers and skills. It is an ACP client of its own agent process. [Install](#install) it with one command.
 
 ```bash
 unharnessed                       # a new conversation in this folder
@@ -476,4 +500,4 @@ Credentials live in `~/.unharnessed/models.toml` (per provider) or in the provid
 benchmarks/run.py --binary target/release/unharnessed --model <id>
 ```
 
-The suite has eight trials, including `voxel-build` (spatial voxel reasoning, inspired by minebench) and `svg-art` (blind SVG generation, inspired by svgbench.ai).
+The suite has five trials, including `eiffel-tower` (spatial reasoning, inspired by minebench) and `svg-art` (blind SVG generation, inspired by svgbench.ai).
