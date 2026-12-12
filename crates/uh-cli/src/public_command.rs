@@ -1,6 +1,5 @@
-//! Public command routing, ported from `cli/public-command.ts`.
-
-use std::collections::HashSet;
+//! Public command routing, ported from `cli/public-command.ts`: the help
+//! pages, and nothing else (every command clap owns is parsed there).
 
 use crate::config::APP_NAME;
 
@@ -61,58 +60,16 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
     result
 }
 
-/// The command names the router owns: every command clap declares, plus the
-/// `help` verb, which is a word users type in a message.
-fn is_public_command(name: &str) -> bool {
-    name == "help" || crate::args::command_names().iter().any(|known| known == name)
-}
-
 fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
-    let public: HashSet<&str> = args
-        .first()
-        .filter(|name| is_public_command(name))
-        .map(String::as_str)
-        .into_iter()
-        .collect();
-    // Global flags are clap's now: it accepts them on either side of a
-    // subcommand, so this layer no longer rewrites the argv.
-    let args = args.to_vec();
-
-    if args.first().map(String::as_str) == Some("help") {
-        if let Some(help_path) = crate::args::help_words(&args[1..]) {
-            // `help <command>` asks about a command; `help me fix the tests`
-            // asks about nothing and stays a message.
-            let names_a_command = help_path
-                .first()
-                .is_none_or(|first| is_public_command(first));
-            if names_a_command {
-                return print_requested_help(&help_path);
-            }
-        }
+    // One question, one reader: `args::help_request` owns which argument
+    // shapes ask for help and which page they name.
+    if let Some(path) = crate::args::help_request(args) {
+        return print_requested_help(&path);
     }
-
-    let Some(command) = args.first() else {
-        return continue_with(args);
-    };
-    let command = command.as_str();
-
-    if !public.contains(command) {
-        return continue_with(args.clone());
-    }
-
-    let separator_index = args.iter().position(|a| a == "--");
-    let help_index = args.iter().enumerate().position(|(index, arg)| {
-        index > 0
-            && (separator_index.is_none() || index < separator_index.unwrap())
-            && (arg == "--help" || arg == "-h")
-    });
-    if let Some(help_index) = help_index {
-        return print_requested_help(&get_command_path(&args[..help_index]));
-    }
-
     // Every command clap owns (`mcp`, `model`) is parsed there; this layer
-    // only routes `help` and hands everything else through.
-    continue_with(args.clone())
+    // only routes help and hands everything else through unchanged (global
+    // flags are clap's: it accepts them on either side of a subcommand).
+    continue_with(args.to_vec())
 }
 
 fn print_requested_help(path: &[String]) -> PublicCommandResult {
@@ -141,15 +98,3 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
     fail(message, hint)
 }
 
-fn get_command_path(args: &[String]) -> Vec<String> {
-    let mut path: Vec<String> = Vec::new();
-    for arg in args {
-        let mut candidate: Vec<&str> = path.iter().map(String::as_str).collect();
-        candidate.push(arg);
-        if crate::args::render_command_help(&candidate).is_none() {
-            break;
-        }
-        path.push(arg.clone());
-    }
-    path
-}

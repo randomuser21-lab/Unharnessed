@@ -224,7 +224,7 @@ pub(crate) fn headless_image_model_router(
     armed_target: std::sync::Arc<
         parking_lot::Mutex<Option<uh_core::session_engine::provider_adapter::ProviderTarget>>,
     >,
-    cwd: std::path::PathBuf,
+    settings: std::sync::Arc<uh_core::settings::SettingsManager>,
     agent_dir: std::path::PathBuf,
     session_model: uh_types::ai::Model,
 ) -> uh_core::session_engine::image_model_routing::ImageModelRouter {
@@ -276,7 +276,6 @@ pub(crate) fn headless_image_model_router(
                         .map(|target| target.model.clone())
                 })
                 .unwrap_or_else(|| session_model.clone());
-            let settings = uh_core::settings::SettingsManager::create(&cwd, &decide_agent_dir);
             let image_model_reference = settings.get_image_model();
             let block_images = settings.get_block_images();
             // The available-model set and each model's resolved-auth

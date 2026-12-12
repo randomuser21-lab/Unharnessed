@@ -122,6 +122,8 @@ pub(super) struct Cli {
     /// Show version and exit
     #[arg(global = true, long = "version", short = 'v', help_heading = "Help")]
     version: bool,
+    // The help router renders the page (`args::help_request`); the flag stays
+    // declared so it is part of the surface and reads as a flag, not a word.
     /// Show this help
     #[arg(global = true, long = "help", short = 'h', help_heading = "Help")]
     help: bool,

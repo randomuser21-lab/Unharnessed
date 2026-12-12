@@ -92,20 +92,21 @@ async fn build_headless_engine_with(
     // plus the cross-process refresh lock), so keep the whole blocking
     // resolution off the async worker assembling the session.
     let agent_dir = launch.place.agent_dir.clone();
-    let cwd = launch.place.cwd.clone();
+    let settings = std::sync::Arc::clone(&launch.place.settings);
     let provider_flag = launch.cli.provider.clone();
     let model_flag = launch.cli.model.clone();
     let (model, resolved) = tokio::task::spawn_blocking(move || {
         let auth = uh_core::auth::AuthStorage::create(&agent_dir);
         let mut registry =
             uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.toml"));
-        let settings = uh_core::settings::SettingsManager::create(&cwd, &agent_dir);
         let model = select_model(
             &mut registry,
             provider_flag.as_deref(),
             model_flag.as_deref(),
             &settings,
         )?;
+        // The launch's one settings snapshot: the service tier, the thinking
+        // default and the image route all read this one, not their own copy.
         // Resolve request auth once (single-shot mode): the merged headers
         // ship on the request (the TS `getApiKeyAndHeaders` single-owner
         // path; TS #2497 removed the provider-side team-header fallback, so
@@ -119,7 +120,7 @@ async fn build_headless_engine_with(
     })
     .await
     .map_err(|error| format!("model resolution task failed: {error}"))??;
-    let settings = uh_core::settings::SettingsManager::create(&launch.place.cwd, &launch.place.agent_dir);
+    let settings = &launch.place.settings;
 
     // The stream reads the provider target per call (the switchable seam
     // the ACP pickers swap on a model switch; image-model routing swaps it
@@ -160,7 +161,7 @@ async fn build_headless_engine_with(
     let image_model_router = crate::print_image_route::headless_image_model_router(
         &provider_target,
         std::sync::Arc::clone(&armed_target),
-        launch.place.cwd.clone(),
+        std::sync::Arc::clone(&launch.place.settings),
         launch.place.agent_dir.clone(),
         model.clone(),
     );
@@ -321,7 +322,7 @@ pub(crate) fn resolve_thinking_level(
     model: &Model,
 ) -> uh_agent::types::ThinkingLevel {
     use uh_types::ai::ModelThinkingLevel;
-    let settings = uh_core::settings::SettingsManager::create(&launch.place.cwd, &launch.place.agent_dir);
+    let settings = &launch.place.settings;
     let requested = launch
         .cli
         .thinking

@@ -27,6 +27,15 @@ use uh_types::ai::Model;
 
 use crate::print_boundary::{compaction_end_success_event, compaction_end_unsuccessful_event};
 use crate::print_surface::PrintSurface;
+use crate::timed::{timed_ok, RunExit};
+
+/// The run telemetry's view of a command execution: a command that reported
+/// an error exits 1 (TS `promptAndWait` rejects, the print run exits 1).
+impl RunExit for SessionCommandExecution {
+    fn exit_code(&self) -> i32 {
+        i32::from(self.error.is_some())
+    }
+}
 
 /// `/compact <args>`: the args are the summary-focus instructions (the
 /// `customInstructions` field of both compaction events).
@@ -48,11 +57,25 @@ pub(crate) async fn execute_prompt_session_command(
     api_key: Option<String>,
     command: &SessionSlashCommand,
 ) -> SessionCommandExecution {
-    let started = std::time::Instant::now();
+    timed_ok(
+        "session_command",
+        execute_prompt_session_command_inner(engine, surface, model, api_key, command),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_prompt_session_command_inner(
+    engine: &Arc<SessionEngine>,
+    surface: &Arc<PrintSurface>,
+    model: &Model,
+    api_key: Option<String>,
+    command: &SessionSlashCommand,
+) -> SessionCommandExecution {
+    // Which command ran: the run's own telemetry names only the mode.
     tracing::info!(
         target: "harness.cli",
-        event = "run_start",
-        mode = "session_command",
+        event = "session_command",
         command = command.name,
     );
     // TS `_executeSelectedSessionCommand`: the action's `preparing` and
@@ -118,15 +141,6 @@ pub(crate) async fn execute_prompt_session_command(
         surface.emit_row_pair(row);
     }
     surface.emit_queue_idle().await;
-    tracing::info!(
-        target: "harness.cli",
-        event = "run_end",
-        mode = "session_command",
-        command = command.name,
-        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        exit_code = i32::from(execution.error.is_some()),
-        error = execution.error.as_deref().unwrap_or("-"),
-    );
     execution
 }
 
@@ -268,7 +282,7 @@ mod tests {
             .unwrap(),
         );
         let (frames, sink) = capture_sink();
-        let surface = Arc::new(PrintSurface::with_sink(true, sink));
+        let surface = Arc::new(PrintSurface::with_sink(sink));
         Bed {
             engine,
             model,

@@ -27,13 +27,13 @@ pub(crate) mod args;
 pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod file_processor;
-pub(crate) mod fuzzy;
 pub(crate) mod image_load;
 pub(crate) mod initial_message;
 pub(crate) mod list_models;
 pub(crate) mod mcp_command;
 pub(crate) mod mode;
 pub(crate) mod public_command;
+pub(crate) mod runtime;
 pub(crate) mod timed;
 use std::path::PathBuf;
 
@@ -192,10 +192,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         crate::stdout_line(crate::config::version());
         return Ok(0);
     }
-    if parsed.help {
-        crate::stdout_line(&args::render_top_level_help());
-        return Ok(0);
-    }
 
     // `app_mode` was resolved just above: one decision, not a second test.
     if app_mode == mode::AppMode::Acp && !parsed.file_args.is_empty() {
@@ -242,6 +238,12 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     };
 
     let agent_dir = crate::config::get_agent_dir();
+    // The launch's settings, loaded once: the session dir and the image
+    // handling below read this manager, and the runtime reads the same one
+    // instead of building its own copies.
+    let settings = std::sync::Arc::new(uh_core::settings::SettingsManager::create(
+        &cwd, &agent_dir,
+    ));
     // No whole-table lease sweep here: it walked (and, for every provably
     // dead owner, guard-locked and renamed) the shared lease table before
     // the first byte of output, on every mode's startup path - the `-p` and
@@ -257,16 +259,16 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         .or_else(crate::config::get_session_dir_env_override)
         // main.ts sessionDir resolution: the cwd-scoped settings manager is
         // consulted after the flag and env overrides, before the default.
-        .or_else(|| uh_core::settings::SettingsManager::create(&cwd, &agent_dir).get_session_dir());
+        .or_else(|| settings.get_session_dir());
 
     let mut cli_messages = parsed.messages.clone();
     // TS main's startup branches read piped stdin for every mode but the
     // stdio-protocol one (acp keeps stdin for the transport),
     // with the idle window so an open, silent pipe cannot hang the boot.
-    // The reader starts now and is joined after the engine build (just
+    // The reader starts now and is finished after the engine build (just
     // before the initial message), so the idle window overlaps startup
     // instead of blocking the first output on a silent pipe.
-    let mut deferred_stdin = if app_mode == mode::AppMode::Acp {
+    let mut piped_stdin = if app_mode == mode::AppMode::Acp {
         None
     } else {
         piped_stdin::spawn_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
@@ -281,8 +283,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     let (file_text, initial_images) = if parsed.file_args.is_empty() {
         (None, Vec::new())
     } else {
-        let auto_resize =
-            uh_core::settings::SettingsManager::create(&cwd, &agent_dir).get_image_auto_resize();
+        let auto_resize = settings.get_image_auto_resize();
         match file_processor::process_file_arguments(&parsed.file_args, &cwd, auto_resize) {
             Ok(processed) => (
                 Some(processed.text).filter(|text| !text.is_empty()),
@@ -295,9 +296,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             }
         }
     };
-    let stdin_content = deferred_stdin
-        .as_mut()
-        .and_then(piped_stdin::DeferredStdinRead::finish);
+    let stdin_content = piped_stdin.take().and_then(piped_stdin::StdinRead::finish);
     let initial_message = initial_message::build_initial_message(
         &mut cli_messages,
         file_text.as_deref(),
@@ -317,6 +316,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             cwd,
             agent_dir,
             session_dir,
+            settings,
         },
     };
     mode::trace_launch(&launch);
@@ -375,19 +375,15 @@ impl AgentLaunchArgs {
 /// the bootstrap error text and exit 1 (the installer surfaces them and the
 /// retry happens on first Python use).
 fn run_runtime_bootstrap() -> Result<i32, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    match runtime.block_on(uh_core::kernel::ensure_kernel_python(
-        uh_core::kernel::EnsureKernelPythonOptions::default(),
-    )) {
-        Ok(python) => {
-            crate::stdout_line(&format!("kernel python: {}", python.display()));
-            Ok(0)
-        }
-        Err(error) => Err(format!("{error:#}")),
-    }
+    let python = crate::runtime::block_on(async {
+        uh_core::kernel::ensure_kernel_python(
+            uh_core::kernel::EnsureKernelPythonOptions::default(),
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))
+    })?;
+    crate::stdout_line(&format!("kernel python: {}", python.display()));
+    Ok(0)
 }
 
 /// Format an io error the way Node.js prints it for the same syscall, so the
