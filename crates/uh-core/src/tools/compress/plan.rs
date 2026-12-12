@@ -297,8 +297,15 @@ pub struct FoldableRun {
 /// tokens), the [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live ACP exchanges,
 /// rows an active block already masks, media with no re-access handle, and —
 /// because a range that splits a tool pair is refused — a run is trimmed at
-/// any edge whose exchange mate it cannot contain. A run under
-/// [`MIN_COVERAGE_TOKENS`] is dropped: `compress` would refuse it.
+/// any edge whose exchange mate it cannot contain.
+///
+/// The coverage floor is applied where [`plan`] applies it — to the **sum of
+/// the runs one call sends**, never to a run on its own. Two runs of 700
+/// tokens are foldable together while neither is foldable alone, so dropping
+/// each one under [`MIN_COVERAGE_TOKENS`] here made the readout say "nothing to
+/// fold" about a batch `compress` accepts. When the runs together stay under
+/// the floor, none of them is recommended: that is the batch the model would
+/// send, and `compress` refuses it.
 ///
 /// The result names persisted refs in branch order and is a pure function of
 /// the branch, so two callers never disagree.
@@ -313,6 +320,10 @@ pub fn foldable_runs(branch: &[OwnedEntry]) -> Vec<FoldableRun> {
 fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
     let tail = protected_tail(branch);
     let exchanges = protected_exchanges(branch);
+    // One index per call: the mate map depends on the branch only, while
+    // `push_run` used to rebuild it for every run (perf C9: r x O(n) hashing
+    // for one answer).
+    let mates = mates_by_exchange(branch);
     let mut runs: Vec<FoldableRun> = Vec::new();
     let mut run: Option<(usize, usize)> = None;
     for at in 0..branch.len() {
@@ -329,24 +340,30 @@ fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
             continue;
         }
         if let Some((start, end)) = run.take() {
-            push_run(branch, start, end, &mut runs);
+            push_run(branch, start, end, &mates, &mut runs);
         }
     }
     if let Some((start, end)) = run {
-        push_run(branch, start, end, &mut runs);
+        push_run(branch, start, end, &mates, &mut runs);
+    }
+    // The floor on the batch (C5): the runs are advertised as one call.
+    let total: u64 = runs.iter().map(|run| run.tokens).sum();
+    if total < u64::from(MIN_COVERAGE_TOKENS) {
+        return Vec::new();
     }
     runs
 }
 
 /// Trim one candidate run at any edge whose tool-pair mate it cannot hold,
-/// then keep it when it still pays for a summary.
+/// then keep it. The coverage floor is NOT applied here (C5): it belongs to the
+/// batch, see [`foldable_runs_of`].
 fn push_run(
     branch: &[ServedEntry<'_>],
     start: usize,
     end: usize,
+    mates: &HashMap<&str, Vec<usize>>,
     runs: &mut Vec<FoldableRun>,
 ) {
-    let mates = mates_by_exchange(branch);
     let (mut start, mut end) = (start, end);
     loop {
         if start > end {
@@ -372,9 +389,6 @@ fn push_run(
         .iter()
         .map(|entry| u64::from(entry.tokens))
         .sum();
-    if tokens < u64::from(MIN_COVERAGE_TOKENS) {
-        return;
-    }
     runs.push(FoldableRun {
         start_ref: branch[start].id.to_string(),
         end_ref: branch[end].id.to_string(),
@@ -383,8 +397,19 @@ fn push_run(
     });
 }
 
+/// How many times [`mates_by_exchange`] ran on this thread, so a test can pin
+/// that the index is built once per call and not once per run (perf C9). One
+/// counter per thread keeps the proof clean when the suite runs tests in
+/// parallel.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATES_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Every row index grouped by the exchange id it belongs to.
 fn mates_by_exchange<'a>(branch: &'a [ServedEntry<'_>]) -> HashMap<&'a str, Vec<usize>> {
+    #[cfg(test)]
+    MATES_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
     let mut mates: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, entry) in branch.iter().enumerate() {
         if let Some(id) = entry.tool_call_id {
@@ -2011,6 +2036,120 @@ mod tests {
         let plan = fold(&specs, "m00019–m00024, m00001–m00005", 20);
         assert_eq!(plan.coverage.len(), 1);
         assert!(ids(&plan).len() >= 5);
+    }
+
+    /// Two runs of ~700 tokens separated by one unfoldable media row, then a
+    /// recent tail large enough that neither run falls into it.
+    fn two_small_runs() -> Vec<Spec> {
+        let mut specs = plain(8, 350);
+        specs[2] = Spec::new("m00003", 100).media(Media::Unrecoverable);
+        for at in 5..8 {
+            specs[at] = Spec::new(specs[at].id.clone(), 2_000);
+        }
+        specs
+    }
+
+    fn runs_of(specs: &[Spec]) -> Vec<(String, String, u64)> {
+        super::foldable_runs_of(&view(specs))
+            .into_iter()
+            .map(|run| (run.start_ref, run.end_ref, run.tokens))
+            .collect()
+    }
+
+    // 31 (arch C5): the coverage floor is the BATCH's, not each run's. Two runs
+    // of 700 tokens are foldable together while neither is alone, so a per-run
+    // floor made the readout say "nothing to fold" about a batch `compress`
+    // accepts. Failure list: (a) two 700-token runs dropped separately, (b) the
+    // batch of both refused, (c) one 700-token run advertised alone, (d) three
+    // 500-token runs summing above the floor.
+    #[test]
+    fn f31_the_coverage_floor_is_the_batchs_not_each_runs() {
+        let specs = two_small_runs();
+        // (a) both runs are advertised…
+        assert_eq!(
+            runs_of(&specs),
+            vec![
+                ("m00001".to_string(), "m00002".to_string(), 700),
+                ("m00004".to_string(), "m00005".to_string(), 700),
+            ]
+        );
+        // …they are under the floor SEPARATELY…
+        for request in ["m00001–m00002", "m00004–m00005"] {
+            assert!(
+                ranges(&specs, request, 20).is_none(),
+                "a 700-token run alone must stay refused: {request}"
+            );
+        }
+        // …and the batch of both is exactly what the tool accepts.
+        let plan = fold(&specs, "m00001–m00002, m00004–m00005", 20);
+        assert_eq!(plan.covered_tokens, 1_400);
+
+        // (c) one 700-token run alone, total under the floor: nothing is
+        // advertised, because the batch IS that run and `compress` refuses it.
+        let lone = vec![
+            Spec::new("m00001", 350),
+            Spec::new("m00002", 350),
+            Spec::new("m00003", 100).media(Media::Unrecoverable),
+            Spec::new("m00004", 2_000),
+            Spec::new("m00005", 2_000),
+            Spec::new("m00006", 2_000),
+        ];
+        assert_eq!(runs_of(&lone), Vec::new(), "one small run is not foldable");
+        assert!(ranges(&lone, "m00001–m00002", 20).is_none());
+
+        // (d) three 500-token runs: 1 500 together, 500 each.
+        let three = vec![
+            Spec::new("m00001", 500),
+            Spec::new("m00002", 100).media(Media::Unrecoverable),
+            Spec::new("m00003", 500),
+            Spec::new("m00004", 100).media(Media::Unrecoverable),
+            Spec::new("m00005", 500),
+            Spec::new("m00006", 2_000),
+            Spec::new("m00007", 2_000),
+            Spec::new("m00008", 2_000),
+        ];
+        assert_eq!(
+            runs_of(&three)
+                .iter()
+                .map(|(start, _, tokens)| (start.as_str(), *tokens))
+                .collect::<Vec<_>>(),
+            vec![("m00001", 500), ("m00003", 500), ("m00005", 500)]
+        );
+        for request in ["m00001", "m00003", "m00005"] {
+            assert!(ranges(&three, request, 20).is_none(), "{request} is under the floor");
+        }
+        assert_eq!(
+            fold(&three, "m00001, m00003, m00005", 20).covered_tokens,
+            1_500
+        );
+    }
+
+    // 32 (perf C9): the tool-pair index depends on the branch only, so it is
+    // built ONCE per call, not once per run. Failure: a fixture with 50 runs
+    // paying 50 rebuilds (measured through the counter, not by timing).
+    #[test]
+    fn f32_the_mate_index_is_built_once_per_call() {
+        // 50 runs, each separated by an unfoldable media row, so `push_run`
+        // runs 50 times; plus a 6 000-token tail that keeps the runs out of the
+        // recent zone. Each run is 1 500 tokens so the OLD per-run floor kept
+        // all 50 and the counter (not the run count) is what the test measures.
+        let mut specs: Vec<Spec> = Vec::new();
+        for at in 0..50 {
+            specs.push(Spec::new(format!("m{:05}", 2 * at + 1), 1_500));
+            specs.push(Spec::new(format!("m{:05}", 2 * at + 2), 100).media(Media::Unrecoverable));
+        }
+        for at in 0..3 {
+            specs.push(Spec::new(format!("m{:05}", 200 + at), 2_000));
+        }
+        let views = view(&specs);
+        super::MATES_BUILDS.with(|count| count.set(0));
+        let runs = super::foldable_runs_of(&views);
+        assert_eq!(runs.len(), 50, "the fixture must produce 50 runs");
+        assert_eq!(
+            super::MATES_BUILDS.with(std::cell::Cell::get),
+            1,
+            "the mate index is rebuilt once per run"
+        );
     }
 
     /// A hand-built `range.rs` plan, for the defensive checks the real parser

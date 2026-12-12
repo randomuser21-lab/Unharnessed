@@ -249,17 +249,24 @@ fn the_nudge_never_recommends_a_ref_an_active_block_masks() {
             view.ranges
         );
     }
-    let (start, end, _, _) = view.ranges[0].clone();
-    let receipt = exec::execute(
-        &mut session,
-        "call-2",
-        &format!("{start}\u{2013}{end} the head\n## Summary\n{}", "s".repeat(200)),
-        &window,
-    )
+    // The recommendation is a BATCH, exactly as the nudge's own `ONE_CALL_HINT`
+    // says ("fold every range you keep into a single compress call"): the
+    // planner's floor is the sum of the runs one call sends, so a 1 000-token
+    // run next to a 9 000-token one is foldable only together.
+    let batch = view
+        .ranges
+        .iter()
+        .map(|(start, end, _, _)| {
+            format!("{start}\u{2013}{end} part\n## Summary\n{}", "s".repeat(100))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let receipt = exec::execute(&mut session, "call-2", &batch, &window)
     .expect("executor");
     assert!(
         receipt.applied,
-        "the nudge recommended {start}\u{2013}{end} but compress refused it: {}",
+        "the nudge recommended {:?} but compress refused the batch: {}",
+        view.ranges,
         receipt.text
     );
 }
