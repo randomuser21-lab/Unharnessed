@@ -34,6 +34,10 @@ mod tests {
     //!     user's authority;
     //! 25b. a summary that writes the closing bracket escapes the bracket and
     //!     gets the rest of its text served in the user's voice;
+    //! 26. the published estimate does not move down when a fold lands, so the
+    //!     model reads "24k saved" next to an unchanged estimate and re-folds;
+    //! 27. one `decompress` serves a rebuilt context past the window, and the
+    //!     next request overflows into the emergency compaction;
     //! 28. ``decompress({"blockIds":["b1","b1"]})`` journals two transitions
     //!     for one state;
     //! 31. `search_context` names a block the branch does not hold, and
@@ -894,6 +898,84 @@ mod tests {
         );
     }
 
+    // 26 (errors C1): the estimate the status publishes goes DOWN when a fold
+    // lands, even though its anchor (the last assistant usage) measured the
+    // prompt BEFORE the fold and the fold line is served after it.
+    #[tokio::test]
+    async fn t26_a_fold_after_the_usage_anchor_lowers_the_published_estimate() {
+        // `foldable()`'s geometry (the one the real executor folds here): the
+        // anchor sits right after the trained rows, so the fold covers rows
+        // BEFORE it and its line is served after it.
+        let mut session = session();
+        let refs = seed(&mut session, 12, 700);
+        assist(&mut session, 8_400);
+        let rt = test_runtime(session);
+        let mut session = rt.session.lock().await;
+        let before = acp_context_status(&rt, &session);
+        fold(&mut session, &format!("{}–{}", refs[0], refs[2]), SUMMARY);
+        let after = acp_context_status(&rt, &session);
+        assert!(after.masked_tokens > 0, "the fixture must mask something");
+        assert!(
+            after.estimate_tokens < before.estimate_tokens,
+            "the published estimate must show the fold: {} -> {}",
+            before.estimate_tokens,
+            after.estimate_tokens
+        );
+        // The anchored estimate cannot see the rows the fold removed (they
+        // sat before the anchor) but DOES see the fold line served after it, so
+        // the published drop is the saving minus the line it replaced:
+        // 8 400 -> 6 406 for 2 100 masked and a 53-token line.
+        assert_eq!(
+            before.estimate_tokens - after.estimate_tokens + after.summary_tokens,
+            after.masked_tokens - after.summary_tokens,
+            "the drop is the saving, less the fold line the anchor now counts"
+        );
+    }
+
+    // 27 (security C3): a decompress that would push the rebuilt context past
+    // the threshold is refused, names the blocks that would stay folded, and
+    // writes nothing.
+    #[tokio::test]
+    async fn t27_unfolding_past_the_window_is_refused_and_names_the_blocks() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[0], refs[1]), SUMMARY);
+        fold(&mut session, &format!("{}–{}", refs[2], refs[3]), SUMMARY);
+        // 8 served rows of 2 000 + two fold lines is ~16.1k; one block back is
+        // ~20.1k, both are ~24.1k, and the threshold (26 000 - 100 output -
+        // 4 096 reserve = 21 804) sits between them.
+        let rt = AcpRuntime::new(Arc::new(tokio::sync::Mutex::new(session)), 26_000, 100)
+            .with_threshold(4_096, 100);
+        {
+            let session = rt.session.lock().await;
+            let status = acp_context_status(&rt, &session);
+            assert_eq!(status.blocks, vec!["b1".to_string(), "b2".to_string()]);
+            assert_eq!(status.threshold, 21_804, "window - output - reserve");
+            assert!(status.estimate_tokens < status.threshold);
+        }
+        let error = acp_decompress(
+            &rt,
+            &["b1".to_string(), "b2".to_string()],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("threshold"), "{error}");
+        assert!(error.contains("stay folded: b2"), "{error}");
+        assert!(error.contains("Nothing was written"), "{error}");
+        let session = rt.session.lock().await;
+        assert_eq!(state_rows(&session), 0, "a refusal writes nothing");
+        // By batch: b1 alone fits, so the model can comply one call at a time.
+        drop(session);
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("b1 expanded"), "{out}");
+    }
+
+    // 28 (invariants C4): one call naming the same block twice is ONE
+    // transition, and the receipt prints it once.
     #[tokio::test]
     async fn t28_a_duplicated_block_id_is_one_transition() {
         let (session, _refs) = folded();

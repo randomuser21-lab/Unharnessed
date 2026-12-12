@@ -360,6 +360,23 @@ impl ContextStatus {
 /// masked/served token counts are read from the same walk the rebuild serves.
 #[must_use]
 pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextStatus {
+    context_status(rt, session, true)
+}
+
+/// [`acp_context_status`], and whether the caller needs the foldable plan.
+///
+/// The plan is the most expensive part of the readout — it clones every served
+/// and masked message, estimates each body and runs the planner over them — and
+/// only the `acp_status` TEXT consumes it. The ACP `_meta.unharnessed.context`
+/// update reads four numbers and is published on every assistant message, so it
+/// asks for `false` and the work is not done at all (it used to be computed and
+/// thrown away once per turn).
+#[must_use]
+pub fn acp_context_status_for_meta(rt: &AcpRuntime, session: &SessionManager) -> ContextStatus {
+    context_status(rt, session, false)
+}
+
+fn context_status(rt: &AcpRuntime, session: &SessionManager, with_foldable: bool) -> ContextStatus {
     let context = session.active_context();
     let estimate = estimate_context_tokens(&context.messages);
     // R5: the same three inputs as the live trigger and
@@ -407,8 +424,35 @@ pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextS
         })
         .map(estimate_tokens)
         .sum();
+    // THE ESTIMATOR DOES NOT SEE A FOLD. `estimate_context_tokens` anchors on
+    // the last assistant usage and adds only what follows it; the masked rows a
+    // fold removed sat BEFORE that anchor (they were part of the measured
+    // prompt), so the fold's saving never reaches the number, while the served
+    // fold line is counted on top of it. The readout then published "~24 000
+    // tokens saved" next to an unchanged (or larger) estimate, and the model
+    // re-folded what it had just folded.
+    //
+    // This is a BAND-AID, not a fix: the estimate is still the anchored one and
+    // is still wrong in the other direction (it cannot see a fold that happened
+    // before the anchor, and the arm threshold keeps reading the same number —
+    // `threshold_due` is fed the same messages). It only removes the part of the
+    // error that is knowable here: a saving whose fold line is served AFTER the
+    // anchor is a saving the anchor cannot have measured, so it is subtracted.
+    // A fold line BEFORE the anchor was already folded into the measured prompt,
+    // so subtracting it there would count the saving twice.
+    // With no anchor at all the estimate is already the sum of the SERVED
+    // messages (the masked rows are not among them), so nothing is subtracted.
+    let folded_after_anchor = context
+        .last_fold_message_index()
+        .zip(estimate.last_usage_index)
+        .is_some_and(|(fold, anchor)| fold > anchor);
+    let estimate_tokens = if folded_after_anchor {
+        estimate.tokens.saturating_sub(masked_tokens.saturating_sub(summary_tokens))
+    } else {
+        estimate.tokens
+    };
     ContextStatus {
-        estimate_tokens: estimate.tokens,
+        estimate_tokens,
         window: rt.window,
         threshold,
         served_messages: context.messages.len(),
@@ -416,7 +460,11 @@ pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextS
         masked_entries: context.folded.len(),
         masked_tokens,
         summary_tokens,
-        foldable: compressible_spans(rt, session),
+        foldable: if with_foldable {
+            compressible_spans(rt, session)
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -876,6 +924,20 @@ pub async fn acp_decompress(
         ));
     }
 
+    // C3: no call may re-inflate the context past the window it is served into.
+    //
+    // Nothing here used to consult the window, so one call naming every block
+    // (12 x 10k tokens) served 120k tokens, the next request overflowed, and the
+    // emergency compaction summarised away exactly the detail the call had just
+    // brought back. The estimate of the REBUILT context is walked exactly as the
+    // rebuild would serve it (masked rows dropped, active blocks' fold lines
+    // kept, expanded ones restored), and a call that would cross the threshold
+    // is refused BEFORE any transition is written, naming the blocks that would
+    // have to stay folded so the model can unfold by batch.
+    if let Some(refusal) = inflation_refusal(rt, &session, &context, &outcomes) {
+        anyhow::bail!("{refusal}");
+    }
+
     // In place: journal one transition per active block, then rebuild once.
     //
     // R7: the rebuild runs even when a later append FAILS. A failure on block 2
@@ -955,6 +1017,113 @@ pub(crate) fn apply_expansions<'a>(
         applied.push(block_id);
     }
     (applied, None)
+}
+
+/// Why a `decompress` call must be refused, or `None`: unfolding every block
+/// it names would serve a context past the compaction threshold.
+///
+/// Nothing on this path used to consult the window, so one call naming twelve
+/// 10k-token blocks served 120k tokens, the next request overflowed, and the
+/// emergency compaction summarised away exactly the detail the call had just
+/// brought back. The delta is measured against the SAME readout `acp_status`
+/// renders (anchored estimate and threshold included), so the refusal names the
+/// number the model already read; each opened block brings back what its hidden
+/// rows weigh and gives up the fold line serving in their place.
+///
+/// The refusal names the blocks that would have to stay folded — the model can
+/// then unfold by batch — and nothing is written, so the call leaves no trace.
+fn inflation_refusal(
+    rt: &AcpRuntime,
+    session: &SessionManager,
+    context: &SessionContext,
+    outcomes: &[(String, BlockOutcome)],
+) -> Option<String> {
+    if rt.window == 0 {
+        // No window is known: there is nothing to judge the rebuilt size
+        // against, and refusing every call would be worse than serving it.
+        return None;
+    }
+    let opening: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|(block_id, outcome)| {
+            matches!(outcome, BlockOutcome::Expand { maskable: true }).then_some(block_id.as_str())
+        })
+        .collect();
+    if opening.is_empty() {
+        return None;
+    }
+    let status = context_status(rt, session, false);
+    let mut running = status.estimate_tokens;
+    let mut left_out: Vec<&str> = Vec::new();
+    for block_id in &opening {
+        // What the block gives up: the fold line it serves today (only an
+        // active, anchored block is in `opening`, so the line exists).
+        let line = context
+            .rows
+            .iter()
+            .filter(|row| row.reference.is_none())
+            .filter_map(|row| context.messages.get(row.message_index))
+            .filter(|message| fold_line_block_id(message) == Some(*block_id))
+            .map(estimate_tokens)
+            .next()
+            .unwrap_or(0);
+        // What it brings back: the rows it hides on this branch.
+        let restored: u64 = context
+            .folded
+            .iter()
+            .filter(|row| row.block_id == *block_id)
+            .map(|row| estimate_tokens(&row.message))
+            .sum();
+        let grown = running
+            .saturating_add(restored)
+            .saturating_sub(line);
+        if grown > status.threshold {
+            left_out.push(block_id);
+        } else {
+            running = grown;
+        }
+    }
+    if left_out.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "decompress: refusing to unfold — the rebuilt context would cross the compaction \
+         threshold ({} tokens; it is ~{} now). Nothing was written. Unfold by batch: {}. \
+         These would stay folded: {}.",
+        status.threshold,
+        status.estimate_tokens,
+        opening
+            .iter()
+            .filter(|block_id| !left_out.contains(block_id))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", "),
+        left_out.join(", ")
+    ))
+}
+
+/// The block id a served `<context-fold bN …>` line names (`None` for any other
+/// message).
+///
+/// The line is rendered by [`crate::context::fold_line`], whose header is
+/// `<context-fold {block_id}>` or `<context-fold {block_id} {spans}>`; the row
+/// itself only names the block's ENTRY id, which is not the block id.
+fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
+    let SessionAgentMessage::Custom(custom) = message else {
+        return None;
+    };
+    if custom.custom_type != crate::context::CONTEXT_FOLD {
+        return None;
+    }
+    let text = match &custom.content {
+        uh_types::ai::UserContent::Text(text) => text.as_str(),
+        uh_types::ai::UserContent::Blocks(blocks) => match blocks.first()? {
+            uh_types::ai::UserContentBlock::Text(text) => text.text.as_str(),
+            _ => return None,
+        },
+    };
+    let rest = text.strip_prefix("<context-fold ")?;
+    Some(rest.split([' ', '>']).next().unwrap_or_default())
 }
 
 /// The blocks a session journal holds, for an unknown-id refusal to name them.
