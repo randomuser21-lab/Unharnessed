@@ -59,8 +59,13 @@ impl Filter {
         }
     }
 
+    /// Nothing can pass: a default of `off` and no directive that turns any
+    /// target back on. Testing the directives for emptiness instead would
+    /// install a sink for `off,uh_core=off` whose every `enabled()` is false:
+    /// a file path reported, a filter scan paid on every callsite, and no
+    /// event ever written.
     pub(crate) fn is_off(&self) -> bool {
-        self.default == LevelFilter::OFF && self.directives.is_empty()
+        self.max_level() == LevelFilter::OFF
     }
 
     /// The most verbose level any entry can produce, the `max_level_hint` the
