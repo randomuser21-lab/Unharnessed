@@ -24,6 +24,12 @@ pub struct ModelCost {
 pub enum ModelInput {
     Text,
     Image,
+    /// Un-modeled input modality: any other string a model catalog carries
+    /// (a newer product may add modalities this build does not know). Kept
+    /// so a future catalog never rejects the whole [`Model`]; round-trips
+    /// as `"other"`.
+    #[serde(other)]
+    Other,
 }
 /// Unified model descriptor for the model registry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,7 +42,15 @@ pub struct Model {
     #[serde(rename = "baseUrl")]
     pub base_url: String,
     pub reasoning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Lenient on load: keys this build does not model (a catalog written by
+    /// a newer product) are dropped instead of failing the whole [`Model`] -
+    /// the forward-compatibility contract [`ModelInput::Other`] applies to
+    /// values. Serialization stays exact.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_thinking_level_map"
+    )]
     pub thinking_level_map: Option<ThinkingLevelMap>,
     pub input: Vec<ModelInput>,
     pub cost: ModelCost,
@@ -55,6 +69,41 @@ pub struct Model {
     /// Compatibility overrides; auto-detected from `baseUrl` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<ModelCompat>,
+}
+
+/// Deserialize a [`ThinkingLevelMap`] leniently: keys this build does not
+/// model (a catalog written by a newer product) are dropped instead of
+/// failing the whole [`Model`] - the forward-compatibility contract
+/// [`ModelInput::Other`] applies to values. Values stay strict (a wire
+/// string or null, nothing else), so genuine corruption still surfaces.
+fn deserialize_lenient_thinking_level_map<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ThinkingLevelMap>, D::Error> {
+    let Some(entries) = Option::<serde_json::Map<String, serde_json::Value>>::deserialize(
+        deserializer,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut map = ThinkingLevelMap::new();
+    for (key, value) in entries {
+        let Ok(level) = serde_json::from_value::<crate::ai::ModelThinkingLevel>(
+            serde_json::Value::String(key),
+        ) else {
+            continue; // un-modeled level key: dropped, never fails the Model
+        };
+        let mapped = match value {
+            serde_json::Value::String(text) => Some(text),
+            serde_json::Value::Null => None,
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "thinking level map values must be a string or null, got {other}"
+                )));
+            }
+        };
+        map.insert(level, mapped);
+    }
+    Ok(Some(map))
 }
 
 // The unit battery lives in the child module (ai::tests); its use-super
