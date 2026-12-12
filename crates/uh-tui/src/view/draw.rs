@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::canvas::Canvas;
 use crate::cell::{python, summary};
-use crate::chat::{Chat, Item, Kind, Stream, Tone, ToolStatus, Turn, TurnState};
+use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
 use crate::connect::Spot;
 use crate::fold::Fold;
 use crate::history;
@@ -890,7 +890,10 @@ fn item_lines(
             // not kept: the copy of the page would never be looked up.
             markdown::kept(pages, &text, width, Ink::text(), !streaming)
         }
-        Kind::Tool { .. } => tool(item, Fold::Item(index, at), running, ui, width, now),
+        // A cell is drawn by `run_lines`, which `pieces` gathers every one of
+        // into a run: none reaches here. Spelled out rather than wildcarded, so
+        // a kind added later still has to be drawn.
+        Kind::Tool { .. } => unreachable!("a cell is drawn by run_lines"),
         Kind::Notice { tone, text } => {
             let ink = match tone {
                 Tone::Info => Ink::muted(),
@@ -1176,6 +1179,7 @@ fn thought(
 fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64) -> Vec<Line> {
     let Kind::Tool {
         title,
+        ran,
         status,
         input,
         output,
@@ -1188,7 +1192,7 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
     };
     let live = running && *status == ToolStatus::Running;
     let failed = *status == ToolStatus::Failed;
-    let cell = (title == "Python cell").then(|| summary(input));
+    let cell = (*ran == Ran::Python).then(|| summary(input));
     let shell = cell.as_ref().is_some_and(|cell| cell.shell);
     let start = if live {
         joined([lead(spinning(now)), glyphs("Running", Ink::muted(), 0)])
@@ -1289,9 +1293,37 @@ fn sheet(code: &str, output: Option<&str>, failed: bool, width: usize) -> Vec<Li
     out
 }
 
+/// What a run of `cells` says it ran, and the mark it gets: a run of Python
+/// cells goes as Python's, a run of commands as a command's, and a mixture —
+/// or a run of other tools — as cells, the word a turn's own line already
+/// counts them in. A run folds from two cells on, so it is always plural.
+fn ran_line(turn: &Turn, cells: &std::ops::Range<usize>) -> (String, Vec<Glyph>) {
+    let count = cells.len();
+    let ran = |want: Ran| {
+        cells
+            .clone()
+            .filter(|at| match &turn.items[*at].kind {
+                Kind::Tool { ran, .. } => *ran == want,
+                _ => false,
+            })
+            .count()
+    };
+    let python = ran(Ran::Python);
+    let commands = ran(Ran::Command);
+    let words = match (python == count, commands == count) {
+        (true, _) => format!(" {count} Python cells "),
+        (_, true) => format!(" {count} commands "),
+        _ => format!(" {count} cells "),
+    };
+    // A command in the run takes the mark a command gets; else Python's, for
+    // a run of its cells; else the plain mark a tool that is neither has.
+    let ink = mark(python > 0 || commands > 0, commands > 0, false);
+    (words, ink)
+}
+
 /// Cells in a row, `cells` of the turn's items. While they run, each shows
 /// on its own; once the agent thinks or writes again (or the turn ends),
-/// two or more fold into one line, "Ran 5 Python cells".
+/// two or more fold into one line, "Ran 5 commands".
 fn run_lines(
     turn: &Turn,
     index: usize,
@@ -1319,10 +1351,11 @@ fn run_lines(
         return lines(width);
     };
     let fold = Fold::Run(index, cells.start);
+    let (words, heading) = ran_line(turn, &cells);
     let head = joined([
-        lead(mark(true, false, false)),
+        lead(heading),
         glyphs("Ran", Ink::muted(), 0),
-        glyphs(&format!(" {count} Python cells "), Ink::of(INK, 0.82), 0),
+        glyphs(&words, Ink::of(INK, 0.82), 0),
         chevron(ui.folds.open(fold)),
     ]);
     let head = Line::of(lifted(head, ui.hover == Some(fold)))

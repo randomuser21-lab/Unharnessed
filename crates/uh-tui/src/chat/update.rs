@@ -1,6 +1,22 @@
 use super::{
-    clean, slash, Arc, Chat, Item, Kind, Stream, ToolStatus, Turn, TurnState, Usage, Value,
+    clean, slash, Arc, Chat, Item, Kind, Ran, Stream, ToolStatus, Turn, TurnState, Usage, Value,
 };
+
+impl Ran {
+    /// What a call ran, from the wire's own fields: the daemon titles
+    /// `ipython` a `Python cell` (its code is what ran), and gives every call
+    /// its ACP `kind`, which is `execute` for a command (`bash`) and
+    /// something else for a file read or written, or an MCP tool.
+    fn of(title: &str, kind: Option<&str>) -> Ran {
+        if title == "Python cell" {
+            Ran::Python
+        } else if kind == Some("execute") {
+            Ran::Command
+        } else {
+            Ran::Other
+        }
+    }
+}
 
 impl Chat {
     pub(super) fn update(&mut self, now: f64, update: &Value) {
@@ -65,12 +81,15 @@ impl Chat {
                     },
                     None => String::new(),
                 };
+                let title = clean(text("title").unwrap_or("Tool"));
+                let ran = Ran::of(&title, text("kind"));
                 self.push(
                     now,
                     turn,
                     Kind::Tool {
                         id: text("toolCallId").unwrap_or_default().to_string(),
-                        title: clean(text("title").unwrap_or("Tool")),
+                        title,
+                        ran,
                         status: ToolStatus::Running,
                         input,
                         output: None,
