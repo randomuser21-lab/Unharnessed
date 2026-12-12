@@ -272,6 +272,10 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
                     partial: state.output.clone(),
                 });
             }
+            // Un-modeled block: no modeled streaming events exist for it -
+            // the block is already carried verbatim in the partial content,
+            // nothing to finish.
+            AssistantContent::Raw(_) => {}
         }
     }
 }
@@ -820,9 +824,7 @@ async fn run_stream(
         let read = tokio::time::timeout(
             idle_timeout,
             async {
-        let mut body = String::new();
-        let mut truncated = false;
-        loop {
+                loop {
             match response.next_text().await {
                 Ok(Some(chunk)) => {
                     if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES {
@@ -851,9 +853,6 @@ async fn run_stream(
                 }
             }
         }
-        if truncated {
-            body.push_str("\u{2026}[truncated]");
-        }
                 Ok::<(), ProviderError>(())
             },
         )
@@ -865,7 +864,8 @@ async fn run_stream(
         }
         if truncated {
             body.push_str("\u{2026}[truncated]");
-        }        return Err(openai_http_error(
+        }
+        return Err(openai_http_error(
             response.status,
             &body,
             response.headers.clone(),
