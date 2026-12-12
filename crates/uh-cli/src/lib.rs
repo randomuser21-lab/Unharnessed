@@ -24,7 +24,6 @@
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/uh-cli/README.md).
 pub(crate) mod args;
-pub(crate) mod command_registry;
 pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod file_processor;
@@ -196,7 +195,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if parsed.help {
-        crate::stdout_line(&command_registry::format_top_level_help());
+        crate::stdout_line(&args::render_top_level_help());
         return Ok(0);
     }
 

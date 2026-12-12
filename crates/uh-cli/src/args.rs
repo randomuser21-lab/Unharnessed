@@ -407,3 +407,66 @@ pub fn declared_flags() -> Vec<FlagMeta> {
         })
         .collect()
 }
+
+/// The command tree clap declares: the same surface that parses the argv and
+/// generates the completions, so help cannot drift from it.
+fn command_tree() -> clap::Command {
+    use clap::CommandFactory;
+    Cli::command()
+}
+
+/// The top-level help, rendered by clap.
+#[must_use]
+pub fn render_top_level_help() -> String {
+    command_tree().render_help().to_string()
+}
+
+/// The help for the command at `path`, or `None` when clap declares no such
+/// command (`help me fix the tests` is a message, not a request).
+#[must_use]
+pub fn render_command_help(path: &[&str]) -> Option<String> {
+    let mut command = command_tree();
+    let (last, parents) = path.split_last()?;
+    for parent in parents {
+        let next = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == *parent)
+            .cloned()?;
+        command = next;
+    }
+    let mut found = command
+        .get_subcommands()
+        .find(|sub| sub.get_name() == *last || sub.get_all_aliases().any(|a| a == *last))
+        .cloned()?;
+    Some(found.render_help().to_string())
+}
+
+/// Every top-level command name clap declares.
+#[must_use]
+pub fn command_names() -> Vec<String> {
+    command_tree()
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect()
+}
+
+/// The subcommand names clap declares under `path` (empty for a path that is
+/// not a command, so a typo suggests nothing).
+#[must_use]
+pub fn child_command_names(path: &[&str]) -> Vec<String> {
+    let mut command = command_tree();
+    for name in path {
+        let next = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == *name)
+            .cloned();
+        let Some(next) = next else {
+            return Vec::new();
+        };
+        command = next;
+    }
+    command
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect()
+}

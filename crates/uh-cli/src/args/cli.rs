@@ -20,7 +20,8 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
     // `help` is a word users type in a message (`help me fix the tests`); the
     // router decides when it asks about a command, and clap must not claim it.
     disable_help_subcommand = true,
-    args_override_self = true
+    args_override_self = true,
+    after_help = "Run \"unharnessed help <command>\" for command details."
 )]
 pub(super) struct Cli {
     // ---- Run options ----
@@ -38,7 +39,7 @@ pub(super) struct Cli {
     /// Use a specific working directory
     #[arg(global = true, long = "cwd", value_name = "dir", help_heading = "Run options")]
     cwd: Option<String>,
-    /// With -p, wait up to <n> ms for pending background bash()/ipython wakes
+    /// With -p, wait up to <n> ms for pending background bash()/ipython wakes (default: 600000); at the limit, remaining work stops with the kernel
     #[arg(
         global = true,
         long = "background-wait-ms",
@@ -139,10 +140,18 @@ pub(super) struct Cli {
 #[derive(Debug, Clone, Subcommand)]
 pub(super) enum CliCommand {
     /// Manage user MCP servers
-    #[command(disable_help_flag = true, disable_version_flag = true)]
+    #[command(
+        disable_help_flag = true,
+        disable_version_flag = true,
+        disable_help_subcommand = true
+    )]
     Mcp(McpArgs),
     /// Inspect available models
-    #[command(disable_help_flag = true, disable_version_flag = true)]
+    #[command(
+        disable_help_flag = true,
+        disable_version_flag = true,
+        disable_help_subcommand = true
+    )]
     Model(ModelArgs),
 }
 

@@ -2,7 +2,6 @@
 //! `cli/list-models.ts` — registry refresh, fuzzy search, and the
 //! provider/model/context/max-out/thinking/images table.
 
-use crate::command_registry::pad_end;
 use crate::mode::RunOptions;
 
 /// Run the model-list runtime path: build the registry against the agent
@@ -185,6 +184,16 @@ fn print_table(models: &[uh_types::ai::Model]) {
         if !crate::stdout_line(&line(row.cells())) {
             break;
         }
+    }
+}
+
+/// Pad a cell to `width` characters (never truncates).
+fn pad_end(value: &str, width: usize) -> String {
+    let len = value.chars().count();
+    if len >= width {
+        value.to_string()
+    } else {
+        format!("{value}{}", " ".repeat(width - len))
     }
 }
 

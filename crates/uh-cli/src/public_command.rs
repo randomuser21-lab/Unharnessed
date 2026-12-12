@@ -3,10 +3,6 @@
 use std::collections::HashSet;
 
 
-use crate::command_registry::{
-    format_command_help, format_top_level_help, get_child_command_specs, get_command_spec,
-    is_help_command_request, public_command_names,
-};
 use crate::config::APP_NAME;
 use crate::global_flags::extract_help_command_path;
 
@@ -67,16 +63,31 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
     result
 }
 
+/// The command names the router owns: every command clap declares, plus the
+/// `help` verb, which is a word users type in a message.
+fn is_public_command(name: &str) -> bool {
+    name == "help" || crate::args::command_names().iter().any(|known| known == name)
+}
+
 fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
-    let public: HashSet<&str> = public_command_names().into_iter().collect();
+    let public: HashSet<&str> = args
+        .first()
+        .filter(|name| is_public_command(name))
+        .map(String::as_str)
+        .into_iter()
+        .collect();
     // Global flags are clap's now: it accepts them on either side of a
     // subcommand, so this layer no longer rewrites the argv.
     let args = args.to_vec();
 
     if args.first().map(String::as_str) == Some("help") {
         if let Some(help_path) = extract_help_command_path(&args, 1) {
-            let help_path_ref: Vec<&str> = help_path.iter().map(String::as_str).collect();
-            if is_help_command_request(&help_path_ref) {
+            // `help <command>` asks about a command; `help me fix the tests`
+            // asks about nothing and stays a message.
+            let names_a_command = help_path
+                .first()
+                .is_none_or(|first| is_public_command(first));
+            if names_a_command {
                 return print_requested_help(&help_path);
             }
         }
@@ -108,21 +119,21 @@ fn handle_public_command_inner(args: &[String]) -> PublicCommandResult {
 
 fn print_requested_help(path: &[String]) -> PublicCommandResult {
     if path.is_empty() {
-        crate::stdout_line(&format_top_level_help());
+        crate::stdout_line(&crate::args::render_top_level_help());
         return handled();
     }
     let path_ref: Vec<&str> = path.iter().map(String::as_str).collect();
-    if let Some(help) = format_command_help(&path_ref) {
+    if let Some(help) = crate::args::render_command_help(&path_ref) {
         crate::stdout_line(&help);
         return handled();
     }
     let parent: Vec<&str> = path[..path.len() - 1].iter().map(String::as_str).collect();
-    let candidates: Vec<&str> = get_child_command_specs(&parent)
-        .into_iter()
-        .map(|spec| spec.path[spec.path.len() - 1])
-        .collect();
-    let suggestion =
-        uh_types::slash_commands::find_slash_command_suggestion(&path[path.len() - 1], &candidates);
+    let candidates: Vec<String> = crate::args::child_command_names(&parent);
+    let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    let suggestion = uh_types::slash_commands::find_slash_command_suggestion(
+        &path[path.len() - 1],
+        &candidate_refs,
+    );
     let message = format!("Unknown command: {}", path.join(" "));
     let hint = suggestion.map(|suggestion| {
         let mut full = parent.clone();
@@ -137,7 +148,7 @@ fn get_command_path(args: &[String]) -> Vec<String> {
     for arg in args {
         let mut candidate: Vec<&str> = path.iter().map(String::as_str).collect();
         candidate.push(arg);
-        if get_command_spec(&candidate).is_none() {
+        if crate::args::render_command_help(&candidate).is_none() {
             break;
         }
         path.push(arg.clone());
