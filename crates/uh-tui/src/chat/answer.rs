@@ -292,6 +292,10 @@ impl Chat {
     pub(crate) fn stopped(&mut self, now: f64, how: &str, said: &[String]) {
         self.loading = false;
         self.gone = true;
+        // Nothing will answer a request the agent never answered: a dead agent
+        // leaves no reply behind, and the records would outlive the reason for
+        // them.
+        self.asked.clear();
         for turn in [self.sent_turn, self.live].into_iter().flatten() {
             self.end(
                 now,

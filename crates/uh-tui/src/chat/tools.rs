@@ -1,5 +1,5 @@
 use super::{
-    clean, compacts, Chat, Kind, Ran, Stream, Tone, ToolStatus, TurnState, Value, WAVE_KEEP,
+    clean, compacts, Asked, Chat, Kind, Ran, Stream, Tone, ToolStatus, TurnState, Value, WAVE_KEEP,
 };
 
 impl Chat {
@@ -395,6 +395,10 @@ impl Chat {
         {
             self.unmark();
         }
+        // A steer is answered only while the turn it joins runs: past its end
+        // no answer can come, so the record would be kept for the life of the
+        // agent and never consumed.
+        self.asked.retain(|_, asked| !matches!(asked, Asked::Steer));
         // A turn settling closes what a cell of it may have left unread, and
         // a rewind reloads the plan from the branch the conversation went back to.
         self.plan.changed();

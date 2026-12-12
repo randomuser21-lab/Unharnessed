@@ -514,6 +514,32 @@ mod tests {
         }
     }
 
+    // A record nothing can answer is kept for the life of the agent, and the
+    // map grows with every turn that ends before its steer is answered. Both
+    // cases are invisible on screen, so they are checked here: a steer past
+    // its turn goes, a listing that can still answer stays, and a dead agent
+    // -- which answers nothing -- leaves no record at all.
+    #[test]
+    fn a_request_nothing_can_answer_leaves_no_record() {
+        let mut chat = Chat::default();
+        chat.turns.push(turn("one"));
+        chat.asked.insert(1, Asked::Steer);
+        chat.asked.insert(2, Asked::History);
+        chat.end(0.0, 0, TurnState::Done);
+        assert!(
+            !chat.asked.contains_key(&1),
+            "a steer whose turn ended has no answer left"
+        );
+        assert!(
+            chat.asked.contains_key(&2),
+            "a listing can answer after a turn ends"
+        );
+
+        chat.asked.insert(3, Asked::Steer);
+        chat.stopped(1.0, "the agent went", &[]);
+        assert!(chat.asked.is_empty(), "a dead agent answers nothing");
+    }
+
     // How a prompt could be read wrong: its blocks taken for one text, an
     // image without a name shifting the names of the ones after it, a block
     // that is neither text nor image adding a word of its own.
