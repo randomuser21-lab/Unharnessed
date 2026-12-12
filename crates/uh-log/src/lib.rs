@@ -18,6 +18,11 @@
 //!   the operation being logged is unaffected. The lines the sink dropped are
 //!   counted ([`lost_lines`]), so a silent log is distinguishable from a dead
 //!   one.
+//! - **Never log from a panic hook.** A panic hook that calls `tracing` from
+//!   the thread that panicked deadlocks: the sink mutex is held for the whole
+//!   append, a `std` mutex is not reentrant, and no unwinding starts while the
+//!   hook waits on itself. Log the panic outside the sink's critical section
+//!   (`uh_cli::main_with_runtime` does it with `catch_unwind`) or not at all.
 //! - **Best-effort durability.** Every line is one unbuffered write: a normal
 //!   return or a panic loses nothing already accepted, but nothing is
 //!   `fsync`ed and there is no flush at exit, so a power loss can drop the
