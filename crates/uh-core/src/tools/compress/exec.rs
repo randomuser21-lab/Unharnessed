@@ -179,9 +179,35 @@ pub fn execute(
     // refuse the whole journal, so no block masks anything and the receipt's
     // "the next turn serves one line" would be false. `decompress` refuses the
     // same journal with the same words; a fold must not write into it.
-    if let Err(duplicate) = BlockJournal::scan(session.retained_entries()) {
-        return Ok(Receipt::refused(duplicate));
+    let journal = match BlockJournal::scan(session.retained_entries()) {
+        Ok(journal) => journal,
+        Err(duplicate) => return Ok(Receipt::refused(duplicate)),
+    };
+    // ... and it must be a journal this build can SERVE (arch C6). `tier` was
+    // written as 0 and read by nothing, so a row carrying `"tier": 7` (a future
+    // tiered build, or a hand edit) was accepted, folded and served exactly as
+    // if it were tier 0 — no error, no log. The field now has a reader on the
+    // fold path: a tier this build does not implement refuses the fold by name
+    // instead of silently inheriting its semantics. (Rebuilding a session that
+    // already holds such a block lives in `session::`, outside this file: this
+    // closes the fold side, and a reader of the format now gets the truth.)
+    if let Some(unsupported) = journal
+        .blocks()
+        .iter()
+        .find(|block| block.block.tier != 0)
+    {
+        return Ok(Receipt::refused(format!(
+            "this session's journal holds block {} at tier {}, and this build implements tier 0 \
+             only: folding into it would hide rows behind a summary with semantics it cannot \
+             serve. Nothing was folded.",
+            unsupported.block.block_id, unsupported.block.tier
+        )));
     }
+    // `compressed_tokens` stays in the payload: it is the covered stretch's own
+    // size AT FOLD TIME, the one number the journal cannot recompute once a
+    // rewind has dropped rows from the branch, and the pagoda wave reads it as
+    // the cost of a subtree. Nothing reads it yet — which is why it is
+    // documented here instead of removed.
     let request = match content::parse(content) {
         Ok(request) => request,
         Err(error) => return Ok(Receipt::refused(error)),
@@ -1104,6 +1130,60 @@ mod tests {
             block_rows(&session),
             before,
             "nothing was written into a journal that cannot be folded"
+        );
+        assert_eq!(receipt.fold, None);
+    }
+
+    // 23 (arch C6): a journal block at a tier this build does not implement
+    // refuses the fold by name, instead of being served as if it were tier 0.
+    //
+    // Failure list (before the code):
+    //  1. a `"tier": 7` journal folds anyway and its block is served exactly
+    //     like a tier-0 one — no error, no log (the state at HEAD);
+    //  2. the refusal writes a block row before it decides;
+    //  3. it does not name the block or the tier, so an operator cannot find
+    //     what wrote an unimplemented tier;
+    //  4. it over-refuses: a tier-0 journal is refused too.
+    #[test]
+    fn e23_an_unimplemented_tier_refuses_the_fold() {
+        let (mut session, refs) = foldable();
+        session
+            .append_compression_block(&CompressionBlock {
+                block_id: "b1".to_string(),
+                run_id: "run-from-a-later-build".to_string(),
+                tier: 7,
+                topic: "future".to_string(),
+                summary: "a summary this build must not pretend to understand".to_string(),
+                coverage: Vec::new(),
+                compressed_tokens: 0,
+                created_at: "1970-01-01T00:00:00Z".to_string(),
+            })
+            .expect("append the tier-7 row");
+        let before = block_rows(&session);
+        let receipt = fold(
+            &mut session,
+            "call-1",
+            &format!("{}–{}", refs[0], refs[1]),
+            "the first two messages, summarised",
+        );
+        // 1 and 4: refused, and the refusal is about the tier.
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert!(
+            receipt.text.starts_with("[Compression refused:"),
+            "{}",
+            receipt.text
+        );
+        // 3: it names the block and the tier.
+        assert!(
+            receipt.text.contains("block b1 at tier 7"),
+            "the refusal names what it cannot serve: {}",
+            receipt.text
+        );
+        // 2: nothing was written.
+        assert_eq!(
+            block_rows(&session),
+            before,
+            "a fold into an unservable journal writes nothing"
         );
         assert_eq!(receipt.fold, None);
     }
