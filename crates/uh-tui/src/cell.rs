@@ -50,26 +50,43 @@ fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
+/// What a line of Python leaves open for the one after it: the quote of a
+/// string three of them opened and three did not close.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Open(Option<u8>);
+
+/// Where the three `quote`s that open a string at `at` are closed, had it been
+/// closed in the code: `None` when they are not.
+fn triple(code: &str, at: usize, quote: u8) -> Option<usize> {
+    let close = [quote; 3];
+    let end = code.as_bytes()[at..]
+        .windows(3)
+        .position(|window| window == close)?;
+    Some(at + end + 3)
+}
+
 /// Where the string literal that starts at `at` ends, if one starts there:
 /// its prefix letters, its quotes (one or three), up to the closing ones;
-/// one left open ends with its line, or with the code when triple-quoted.
-fn string_end(code: &str, at: usize) -> Option<usize> {
+/// one left open ends with its line, or with the code when triple-quoted, and
+/// leaves `open` set for the lines after it.
+fn string_end(code: &str, at: usize, open: &mut Open) -> Option<usize> {
     let bytes = code.as_bytes();
-    let mut open = at;
-    while open < bytes.len() && open - at < 2 && b"rRbBfFuU".contains(&bytes[open]) {
-        open += 1;
+    let mut start = at;
+    while start < bytes.len() && start - at < 2 && b"rRbBfFuU".contains(&bytes[start]) {
+        start += 1;
     }
-    let quote = *bytes.get(open)?;
+    let quote = *bytes.get(start)?;
     if quote != b'"' && quote != b'\'' {
         return None;
     }
-    if bytes.get(open + 1) == Some(&quote) && bytes.get(open + 2) == Some(&quote) {
-        let body = open + 3;
-        let close = [quote; 3];
-        let end = bytes[body..].windows(3).position(|window| window == close);
-        return Some(end.map_or(bytes.len(), |end| body + end + 3));
+    if bytes.get(start + 1) == Some(&quote) && bytes.get(start + 2) == Some(&quote) {
+        if let Some(end) = triple(code, start + 3, quote) {
+            return Some(end);
+        }
+        open.0 = Some(quote);
+        return Some(bytes.len());
     }
-    let mut end = open + 1;
+    let mut end = start + 1;
     while end < bytes.len() {
         match bytes[end] {
             b'\\' => end += 2,
@@ -85,6 +102,22 @@ fn string_end(code: &str, at: usize) -> Option<usize> {
 /// comments faint. Their `src` counts from `src`.
 #[must_use]
 pub(crate) fn python(code: &str, src: u32) -> Vec<Glyph> {
+    let mut open = Open::default();
+    let mut out = Vec::with_capacity(code.len());
+    let mut at = 0;
+    for line in code.split_inclusive('\n') {
+        let offset = src.saturating_add(u32::try_from(at).unwrap_or(u32::MAX));
+        out.extend(python_line(line, offset, &mut open));
+        at += line.len();
+    }
+    out
+}
+
+/// One line of a Python block, coloured as [`python`] colours the block: a
+/// string the line before left open is taken up where it left it. Its `src`
+/// counts from `src`, the line's first byte in the block.
+#[must_use]
+pub(crate) fn python_line(code: &str, src: u32, open: &mut Open) -> Vec<Glyph> {
     let keyword = Ink::of(ACCENT, 0.9);
     let string = Ink::of(INK, 0.6);
     let comment = Ink::faint().italic();
@@ -98,11 +131,23 @@ pub(crate) fn python(code: &str, src: u32) -> Vec<Glyph> {
     };
     let mut plain = 0;
     let mut at = 0;
+    // The line begins inside the string the line before opened.
+    if let Some(quote) = open.0 {
+        let Some(end) = triple(code, 0, quote) else {
+            // It closes on no line: the whole of this one is the string's.
+            emit(0, bytes.len(), string);
+            return out;
+        };
+        emit(0, end, string);
+        open.0 = None;
+        plain = end;
+        at = end;
+    }
     while at < bytes.len() {
         let (end, ink) = if bytes[at] == b'#' {
             let end = bytes[at..].iter().position(|&byte| byte == b'\n');
             (end.map_or(bytes.len(), |end| at + end), comment)
-        } else if let Some(end) = string_end(code, at) {
+        } else if let Some(end) = string_end(code, at, open) {
             (end, string)
         } else if is_word(bytes[at]) {
             let mut end = at;
@@ -139,6 +184,7 @@ pub(crate) struct Summary {
 #[must_use]
 pub(crate) fn summary(code: &str) -> Summary {
     let bytes = code.as_bytes();
+    let mut open = Open::default();
     let mut at = 0;
     while at < bytes.len() {
         // A comment runs to its line's end; a literal is not code that runs.
@@ -148,7 +194,7 @@ pub(crate) fn summary(code: &str) -> Summary {
                 .map_or(bytes.len(), |end| at + end);
             continue;
         }
-        if let Some(end) = string_end(code, at) {
+        if let Some(end) = string_end(code, at, &mut open) {
             at = end;
             continue;
         }
@@ -157,7 +203,7 @@ pub(crate) fn summary(code: &str) -> Summary {
         {
             let from = at + 5;
             let start = from + code[from..].len() - code[from..].trim_start().len();
-            if let Some(end) = string_end(code, start) {
+            if let Some(end) = string_end(code, start, &mut open) {
                 let literal =
                     code[start..end].trim_start_matches(|ch: char| "rRbBfFuU".contains(ch));
                 let quote = if literal.starts_with('"') { '"' } else { '\'' };
