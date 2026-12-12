@@ -110,7 +110,7 @@ fn with_image_route_catalog<R>(
     }
 
     // Stale or missing: build OUTSIDE the lock (it reads auth and models).
-    let built = std::sync::Arc::new(build_image_route_catalog(agent_dir));
+    let built = std::sync::Arc::new(build_image_route_catalog(agent_dir, key.1.clone()));
 
     // Publish-if-still-stale, then use whichever catalog won. The guard is
     // dropped at the end of this block, before `f`.
@@ -130,10 +130,19 @@ fn with_image_route_catalog<R>(
 /// The full catalog resolution over `agent_dir` (the memo's slow path): the
 /// available models, the (provider, id) pairs whose request auth resolves,
 /// and each pair's resolved request auth.
-fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
+/// Build the catalog and tag it with `stamp` — the stat identity observed
+/// BEFORE the build. A credential write landing during the resolution
+/// therefore leaves the memo looking stale, and the next call rebuilds over
+/// the refreshed file. Tagging it with the post-build stamp instead (the
+/// earlier shape) made such a catalog look fresh forever while its auth maps
+/// predated the write, so a model added mid-run never resolved.
+fn build_image_route_catalog(
+    agent_dir: &std::path::Path,
+    stamp: (AuthFileStamp, AuthFileStamp),
+) -> ImageRouteCatalog {
     let models_toml = agent_dir.join("models.toml");
     let auth = uh_core::auth::AuthStorage::create(agent_dir);
-    let mut registry = uh_core::models::ModelRegistry::create(auth, models_toml.clone());
+    let mut registry = uh_core::models::ModelRegistry::create(auth, models_toml);
     let available: Vec<uh_types::ai::Model> =
         registry.get_available().into_iter().cloned().collect();
     let mut resolved_auth: std::collections::HashMap<
@@ -155,16 +164,9 @@ fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
             .or_default()
             .insert(model.id.clone(), resolved);
     }
-    // A credential write during resolution can rewrite auth.json: re-stat and
-    // cache against the post-resolution identity so the next batch hits the
-    // memo instead of rebuilding over the just-refreshed file.
-    let post_stamp = (
-        auth_file_stamp(&agent_dir.join("auth.json")),
-        auth_file_stamp(&models_toml),
-    );
     ImageRouteCatalog {
         agent_dir: agent_dir.to_path_buf(),
-        stamp: post_stamp,
+        stamp,
         available,
         resolvable_auth,
         resolved_auth,
