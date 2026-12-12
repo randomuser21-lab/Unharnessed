@@ -48,6 +48,8 @@ mod settings;
 mod skills;
 mod state;
 mod steer;
+#[cfg(test)]
+mod test_bed;
 mod transport;
 mod types;
 mod usage;

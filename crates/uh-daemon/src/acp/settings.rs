@@ -4,6 +4,13 @@
 //! global settings file (`<agent dir>/settings.json`) only, so the durable
 //! split between the two files is unchanged.
 //!
+//! The view and the write are deliberately asymmetric: `values` is MERGED,
+//! `set` writes the whole value it is given into the global file. A client
+//! must never echo `values` back for a map-valued key, and `mcpServers` is
+//! the sharpest case (a whole-map replace would copy project entries into
+//! global): manage those servers with the CLI (`mcp add` / `mcp remove`) or
+//! by editing `settings.json` directly.
+//!
 //! - `_unharnessed/settings/get` answers `{ values, defaults, restart,
 //!   errors }`: each key's effective value (`null` when unset or unusable),
 //!   the value the agent uses when it is unset (`null`: nothing), the keys
@@ -11,9 +18,11 @@
 //!   load errors (a corrupt file must not look like a fresh install). The
 //!   other keys are read again each time they are used.
 //! - `_unharnessed/settings/set` `{ key, value }` writes one key into the
-//!   global file, or removes it with `null` (its default applies again),
-//!   and answers like `get`. An unknown key or a value of the wrong kind is
-//!   refused with `-32602` and `data.details`; nothing is written then.
+//!   global file (never the project file; a map key like `mcpServers`
+//!   replaces the global map as a whole), or removes it with `null` (its
+//!   default applies again), and answers like `get`. An unknown key or a
+//!   value of the wrong kind is refused with `-32602` and `data.details`;
+//!   nothing is written then.
 //!
 //! Keys are the file's dotted paths (`compaction.enabled`).
 
@@ -261,7 +270,7 @@ fn parse_set(params: &Value) -> Result<(&'static str, Option<Value>), String> {
             Some(model) if !model.is_empty() => json!(model),
             _ => return Err(format!("{name} takes a provider/model reference")),
         },
-        Kind::McpServers => check_mcp_servers(value)?,
+        Kind::McpServers => normalize_mcp_servers(check_mcp_servers(value)?)?,
         Kind::ModelInstructions => check_model_instructions(value)?,
         Kind::Choice { values } => match value.as_str() {
             Some(choice) if values.contains(&choice) => json!(choice),
@@ -298,10 +307,33 @@ fn check_mcp_servers(value: &Value) -> Result<Value, String> {
     Ok(value.clone())
 }
 
+/// Store each HTTP server's URL in the WHATWG form the CLI and ACP admission
+/// write (`url::Url::to_string`): lowercase scheme/host, no default port,
+/// resolved dot segments. The kernel opens the stored text, so one canonical
+/// spelling keeps the settings file, the CLI and the session admission
+/// comparing the same string.
+fn normalize_mcp_servers(value: Value) -> Result<Value, String> {
+    let Value::Object(mut servers) = value else {
+        return Err("mcpServers takes an object of servers".to_string());
+    };
+    for (name, config) in &mut servers {
+        let Ok(uh_core::mcp::McpServerConfig::Http { url, .. }) =
+            serde_json::from_value::<uh_core::mcp::McpServerConfig>(config.clone())
+        else {
+            continue;
+        };
+        let parsed =
+            url::Url::parse(&url).map_err(|_| format!("MCP server {name}: the URL is invalid"))?;
+        config["url"] = json!(parsed.to_string());
+    }
+    Ok(Value::Object(servers))
+}
+
 /// The URL must be one the kernel's MCP transport will actually open:
 /// https, or plain http only to a loopback/private host. The kernel
 /// lowercases the scheme and host before it applies that rule (`_require_secure_url`
-/// in `mcp_base.py`), so classify the same way; the URL itself is stored as given.
+/// in `mcp_base.py`), so classify the same way; the write path then stores the
+/// parsed URL's WHATWG serialization.
 fn check_mcp_url(name: &str, url: &str) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err(format!("MCP server {name}: the URL is empty"));
@@ -369,8 +401,9 @@ fn url_host(rest: &str) -> Option<&str> {
 /// Whether a bearer may travel in cleartext to `host`, mirroring the
 /// kernel's `_allows_plaintext_http`: loopback names and literal
 /// loopback/private/link-local/unspecified addresses. Hostnames that are not
-/// literal addresses stay https-only, as does anything global.
-fn allows_plaintext_http(host: &str) -> bool {
+/// literal addresses stay https-only, as does anything global. Shared with
+/// the ACP session admission, which applies the same transport policy.
+pub(super) fn allows_plaintext_http(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     // The kernel checks the loopback NAMES exactly, not a suffix: accepting
     // `foo.localhost` here would store a URL the kernel refuses to open.
@@ -408,7 +441,9 @@ fn python_private_v4(v4: std::net::Ipv4Addr) -> bool {
         || prefix(&[203, 0, 113])
         || a >= 240
         || (a == 169 && b == 254)
-        || (a == 127 && b == 0 && c == 0 && d == 1)
+        // The whole 127/8 is loopback (and private to `ipaddress`), not just
+        // 127.0.0.1: the kernel's `is_loopback` accepts every address there.
+        || a == 127
 }
 
 /// Python 3.11's IPv6 `is_private`: loopback, ULA `fc00::/7`, link-local
@@ -660,5 +695,38 @@ mod tests {
             }),
             "{answer}"
         );
+    }
+
+    /// The write path stores an HTTP URL the way the CLI and the ACP
+    /// admission do (`new URL(url).toString()`), not as the client spelled
+    /// it: the kernel opens the stored text and admission compares it.
+    #[test]
+    fn a_set_mcp_server_url_is_stored_in_whatwg_form() {
+        let (key, value) = parse_set(&json!({
+            "key": "mcpServers",
+            "value": {
+                "remote": { "type": "http", "url": "HTTPS://Example.COM:443/a/../MCP" },
+                "local": { "type": "stdio", "command": "cat" },
+            },
+        }))
+        .unwrap();
+        assert_eq!(key, "mcpServers");
+        let value = value.unwrap();
+        assert_eq!(value["remote"]["url"], json!("https://example.com/MCP"));
+        // Non-HTTP entries are written as given.
+        assert_eq!(value["local"]["command"], json!("cat"));
+    }
+
+    /// A URL the settings validator can classify but the WHATWG parser
+    /// refuses is refused at the write, not stored in a form no reader
+    /// accepts.
+    #[test]
+    fn a_set_url_the_whatwg_parser_refuses_is_refused() {
+        let error = parse_set(&json!({
+            "key": "mcpServers",
+            "value": { "x": { "type": "http", "url": "https://exa mple/x" } },
+        }))
+        .unwrap_err();
+        assert_eq!(error, "MCP server x: the URL is invalid");
     }
 }

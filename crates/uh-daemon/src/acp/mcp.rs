@@ -187,6 +187,29 @@ fn validate_http_url(server: &str, raw: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
+/// The kernel's transport rule (`_require_secure_url` in `mcp_base.py`):
+/// https anywhere, plain http only to a loopback/private host, so a bearer
+/// never travels in cleartext to the public internet.
+fn require_secure_url(server: &str, url: &str) -> Result<(), String> {
+    let parsed =
+        url::Url::parse(url).map_err(|_| format!("MCP server {server} has an invalid HTTP URL"))?;
+    // `host_str` keeps the brackets of an IPv6 literal; the kernel's
+    // `urlsplit().hostname` does not.
+    let host = parsed.host_str().unwrap_or_default();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && super::settings::allows_plaintext_http(host))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "MCP server {server} must use an HTTPS URL (plain http is only allowed for loopback or private hosts)"
+    ))
+}
+
 /// The pieces of a URL the admission checks need, as the settings-file
 /// validator classifies them: the lowercased scheme and the raw text that
 /// followed `scheme:` (its own host rules keep seeing the bytes the user
@@ -315,22 +338,31 @@ pub fn acp_mcp_tool_names(servers: &[AcpMcpServerConfig]) -> Result<Vec<String>,
 /// zod entry dropping, `resolveAcpMcpServers` validation, tool-name
 /// derivation, owner-scoped replace with cleanup on failure. Returns the
 /// queued JSON-RPC error response on rejection.
-pub async fn admit_session_servers(
+pub fn admit_session_servers(
     servers: &[Value],
     mode: &super::AcpModeState,
 ) -> std::result::Result<(), Value> {
     let resolved = match resolve_acp_mcp_servers(servers, &mode.actual_cwd) {
         Ok(resolved) => resolved,
         Err(reason) => {
-            return Err(jsonrpc_invalid_params(&reason));
+            return Err(invalid_params_reason(&Value::Null, &reason));
         }
     };
+    // The kernel's transport policy on top of the wire shape: a server it
+    // would refuse to open is refused here, not at connect time.
+    for server in &resolved {
+        if let AcpMcpServerConfig::Http { name, url, .. } = server {
+            if let Err(reason) = require_secure_url(name, url) {
+                return Err(invalid_params_reason(&Value::Null, &reason));
+            }
+        }
+    }
     if let Err(details) = acp_mcp_tool_names(&resolved) {
         return Err(super::internal_error(&serde_json::Value::Null, &details));
     }
     // A second admission first clears the previous session's servers, even
     // when the new list is empty.
-    let previous_names = std::mem::take(&mut *mode.mcp_server_names.lock().await);
+    let previous_names = std::mem::take(&mut *mode.mcp_server_names.lock().unwrap());
     if previous_names.is_empty() && resolved.is_empty() {
         return Ok(());
     }
@@ -354,7 +386,7 @@ pub async fn admit_session_servers(
         return Err(super::internal_error(&serde_json::Value::Null, &failure));
     }
     if !resolved.is_empty() {
-        *mode.mcp_server_names.lock().await = resolved
+        *mode.mcp_server_names.lock().unwrap() = resolved
             .iter()
             .map(AcpMcpServerConfig::name)
             .map(str::to_string)
@@ -364,9 +396,10 @@ pub async fn admit_session_servers(
 }
 
 /// Release the admitted servers on `session/close` or a failed admission
-/// tail (TS `clearAcpMcpServers`): owner-fenced replace-with-empty.
-pub async fn release_session_servers(mode: &super::AcpModeState) {
-    let names = std::mem::take(&mut *mode.mcp_server_names.lock().await);
+/// tail (TS `clearAcpMcpServers`): owner-fenced replace-with-empty. Sync so
+/// the drop guard below can run it.
+pub fn release_session_servers(mode: &super::AcpModeState) {
+    let names = std::mem::take(&mut *mode.mcp_server_names.lock().unwrap());
     if names.is_empty() {
         return;
     }
@@ -376,8 +409,35 @@ pub async fn release_session_servers(mode: &super::AcpModeState) {
     }
 }
 
-/// The JSON-RPC `-32602` reply the `_unharnessed/*` handlers share: the
-/// offending `params` detail under `data.details`.
+/// Releases the session's admitted servers when it drops, unless the session
+/// was admitted ([`Self::disarm`]): every failing or cancelled exit past
+/// admission releases them, not just the ones an explicit call covers.
+pub struct SessionServersGuard<'a> {
+    mode: &'a super::AcpModeState,
+    armed: bool,
+}
+
+impl<'a> SessionServersGuard<'a> {
+    pub fn new(mode: &'a super::AcpModeState) -> Self {
+        Self { mode, armed: true }
+    }
+
+    /// The session owns the servers now: keep them past this guard.
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionServersGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            release_session_servers(self.mode);
+        }
+    }
+}
+
+/// The JSON-RPC `-32602` reply the ACP handlers share for a params detail:
+/// the detail rides under `data.details`.
 pub(super) fn invalid_params(id: &Value, details: &str) -> Value {
     super::jsonrpc::error_response(
         id,
@@ -397,9 +457,9 @@ pub(super) fn string_param(params: &Value, name: &str) -> Result<String, String>
         .ok_or_else(|| format!("{name} must be a non-empty string"))
 }
 
-fn jsonrpc_invalid_params(reason: &str) -> Value {
+pub(super) fn invalid_params_reason(id: &Value, reason: &str) -> Value {
     super::jsonrpc::error_response(
-        &Value::Null,
+        id,
         super::jsonrpc::INVALID_PARAMS,
         "Invalid params",
         Some(&serde_json::json!({ "reason": reason })),
@@ -407,6 +467,7 @@ fn jsonrpc_invalid_params(reason: &str) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)] // the faux-provider lock serializes whole async tests
 mod tests {
     use super::*;
     use serde_json::json;
@@ -608,5 +669,61 @@ mod tests {
                 "mcp_call_demo".to_string()
             ]
         );
+    }
+
+    /// The kernel puts a bearer on the wire only over https, or over plain
+    /// http to a loopback/private host; admission applies the same rule.
+    #[test]
+    fn http_is_admitted_only_to_local_networks() {
+        for url in [
+            "https://mcp.example/x",
+            "http://localhost:8080/mcp",
+            "http://127.0.0.1/x",
+            "http://127.0.0.2/x",
+            "http://10.0.0.5/x",
+            "http://192.168.1.2/x",
+            "http://[::1]:9/x",
+        ] {
+            require_secure_url("s", url).unwrap_or_else(|err| panic!("{url}: {err}"));
+        }
+        for url in [
+            "http://mcp.example/x",
+            "http://8.8.8.8/x",
+            "http://localhost.example.com/x",
+        ] {
+            let err = require_secure_url("s", url).unwrap_err();
+            assert!(err.contains("must use an HTTPS URL"), "{url}: {err}");
+        }
+    }
+
+    /// Admission registers the servers on the connection's manager and a
+    /// release clears them: the property the E2E close test only assumed.
+    #[tokio::test]
+    async fn admission_registers_servers_and_release_clears_them() {
+        let _faux = crate::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bed = super::super::test_bed::AcpBed::new(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            super::super::test_bed::BedPersistence::None,
+        )
+        .await;
+        let mode = bed.mode();
+        let server =
+            json!({ "name": "capture", "type": "stdio", "command": "cat", "args": [], "env": [] });
+        admit_session_servers(&[server], mode).unwrap();
+        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
+        assert_eq!(
+            mode.mcp_server_names.lock().unwrap().as_slice(),
+            ["capture".to_string()]
+        );
+        release_session_servers(mode);
+        assert_eq!(
+            mode.mcp.lock().unwrap().get_acp_servers(),
+            Vec::<AcpMcpServerConfig>::new()
+        );
+        assert_eq!(*mode.mcp_server_names.lock().unwrap(), Vec::<String>::new());
     }
 }

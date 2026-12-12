@@ -169,3 +169,31 @@ fn acp_mcp_long_names_fail_at_tool_derivation_with_internal_error() {
         format!("Invalid ACP MCP server name: {long}")
     );
 }
+
+/// A present-but-wrong-kind `mcpServers`/`cwd` is refused as invalid
+/// params, and the refused admission does not keep the single-session slot.
+#[test]
+fn acp_mcp_non_array_servers_are_invalid_params_and_free_the_slot() {
+    let script = json!({ "responses": ["unused"] });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let new = client.request("session/new", &json!({ "mcpServers": {} }));
+    let (response, _) = client.wait_response(new, TIMEOUT);
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["message"], "Invalid params");
+    assert_eq!(
+        response["error"]["data"]["reason"],
+        "mcpServers must be an array"
+    );
+    let bad_cwd = client.request("session/new", &json!({ "cwd": 1 }));
+    let (response, _) = client.wait_response(bad_cwd, TIMEOUT);
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["data"]["reason"], "cwd must be a string");
+    let retry = client.request("session/new", &json!({ "mcpServers": [] }));
+    let (retry_response, _) = client.wait_response(retry, TIMEOUT);
+    assert!(
+        retry_response["result"]["sessionId"].is_string(),
+        "the refused admissions freed the slot: {retry_response}"
+    );
+}
