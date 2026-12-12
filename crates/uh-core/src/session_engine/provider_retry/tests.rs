@@ -284,6 +284,25 @@ fn emitted_output_is_detected_from_content_blocks() {
     assert!(has_emitted_model_output(&tool));
 }
 
+/// The overflow classifier reads the loop's own failure message, including
+/// the diagnostics the wire cannot carry: a diagnostic `error` is an
+/// arbitrary JSON value here and a typed object on the wire, so the old
+/// serde round-trip failed on exactly the failure messages that matter and
+/// answered "not an overflow", which disabled compact-and-retry.
+#[test]
+fn overflow_is_classified_on_a_message_the_wire_cannot_carry() {
+    let mut overflow = error_message(Some("invalid_request"), Some(400), None);
+    overflow.diagnostics.as_mut().expect("diagnostics")[0].error =
+        Some(serde_json::Value::String("prompt is too long".to_string()));
+    overflow.error_message = Some("prompt is too long: 210000 tokens".to_string());
+    assert!(is_context_overflow_failure(&overflow, 200_000));
+
+    // Same un-carryable diagnostic, non-overflow text: still not an overflow.
+    let mut rate_limited = overflow;
+    rate_limited.error_message = Some("rate limit reached for requests".to_string());
+    assert!(!is_context_overflow_failure(&rate_limited, 200_000));
+}
+
 /// The router's tool-use rejection (the dogfood incident text) is
 /// permanent, matched case-insensitively — but only together with
 /// the classified 404 status: provider-controllable text alone
