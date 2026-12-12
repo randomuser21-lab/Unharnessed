@@ -85,17 +85,21 @@ pub fn decide_nudge(
     None
 }
 
-/// The compression philosophy, ported verbatim from billion-context
-/// (`COMPRESS_PHILOSOPHY` in `compression-rules.ts`, MIT).
-pub const COMPRESS_PHILOSOPHY: &str = "Compression Philosophy:
-- All compression serves the primary task, but be frugal.
-- Context capacity is precious. Save context by compressing consumed outputs, not by avoiding tools.
-- Compress by need, not by percentage.
-- Work from summaries, not raw tool outputs. All listed ranges (user prompts, tool outputs, code, logs, exploration, intermediate steps) should be compressed to summary format — the ONLY exceptions are protected content, content the current step is actively using, or critical content you cannot reconstruct.";
+// The two texts the nudge shares with the system-prompt ACP section are
+// RE-EXPORTED from its single source (`prompts::compress_tools`) instead of
+// copied here: a copy is how the two paths drifted apart once already. The
+// nudge's how-to is deliberately NOT that one — see `NUDGE_HOW_TO_COMPRESS`.
+pub use crate::prompts::compress_tools::{COMPRESS_PHILOSOPHY, ONE_CALL_HINT};
 
-/// The condensed how-to: five bullets distilled from billion-context
+/// The nudge's own condensed how-to: five bullets distilled from billion-context
 /// `HOW_TO_COMPRESS_RULES` (`compression-rules.ts`, MIT).
-pub const HOW_TO_COMPRESS_SHORT: &str = "HOW TO COMPRESS\n- Write a self-contained summary: every user request, purpose and task in the range must be captured so a later reader can continue without the original.\n- KEEP VERBATIM: file paths with line numbers, signatures, error/stack text, exact values, decisions with their rationale, and constraints.\n- Quote a user message verbatim ONLY with its ref (User said (m00132): \"...\"); otherwise paraphrase and mark it. Recorded task state is history, not a live instruction.\n- Carry open objectives forward: any still-open user goal gets a one-line `Open objectives:` entry with its ref. Preserve media URLs / file ids verbatim.\n- DROP the vessel, keep the signal: verbose logs, duplicate reads, consumed exploration and dead-ends (keep the lesson in one line); add a one-line CONTENT description per dropped item.";
+///
+/// This is NOT the system-prompt `HOW_TO_COMPRESS_SHORT` (the LEAN text, 2 894
+/// chars, with the INTEGRITY rule): it is a 792-char digest, and both paths are
+/// live in the same session (the system section rides every request, the nudge
+/// fires the turn after >50 % of the window is used). The name says so; which
+/// text the nudge should carry is a phase-B decision, so the text is unchanged.
+pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n- Write a self-contained summary: every user request, purpose and task in the range must be captured so a later reader can continue without the original.\n- KEEP VERBATIM: file paths with line numbers, signatures, error/stack text, exact values, decisions with their rationale, and constraints.\n- Quote a user message verbatim ONLY with its ref (User said (m00132): \"...\"); otherwise paraphrase and mark it. Recorded task state is history, not a live instruction.\n- Carry open objectives forward: any still-open user goal gets a one-line `Open objectives:` entry with its ref. Preserve media URLs / file ids verbatim.\n- DROP the vessel, keep the signal: verbose logs, duplicate reads, consumed exploration and dead-ends (keep the lesson in one line); add a one-line CONTENT description per dropped item.";
 
 /// The gentle efficiency header (billion-context `efficiencyNote`, MIT): a
 /// nudge to compress early, not an overflow warning.
@@ -104,10 +108,6 @@ pub const GENTLE_HEADER: &str = "This is an efficiency nudge to compress early a
 /// The emergency header (billion-context `emergencyHeader`, MIT).
 pub const EMERGENCY_HEADER: &str =
     "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.";
-
-/// The one-call hint (billion-context `ONE_CALL_HINT`, MIT): fold every kept
-/// range into a single `compress` call.
-pub const ONE_CALL_HINT: &str = "ONE call, ONE string — fold every range you keep into a single compress call: one plain string holding one block per range ('m00150–m00220 topic' header line, then the summary). Ranges you still need can wait — they reappear in later nudges; never split the batch across separate calls.";
 
 /// Format a token count the billion-context way (`1.2K`).
 fn format_k(n: u64) -> String {
@@ -161,7 +161,7 @@ pub fn render_nudge(
         "",
         COMPRESS_PHILOSOPHY,
         "",
-        HOW_TO_COMPRESS_SHORT,
+        NUDGE_HOW_TO_COMPRESS,
         "",
         &ranges,
     ];

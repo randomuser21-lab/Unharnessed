@@ -1,6 +1,11 @@
 //! The crash-repair + load concern (moved with its concern): the
 //! serialized-entry wire, the bounded damage scan, the torn-tail
 //! repair, and the header-validating load.
+//!
+//! The persisted-ref rule this load enforces (every entry carries its `seq`; a
+//! session that predates it is refused instead of migrated) follows the design
+//! of billion-context (MIT, github.com/ranxianglei/billion-context @935d3ae);
+//! no code is ported.
 
 use super::{
     atomic_write_durable, parse_session_entries, validate_entry_refs, FileEntry, Path,
