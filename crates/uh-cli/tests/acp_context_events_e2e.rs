@@ -115,6 +115,18 @@ fn metas(updates: &[Value], key: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Every `promptTurnId` a turn's updates carry, in order (the producer stamps
+/// one on every frame of the turn; the set is what a mis-stamped event shows
+/// up in).
+fn prompt_turn_ids(updates: &[Value]) -> Vec<u64> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            update["params"]["update"]["_meta"]["unharnessed"]["promptTurnId"].as_u64()
+        })
+        .collect()
+}
+
 /// The `_meta.unharnessed.context` payload of the assistant message that
 /// carried this turn's tool call: the LAST context meta published before the
 /// tool's own result, which is the context the tool reads. (Every assistant
@@ -425,6 +437,136 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
         metas(&updates, "context_fold").is_empty(),
         "a refusal is not a fold event: {updates:?}"
     );
+}
+
+/// errors C2: a fold journaled in a turn the user CANCELLED has an event in
+/// that turn, never in the next one.
+///
+/// Failure list (before the code, each one a way this can go wrong):
+///  1. the fold is journaled and the cancel lands before the settled seam, so
+///     no seam drains the queue in the owning turn — today the event is
+///     published in the NEXT turn's pre-admission drain, stamped with that
+///     turn's `promptTurnId`;
+///  2. the same, but the session closes instead: the event is never published
+///     while `_meta.unharnessed.context` already announced the block;
+///  3. the exit drain runs twice and the turn publishes its fold twice (a
+///     queue that is not a take);
+///  4. a settled turn publishes its fold twice;
+///  5. the cancel beats the tool call, so the fixture proves nothing — the
+///     block row on disk is asserted first, and its absence fails this test
+///     loudly instead of passing it vacuously.
+#[test]
+fn a_fold_journaled_in_a_cancelled_turn_never_reaches_the_next_one() {
+    // The same pressure fixture as the fold test below (window 42 000, the
+    // eager band crossed on the third turn), plus a PACED stream after the
+    // fold: the cancel has seconds of room to land inside the turn that
+    // journaled the block, which is the window this constat is about.
+    let window = 42_000;
+    let summary = "## Summary\nThe opening: the user asked for the first two tasks and the \
+                   assistant acknowledged both. Nothing else matters here.";
+    let task_one = blob("FIRST TASK", "task-row-1", 40_000);
+    let task_two = blob("SECOND TASK", "task-row-2", 40_000);
+    let task_three = blob("THIRD TASK", "task-row-3", 8_000);
+    let mut responses = vec![
+        json!({ "text": blob("ANSWER ONE", "answer-row-1", 8_000) }),
+        json!({ "text": blob("ANSWER TWO", "answer-row-2", 8_000) }),
+        json!({ "text": blob("ANSWER THREE", "answer-row-3", 8_000) }),
+        call("acp_status", &json!({})),
+        json!({ "text": "checked the context" }),
+        call(
+            "compress",
+            &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary}") }),
+        ),
+        // 40 000 characters at 2 000 tokens/s: ~5 s of stream after the fold.
+        json!({ "text": blob("AFTER THE FOLD", "paced-row", 40_000) }),
+    ];
+    // Padding for the turns after the cancel: it carries no tool call, so it
+    // cannot satisfy an assertion above.
+    responses.extend((0..4).map(|index| json!({ "text": format!("pad-{index}") })));
+    let script = json!({
+        "contextWindow": window,
+        "maxTokens": 512,
+        "tokensPerSecond": 2_000,
+        "responses": responses,
+    });
+    let mut client = spawn(&script, 3_000);
+    let session_id = open_session(&mut client);
+    // Turns one to three arm the nudge that opens the fold window.
+    let mut nudges: Vec<Value> = Vec::new();
+    for task in [&task_one, &task_two, &task_three] {
+        let updates = prompt(&mut client, &session_id, task);
+        nudges.extend(metas(&updates, "context_nudge"));
+    }
+    assert_eq!(nudges.len(), 1, "one crossing, one nudge: {nudges:?}");
+    // The window the nudge opened: this turn only reads it out, as the fold
+    // test above does.
+    prompt(&mut client, &session_id, "how is the context?");
+
+    // The folding turn, cancelled while its stream is still running.
+    let id = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "fold the opening now" }] }),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let (response, cancelled) = client.wait_response(id, TIMEOUT);
+    assert!(
+        response.get("error").is_none(),
+        "the cancelled prompt still answers: {response}"
+    );
+    assert_eq!(
+        response["result"]["stopReason"], "cancelled",
+        "the turn was cancelled: {response}"
+    );
+
+    // 5: the cancel landed after the tool call, so the block the event must
+    // describe exists on disk. Without this the test could pass vacuously.
+    let file = session_file(client.home().path());
+    let blocks = custom_rows(&file, "compression_block");
+    assert_eq!(blocks.len(), 1, "the fold landed before the cancel: {blocks:?}");
+    let block_id = blocks[0]["data"]["blockId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a block id: {}", blocks[0]))
+        .to_string();
+
+    // 1, 2 and 3: the event is in THIS turn, exactly once, stamped with this
+    // turn's `promptTurnId` — not the next turn's, and not dropped.
+    let folds = metas(&cancelled, "context_fold");
+    assert_eq!(folds.len(), 1, "one block, one event: {cancelled:?}");
+    assert_eq!(folds[0]["blockId"], block_id.as_str(), "{}", folds[0]);
+    // `0` is the connection-scoped frames (the usage reporter is not a turn's):
+    // everything else the cancelled turn published is the cancelled turn's.
+    let turns = prompt_turn_ids(&cancelled);
+    let owning = turns
+        .iter()
+        .copied()
+        .find(|turn| *turn != 0)
+        .unwrap_or_else(|| panic!("a promptTurnId on the cancelled turn: {cancelled:?}"));
+    assert_eq!(
+        turns
+            .iter()
+            .filter(|turn| **turn != 0 && **turn != owning)
+            .count(),
+        0,
+        "no frame of the cancelled turn is stamped with another turn: {turns:?}"
+    );
+
+    // The next turn never re-publishes it (the bug): the queue did not survive
+    // the turn that produced it.
+    let next = prompt(&mut client, &session_id, "what was folded?");
+    assert!(
+        metas(&next, "context_fold").is_empty(),
+        "a later turn re-announces the fold: {next:?}"
+    );
+    assert!(
+        prompt_turn_ids(&next).iter().all(|turn| *turn != owning),
+        "the next turn reuses the cancelled turn's id"
+    );
+    // The block row is still the only one the journal holds: the event the
+    // cancelled turn published describes real, durable state (a cancel never
+    // un-journals a fold).
+    let blocks = custom_rows(&file, "compression_block");
+    assert_eq!(blocks.len(), 1, "one block, no replays: {blocks:?}");
 }
 
 #[test]
