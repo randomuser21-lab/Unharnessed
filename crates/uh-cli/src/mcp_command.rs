@@ -67,20 +67,35 @@ pub struct EnvRef {
     pub env: String,
 }
 
+/// The refusal every path gives a document whose root is not an object.
+const SETTINGS_MUST_BE_OBJECT: &str = "settings.json must contain a JSON object";
+/// The refusal every path gives a `mcpServers` member that is not an object.
+const SERVERS_MUST_BE_OBJECT: &str = "the mcpServers setting must be a JSON object";
+
 fn settings_path() -> PathBuf {
     get_agent_dir().join("settings.json")
 }
 
-/// The global settings document for the read paths (list/get): an absent
-/// (or empty) file is an empty document, but a present file that fails to
-/// parse is an error naming the path — never a silent `{}` that a later
-/// write could persist over the user's real settings.
+/// Decode a settings document: absent (or empty) is an empty document, but a
+/// document that fails to parse is an error naming the path — never a silent
+/// `{}` that a later write could persist over the user's real settings. Both
+/// the read paths and the locked transaction decode through here.
+fn decode_settings(content: Option<&str>) -> Result<serde_json::Value> {
+    let Some(content) = content else {
+        return Ok(serde_json::json!({}));
+    };
+    if content.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(content)
+        .map_err(|error| anyhow!("parsing {}: {error}", settings_path().display()))
+}
+
+/// The global settings document for the read paths (list/get).
 fn read_settings() -> Result<serde_json::Value> {
     let path = settings_path();
     match std::fs::read_to_string(&path) {
-        Ok(content) if content.trim().is_empty() => Ok(serde_json::json!({})),
-        Ok(content) => serde_json::from_str(&content)
-            .map_err(|error| anyhow!("parsing {}: {error}", path.display())),
+        Ok(content) => decode_settings(Some(&content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
         Err(error) => Err(anyhow!("reading {}: {error}", path.display())),
     }
@@ -108,18 +123,14 @@ fn mutate_global_settings<T>(
     let mut outcome: Option<T> = None;
     storage
         .with_lock(uh_core::settings::SettingsScope::Global, &mut |current| {
-            // Absent/empty is an empty document; present-but-unparseable
-            // fails the transaction (no write-back derived from it).
-            let mut settings = match &current {
-                None => serde_json::json!({}),
-                Some(content) if content.trim().is_empty() => serde_json::json!({}),
-                Some(content) => match serde_json::from_str::<serde_json::Value>(content) {
-                    Ok(settings) => settings,
-                    Err(error) => {
-                        failure = Some(anyhow!("parsing {}: {error}", settings_path().display()));
-                        return None;
-                    }
-                },
+            // A document that does not parse fails the transaction: no
+            // write-back may be derived from it.
+            let mut settings = match decode_settings(current.as_deref()) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    failure = Some(error);
+                    return None;
+                }
             };
             match mutate(&mut settings) {
                 Ok((changed, value)) => {
@@ -173,13 +184,13 @@ fn parse_global_mcp_servers(
     settings: &serde_json::Value,
 ) -> Result<BTreeMap<String, McpServerConfig>> {
     if !settings.is_object() {
-        bail!("settings.json must contain a JSON object");
+        bail!(SETTINGS_MUST_BE_OBJECT);
     }
     let Some(value) = settings.get("mcpServers") else {
         return Ok(BTreeMap::new());
     };
     if !value.is_object() {
-        bail!("the mcpServers setting must be a JSON object");
+        bail!(SERVERS_MUST_BE_OBJECT);
     }
     Ok(serde_json::from_value(value.clone()).unwrap_or_default())
 }
@@ -212,11 +223,11 @@ fn apply_set(
 ) -> Result<SetOutcome> {
     let servers = settings
         .as_object_mut()
-        .ok_or_else(|| anyhow!("settings.json must contain a JSON object"))?
+        .ok_or_else(|| anyhow!(SETTINGS_MUST_BE_OBJECT))?
         .entry("mcpServers".to_string())
         .or_insert_with(|| serde_json::json!({}));
     let Some(map) = servers.as_object_mut() else {
-        bail!("the mcpServers setting must be a JSON object");
+        bail!(SERVERS_MUST_BE_OBJECT);
     };
     let present = map.contains_key(name);
     if present && !force {
@@ -244,13 +255,13 @@ fn set_global_mcp_server(name: &str, config: &McpServerConfig, force: bool) -> R
 /// `add` gives. `NotFound` leaves the document untouched (no rewrite).
 fn apply_remove(settings: &mut serde_json::Value, name: &str) -> Result<RemoveOutcome> {
     let Some(root) = settings.as_object_mut() else {
-        bail!("settings.json must contain a JSON object");
+        bail!(SETTINGS_MUST_BE_OBJECT);
     };
     let Some(servers) = root.get_mut("mcpServers") else {
         return Ok(RemoveOutcome::NotFound);
     };
     let Some(map) = servers.as_object_mut() else {
-        bail!("the mcpServers setting must be a JSON object");
+        bail!(SERVERS_MUST_BE_OBJECT);
     };
     Ok(if map.remove(name).is_some() {
         RemoveOutcome::Removed
@@ -332,19 +343,15 @@ impl McpInvocation {
     ///
     /// Returns the validation or store error the command reports.
     pub fn run(self) -> Result<String> {
-        let (action, name) = match &self {
-            Self::Add { name, .. } => ("add", name.clone()),
-            Self::List => ("list", "-".to_string()),
-            Self::Get { name } | Self::Remove { name } => {
-                (if matches!(self, Self::Get { .. }) { "get" } else { "remove" }, name.clone())
-            }
+        let (action, service) = {
+            let (action, name) = self.labels();
+            (action, name.to_string())
         };
-        let name = name.as_str();
         tracing::info!(
             target: "harness.cli",
             event = "mcp_login",
             action,
-            service = name,
+            service = %service,
         );
         let outcome = self.run_inner();
         if let Err(error) = &outcome {
@@ -352,11 +359,21 @@ impl McpInvocation {
                 target: "harness.cli",
                 event = "mcp_error",
                 action,
-                service = name,
+                service = %service,
                 error = %error,
             );
         }
         outcome
+    }
+
+    /// The verb and the server name this invocation names, for the log lines.
+    fn labels(&self) -> (&'static str, &str) {
+        match self {
+            Self::Add { name, .. } => ("add", name),
+            Self::List => ("list", "-"),
+            Self::Get { name } => ("get", name),
+            Self::Remove { name } => ("remove", name),
+        }
     }
 
     fn run_inner(self) -> Result<String> {
