@@ -12,6 +12,7 @@ impl McpManager {
     /// # Panics
     ///
     /// Panics if the ACP owner mutex is poisoned.
+    #[must_use]
     pub fn can_release_acp_servers(&self, owner_id: &str) -> bool {
         self.acp_owner_id
             .lock()
@@ -81,6 +82,7 @@ impl McpManager {
     /// # Panics
     ///
     /// Panics if the ACP server mutex is poisoned.
+    #[must_use]
     pub fn get_acp_servers(&self) -> Vec<AcpMcpServerConfig> {
         self.acp_servers.lock().unwrap().values().cloned().collect()
     }
