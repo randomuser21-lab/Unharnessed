@@ -137,7 +137,7 @@ async fn pre_turn_threshold_arm_compacts_a_resumed_session_before_the_prompt() {
     .await
     .unwrap();
     assert_eq!(compaction_count(&engine_a).await, 0);
-    assert!(outcome_rows(&engine_a).await.is_empty());
+    assert_eq!(outcome_rows(&engine_a).await.len(), 0);
 
     // Run two: a fresh boundary over the persisted session with
     // compaction enabled — the pre-turn arm compacts above the
@@ -180,7 +180,7 @@ async fn pre_turn_threshold_arm_compacts_a_resumed_session_before_the_prompt() {
     assert_eq!(events[1]["result"]["summary"], "the resumed summary");
     assert_eq!(events[1]["willRetry"], false);
     assert_eq!(compaction_count(&engine_b).await, 1);
-    assert!(outcome_rows(&engine_b).await.is_empty());
+    assert_eq!(outcome_rows(&engine_b).await.len(), 0);
     // The admitted prompt runs on the compacted context; its settled
     // boundary stays quiet (the stale-usage guard holds).
     admit(
@@ -230,7 +230,7 @@ async fn pre_turn_abort_arm_continues() {
     boundary.run_pre_turn(&engine, &model, None).await.unwrap();
     assert!(events.lock().unwrap().is_empty(), "no compaction events");
     assert_eq!(compaction_count(&engine).await, 0);
-    assert!(outcome_rows(&engine).await.is_empty());
+    assert_eq!(outcome_rows(&engine).await.len(), 0);
     // The check continued: the next prompt admits normally.
     admit(&mut boundary, &engine, &model, "next prompt".to_string())
         .await

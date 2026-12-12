@@ -10,8 +10,7 @@ fn last_error(args: &Args) -> &str {
         .iter()
         .rev()
         .find(|d| d.is_error)
-        .map(|d| d.message.as_str())
-        .unwrap_or_default()
+        .map_or_default(|d| d.message.as_str())
 }
 
 /// The agent's arguments, and what the agent then reads in them.
@@ -235,7 +234,7 @@ fn list_models_bare_outside_internal_is_removed() {
 #[test]
 fn at_file_after_separator_is_a_message() {
     let parsed = parse(&["--", "@foo"]);
-    assert!(parsed.file_args.is_empty());
+    assert_eq!(parsed.file_args.len(), 0);
     assert_eq!(parsed.messages, ["@foo"]);
 }
 
@@ -253,7 +252,7 @@ fn resume_does_not_consume_an_at_file_as_selector() {
 fn value_flag_consumes_at_value_and_fork_equals_selects() {
     let parsed = parse(&["--model", "@x", "hi"]);
     assert_eq!(parsed.model.as_deref(), Some("@x"));
-    assert!(parsed.file_args.is_empty());
+    assert_eq!(parsed.file_args.len(), 0);
     // `--fork=<id>` is a selecting argument (dropped for New/Saved).
     let launch = ["--fork=abc", "--verbose"];
     let args: Vec<String> = launch

@@ -134,8 +134,7 @@ pub(super) fn fold_older_message(
                     }
                     let usage = message
                         .get("usage")
-                        .map(OlderPathUsage::from_usage)
-                        .unwrap_or_default();
+                        .map_or_default(OlderPathUsage::from_usage);
                     older_usage.push((id.to_owned(), usage));
                 }
                 _ => {}

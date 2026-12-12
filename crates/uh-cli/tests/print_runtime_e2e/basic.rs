@@ -6,7 +6,7 @@ fn print_mode_text_output_matches_the_scripted_response() {
     let (stdout, stderr, code) = run(&["-p", "say something"], &script);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "first answer\n");
-    assert!(stderr.is_empty());
+    assert_eq!(stderr, "");
 }
 
 #[test]
@@ -41,8 +41,8 @@ fn print_mode_without_repeat_last_response_errors_past_script_depth() {
     let script = serde_json::json!({ "responses": ["only answer"] });
     let (stdout, stderr, code) = run(&["-p", "one", "two"], &script);
     assert_eq!(code, 1);
-    assert!(stdout.is_empty());
-    assert!(!stderr.is_empty());
+    assert_eq!(stdout, "");
+    assert_ne!(stderr, "");
 }
 
 #[test]
@@ -90,6 +90,6 @@ fn print_mode_reports_provider_errors_as_exit_one() {
     let script = serde_json::json!({ "responses": [] });
     let (stdout, stderr, code) = run(&["-p", "hi"], &script);
     assert_eq!(code, 1);
-    assert!(stdout.is_empty());
-    assert!(!stderr.is_empty());
+    assert_eq!(stdout, "");
+    assert_ne!(stderr, "");
 }

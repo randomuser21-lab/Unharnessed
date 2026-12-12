@@ -15,8 +15,8 @@ mod tests {
 
     #[test]
     fn empty_input_yields_no_blocks() {
-        assert!(parse_compress_content("").is_empty());
-        assert!(parse_compress_content("   \n  \n").is_empty());
+        assert_eq!(parse_compress_content("").len(), 0);
+        assert_eq!(parse_compress_content("   \n  \n").len(), 0);
     }
 
     #[test]

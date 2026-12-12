@@ -142,7 +142,10 @@ async fn record_appends_row_to_entries_and_live_context_but_not_llm_input() {
         "the rebuilt context keeps the outcome row"
     );
     // Model context exclusion: the LLM conversion drops the row.
-    assert!(convert_to_llm(std::slice::from_ref(&SessionAgentMessage::Custom(row))).is_empty());
+    assert_eq!(
+        convert_to_llm(std::slice::from_ref(&SessionAgentMessage::Custom(row))).len(),
+        0
+    );
 }
 
 /// The disclosure survives a failed disk write (the TS

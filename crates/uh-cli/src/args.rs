@@ -290,16 +290,13 @@ pub fn parse_args(args: &[String]) -> Args {
     result.system_prompt = matches.get_one::<String>("system_prompt").cloned();
     result.append_system_prompt = matches
         .get_many::<String>("append_system_prompt")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
     result.skills = matches
         .get_many::<String>("skill")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
     result.prompt_templates = matches
         .get_many::<String>("prompt_template")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
 
     // `--resume`/`-r`: a bare flag (or empty value) is `resume_bare`.
     // `--list-models`: only meaningful after the internal command rewrite.

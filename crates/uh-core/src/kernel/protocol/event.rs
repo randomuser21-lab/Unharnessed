@@ -244,14 +244,13 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
                 .extra
                 .get("traceback")
                 .and_then(Value::as_array)
-                .map(|array| {
+                .map_or_default(|array| {
                     array
                         .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
                         .collect()
-                })
-                .unwrap_or_default(),
+                }),
         }),
         "done" => {
             let id = frame

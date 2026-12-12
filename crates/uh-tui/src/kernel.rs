@@ -198,8 +198,7 @@ impl Kernel {
             let ports: Vec<u64> = command
                 .get("ports")
                 .and_then(Value::as_array)
-                .map(|ports| ports.iter().filter_map(Value::as_u64).collect())
-                .unwrap_or_default();
+                .map_or_default(|ports| ports.iter().filter_map(Value::as_u64).collect());
             // One stopped from the panel shows so before the agent says it ended.
             let stopping = (self.commands.iter())
                 .any(|row| row.id == id && row.phase == Phase::Killed && row.ended.is_none());

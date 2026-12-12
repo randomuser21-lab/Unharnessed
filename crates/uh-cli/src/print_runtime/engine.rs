@@ -545,8 +545,7 @@ async fn open_session_file(
     if !manager.get_cwd().exists() {
         let session_file = manager
             .get_session_file()
-            .map(|path| format!("\nSession file: {}", path.display()))
-            .unwrap_or_default();
+            .map_or_default(|path| format!("\nSession file: {}", path.display()));
         return Err(format!(
             "Stored session working directory does not exist: {}{session_file}\nCurrent working directory: {}",
             manager.get_cwd().display(),

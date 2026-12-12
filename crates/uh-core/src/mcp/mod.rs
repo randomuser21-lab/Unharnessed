@@ -36,6 +36,5 @@ fn uses_oauth(config: &McpServerConfig) -> bool {
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or_default()
+        .map_or_default(|since| since.as_millis() as u64)
 }

@@ -329,7 +329,7 @@ pub fn parse_prompt_blocks(
                 let text = resource.and_then(|r| r.get("text")).and_then(Value::as_str);
                 let uri = resource.and_then(|r| r.get("uri")).and_then(Value::as_str);
                 if let Some(text) = text {
-                    let uri = uri.map(|uri| format!("{uri}\n")).unwrap_or_default();
+                    let uri = uri.map_or_default(|uri| format!("{uri}\n"));
                     texts.push(format!("{uri}{text}"));
                 } else if resource.and_then(|r| r.get("blob")).is_some() {
                     // A blob is user content too: keeping only its uri
@@ -552,7 +552,7 @@ mod tests {
         let prompt = json!([{ "type": "resource", "resource": { "uri": "file:///x" } }]);
         let (text, images) = parse_prompt_blocks(prompt.as_array().unwrap()).unwrap();
         assert_eq!(text, "file:///x");
-        assert!(images.is_empty());
+        assert_eq!(images.len(), 0);
     }
 
     #[test]

@@ -180,18 +180,15 @@ pub(super) async fn watch(
             let answer = mode.engine.bash_activity("list", None, 50).await.ok();
             // The rows carry no pid, so the groups to probe are read from the
             // kernel's own answer, before it is turned into rows.
-            let groups: Vec<i64> = answer
-                .as_ref()
-                .map(|listed| {
-                    listed["activities"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|row| row["background"] == true && row["status"] == "running")
-                        .filter_map(|row| row["pid"].as_i64())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let groups: Vec<i64> = answer.as_ref().map_or_default(|listed| {
+                listed["activities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row["background"] == true && row["status"] == "running")
+                    .filter_map(|row| row["pid"].as_i64())
+                    .collect::<Vec<_>>()
+            });
             // `lsof` answers for the groups it was asked about: the same groups
             // keep their answer, so an unchanged list spawns nothing -- except
             // on the heartbeat, where a group that bound its port since the

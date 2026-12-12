@@ -88,7 +88,7 @@ fn print_mode_fork_imports_a_global_session_into_this_cwd() {
         &script,
     );
     assert_eq!(code, 1);
-    assert!(stdout.is_empty());
+    assert_eq!(stdout, "");
     assert!(
         stderr.contains(&format!(
             "session {selector} belongs to a different project"
@@ -151,7 +151,7 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
         &script,
     );
     assert_eq!(code, 1);
-    assert!(stdout.is_empty());
+    assert_eq!(stdout, "");
     assert!(
         stderr.contains("Cannot fork: source session file is empty or invalid:"),
         "stderr: {stderr}"
@@ -171,7 +171,7 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
         &script,
     );
     assert_eq!(code, 1);
-    assert!(stdout.is_empty());
+    assert_eq!(stdout, "");
     assert!(
         stderr.contains("--fork cannot be combined with --resume"),
         "stderr: {stderr}"

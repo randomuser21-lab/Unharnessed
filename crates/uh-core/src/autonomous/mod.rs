@@ -247,8 +247,7 @@ pub fn create_autonomous_runtime_state(
                 .gates
                 .as_ref()
                 .and_then(|gates| gates.commands.as_deref())
-                .map(normalize_gate_commands)
-                .unwrap_or_default(),
+                .map_or_default(normalize_gate_commands),
             // Unlike the caps, `0` retries is a real value (fail once and
             // stop); only an unset `maxRetries` falls back to the default.
             max_retries: config
@@ -491,8 +490,7 @@ pub fn describe_autonomous_limit(
 pub fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
+        .map_or_default(|duration| duration.as_millis() as u64)
 }
 
 #[cfg(test)]

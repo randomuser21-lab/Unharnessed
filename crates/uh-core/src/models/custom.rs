@@ -102,8 +102,7 @@ fn redacted_model_overrides(
                 let names = model_override
                     .headers
                     .as_ref()
-                    .map(|headers| headers.keys().cloned().collect::<Vec<_>>())
-                    .unwrap_or_default();
+                    .map_or_default(|headers| headers.keys().cloned().collect::<Vec<_>>());
                 (model_id.clone(), names)
             })
             .collect()
@@ -334,7 +333,7 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     let Some(over) = over else {
         return base.cloned();
     };
-    let mut merged = base.map(|compat| compat.raw.clone()).unwrap_or_default();
+    let mut merged = base.map_or_default(|compat| compat.raw.clone());
     for (key, value) in over.raw {
         // Routing sub-objects merge instead of replacing.
         if key == "vercelGatewayRouting" {
@@ -350,7 +349,7 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
                 continue;
             }
         }
-        merged.insert(key.clone(), value.clone());
+        merged.insert(key, value);
     }
     Some(ModelCompat { raw: merged })
 }

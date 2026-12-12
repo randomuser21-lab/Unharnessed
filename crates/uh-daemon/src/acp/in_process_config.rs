@@ -256,14 +256,12 @@ async fn apply_in_process_config(
 /// The model's supported thinking levels as wire names (TS
 /// `availableThinkingLevels`).
 fn supported_levels(model: Option<&uh_types::ai::Model>) -> Vec<String> {
-    model
-        .map(|model| {
-            uh_ai::models::get_supported_thinking_levels(model)
-                .into_iter()
-                .map(|level| level.wire_name().to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    model.map_or_default(|model| {
+        uh_ai::models::get_supported_thinking_levels(model)
+            .into_iter()
+            .map(|level| level.wire_name().to_string())
+            .collect()
+    })
 }
 
 /// Switch the session's model (TS `setModel`): swap the provider stream

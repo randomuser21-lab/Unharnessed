@@ -342,7 +342,7 @@ async fn metadata_and_concurrent_disk_append_survive_hydration() {
         store.first_user_message().unwrap()["content"],
         "x".repeat(CHUNK_BYTES * 3)
     );
-    assert!(store.metadata_entries().is_empty());
+    assert_eq!(store.metadata_entries().len(), 0);
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -574,10 +574,10 @@ fn adopted_context_matches_unadopted_window_byte_for_byte() {
             phase == "warm",
             "{phase} reference open cache state"
         );
-        assert!(!reference.entries().is_empty());
+        assert_ne!(reference.entries().len(), 0);
         // Raw lines are no longer resident in production; derive the oracle's
         // expected lines from the parsed retained rows instead.
-        assert!(!super::test_raw_lines(reference.entries()).is_empty());
+        assert_ne!(super::test_raw_lines(reference.entries()).len(), 0);
         let adopted = WindowedSessionStore::open(&path).unwrap().unwrap();
         let mut manager = super::super::manager::SessionManager::in_memory(dir.path());
         manager.adopt_window(adopted);
@@ -615,15 +615,15 @@ fn detached_window_serves_lookups_but_not_its_own_context() {
     std::fs::write(&path, fixture()).unwrap();
     let mut window = WindowedSessionStore::open(&path).unwrap().unwrap();
     let (bodies, raw) = window.take_retained();
-    assert!(!bodies.is_empty());
+    assert_ne!(bodies.len(), 0);
     // The second slot is intentionally empty now; derive the same oracle from
     // the parsed rows that were adopted, then confirm nothing stays in the
     // window after the detach.
-    assert!(raw.is_empty());
-    assert!(!super::test_raw_lines(&bodies).is_empty());
+    assert_eq!(raw.len(), 0);
+    assert_ne!(super::test_raw_lines(&bodies).len(), 0);
     assert!(window.retained_detached());
-    assert!(window.entries().is_empty());
-    assert!(super::test_raw_lines(window.entries()).is_empty());
+    assert_eq!(window.entries().len(), 0);
+    assert_eq!(super::test_raw_lines(window.entries()).len(), 0);
     assert_eq!(window.message_count(), 221);
     assert!(window.has_non_bootstrap_entries());
     assert!(window.has_thinking_level());

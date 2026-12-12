@@ -770,6 +770,6 @@ state
             full_output_path: None,
             timestamp: 0,
         });
-        assert!(convert_to_llm(std::slice::from_ref(&excluded)).is_empty());
+        assert_eq!(convert_to_llm(std::slice::from_ref(&excluded)).len(), 0);
     }
 }

@@ -336,8 +336,7 @@ async fn ollama(
             let capabilities: Vec<&str> = show
                 .get("capabilities")
                 .and_then(Value::as_array)
-                .map(|list| list.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|list| list.iter().filter_map(Value::as_str).collect());
             if !capabilities.is_empty() && !capabilities.contains(&"completion") {
                 continue;
             }
