@@ -45,7 +45,6 @@ __all__ = [
     "describe_tool",
     "list_connections",
     "list_tools",
-    "reload",
     "search_tools",
 ]
 
@@ -66,7 +65,9 @@ _LIFECYCLE_JOIN_TIMEOUT = 0.5
 _T = TypeVar("_T")
 _STDERR_BYTE_LIMIT = 8 * 1024
 _STDERR_LINE_LIMIT = 40
-_SAFE_ENV = ("HOME", "PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR")
+# Unix-only fork: TEMP/TMP stay because cross-platform tools honor them on
+# Unix too; the Windows-only SystemRoot/WINDIR are gone.
+_SAFE_ENV = ("HOME", "PATH", "TMPDIR", "TEMP", "TMP")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)?)")
 _CONTROL_CHAR = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 # Host-backed inventory requests are interactive-sized, not tool-call-sized.
@@ -164,14 +165,15 @@ class _StderrTail(io.TextIOBase):
         return _sanitize_diagnostic(raw.decode("utf-8", errors="replace"), secrets, private_values)
 
     def close(self) -> None:
-        # Blocking (up to a 1s reader join): callers on the event loop use
-        # asyncio.to_thread.
+        # Non-blocking: closing the write end gives the drain thread EOF, and it
+        # is a daemon that exits on its own (closing its own read fd). Joining it
+        # here - even from a worker thread - would let a slow reader hold
+        # teardown for up to the join timeout.
         with self._fd_lock:
             if self._pipe_closed:
                 return
             self._pipe_closed = True
             os.close(self._write_fd)
-        self._reader.join(timeout=1)
         super().close()
 
 
@@ -220,8 +222,8 @@ class _Generation:
             # enough: a second interrupt (the KeyboardInterrupt storm) lands
             # during this cleanup, is swallowed below, and the bare `raise`
             # would leave the lifecycle task orphaned — still running its
-            # `finally` (anyio `aclose`, a blocking `_stderr.close()` join) on
-            # the only loop thread and contaminating every later cell. The
+            # `finally` (anyio `aclose`, the stderr drain) on the only loop
+            # thread and contaminating every later cell. The
             # lifecycle is bounded by its startup/shutdown deadlines, so this
             # wait always terminates.
             while not lifecycle.done():
@@ -526,22 +528,12 @@ class _Registry:
         async def operation() -> Any:
             # _get owns the per-server lock only for config/generation setup.
             # Holding it across a (possibly minute-long) tool call would queue
-            # list_tools/describe_tool/search_tools/reload behind it and make a
+            # list_tools/describe_tool/search_tools behind it and make a
             # healthy server look timed out in the host's connections view.
             generation = await self._get(server)
             return await generation.call(tool, arguments)
 
         return await self._tracked(operation)
-
-    async def reload(self, server: str | None = None) -> None:
-        async def operation() -> None:
-            names = [server] if server is not None else list(set(self._locks) | set(self._generations))
-            results = await asyncio.gather(*(self._close_name(name) for name in names), return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-
-        await self._tracked(operation)
 
     async def _close_name(self, name: str) -> None:
         self._assert_owner()
@@ -674,13 +666,6 @@ async def call_tool(server: str, tool: str, arguments: dict[str, Any] | None = N
     if arguments is not None and not isinstance(arguments, dict):
         raise TypeError("arguments must be a dict or None")
     return await _dispatch(lambda: _registry.call(server, tool, arguments or {}))
-
-
-async def reload(server: str | None = None) -> None:
-    """Close and forget cached generations (one server, or all) so they reopen on next use."""
-    if server is not None:
-        _validate_name(server, "server")
-    await _dispatch(lambda: _registry.reload(server), timeout=_SHUTDOWN_TIMEOUT + 1)
 
 
 async def close() -> None:
