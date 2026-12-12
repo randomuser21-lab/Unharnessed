@@ -14,6 +14,10 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub(crate) mod screen;
+
+pub(crate) use screen::{draw, Sheet};
+
 /// Every skill the agent resolves, with its folders, problems and whether a
 /// restart changes them.
 pub(crate) const LIST: &str = "_unharnessed/skills/list";

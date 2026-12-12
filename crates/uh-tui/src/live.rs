@@ -55,6 +55,7 @@ mod events;
 mod keys;
 mod menus;
 mod setting;
+mod skills;
 mod protocol;
 mod queue;
 mod switch;

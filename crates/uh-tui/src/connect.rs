@@ -38,6 +38,9 @@ pub(crate) enum Spot {
     /// A setting of the agent's, by the key's name: the row becomes the one
     /// the arrows are on, and its widget acts.
     Setting(String),
+    /// A skill, by its file: the row becomes the one the arrows are on, and
+    /// it is turned on or off through the agent.
+    Skill(String),
     /// A saved conversation, by its id, and what deletes it.
     Chat(String),
     Forget(String),

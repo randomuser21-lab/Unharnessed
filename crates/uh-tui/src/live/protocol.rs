@@ -121,6 +121,12 @@ impl Session {
         self.ask(settings::GET, &json!({}));
     }
 
+    /// The skills the agent resolves are asked for: the skills screen shows
+    /// them, and every toggle answers with them again.
+    pub(super) fn read_skills(&mut self) {
+        self.ask(crate::skills::LIST, &json!({}));
+    }
+
     /// The `/` menu offers what the agent now lists, and the screen's own:
     /// a new agent lists its commands again.
     pub(super) fn offer(&mut self) {

@@ -323,6 +323,10 @@ impl Desk {
             sheet.show(to);
             return;
         }
+        if let Some(skills) = &mut self.ui.skills {
+            skills.show(to);
+            return;
+        }
         // At its end, it follows what comes.
         self.ui.top = (to < self.screen.most).then_some(to);
     }

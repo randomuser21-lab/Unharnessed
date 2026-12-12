@@ -23,6 +23,7 @@ use crate::message::Attached;
 use crate::motion::{breathe, progress, spinner, FADE_IN, FOLD};
 use crate::pick::{self, Entry};
 use crate::settings;
+use crate::skills;
 use crate::slash;
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{sunk, ACCENT, INK, PYTHON_BLUE, RAISED, RAISED_2};
@@ -62,6 +63,10 @@ pub(crate) fn draw(
     if let Some(history) = &ui.history {
         header(canvas, ui, false);
         return history::draw(canvas, chat, ui, history, now);
+    }
+    if let Some(skills) = &ui.skills {
+        header(canvas, ui, false);
+        return skills::draw(canvas, chat, ui, skills);
     }
     if let Some(sheet) = &ui.sheet {
         header(canvas, ui, false);
