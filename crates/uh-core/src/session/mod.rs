@@ -905,31 +905,53 @@ pub fn blocks_stranded_by_cut(entries: &[FileEntry], first_kept_entry_id: &str) 
         .enumerate()
         .filter_map(|(index, entry)| Some((entry.id()?, index)))
         .collect();
-    journal
-        .blocks()
-        .iter()
-        .filter(|block| block.is_active())
-        .filter(|block| {
-            // The block's own row falls before the cut: its fold line stops
-            // being served.
-            let anchored_before = by_id
-                .get(block.entry_id.as_str())
-                .is_some_and(|&index| index < cut);
-            // The coverage straddles the cut: the rows before it leave the
-            // branch while the block still claims them.
-            let mut before = false;
-            let mut after = false;
-            for id in block.block.direct_coverage() {
-                match by_id.get(id.as_str()).map(|&index| index < cut) {
-                    Some(true) => before = true,
-                    Some(false) => after = true,
-                    None => {}
-                }
+    // The cut is a FILE question (the base compaction keeps a suffix of the
+    // branch), so the domain a coverage is judged on is every row of the file.
+    let file_ids: HashSet<&str> = by_id.keys().copied().collect();
+    let mut named: Vec<String> = Vec::new();
+    for block in journal.blocks().iter().filter(|block| block.is_active()) {
+        // The block's own row falls before the cut: its fold line stops being
+        // served.
+        let anchored_before = by_id
+            .get(block.entry_id.as_str())
+            .is_some_and(|&index| index < cut);
+        // The SUBTREE straddles the cut: rows before it leave the branch while
+        // the block still claims them. Judged on the closure — a cut in the
+        // middle of a covered child's ranks is a cut through this block's
+        // coverage too, and the direct list never shows it.
+        let mut before = false;
+        let mut after = false;
+        for id in journal.effective_coverage(&block.block.block_id, &file_ids) {
+            match by_id.get(id).map(|&index| index < cut) {
+                Some(true) => before = true,
+                Some(false) => after = true,
+                None => {}
             }
-            anchored_before || (before && after)
-        })
-        .map(|block| block.block.block_id.clone())
-        .collect()
+        }
+        if !(anchored_before || (before && after)) {
+            continue;
+        }
+        // The ROOT comes first (§6): it is the block whose fold line the model
+        // reads, so it is the summary that has to leave for the base summary to
+        // stand in for that pan of history.
+        let root = journal
+            .root_block(&block.block.block_id, &file_ids)
+            .to_string();
+        if !named.contains(&root) {
+            named.push(root);
+        }
+        // ... and a straddling block is named too, even when its root is
+        // already in the list: retiring the root UNMASKS the child, and a child
+        // whose own coverage straddles the cut is stranded the moment it is
+        // served again — one pass of transitions has to leave the journal with
+        // nothing stranded, because that is the invariant the caller asserts
+        // after committing the compaction.
+        let own = block.block.block_id.clone();
+        if !named.contains(&own) {
+            named.push(own);
+        }
+    }
+    named
 }
 
 /// Serve one branch row into the context: masked rows are dropped, an active
@@ -1882,6 +1904,61 @@ mod rebuild_tests {
             masked,
             vec!["m00001".to_string(), "m00003".to_string()],
             "the ranks the header names are exactly the ranks that disappear"
+        );
+    }
+
+    /// D3.3 (§6): the block a cut names is the ROOT of the subtree it strands,
+    /// and retiring that root is the only transition that frees anything.
+    ///
+    /// Failure list (written before the fix): the stranded block is the covered
+    /// CHILD, so the caller journals `retired b1`, b2 goes on masking b1's
+    /// ranks and its own, and two summaries stay in the journal for one stretch
+    /// of history while the cut has already taken the rows apart.
+    #[test]
+    fn a_cut_through_a_covered_coverage_names_the_root() {
+        use super::blocks_stranded_by_cut;
+        let rows = vec![
+            user("u1", None, 1, "child one"),
+            user("u2", Some("u1"), 2, "child two"),
+            block("b1row", Some("u2"), 3, "b1", &["u1", "u2"], "child summary"),
+            user("u3", Some("b1row"), 4, "parent body"),
+            block(
+                "b2row",
+                Some("u3"),
+                5,
+                "b2",
+                &["b1row", "u3"],
+                "parent summary",
+            ),
+        ];
+        let entries = file(&rows);
+        // The cut lands between u1 and u2: inside b1's coverage, while both of
+        // b2's direct rows (b1row, u3) sit after it. The ROOT comes first — it
+        // is the summary the model reads — and the straddling child follows,
+        // because retiring the root alone serves that child again.
+        assert_eq!(blocks_stranded_by_cut(&entries, "u2"), ["b2", "b1"]);
+        // Retiring the root alone is NOT enough: b1 is served again with a
+        // coverage the cut sliced, so it is still stranded.
+        let mut root_only_rows = rows;
+        root_only_rows.push(serde_json::json!({
+            "id": "s1", "parentId": "b2row", "timestamp": "2024-01-01T00:00:00.000Z",
+            "seq": 6, "type": "custom", "customType": "compression_block_state",
+            "data": {"blockId": "b2", "retired": true},
+        }));
+        assert_eq!(
+            blocks_stranded_by_cut(&file(&root_only_rows), "u2"),
+            ["b1"]
+        );
+        // Both transitions in one pass leave nothing stranded.
+        let mut retired_rows = root_only_rows;
+        retired_rows.push(serde_json::json!({
+            "id": "s2", "parentId": "s1", "timestamp": "2024-01-01T00:00:00.000Z",
+            "seq": 7, "type": "custom", "customType": "compression_block_state",
+            "data": {"blockId": "b1", "retired": true},
+        }));
+        assert_eq!(
+            blocks_stranded_by_cut(&file(&retired_rows), "u2"),
+            Vec::<String>::new()
         );
     }
 
