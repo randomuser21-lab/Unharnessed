@@ -272,6 +272,27 @@ fn the_generated_documents_describe_commands_a_reader_can_run() {
     }
 }
 
+// A global flag may come before the verb: the document must still be written,
+// not silently dropped on the way to a session that answers nothing.
+#[test]
+fn a_document_verb_still_prints_after_a_global_flag() {
+    let (script, _, code) = run(&["-p", "completions", "bash"]);
+    assert_eq!(code, 0);
+    assert!(
+        script.contains("_unharnessed()"),
+        "`-p completions bash` writes the script, got {} bytes",
+        script.len()
+    );
+
+    let (page, _, code) = run(&["-p", "man"]);
+    assert_eq!(code, 0);
+    assert!(
+        page.contains(".SH SYNOPSIS"),
+        "`-p man` writes the page, got {} bytes",
+        page.len()
+    );
+}
+
 // A sub-page's usage line names the binary, like every other page.
 #[test]
 fn a_sub_page_usage_line_names_the_binary() {

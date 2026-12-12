@@ -30,6 +30,19 @@ pub(crate) fn handle(args: &[String]) -> Option<Result<i32, String>> {
     }
 }
 
+/// Serve a document the parser matched. `handle` above only sees a verb in
+/// first position; a global flag pushes it later (`-p completions bash`), so
+/// the parsed form is served through the same two functions.
+pub(crate) fn serve(document: &crate::args::DocumentCommand) -> Result<i32, String> {
+    match document {
+        crate::args::DocumentCommand::Completions { shell: Some(shell) } => {
+            completions_command(std::slice::from_ref(shell))
+        }
+        crate::args::DocumentCommand::Completions { shell: None } => completions_command(&[]),
+        crate::args::DocumentCommand::Man => man_command(&[]),
+    }
+}
+
 /// The generated command tree, the single source of both outputs.
 fn command() -> clap::Command {
     crate::args::command_tree()

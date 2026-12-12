@@ -56,6 +56,15 @@ impl Diagnostic {
 // `declared_flags` reach it through the `Cli` alias below.
 pub(crate) mod cli;
 use clap::FromArgMatches as _;
+
+/// A document the argv asked for instead of a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DocumentCommand {
+    /// `completions [shell]`
+    Completions { shell: Option<String> },
+    /// `man`
+    Man,
+}
 use cli::Cli;
 
 #[cfg(test)]
@@ -98,6 +107,10 @@ pub struct Args {
     pub diagnostics: Vec<Diagnostic>,
     /// The `mcp` subcommand, when clap parsed one.
     pub(crate) mcp: Option<crate::args::cli::McpCommand>,
+    /// `completions`/`man` matched by the parser. The pre-parse fast path only
+    /// sees them in first position, and a global flag may come first
+    /// (`unharnessed -p completions bash`).
+    pub(crate) document: Option<DocumentCommand>,
 }
 
 fn parse_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
@@ -269,6 +282,12 @@ pub fn parse_args(args: &[String]) -> Args {
             Ok(args) => result.mcp = Some(args.command),
             Err(error) => result.diagnostics.push(translate_error(&error)),
         },
+        Some(("completions", sub)) => {
+            result.document = Some(DocumentCommand::Completions {
+                shell: sub.get_one::<String>("shell").cloned(),
+            });
+        }
+        Some(("man", _)) => result.document = Some(DocumentCommand::Man),
         Some(("model", sub)) => {
             if let Some(("list", list)) = sub.subcommand() {
                 result.list_models = Some(

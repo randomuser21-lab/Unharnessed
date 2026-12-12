@@ -198,6 +198,13 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         };
     }
 
+    // The same two documents, when a global flag came first and the pre-parse
+    // fast path missed them: clap matched the verb, so serve it here instead of
+    // starting a session that answers nothing.
+    if let Some(document) = parsed.document.clone() {
+        return completions::serve(&document);
+    }
+
     let app_mode = mode::AppMode::resolve(&parsed, std::io::stdin().is_terminal());
 
     if parsed.version {

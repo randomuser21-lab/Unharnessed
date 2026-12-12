@@ -41,7 +41,11 @@ pub(super) struct Cli {
     )]
     mode: Option<String>,
     /// Use a specific working directory
-    #[arg(global = true, long = "cwd", value_name = "dir", help_heading = "Run options")]
+    // Not global: `mcp add` declares its own `--cwd` (the stdio server's
+    // working directory), and a propagated launch flag with the same long made
+    // `--cwd /var mcp add srv -- cmd` write the launch cwd into the server
+    // config.
+    #[arg(long = "cwd", value_name = "dir", help_heading = "Run options")]
     cwd: Option<String>,
     /// With -p, wait up to <n> ms for pending background bash()/ipython wakes (default: 600000); at the limit, remaining work stops with the kernel
     #[arg(
