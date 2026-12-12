@@ -16,7 +16,7 @@
 //! masking" — nothing to restore. Transitions are journaled rows too, never
 //! mutations of the block row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,6 +81,12 @@ impl CompressionBlock {
 
     /// Parse a block out of a session row; `None` for any other row, and for
     /// a `compression_block` row whose payload does not validate.
+    ///
+    /// Decoded from a **borrowed** `Value`: serde runs the same visitor
+    /// machinery on `&Value` as `from_value` runs on an owned one, without
+    /// deep-cloning `data` first. That clone was the journal fold's constant
+    /// factor — `data` carries the summary, kilobytes per block, and the
+    /// rebuild folds the whole journal on every pass.
     #[must_use]
     pub fn from_entry(entry: &FileEntry) -> Option<Self> {
         let FileEntry::Custom { payload, .. } = entry else {
@@ -89,7 +95,7 @@ impl CompressionBlock {
         if payload.custom_type != COMPRESSION_BLOCK {
             return None;
         }
-        serde_json::from_value(payload.data.clone()?).ok()
+        Self::deserialize(payload.data.as_ref()?).ok()
     }
 
     /// The ordinal encoded in a block id (`b12` -> 12).
@@ -245,7 +251,8 @@ impl CompressionBlockState {
         serde_json::to_value(self)
     }
 
-    /// Parse a transition out of a session row.
+    /// Parse a transition out of a session row (borrowed, like
+    /// [`CompressionBlock::from_entry`]).
     #[must_use]
     pub fn from_entry(entry: &FileEntry) -> Option<Self> {
         let FileEntry::Custom { payload, .. } = entry else {
@@ -254,7 +261,7 @@ impl CompressionBlockState {
         if payload.custom_type != COMPRESSION_BLOCK_STATE {
             return None;
         }
-        serde_json::from_value(payload.data.clone()?).ok()
+        Self::deserialize(payload.data.as_ref()?).ok()
     }
 }
 
@@ -403,17 +410,20 @@ impl BlockJournal {
     ) -> Result<Self, BlockJournalError> {
         let mut blocks: Vec<Block> = Vec::new();
         let mut tombstones: Vec<String> = Vec::new();
+        // Block id -> its one row in `blocks`, built in the same pass as the
+        // duplicate check: the fold used to compare every new id against every
+        // known one (O(b²) string compares) and then look the id up again, by
+        // scanning `blocks` backwards, once per transition.
+        let mut block_index: HashMap<String, usize> = HashMap::new();
         // A transition carries its own row's entry id so the branch-scoped
-        // fold can tell which branch wrote it.
-        let mut states: Vec<(Option<String>, CompressionBlockState)> = Vec::new();
+        // fold can tell which branch wrote it (borrowed: the row is right here).
+        let mut states: Vec<(Option<&str>, CompressionBlockState)> = Vec::new();
         for entry in entries {
             if let Some(block) = CompressionBlock::from_entry(entry) {
-                if blocks
-                    .iter()
-                    .any(|known| known.block.block_id == block.block_id)
-                {
+                if block_index.contains_key(block.block_id.as_str()) {
                     return Err(BlockJournalError::duplicate(&block.block_id));
                 }
+                block_index.insert(block.block_id.clone(), blocks.len());
                 blocks.push(Block {
                     block,
                     entry_id: entry.id().unwrap_or_default().to_string(),
@@ -425,7 +435,7 @@ impl BlockJournal {
                 // id so a transition naming it is not reported unknown.
                 tombstones.push(block_id.to_string());
             } else if let Some(state) = CompressionBlockState::from_entry(entry) {
-                states.push((entry.id().map(str::to_string), state));
+                states.push((entry.id(), state));
             }
         }
         let mut journal = Self {
@@ -437,7 +447,7 @@ impl BlockJournal {
                 // A transition belongs to the branch its own row is on. A
                 // transition row without an id cannot be placed on any branch:
                 // it is ignored rather than applied to every branch.
-                let Some(row_id) = row_id.as_deref() else {
+                let Some(row_id) = row_id else {
                     tracing::warn!(
                         event = "compression_block_unscoped_state",
                         block_id = %state.block_id,
@@ -450,7 +460,7 @@ impl BlockJournal {
                     continue;
                 }
             }
-            journal.apply_state(state);
+            journal.apply_state_at(state, block_index.get(state.block_id.as_str()).copied());
         }
         if let Some(served) = served {
             journal.refuse_overlapping_coverage(served)?;
@@ -465,7 +475,7 @@ impl BlockJournal {
         &self,
         served: &HashSet<&str>,
     ) -> Result<(), BlockJournalError> {
-        let mut covered: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        let mut covered: HashMap<&str, &str> = HashMap::new();
         for block in self
             .blocks
             .iter()
@@ -500,13 +510,24 @@ impl BlockJournal {
     /// The **last** row of an id wins, both here and in [`Self::get`]: the
     /// fold must never resolve an id to a stale row, because `decompress`
     /// would unmask that one and a `retired` row would stop the wrong block.
+    /// (The fold itself refuses a duplicated id before any transition runs, so
+    /// a journal this module produced never needs the last-wins rule: it
+    /// resolves each id through the index it built while loading.)
     pub fn apply_state(&mut self, state: &CompressionBlockState) -> bool {
-        let Some(block) = self
+        // The file-wide fold looks its row up through the index it built while
+        // loading ([`Self::fold`]); a caller that appends rows to a journal
+        // itself still gets the linear "last row of an id wins" resolution.
+        let at = self
             .blocks
-            .iter_mut()
-            .rev()
-            .find(|block| block.block.block_id == state.block_id)
-        else {
+            .iter()
+            .rposition(|block| block.block.block_id == state.block_id);
+        self.apply_state_at(state, at)
+    }
+
+    /// [`Self::apply_state`] against an already resolved row (the fold's index
+    /// names it directly, so the transition pass never rescans the journal).
+    fn apply_state_at(&mut self, state: &CompressionBlockState, at: Option<usize>) -> bool {
+        let Some(block) = at.and_then(|at| self.blocks.get_mut(at)) else {
             if self.tombstones.contains(&state.block_id) {
                 return true;
             }

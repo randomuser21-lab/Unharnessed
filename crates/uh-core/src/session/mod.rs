@@ -426,7 +426,11 @@ impl BlockMasks {
     /// the **unmasked** context (every original visible, a louder but never
     /// lossy rendering) and logs the refusal, because a served context is by
     /// contract infallible.
-    fn for_branch(entries: &[FileEntry], served: &std::collections::HashSet<&str>) -> Self {
+    fn for_branch(
+        entries: &[FileEntry],
+        served: &HashSet<&str>,
+        by_id: &HashMap<&str, usize>,
+    ) -> Self {
         let journal = match crate::context::BlockJournal::scan_on_branch(entries, served) {
             Ok(journal) => journal,
             Err(error) => {
@@ -441,33 +445,38 @@ impl BlockMasks {
         if journal.is_empty() {
             return Self::none();
         }
-        // Entries by id, for the refs a fold header names.
-        let by_id: HashMap<&str, &FileEntry> = entries
-            .iter()
-            .filter_map(|entry| Some((entry.id()?, entry)))
-            .collect();
+        // The rebuild's own id index (entry id -> row) is the one this pass
+        // resolves coverage with; it used to build a second, identical map.
         let mut masks = Self::none();
         for block in journal.serving_on(served) {
+            // One walk of the coverage, not two: the first loop used to collect
+            // the ranks, and the second repeated it to record the mask.
+            let mut masked: Vec<&str> = Vec::new();
             // The ranks the rebuild actually hides: covered rows the branch
             // holds AND that it would otherwise serve. A covered row that
             // renders nothing (a settings change, a block row) is not named —
             // the header promises exactly what disappears from the transcript.
             let mut coverage_refs: Vec<String> = Vec::new();
             for id in block.masked_on(served) {
-                let Some(entry) = by_id.get(id) else { continue };
-                if served_message(entry).is_none() {
-                    continue;
+                let Some(&index) = by_id.get(id) else { continue };
+                let entry = &entries[index];
+                // Only the QUESTION "does this row render a message" is asked
+                // here: `served_message` builds (and used to clone) the whole
+                // message to answer it, kilobytes per covered row and thrown
+                // away immediately.
+                if renders_message(entry) {
+                    if let Some(seq) = entry.seq() {
+                        coverage_refs.push(uh_types::session::entry_ref(seq));
+                    }
                 }
-                if let Some(seq) = entry.seq() {
-                    coverage_refs.push(uh_types::session::entry_ref(seq));
-                }
+                masked.push(id);
             }
             let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
             masks.folds.insert(
                 block.entry_id.clone(),
                 crate::context::fold_line(&header, &block.block.summary, true),
             );
-            for id in block.masked_on(served) {
+            for id in masked {
                 masks
                     .covered
                     .insert(id.to_string(), block.block.block_id.clone());
@@ -518,10 +527,14 @@ fn rendered_path(
 /// (summary-first when a compaction is on the path).
 #[must_use]
 pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> SessionContext {
-    let by_id: HashMap<String, usize> = entries
+    // Borrowed keys: the rebuild used to clone every entry id (a `String` per
+    // row, ~36 B and one allocation each) only to hash it, and then build a
+    // SECOND id index inside [`BlockMasks::for_branch`]. One index, no copies:
+    // the mask pass reads the file by index through this map.
+    let by_id: HashMap<&str, usize> = entries
         .iter()
         .enumerate()
-        .filter_map(|(index, entry)| entry.id().map(|id| (id.to_string(), index)))
+        .filter_map(|(index, entry)| entry.id().map(|id| (id, index)))
         .collect();
 
     let leaf_index: Option<usize> = match leaf_id {
@@ -582,7 +595,7 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         .iter()
         .filter_map(|&index| entries[index].id())
         .collect();
-    let masks = BlockMasks::for_branch(entries, &served);
+    let masks = BlockMasks::for_branch(entries, &served, &by_id);
     let mut messages: Vec<AgentMessage> = Vec::new();
     let mut rows: Vec<ContextRow> = Vec::new();
     let mut folded: Vec<FoldedRow> = Vec::new();
@@ -814,6 +827,18 @@ pub(crate) fn create_custom_message(
         timestamp: timestamp_to_millis(entry.timestamp()),
         rest: JsonMap::new(),
     }
+}
+
+/// Whether a row renders a message at all — the two arms of
+/// [`served_message`], without building the message.
+///
+/// The mask pass asks this of every covered row and discards the answer's
+/// payload; going through `served_message` cloned a message body per row.
+fn renders_message(entry: &FileEntry) -> bool {
+    matches!(
+        entry,
+        FileEntry::Message { .. } | FileEntry::CustomMessage { .. }
+    )
 }
 
 /// The session message one row serves, or `None` for a row that is not a
