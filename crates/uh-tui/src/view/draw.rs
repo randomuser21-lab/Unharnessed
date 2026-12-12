@@ -428,6 +428,27 @@ fn folded(mut lines: Vec<Line>, open: f64) -> Vec<Line> {
     lines
 }
 
+/// What a fold opens a summary on, `width` cells wide: a row of the page,
+/// the summary on a surface of its own, set in by two cells, and a row of
+/// that surface under it — the first `open` (0 to 1) of them in view. The
+/// fold is the caller's: the opening it is given here is the row's own.
+fn summary_fold(summary: &str, width: usize, open: f64) -> Vec<Line> {
+    let face = RAISED;
+    let pad = Line::surface(face, 0, width);
+    let mut under = vec![Line::blank(), pad.clone()];
+    let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
+    under.extend(rows.into_iter().map(|row| {
+        let row = row.shifted(2);
+        if row.fill.is_some() {
+            row
+        } else {
+            row.on(face, 0, width)
+        }
+    }));
+    under.push(pad);
+    folded(under, open)
+}
+
 /// What starts a line that folds: a mark in its two cells, then a space.
 fn lead(mark: Vec<Glyph>) -> Vec<Glyph> {
     let pad = (LEAD - 1).saturating_sub(width(&mark)) + 1;
@@ -980,21 +1001,7 @@ fn compaction(item: &Item, fold: Fold, ui: &Ui, width: usize, now: f64) -> Vec<L
     let mut out = vec![line.heads(fold)];
     let open = ui.folds.amount(fold, ui.wall, 0.0);
     if open > 0.0 {
-        // A row of the page, then the summary on its surface, set in by two cells.
-        let face = RAISED;
-        let pad = Line::surface(face, 0, width);
-        let mut under = vec![Line::blank(), pad.clone()];
-        let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
-        under.extend(rows.into_iter().map(|row| {
-            let row = row.shifted(2);
-            if row.fill.is_some() {
-                row
-            } else {
-                row.on(face, 0, width)
-            }
-        }));
-        under.push(pad);
-        out.extend(folded(under, open));
+        out.extend(summary_fold(summary, width, open));
     }
     out
 }
@@ -1063,22 +1070,7 @@ fn context_fold(item: &Item, fold: Fold, ui: &Ui, width: usize) -> Vec<Line> {
     if open <= 0.0 {
         return out;
     }
-    // The summary on its own surface, set in by two cells, like the compaction
-    // record's.
-    let face = RAISED;
-    let pad = Line::surface(face, 0, width);
-    let mut under = vec![Line::blank(), pad.clone()];
-    let rows = markdown::render(summary, width.saturating_sub(4), Ink::muted());
-    under.extend(rows.into_iter().map(|row| {
-        let row = row.shifted(2);
-        if row.fill.is_some() {
-            row
-        } else {
-            row.on(face, 0, width)
-        }
-    }));
-    under.push(pad);
-    out.extend(folded(under, open));
+    out.extend(summary_fold(summary, width, open));
     out
 }
 
