@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+try:  # the checkout's src/ must win over any installed rlm
+    from . import _bootstrap  # noqa: F401
+except ImportError:  # run as a plain script
+    import _bootstrap  # noqa: F401
+
 import asyncio
 import json
 import os

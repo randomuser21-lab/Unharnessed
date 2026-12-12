@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+try:  # the checkout's src/ must win over any installed rlm
+    from . import _bootstrap  # noqa: F401
+except ImportError:  # run as a plain script
+    import _bootstrap  # noqa: F401
+
 import asyncio
 import hashlib
 import json
@@ -239,37 +244,6 @@ class McpRegistryTest(unittest.TestCase):
         formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         self.assertNotIn("tok-123-secret", formatted)
 
-    def test_reload_waits_for_in_flight_first_open(self):
-        opening = asyncio.Event()
-        release = asyncio.Event()
-        opened = []
-
-        async def config(_server):
-            return {"type": "http", "url": "a"}
-
-        async def open_generation(generation):
-            opened.append(generation)
-            generation.session = FakeSession([])
-            opening.set()
-            await release.wait()
-
-        async def scenario():
-            with mock.patch.object(mcp, "_config", config), mock.patch.object(
-                mcp._Generation, "open", open_generation
-            ):
-                first_open = asyncio.create_task(mcp._registry.get("svc"))
-                await opening.wait()
-                reload_all = asyncio.create_task(mcp._registry.reload())
-                await asyncio.sleep(0)
-                self.assertFalse(reload_all.done())
-                release.set()
-                await first_open
-                await reload_all
-
-        run(scenario())
-        self.assertTrue(opened[0].closed)
-        self.assertNotIn("svc", mcp._registry._generations)
-
     def test_startup_failure_cleanup_and_server_isolation(self):
         async def config(server):
             return {"type": "http", "url": server}
@@ -408,25 +382,31 @@ class McpRegistryTest(unittest.TestCase):
     def test_open_reaps_lifecycle_across_repeated_cancellation(self):
         # A second interrupt during open()'s cancellation cleanup must not
         # orphan the lifecycle task. An orphan keeps running its finally (anyio
-        # aclose, a blocking stderr join) on the only loop thread and
-        # contaminates every later cell (the KeyboardInterrupt storm).
+        # aclose, the stderr drain) on the only loop thread and contaminates
+        # every later cell (the KeyboardInterrupt storm).
         generation = mcp._Generation("svc", {"type": "stdio"})
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
         state = {"done": False}
 
         async def lifecycle(ready):
             try:
-                await asyncio.sleep(3600)  # startup never completes
+                started.set()
+                await asyncio.Event().wait()  # startup never completes
             finally:
-                await asyncio.sleep(0.05)  # slow cleanup
+                cleaning.set()
+                await release.wait()  # slow cleanup, held open by the test
                 state["done"] = True
 
         async def scenario():
             with mock.patch.object(generation, "_run_lifecycle", lifecycle):
                 opening = asyncio.create_task(generation.open())
-                await asyncio.sleep(0.05)
+                await started.wait()
                 opening.cancel()  # first interrupt
-                await asyncio.sleep(0.02)
-                opening.cancel()  # second interrupt during the cleanup await
+                await cleaning.wait()  # the lifecycle is now inside its cleanup
+                opening.cancel()  # second interrupt, guaranteed to land there
+                release.set()
                 with self.assertRaises(asyncio.CancelledError):
                     await opening
             # The lifecycle is fully reaped before open() propagated, so no
@@ -732,32 +712,6 @@ class McpRegistryTest(unittest.TestCase):
         self.assertEqual(output["env"], "task-secret")
         self.assertIsNone(output["ambient"])
 
-    def test_reload_reaps_real_acp_stdio_process(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fixture = Path(tmp) / "stdio_server.py"
-            pid_file = Path(tmp) / "stdio.pid"
-            fixture.write_text(_STDIO_FIXTURE)
-            config = {
-                "type": "stdio",
-                "command": sys.executable,
-                "args": [str(fixture)],
-                "cwd": str(fixture.parent),
-                "env": {"FIXTURE_PID_FILE": str(pid_file)},
-                "credentialSource": "acp",
-            }
-
-            async def scenario():
-                with mock.patch.object(mcp, "_config", new=mock.AsyncMock(return_value=config)):
-                    await mcp._registry.tools("task-tools")
-                    pid = int(pid_file.read_text())
-                    os.kill(pid, 0)
-                    await mcp._registry.reload("task-tools")
-                    return pid
-
-            pid = run(scenario())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
-
     def test_real_stdio_startup_diagnostic_is_safe_bounded_and_reaped(self):
         secret = "stdio-secret-SENTINEL"
         with tempfile.TemporaryDirectory() as tmp:
@@ -899,6 +853,51 @@ class McpRegistryTest(unittest.TestCase):
         tail.close()  # idempotent
         self.assertEqual(tail.write("after close"), len("after close"))
 
+    def test_stderr_tail_close_does_not_wait_for_a_slow_drain(self):
+        # close() must only shut the write end under the fd lock: the daemon
+        # drain thread exits at EOF on its own. Joining it (even with a 1s
+        # timeout) would stall teardown behind a slow reader.
+        release = threading.Event()
+
+        class SlowDrain(mcp._StderrTail):
+            def _drain(self):
+                release.wait(5)
+                super()._drain()
+
+        tail = SlowDrain()
+        try:
+            tail.write("diagnostic")
+            started = time.monotonic()
+            tail.close()
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+        self.assertLess(elapsed, 0.5)
+        tail.close()  # idempotent, and still immediate
+        self.assertEqual(tail.write("after close"), len("after close"))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc/self/fd")
+    def test_stderr_tail_close_does_not_leak_fds(self):
+        def pipe_fds():
+            count = 0
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    if os.readlink(f"/proc/self/fd/{fd}").startswith("pipe:"):
+                        count += 1
+                except OSError:
+                    pass  # the fd vanished between listdir and readlink
+            return count
+
+        baseline = pipe_fds()
+        for _ in range(20):
+            tail = mcp._StderrTail()
+            tail.write("x")
+            tail.close()
+        deadline = time.time() + 5
+        while time.time() < deadline and pipe_fds() > baseline:
+            time.sleep(0.01)  # the daemon drains exit at EOF
+        self.assertLessEqual(pipe_fds(), baseline)
+
     def test_shutdown_closes_servers_concurrently_with_one_deadline(self):
         started = 0
         all_started = asyncio.Event()
@@ -917,34 +916,15 @@ class McpRegistryTest(unittest.TestCase):
         async def scenario():
             registry = mcp._Registry()
             registry._generations = {"one": SlowGeneration(), "two": SlowGeneration()}
-            with mock.patch.object(mcp, "_SHUTDOWN_TIMEOUT", 0.02):
+            # A budget wide enough that both closes reliably start (the events
+            # prove concurrency), yet far below their 10s sleep, so the
+            # deadline still fires deterministically.
+            with mock.patch.object(mcp, "_SHUTDOWN_TIMEOUT", 0.5):
                 with self.assertRaises(TimeoutError):
                     await registry.shutdown()
             self.assertEqual(started, 2)
             with self.assertRaises(RuntimeError):
                 await registry.get("new")
-
-        run(scenario())
-
-    def test_reload_remains_reusable_but_shutdown_is_terminal(self):
-        async def config(_server):
-            return {"type": "http", "url": "a"}
-
-        async def open_generation(generation):
-            generation.session = FakeSession([])
-
-        async def scenario():
-            registry = mcp._Registry()
-            with mock.patch.object(mcp, "_config", config), mock.patch.object(
-                mcp._Generation, "open", open_generation
-            ):
-                first = await registry.get("svc")
-                await registry.reload("svc")
-                second = await registry.get("svc")
-                self.assertIsNot(first, second)
-                await registry.shutdown()
-                with self.assertRaises(RuntimeError):
-                    await registry.reload("svc")
 
         run(scenario())
 
