@@ -1,11 +1,79 @@
 //! Disposable, generation-certified session window snapshots.
-use super::window::{WindowReadStats, WindowStats};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+use uh_types::session::FileEntry;
+
+/// Whole-branch accounting older than the retained suffix.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct WindowStats {
+    pub total_messages: u64,
+    pub user_messages: u64,
+    pub assistant_messages: u64,
+    pub tool_results: u64,
+    pub tool_calls: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    #[serde(with = "float_bits")]
+    pub cost: f64,
+}
+
+/// Actual source read ranges and sidecar bytes for this open.
+#[derive(Default, Clone, Debug)]
+pub struct WindowReadStats {
+    pub jsonl_bytes: u64,
+    pub jsonl_ranges: Vec<(u64, u64)>,
+    pub cache_bytes: u64,
+    pub cache_hit: bool,
+}
+
+/// Live-append folding of one durable row into the retained snapshot: the
+/// same fold a full walk performs, applied as rows land.
+pub(in crate::session) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
+    if !matches!(
+        entry,
+        FileEntry::Header { .. }
+            | FileEntry::ModelChange { .. }
+            | FileEntry::ThinkingLevelChange { .. }
+            | FileEntry::ServiceTierChange { .. }
+    ) {
+        snapshot.non_bootstrap = true;
+    }
+    if let Some(todo) = crate::todos::persisted_todo_state(entry) {
+        snapshot.todo = Some(todo);
+    }
+    match entry {
+        FileEntry::ThinkingLevelChange { payload, .. } => {
+            snapshot.thinking.clone_from(&payload.thinking_level);
+            snapshot.thinking_present = true;
+        }
+        FileEntry::ServiceTierChange { payload, .. } => {
+            snapshot.tier = payload.service_tier;
+            snapshot.tier_present = true;
+        }
+        FileEntry::ModelChange { payload, .. } => {
+            snapshot.model = Some((payload.provider.clone(), payload.model_id.clone()));
+        }
+        FileEntry::Message { message, .. } => {
+            snapshot.message_count += 1;
+            if let uh_types::session::AgentMessage::Assistant(message) = message {
+                snapshot.model = Some((message.provider.clone(), message.model.clone()));
+            }
+            if snapshot.first_user.is_none()
+                && matches!(message, uh_types::session::AgentMessage::User(_))
+            {
+                snapshot.first_user = serde_json::to_value(message).ok();
+            }
+        }
+        _ => {}
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Generation {
@@ -397,7 +465,7 @@ pub fn append_cached(path: &Path, bytes: &[u8], ownership: AppendOwnership) -> i
             return Ok(());
         }
         id.clone_into(&mut snapshot.leaf);
-        super::window::update_snapshot(snapshot, &entry);
+        update_snapshot(snapshot, &entry);
     }
     snapshot.generation = generation;
     Ok(())

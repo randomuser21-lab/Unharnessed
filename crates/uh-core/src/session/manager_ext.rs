@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use uh_types::session::{CustomMessageEntry, FileEntry, GitContext, GitStateEntry, LabelEntry};
 
 use super::manager::SessionManager;
-use super::CONTENT_ENTRY_TYPES;
+use super::{entry_type, CONTENT_ENTRY_TYPES};
 
 impl SessionManager {
     /// True when the session holds user-meaningful content beyond the default
@@ -217,25 +217,6 @@ impl SessionManager {
     /// Reset the leaf to the root (next append starts a new root branch).
     pub fn reset_leaf(&mut self) {
         self.set_leaf_id(None);
-    }
-}
-
-pub(super) fn entry_type(entry: &FileEntry) -> &'static str {
-    match entry {
-        FileEntry::Header { .. } => "session",
-        FileEntry::Message { .. } => "message",
-        FileEntry::ThinkingLevelChange { .. } => "thinking_level_change",
-        FileEntry::ServiceTierChange { .. } => "service_tier_change",
-        FileEntry::ModelChange { .. } => "model_change",
-        FileEntry::Compaction { .. } => "compaction",
-        FileEntry::Custom { .. } => "custom",
-        FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
-        FileEntry::CustomMessage { .. } => "custom_message",
-        FileEntry::Label { .. } => "label",
-        FileEntry::SessionInfo { .. } => "session_info",
-        FileEntry::SessionState { .. } => "session_state",
-        FileEntry::GitState { .. } => "git_state",
-        FileEntry::Unknown { .. } => "unknown",
     }
 }
 

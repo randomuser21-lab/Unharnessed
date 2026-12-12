@@ -16,10 +16,9 @@ use super::{
         apply_attributions, entry_assistant_model, entry_custom_type, entry_kind,
         entry_message_is_user, fold_older_message,
     },
-    older_path::{OlderPathUsage, WindowStats},
-    read_stats::WindowReadStats,
+    older_path::OlderPathUsage,
     reverse_lines::ReverseLines,
-    SessionContext, WindowedSessionStore, MAX_WINDOW_BYTES,
+    SessionContext, WindowReadStats, WindowStats, WindowedSessionStore, MAX_WINDOW_BYTES,
 };
 
 impl WindowedSessionStore {

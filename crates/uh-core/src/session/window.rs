@@ -13,13 +13,12 @@ use super::{build_session_context, SessionContext};
 mod entries;
 mod older_path;
 mod open;
-mod read_stats;
 mod reverse_lines;
+#[cfg(test)]
 mod snapshot;
 
-pub use older_path::WindowStats;
-pub use read_stats::WindowReadStats;
-pub(super) use snapshot::update_snapshot;
+pub(super) use super::window_cache::update_snapshot;
+pub use super::window_cache::{WindowReadStats, WindowStats};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Upper bound on the retained transcript suffix a warm snapshot open will
@@ -42,8 +41,8 @@ pub struct WindowedSessionStore {
     full: bool,
     snapshot: Snapshot,
     reads: WindowReadStats,
-    /// The retained typed rows were handed to the owning
-    /// [`super::manager::SessionManager`] ([`Self::take_retained`]): the
+    /// The retained typed rows were handed to the owning session manager
+    /// ([`Self::take_retained`]): the
     /// window still folds appends into its snapshot stats and serves its
     /// settings/metadata lookups, but its transcript context is the
     /// manager's `file_entries`. Keeping a second resident copy of the
@@ -56,8 +55,8 @@ pub struct WindowedSessionStore {
 }
 
 impl WindowedSessionStore {
-    /// Move the retained typed rows out for a one-copy adoption
-    /// ([`super::manager::SessionManager::adopt_window`]): the manager owns
+    /// Move the retained typed rows out for a one-copy adoption (the
+    /// manager's `adopt_window`): the manager owns
     /// the parsed trees from here on. Raw JSONL lines are no longer retained
     /// — the file itself is the durable raw copy — so the second tuple slot
     /// stays empty (kept only for the adoption call site's shape). The

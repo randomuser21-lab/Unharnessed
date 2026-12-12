@@ -71,7 +71,7 @@ impl SessionManager {
         tracing::debug!(
             event = "session_appended",
             session_id = %self.session_id,
-            kind = crate::session::manager_ext::entry_type(entry),
+            kind = crate::session::entry_type(entry),
             entries = self.file_entries.len(),
         );
         Ok(())

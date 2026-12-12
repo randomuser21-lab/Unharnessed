@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use uh_types::session::FileEntry;
 
-use super::older_path::{OlderPathUsage, WindowStats};
+use super::older_path::OlderPathUsage;
+use super::WindowStats;
 
 /// The wire `type` tag of `entry` (the `kind` the walk matches on). Known
 /// variants return their canonical `snake_case` tag; an `Unknown` row returns

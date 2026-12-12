@@ -28,6 +28,30 @@ pub const CONTENT_ENTRY_TYPES: [&str; 9] = [
     "compaction",
 ];
 
+/// The wire `type` tag of a row: the classification the append log names and
+/// the content test matches on. A pure function of the shared row enum, kept
+/// beside [`CONTENT_ENTRY_TYPES`] so the writer's append path does not reach
+/// into the query extension that also reads it.
+#[must_use]
+pub(crate) fn entry_type(entry: &FileEntry) -> &'static str {
+    match entry {
+        FileEntry::Header { .. } => "session",
+        FileEntry::Message { .. } => "message",
+        FileEntry::ThinkingLevelChange { .. } => "thinking_level_change",
+        FileEntry::ServiceTierChange { .. } => "service_tier_change",
+        FileEntry::ModelChange { .. } => "model_change",
+        FileEntry::Compaction { .. } => "compaction",
+        FileEntry::Custom { .. } => "custom",
+        FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
+        FileEntry::CustomMessage { .. } => "custom_message",
+        FileEntry::Label { .. } => "label",
+        FileEntry::SessionInfo { .. } => "session_info",
+        FileEntry::SessionState { .. } => "session_state",
+        FileEntry::GitState { .. } => "git_state",
+        FileEntry::Unknown { .. } => "unknown",
+    }
+}
+
 /// ISO-8601 timestamp -> unix milliseconds (best effort, UTC assumed).
 #[must_use]
 pub fn timestamp_to_millis(timestamp: &str) -> u64 {
