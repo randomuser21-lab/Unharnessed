@@ -18,7 +18,7 @@ struct Marks {
     underline: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Cell {
     ch: char,
     more: Option<Arc<str>>,
@@ -94,12 +94,6 @@ pub(crate) struct Canvas {
     /// two pages of the same size and hash show the same cells, so a frame
     /// is told from the last in O(1) instead of cell by cell.
     hash: u64,
-}
-
-impl PartialEq for Canvas {
-    fn eq(&self, other: &Canvas) -> bool {
-        self.width == other.width && self.height == other.height && self.cells == other.cells
-    }
 }
 
 impl Canvas {
