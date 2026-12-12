@@ -55,16 +55,6 @@ pub enum McpRecordStatus {
     Error,
 }
 
-impl McpRecordStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            McpRecordStatus::Connected => "connected",
-            McpRecordStatus::Pending => "pending",
-            McpRecordStatus::Error => "error",
-        }
-    }
-}
-
 /// The connections file: `{ "version": 1, "connections": { id: record } }`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,11 +120,6 @@ impl McpConnectionStore {
         records
     }
 
-    /// One record by connectionId.
-    pub fn get(&self, connection_id: &str) -> Option<&McpConnectionRecord> {
-        self.records.get(connection_id)
-    }
-
     /// Insert or update one record (locked read-modify-write: the on-disk
     /// state wins for every OTHER id first). Install paths and tests that
     /// build records by hand.
@@ -152,45 +137,6 @@ impl McpConnectionStore {
         })?;
         tracing::info!(event = "mcp_disconnect", server = connection_id);
         Ok(())
-    }
-
-    /// Apply one verification outcome under the shared guard: a stale probe
-    /// (the credential changed) never marks a newer grant or a logged-out
-    /// connection verified — the result is discarded and the caller is
-    /// told. A fresh install (no record yet) commits only when the probe's
-    /// credential is still the stored one; a vanished record (removed
-    /// mid-probe) commits nothing.
-    pub fn apply_verify_result(
-        &mut self,
-        record: &McpConnectionRecord,
-        still_current: bool,
-    ) -> Result<bool, anyhow::Error> {
-        let connection_id = record.connection_id.clone();
-        let mut committed = false;
-        self.with_disk_state(|records| {
-            match records.get(&connection_id) {
-                None if still_current => {
-                    // A fresh install creates the record.
-                    records.insert(connection_id.clone(), record.clone());
-                    committed = true;
-                }
-                Some(existing) if existing.attempt_id.is_none() && still_current => {
-                    records.insert(connection_id.clone(), record.clone());
-                    committed = true;
-                }
-                _ => {}
-            }
-        })?;
-        if committed {
-            tracing::info!(
-                event = "mcp_connect",
-                server = %record.connection_id,
-                service = %record.service_id,
-                status = record.status.as_str(),
-                count = record.tool_count.unwrap_or(0)
-            );
-        }
-        Ok(committed)
     }
 
     /// Locked read-modify-write: reload the disk state, apply the change,
@@ -250,29 +196,6 @@ fn write_records(
     });
     atomic_write(path, &serde_json::to_string_pretty(&doc)?)?;
     Ok(())
-}
-
-/// A fresh pending record for one connection (verification fills the rest).
-pub fn new_pending_record(
-    connection_id: &str,
-    service_id: &str,
-    label: &str,
-    endpoint: &str,
-) -> McpConnectionRecord {
-    let now = super::now_ms();
-    McpConnectionRecord {
-        connection_id: connection_id.to_string(),
-        service_id: service_id.to_string(),
-        endpoint: endpoint.to_string(),
-        label: label.to_string(),
-        status: McpRecordStatus::Pending,
-        created_at: now,
-        updated_at: now,
-        verified_at: None,
-        tool_count: None,
-        last_error: None,
-        attempt_id: None,
-    }
 }
 
 #[cfg(test)]
