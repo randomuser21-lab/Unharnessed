@@ -49,6 +49,23 @@ fn iso_stamp_is_utc_epoch() {
     assert_eq!(format_iso(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
 }
 
+#[test]
+fn iso_stamp_formats_a_clock_before_1970() {
+    // Finding #31: a pre-epoch clock saturated to 1970-01-01, which is
+    // indistinguishable from a real epoch and chronologically wrong.
+    assert_eq!(format_iso(-1), "1969-12-31T23:59:59.999Z");
+    assert_eq!(format_iso(-86_400_000), "1969-12-31T00:00:00.000Z");
+    assert_eq!(format_iso(-2_208_988_800_000), "1900-01-01T00:00:00.000Z");
+}
+
+#[test]
+fn iso_stamp_uses_the_js_extended_year_outside_four_digits() {
+    // Finding #33: `{year:04}` emitted "10000-01-01" where
+    // `Date.prototype.toISOString` emits "+010000-01-01".
+    assert_eq!(format_iso(253_402_300_799_999), "9999-12-31T23:59:59.999Z");
+    assert_eq!(format_iso(253_402_300_800_000), "+010000-01-01T00:00:00.000Z");
+}
+
 // ---------------------------------------------------------------------------
 // Rotation
 // ---------------------------------------------------------------------------
