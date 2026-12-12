@@ -91,6 +91,21 @@ pub enum AcpEngineEvent {
         tokens_before: Option<u64>,
         summary: Option<String>,
     },
+    /// One compression block was journaled (the dynamic compaction's fold).
+    ContextFold {
+        block_id: String,
+        refs: Vec<String>,
+        tokens_before: u64,
+        tokens_after: u64,
+        gain: u64,
+    },
+    /// A context nudge was armed for the next request.
+    ContextNudge { band: u64, text: String },
+    /// The forced compaction turn was admitted.
+    ContextCompactionRequest {
+        band: Option<u64>,
+        escalation: bool,
+    },
 }
 
 impl AcpEngineEvent {
@@ -107,6 +122,9 @@ impl AcpEngineEvent {
             Self::ToolExecutionStart { .. } => "tool_start",
             Self::ToolExecutionEnd { .. } => "tool_end",
             Self::CompactionEnd { .. } => "compaction_end",
+            Self::ContextFold { .. } => "context_fold",
+            Self::ContextNudge { .. } => "context_nudge",
+            Self::ContextCompactionRequest { .. } => "context_compaction_request",
         }
     }
 }
@@ -214,6 +232,44 @@ pub fn acp_updates_for_event(
                     tokens_before: *tokens_before,
                     summary: summary.clone(),
                 }),
+                ..Default::default()
+            })]
+        }
+        AcpEngineEvent::ContextFold {
+            block_id,
+            refs,
+            tokens_before,
+            tokens_after,
+            gain,
+        } => {
+            vec![session_info_update(&UnharnessedSessionMeta {
+                context_fold: Some(super::meta::UnharnessedContextFoldMeta {
+                    block_id: block_id.clone(),
+                    refs: refs.clone(),
+                    tokens_before: *tokens_before,
+                    tokens_after: *tokens_after,
+                    gain: *gain,
+                }),
+                ..Default::default()
+            })]
+        }
+        AcpEngineEvent::ContextNudge { band, text } => {
+            vec![session_info_update(&UnharnessedSessionMeta {
+                context_nudge: Some(super::meta::UnharnessedContextNudgeMeta {
+                    band: *band,
+                    text: text.clone(),
+                }),
+                ..Default::default()
+            })]
+        }
+        AcpEngineEvent::ContextCompactionRequest { band, escalation } => {
+            vec![session_info_update(&UnharnessedSessionMeta {
+                context_compaction_request: Some(
+                    super::meta::UnharnessedContextCompactionRequestMeta {
+                        band: *band,
+                        escalation: *escalation,
+                    },
+                ),
                 ..Default::default()
             })]
         }
@@ -540,6 +596,67 @@ mod tests {
         assert_eq!(
             meta_of(&updates[0].to_bare_value())["compaction"],
             json!({})
+        );
+    }
+
+    // D2a: the three dynamic-compaction events, once each, with their fields
+    // under the namespace (failure list E1–E6 of the tranche).
+    #[test]
+    fn a_journaled_fold_maps_to_one_context_fold_update() {
+        let values = update_values(&AcpEngineEvent::ContextFold {
+            block_id: "b3".into(),
+            refs: vec!["m00012".into(), "m00019".into()],
+            tokens_before: 9_000,
+            tokens_after: 400,
+            gain: 8_600,
+        });
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0]["sessionUpdate"], "session_info_update");
+        assert_eq!(
+            meta_of(&values[0])["context_fold"],
+            json!({
+                "blockId": "b3",
+                "refs": ["m00012", "m00019"],
+                "tokensBefore": 9_000,
+                "tokensAfter": 400,
+                "gain": 8_600,
+            })
+        );
+        // No summary, no entry text: an event carries ids and counts only.
+        let payload = meta_of(&values[0])["context_fold"].clone();
+        assert_eq!(payload.as_object().map(serde_json::Map::len), Some(5));
+    }
+
+    #[test]
+    fn a_nudge_maps_to_the_band_and_the_exact_text_only() {
+        let values = update_values(&AcpEngineEvent::ContextNudge {
+            band: 75,
+            text: "the rendered nudge".into(),
+        });
+        assert_eq!(
+            meta_of(&values[0])["context_nudge"],
+            json!({ "band": 75, "text": "the rendered nudge" })
+        );
+    }
+
+    #[test]
+    fn the_forced_turn_event_distinguishes_an_escalation_from_a_command() {
+        let escalation = update_values(&AcpEngineEvent::ContextCompactionRequest {
+            band: Some(45),
+            escalation: true,
+        });
+        assert_eq!(
+            meta_of(&escalation[0])["context_compaction_request"],
+            json!({ "band": 45, "escalation": true })
+        );
+        // A `/compact` below every band names no band at all.
+        let command = update_values(&AcpEngineEvent::ContextCompactionRequest {
+            band: None,
+            escalation: false,
+        });
+        assert_eq!(
+            meta_of(&command[0])["context_compaction_request"],
+            json!({ "escalation": false })
         );
     }
 

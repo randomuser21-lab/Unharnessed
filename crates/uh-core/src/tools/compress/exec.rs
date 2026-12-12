@@ -60,6 +60,15 @@
 //! 13. a failed `compress` result is not protected metadata, a succeeded one is;
 //! 14. media with a re-access handle appends the handle to the stored summary
 //!     and names it in the receipt; media with no handle refuses the batch.
+//!
+//! The forcing scale's window (D2a):
+//! 15. a call outside the window a nudge opened is refused and journals
+//!     nothing (the gate runs before the parser, so no stage has run);
+//! 16. a fold that LANDS refreshes the window instead of spending it, so a
+//!     second range right after the first is as legitimate as the first;
+//! 17. a refusal for any other reason (too small, protected, straddling a
+//!     block) leaves the window exactly as it was;
+//! 18. the out-of-window refusal says what to do and never a percentage.
 
 use std::collections::{HashMap, HashSet};
 
@@ -70,6 +79,7 @@ use super::content::{self, Request};
 use super::plan::{self, Media, Outcome, Role, ServedEntry};
 use super::range::{self, NOTHING_TO_DO};
 use crate::context::CompressionBlock;
+use crate::session_engine::compaction_arms::WindowCredit;
 use crate::session::manager::{format_iso_now, SessionManager};
 
 /// The receipt prefixes that mark an exchange as having applied NOTHING: the
@@ -89,6 +99,25 @@ pub struct Receipt {
     /// Whether a block row was journaled (the caller must then rebuild the
     /// live loop context; a refusal or a no-op changes nothing).
     pub applied: bool,
+    /// The block that landed, when one did: what a transport publishes as the
+    /// session's `context_fold` event. `None` on every refusal and no-op, so a
+    /// transport can never announce a fold that wrote nothing.
+    pub fold: Option<FoldEvent>,
+}
+
+/// One journaled block, in the shape an observability surface needs (no
+/// summary: a block's text is context, not an event).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldEvent {
+    pub block_id: String,
+    /// The covered rows' persisted refs, in branch order.
+    pub refs: Vec<String>,
+    /// The covered rows' token estimate.
+    pub tokens_before: u64,
+    /// The stored summary's token estimate.
+    pub tokens_after: u64,
+    /// `tokens_before - tokens_after`.
+    pub gain: u64,
 }
 
 impl Receipt {
@@ -97,6 +126,7 @@ impl Receipt {
         Self {
             text: format!("[Compression refused: {text}]"),
             applied: false,
+            fold: None,
         }
     }
 
@@ -111,9 +141,17 @@ impl Receipt {
         Self {
             text,
             applied: false,
+            fold: None,
         }
     }
 }
+
+/// The refusal a call outside the nudge window gets: it says what makes a fold
+/// legitimate and where the foldable ranges are, and never how full the context
+/// is (the band is a threshold, not a percentage of the context).
+pub const NO_WINDOW_REFUSAL: &str = "compress is only legitimate inside the window a context nudge \
+opens. Keep working on the task; the engine nudges you when folding is worth it, and \
+`acp_status` lists the ranges available then. Nothing was folded.";
 
 /// One addressable row of the compression branch: the executor's copy, so the
 /// [`ServedEntry`] borrows below own their data.
@@ -157,7 +195,13 @@ pub fn execute(
     session: &mut SessionManager,
     call_id: &str,
     content: &str,
+    window: &WindowCredit,
 ) -> anyhow::Result<Receipt> {
+    // The forcing scale's one gate, and it runs first: outside the window the
+    // call is refused before any stage parsed, resolved or wrote anything.
+    if !window.is_open() {
+        return Ok(Receipt::refused(NO_WINDOW_REFUSAL));
+    }
     let request = match content::parse(content) {
         Ok(request) => request,
         Err(error) => return Ok(Receipt::refused(error)),
@@ -225,9 +269,20 @@ pub fn execute(
         created_at: format_iso_now(),
     };
     session.append_compression_block(&block)?;
+    // The fold LANDED: the window is refreshed, never spent — folding is what
+    // the window asked for, so the next consumed range is as legitimate as
+    // this one. (A refusal returned above leaves the credit untouched.)
+    window.open();
     Ok(Receipt {
         text: fold_receipt(&block_id, &plan),
         applied: true,
+        fold: Some(FoldEvent {
+            block_id,
+            refs: plan.covered_ids.clone(),
+            tokens_before: u64::from(plan.covered_tokens),
+            tokens_after: u64::from(plan.summary_tokens),
+            gain: u64::try_from(plan.net_gain).unwrap_or_default(),
+        }),
     })
 }
 
@@ -457,7 +512,9 @@ fn fold_receipt(block_id: &str, plan: &plan::FoldPlan) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute, Receipt, FAILED_PREFIXES};
+    use super::{execute, Receipt, FAILED_PREFIXES, NO_WINDOW_REFUSAL};
+    use crate::session_engine::compaction_arms::window::WINDOW_TURNS;
+    use crate::session_engine::compaction_arms::WindowCredit;
     use crate::context::{BlockJournal, CompressionBlock};
     use crate::session::manager::SessionManager;
     use uh_types::session::AgentMessage;
@@ -567,9 +624,17 @@ mod tests {
             .count()
     }
 
+    /// An open window: the state every foldable test needs (the gate itself is
+    /// covered by the 15–18 battery below).
+    fn open_window() -> WindowCredit {
+        let window = WindowCredit::default();
+        window.open();
+        window
+    }
+
     fn fold(session: &mut SessionManager, call: &str, ranges: &str, summary: &str) -> Receipt {
         let content = format!("{ranges} folded\n{summary}");
-        execute(session, call, &content).expect("executor")
+        execute(session, call, &content, &open_window()).expect("executor")
     }
 
     /// The shape every foldable test uses: 12 rows of 700 tokens, so the recent
@@ -825,6 +890,122 @@ mod tests {
             })
             .expect("the succeeded exchange");
         assert!(!succeeded.tool_failed, "a fold stays protected");
+    }
+
+    // 15: outside the window the call is refused and journals nothing, even
+    // when its ranges would fold cleanly in one.
+    #[test]
+    fn e15_outside_the_window_refuses_and_writes_nothing() {
+        let (mut session, refs) = foldable();
+        let closed = WindowCredit::default();
+        let before = session.retained_entries().len();
+        let ranges = format!("{}–{}", refs[0], refs[1]);
+        let receipt = execute(
+            &mut session,
+            "call-1",
+            &format!("{ranges} folded\nthe first two messages here"),
+            &closed,
+        )
+        .expect("executor");
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert!(
+            receipt.text.starts_with("[Compression refused:"),
+            "{}",
+            receipt.text
+        );
+        assert_eq!(receipt.fold, None, "no fold event for a refusal");
+        assert_eq!(session.retained_entries().len(), before);
+        assert_eq!(block_rows(&session), 0);
+        assert_eq!(session.next_compression_block_id(), "b1");
+    }
+
+    // 16: a fold that lands refreshes the window instead of spending it.
+    #[test]
+    fn e16_a_landed_fold_refreshes_the_window() {
+        // 20 rows of 700 tokens: the recent tail keeps the last 7, so two
+        // disjoint multi-row ranges stay above the 1 250-token floor.
+        let mut session = new_session();
+        let refs = seed(&mut session, 20, 700);
+        let window = open_window();
+        // Spend 3 turns of the 20-turn credit, then fold.
+        for _ in 0..3 {
+            window.tick();
+        }
+        assert_eq!(window.turns_left(), WINDOW_TURNS - 3);
+        let receipt = execute(
+            &mut session,
+            "call-1",
+            &format!(
+                "{}–{} folded\n## Summary\nThe first four messages, summarised in enough words to \
+                 pass the summary floor.",
+                refs[0], refs[3]
+            ),
+            &window,
+        )
+        .expect("executor");
+        assert!(receipt.applied, "{}", receipt.text);
+        assert_eq!(window.turns_left(), WINDOW_TURNS, "refreshed, not spent");
+        assert!(window.is_open());
+        // …and the very next fold is legitimate too.
+        let second = execute(
+            &mut session,
+            "call-2",
+            &format!(
+                "{}–{} folded\n## Summary\nThe three messages after the first block, summarised \
+                 in enough words to pass the summary floor.",
+                refs[4], refs[6]
+            ),
+            &window,
+        )
+        .expect("executor");
+        assert!(second.applied, "{}", second.text);
+        assert_eq!(block_count(&session), 2, "two blocks, two folds");
+    }
+
+    fn block_count(session: &SessionManager) -> usize {
+        blocks(session).len()
+    }
+
+    // 17: a refusal for another reason leaves the credit exactly as it was,
+    // and a closed window is never opened by a refusal.
+    #[test]
+    fn e17_other_refusals_do_not_spend_the_credit() {
+        let mut session = new_session();
+        let refs = seed(&mut session, 12, 600);
+        let window = open_window();
+        window.tick();
+        let left = window.turns_left();
+        // Under the coverage floor: a refusal, not a fold.
+        let receipt = execute(
+            &mut session,
+            "call-1",
+            &format!("{} folded\na summary that says nothing useful", refs[0]),
+            &window,
+        )
+        .expect("executor");
+        assert!(!receipt.applied, "{}", receipt.text);
+        assert_eq!(window.turns_left(), left, "a refusal spends nothing");
+
+        // The same call with the window closed writes nothing and opens nothing.
+        let closed = WindowCredit::default();
+        let receipt = execute(
+            &mut session,
+            "call-2",
+            &format!("{} folded\na summary that says nothing useful", refs[0]),
+            &closed,
+        )
+        .expect("executor");
+        assert!(!receipt.applied);
+        assert!(!closed.is_open());
+    }
+
+    // 18: the out-of-window refusal says what to do and leaks no percentage.
+    #[test]
+    fn e18_the_window_refusal_is_actionable_and_percentage_free() {
+        assert!(NO_WINDOW_REFUSAL.contains("nudge"));
+        assert!(NO_WINDOW_REFUSAL.contains("acp_status"));
+        assert!(!NO_WINDOW_REFUSAL.contains('%'));
+        assert!(!NO_WINDOW_REFUSAL.contains("window of "));
     }
 
     // 14: a media handle rides the stored summary and the receipt; media with

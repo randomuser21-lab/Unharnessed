@@ -53,8 +53,17 @@ fn write_agent_driven_settings(home: &Path) {
         // bodies stay small enough that the whole file runs in seconds: this
         // battery spawns real processes and must not starve the suite it
         // shares a machine with.
-        serde_json::json!({ "compaction": { "agentDriven": true, "keepRecentTokens": 3_000 } })
-            .to_string(),
+        // D2a: a fold is only legitimate inside the window a nudge opens, so
+        // the runs that fold also pin a raw window their context crosses (see
+        // the scripts) and keep the combined input+output ceiling at its floor.
+        serde_json::json!({
+            "compaction": {
+                "agentDriven": true,
+                "keepRecentTokens": 3_000,
+                "reserveTokens": 4_096,
+            }
+        })
+        .to_string(),
     )
     .unwrap();
 }
@@ -215,12 +224,12 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
 
     // Three 3 000-token exchanges: the protected tail (last 3 messages / 5 000
     // tokens) keeps the newest rows visible, so the opening ones fold.
-    let first = blob("FIRST PROMPT", "folded-row-1", 8_000);
-    let first_answer = blob("FIRST ANSWER", "folded-row-2", 8_000);
-    let second = blob("SECOND PROMPT", "folded-row-3", 8_000);
-    let second_answer = blob("SECOND ANSWER", "visible-answer", 8_000);
-    let third = blob("THIRD PROMPT", "visible-prompt", 8_000);
-    let third_answer = blob("THIRD ANSWER", "later-answer", 8_000);
+    let first = blob("FIRST PROMPT", "folded-row-1", 10_000);
+    let first_answer = blob("FIRST ANSWER", "folded-row-2", 10_000);
+    let second = blob("SECOND PROMPT", "folded-row-3", 10_000);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 10_000);
+    let third = blob("THIRD PROMPT", "visible-prompt", 10_000);
+    let third_answer = blob("THIRD ANSWER", "later-answer", 10_000);
     let bodies = [
         ("folded-row-1", &first),
         ("folded-row-2", &first_answer),
@@ -252,6 +261,8 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
         FIRST ANSWER, and the second prompt was acknowledged; the FRENCH-OMELETTE is mentioned \
         nowhere else.";
     let script = serde_json::json!({
+        "contextWindow": 26_500,
+        "maxTokens": 512,
         "responses": [
             call("compress", &serde_json::json!({ "content": format!("{range} the opening\n{summary}") })),
             { "text": "folded" },
@@ -490,16 +501,17 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    let first = blob("FIRST PROMPT", "needle-in-the-original", 8_000);
-    let answer = blob("FIRST ANSWER", "folded-row-2", 8_000);
-    let second = blob("SECOND PROMPT", "folded-row-3", 8_000);
-    let second_answer = blob("SECOND ANSWER", "visible-answer", 8_000);
-    let third = blob("THIRD PROMPT", "visible-prompt", 8_000);
+    let first = blob("FIRST PROMPT", "needle-in-the-original", 10_000);
+    let answer = blob("FIRST ANSWER", "folded-row-2", 10_000);
+    let second = blob("SECOND PROMPT", "folded-row-3", 10_000);
+    let second_answer = blob("SECOND ANSWER", "visible-answer", 10_000);
+    let third = blob("THIRD PROMPT", "visible-prompt", 10_000);
+    let third_answer = blob("THIRD ANSWER", "later-answer", 10_000);
     let script = serde_json::json!({
         "responses": [
             { "text": answer },
             { "text": second_answer },
-            { "text": "noted" },
+            { "text": third_answer },
         ]
     });
     let (_, stderr, code) = run_in_home(
@@ -511,6 +523,8 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
     let (range, _covered) = foldable_range(home.path(), "how is the context?");
     // The fold, whose summary mentions a motif the ORIGINALS do not carry.
     let script = serde_json::json!({
+        "contextWindow": 26_500,
+        "maxTokens": 512,
         "responses": [
             call("compress", &serde_json::json!({ "content": format!(
                 "{range} the opening\n## Summary\nThe user opened with FIRST PROMPT and the \
@@ -612,6 +626,8 @@ fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
     let summary = "## Summary\nThe conversation opened with PROMPT1 through PROMPT5 and their \
         answers; no other motif matters here.";
     let script = serde_json::json!({
+        "contextWindow": 33_000,
+        "maxTokens": 512,
         "responses": [
             call("compress", &serde_json::json!({ "content": format!("{range} the opening\n{summary}") })),
             { "echoContext": true },

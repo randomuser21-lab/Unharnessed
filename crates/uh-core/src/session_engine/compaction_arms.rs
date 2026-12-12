@@ -15,9 +15,13 @@ use super::{
     TrailingAssistantFilter,
 };
 
-// The arms are one concern of the session; the helpers they lean on and
-// their tests are children of this module.
+// The arms are one concern of the session; the helpers they lean on, the
+// window credit / notification queue of the forcing scale, and their tests
+// are children of this module.
 mod helpers;
+pub mod window;
+
+pub use window::{AcpNotification, NotificationSink, WindowCredit};
 
 // The typed loop/session conversion pair is also reached through this
 // path by `compact_session::acp` and `session_commands`.
@@ -35,6 +39,7 @@ async fn boundary_decision(
     window: u64,
     policy: ForcingPolicy,
     settings: &compaction::CompactionSettings,
+    runtime: Option<&super::compact_session::acp::AcpRuntime>,
 ) -> nudge::BoundaryOutcome {
     let view = {
         let session = session.lock().await;
@@ -78,12 +83,18 @@ async fn boundary_decision(
             "Context breakdown: ~{} tokens in the request context, window {}",
             view.estimate_tokens, window
         );
-        next.pending = Some(nudge::render_nudge(
-            band.voice(),
-            &breakdown,
-            view.ranges,
-            "",
-        ));
+        let text = nudge::render_nudge(band.voice(), &breakdown, view.ranges, "");
+        if let Some(runtime) = runtime {
+            // One event per crossing (the crossing state above is what makes
+            // this fire once), and the window the model may fold in opens
+            // with it.
+            runtime.notifications().push(AcpNotification::Nudge {
+                band,
+                text: text.clone(),
+            });
+            runtime.window_credit().open();
+        }
+        next.pending = Some(text);
     }
     *state = next;
     outcome
@@ -245,6 +256,14 @@ impl AgentSession {
         false
     }
 
+    /// The agent-driven compaction runtime, when the session has one: the same
+    /// handle the `compress` tool bridge carries, which is how a transport
+    /// reaches the forcing scale's window credit and notification queue.
+    #[must_use]
+    pub fn acp_runtime(&self) -> Option<&Arc<super::compact_session::acp::AcpRuntime>> {
+        self.acp.as_ref()
+    }
+
     /// Install the agent-driven compaction runtime (billion-context style): the
     /// turn boundary reads its window / keep-recent budget and compressible spans
     /// to build the adoption nudge. `None` (agent-driven compaction off) leaves
@@ -275,6 +294,7 @@ impl AgentSession {
             model.context_window,
             self.forcing_policy(),
             &settings,
+            self.acp.as_deref(),
         )
         .await;
         compaction_trace::trace(
@@ -302,6 +322,9 @@ impl AgentSession {
         let forcing = Arc::clone(&self.forcing);
         let nudge_state = Arc::clone(&self.nudge);
         let session = Arc::clone(&self.session);
+        // The forcing scale's observability: the same runtime the boundary
+        // seam publishes through.
+        let runtime = self.acp.clone();
         let hook: uh_agent::agent_loop::GetContinuationMessagesFn =
             Arc::new(move |_context, _signal| {
                 let settings = Arc::clone(&settings);
@@ -309,6 +332,7 @@ impl AgentSession {
                 let forcing = Arc::clone(&forcing);
                 let nudge_state = Arc::clone(&nudge_state);
                 let session = Arc::clone(&session);
+                let runtime = runtime.clone();
                 Box::pin(async move {
                     let policy = *forcing
                         .read()
@@ -338,6 +362,7 @@ impl AgentSession {
                         model.context_window,
                         policy,
                         &settings,
+                        runtime.as_deref(),
                     )
                     .await;
                     if !outcome.force {
@@ -349,6 +374,16 @@ impl AgentSession {
                             "band": outcome.band.map(nudge::NudgeBand::ratio),
                         }),
                     );
+                    if let Some(runtime) = runtime.as_deref() {
+                        // The escalation's one event, emitted where the turn
+                        // is actually admitted (a boundary that merely decided
+                        // force admits nothing).
+                        runtime.notifications().push(AcpNotification::CompactionRequest {
+                            band: outcome.band,
+                            escalation: true,
+                        });
+                        runtime.window_credit().open();
+                    }
                     let row = crate::session_engine::messages::
                         create_context_compaction_request_message();
                     Ok(session_message_to_loop(&SessionAgentMessage::Custom(row))
@@ -387,13 +422,14 @@ impl AgentSession {
             .map_or(0, |model| model.context_window);
         // Mark the escalation as issued so the automatic seam does not repeat
         // it inside this band.
-        {
+        let band = {
             let view = {
                 let session = self.session.lock().await;
                 helpers::nudge_view(&session.active_context(), settings.keep_recent_tokens)
             };
+            let band = nudge::band_for(view.estimate_tokens, window);
             let mut state = self.nudge.lock().await;
-            if let Some(band) = nudge::band_for(view.estimate_tokens, window) {
+            if let Some(band) = band {
                 state.last_band = Some(band);
                 state.forced = Some(nudge::ForcedTurn {
                     band,
@@ -401,11 +437,23 @@ impl AgentSession {
                     honored: false,
                 });
             }
-        }
+            band
+        };
         let row = crate::session_engine::messages::create_context_compaction_request_message();
         let Some(message) = session_message_to_loop(&SessionAgentMessage::Custom(row)) else {
             return Ok(false);
         };
+        if let Some(runtime) = self.acp.as_deref() {
+            // `/compact` admits the same turn the escalation does, and the
+            // event says which one this is: a user command, not an escalation.
+            // It opens the window like a nudge does — the user asked for
+            // exactly that fold.
+            runtime.notifications().push(AcpNotification::CompactionRequest {
+                band,
+                escalation: false,
+            });
+            runtime.window_credit().open();
+        }
         // The explicit command is not an escalation: `forceTurn = false`
         // silences the automatic turn, not the user's own request. The turn is
         // awaited (like `/compact`'s summarizer always was): the command ends
@@ -425,6 +473,9 @@ impl AgentSession {
         let settings = Arc::clone(&self.compaction);
         let live_model = Arc::clone(&self.live_model);
         let stopped = Arc::clone(&self.threshold_stop);
+        // The compress window's clock: this hook runs exactly once per
+        // completed model turn, so it is where a turn of the credit is spent.
+        let window = self.acp.as_ref().map(|runtime| Arc::clone(runtime.window_credit()));
         let hook: uh_agent::agent_loop::ShouldStopAfterTurnFn = Arc::new(move |context| {
             let (agent, settings, live_model, stopped, steering) = (
                 agent.clone(),
@@ -433,7 +484,11 @@ impl AgentSession {
                 Arc::clone(&stopped),
                 steering.clone(),
             );
+            let window = window.clone();
             Box::pin(async move {
+                if let Some(window) = window.as_deref() {
+                    window.tick();
+                }
                 // Describes this turn only: a stale stop never resumes a run.
                 stopped.store(false, Ordering::SeqCst);
                 if steering.as_ref().is_some_and(|probe| probe()) {

@@ -1,0 +1,489 @@
+//! E2E (D2a): the dynamic compaction's ACP observability and the `compress`
+//! window credit, on the real binary in `--mode acp` over stdio with the
+//! scripted faux provider.
+//!
+//! Four proofs:
+//! (a) the three `context_*` events arrive, with the fields they promise and
+//!     exactly once per crossing / per journaled block;
+//! (b) `_meta.unharnessed.context` rides the assistant message and its numbers
+//!     are the ones `acp_status` reports at the same instant;
+//! (c) a `compress` outside the window a nudge opens is refused and writes
+//!     nothing at all (no block row, no fold event). This is also the restart
+//!     decision: the credit is ENGINE state and is never persisted, so a fresh
+//!     process starts with it closed and only a fresh nudge re-arms it;
+//! (d) a `compress` inside the window folds, and a second fold right after it
+//!     folds too (a landed fold refreshes the credit instead of spending it).
+//!
+//! The order of the seams matters and is what makes the sizes below exact: a
+//! nose boundary arms a nudge only when the anchored estimate has crossed a
+//! band of the RAW window, and it is the run-end seam (not the host's settled
+//! turn) that sees the crossing first, so the nudge goes out with the request
+//! of the NEXT prompt.
+
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+mod common;
+
+use common::AcpChild;
+
+const TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Spawn the ACP binary with the dynamic compaction on (the settings file the
+/// session resolves at assembly).
+fn spawn(script: &Value, keep_recent_tokens: u64) -> AcpChild {
+    let home = tempfile::TempDir::new().unwrap();
+    let agent_dir = home.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "compaction": {
+                "agentDriven": true,
+                "keepRecentTokens": keep_recent_tokens,
+                // The combined input+output ceiling keeps the reserve as its
+                // headroom; the floor keeps it out of the way of a small
+                // window (this battery measures the nudge, not the backstop).
+                "reserveTokens": 4_096,
+            }
+        })
+        .to_string(),
+    )
+    .expect("write settings.json");
+    let bin = env!("CARGO_BIN_EXE_unharnessed");
+    let child = Command::new(bin)
+        .args(["--mode", "acp"])
+        .env("HOME", home.path())
+        .env("UNHARNESSED_CODING_AGENT_DIR", &agent_dir)
+        .env("UNHARNESSED_FAUX_SCRIPT", script.to_string())
+        .current_dir(home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary present");
+    AcpChild::wrap(child, home)
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {},
+        "clientInfo": { "name": "acp-context-e2e", "title": "ACP context E2E", "version": "0.0.1" },
+    })
+}
+
+/// Admit one session and return its id.
+fn open_session(client: &mut AcpChild) -> String {
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let (response, _) = client.wait_response(new, TIMEOUT);
+    response["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_string()
+}
+
+/// Send one prompt and return every update the turn published.
+fn prompt(client: &mut AcpChild, session_id: &str, text: &str) -> Vec<Value> {
+    let id = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] }),
+    );
+    let (response, updates) = client.wait_response(id, TIMEOUT);
+    assert!(
+        response.get("error").is_none(),
+        "the prompt failed: {response}"
+    );
+    updates
+}
+
+/// The `_meta.unharnessed.<key>` payloads of a turn's updates, in order.
+fn metas(updates: &[Value], key: &str) -> Vec<Value> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            let meta = &update["params"]["update"]["_meta"]["unharnessed"];
+            Some(meta[key].clone()).filter(|value| !value.is_null())
+        })
+        .collect()
+}
+
+/// The `_meta.unharnessed.context` payload of the assistant message that
+/// carried this turn's tool call: the LAST context meta published before the
+/// tool's own result, which is the context the tool reads. (Every assistant
+/// message carries one; the ones after a tool result see a larger context.)
+fn context_meta_at_tool_call(updates: &[Value]) -> Value {
+    let mut last = None;
+    for update in updates {
+        let body = &update["params"]["update"];
+        if body["sessionUpdate"] == "tool_call_update" {
+            break;
+        }
+        let meta = &body["_meta"]["unharnessed"]["context"];
+        if !meta.is_null() {
+            last = Some(meta.clone());
+        }
+    }
+    last.unwrap_or_else(|| panic!("a context meta before the tool result: {updates:?}"))
+}
+
+/// The last `_meta.unharnessed.context` payload of a turn (what the client
+/// keeps as the session's state once the turn settled).
+fn last_context_meta(updates: &[Value]) -> Value {
+    metas(updates, "context")
+        .pop()
+        .unwrap_or_else(|| panic!("a context meta on the assistant message: {updates:?}"))
+}
+
+/// Every tool result text of a turn (the `tool_call_update` content).
+fn tool_results(updates: &[Value]) -> Vec<String> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            let body = &update["params"]["update"];
+            (body["sessionUpdate"] == "tool_call_update").then_some(())?;
+            let content = body["content"].as_array()?;
+            Some(
+                content
+                    .iter()
+                    .filter_map(|block| block["content"]["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// A prompt/text blob of about `chars` characters with a distinctive head and
+/// a filler unique to the row.
+fn blob(label: &str, filler: &str, chars: usize) -> String {
+    let mut text = label.to_string();
+    while text.chars().count() < chars {
+        text.push_str(" lorem ipsum ");
+        text.push_str(filler);
+    }
+    text
+}
+
+/// The session JSONL the runs wrote (the newest one under `HOME`).
+fn session_file(home: &Path) -> PathBuf {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+                let is_session = std::fs::read_to_string(&path)
+                    .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
+                if is_session {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    // The agent dir is under HOME (either `HOME/.unharnessed` or the
+    // `UNHARNESSED_CODING_AGENT_DIR` the spawn points at), and the session
+    // files live in its `sessions/`.
+    walk(home, &mut found);
+    found.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    });
+    found.pop().expect("a session file was written")
+}
+
+/// The `custom` rows of `kind` in the session file, as JSON.
+fn custom_rows(file: &Path, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(file)
+        .expect("session file")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["customType"] == kind)
+        .collect()
+}
+
+/// A tool-call turn for the faux provider.
+fn call(name: &str, arguments: &Value) -> Value {
+    json!({ "content": [ { "type": "toolCall", "name": name, "arguments": arguments } ] })
+}
+
+/// The `context: ~N tokens / window W` numbers of one `acp_status` readout.
+fn status_numbers(status: &str) -> (u64, u64) {
+    let tokens = status
+        .split("context: ~")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("the estimate in the readout: {status}"));
+    let window = status
+        .split("/ window ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("the window in the readout: {status}"));
+    (tokens, window)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_three_events_and_the_context_meta_are_published_once() {
+    // Three ten-thousand-token prompts: the estimate carries ~5 800 tokens of
+    // system prompt and tool schemas on top, so the third turn lands at ~78 %
+    // of the raw window — the eager band, safely under the 95 % backstop and
+    // under the combined input+output ceiling.
+    let window = 46_000;
+    let task_one = blob("FIRST TASK", "first-task-body", 40_000);
+    let task_two = blob("SECOND TASK", "second-task-body", 40_000);
+    let task_three = blob("THIRD TASK", "third-task-body", 40_000);
+    let script = json!({
+        "contextWindow": window,
+        "maxTokens": 512,
+        "responses": [
+            { "text": "noted one" },
+            { "text": "noted two" },
+            { "text": "noted three" },
+            call("acp_status", &json!({})),
+            { "text": "checked the context" },
+            { "text": "the ranges are already lean" },
+            call("compress", &json!({ "content": "" })),
+            { "text": "folded nothing" },
+            { "text": "done" },
+        ]
+    });
+    let mut client = spawn(&script, 3_000);
+    let session_id = open_session(&mut client);
+
+    // Turns one to three: the third crosses the eager band, and the run-end
+    // seam arms the nudge for the NEXT request.
+    let mut nudges = Vec::new();
+    for task in [&task_one, &task_two, &task_three] {
+        let updates = prompt(&mut client, &session_id, task);
+        nudges.extend(metas(&updates, "context_nudge"));
+    }
+    assert_eq!(nudges.len(), 1, "one nudge per crossing: {nudges:?}");
+    let nudge = &nudges[0];
+    assert_eq!(nudge["band"], 75, "the eager band: {nudge}");
+    let text = nudge["text"].as_str().expect("the nudge text");
+    assert!(text.contains("efficiency nudge"), "{text}");
+    // The consumed percentage of the context never appears: the band is a
+    // threshold, not a fill level.
+    assert!(!text.contains('%'), "the nudge leaks a percentage: {text}");
+
+    // Turn four: `acp_status` measures the very context the assistant message
+    // above reported, so the two readouts must agree exactly.
+    let updates = prompt(&mut client, &session_id, "how is the context?");
+    let results = tool_results(&updates);
+    let status = results
+        .iter()
+        .find(|text| text.contains("context: ~"))
+        .unwrap_or_else(|| panic!("an acp_status readout: {results:?}"));
+    let (status_tokens, status_window) = status_numbers(status);
+    let meta = context_meta_at_tool_call(&updates);
+    assert_eq!(
+        meta["estimateTokens"].as_u64(),
+        Some(status_tokens),
+        "the meta and acp_status disagree:\n{status}\n{meta}"
+    );
+    assert_eq!(meta["window"].as_u64(), Some(status_window));
+    assert_eq!(meta["band"], 75, "{meta}");
+    assert_eq!(meta["blocks"], json!([]), "no fold yet: {meta}");
+    assert_eq!(meta["savedTokens"], 0, "{meta}");
+    assert!(status.contains("compressed: 0 active block(s)"), "{status}");
+
+    // Turn five: a `/compact` command admits the forced folding turn. It is
+    // the user's command, never the engine's escalation.
+    let updates = prompt(&mut client, &session_id, "/compact");
+    let requests = metas(&updates, "context_compaction_request");
+    assert_eq!(requests.len(), 1, "one request event: {updates:?}");
+    assert_eq!(requests[0]["escalation"], false, "{}", requests[0]);
+    assert_eq!(requests[0]["band"], 75, "{}", requests[0]);
+
+    // The next turn calls `compress` with an empty body, so the call is
+    // REFUSED — and a refusal is never announced as a fold.
+    let updates = prompt(&mut client, &session_id, "continue");
+    assert!(
+        metas(&updates, "context_fold").is_empty(),
+        "a refusal is not a fold event: {updates:?}"
+    );
+
+    // One crossing, one forced turn: nothing replays later.
+    let updates = prompt(&mut client, &session_id, "and now?");
+    assert!(metas(&updates, "context_nudge").is_empty(), "{updates:?}");
+    assert!(
+        metas(&updates, "context_compaction_request").is_empty(),
+        "{updates:?}"
+    );
+    let last = last_context_meta(&updates);
+    assert_eq!(last["blocks"], json!([]), "{last}");
+    let file = session_file(client.home().path());
+    assert_eq!(
+        custom_rows(&file, "compression_block").len(),
+        0,
+        "nothing was folded"
+    );
+}
+
+#[test]
+fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
+    // A window far larger than anything this session reaches: no boundary ever
+    // crosses a band, so no nudge opens a window.
+    let script = json!({
+        "contextWindow": 128_000,
+        "responses": [
+            call("compress", &json!({ "content": "m00001–m00002 the opening\n## Summary\nA summary nobody was asked for." })),
+            { "text": "could not fold" },
+        ]
+    });
+    let mut client = spawn(&script, 3_000);
+    let session_id = open_session(&mut client);
+    let updates = prompt(&mut client, &session_id, "start folding right away");
+    // No nudge ever fired.
+    assert!(metas(&updates, "context_nudge").is_empty(), "{updates:?}");
+    let results = tool_results(&updates);
+    let refusal = results
+        .iter()
+        .find(|text| text.starts_with("[Compression refused"))
+        .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
+    assert!(refusal.contains("nudge"), "it says what opens the window: {refusal}");
+    assert!(refusal.contains("acp_status"), "{refusal}");
+    // No percentage of the context leaks into the refusal.
+    assert!(!refusal.contains('%'), "{refusal}");
+    // Nothing was written, and nothing was announced.
+    let file = session_file(client.home().path());
+    assert!(
+        custom_rows(&file, "compression_block").is_empty(),
+        "a refusal journals no block"
+    );
+    assert!(
+        metas(&updates, "context_fold").is_empty(),
+        "a refusal is not a fold event: {updates:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
+    // Two ten-thousand-token prompts and one small one, each answered: the
+    // estimate lands at ~82 % of a 41 000-token window on the third turn (the
+    // eager band, under the combined ceiling), and the opening rows sit well
+    // outside the plan's protected tail (3 messages + 5 000 tokens).
+    let window = 41_000;
+    let summary_one = "## Summary\nThe opening: the user asked for the first two tasks and \
+                       the assistant acknowledged both. Nothing else matters here.";
+    let summary_two = "## Summary\nThe assistant's acknowledgement of the second task; the \
+                       reference stays here for a later reader.";
+    let task_one = blob("FIRST TASK", "task-row-1", 40_000);
+    let task_two = blob("SECOND TASK", "task-row-2", 40_000);
+    let task_three = blob("THIRD TASK", "task-row-3", 8_000);
+    let script = json!({
+        "contextWindow": window,
+        "maxTokens": 512,
+        "responses": [
+            { "text": blob("ANSWER ONE", "answer-row-1", 8_000) },
+            { "text": blob("ANSWER TWO", "answer-row-2", 8_000) },
+            { "text": blob("ANSWER THREE", "answer-row-3", 8_000) },
+            call("acp_status", &json!({})),
+            { "text": "checked" },
+            call("compress", &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary_one}") })),
+            { "text": "folded once" },
+            { "text": blob("ANSWER FOUR", "answer-row-4", 8_000) },
+            call("compress", &json!({ "content": format!("m00007\u{2013}m00007 the answer\n{summary_two}") })),
+            { "text": "folded twice" },
+        ]
+    });
+    let mut client = spawn(&script, 3_000);
+    let session_id = open_session(&mut client);
+
+    // Turns one to three: the third crosses into the eager band and arms the
+    // nudge, which opens the window the folds below run in.
+    let mut nudges = Vec::new();
+    for task in [&task_one, &task_two, &task_three] {
+        let updates = prompt(&mut client, &session_id, task);
+        nudges.extend(metas(&updates, "context_nudge"));
+    }
+    assert_eq!(nudges.len(), 1, "one crossing, one nudge: {nudges:?}");
+    assert_eq!(nudges[0]["band"], 75, "{}", nudges[0]);
+
+    // Turn four reads the context out: the rows the folds name are on the
+    // served branch and foldable.
+    let updates = prompt(&mut client, &session_id, "how is the context?");
+    let results = tool_results(&updates);
+    let status = results
+        .iter()
+        .find(|text| text.contains("foldable: "))
+        .unwrap_or_else(|| panic!("a foldable range: {results:?}"));
+    assert!(
+        status.contains("foldable: m00004\u{2013}m0000"),
+        "the status offers the opening rows: {status}"
+    );
+
+    // (d) Turn five: the fold, inside the window the nudge opened.
+    let updates = prompt(&mut client, &session_id, "fold the opening now");
+    let results = tool_results(&updates);
+    let receipt = results
+        .iter()
+        .find(|text| text.contains("Compressed"))
+        .unwrap_or_else(|| panic!("a fold receipt: {results:?}"));
+    assert!(receipt.contains("into b1"), "{receipt}");
+    assert!(receipt.contains("m00004\u{2013}m00006"), "{receipt}");
+    let folds = metas(&updates, "context_fold");
+    assert_eq!(folds.len(), 1, "one block, one event: {updates:?}");
+    assert_eq!(folds[0]["blockId"], "b1", "{}", folds[0]);
+    assert_eq!(
+        folds[0]["refs"],
+        json!(["m00004", "m00005", "m00006"]),
+        "the covered refs, in branch order: {}",
+        folds[0]
+    );
+    let gain = folds[0]["gain"].as_u64().expect("a gain");
+    let before = folds[0]["tokensBefore"].as_u64().expect("the before count");
+    let after = folds[0]["tokensAfter"].as_u64().expect("the after count");
+    assert_eq!(before.saturating_sub(after), gain, "{}", folds[0]);
+    let meta = last_context_meta(&updates);
+    assert_eq!(meta["blocks"], json!(["b1"]), "{meta}");
+    // Two walks measure the same saving (the status re-estimates every masked
+    // row, the planner summed the rows' own counts), so they agree to within
+    // the estimate's rounding.
+    let saved = meta["savedTokens"].as_u64().expect("a saving");
+    assert!(
+        saved.abs_diff(gain) <= gain / 100 + 20,
+        "the meta and the fold event agree on what the block saves: {meta} vs {}",
+        folds[0]
+    );
+
+    // One more task, so the rows after the block are outside the protected
+    // tail again (3 messages + 5 000 tokens).
+    let updates = prompt(&mut client, &session_id, &blob("FOURTH TASK", "task-row-4", 8_000));
+    assert!(metas(&updates, "context_fold").is_empty(), "{updates:?}");
+
+    // The second fold right after it: the credit was refreshed, not spent.
+    let updates = prompt(&mut client, &session_id, "now fold that answer too");
+    let results = tool_results(&updates);
+    let receipt = results
+        .iter()
+        .find(|text| text.contains("Compressed"))
+        .unwrap_or_else(|| panic!("a second fold receipt: {results:?}"));
+    assert!(receipt.contains("into b2"), "{receipt}");
+    let folds = metas(&updates, "context_fold");
+    assert_eq!(folds.len(), 1, "one event per block: {updates:?}");
+    assert_eq!(folds[0]["blockId"], "b2", "{}", folds[0]);
+    let file = session_file(client.home().path());
+    assert_eq!(
+        custom_rows(&file, "compression_block").len(),
+        2,
+        "two blocks on disk"
+    );
+}

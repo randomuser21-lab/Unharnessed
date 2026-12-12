@@ -69,6 +69,8 @@ use uh_types::session::AgentMessage as SessionAgentMessage;
 use super::super::compaction::{
     compaction_threshold, estimate_context_tokens, estimate_tokens, CompactionSettings,
 };
+use super::super::compaction_arms::{AcpNotification, NotificationSink, WindowCredit};
+use super::nudge;
 use crate::context::{BlockJournal, CompressionBlockState};
 use crate::session::manager::SessionManager;
 use crate::session::SessionContext;
@@ -81,6 +83,11 @@ pub struct AcpRuntime {
     pub agent: OnceLock<Arc<Agent>>,
     pub window: u64,
     pub keep_recent: u64,
+    /// The `compress` window credit (the forcing scale's state): the tool
+    /// refuses outside it, and only the nudge / forced-turn seams open it.
+    window_credit: Arc<WindowCredit>,
+    /// The folding events a transport drains to publish them as ACP updates.
+    notifications: Arc<NotificationSink>,
 }
 
 impl AcpRuntime {
@@ -95,12 +102,27 @@ impl AcpRuntime {
             agent: OnceLock::new(),
             window,
             keep_recent,
+            window_credit: Arc::new(WindowCredit::default()),
+            notifications: Arc::new(NotificationSink::default()),
         }
     }
 
     /// Install the agent once it is built (the context rebuild target).
     pub fn set_agent(&self, agent: Arc<Agent>) {
         let _ = self.agent.set(agent);
+    }
+
+    /// The `compress` window credit: one shared handle, so the forcing seams
+    /// that open it and the tool that spends it see the same state.
+    #[must_use]
+    pub fn window_credit(&self) -> &Arc<WindowCredit> {
+        &self.window_credit
+    }
+
+    /// The folding-event queue a transport drains.
+    #[must_use]
+    pub fn notifications(&self) -> &Arc<NotificationSink> {
+        &self.notifications
     }
 }
 
@@ -195,7 +217,19 @@ pub async fn acp_compress(
     content: &str,
 ) -> anyhow::Result<String> {
     let mut session = rt.session.lock().await;
-    let receipt = crate::tools::compress::exec::execute(&mut session, call_id, content)?;
+    let receipt =
+        crate::tools::compress::exec::execute(&mut session, call_id, content, rt.window_credit())?;
+    // One event per block that actually landed: a refusal or a no-op journals
+    // nothing and therefore publishes nothing.
+    if let Some(fold) = &receipt.fold {
+        rt.notifications().push(AcpNotification::Fold {
+            block_id: fold.block_id.clone(),
+            refs: fold.refs.clone(),
+            tokens_before: fold.tokens_before,
+            tokens_after: fold.tokens_after,
+            gain: fold.gain,
+        });
+    }
     if !receipt.applied {
         // A refusal or a no-op changes nothing: the live context already
         // matches the journal, and rebuilding it would be a needless reset.
@@ -270,15 +304,55 @@ fn span_of(entries: &[BranchEntry], start: usize, end: usize, tokens: u64) -> Co
     }
 }
 
-/// Report the context estimate, the window, the compaction threshold, what the
+/// The context readout, from ONE walk: `acp_status` (the model-facing text)
+/// and the ACP `_meta.unharnessed.context` payload both render this, so a
+/// surface can never report numbers the tool's own readout contradicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextStatus {
+    /// The anchored context estimate the served loop pays (masked rows are not
+    /// served, so a fold lowers it).
+    pub estimate_tokens: u64,
+    /// The model's context window.
+    pub window: u64,
+    /// The automatic compaction threshold on that window.
+    pub threshold: u64,
+    /// The served messages (block fold lines included).
+    pub served_messages: usize,
+    /// The active blocks' ids, sorted.
+    pub blocks: Vec<String>,
+    /// The rows those blocks mask.
+    pub masked_entries: usize,
+    /// The token estimate of those masked rows.
+    pub masked_tokens: u64,
+    /// The token estimate of the summaries served in their place.
+    pub summary_tokens: u64,
+    /// What is left foldable, oldest first.
+    pub foldable: Vec<CompressibleSpan>,
+}
+
+impl ContextStatus {
+    /// The tokens the active folds save: what they mask minus what the
+    /// summaries serving in its place cost.
+    #[must_use]
+    pub fn saved_tokens(&self) -> u64 {
+        self.masked_tokens.saturating_sub(self.summary_tokens)
+    }
+
+    /// The nudge band this estimate sits in on the window (`None` below the
+    /// first band, and for an unknown window).
+    #[must_use]
+    pub fn band(&self) -> Option<nudge::NudgeBand> {
+        nudge::band_for(self.estimate_tokens, self.window)
+    }
+}
+
+/// Read the context status: the estimate, the window, the threshold, what the
 /// active blocks mask and what is left foldable.
 ///
 /// Every ref is a row's persisted `mNNNNN`; no count is positional. The
-/// estimate is the one the served loop pays (masked rows are not served, so a
-/// fold lowers it), and the masked/served token counts are read from the same
-/// walk the rebuild serves.
+/// masked/served token counts are read from the same walk the rebuild serves.
 #[must_use]
-pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
+pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextStatus {
     let context = session.active_context();
     let estimate = estimate_context_tokens(&context.messages);
     let settings = CompactionSettings {
@@ -292,11 +366,13 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
         .iter()
         .map(|row| estimate_tokens(&row.message))
         .sum();
-    let masked_blocks: HashSet<&str> = context
+    let mut blocks: Vec<String> = context
         .folded
         .iter()
-        .map(|row| row.block_id.as_str())
+        .map(|row| row.block_id.clone())
         .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
     let summary_tokens: u64 = context
         .messages
         .iter()
@@ -309,23 +385,40 @@ pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
         })
         .map(estimate_tokens)
         .sum();
+    ContextStatus {
+        estimate_tokens: estimate.tokens,
+        window: rt.window,
+        threshold,
+        served_messages: context.messages.len(),
+        blocks,
+        masked_entries: context.folded.len(),
+        masked_tokens,
+        summary_tokens,
+        foldable: compressible_spans(rt, session),
+    }
+}
+
+/// Report the context estimate, the window, the compaction threshold, what the
+/// active blocks mask and what is left foldable, as the model reads it.
+#[must_use]
+pub fn acp_status(rt: &AcpRuntime, session: &SessionManager) -> String {
+    let status = acp_context_status(rt, session);
     let mut out = format!(
         "context: ~{} tokens / window {} (threshold {})\nmessages: {} served\ncompressed: {} active block(s) mask {} entr{} (~{} tokens) behind ~{} tokens of summaries",
-        estimate.tokens,
-        rt.window,
-        threshold,
-        context.messages.len(),
-        masked_blocks.len(),
-        context.folded.len(),
-        if context.folded.len() == 1 { "y" } else { "ies" },
-        masked_tokens,
-        summary_tokens
+        status.estimate_tokens,
+        status.window,
+        status.threshold,
+        status.served_messages,
+        status.blocks.len(),
+        status.masked_entries,
+        if status.masked_entries == 1 { "y" } else { "ies" },
+        status.masked_tokens,
+        status.summary_tokens
     );
-    let spans = compressible_spans(rt, session);
-    if spans.is_empty() {
+    if status.foldable.is_empty() {
         out.push_str("\nfoldable: (none)");
     } else {
-        for span in &spans {
+        for span in &status.foldable {
             let _ = write!(
                 out,
                 "\nfoldable: {}–{} ({} msg(s), ~{} tokens)",

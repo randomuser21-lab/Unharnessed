@@ -252,8 +252,12 @@ async fn subscribe_engine_events(
 ) -> Subscription {
     let agent = engine.session.agent().clone();
     let session = engine.session.shared_persistence();
+    // The dynamic compaction's drain reads the same engine: an owned handle so
+    // the subscription closure stays `'static`.
+    let engine = Arc::clone(engine);
     agent
         .subscribe(move |event, _signal| {
+            let engine = Arc::clone(&engine);
             let producer = producer.clone();
             let session = session.clone();
             let arms = arms.clone();
@@ -328,9 +332,26 @@ async fn subscribe_engine_events(
                 for engine_event in engine_events {
                     producer.publish_engine_event(&engine_event, turn_id).await;
                 }
+                // The dynamic compaction's own events (a fold journaled, a
+                // nudge armed, the forced turn admitted) ride the same turn,
+                // as soon as the seam that made them ran.
+                super::context_events::publish_context_notifications(
+                    &engine, &producer, turn_id,
+                )
+                .await;
                 // Each settled message grows the context; a reply also
-                // measures it and adds what it cost.
+                // measures it and adds what it cost. An assistant message
+                // also carries the dynamic compaction state beside it.
                 if let AgentEvent::MessageEnd { .. } = &event {
+                    if let AgentEvent::MessageEnd {
+                        message: AgentMessage::Standard(Message::Assistant(_)),
+                    } = &event
+                    {
+                        super::context_events::publish_context_meta(
+                            &engine, &producer, turn_id,
+                        )
+                        .await;
+                    }
                     usage.changed().await;
                 }
                 Ok(())

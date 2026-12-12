@@ -100,7 +100,11 @@ mod tests {
     /// coverage and the masking are the ones production writes.
     fn fold(session: &mut SessionManager, range: &str, summary: &str) -> String {
         let content = format!("{range} topic\n{summary}");
-        let receipt = crate::tools::compress::exec::execute(session, "call-1", &content)
+        // These readouts are about the journal, not about the forcing scale's
+        // window: open one so the fold reaches the block stages.
+        let window = crate::session_engine::compaction_arms::WindowCredit::default();
+        window.open();
+        let receipt = crate::tools::compress::exec::execute(session, "call-1", &content, &window)
             .expect("executor");
         assert!(receipt.applied, "{}", receipt.text);
         receipt.text
