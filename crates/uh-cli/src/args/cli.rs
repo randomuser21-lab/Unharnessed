@@ -159,6 +159,21 @@ pub(super) enum CliCommand {
         arg_required_else_help = false
     )]
     Model(ModelArgs),
+    /// Print a shell completion script
+    ///
+    /// Declared here so the generated help, completions and man page list it.
+    /// The argv is served before parsing (`completions::handle`), which owns
+    /// the shell names and their errors.
+    Completions {
+        /// The shell to write a script for
+        #[arg(value_name = "bash|elvish|fish|powershell|zsh")]
+        shell: Option<String>,
+    },
+    /// Print the roff man page
+    ///
+    /// Declared here so the generated help, completions and man page list it;
+    /// served before parsing by `completions::handle`.
+    Man,
 }
 
 #[derive(Debug, Clone, ClapArgs)]
