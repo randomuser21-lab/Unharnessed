@@ -12,12 +12,11 @@ use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
 use crate::connect::{self, Spot};
 use crate::draft::Laid;
-use crate::float::{self, Row};
+use crate::float;
 use crate::fold::Fold;
 use crate::history;
 use crate::line::{cells, Lift, Line};
 use crate::markdown;
-use crate::markdown::Pages;
 use crate::mention::{mentions, name_of, Paths};
 use crate::message::Attached;
 use crate::motion::{breathe, progress, spinner, FADE_IN, FOLD};
@@ -355,8 +354,8 @@ fn conversation(
                 let from = part
                     .key
                     .unwrap_or_else(|| key(&chat.turns[index], index, ui, usize::from(text)));
-                kept.lines(index, from, |pages| {
-                    turn_lines(&chat.turns[index], index, ui, usize::from(text), now, pages)
+                kept.lines(index, from, || {
+                    turn_lines(&chat.turns[index], index, ui, usize::from(text), now)
                 })
             }
             (None, Some(index)) => {
@@ -475,7 +474,7 @@ fn menu(
         let why = glyphs(why, Ink::muted(), 0);
         let wide = wide.max((width(&why) + 4).min(most));
         let why = Entry::of(fit(why, wide.saturating_sub(4)));
-        return pick::frame(canvas, area, wide, vec![why]);
+        return pick::frame(canvas, area, wide, &[why], 0.08);
     }
     let from = menu.top.min(menu.found.len() - shown);
     let entries = (menu.found.iter().enumerate().skip(from).take(shown))
@@ -488,8 +487,8 @@ fn menu(
                 spots: vec![(0, wide, Spot::Pick(at))],
             }
         })
-        .collect();
-    pick::frame(canvas, area, wide, entries)
+        .collect::<Vec<Entry>>();
+    pick::frame(canvas, area, wide, &entries, 0.08)
 }
 
 /// What the wordmark's row leads to, on its right: a new conversation, and
@@ -656,7 +655,7 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.push(fit(glyphs("thinking…", Ink::faint(), 0), inner));
     }
     let shown = rows.len().min(room);
-    let rows: Vec<Row> = rows.into_iter().take(shown).map(Row::plain).collect();
+    let rows: Vec<Entry> = rows.into_iter().take(shown).map(Entry::of).collect();
     float::panel(canvas, area, wide, &rows)
 }
 
@@ -715,7 +714,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         }
         if !still(turn, index, ui, now, folds_moving) {
             kept.turns.remove(&index);
-            let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
+            let lines = turn_lines(turn, index, ui, width, now);
             place(lines.len(), Some(index), Some(lines), None);
             continue;
         }
@@ -723,7 +722,7 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         let rows = match kept.turns.get(&index) {
             Some(turn) if turn.from == from => turn.rows,
             _ => {
-                let lines = turn_lines(turn, index, ui, width, now, &mut kept.pages);
+                let lines = turn_lines(turn, index, ui, width, now);
                 let rows = lines.len();
                 let lines = Some(lines);
                 kept.turns.insert(index, KeptTurn { from, rows, lines });
@@ -797,14 +796,7 @@ fn opening(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec<Li
 }
 
 /// A turn, the conversation's `index`th.
-fn turn_lines(
-    turn: &Turn,
-    index: usize,
-    ui: &Ui,
-    width: usize,
-    now: f64,
-    pages: &mut Pages,
-) -> Vec<Line> {
+fn turn_lines(turn: &Turn, index: usize, ui: &Ui, width: usize, now: f64) -> Vec<Line> {
     let mut out = Vec::new();
     // Where the conversation stops being what sending the changed message keeps.
     let editing = ui.editing.as_ref().and_then(Editing::turn);
@@ -823,7 +815,7 @@ fn turn_lines(
         // A text is a page kept elsewhere, and it is drawn from there: its
         // rows are copied into this turn once, not twice.
         let (first, block) = match piece {
-            Piece::Item(at) => (at, item_lines(turn, index, at, ui, width, now, pages)),
+            Piece::Item(at) => (at, item_lines(turn, index, at, ui, width, now)),
             Piece::Run(start, end) => (
                 start,
                 Rc::new(run_lines(turn, index, start..end, ui, width, now)),
@@ -875,9 +867,6 @@ fn turn_lines(
         Some(editing) if index == editing => kept.min(out.len()),
         _ => out.len(),
     };
-    // The pages kept for this turn are dimmed on their last rows as this is,
-    // so a page is looked up as it was drawn and not laid twice.
-    pages.leave(leaves);
     let from = leaves.min(out.len());
     for line in &mut out[from..] {
         line.alpha *= LEAVES;
@@ -1032,7 +1021,6 @@ fn item_lines(
     ui: &Ui,
     width: usize,
     now: f64,
-    pages: &mut Pages,
 ) -> Rc<Vec<Line>> {
     let item = &turn.items[at];
     let running = turn.running();
@@ -1065,15 +1053,7 @@ fn item_lines(
             } else {
                 stream.text.as_str().into()
             };
-            // A text still streaming is laid out as it grows: the rows it
-            // had are kept, and only what came since the last frame is laid
-            // out. Once it is over it is a page like any other, kept by its
-            // text.
-            if streaming {
-                pages.streaming((index, at), &text, width, Ink::text())
-            } else {
-                markdown::kept(pages, &text, width, Ink::text())
-            }
+            Rc::new(markdown::render(&text, width, Ink::text()))
         }
         // A cell is drawn by `run_lines`, which `pieces` gathers every one of
         // into a run: none reaches here. Spelled out rather than wildcarded, so

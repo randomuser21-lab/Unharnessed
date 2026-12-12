@@ -151,35 +151,42 @@ impl View {
     }
 }
 
-/// The screen as the user left it.
+/// The row a page's arrows are on, by its key, and where the page is in its
+/// rows: the settings', the skills' and the saved conversations' screens walk
+/// the same cursor.
 #[derive(Clone, Default)]
-pub(crate) struct Sheet {
-    /// The row the arrows are on, by the key's name: a read of the settings
-    /// keeps the place.
+pub(crate) struct Cursor {
+    /// The row the arrows are on, by its key: an answer to the agent keeps
+    /// the place.
     pub chosen: Option<String>,
-    /// A count being written: its key, and the digits.
-    pub typing: Option<(String, Draft)>,
     /// The first row in view, and whether the chosen row is to be brought into it.
     top: Cell<usize>,
     reveal: Cell<bool>,
 }
 
-impl Sheet {
+impl Cursor {
     /// The row Enter acts on: the one the arrows chose, while it shows; else
     /// the first.
     #[must_use]
-    pub(crate) fn on<'a>(&self, rows: &'a [Row]) -> Option<&'a Row> {
-        let chosen = |row: &&Row| Some(&row.name) == self.chosen.as_ref();
-        rows.iter().find(chosen).or_else(|| rows.first())
+    pub(crate) fn on<'a, T>(&self, rows: &'a [T], key: impl Fn(&T) -> &str) -> Option<&'a T> {
+        let at = (rows
+            .iter()
+            .position(|row| Some(key(row)) == self.chosen.as_deref()))
+        .unwrap_or(0);
+        rows.get(at)
     }
 
     /// The arrows: the chosen row moves `by` rows through `rows`.
-    pub(crate) fn step(&mut self, by: isize, rows: &[Row]) {
+    pub(crate) fn step<T>(&mut self, by: isize, rows: &[T], key: impl Fn(&T) -> &str) {
         let last = rows.len().saturating_sub(1);
-        let at = (rows.iter())
-            .position(|row| Some(&row.name) == self.chosen.as_ref())
-            .map_or(0, |at| at.saturating_add_signed(by).min(last));
-        self.chosen = rows.get(at).map(|row| row.name.clone());
+        let at = match rows
+            .iter()
+            .position(|row| Some(key(row)) == self.chosen.as_deref())
+        {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None => 0,
+        };
+        self.chosen = rows.get(at).map(|row| key(row).to_string());
         self.reveal.set(true);
     }
 
@@ -188,9 +195,35 @@ impl Sheet {
         self.top.set(to);
     }
 
+    /// The chosen row is to be brought into view, with what it opened on.
+    pub(crate) fn reveal(&mut self) {
+        self.reveal.set(true);
+    }
+
+    /// Where the page is in its rows, as `connect::page` takes it.
+    pub(crate) fn place(&self) -> (&Cell<usize>, &Cell<bool>) {
+        (&self.top, &self.reveal)
+    }
+}
+
+/// The screen as the user left it.
+#[derive(Clone, Default)]
+pub(crate) struct Sheet {
+    /// The row the arrows are on, and where the page is in the rows.
+    pub cursor: Cursor,
+    /// A count being written: its key, and the digits.
+    pub typing: Option<(String, Draft)>,
+}
+
+impl Sheet {
     /// `key`'s count takes to be written, on the digits it has.
     pub(crate) fn writing(&mut self, key: &str, digits: &str) {
         self.typing = Some((key.to_string(), Draft::holding(digits)));
+    }
+
+    /// The screen's first row in view moves to `to`.
+    pub(crate) fn show(&mut self, to: usize) {
+        self.cursor.show(to);
     }
 }
 
@@ -259,7 +292,10 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
         }
         Some(view) => {
             let all = view.rows();
-            let on = sheet.on(&all).map(|row| row.name.clone());
+            let on = sheet
+                .cursor
+                .on(&all, |row| &row.name)
+                .map(|row| row.name.clone());
             for row in &all {
                 if let Some((_, digits)) = sheet.typing.as_ref().filter(|(key, _)| *key == row.name)
                 {
@@ -282,7 +318,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
                 }
                 rows.push(page_row(row, ui, chosen, inner));
                 // What the agent refused of it, under the row it belongs to.
-                if let Some(refused) = settings.refused.get(&row.name) {
+                if let Some(refused) = settings.asked.refused.get(&row.name) {
                     rows.extend(words(refused, Ink::danger(), 4, inner));
                 }
             }
@@ -296,14 +332,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             ));
         }
     }
-    connect::page(
-        canvas,
-        ui,
-        "Settings",
-        rows,
-        seen,
-        (&sheet.top, &sheet.reveal),
-    )
+    connect::page(canvas, ui, "Settings", rows, seen, sheet.cursor.place())
 }
 
 #[cfg(test)]
@@ -529,7 +558,7 @@ mod tests {
         );
         let mut chat = Chat::default();
         chat.settings.view = Some(view);
-        chat.settings.refused.insert(
+        chat.settings.asked.refused.insert(
             "compaction.preset".to_string(),
             "compaction.preset takes one of: balanced, aggressive, conservative".to_string(),
         );
@@ -557,18 +586,23 @@ mod tests {
     fn the_arrows_walk_the_rows_and_enter_is_on_the_chosen_one() {
         let view = view(&json!({ "a": 1, "b": 2, "c": 3 }), &json!({}));
         let rows = view.rows();
-        let mut sheet = Sheet::default();
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
+        let mut cursor = Cursor::default();
+        let on = |cursor: &Cursor| {
+            cursor
+                .on(&rows, |row| &row.name)
+                .map(|row| row.name.clone())
+        };
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
         // With nothing chosen yet, the first arrow is on the first row.
-        sheet.step(1, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
-        sheet.step(1, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("b"));
-        sheet.step(5, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("c"));
-        sheet.step(-9, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
-        sheet.chosen = Some("gone".to_string());
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
+        cursor.step(1, &rows, |row| &row.name);
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
+        cursor.step(1, &rows, |row| &row.name);
+        assert_eq!(on(&cursor).as_deref(), Some("b"));
+        cursor.step(5, &rows, |row| &row.name);
+        assert_eq!(on(&cursor).as_deref(), Some("c"));
+        cursor.step(-9, &rows, |row| &row.name);
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
+        cursor.chosen = Some("gone".to_string());
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
     }
 }

@@ -4,8 +4,6 @@
 //! one opens (its agent starts on its file), the one that is open has the
 //! check, and one can be deleted once the row asked again.
 
-use std::cell::Cell;
-
 use serde_json::Value;
 use uh_types::acp::types::SessionListEntry;
 
@@ -16,6 +14,7 @@ use crate::draft::Draft;
 use crate::line::Line;
 use crate::mention::without_links;
 use crate::motion::spinner;
+use crate::settings::Cursor;
 use crate::text::{clean, fit, glyphs, one_line, width, Glyph, Ink};
 use crate::theme::{DANGER, INK, RAISED};
 use crate::view::{Screen, Ui};
@@ -128,13 +127,10 @@ pub(crate) fn ago(seconds: i64) -> String {
 pub(crate) struct History {
     /// What the rows are filtered by.
     pub query: Draft,
-    /// The row the arrows chose, by its id.
-    pub chosen: Option<String>,
+    /// The row the arrows chose, and where the page is in the rows.
+    pub cursor: Cursor,
     /// The row that asks once more before it is deleted.
     pub asking: Option<String>,
-    /// The first row in view, and whether the chosen row is to be brought into it.
-    top: Cell<usize>,
-    reveal: Cell<bool>,
 }
 
 impl History {
@@ -157,7 +153,7 @@ impl History {
     /// The row Enter opens among `shown`, the rows already filtered this frame.
     #[must_use]
     fn on_shown<'a>(&self, shown: &[&'a Saved]) -> Option<&'a Saved> {
-        let chosen = |chat: &&&Saved| Some(&chat.id) == self.chosen.as_ref();
+        let chosen = |chat: &&&Saved| Some(&chat.id) == self.cursor.chosen.as_ref();
         (shown.iter().find(chosen))
             .or_else(|| shown.iter().find(|chat| !chat.current))
             .or(shown.first())
@@ -176,29 +172,29 @@ impl History {
             None if by > 0 => 0,
             None => shown.len().saturating_sub(1),
         };
-        self.chosen = shown.get(next).map(|chat| chat.id.clone());
+        self.cursor.chosen = shown.get(next).map(|chat| chat.id.clone());
         self.asking = None;
-        self.reveal.set(true);
+        self.cursor.reveal();
     }
 
     /// The filter changed: the rows did, none of them is chosen, and they
     /// show from the first.
     pub(crate) fn searched(&mut self) {
-        self.top.set(0);
-        self.chosen = None;
+        self.cursor.show(0);
+        self.cursor.chosen = None;
         self.asking = None;
     }
 
     /// The row `id` asks once more before it is deleted.
     pub(crate) fn ask(&mut self, id: &str) {
-        self.chosen = Some(id.to_string());
+        self.cursor.chosen = Some(id.to_string());
         self.asking = Some(id.to_string());
-        self.reveal.set(true);
+        self.cursor.reveal();
     }
 
     /// The screen's first row in view moves to `to`.
     pub(crate) fn show(&mut self, to: usize) {
-        self.top.set(to);
+        self.cursor.show(to);
     }
 }
 
@@ -346,8 +342,7 @@ pub(crate) fn draw(
             ));
         }
     }
-    let place = (&history.top, &history.reveal);
-    connect::page(canvas, ui, "History", rows, seen, place)
+    connect::page(canvas, ui, "History", rows, seen, history.cursor.place())
 }
 
 #[cfg(test)]
@@ -453,12 +448,12 @@ mod tests {
         let mut history = History::default();
         assert_eq!(history.on(&list).map(|chat| chat.id.as_str()), Some("x"));
         history.step(1, &list);
-        assert_eq!(history.chosen.as_deref(), Some("y"));
+        assert_eq!(history.cursor.chosen.as_deref(), Some("y"));
         history.step(5, &list);
-        assert_eq!(history.chosen.as_deref(), Some("y"));
+        assert_eq!(history.cursor.chosen.as_deref(), Some("y"));
         history.step(-5, &list);
-        assert_eq!(history.chosen.as_deref(), Some("now"));
-        history.chosen = Some("y".to_string());
+        assert_eq!(history.cursor.chosen.as_deref(), Some("now"));
+        history.cursor.chosen = Some("y".to_string());
         history.query.insert("FIX");
         assert_eq!(history.on(&list).map(|chat| chat.id.as_str()), Some("x"));
         history.query.insert(" nothing");

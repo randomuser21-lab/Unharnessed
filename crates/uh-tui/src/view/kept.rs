@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use crate::chat::Turn;
 use crate::fold::Fold;
 use crate::line::Line;
-use crate::markdown::Pages;
 use crate::view::Ui;
 
 /// How long after a turn ended nothing of it moves any more: what came in
@@ -27,9 +26,6 @@ pub(crate) struct Kept {
     /// the folder's files (a mention is marked by it), whether a message
     /// can be changed, and the one that is being.
     pub(super) with: (u64, bool, Option<usize>),
-    /// The markdown pages rendered lately: a streaming answer is the same
-    /// text at the same width from one frame to the next.
-    pub(super) pages: Pages,
     /// Every row of the page the pointer can lift, as the last pass drew it:
     /// its cell, its row, the width it was drawn in, and the row itself, as
     /// it was drawn unlifted. A frame that only moves the pointer paints
@@ -62,12 +58,11 @@ pub(super) struct KeptTurn {
 
 impl Kept {
     /// The rows kept of turn `index`, laid out again by `lay` if they were let go of.
-    /// `lay` is given the pages kept beside them, and no two calls share it.
     pub(super) fn lines(
         &mut self,
         index: usize,
         from: Key,
-        lay: impl FnOnce(&mut Pages) -> Vec<Line>,
+        lay: impl FnOnce() -> Vec<Line>,
     ) -> &[Line] {
         if self
             .turns
@@ -76,7 +71,7 @@ impl Kept {
         {
             // A turn let go of and laid out again is a new one: what it was drawn
             // from is not what it was before, so it is laid out again at once.
-            let lines = lay(&mut self.pages);
+            let lines = lay();
             self.turns.insert(
                 index,
                 KeptTurn {

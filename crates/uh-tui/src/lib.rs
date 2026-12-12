@@ -30,7 +30,6 @@ mod kernel;
 mod line;
 pub mod live;
 mod markdown;
-mod r#match;
 mod mention;
 mod message;
 mod models;

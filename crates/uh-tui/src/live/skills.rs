@@ -10,9 +10,9 @@
 //! kept for the skill's file and shown in the agent's own words, the row
 //! keeping the state the last answer gave it.
 
-use crate::skills::{self, screen::Row as SkillRow};
+use crate::skills::{self, Skill};
 
-use super::{json, KeyCode, KeyEvent, KeyModifiers, Session};
+use super::{json, setting::Page, KeyEvent, Session};
 
 impl Session {
     /// `/skills`: the agent's skills take the conversation's place, on what
@@ -30,46 +30,16 @@ impl Session {
     }
 
     /// The rows the screen shows, as the agent last answered.
-    fn skill_rows(&self) -> Vec<SkillRow> {
-        (self.chat.skills.view.as_ref()).map_or_else(Vec::new, skills::View::rows)
+    fn skill_rows(&self) -> Vec<Skill> {
+        (self.chat.skills.view.as_ref()).map_or_else(Vec::new, |view| view.skills.clone())
     }
 
     /// A key on the skills screen; answers whether the session goes on. The
     /// arrows walk the rows, Enter turns the chosen one on or off, Esc steps
     /// back.
     pub(super) fn skills_key(&mut self, key: KeyEvent) -> bool {
-        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return false;
-        }
-        let page = self.desk.page();
-        match key.code {
-            KeyCode::Esc => self.desk.ui.skills = None,
-            KeyCode::Up => {
-                let rows = self.skill_rows();
-                if let Some(sheet) = &mut self.desk.ui.skills {
-                    sheet.step(-1, &rows);
-                }
-            }
-            KeyCode::Down => {
-                let rows = self.skill_rows();
-                if let Some(sheet) = &mut self.desk.ui.skills {
-                    sheet.step(1, &rows);
-                }
-            }
-            KeyCode::PageUp => self.desk.scroll(-page),
-            KeyCode::PageDown => self.desk.scroll(page),
-            KeyCode::Enter => {
-                let rows = self.skill_rows();
-                let on = (self.desk.ui.skills.as_ref())
-                    .and_then(|sheet| sheet.on(&rows))
-                    .map(|row| row.path.clone());
-                if let Some(path) = on {
-                    self.act_skill(&path);
-                }
-            }
-            _ => {}
-        }
-        true
+        let rows = self.skill_rows();
+        self.page_key(Page::Skill, key, &rows, |row| &row.path, Self::act_skill)
     }
 
     /// Enter on a row, or a click on it: the row becomes the one the arrows
@@ -79,8 +49,8 @@ impl Session {
         let Some(row) = (self.skill_rows().into_iter()).find(|row| row.path == path) else {
             return;
         };
-        if let Some(sheet) = &mut self.desk.ui.skills {
-            sheet.chosen = Some(row.path.clone());
+        if let Some(cursor) = &mut self.desk.ui.skills {
+            cursor.chosen = Some(row.path.clone());
         }
         self.toggle_skill(&row.path, !row.enabled);
     }
@@ -89,7 +59,7 @@ impl Session {
     /// list to show (`Skills::wrote`). What was refused of the skill is no
     /// longer said of it.
     fn toggle_skill(&mut self, path: &str, enabled: bool) {
-        self.chat.skills.refused.remove(path);
+        self.chat.skills.asked.refused.remove(path);
         self.ask(skills::SET, &json!({ "path": path, "enabled": enabled }));
     }
 }

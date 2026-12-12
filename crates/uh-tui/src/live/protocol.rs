@@ -11,17 +11,7 @@ impl Session {
         let answers = frame.get("id").and_then(Value::as_i64);
         match self.stage {
             Stage::Starting(id) if answers == Some(id) => {
-                if let Some(error) = frame.get("error") {
-                    // The error member is the contract's; a frame whose error it
-                    // cannot read is a refusal that did not say why.
-                    let message = (serde_json::from_value::<JsonRpcError>(error.clone()).ok())
-                        .map(|error| error.message);
-                    let why = format!(
-                        "The agent refused to start: {}",
-                        message.as_deref().unwrap_or("it did not say why")
-                    );
-                    self.chat.stopped(now, &why, &[]);
-                    self.stage = Stage::Over;
+                if self.refused(now, frame, "The agent refused to start") {
                     return;
                 }
                 self.ask(providers::LIST, &json!({}));
@@ -51,19 +41,9 @@ impl Session {
                 // A `session/new` or `session/load` the agent refused leaves no session
                 // to write to: the conversation is over, as an agent that would not start.
                 if let Stage::Opening(id) = self.stage {
-                    if answers == Some(id) {
-                        if let Some(error) = frame.get("error") {
-                            let message = (serde_json::from_value::<JsonRpcError>(error.clone())
-                                .ok())
-                            .map(|error| error.message);
-                            let why = format!(
-                                "The session could not open: {}",
-                                message.as_deref().unwrap_or("it did not say why")
-                            );
-                            self.chat.stopped(now, &why, &[]);
-                            self.stage = Stage::Over;
-                            return;
-                        }
+                    if answers == Some(id) && self.refused(now, frame, "The session could not open")
+                    {
+                        return;
                     }
                 }
                 self.chat.received(now, frame);
@@ -95,6 +75,25 @@ impl Session {
                 self.desk.ui.wait_first(untaken);
             }
         }
+    }
+
+    /// The agent refused the request the stage names: the conversation is over,
+    /// and says so in the agent's own words. Answers whether it was a refusal.
+    fn refused(&mut self, now: f64, frame: &Value, what: &str) -> bool {
+        let Some(error) = frame.get("error") else {
+            return false;
+        };
+        // The error member is the contract's; a frame whose error it cannot read
+        // is a refusal that did not say why.
+        let message =
+            (serde_json::from_value::<JsonRpcError>(error.clone()).ok()).map(|error| error.message);
+        let why = format!(
+            "{what}: {}",
+            message.as_deref().unwrap_or("it did not say why")
+        );
+        self.chat.stopped(now, &why, &[]);
+        self.stage = Stage::Over;
+        true
     }
 
     /// The agent went back to before an earlier message, or refused to:
@@ -300,14 +299,18 @@ impl Session {
     /// Send a side question (`/btw`): the agent answers it without adding it to
     /// the session. The request is marked so the turn leaves no row in the log.
     pub(super) fn side(&mut self, session: &str, question: &str) {
-        self.ask_prompt(
-            &json!({
-                "sessionId": session,
-                "prompt": [{ "type": "text", "text": question }],
-                "_meta": { "unharnessedTui": { "side": true } },
-            }),
-            true,
-        );
+        let message = Message {
+            text: question.to_string(),
+            images: Vec::new(),
+        };
+        let mut params = self.blocks(&message);
+        params["sessionId"] = json!(session);
+        // The agent reads the marker; the screen keeps the meaning it gives the
+        // request, recorded before the frame is, so nothing is read back out of
+        // it.
+        params["_meta"] = json!({ "unharnessedTui": { "side": true } });
+        self.chat.siding(self.asked + 1);
+        self.ask("session/prompt", &params);
         // The conversation follows what comes.
         self.desk.ui.top = None;
     }
@@ -315,23 +318,8 @@ impl Session {
     pub(super) fn prompt(&mut self, session: &str, message: &Message) {
         let mut params = self.blocks(message);
         params["sessionId"] = json!(session);
-        self.ask_prompt(&params, false);
+        self.ask("session/prompt", &params);
         // The conversation follows what comes.
         self.desk.ui.top = None;
-    }
-
-    /// Sends a prompt, stating with its id whether it is a side question: the
-    /// frame says it too (the agent reads that), but the screen keeps the
-    /// meaning it gave the request, so nothing is read back out of the frame.
-    fn ask_prompt(&mut self, params: &Value, side: bool) -> i64 {
-        self.asked += 1;
-        let id = self.asked;
-        if side {
-            self.chat.siding(id);
-        }
-        let frame =
-            json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params });
-        self.out(&frame);
-        id
     }
 }

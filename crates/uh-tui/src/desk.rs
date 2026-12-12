@@ -6,9 +6,7 @@
 //! what the user writes in the message box (with the files an `@` offers,
 //! the commands a `/` offers, the messages sent before, and an earlier
 //! message brought back to be changed), what they scroll (the conversation, or
-//! the kernel's panel under the pointer) and open; and the
-//! frames, of which only one that differs from the last reaches the
-//! terminal.
+//! the kernel's panel under the pointer) and open; and the frames.
 
 use std::io;
 
@@ -44,7 +42,7 @@ pub(crate) const FRAME_LEAST: u64 = 16;
 
 /// Whether the application takes the mouse, for `UH_MOUSE`'s value:
 /// only `0` gives it back to the terminal. By default the mouse is
-/// taken (clicks, wheel, drag selection); to select and copy with the
+/// taken (clicks, wheel); to select and copy with the
 /// terminal or tmux instead, hold Shift while dragging — Shift bypasses
 /// the capture — or set `UH_MOUSE=0` to hand the mouse over for good.
 fn capture_mouse(value: Option<&str>) -> bool {
@@ -52,7 +50,7 @@ fn capture_mouse(value: Option<&str>) -> bool {
 }
 
 /// Takes the terminal: raw mode, the alternate screen and the pastes
-/// marked; the mouse is taken by default (clicks, wheel, drag) and
+/// marked; the mouse is taken by default (clicks, wheel) and
 /// `UH_MOUSE=0` hands it back to the terminal — Shift+drag then stays
 /// available either way for the terminal's own selection to copy.
 /// A panic gives it back too (the process ends with the screen: the hook
@@ -121,8 +119,6 @@ pub(crate) enum Click {
     Spot(Spot),
     /// Beside the menu open over the message box: it closes.
     Away,
-    /// A run of cells was selected and let go of: its text, to be copied.
-    Copy(String),
 }
 
 /// What a dismissal of the menu over the message box holds for, the
@@ -167,13 +163,6 @@ pub(crate) fn edit(draft: &mut Draft, key: KeyEvent, lines: bool) -> bool {
     true
 }
 
-/// A run of cells the user is selecting: where it began, and the pointer now.
-#[derive(Clone, Copy)]
-struct Selection {
-    from: (u16, u16),
-    to: (u16, u16),
-}
-
 /// The screen as the user drives it.
 pub(crate) struct Desk {
     pub ui: Ui,
@@ -182,20 +171,15 @@ pub(crate) struct Desk {
     pointer: Option<(u16, u16)>,
     /// The terminal's rows.
     height: u16,
-    /// The frame the terminal shows.
-    shown: Option<Canvas>,
-    /// The page painted anew each frame, swapped with `shown` when it differs.
+    /// The page painted anew each frame.
     scratch: Canvas,
     /// What the last frame laid out, for the next.
     kept: Kept,
     depth: Depth,
     /// The line opened in the view's last rows, while what it opens grows.
     revealing: Option<Reveal>,
-    /// Where the left button went down, and whether a drag is selecting.
+    /// Where the left button went down, for the click its release makes.
     press: Option<(u16, u16)>,
-    dragging: bool,
-    /// The cells the user is selecting, kept lit until the next click.
-    select: Option<Selection>,
 }
 
 /// How few rows of the view under a line clicked open let it rise to show
@@ -220,14 +204,11 @@ impl Desk {
             screen: Screen::default(),
             pointer: None,
             height: 0,
-            shown: None,
             scratch: Canvas::new(0, 0),
             kept: Kept::default(),
             depth: Depth::detect(),
             revealing: None,
             press: None,
-            dragging: false,
-            select: None,
         }
     }
 
@@ -549,37 +530,15 @@ impl Desk {
     pub(crate) fn mouse(&mut self, mouse: MouseEvent) -> Option<Click> {
         self.pointer = Some((mouse.column, mouse.row));
         match mouse.kind {
+            // The click waits for the release.
             MouseEventKind::Down(MouseButton::Left) => {
-                // A press starts a possible drag; the click itself waits for the
-                // release, so a drag that selects is not taken for a click too.
                 self.press = Some((mouse.column, mouse.row));
-                self.dragging = false;
-                self.select = None;
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(from) = self.press {
-                    let to = (mouse.column, mouse.row);
-                    if self.dragging {
-                        if let Some(select) = &mut self.select {
-                            select.to = to;
-                        }
-                    } else if to != from {
-                        self.dragging = true;
-                        self.select = Some(Selection { from, to });
-                    }
-                }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let press = self.press.take();
-                if self.dragging {
-                    self.dragging = false;
-                    let text = self.select.map_or_else(String::new, |select| {
-                        self.scratch
-                            .text(select.from.0, select.from.1, select.to.0, select.to.1)
-                    });
-                    return Some(Click::Copy(text));
-                }
-                return press.and_then(|(column, row)| self.click(column, row));
+                return self
+                    .press
+                    .take()
+                    .and_then(|(column, row)| self.click(column, row));
             }
             MouseEventKind::ScrollUp => self.wheel(mouse.column, -WHEEL.cast_signed()),
             MouseEventKind::ScrollDown => self.wheel(mouse.column, WHEEL.cast_signed()),
@@ -725,11 +684,6 @@ impl Desk {
     /// lifted or not, from the rows the last pass drew: answers whether the
     /// page is settled without being laid out again.
     fn relift(&mut self, was: Option<Fold>, now: Option<Fold>) -> bool {
-        // Dragging a selection: the rows it lights are not the rows to paint
-        // again, and the page is cheap enough to lay out whole while it lasts.
-        if self.select.is_some() {
-            return false;
-        }
         // Rows under the plan panel or a menu are not the conversation's to
         // paint: laying the page out again is then what keeps it right.
         let Some(rows) = self.kept.lifting(was, now) else {
@@ -771,33 +725,16 @@ impl Desk {
             }
             self.scratch.reset(width, height);
             self.screen = view::draw(&mut self.scratch, chat, &self.ui, now, &mut self.kept);
-            // The cells the user is selecting stay lit over the frame.
-            if let Some(select) = self.select {
-                self.scratch
-                    .highlight(select.from.0, select.from.1, select.to.0, select.to.1);
-            }
             // Did the page just drawn leave the place, or what the pointer is
             // over, elsewhere than what it was drawn with? Then it is laid out
             // once more; a pointer that only moved to another line is not.
             again = self.read_screen(true);
         }
-        // Only a frame that differs from the last goes to the terminal, and
-        // then whole: the page it replaces is the scratch for the next one.
-        if self
-            .shown
-            .as_ref()
-            .is_none_or(|shown| !shown.same_as(&self.scratch))
-        {
-            io::stdout().execute(BeginSynchronizedUpdate)?;
-            // The page the terminal already shows: only the rows this frame
-            // changed are written into its buffer.
-            terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
-            io::stdout().execute(EndSynchronizedUpdate)?;
-            // Keep the drawn page as what the terminal shows; the page it
-            // replaces becomes the scratch for the next frame, already sized.
-            let shown = self.shown.get_or_insert_with(|| Canvas::new(width, height));
-            std::mem::swap(&mut self.scratch, shown);
-        }
+        io::stdout().execute(BeginSynchronizedUpdate)?;
+        // The page the terminal already shows: only the rows this frame
+        // changed are written into its buffer.
+        terminal.draw(|frame| self.scratch.render(frame.buffer_mut(), self.depth))?;
+        io::stdout().execute(EndSynchronizedUpdate)?;
         Ok(())
     }
 }

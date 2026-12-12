@@ -153,14 +153,15 @@ pub(crate) fn room(area: (u16, u16, u16, u16)) -> usize {
 }
 
 /// A menu over the last rows of the column `area` gives, `wide` cells
-/// wide: its surface, then its rows set in by two cells. Answers the first
-/// row it covers, and where a click lands on what; `None` when it has no
-/// row, or the screen no room for them.
+/// wide: its surface, then its rows set in by two cells, a lit row under
+/// `tint` of the ink. Answers the first row it covers, and where a click
+/// lands on what; `None` when it has no row, or the screen no room for them.
 pub(crate) fn frame(
     canvas: &mut Canvas,
     area: (u16, u16, u16, u16),
     wide: usize,
-    entries: Vec<Entry>,
+    entries: &[Entry],
+    tint: f32,
 ) -> Option<(u16, Vec<Area>)> {
     let (x, _, bottom, column) = area;
     if entries.is_empty() || entries.len() > room(area) {
@@ -175,17 +176,17 @@ pub(crate) fn frame(
     }
     let end = x + cells(wide);
     let mut spots = Vec::new();
-    for (at, entry) in entries.into_iter().enumerate() {
+    for (at, entry) in entries.iter().enumerate() {
         let y = first + 1 + cells(at);
         if entry.lit {
-            canvas.fill(y, x, end, INK, 0.08);
+            canvas.fill(y, x, end, INK, tint);
         }
         canvas.put(x + 2, y, end, &entry.glyphs, 1.0);
-        spots.extend(entry.spots.into_iter().map(|(from, to, spot)| Area {
+        spots.extend(entry.spots.iter().map(|(from, to, spot)| Area {
             y,
-            from: (x + cells(from)).min(end),
-            to: (x + cells(to)).min(end),
-            spot,
+            from: (x + cells(*from)).min(end),
+            to: (x + cells(*to)).min(end),
+            spot: spot.clone(),
         }));
     }
     Some((first - 1, spots))
@@ -205,11 +206,11 @@ pub(crate) fn draw(
     match pick {
         Pick::Models(models) | Pick::Setting { models, .. } => {
             let (wide, entries) = models_entries(models, chat, ui, column, room(area));
-            frame(canvas, area, wide, entries)
+            frame(canvas, area, wide, &entries, 0.08)
         }
         Pick::Effort => {
             let (wide, entries) = effort_entries(chat, ui, column);
-            frame(canvas, area, wide, entries)
+            frame(canvas, area, wide, &entries, 0.08)
         }
     }
 }

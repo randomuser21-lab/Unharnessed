@@ -31,7 +31,7 @@ use crate::providers::Providers;
 use crate::settings::Settings;
 use crate::skills::Skills;
 use crate::slash::{self, Command};
-use crate::text::{clean, Strip};
+use crate::text::{clean, clean_into};
 
 /// A message into the running turn (`crates/uh-daemon/src/acp/steer.rs`).
 pub(crate) const STEER: &str = "_unharnessed/session/steer";
@@ -63,11 +63,8 @@ const WAVE_KEEP: f64 = WAVE_FADE + THOUGHT_COOL;
 /// A text as it streams in.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stream {
-    /// What came and is not cleaned yet: the chunks since the last settle,
-    /// and the tail of an escape sequence that settle ended inside.
+    /// What came, as it came: cleaned again whole each frame.
     rest: String,
-    /// What the stripper needs to know of the text cleaned before them.
-    strip: Strip,
     /// Clean, as shown.
     pub text: String,
     pub wave: Wave,
@@ -84,18 +81,16 @@ impl Stream {
         self.pending = Some(now);
     }
 
-    /// The chunks that came since the last frame, cleaned once a frame and
-    /// not once a chunk, and only those: what was cleaned before is kept, and
-    /// the stripper carries what a piece needs of the ones before it. A
-    /// sequence cut in two by a chunk's end is finished by the next settle, so
-    /// what is drawn is what [`clean`] would give of the whole text.
+    /// The text that came, cleaned once a frame and not once a chunk: what is
+    /// drawn is what [`clean`] gives of the whole of it, however its chunks
+    /// were cut.
     fn settle(&mut self) {
         if !self.stale {
             return;
         }
         self.stale = false;
-        let taken = self.strip.feed(&mut self.text, &self.rest);
-        self.rest.drain(..taken);
+        self.text.clear();
+        clean_into(&mut self.text, &self.rest);
         if let Some(now) = self.pending.take() {
             self.wave
                 .arrive(now, u32::try_from(self.text.len()).unwrap_or(u32::MAX));
@@ -234,6 +229,24 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    /// A turn at `now`, in `state`: every field a turn has before the site that
+    /// builds it says what only it knows.
+    pub(crate) fn new(now: f64, state: TurnState) -> Self {
+        Turn {
+            prompt: None,
+            images: Vec::new(),
+            rewind: None,
+            wake: None,
+            state,
+            items: Vec::new(),
+            at: now,
+            began: now,
+            ended: None,
+            side: false,
+            replayed: false,
+        }
+    }
+
     #[must_use]
     pub(crate) fn running(&self) -> bool {
         self.state == TurnState::Running
@@ -400,7 +413,7 @@ impl Chat {
     /// already talked to. Idempotent: a screen with no conversation is already
     /// so.
     pub(crate) fn anew(&mut self) {
-        self.turns.clear();
+        self.truncate_after(0);
         self.usage = None;
         self.model = None;
         self.effort = None;
@@ -414,12 +427,6 @@ impl Chat {
         self.restored = false;
         self.cut = None;
         self.rewound = None;
-        self.sent_turn = None;
-        self.live = None;
-        self.ids.clear();
-        self.streaming = None;
-        self.thinking = None;
-        self.compacting = None;
         self.steering.clear();
         self.back.clear();
         self.gone = false;
@@ -434,26 +441,35 @@ impl Chat {
 
     /// Drop the trailing side turn(s); the main conversation is untouched.
     /// Answers whether one was there. A side turn is always the last row (a
-    /// normal message dismisses it first), so this truncates the tail and
-    /// forgets the ids that pointed past it.
+    /// normal message dismisses it first), so this truncates the tail.
     pub(crate) fn dismiss_side(&mut self) -> bool {
         let count = self.turns.iter().rev().take_while(|turn| turn.side).count();
         if count == 0 {
             return false;
         }
-        let first = self.turns.len() - count;
-        self.turns.truncate(first);
-        self.ids.retain(|_, turn| *turn < first);
-        if self.sent_turn.is_some_and(|turn| turn >= first) {
+        self.truncate_after(self.turns.len() - count);
+        true
+    }
+
+    /// The conversation is cut at `turn`: that turn and what came after it are
+    /// no longer in it, and no index of the screen points past the cut.
+    pub(super) fn truncate_after(&mut self, turn: usize) {
+        self.turns.truncate(turn);
+        self.ids.retain(|_, kept| *kept < turn);
+        let gone = |kept: &usize| *kept >= turn;
+        if self.sent_turn.as_ref().is_some_and(gone) {
             self.sent_turn = None;
         }
-        if self.live.is_some_and(|turn| turn >= first) {
+        if self.live.as_ref().is_some_and(gone) {
             self.live = None;
         }
+        if self.thinking.is_some_and(|(kept, _)| kept >= turn) {
+            self.thinking = None;
+        }
+        if self.compacting.is_some_and(|(kept, _)| kept >= turn) {
+            self.compacting = None;
+        }
         self.streaming = None;
-        self.thinking = None;
-        self.compacting = None;
-        true
     }
 }
 
@@ -482,7 +498,11 @@ fn message(params: Option<&Value>) -> Message {
         .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect();
     let names = params.map_or_else(Vec::new, |params| {
-        wire::tui_meta(params).images.unwrap_or_default()
+        (params.get("_meta"))
+            .and_then(|meta| meta.get(UNHARNESSED_TUI_NAMESPACE))
+            .and_then(|tui| serde_json::from_value::<UnharnessedTuiMeta>(tui.clone()).ok())
+            .and_then(|tui| tui.images)
+            .unwrap_or_default()
     });
     let name = |at: usize| names.get(at).map(String::as_str);
     let images = blocks()
@@ -516,16 +536,7 @@ mod tests {
     fn turn(prompt: &str) -> Turn {
         Turn {
             prompt: Some(prompt.to_string()),
-            images: Vec::new(),
-            rewind: None,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: 0.0,
-            began: 0.0,
-            ended: None,
-            side: false,
-            replayed: false,
+            ..Turn::new(0.0, TurnState::Running)
         }
     }
 

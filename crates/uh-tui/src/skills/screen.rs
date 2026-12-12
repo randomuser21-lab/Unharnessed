@@ -11,17 +11,16 @@
 //! folders the `skills` setting adds are one read-only line: managing them
 //! is not this screen's business.
 
-use std::cell::Cell;
-
 use crate::canvas::Canvas;
 use crate::chat::Chat;
 use crate::connect::{self, words, Spot};
 use crate::line::Line;
+use crate::settings::Cursor;
 use crate::text::{fit, glyphs, width, width_of, Ink};
 use crate::theme::{ACCENT, INK, RAISED};
 use crate::view::{Screen, Ui};
 
-use super::View;
+use super::Skill;
 
 /// How wide a skill's name column runs at most, and at least.
 const NAME_MOST: usize = 24;
@@ -70,79 +69,9 @@ impl State {
     }
 }
 
-/// One row of the screen: a skill the agent resolves.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub name: String,
-    /// `builtin`, `user`, `folder` or `project`, as the agent words it.
-    pub source: String,
-    pub description: String,
-    /// Its file: what Enter writes, and the row's identity.
-    pub path: String,
-    pub enabled: bool,
-    pub active: bool,
-}
-
-impl Row {
-    #[must_use]
-    pub(crate) fn state(&self) -> State {
-        State::of(self.enabled, self.active)
-    }
-}
-
-impl View {
-    /// One row per skill the agent lists, in its order: what it says comes
-    /// first, and a skill it puts in two minds keeps both words.
-    #[must_use]
-    pub(crate) fn rows(&self) -> Vec<Row> {
-        (self.skills.iter())
-            .map(|skill| Row {
-                name: skill.name.clone(),
-                source: skill.source.clone(),
-                description: skill.description.clone(),
-                path: skill.path.clone(),
-                enabled: skill.enabled,
-                active: skill.active,
-            })
-            .collect()
-    }
-}
-
-/// The screen as the user left it.
-#[derive(Clone, Default)]
-pub(crate) struct Sheet {
-    /// The row the arrows are on, by the skill's file: an answer to a
-    /// toggle keeps the place.
-    pub chosen: Option<String>,
-    /// The first row in view, and whether the chosen row is to be brought into it.
-    top: Cell<usize>,
-    reveal: Cell<bool>,
-}
-
-impl Sheet {
-    /// The row Enter acts on: the one the arrows chose, while it shows; else
-    /// the first.
-    #[must_use]
-    pub(crate) fn on<'a>(&self, rows: &'a [Row]) -> Option<&'a Row> {
-        let chosen = |row: &&Row| Some(&row.path) == self.chosen.as_ref();
-        rows.iter().find(chosen).or_else(|| rows.first())
-    }
-
-    /// The arrows: the chosen row moves `by` rows through `rows`.
-    pub(crate) fn step(&mut self, by: isize, rows: &[Row]) {
-        let last = rows.len().saturating_sub(1);
-        let at = (rows.iter())
-            .position(|row| Some(&row.path) == self.chosen.as_ref())
-            .map_or(0, |at| at.saturating_add_signed(by).min(last));
-        self.chosen = rows.get(at).map(|row| row.path.clone());
-        self.reveal.set(true);
-    }
-
-    /// The screen's first row in view moves to `to`.
-    pub(crate) fn show(&mut self, to: usize) {
-        self.top.set(to);
-    }
-}
+/// The screen as the user left it: the row the arrows are on, by the skill's
+/// file, and where the page is in the rows.
+pub(crate) type Sheet = Cursor;
 
 /// How wide the name and source columns run, from what the answer names:
 /// a column is as wide as its widest row, within what the screen keeps for
@@ -153,8 +82,8 @@ struct Columns {
 }
 
 impl Columns {
-    fn of(rows: &[Row]) -> Columns {
-        let widest = |of: fn(&Row) -> usize| rows.iter().map(of).max().unwrap_or(0);
+    fn of(rows: &[Skill]) -> Columns {
+        let widest = |of: fn(&Skill) -> usize| rows.iter().map(of).max().unwrap_or(0);
         Columns {
             name: widest(|row| width_of(&row.name)).clamp(NAME_LEAST, NAME_MOST),
             source: widest(|row| width_of(&row.source)).min(SOURCE_MOST),
@@ -170,8 +99,8 @@ impl Columns {
 /// A skill's row: its name, its source and what it does on the left, its
 /// state on the right — the two words of a skill the answer puts in two
 /// minds in the accent, with the arrow between them.
-fn page_row(row: &Row, ui: &Ui, chosen: bool, columns: &Columns, inner: usize) -> connect::Row {
-    let state = row.state();
+fn page_row(row: &Skill, ui: &Ui, chosen: bool, columns: &Columns, inner: usize) -> connect::Row {
+    let state = State::of(row.enabled, row.active);
     let ink = match (chosen, state) {
         (true, _) => Ink::text(),
         (false, State::On) => Ink::of(INK, 0.78),
@@ -261,7 +190,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
                 rows.extend(words(&line, Ink::faint(), 0, inner));
                 rows.push(connect::Row::blank());
             }
-            let all = view.rows();
+            let all = &view.skills;
             if all.is_empty() {
                 rows.extend(words(
                     "The agent resolves no skill.",
@@ -270,16 +199,16 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
                     inner,
                 ));
             }
-            let columns = Columns::of(&all);
-            let on = sheet.on(&all).map(|row| row.path.clone());
-            for row in &all {
+            let columns = Columns::of(all);
+            let on = sheet.on(all, |row| &row.path).map(|row| row.path.clone());
+            for row in all {
                 let chosen = Some(&row.path) == on.as_ref();
                 if chosen {
                     seen = Some((rows.len(), rows.len() + 1));
                 }
                 rows.push(page_row(row, ui, chosen, &columns, inner));
                 // What the agent refused of it, under the row it belongs to.
-                if let Some(refused) = skills.refused.get(&row.path) {
+                if let Some(refused) = skills.asked.refused.get(&row.path) {
                     rows.extend(words(refused, Ink::danger(), 4, inner));
                 }
             }
@@ -293,14 +222,7 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             ));
         }
     }
-    connect::page(
-        canvas,
-        ui,
-        "Skills",
-        rows,
-        seen,
-        (&sheet.top, &sheet.reveal),
-    )
+    connect::page(canvas, ui, "Skills", rows, seen, sheet.place())
 }
 
 #[cfg(test)]
@@ -308,13 +230,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::skills::View;
 
     fn listed(name: &str, source: &str, enabled: bool, active: bool) -> serde_json::Value {
         json!({
             "name": name,
             "description": format!("What {name} does."),
             "path": format!("/skills/{name}/SKILL.md"),
-            "location": "/skills",
             "source": source,
             "enabled": enabled,
             "active": active,
@@ -346,7 +268,7 @@ mod tests {
 
     /// A row's line as it is drawn, its ink by word: what the arrow and the
     /// two words of a skill in two minds look like.
-    fn drawn(row: &Row, columns: &Columns) -> String {
+    fn drawn(row: &Skill, columns: &Columns) -> String {
         let line = page_row(row, &Ui::default(), false, columns, 60);
         (line.line.glyphs.iter()).map(|glyph| glyph.ch).collect()
     }
@@ -361,8 +283,11 @@ mod tests {
             listed("stopped", "folder", false, true),
             listed("started", "project", true, false),
         ]);
-        let rows = view.rows();
-        let states: Vec<&str> = rows.iter().map(|row| row.state().said()).collect();
+        let rows = view.skills;
+        let states: Vec<&str> = rows
+            .iter()
+            .map(|row| State::of(row.enabled, row.active).said())
+            .collect();
         assert_eq!(states, ["on", "off", "on → off", "off → on"]);
         let columns = Columns::of(&rows);
         assert!(drawn(&rows[2], &columns).ends_with("on → off"));
@@ -385,7 +310,7 @@ mod tests {
             listed("tidy", "user", true, true),
             listed("review", "project", false, false),
         ]);
-        let rows = view.rows();
+        let rows = view.skills;
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["tidy", "review"]);
         assert_eq!(rows[0].path, "/skills/tidy/SKILL.md");
@@ -406,7 +331,7 @@ mod tests {
         assert!(listing.sent(1, super::super::LIST, &json!({})));
         let frame = json!({ "jsonrpc": "2.0", "id": 1, "result": result });
         assert_eq!(listing.answered(1, &frame), Some(true));
-        listing.refused.insert(
+        listing.asked.refused.insert(
             "/skills/tidy/SKILL.md".to_string(),
             "another entry of the skills setting turns it off".to_string(),
         );
@@ -477,18 +402,23 @@ mod tests {
             listed("b", "user", true, true),
             listed("c", "user", true, true),
         ]);
-        let rows = view.rows();
-        let mut sheet = Sheet::default();
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
-        sheet.step(1, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
-        sheet.step(1, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("b"));
-        sheet.step(5, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("c"));
-        sheet.step(-9, &rows);
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
-        sheet.chosen = Some("/skills/gone/SKILL.md".to_string());
-        assert_eq!(sheet.on(&rows).map(|row| row.name.as_str()), Some("a"));
+        let rows = view.skills;
+        let mut cursor = Sheet::default();
+        let on = |cursor: &Sheet| {
+            cursor
+                .on(&rows, |row| &row.path)
+                .map(|row| row.name.clone())
+        };
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
+        cursor.step(1, &rows, |row| &row.path);
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
+        cursor.step(1, &rows, |row| &row.path);
+        assert_eq!(on(&cursor).as_deref(), Some("b"));
+        cursor.step(5, &rows, |row| &row.path);
+        assert_eq!(on(&cursor).as_deref(), Some("c"));
+        cursor.step(-9, &rows, |row| &row.path);
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
+        cursor.chosen = Some("/skills/gone/SKILL.md".to_string());
+        assert_eq!(on(&cursor).as_deref(), Some("a"));
     }
 }

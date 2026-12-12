@@ -1,5 +1,5 @@
 use uh_types::acp::meta::{
-    UnharnessedCompactionMeta, UnharnessedContextCompactionRequestMeta,
+    UnharnessedCompactionMeta, UnharnessedContextCompactionRequestMeta, UnharnessedContextFoldMeta,
     UnharnessedContextNudgeMeta, UnharnessedEventPhase, UnharnessedOutcome, UnharnessedSessionMeta,
 };
 use uh_types::acp::types::{AcpToolStatus, ToolCallContent};
@@ -249,7 +249,7 @@ impl Chat {
         // The event, once into the contract's struct, which defaults the counts
         // a partial one leaves out. A `refs` list written as a string is the
         // one shape it does not have, and is read as it came.
-        let typed = wire::fold(update);
+        let typed = serde_json::from_value::<UnharnessedContextFoldMeta>(update.clone()).ok();
         let Some(block_id) = typed
             .as_ref()
             .map(|fold| fold.block_id.as_str())
@@ -546,9 +546,13 @@ fn ref_spans(refs: &[String]) -> String {
 
 fn ref_span(start: u64, end: u64) -> String {
     if start == end {
-        format!("m{start:05}")
+        uh_types::session::entry_ref(start)
     } else {
-        format!("m{start:05}\u{2013}m{end:05}")
+        format!(
+            "{}\u{2013}{}",
+            uh_types::session::entry_ref(start),
+            uh_types::session::entry_ref(end)
+        )
     }
 }
 
@@ -573,16 +577,7 @@ mod tests {
         let mut chat = Chat::default();
         chat.turns.push(Turn {
             prompt: Some("go".to_string()),
-            images: Vec::new(),
-            rewind: None,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: 0.0,
-            began: 0.0,
-            ended: None,
-            side: false,
-            replayed: false,
+            ..Turn::new(0.0, TurnState::Running)
         });
         chat
     }

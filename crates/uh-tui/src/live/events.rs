@@ -72,7 +72,6 @@ impl Session {
             Some(Click::Spot(spot)) => return self.spot(spot),
             Some(Click::Away) => self.desk.ui.pick = None,
             Some(Click::Edit(turn)) => self.edit(turn),
-            Some(Click::Copy(text)) => crate::clipboard::write(&text),
             Some(Click::Fold(_)) | None => {}
         }
         true
@@ -135,13 +134,21 @@ impl Session {
             // the wait until it turns: two `now` calls per idle loop is one
             // syscall too many.
             let wall = SystemTime::now();
-            let clock = (wall.duration_since(SystemTime::UNIX_EPOCH))
-                .map_or(0, |since| since.as_secs().cast_signed());
+            // The clock is drawn on the saved conversations screen alone
+            // (`history.rs` dates its rows with it): while it is closed, a
+            // second that turned changes nothing on the screen, so the loop
+            // neither reads it nor lays a frame out for it.
+            let clock = self.desk.ui.history.is_some().then(|| {
+                (wall.duration_since(SystemTime::UNIX_EPOCH))
+                    .map_or(0, |since| since.as_secs().cast_signed())
+            });
             // A second that turned since the last draw is the only thing
             // that can change the screen while nothing is lively.
-            let turned = self.drawn_clock != Some(clock);
-            self.drawn_clock = Some(clock);
-            self.desk.ui.clock = clock;
+            let turned = clock.is_some_and(|clock| self.drawn_clock != Some(clock));
+            self.drawn_clock = clock;
+            if let Some(clock) = clock {
+                self.desk.ui.clock = clock;
+            }
             // The saved conversations are being read: their screen says so,
             // turning. Only until the agent answered: a read that failed is
             // over too, and the screen says why it did.
@@ -190,7 +197,14 @@ impl Session {
             self.fresh = false;
             let drawn = Instant::now();
             let wait = if pace.is_zero() {
-                Self::next_tick(wall)
+                // Nothing is moving: only a second can change the screen, and
+                // only the saved conversations screen draws one. Else the next
+                // thing that changes it is an event, so the loop waits long.
+                if self.desk.ui.history.is_some() {
+                    Self::next_tick(wall)
+                } else {
+                    Duration::from_secs(3600)
+                }
             } else if due {
                 // The frame was drawn just now; the next is a pace away.
                 pace

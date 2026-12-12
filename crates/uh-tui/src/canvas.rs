@@ -83,6 +83,7 @@ impl Canvas {
     }
 
     /// Whether `other` shows the same page: the same size and the same cells.
+    #[cfg(test)]
     pub(crate) fn same_as(&self, other: &Canvas) -> bool {
         self.width == other.width && self.height == other.height && self.cells == other.cells
     }
@@ -189,6 +190,7 @@ impl Canvas {
     /// selects: from the anchor cell to the end of its row, the rows
     /// between whole, then the last row from its start to the pointer
     /// cell — whichever way the drag went.
+    #[cfg(test)]
     fn selection_rows(
         x1: u16,
         y1: u16,
@@ -225,6 +227,7 @@ impl Canvas {
     /// The text a linear selection from `(x1, y1)` to `(x2, y2)` covers,
     /// row by row: trailing spaces dropped, a wide glyph's second cell
     /// skipped, blank edge lines gone.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn text(&self, x1: u16, y1: u16, x2: u16, y2: u16) -> String {
         let mut lines: Vec<String> = Vec::new();
@@ -253,21 +256,6 @@ impl Canvas {
             lines.pop();
         }
         lines.join("\n")
-    }
-
-    /// The cells a linear selection from `(x1, y1)` to `(x2, y2)` covers
-    /// are marked as selected: each cell's colours are swapped, so the
-    /// text reads on a lit band.
-    pub(crate) fn highlight(&mut self, x1: u16, y1: u16, x2: u16, y2: u16) {
-        for (y, from, to) in Self::selection_rows(x1, y1, x2, y2, self.width, self.height) {
-            for x in from..to {
-                if let Some(at) = self.at(x, y) {
-                    let cell = &mut self.cells[at];
-                    std::mem::swap(&mut cell.fg, &mut cell.bg);
-                }
-            }
-        }
-        self.blank = false;
     }
 
     /// The screen into ratatui's buffer, in the colours the terminal has.
@@ -345,9 +333,9 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::style::Style;
 
-    use super::{Canvas, BG, INK};
+    use super::Canvas;
     use crate::text::{glyphs, Ink};
-    use crate::theme::{Depth, RAISED};
+    use crate::theme::Depth;
 
     fn page() -> Canvas {
         let mut canvas = Canvas::new(8, 3);
@@ -360,12 +348,6 @@ mod tests {
             }
         }
         canvas
-    }
-
-    fn swapped(canvas: &Canvas, x: u16, y: u16) -> bool {
-        canvas
-            .at(x, y)
-            .is_some_and(|at| canvas.cells[at].fg == BG && canvas.cells[at].bg == INK)
     }
 
     // How a linear selection can go wrong: a rectangle taken instead (the
@@ -383,52 +365,6 @@ mod tests {
         assert_eq!(canvas.text(3, 1, 3, 1), "l");
         assert_eq!(canvas.text(6, 0, 99, 99), "gh\nijklmnop\nqrstuvwx");
         assert_eq!(canvas.text(99, 99, 6, 0), "gh\nijklmnop\nqrstuvwx");
-    }
-
-    // A write that leaves its row looking unchanged makes `same_as` call two
-    // different pages the same, and the terminal keeps the frame before it:
-    // so each way of writing is checked, and a write that changes no colour
-    // must still compare equal, or every frame would be written again.
-    #[test]
-    fn every_write_shows_up_when_the_next_frame_is_compared() {
-        let one = Canvas::new(8, 3);
-        let blank = Canvas::new(8, 3);
-
-        let mut written = Canvas::new(8, 3);
-        assert!(written.same_as(&blank), "two blank pages");
-        written.put(1, 1, 8, &glyphs("ab", Ink::text(), 0), 1.0);
-        assert!(!written.same_as(&blank), "a glyph written");
-
-        let mut filled = Canvas::new(8, 3);
-        assert!(filled.same_as(&blank));
-        filled.fill(2, 0, 8, RAISED, 1.0);
-        assert!(!filled.same_as(&blank), "a row's background filled");
-
-        // A fill at full transparency changes nothing on the screen, and the
-        // page it leaves is the blank one.
-        let mut faint = Canvas::new(8, 3);
-        assert!(faint.same_as(&blank));
-        faint.fill(2, 0, 8, RAISED, 0.0);
-        assert!(faint.same_as(&blank), "a fill that changed no colour");
-
-        let mut wiped = Canvas::new(8, 3);
-        wiped.put(1, 1, 8, &glyphs("ab", Ink::text(), 0), 1.0);
-        assert!(!wiped.same_as(&blank));
-        wiped.wipe(1, 1, 8);
-        assert!(wiped.same_as(&blank), "the row wiped back to blanks");
-
-        let mut lit = page();
-        let plain = page();
-        assert!(lit.same_as(&plain));
-        lit.highlight(0, 1, 2, 2);
-        assert!(!lit.same_as(&plain), "a selection marked");
-
-        // A page reset to blank is a blank page, whatever size it had.
-        let mut resized = Canvas::new(4, 2);
-        resized.put(0, 0, 4, &glyphs("abcd", Ink::text(), 0), 1.0);
-        resized.reset(8, 3);
-        assert!(resized.same_as(&blank), "reset to the size of a blank page");
-        assert!(one.same_as(&Canvas::new(8, 3)));
     }
 
     // The buffer is not ours to presume on. ratatui resets it when it resizes,
@@ -456,17 +392,5 @@ mod tests {
         stale.set_string(0, 0, "XXXXXXXX", Style::default());
         next.render(&mut stale, Depth::True);
         assert_eq!(stale, full, "a stale buffer takes the whole page");
-    }
-
-    #[test]
-    fn the_highlight_covers_the_same_cells() {
-        let mut canvas = page();
-        canvas.highlight(2, 0, 5, 2);
-        for (x, y) in [(2, 0), (7, 0), (0, 1), (7, 1), (0, 2), (5, 2)] {
-            assert!(swapped(&canvas, x, y), "({x}, {y}) selected");
-        }
-        for (x, y) in [(0, 0), (1, 0), (6, 2), (7, 2)] {
-            assert!(!swapped(&canvas, x, y), "({x}, {y}) not selected");
-        }
     }
 }

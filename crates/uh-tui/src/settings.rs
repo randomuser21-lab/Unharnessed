@@ -15,7 +15,7 @@ use crate::json::{Given, Object};
 
 pub(crate) mod screen;
 
-pub(crate) use screen::{draw, Sheet, Widget};
+pub(crate) use screen::{draw, Cursor, Sheet, Widget};
 
 pub(crate) const GET: &str = "_unharnessed/settings/get";
 /// Writes one key into the agent's global settings file: `{ key, value }`.
@@ -46,13 +46,95 @@ pub(crate) struct View {
     pub errors: Vec<LoadError>,
 }
 
-/// What the client asked the agent, by request id.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Asked {
-    /// The effective settings.
+/// What a request we sent was.
+enum Sent {
+    /// A read of the whole view.
     Read,
     /// The write of that key.
     Wrote(String),
+}
+
+/// The requests a screen sent and has not heard back of, and what the agent
+/// refused of its writes: `/settings` and `/skills` are one machine over two
+/// views.
+#[derive(Default)]
+pub(crate) struct Asked {
+    /// What the agent refused of a write, by the key it named: it stands
+    /// until that key is written again.
+    pub refused: HashMap<String, String>,
+    /// The requests we sent that are ours, until their answer comes.
+    ids: HashMap<i64, Sent>,
+}
+
+impl Asked {
+    /// A request the client sent; answers whether it was one of ours: a read
+    /// (`read`), or a write (`write`) naming its key in the `key` member of
+    /// the params this client built.
+    pub(crate) fn sent(
+        &mut self,
+        id: i64,
+        method: &str,
+        (read, write, key): (&str, &str, &str),
+        params: &Value,
+    ) -> bool {
+        let sent = if method == read {
+            Sent::Read
+        } else if method == write {
+            let key = (params.get(key).and_then(Value::as_str)).unwrap_or_default();
+            Sent::Wrote(key.to_string())
+        } else {
+            return false;
+        };
+        self.ids.insert(id, sent);
+        true
+    }
+
+    /// The answer to a read: `None` when the request was not one of ours,
+    /// else whether it could be read at all — what `read` made of the frame's
+    /// `result` in `view` when it could. The envelope stays a `Value`: it
+    /// belongs to the frames' owner, and only its `error` member's presence
+    /// is read here.
+    pub(crate) fn answered<T>(
+        &mut self,
+        id: i64,
+        frame: &Value,
+        read: fn(&Value) -> Option<T>,
+        view: &mut Option<T>,
+    ) -> Option<bool> {
+        if !matches!(self.ids.get(&id), Some(Sent::Read)) {
+            return None;
+        }
+        self.ids.remove(&id);
+        let read = read(frame.get("result").unwrap_or(&Value::Null));
+        let parsed = read.is_some();
+        if let Some(read) = read {
+            *view = Some(read);
+        }
+        Some(parsed)
+    }
+
+    /// The answer to a write: `None` when the request was not one of ours,
+    /// else whether the agent refused it — its words kept in `refused` for
+    /// the key, dropped when taken — and what `read` made of its view.
+    pub(crate) fn wrote<T>(
+        &mut self,
+        id: i64,
+        frame: &Value,
+        read: fn(&Value) -> Option<T>,
+    ) -> Option<(bool, Option<T>)> {
+        let Sent::Wrote(key) = self.ids.get(&id)? else {
+            return None;
+        };
+        let key = key.clone();
+        self.ids.remove(&id);
+        if frame.get("error").is_some() {
+            self.refused
+                .insert(key, crate::json::why(frame, "the agent did not say why"));
+            return Some((true, None));
+        }
+        self.refused.remove(&key);
+        Some((false, frame.get("result").and_then(read)))
+    }
 }
 
 #[derive(Default)]
@@ -61,14 +143,11 @@ pub(crate) struct Settings {
     pub view: Option<View>,
     /// Why the settings could not be read, until they are.
     pub unread: Option<String>,
-    /// What the agent refused of a write, by key: it stands until that key
-    /// is written again. The row keeps the value it had.
-    pub refused: HashMap<String, String>,
+    /// The requests we sent, and the writes the agent refused.
+    pub asked: Asked,
     /// A write was answered: the settings are to be read again, the agent's
     /// answer being the truth rather than what the screen hoped.
     reread: bool,
-    /// The requests we sent that are ours, until their answer comes.
-    asked: HashMap<i64, Asked>,
 }
 
 /// The answer to `settings/get` — and to `settings/set`, which answers alike
@@ -148,67 +227,33 @@ impl Settings {
 
     /// A request the client sent; answers whether it was one of these.
     pub(crate) fn sent(&mut self, id: i64, method: &str, params: &Value) -> bool {
-        let asked = match method {
-            GET => Asked::Read,
-            // A write the screen made names its key: the answer is kept for
-            // that row alone. The params are the ones this client built
-            // (`live/setting.rs`), so they are the user's own JSON.
-            SET => Asked::Wrote(
-                params
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-            _ => return false,
-        };
-        self.asked.insert(id, asked);
-        true
+        self.asked.sent(id, method, (GET, SET, "key"), params)
     }
 
     /// The answer to request `id`: `None` when it was not one of these,
     /// `Some(false)` when it was and could not be read.
     pub(crate) fn answered(&mut self, id: i64, frame: &Value) -> Option<bool> {
-        if self.asked.get(&id) != Some(&Asked::Read) {
-            return None;
-        }
-        self.asked.remove(&id);
-        // The envelope itself (`result`, `error`) stays a `Value`: it belongs
-        // to the frames' owner. What `result` carries is read by `view`; the
-        // `error` member's shape is the contract's `JsonRpcError`, of which
-        // only its presence is read here (its words are `json::why`'s).
-        let result = frame.get("result").unwrap_or(&Value::Null);
-        let read = view(result);
-        self.unread = read
-            .is_none()
-            .then(|| "The agent's settings could not be read.".to_string());
-        Some(read.map(|view| self.view = Some(view)).is_some())
+        let read = self.asked.answered(id, frame, view, &mut self.view)?;
+        self.unread = (!read).then(|| "The agent's settings could not be read.".to_string());
+        Some(read)
     }
 
     /// The answer to a write: `None` when the request was not one of ours,
-    /// else whether the agent refused it (and why, in `refused`).
+    /// else whether the agent refused it (and why, in `asked.refused`).
     ///
     /// The answer carries the settings as they are now: it is taken as they
     /// are, and the screen reads them again — a value the screen hoped for is
     /// never written into what it shows.
     pub(crate) fn wrote(&mut self, id: i64, frame: &Value) -> Option<bool> {
-        let Some(Asked::Wrote(key)) = self.asked.get(&id).cloned() else {
-            return None;
-        };
-        self.asked.remove(&id);
-        // The envelope, as in `answered`: a refusal is the `error` member.
-        if frame.get("error").is_none() {
-            if let Some(view) = frame.get("result").and_then(view) {
-                self.view = Some(view);
+        let (refused, read) = self.asked.wrote(id, frame, view)?;
+        if !refused {
+            if let Some(read) = read {
+                self.view = Some(read);
                 self.unread = None;
             }
             self.reread = true;
-            self.refused.remove(&key);
-            return Some(false);
         }
-        self.refused
-            .insert(key, crate::json::why(frame, "the agent did not say why"));
-        Some(true)
+        Some(refused)
     }
 
     /// Whether a write was answered since this was last asked: the settings
@@ -298,6 +343,7 @@ mod tests {
         assert_eq!(settings.wrote(2, &refused), Some(true));
         assert_eq!(
             settings
+                .asked
                 .refused
                 .get("compaction.preset")
                 .map(String::as_str),
@@ -325,7 +371,7 @@ mod tests {
             "restart": ["compaction.preset"],
         } });
         assert_eq!(settings.wrote(3, &took), Some(false));
-        assert!(!settings.refused.contains_key("compaction.preset"));
+        assert!(!settings.asked.refused.contains_key("compaction.preset"));
         assert!(settings.takes_reread());
         assert!(!settings.takes_reread(), "the read is asked for once");
         assert_eq!(settings.value("compaction.preset"), &json!("balanced"));

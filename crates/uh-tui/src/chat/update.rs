@@ -1,4 +1,4 @@
-use uh_types::acp::meta::{turn_origin, UnharnessedTurnStartMeta};
+use uh_types::acp::meta::{turn_origin, UnharnessedSessionMeta, UnharnessedTurnStartMeta};
 use uh_types::acp::types::{AcpSessionUpdate, AcpToolKind};
 
 use super::wire;
@@ -28,7 +28,8 @@ impl Chat {
         // One frame, one read: the body becomes the contract's own variant, and
         // its `_meta` the contract's own payload.
         let raw = wire::raw_meta(update);
-        let meta = wire::harness(raw);
+        let meta =
+            serde_json::from_value::<UnharnessedSessionMeta>(raw.clone()).unwrap_or_default();
         let body = serde_json::from_value::<AcpSessionUpdate>(update.clone()).ok();
         // What the agent itself answers with, before any turn is looked up: the
         // two updates that are not part of a turn. The commands list is handed
@@ -158,19 +159,11 @@ impl Chat {
             Some(wire::WAKE_QUOTA) => Some("the usage limit reset"),
             _ => None,
         };
-        self.turns.push(Turn {
-            prompt: None,
-            images: Vec::new(),
-            rewind,
-            wake: wake.map(str::to_string),
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: None,
-            side: false,
-            replayed: self.loading,
-        });
+        let mut turn = Turn::new(now, TurnState::Running);
+        turn.rewind = rewind;
+        turn.wake = wake.map(str::to_string);
+        turn.replayed = self.loading;
+        self.turns.push(turn);
         let turn = self.turns.len() - 1;
         self.ids.insert(agent_turn, turn);
         // A replayed turn says itself where it ends.
@@ -198,19 +191,11 @@ impl Chat {
             self.turns[before].state = TurnState::Done;
             self.turns[before].ended = Some(now);
         }
-        self.turns.push(Turn {
-            prompt,
-            images,
-            rewind,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: None,
-            side: false,
-            replayed: false,
-        });
+        let mut turn = Turn::new(now, TurnState::Running);
+        turn.prompt = prompt;
+        turn.images = images;
+        turn.rewind = rewind;
+        self.turns.push(turn);
         let turn = self.turns.len() - 1;
         // The request's answer ends the turn that took it on.
         if self.sent_turn.is_some() && self.sent_turn == before {

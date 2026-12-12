@@ -1,4 +1,6 @@
-use uh_types::acp::types::SetConfigOptionParams;
+use uh_types::acp::config_options::SessionConfigOption;
+use uh_types::acp::meta::UnharnessedSavedMeta;
+use uh_types::acp::types::{SetConfigOptionParams, TextBlock};
 
 use super::wire;
 use super::{
@@ -126,19 +128,11 @@ impl Chat {
     /// Our prompt, sent at `now` as request `id`: its turn starts.
     pub(super) fn prompted(&mut self, now: f64, id: i64, side: bool, params: Option<&Value>) {
         let Message { text, images } = message(params);
-        self.turns.push(Turn {
-            prompt: Some(text),
-            images,
-            rewind: None,
-            wake: None,
-            state: TurnState::Running,
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: None,
-            side,
-            replayed: false,
-        });
+        let mut turn = Turn::new(now, TurnState::Running);
+        turn.prompt = Some(text);
+        turn.images = images;
+        turn.side = side;
+        self.turns.push(turn);
         let turn = self.turns.len() - 1;
         self.sent_turn = Some(turn);
         self.asked.insert(id, Asked::Prompt(turn));
@@ -166,9 +160,13 @@ impl Chat {
             return;
         };
         self.session = wire::field(result, "sessionId").map(str::to_string);
-        self.saved = wire::saved(wire::raw_meta(result))
+        self.saved = (wire::raw_meta(result).get("saved"))
+            .and_then(|saved| serde_json::from_value::<UnharnessedSavedMeta>(saved.clone()).ok())
             .and_then(|saved| saved.path.map(|path| (saved.session_id, path)));
-        if let Some(options) = result.get("configOptions").and_then(wire::config_options) {
+        let options = result.get("configOptions").and_then(|options| {
+            serde_json::from_value::<Vec<SessionConfigOption>>(options.clone()).ok()
+        });
+        if let Some(options) = options {
             self.options(&options);
         }
     }
@@ -186,7 +184,12 @@ impl Chat {
             turn.prompt.get_or_insert_with(String::new);
             turn.images.push(image);
         }
-        if let Some(text) = wire::text(content) {
+        let text = content.and_then(|block| {
+            serde_json::from_value::<TextBlock>(block.clone())
+                .ok()
+                .map(|block| block.text)
+        });
+        if let Some(text) = text {
             // As it was written: the links of its mentions are the agent's.
             let text = clean(without_links(&text));
             match &mut turn.prompt {

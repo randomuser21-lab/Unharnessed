@@ -95,7 +95,7 @@ impl Panel {
 fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     if state.items.is_empty() {
-        rows.push(Row::new("No plan yet.", Ink::muted(), wide, false));
+        rows.push(Row::of(fit(glyphs("No plan yet.", Ink::muted(), 0), wide)));
         return rows;
     }
     let phase = |item: &TodoItem| item.phase.unwrap_or(1);
@@ -103,12 +103,11 @@ fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
     phases.sort_unstable();
     phases.dedup();
     for number in phases {
-        rows.push(Row::new(
-            &format!("Phase {number}"),
-            Ink::accent(),
-            wide,
-            true,
-        ));
+        rows.push(Row {
+            glyphs: fit(glyphs(&format!("Phase {number}"), Ink::accent(), 0), wide),
+            lit: true,
+            spots: Vec::new(),
+        });
         for item in state.items.iter().filter(|item| phase(item) == number) {
             let (mark, ink) = match item.status {
                 TodoStatus::Pending => ("[ ]", Ink::muted()),
@@ -121,10 +120,7 @@ fn rows(state: &TodoState, wide: usize) -> Vec<Row> {
                 Ink::text(),
                 0,
             ));
-            rows.push(Row {
-                glyphs: fit(row, wide),
-                head: false,
-            });
+            rows.push(Row::of(fit(row, wide)));
         }
     }
     rows
@@ -140,9 +136,6 @@ pub(crate) fn draw(
 ) -> Option<u16> {
     let (_, top, bottom, column) = area;
     let room = usize::from(bottom.saturating_sub(top)).saturating_sub(3);
-    if room == 0 {
-        return None;
-    }
     let wide = WIDE_MAX
         .min(usize::from(column))
         .max(WIDE_MIN.min(usize::from(column)));
@@ -205,7 +198,7 @@ mod tests {
                 "[x] (3) third step",
             ]
         );
-        let heads: Vec<bool> = rows.iter().map(|row| row.head).collect();
+        let heads: Vec<bool> = rows.iter().map(|row| row.lit).collect();
         assert_eq!(heads, [true, false, false, true, false]);
     }
 

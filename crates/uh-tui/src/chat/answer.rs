@@ -27,14 +27,18 @@ impl Chat {
             Asked::Prompt(turn) => {
                 // The answer ends the last turn of the request.
                 let turn = self.sent_turn.unwrap_or(turn);
-                let state = match frame.get("error") {
-                    Some(_) => TurnState::Failed(why(frame, "The turn failed.")),
-                    None => {
-                        match wire::stop_reason(result.and_then(|result| result.get("stopReason")))
-                        {
-                            Some(AcpStopReason::Cancelled) => TurnState::Cancelled,
-                            _ => TurnState::Done,
-                        }
+                let state = if frame.get("error").is_some() {
+                    TurnState::Failed(why(frame, "The turn failed."))
+                } else {
+                    let stop =
+                        result
+                            .and_then(|result| result.get("stopReason"))
+                            .and_then(|stop| {
+                                serde_json::from_value::<AcpStopReason>(stop.clone()).ok()
+                            });
+                    match stop {
+                        Some(AcpStopReason::Cancelled) => TurnState::Cancelled,
+                        _ => TurnState::Done,
                     }
                 };
                 self.end(now, turn, state);
@@ -168,7 +172,9 @@ impl Chat {
         if let Some(options) = frame
             .get("result")
             .and_then(|result| result.get("configOptions"))
-            .and_then(wire::config_options)
+            .and_then(|options| {
+                serde_json::from_value::<Vec<SessionConfigOption>>(options.clone()).ok()
+            })
         {
             return self.options(&options);
         }
@@ -246,22 +252,12 @@ impl Chat {
     }
 
     pub(super) fn lines(&mut self, now: f64, kinds: Vec<Kind>) {
-        self.turns.push(Turn {
-            prompt: None,
-            images: Vec::new(),
-            rewind: None,
-            wake: None,
-            state: TurnState::Done,
-            items: kinds
-                .into_iter()
-                .map(|kind| Item { at: now, kind })
-                .collect(),
-            at: now,
-            began: now,
-            ended: Some(now),
-            side: false,
-            replayed: false,
-        });
+        let mut turn = Turn::new(now, TurnState::Done);
+        turn.items = (kinds.into_iter())
+            .map(|kind| Item { at: now, kind })
+            .collect();
+        turn.ended = Some(now);
+        self.turns.push(turn);
     }
 
     /// A word of the client's own in the conversation's place: what it
@@ -352,39 +348,19 @@ impl Chat {
         // to (`TodoDriver::reload_from_branch`): what the panel holds is the
         // abandoned branch's.
         self.plan.changed();
-        self.turns.truncate(turn);
-        self.ids.retain(|_, kept| *kept < turn);
-        let gone = |kept: &usize| *kept >= turn;
-        if self.sent_turn.as_ref().is_some_and(gone) {
-            self.sent_turn = None;
-        }
-        if self.live.as_ref().is_some_and(gone) {
-            self.live = None;
-        }
-        if self.thinking.is_some_and(|(kept, _)| kept >= turn) {
-            self.thinking = None;
-        }
-        if self.compacting.is_some_and(|(kept, _)| kept >= turn) {
-            self.compacting = None;
-        }
-        self.streaming = None;
+        self.truncate_after(turn);
     }
 
     /// `message` was to take the place of an earlier one, and the agent
     /// could not go back to it (`why`): it shows as a turn that failed.
     pub(crate) fn unsent(&mut self, now: f64, message: Message, why: &str) {
-        self.turns.push(Turn {
-            prompt: Some(message.text),
-            images: message.images,
-            rewind: None,
-            wake: None,
-            state: TurnState::Failed(format!("It could not go back to the message: {why}")),
-            items: Vec::new(),
-            at: now,
-            began: now,
-            ended: Some(now),
-            side: false,
-            replayed: false,
-        });
+        let mut turn = Turn::new(
+            now,
+            TurnState::Failed(format!("It could not go back to the message: {why}")),
+        );
+        turn.prompt = Some(message.text);
+        turn.images = message.images;
+        turn.ended = Some(now);
+        self.turns.push(turn);
     }
 }

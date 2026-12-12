@@ -16,7 +16,7 @@ use uh_types::acp::types::AvailableCommand;
 use crate::canvas::Canvas;
 use crate::connect::Spot;
 use crate::pick::{self, Entry};
-use crate::text::{clean, fit, glyphs, width, wrap, Glyph, Ink};
+use crate::text::{clean, fit, glyphs, width, Glyph, Ink};
 use crate::theme::INK;
 use crate::view::{Area, Ui};
 
@@ -32,37 +32,14 @@ const GAP: usize = 3;
 /// The narrowest what is said of a command runs beside its name: in a
 /// narrower menu, the rows keep to the names.
 const ABOUT_LEAST: usize = 16;
-/// The most rows that say what a command does, while its text is written.
-const ABOUT_ROWS: usize = 3;
 
-/// The agent's commands the menu offers: what each takes after its name,
-/// what it does in a line of the menu, and said whole (the agent's own
-/// descriptions are terse). The session commands it does not list run typed.
-const TOLD: [(&str, &str, &str, &str); 3] = [
-    (
-        "compact",
-        "instructions",
-        "Summarizes the conversation to free context.",
-        "Summarizes the conversation so far, to free room in the context. \
-         Instructions, if you write some, say what the summary should keep.",
-    ),
-    (
-        "context",
-        "",
-        "Shows the context's folds and what is left to fold.",
-        "Shows the dynamic compaction state: how much context the model is \
-         served, the active blocks with the refs they fold and what they \
-         saved, what is still foldable, and the nudge band. It reads the same \
-         numbers as the model's `acp_status`.",
-    ),
-    (
-        "decompress",
-        "blockId",
-        "Unfolds a compression block, or restores one entry by ref.",
-        "Unfolds a compression block by its id (`b3`), or restores one entry \
-         by its ref (`m00123`), in the conversation. Unfolding a block that is \
-         already unfolded changes nothing; an unknown id is an error.",
-    ),
+/// The agent's commands the menu offers, and what each takes after its name:
+/// what it does is the agent's own description. The session commands it does
+/// not list run typed.
+const TOLD: [(&str, &str); 3] = [
+    ("compact", "instructions"),
+    ("context", ""),
+    ("decompress", "blockId"),
 ];
 /// The screen's own commands, as the dispatcher knows them: the menu takes
 /// the name and the about from the table below, `submit` matches on this
@@ -149,9 +126,8 @@ pub(crate) struct Command {
     pub kind: Kind,
     /// What to write after the name, as the menu says it.
     pub takes: Option<String>,
-    /// What it does, and that said whole where `about` is short for it.
+    /// What it does, as the agent says it.
     pub about: String,
-    pub whole: Option<String>,
 }
 
 impl Command {
@@ -221,7 +197,7 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
         let told = (TOLD.iter()).find(|told| kind == Kind::Command && told.0 == name);
         let takes = match kind {
             Kind::Command => told
-                .map(|told| told.1.to_string())
+                .map(|tell| tell.1.to_string())
                 .filter(|takes| !takes.is_empty()),
             // A template says what it takes itself.
             Kind::Prompt => {
@@ -229,22 +205,19 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
             }
             Kind::Skill | Kind::Own => Some(TAKES.to_string()),
         };
-        let about = (told.map(|told| told.2.to_string()))
-            .or_else(|| saying(Some(entry.description.as_str())))
-            .unwrap_or_else(|| {
-                match kind {
-                    Kind::Prompt => "A prompt template: its text goes as your message.",
-                    Kind::Skill => "A skill: instructions the agent follows for this kind of task.",
-                    Kind::Command | Kind::Own => "A command of the agent.",
-                }
-                .to_string()
-            });
+        let about = saying(Some(entry.description.as_str())).unwrap_or_else(|| {
+            match kind {
+                Kind::Prompt => "A prompt template: its text goes as your message.",
+                Kind::Skill => "A skill: instructions the agent follows for this kind of task.",
+                Kind::Command | Kind::Own => "A command of the agent.",
+            }
+            .to_string()
+        });
         Some(Command {
             name,
             kind,
             takes,
             about,
-            whole: told.map(|told| told.3.to_string()),
         })
     });
     commands.collect()
@@ -262,7 +235,6 @@ pub(crate) fn with_own(agent: &[Command]) -> Vec<Command> {
         kind: Kind::Own,
         takes: None,
         about: (*about).to_string(),
-        whole: None,
     });
     agent.chain(own).collect()
 }
@@ -428,10 +400,9 @@ fn head(command: &Command, lit: bool) -> Vec<Glyph> {
 /// The menu, over the last rows of the column `area` gives (its left, its
 /// first row, the row it ends before, its width): a command per row, its
 /// name, what it takes, and what it does, the one Enter picks on a
-/// lighter surface. While a command's text is written, its row alone, and
-/// under it what it does, whole. Answers the first row it covers, and
-/// where a click picks each command; `None` when the screen has no room
-/// for it.
+/// lighter surface. While a command's text is written, its row alone.
+/// Answers the first row it covers, and where a click picks each command;
+/// `None` when the screen has no room for it.
 pub(crate) fn draw(
     canvas: &mut Canvas,
     slash: &Slash,
@@ -462,24 +433,7 @@ pub(crate) fn draw(
     let inner = wide.saturating_sub(4);
     if slash.found.is_empty() {
         let none = Entry::of(fit(glyphs(NONE, Ink::muted(), 0), inner));
-        return pick::frame(canvas, area, wide, vec![none]);
-    }
-    if slash.written.is_some() {
-        let command = &slash.found[0];
-        let mut entries = vec![Entry::of(fit(head(command, true), inner))];
-        let whole = command.whole.as_ref().unwrap_or(&command.about);
-        let mut about = wrap(glyphs(whole, Ink::muted(), 0), inner);
-        // What does not fit ends on an ellipsis.
-        if about.len() > ABOUT_ROWS {
-            let rest = about.split_off(ABOUT_ROWS - 1);
-            let space = glyphs(" ", Ink::muted(), 0);
-            about.push(fit(rest.join(&space[..]), inner));
-        }
-        if room >= 2 + about.len() {
-            entries.push(Entry::blank());
-            entries.extend(about.into_iter().map(Entry::of));
-        }
-        return pick::frame(canvas, area, wide, entries);
+        return pick::frame(canvas, area, wide, &[none], 0.08);
     }
     let shown = slash.found.len().min(ROWS).min(room);
     let at = slash.at.min(slash.found.len() - 1);
@@ -504,8 +458,8 @@ pub(crate) fn draw(
                 spots: vec![(0, wide, Spot::Pick(place))],
             }
         })
-        .collect();
-    pick::frame(canvas, area, wide, entries)
+        .collect::<Vec<Entry>>();
+    pick::frame(canvas, area, wide, &entries, 0.08)
 }
 
 #[cfg(test)]

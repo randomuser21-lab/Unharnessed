@@ -10,12 +10,11 @@
 //! agent has: the two disagree until the agent is started again, and that
 //! difference is what this screen must not flatten.
 
-use std::collections::HashMap;
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::json::{Given, Object};
+use crate::settings::Asked;
 
 pub(crate) mod screen;
 
@@ -35,8 +34,6 @@ pub(crate) struct Skill {
     pub description: String,
     /// Its file: what `skills/set` names.
     pub path: String,
-    /// Its folder, `~` for the home folder.
-    pub location: String,
     /// `builtin`, `user`, `folder` or `project`.
     pub source: String,
     /// The agent loads it when it starts.
@@ -65,27 +62,14 @@ pub(crate) struct View {
     pub restart: bool,
 }
 
-/// What the client asked the agent, by request id.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Asked {
-    /// The skills as the agent resolves them.
-    Read,
-    /// The toggle of the skill at that file.
-    Wrote(String),
-}
-
 #[derive(Default)]
 pub(crate) struct Skills {
     /// `None` until the agent has answered.
     pub view: Option<View>,
     /// Why the skills could not be read, until they are.
     pub unread: Option<String>,
-    /// What the agent refused of a toggle, by the skill's file: it stands
-    /// until that skill is toggled again. The row keeps the state the last
-    /// answer gave it.
-    pub refused: HashMap<String, String>,
-    /// The requests we sent that are ours, until their answer comes.
-    asked: HashMap<i64, Asked>,
+    /// The requests we sent, and the toggles the agent refused.
+    pub asked: Asked,
 }
 
 /// The answer to `skills/list` — and to `skills/set`, which answers alike —
@@ -116,8 +100,6 @@ struct Entry {
     description: Given<String>,
     #[serde(default)]
     path: Given<String>,
-    #[serde(default)]
-    location: Given<String>,
     #[serde(default)]
     source: Given<String>,
     #[serde(default)]
@@ -156,7 +138,6 @@ fn view(result: &Value) -> Option<View> {
                 name: said(&skill.name).filter(|name| !name.is_empty())?,
                 description: said(&skill.description).unwrap_or_default(),
                 path: said(&skill.path).filter(|path| !path.is_empty())?,
-                location: said(&skill.location).unwrap_or_default(),
                 source: said(&skill.source).unwrap_or_default(),
                 enabled: skill.enabled.0?,
                 active: skill.active.0?,
@@ -189,67 +170,31 @@ fn view(result: &Value) -> Option<View> {
 impl Skills {
     /// A request the client sent; answers whether it was one of these.
     pub(crate) fn sent(&mut self, id: i64, method: &str, params: &Value) -> bool {
-        let asked = match method {
-            LIST => Asked::Read,
-            // A toggle names the skill's file: the refusal is kept for it.
-            // The params are the ones this client built (`live/skills.rs`), so
-            // they are the user's own JSON.
-            SET => Asked::Wrote(
-                params
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-            _ => return false,
-        };
-        self.asked.insert(id, asked);
-        true
+        self.asked.sent(id, method, (LIST, SET, "path"), params)
     }
 
     /// The answer to a read: `None` when it was not ours, else whether it
     /// could be read at all.
     pub(crate) fn answered(&mut self, id: i64, frame: &Value) -> Option<bool> {
-        if self.asked.get(&id) != Some(&Asked::Read) {
-            return None;
-        }
-        self.asked.remove(&id);
-        // The envelope itself (`result`, `error`) stays a `Value`: it belongs
-        // to the frames' owner. What `result` carries is read by `view`; the
-        // `error` member's shape is the contract's `JsonRpcError`, of which
-        // only its presence is read here (its words are `json::why`'s).
-        let read = view(frame.get("result").unwrap_or(&Value::Null));
-        self.unread = read
-            .is_none()
-            .then(|| "The agent's skills could not be read.".to_string());
-        if let Some(view) = read {
-            self.view = Some(view);
-        }
-        Some(self.unread.is_none())
+        let read = self.asked.answered(id, frame, view, &mut self.view)?;
+        self.unread = (!read).then(|| "The agent's skills could not be read.".to_string());
+        Some(read)
     }
 
     /// The answer to a toggle: `None` when the request was not ours, else
-    /// whether the agent refused it (and why, in `refused`).
+    /// whether the agent refused it (and why, in `asked.refused`).
     ///
     /// A taken toggle answers with the skills as they now are: that answer
     /// is what the screen shows, so nothing is flipped locally and read back.
     pub(crate) fn wrote(&mut self, id: i64, frame: &Value) -> Option<bool> {
-        let Some(Asked::Wrote(path)) = self.asked.get(&id).cloned() else {
-            return None;
-        };
-        self.asked.remove(&id);
-        // The envelope, as in `answered`: a refusal is the `error` member.
-        if frame.get("error").is_none() {
-            if let Some(view) = frame.get("result").and_then(view) {
-                self.view = Some(view);
+        let (refused, read) = self.asked.wrote(id, frame, view)?;
+        if !refused {
+            if let Some(read) = read {
+                self.view = Some(read);
                 self.unread = None;
             }
-            self.refused.remove(&path);
-            return Some(false);
         }
-        self.refused
-            .insert(path, crate::json::why(frame, "the agent did not say why"));
-        Some(true)
+        Some(refused)
     }
 }
 
@@ -269,7 +214,6 @@ mod tests {
             "name": name,
             "description": format!("About {name}."),
             "path": format!("/skills/{name}/SKILL.md"),
-            "location": "/skills",
             "source": "user",
             "enabled": enabled,
             "active": active,
@@ -373,6 +317,7 @@ mod tests {
         assert_eq!(skills.wrote(2, &refused), Some(true));
         assert_eq!(
             skills
+                .asked
                 .refused
                 .get("/skills/tidy/SKILL.md")
                 .map(String::as_str),
@@ -397,7 +342,7 @@ mod tests {
             }),
         );
         assert_eq!(skills.wrote(3, &took), Some(false));
-        assert!(!skills.refused.contains_key("/skills/tidy/SKILL.md"));
+        assert!(!skills.asked.refused.contains_key("/skills/tidy/SKILL.md"));
         let view = skills.view.as_ref().unwrap();
         assert_eq!(
             (view.skills[0].enabled, view.skills[0].active),
