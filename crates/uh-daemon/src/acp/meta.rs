@@ -12,6 +12,11 @@ use serde_json::{json, Value};
 /// The namespace key of every unharnessed `_meta` payload.
 pub const UNHARNESSED_META_NAMESPACE: &str = "unharnessed";
 
+/// Where the producer parks a `_meta.unharnessed` payload that is not an
+/// object when it stamps the correlation fields: a non-object value has no
+/// room for keys, so it is delivered under this key rather than dropped.
+pub const UNREADABLE_META_FIELD: &str = "unreadable";
+
 /// A client-requested cwd that differs from the agent's actual startup cwd.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnharnessedCwdMeta {
