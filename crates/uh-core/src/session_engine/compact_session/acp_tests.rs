@@ -1087,6 +1087,133 @@ mod tests {
         );
     }
 
+    // 39 (§2.4 D2a, §7): the model can BUILD the pagoda with the tools it has.
+    //
+    // Failure list, written before the code:
+    //  1. the grammar refuses `b1` ("a block id, not a message ref"), so a
+    //     two-level journal can never exist and every earlier step is dead code;
+    //  2. the fold line is missing from the planner's branch, so its cost is
+    //     invisible to the net-gain gate and its row cannot be covered;
+    //  3. the new block stores `tier: 0` while it covers a block, so the journal
+    //     contradicts itself and `tier_mismatch` refuses it on the next call;
+    //  4. `compressed_tokens` counts the raw subtree instead of the rows the
+    //     branch serves;
+    //  5. a second fold of the same line is accepted (it is not served any
+    //     more) instead of being refused by name.
+    #[tokio::test]
+    async fn t39_a_fold_line_is_a_fold_target() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        let b1_row = block_row_id(&session, "b1");
+        // The session goes on: a fold line appended at the very end of the
+        // branch sits in the protected recent tail, and nothing may fold it
+        // (that is the protection contract, not a hierarchy rule).
+        for index in 0..6 {
+            let mut text = format!("late row {index} marker-late-{index}");
+            while text.chars().count() < 8_000 {
+                text.push_str(" filler");
+            }
+            session.append_message(row(&text)).expect("append");
+        }
+        // (1)+(2): the served fold line is addressable as `b1`, and folding it
+        // with the row after it plans against its SERVED cost. Two ranges, not
+        // one `b1–m00004`: a pair that mixes the id spaces has no single
+        // reading, and the refusal says so.
+        let second = "The opening rows were themselves folded into a block of their own, and this \
+                      says so in place of both.";
+        // Two blocks in one content: one header line per range, blank-line
+        // separated — the fold line first, then the row after it.
+        let receipt = {
+            let window = crate::session_engine::compaction_arms::WindowCredit::default();
+            window.open();
+            let content = format!(
+                "b1 its own fold line\n{second}\n\n{} the row after it\n{second}",
+                refs[3]
+            );
+            let receipt = crate::tools::compress::exec::execute(
+                &mut session,
+                "call-2",
+                &content,
+                &window,
+            )
+            .expect("executor");
+            assert!(receipt.applied, "{}", receipt.text);
+            receipt.text
+        };
+        assert!(receipt.contains("Compressed"), "{receipt}");
+        assert!(
+            receipt.contains("m00002") && receipt.contains("m00004"),
+            "the receipt's header names the whole subtree the call folded (the ranks b1 \
+             stood in for too), exactly as the next rebuild will: {receipt}"
+        );
+        {
+            let journal = crate::context::BlockJournal::scan(session.retained_entries())
+                .expect("journal");
+            let b2 = journal.get("b2").expect("b2 exists");
+            // (3) the depth is derived, not written as 0.
+            assert_eq!(
+                b2.block.tier(),
+                1,
+                "b2 stands in for a block; coverage={:?} b1row={b1_row} receipt={receipt}",
+                b2.block.direct_coverage()
+            );
+            assert_eq!(journal.tier_mismatch(), None, "the journal agrees with itself");
+            // The coverage names the block's ROW: that is what makes it a parent.
+            assert!(
+                b2.block.direct_coverage().contains(&b1_row),
+                "the fold line's own row is the covered entry: {:?}",
+                b2.block.direct_coverage()
+            );
+            // (4) `compressed_tokens` is what the branch served, not the raw
+            // subtree: two rows of b1 are ~4k tokens, the fold line is ~50.
+            assert!(
+                b2.block.compressed_tokens < 5_000,
+                "the served cost, not the raw subtree: {}",
+                b2.block.compressed_tokens
+            );
+        }
+        let context = session.active_context();
+        // One line serves the whole subtree ...
+        let folds: Vec<String> = context
+            .messages
+            .iter()
+            .filter_map(|message| {
+                matches!(message, uh_types::session::AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD)
+                    .then(|| serde_json::to_string(message).expect("message"))
+            })
+            .collect();
+        assert_eq!(folds.len(), 1, "one fold line for the whole subtree");
+        // ... and none of b1's rows is served.
+        let served: Vec<&str> = context
+            .rows
+            .iter()
+            .filter_map(|row| row.reference.as_deref())
+            .collect();
+        assert!(!served.contains(&"m00002"), "{served:?}");
+        assert!(!served.contains(&"m00003"), "{served:?}");
+        // (5) b1's line is gone: folding it again is refused BY NAME, and the
+        // refusal sends the model to the line that exists.
+        let again = {
+            let mut session = session;
+            let window = crate::session_engine::compaction_arms::WindowCredit::default();
+            window.open();
+            crate::tools::compress::exec::execute(
+                &mut session,
+                "call-4",
+                &format!("b1\ntopic\n{second}"),
+                &window,
+            )
+            .expect("executor")
+        };
+        assert!(!again.applied, "a line that is gone cannot be folded again");
+        assert!(again.text.contains("b1"), "{}", again.text);
+        assert!(
+            again.text.contains("acp_status") || again.text.contains("decompress"),
+            "the refusal says what to do instead: {}",
+            again.text
+        );
+    }
+
     // 35 (§4): the archive of a block IS its subtree, or it is not an archive.
     //
     // Failure list (written before the fix):

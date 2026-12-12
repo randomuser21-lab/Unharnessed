@@ -277,7 +277,8 @@ pub enum Syntax {
         /// The offending token.
         found: String,
     },
-    /// A block id, which `compress` does not take (tiers are out of V0).
+    /// A malformed fold-line id: `b`, `b-1`, `bX`. A well-formed one (`b3`) is
+    /// a fold TARGET and is accepted.
     BlockRef {
         /// The offending token.
         found: String,
@@ -295,6 +296,13 @@ pub enum Syntax {
     /// A pair separator no rule accepts: `m00012 > m00019`.
     Separator {
         /// The character found instead of a separator.
+        found: String,
+    },
+    /// A range with one message ref and one fold-line id: `b3–m00040`. Refusing
+    /// is the only honest answer — the two id spaces do not order against each
+    /// other, and "b3–m00040" has no single reading.
+    MixedTargets {
+        /// The item as written.
         found: String,
     },
     /// Text after the pair: `m00012–m00019 topic`.
@@ -318,8 +326,13 @@ impl fmt::Display for Syntax {
             ),
             Self::BlockRef { found } => write!(
                 formatter,
-                "\"{found}\" is a block id, not a message ref — compress takes mNNNNN refs; use \
-                 decompress to unfold a block"
+                "\"{found}\" is not a fold-line id — a block target is bN (b1, b2, …), and the id \
+                 comes from the <context-fold bN …> line or from acp_status"
+            ),
+            Self::MixedTargets { found } => write!(
+                formatter,
+                "\"{found}\" mixes a message ref and a fold-line id — a range is either mNNNNN–mNNNNN \
+                 or bN–bM; name the message rows and the fold lines in separate ranges"
             ),
             Self::OpenRange { found } => write!(
                 formatter,
@@ -455,10 +468,10 @@ pub fn plan(branch: &Branch, request: &str, summary_tokens: u32) -> Result<Decis
     let mut notes = Vec::new();
     let mut resolved = Vec::with_capacity(parsed.len());
     for range in &parsed {
-        if range.start > range.end {
+        if range.start.key() > range.end.key() {
             notes.push(Note::Reversed {
-                given: format!("{}→{}", range.start, range.end),
-                normalized: format!("{}–{}", range.end, range.start),
+                given: format!("{}→{}", range.start.id(), range.end.id()),
+                normalized: format!("{}–{}", range.end.id(), range.start.id()),
             });
         }
         resolved.push(resolve(branch, *range)?);
@@ -576,28 +589,40 @@ fn check_summary(tokens: u32, ranges: usize) -> Result<(), PlanError> {
 
 /// Resolve one parsed pair to branch positions.
 fn resolve(branch: &Branch, range: ParsedRange) -> Result<(usize, usize), PlanError> {
-    let item = format!("{}–{}", range.start, range.end);
+    let item = format!("{}–{}", range.start.id(), range.end.id());
     let start = resolve_ref(branch, &item, range.start)?;
     let end = resolve_ref(branch, &item, range.end)?;
     Ok((start.min(end), start.max(end)))
 }
 
-/// Resolve one ref, naming the range, the ref and where to look instead.
-fn resolve_ref(branch: &Branch, item: &str, wanted: MsgRef) -> Result<usize, PlanError> {
-    if let Some(position) = branch.position(&wanted.to_string()) {
+/// Resolve one target, naming the range, the id and where to look instead.
+fn resolve_ref(branch: &Branch, item: &str, wanted: Target) -> Result<usize, PlanError> {
+    if let Some(position) = branch.position(&wanted.id()) {
         return Ok(position);
     }
-    let hint = match (branch.nearest(wanted.0), branch.highest()) {
-        (Some(nearest), Some(highest)) => format!(
-            "refs are minted in order and never reused, and the ref space is sparse, so a number \
-             at or below the highest visible ref ({highest}) is not necessarily present. Nearest \
-             visible ref: {nearest}. Run acp_status and re-target only the refs it reports"
-        ),
-        _ => "this branch carries no addressable ref at all — nothing can be folded".to_string(),
+    let hint = match wanted {
+        Target::Msg(value) => match (branch.nearest(value.0), branch.highest()) {
+            (Some(nearest), Some(highest)) => format!(
+                "refs are minted in order and never reused, and the ref space is sparse, so a \
+                 number at or below the highest visible ref ({highest}) is not necessarily \
+                 present. Nearest visible ref: {nearest}. Run acp_status and re-target only the \
+                 refs it reports"
+            ),
+            _ => "this branch carries no addressable ref at all — nothing can be folded".to_string(),
+        },
+        // A fold line this branch does not serve: either the block was already
+        // unfolded, or its own line is inside another block (then `decompress`
+        // is the call, not `compress`) — both are refused by name, never
+        // guessed at.
+        Target::Block(_) => "no fold line with that id is served on this branch: a block whose own \
+                            line another block covers has no line here (decompress its root first), \
+                            and an expanded or retired block serves none either. Run acp_status \
+                            and re-target the blocks it reports"
+            .to_string(),
     };
     Err(PlanError::UnknownRef {
         item: item.to_string(),
-        ref_id: wanted.to_string(),
+        ref_id: wanted.id(),
         hint,
     })
 }
@@ -611,11 +636,11 @@ fn range_label(branch: &Branch, start: usize, end: usize) -> String {
 // The grammar
 // ---------------------------------------------------------------------
 
-/// One syntactic pair, ascending.
+/// One syntactic pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedRange {
-    start: MsgRef,
-    end: MsgRef,
+    start: Target,
+    end: Target,
 }
 
 /// One message ref: `m` plus exactly five digits (V0 decision 3).
@@ -625,6 +650,47 @@ struct MsgRef(u32);
 impl fmt::Display for MsgRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "m{:05}", self.0)
+    }
+}
+
+/// What a range names: a message row, or a served fold LINE (`bN`).
+///
+/// A fold line is a target of `compress` like any other served row (§2.4 D2a):
+/// folding it means folding the whole subtree it stands in for. It is never a
+/// message ref, so the two id spaces never order against each other — a pair
+/// that mixes them is refused, not guessed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Msg(MsgRef),
+    Block(BlockRef),
+}
+
+impl Target {
+    /// The written id (`m00012`, `b3`).
+    fn id(self) -> String {
+        match self {
+            Self::Msg(value) => value.to_string(),
+            Self::Block(value) => value.to_string(),
+        }
+    }
+
+    /// The (kind, ordinal) key the planner orders a pair by. Blocks and refs are
+    /// never compared: [`parse_item`] refuses a mixed pair first.
+    fn key(self) -> (u8, u32) {
+        match self {
+            Self::Msg(value) => (0, value.0),
+            Self::Block(value) => (1, value.0),
+        }
+    }
+}
+
+/// One fold-line id: `b` plus its ordinal (`b1`, `b2`, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockRef(u32);
+
+impl fmt::Display for BlockRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "b{}", self.0)
     }
 }
 
@@ -673,6 +739,11 @@ fn parse_item(raw: &str) -> Result<ParsedRange, PlanError> {
         }));
     }
     let (end, tail) = read_ref(after).map_err(syntax)?;
+    if std::mem::discriminant(&start) != std::mem::discriminant(&end) {
+        return Err(syntax(Syntax::MixedTargets {
+            found: item.to_string(),
+        }));
+    }
     let tail = tail.trim();
     if !tail.is_empty() {
         return Err(syntax(Syntax::Trailing {
@@ -685,7 +756,7 @@ fn parse_item(raw: &str) -> Result<ParsedRange, PlanError> {
 }
 
 /// Read one ref and return it with the unconsumed tail.
-fn read_ref(text: &str) -> Result<(MsgRef, &str), Syntax> {
+fn read_ref(text: &str) -> Result<(Target, &str), Syntax> {
     let first = text.chars().next();
     match first {
         None => {
@@ -698,11 +769,7 @@ fn read_ref(text: &str) -> Result<(MsgRef, &str), Syntax> {
                 found: text.to_string(),
             })
         }
-        Some('b') => {
-            return Err(Syntax::BlockRef {
-                found: token(text).to_string(),
-            })
-        }
+        Some('b') => return read_block_ref(text),
         Some('m') => {}
         Some(_) => {
             return Err(Syntax::NotARef {
@@ -730,7 +797,29 @@ fn read_ref(text: &str) -> Result<(MsgRef, &str), Syntax> {
     let value = digits.parse().map_err(|_| Syntax::RefWidth {
         found: token(text).to_string(),
     })?;
-    Ok((MsgRef(value), tail))
+    Ok((Target::Msg(MsgRef(value)), tail))
+}
+
+/// `b` plus the block's ordinal, and the unconsumed tail.
+///
+/// The id comes from the served `<context-fold bN …>` line, so the width is not
+/// fixed (`b1`, `b12`); what IS fixed is that the digits are plain ASCII and the
+/// ordinal is not zero (no block is `b0`).
+fn read_block_ref(text: &str) -> Result<(Target, &str), Syntax> {
+    let token = token(text);
+    let digits = token.strip_prefix('b').unwrap_or_default();
+    let malformed = || Syntax::BlockRef {
+        found: token.to_string(),
+    };
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let value: u32 = digits.parse().map_err(|_| malformed())?;
+    if value == 0 {
+        return Err(malformed());
+    }
+    let tail = &text[token.len()..];
+    Ok((Target::Block(BlockRef(value)), tail))
 }
 
 /// The leading alphanumeric run (the offending token for a receipt).
@@ -767,7 +856,12 @@ mod tests {
     use super::*;
 
     /// A branch of `m00001..` entries, all `tokens` big, plus covered ids.
-    fn branch(count: u32, tokens: u32, covered: &[u32]) -> Branch {
+    /// A message target, for the grammar cases: the ids here are all refs.
+fn msg(value: u32) -> Target {
+    Target::Msg(MsgRef(value))
+}
+
+fn branch(count: u32, tokens: u32, covered: &[u32]) -> Branch {
         let entries = (1..=count)
             .map(|value| BranchEntry {
                 id: format!("m{value:05}"),
@@ -776,6 +870,33 @@ mod tests {
             .collect();
         let covered = covered.iter().map(|value| format!("m{value:05}")).collect();
         Branch::new(entries, covered)
+    }
+
+    /// A branch whose served rows include two FOLD LINES (`b1`, `b2`), each
+    /// costing what a real fold line costs (`1 400` tokens), so a single one
+    /// clears the coverage floor the way a folded subtree does.
+    fn branch_with_fold_lines(count: u32, tokens: u32) -> Branch {
+        let mut entries: Vec<BranchEntry> = (1..=count)
+            .map(|value| BranchEntry {
+                id: format!("m{value:05}"),
+                tokens,
+            })
+            .collect();
+        entries.insert(
+            3,
+            BranchEntry {
+                id: "b1".to_string(),
+                tokens: 1_400,
+            },
+        );
+        entries.insert(
+            9,
+            BranchEntry {
+                id: "b2".to_string(),
+                tokens: 1_400,
+            },
+        );
+        Branch::new(entries, HashSet::new())
     }
 
     fn fold(decision: Decision) -> Plan {
@@ -833,19 +954,68 @@ mod tests {
         }
     }
 
-    // 4: a block id is named as such; `compress` takes message refs.
+    // 4: `bN` is a fold TARGET (§2.4 D2a). It used to be refused as a message
+    // ref; the refusal is now only for a MALFORMED id and for a pair that mixes
+    // the two id spaces (which has no single reading).
     #[test]
-    fn f04_block_id() {
-        let branch = branch(10, 100, &[]);
+    fn f04_block_id_is_a_fold_target() {
+        let branch = branch_with_fold_lines(20, 200);
+        // A served fold line is addressable by its block id, like any ref.
+        let folded = fold(plan(&branch, "b1", 20).expect("a fold line is a target"));
+        assert_eq!(folded.covered_ids, vec!["b1"]);
+        assert_eq!(folded.ranges[0].start_ref, "b1");
+        assert_eq!(folded.ranges[0].end_ref, "b1");
+        // A pair of fold lines takes everything between them, the message rows
+        // included (D2b), in branch order.
+        let pair = fold(plan(&branch, "b1–b2", 20).expect("a pair of fold lines plans"));
+        assert_eq!(pair.ranges.len(), 1);
+        assert_eq!(pair.ranges[0].start_ref, "b1");
+        assert_eq!(pair.ranges[0].end_ref, "b2");
+        assert!(pair.covered_ids.contains(&"b1".to_string()));
+        assert!(pair.covered_ids.contains(&"b2".to_string()));
+        assert!(
+            pair.covered_ids.len() > 2,
+            "the message rows between the two lines fold too: {:?}",
+            pair.covered_ids
+        );
+        // Written descending: normalised and noted, never refused.
+        let reversed = fold(plan(&branch, "b2–b1", 20).expect("normalised"));
+        assert_eq!(reversed.ranges[0].start_ref, "b1");
+        assert_eq!(reversed.ranges[0].end_ref, "b2");
+        assert!(matches!(reversed.notes[0], Note::Reversed { .. }));
+        // Mixing the two id spaces has no reading.
         assert_eq!(
-            plan(&branch, "b3", 20),
+            plan(&branch, "b1–m00012", 20),
             Err(PlanError::Syntax {
-                item: "b3".to_string(),
-                detail: Syntax::BlockRef {
-                    found: "b3".to_string()
+                item: "b1–m00012".to_string(),
+                detail: Syntax::MixedTargets {
+                    found: "b1–m00012".to_string()
                 },
             })
         );
+        // A malformed fold-line id is still a syntax error, quoted.
+        for bad in ["b", "b0", "bX", "b-1"] {
+            assert_eq!(
+                plan(&branch, bad, 20),
+                Err(PlanError::Syntax {
+                    item: bad.to_string(),
+                    detail: Syntax::BlockRef {
+                        found: bad.split(['\u{2013}', '-']).next().unwrap_or(bad).to_string()
+                    },
+                }),
+                "request {bad:?}"
+            );
+        }
+        // A well-formed id this branch does not serve is an UNKNOWN target
+        // naming itself (a covered block's line, an expanded one, a typo).
+        let error = plan(&branch, "b7", 20).expect_err("not on this branch");
+        match error {
+            PlanError::UnknownRef { ref_id, hint, .. } => {
+                assert_eq!(ref_id, "b7");
+                assert!(hint.contains("acp_status"), "{hint}");
+            }
+            other => panic!("expected an unknown-target refusal, got {other:?}"),
+        }
     }
 
     // 5: a stray character inside a ref is never salvaged.
@@ -942,14 +1112,14 @@ mod tests {
             assert_eq!(
                 parsed[0],
                 ParsedRange {
-                    start: MsgRef(12),
-                    end: MsgRef(19),
+                    start: msg(12),
+                    end: msg(19),
                 }
             );
         }
         let parsed = parse_request("m00012 to m00019").expect("to is a word");
-        assert_eq!(parsed[0].start, MsgRef(12));
-        assert_eq!(parsed[0].end, MsgRef(19));
+        assert_eq!(parsed[0].start, msg(12));
+        assert_eq!(parsed[0].end, msg(19));
     }
 
     // 11: spaces around refs, separators and items are irrelevant.
@@ -960,15 +1130,15 @@ mod tests {
         assert_eq!(
             parsed[0],
             ParsedRange {
-                start: MsgRef(12),
-                end: MsgRef(19),
+                start: msg(12),
+                end: msg(19),
             }
         );
         assert_eq!(
             parsed[1],
             ParsedRange {
-                start: MsgRef(24),
-                end: MsgRef(24),
+                start: msg(24),
+                end: msg(24),
             }
         );
     }
@@ -995,8 +1165,8 @@ mod tests {
         assert_eq!(
             parsed,
             vec![ParsedRange {
-                start: MsgRef(24),
-                end: MsgRef(24),
+                start: msg(24),
+                end: msg(24),
             }]
         );
     }

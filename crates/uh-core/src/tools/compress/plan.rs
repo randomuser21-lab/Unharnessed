@@ -201,6 +201,9 @@ pub struct ServedEntry<'a> {
     /// The active compression block whose coverage already contains this
     /// entry, if any (the executor's block masks).
     pub covered_by: Option<&'a str>,
+    /// True when this row is a served `<context-fold bN …>` line: its `id` is
+    /// then a BLOCK id (`b3`), not a ref — a fold target (§2.4 D2a).
+    pub fold_line: bool,
     /// True only for a turn the USER typed ([`AgentMessage::User`]).
     ///
     /// [`Role::User`] is wider on purpose — bash, custom and compaction rows
@@ -242,6 +245,8 @@ pub struct OwnedEntry {
     pub media: Option<Media>,
     /// The active block whose coverage already contains this row, if any.
     pub covered_by: Option<String>,
+    /// True when this row is a served fold line (its `id` is then a block id).
+    pub fold_line: bool,
     /// True only for a turn the USER typed ([`AgentMessage::User`]); see
     /// [`ServedEntry::user_authored`].
     pub user_authored: bool,
@@ -272,6 +277,10 @@ impl OwnedEntry {
             tool_failed: acp_exchange_failed(message),
             media: media_of(message),
             covered_by: covered_by.map(str::to_string),
+            // Read from the row itself: a fold line is the only rendering whose
+            // identity is a block, and every caller that builds a branch gets
+            // that identity without having to remember to pass it in.
+            fold_line: crate::context::fold_line_block_id(message).is_some(),
             user_authored: matches!(message, AgentMessage::User(_)),
         }
     }
@@ -288,6 +297,7 @@ impl OwnedEntry {
             tool_failed: self.tool_failed,
             media: self.media.clone(),
             covered_by: self.covered_by.as_deref(),
+            fold_line: self.fold_line,
             user_authored: self.user_authored,
         }
     }
@@ -813,6 +823,19 @@ pub enum Refusal {
         /// The block covering it.
         block: String,
     },
+    /// A range would fold a fold line it never named, because completing a tool
+    /// exchange widened it.
+    #[error(
+        "Range {range} would fold the fold line {block}, which it never named — the range only \
+         reaches it because it was widened to complete a tool exchange. Folding it would hide a \
+         whole subtree behind a summary nobody asked for. Nothing was folded. Name it          (\"compress bN–bN\" for that subtree alone) or split the range around it"
+    )]
+    StraddlesFoldLine {
+        /// The requested range.
+        range: String,
+        /// The fold line's block id.
+        block: String,
+    },
     /// Protection left nothing to fold.
     #[error(
         "Nothing foldable in this call — every requested message is protected or already folded: \
@@ -945,6 +968,21 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         let start = index[range.start_ref.as_str()];
         let end = index[range.end_ref.as_str()];
         let widened = widen(branch, start, end);
+
+        // §2.4 D2b/D2c: the model's own bounds may span a fold line — a range
+        // takes everything between them — but a fold line reached only by the
+        // tool-pair WIDENING was never named. Folding it would swallow a whole
+        // subtree the model did not ask for, and its summary would silently
+        // replace rows the call never mentioned.
+        if let Some(at) = (widened.start..=widened.end)
+            .filter(|at| *at < start || *at > end)
+            .find(|at| branch[*at].fold_line)
+        {
+            return Err(Refusal::StraddlesFoldLine {
+                range: requested,
+                block: branch[at].id.to_string(),
+            });
+        }
 
         // Protection: trim the tail, then the live ACP exchanges. A trim can
         // only remove entries, so one pass per zone is enough.
@@ -1488,6 +1526,7 @@ mod tests {
         failed: bool,
         media: Option<Media>,
         covered: Option<String>,
+        fold_line: bool,
         user_authored: bool,
     }
 
@@ -1502,6 +1541,7 @@ mod tests {
                 failed: false,
                 media: None,
                 covered: None,
+                fold_line: false,
                 user_authored: false,
             }
         }
@@ -1537,6 +1577,12 @@ mod tests {
 
         fn covered(mut self, block: &str) -> Self {
             self.covered = Some(block.to_string());
+            self
+        }
+
+        /// A served fold line: its `id` is a block id, not a ref.
+        fn fold_line(mut self) -> Self {
+            self.fold_line = true;
             self
         }
     }
@@ -1582,6 +1628,7 @@ mod tests {
                 tool_failed: spec.failed,
                 media: spec.media.clone(),
                 covered_by: spec.covered.as_deref(),
+                fold_line: spec.fold_line,
                 user_authored: spec.user_authored,
             })
             .collect()
@@ -1606,6 +1653,47 @@ mod tests {
             .collect();
         let branch = range::Branch::new(entries, masked);
         range::plan(&branch, request, summary).ok()
+    }
+
+    /// §2.4 D2c — a fold line the call never named, reached only by completing a
+    /// tool exchange.
+    ///
+    /// Failure list (written before the code):
+    ///  - widening pulls the fold line at position 2 into a range whose bounds
+    ///    stop before it, so `compress` folds a whole subtree the model never
+    ///    named and its summary silently replaces rows the call never mentioned;
+    ///  - the refusal is not atomic, so the rest of the batch is applied;
+    ///  - a range whose OWN bounds span a fold line is refused too — D2b says a
+    ///    range takes everything between its bounds, and over-refusing makes a
+    ///    fold line an impassable wall.
+    #[test]
+    fn w31_widening_onto_a_fold_line_is_refused() {
+        let mut specs = plain(10, 2_000);
+        // A tool exchange whose halves sit around a fold line: the call at 1
+        // and the result at 4, the fold line at 2.
+        specs[1] = Spec::new(specs[1].id.clone(), 2_000).call("c1", "bash");
+        specs[2] = Spec::new("b1", 900).fold_line();
+        specs[4] = Spec::new(specs[4].id.clone(), 2_000).result("c1");
+        // The range names the call half only: widening pulls the result, and
+        // the fold line comes with it.
+        let error = decide(&specs, "m00002", 100).expect_err("the fold line is in the way");
+        match error {
+            Refusal::StraddlesFoldLine { range, block } => {
+                assert_eq!(block, "b1", "the fold line is named");
+                assert!(range.contains("m00002"), "{range}");
+            }
+            other => panic!("expected a fold-line straddle, got {other:?}"),
+        }
+        // A range whose own bounds span the fold line is NOT refused (D2b).
+        let decision = decide(&specs, "m00002–m00005", 100).expect("named bounds take the line");
+        let Outcome::Fold(plan) = decision else {
+            panic!("expected a fold");
+        };
+        assert!(
+            plan.covered_ids.iter().any(|id| id == "b1"),
+            "{:?}",
+            plan.covered_ids
+        );
     }
 
     fn decide(specs: &[Spec], request: &str, summary: u32) -> Result<Outcome, Refusal> {

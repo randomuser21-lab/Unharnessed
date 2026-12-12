@@ -22,6 +22,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uh_types::session::FileEntry;
 
+/// The deepest hierarchy this build serves: three generations (`0`, `1`, `2`).
+///
+/// The source paper's tier-3 is "unobserved; carried from design values", so
+/// implementing a depth nobody has measured buys nothing and lengthens every
+/// closure.
+pub const MAX_BLOCK_TIER: u8 = 2;
+
 /// `customType` of a block row.
 pub const COMPRESSION_BLOCK: &str = "compression_block";
 /// The `data` key a block row and a transition both name their block by.
@@ -839,6 +846,55 @@ impl BlockJournal {
                     && other.masked_on(ids).any(|id| id == block.entry_id)
             })
             .map(|other| other.block.block_id.as_str())
+    }
+
+    /// The depth the journal's own shape implies for `block_id`: `0` when it
+    /// stands in for message rows only, else `1 + max(stored depth of the blocks
+    /// whose ROWS it covers)`.
+    ///
+    /// The equation is local on purpose (it reads the children's STORED depth,
+    /// never their own recomputed one): a child that was decompressed keeps its
+    /// depth, so a journal written by an older build stays consistent after the
+    /// model unfolds the child — and a hand edit of any single `tier` still
+    /// breaks the equation at its parent, which is what makes the journal
+    /// self-verifying. `exec` writes exactly this number and [`Self::tier_mismatch`]
+    /// reads it back.
+    #[must_use]
+    pub fn tier_for_coverage(&self, coverage: &[String]) -> u8 {
+        let deepest = self
+            .blocks
+            .iter()
+            .filter(|block| coverage.iter().any(|id| id == &block.entry_id))
+            .map(|block| block.block.tier())
+            .max();
+        deepest.map_or(0, |depth| depth.saturating_add(1))
+    }
+
+    /// The depth the journal says `block_id` has, recomputed from its own
+    /// coverage (`0` for an id the journal does not hold).
+    #[must_use]
+    pub fn recomputed_tier(&self, block_id: &str) -> u8 {
+        self.get(block_id).map_or(0, |block| {
+            self.tier_for_coverage(block.block.direct_coverage())
+        })
+    }
+
+    /// The first block whose stored depth the journal contradicts, with both
+    /// numbers: `None` when every row agrees.
+    ///
+    /// A row that disagrees is refused by the fold path (`exec`): a wrong depth
+    /// is a wrong hierarchy, and the closure, the cut and every receipt would
+    /// speak in a shape the journal does not have.
+    #[must_use]
+    pub fn tier_mismatch(&self) -> Option<(&str, u8, u8)> {
+        self.blocks.iter().find_map(|block| {
+            let expected = self.recomputed_tier(&block.block.block_id);
+            (block.block.tier() != expected).then_some((
+                block.block.block_id.as_str(),
+                block.block.tier(),
+                expected,
+            ))
+        })
     }
 
     /// The TOP of `block_id`'s chain: the block whose fold line is the one the

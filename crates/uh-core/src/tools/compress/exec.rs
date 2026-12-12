@@ -192,13 +192,31 @@ pub fn execute(
     // instead of silently inheriting its semantics. (Rebuilding a session that
     // already holds such a block lives in `session::`, outside this file: this
     // closes the fold side, and a reader of the format now gets the truth.)
-    if let Some(unsupported) = journal.blocks().iter().find(|block| block.block.tier() != 0) {
+    // §7: the depth is DERIVED (the writer computes it from the coverage) and
+    // VALIDATED here (the journal recomputes it from its own shape), and it is
+    // bounded. A hand-edited `tier` cannot make the header, the cut or `toFile`
+    // speak in a shape the journal does not have; a depth this build does not
+    // implement is refused by name rather than silently served as tier 0.
+    if let Some(block) = journal
+        .blocks()
+        .iter()
+        .find(|block| block.block.tier() > crate::context::MAX_BLOCK_TIER)
+    {
         return Ok(Receipt::refused(format!(
-            "this session's journal holds block {} at tier {}, and this build implements tier 0 \
-             only: folding into it would hide rows behind a summary with semantics it cannot \
+            "this session's journal holds block {} at tier {}, and this build serves at most \
+             tier {}: folding into it would hide rows behind a summary with semantics it cannot \
              serve. Nothing was folded.",
-            unsupported.block.block_id,
-            unsupported.block.tier()
+            block.block.block_id,
+            block.block.tier(),
+            crate::context::MAX_BLOCK_TIER
+        )));
+    }
+    if let Some((block_id, stored, expected)) = journal.tier_mismatch() {
+        return Ok(Receipt::refused(format!(
+            "this session's journal holds block {block_id} at tier {stored}, but its coverage \
+             makes it tier {expected}: the depth is derived from the journal, never taken from \
+             the row, and folding into a journal whose hierarchy contradicts itself would serve \
+             a shape nothing can verify. Nothing was folded."
         )));
     }
     // `compressed_tokens` stays in the payload: it is the covered stretch's own
@@ -212,6 +230,11 @@ pub fn execute(
     };
     let served = session.active_context();
     let entries = branch(&served);
+    // The branch domain (served rows plus the rows an active block masks) and
+    // the entry id -> ref map: what the write-time header needs to name the
+    // ranks a covered fold line stands in for (§2.6).
+    let branch_ids = served.branch_entry_ids();
+    let references = references_by_entry(&served);
 
     let range_branch = range::Branch::new(
         entries
@@ -274,19 +297,29 @@ pub fn execute(
     // its header (a constant for one span, and one span more for every hole in
     // a torn coverage), while `acp_status` measured the whole line: two
     // surfaces of one saving disagreed by exactly that term.
+    let header_refs = subtree_refs(&journal, &coverage, &branch_ids, &references);
     let served_line = crate::context::fold_line(
-        &crate::context::fold_header(&block_id, &plan.covered_ids),
+        &crate::context::fold_header(&block_id, &header_refs),
         &summary,
         true,
     );
     let served_tokens = u64::from(content::tokens(&served_line));
     // The only writer of a block row, and therefore the only place a depth is
-    // derived instead of received. One tier exists while no block may cover a
-    // block row: nothing this build folds can sit above depth 0.
+    // derived instead of received: folding a served fold line puts this block one
+    // level above the deepest block it covers (§7).
+    let tier = journal.tier_for_coverage(&coverage);
+    if tier > crate::context::MAX_BLOCK_TIER {
+        return Ok(Receipt::refused(format!(
+            "folding this range would put the block at tier {tier}, and this build serves at most \
+             tier {}: a deeper hierarchy would hide a subtree behind a summary nobody can \
+             verify. Nothing was folded. Fold a shallower range",
+            crate::context::MAX_BLOCK_TIER
+        )));
+    }
     let block = CompressionBlock::new(
         &block_id,
         call_id,
-        0,
+        tier,
         &request.topic,
         &summary,
         coverage,
@@ -298,7 +331,7 @@ pub fn execute(
     // this one. (A refusal returned above leaves the credit untouched.)
     window.open();
     Ok(Receipt {
-        text: fold_receipt(&block_id, &plan, stored_tokens, served_tokens),
+        text: fold_receipt(&block_id, &plan, &header_refs, stored_tokens, served_tokens),
         applied: true,
         fold: Some(FoldEvent {
             block_id,
@@ -354,15 +387,73 @@ pub(crate) fn branch(context: &crate::session::SessionContext) -> Vec<OwnedEntry
     entries
 }
 
-/// One row as the planner sees it, or `None` for a row that is not addressable
-/// (no persisted ref: the compaction summary and a fold line itself).
+/// Entry id -> persisted ref for every row of the branch that carries one
+/// (served rows and masked rows alike): the fold line and the archive both name
+/// ranks, and a masked rank still has its ref.
+fn references_by_entry(context: &crate::session::SessionContext) -> HashMap<&str, &str> {
+    context
+        .rows
+        .iter()
+        .filter_map(|row| Some((row.entry_id.as_str(), row.reference.as_deref()?)))
+        .chain(
+            context
+                .folded
+                .iter()
+                .filter_map(|row| Some((row.entry_id.as_str(), row.reference.as_deref()?))),
+        )
+        .collect()
+}
+
+/// The REFS this call's line will name on the next rebuild: every covered rank,
+/// descending through a covered fold line.
+///
+/// The write-time header used to be built from `plan.covered_ids` alone, so a
+/// call that folded a fold line announced `<context-fold b2 m00004>` while the
+/// next rebuild — which folds the closure (§2.6) — served
+/// `<context-fold b2 m00002–m00004>`. Two surfaces of ONE block disagreeing is
+/// worse than either being vague: the model reads a header, then a different
+/// one, for the same call.
+fn subtree_refs<'a>(
+    journal: &BlockJournal,
+    coverage: &'a [String],
+    ids: &HashSet<&str>,
+    references: &HashMap<&'a str, &'a str>,
+) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    for entry_id in coverage {
+        let subtree: Vec<&str> = match journal
+            .blocks()
+            .iter()
+            .find(|block| &block.entry_id == entry_id)
+            .filter(|block| block.is_active())
+        {
+            Some(child) => journal.effective_coverage(&child.block.block_id, ids),
+            None => vec![entry_id.as_str()],
+        };
+        for id in subtree {
+            if let Some(reference) = references.get(id) {
+                refs.push((*reference).to_string());
+            }
+        }
+    }
+    refs
+}
+
+/// One row as the planner sees it, or `None` for a row that is not addressable.
+///
+/// Two kinds of row are addressable: a persisted ref (`mNNNNN`) and a served
+/// FOLD LINE, whose id is the block it stands for (`b3`) — folding it folds the
+/// whole subtree (§2.4 D2a). Only the compaction summary is neither.
 fn entry_of(
     reference: Option<&str>,
     entry_id: &str,
     message: &uh_types::session::AgentMessage,
     covered_by: Option<&str>,
 ) -> Option<OwnedEntry> {
-    let reference = reference?;
+    let reference = match reference {
+        Some(reference) => reference,
+        None => crate::context::fold_line_block_id(message)?,
+    };
     let tokens = u32::try_from(crate::session_engine::compaction::estimate_tokens(message))
         .unwrap_or(u32::MAX);
     Some(OwnedEntry::from_message(
@@ -408,10 +499,11 @@ fn handle_tokens(plan: &plan::FoldPlan, stored_tokens: u32) -> u32 {
 fn fold_receipt(
     block_id: &str,
     plan: &plan::FoldPlan,
+    refs: &[String],
     stored_tokens: u32,
     served_tokens: u64,
 ) -> String {
-    let refs: Vec<String> = plan.covered_ids.clone();
+    let refs: Vec<String> = refs.to_vec();
     let header = crate::context::fold_header(block_id, &refs);
     let entries = refs.len();
     let handles = handle_tokens(plan, stored_tokens);

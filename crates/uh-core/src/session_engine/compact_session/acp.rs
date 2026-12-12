@@ -1415,7 +1415,7 @@ fn inflation_refusal(
             .iter()
             .filter(|row| row.reference.is_none())
             .filter_map(|row| context.messages.get(row.message_index))
-            .filter(|message| fold_line_block_id(message) == Some(*block_id))
+            .filter(|message| crate::context::fold_line_block_id(message) == Some(*block_id))
             .map(estimate_tokens)
             .next()
             .unwrap_or(0);
@@ -1458,24 +1458,6 @@ fn inflation_refusal(
 /// The line is rendered by [`crate::context::fold_line`], whose header is
 /// `<context-fold {block_id}>` or `<context-fold {block_id} {spans}>`; the row
 /// itself only names the block's ENTRY id, which is not the block id.
-fn fold_line_block_id(message: &SessionAgentMessage) -> Option<&str> {
-    let SessionAgentMessage::Custom(custom) = message else {
-        return None;
-    };
-    if custom.custom_type != crate::context::CONTEXT_FOLD {
-        return None;
-    }
-    let text = match &custom.content {
-        uh_types::ai::UserContent::Text(text) => text.as_str(),
-        uh_types::ai::UserContent::Blocks(blocks) => match blocks.first()? {
-            uh_types::ai::UserContentBlock::Text(text) => text.text.as_str(),
-            _ => return None,
-        },
-    };
-    let rest = text.strip_prefix("<context-fold ")?;
-    Some(rest.split([' ', '>']).next().unwrap_or_default())
-}
-
 /// Where a `toFile` target actually lands.
 ///
 /// An absolute path is taken as it is; a relative one is resolved against the
