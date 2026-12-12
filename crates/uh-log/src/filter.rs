@@ -23,7 +23,7 @@ pub(crate) struct Filter {
 impl Filter {
     pub(crate) fn parse(spec: &str) -> Self {
         let mut default = None;
-        let mut directives = Vec::new();
+        let mut directives: Vec<(String, LevelFilter)> = Vec::new();
         let mut rejected = Vec::new();
         for part in spec.split(',') {
             let part = part.trim();
@@ -32,7 +32,16 @@ impl Filter {
             }
             if let Some((target, level)) = part.split_once('=') {
                 match parse_level(level.trim()) {
-                    Some(level) => directives.push((target.trim().to_string(), level)),
+                    // The last directive for a target wins, so appending a more
+                    // restrictive one can switch a subtree off:
+                    // `info,uh_core=debug,uh_core=off` ends at `off`.
+                    Some(level) => {
+                        let target = target.trim();
+                        match directives.iter_mut().find(|(name, _)| name == target) {
+                            Some(slot) => slot.1 = level,
+                            None => directives.push((target.to_string(), level)),
+                        }
+                    }
                     None => rejected.push(part.to_string()),
                 }
             } else if let Some(level) = parse_level(part) {
