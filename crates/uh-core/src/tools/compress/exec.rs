@@ -569,12 +569,14 @@ mod tests {
         execute(session, call, &content, &open_window()).expect("executor")
     }
 
-    /// The shape every foldable test uses: 12 rows of 700 tokens, so the recent
-    /// tail (5 000 tokens) stops after `refs[2]` and `refs[0..3]` fold.
+    /// The shape every foldable test uses: the session's task statement (the
+    /// first user row, which the planner never folds — fidelity C7) followed by
+    /// 12 rows of 700 tokens, so the recent tail (5 000 tokens) stops after
+    /// `refs[2]` and `refs[0..3]` fold.
     fn foldable() -> (SessionManager, Vec<String>) {
         let mut session = new_session();
-        let refs = seed(&mut session, 12, 700);
-        (session, refs)
+        let all = seed(&mut session, 13, 700);
+        (session, all[1..].to_vec())
     }
 
     // 1: one row, its payload round-trips, coverage holds ENTRY ids.
@@ -632,11 +634,12 @@ mod tests {
         let mut session = new_session();
         let refs = seed(&mut session, 12, 600);
         let before = session.retained_entries().len();
-        // One row is 600 tokens: under the 1 250-token coverage floor.
+        // One row is 600 tokens: under the 1 250-token coverage floor. `refs[0]`
+        // is the task statement, so the row asked for is `refs[1]`.
         let receipt = fold(
             &mut session,
             "call-1",
-            refs[0].as_str(),
+            refs[1].as_str(),
             "a summary that says nothing useful",
         );
         assert!(!receipt.applied);
@@ -655,7 +658,7 @@ mod tests {
     fn e04_a_refusal_leaves_the_context_untouched() {
         let (mut session, refs) = foldable();
         let before = refs_of(&session);
-        let receipt = fold(&mut session, "call-1", refs[0].as_str(), "no");
+        let receipt = fold(&mut session, "call-1", refs[1].as_str(), "no");
         assert!(!receipt.applied);
         assert_eq!(before, refs_of(&session));
         assert_eq!(session.next_compression_block_id(), "b1");
@@ -678,14 +681,14 @@ mod tests {
         let first = fold(
             &mut session,
             "call-1",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "the first three messages",
         );
         assert!(first.text.contains("into b1"), "{}", first.text);
         let second = fold(
             &mut session,
             "call-2",
-            &format!("{}–{}", refs[3], refs[5]),
+            &format!("{}–{}", refs[4], refs[6]),
             "the second three messages",
         );
         assert!(second.text.contains("into b2"), "{}", second.text);
@@ -710,7 +713,9 @@ mod tests {
             "three messages summarised here",
         );
         let block = blocks(&session).remove(0);
-        assert_eq!(block.coverage, ids[..3].to_vec());
+        // `ids[0]` is the task statement: the planner keeps it out of the block
+        // (fidelity C7), so the coverage is the three rows below it.
+        assert_eq!(block.coverage, ids[1..4].to_vec());
     }
 
     // 7 + 10: the receipt carries every note, the block, the refs and the gain.
@@ -854,10 +859,11 @@ mod tests {
     // 16: a fold that lands refreshes the window instead of spending it.
     #[test]
     fn e16_a_landed_fold_refreshes_the_window() {
-        // 20 rows of 700 tokens: the recent tail keeps the last 7, so two
-        // disjoint multi-row ranges stay above the 1 250-token floor.
+        // The task statement, then 20 rows of 700 tokens: the recent tail keeps
+        // the last 7, so two disjoint multi-row ranges stay above the
+        // 1 250-token floor.
         let mut session = new_session();
-        let refs = seed(&mut session, 20, 700);
+        let refs = seed(&mut session, 21, 700);
         let window = open_window();
         // Spend 3 turns of the 20-turn credit, then fold.
         for _ in 0..3 {
@@ -868,9 +874,9 @@ mod tests {
             &mut session,
             "call-1",
             &format!(
-                "{}–{} folded\n## Summary\nThe first four messages, summarised in enough words to \
-                 pass the summary floor.",
-                refs[0], refs[3]
+                "{}–{} folded\n## Summary\nThe first four foldable messages, summarised in \
+                 enough words to pass the summary floor.",
+                refs[1], refs[4]
             ),
             &window,
         )
@@ -885,7 +891,7 @@ mod tests {
             &format!(
                 "{}–{} folded\n## Summary\nThe three messages after the first block, summarised \
                  in enough words to pass the summary floor.",
-                refs[4], refs[6]
+                refs[5], refs[7]
             ),
             &window,
         )
@@ -911,7 +917,7 @@ mod tests {
         let receipt = execute(
             &mut session,
             "call-1",
-            &format!("{} folded\na summary that says nothing useful", refs[0]),
+            &format!("{} folded\na summary that says nothing useful", refs[1]),
             &window,
         )
         .expect("executor");
@@ -923,7 +929,7 @@ mod tests {
         let receipt = execute(
             &mut session,
             "call-2",
-            &format!("{} folded\na summary that says nothing useful", refs[0]),
+            &format!("{} folded\na summary that says nothing useful", refs[1]),
             &closed,
         )
         .expect("executor");
@@ -972,12 +978,15 @@ mod tests {
             serde_json::Value::String("https://example.test/a.png".to_string()),
         );
         let mut session = new_session();
+        // The task statement is the first user row and never folds (fidelity
+        // C7): the image and the ranges sit below it.
+        session.append_message(user("the task statement")).expect("task");
         session.append_message(image(handled)).expect("image");
         let refs = seed(&mut session, 12, 700);
         let receipt = fold(
             &mut session,
             "call-1",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "several messages including one handled image",
         );
         assert!(receipt.applied, "{}", receipt.text);
@@ -995,6 +1004,7 @@ mod tests {
 
         // No handle: the bytes cannot be restored, so the batch is refused.
         let mut session = new_session();
+        session.append_message(user("the task statement")).expect("task");
         session
             .append_message(image(serde_json::Map::new()))
             .expect("image");
@@ -1002,7 +1012,7 @@ mod tests {
         let receipt = fold(
             &mut session,
             "call-2",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "several messages including one bare image",
         );
         assert!(!receipt.applied, "{}", receipt.text);
@@ -1035,12 +1045,13 @@ mod tests {
             serde_json::Value::String("https://example.test/a.png".to_string()),
         );
         let mut session = new_session();
+        session.append_message(user("the task statement")).expect("task");
         session.append_message(image(handled)).expect("image");
         let refs = seed(&mut session, 12, 700);
         let receipt = fold(
             &mut session,
             "call-1",
-            &format!("{}–{}", refs[0], refs[2]),
+            &format!("{}–{}", refs[1], refs[3]),
             "several messages including one handled image",
         );
         assert!(receipt.applied, "{}", receipt.text);
@@ -1194,13 +1205,15 @@ mod tests {
     #[test]
     fn e21_the_foldable_runs_are_what_compress_accepts() {
         let mut session = new_session();
-        let refs = seed(&mut session, 14, 700);
+        // `refs[0]` is the task statement: the planner never recommends it
+        // (fidelity C7), so the readout battery starts one row below.
+        let refs = seed(&mut session, 15, 700);
         let window = open_window();
         let first = fold_session(
             &mut session,
             "call-1",
-            &refs[0],
-            &refs[2],
+            &refs[1],
+            &refs[3],
             &window,
         );
         assert!(first.applied, "{}", first.text);
@@ -1211,8 +1224,12 @@ mod tests {
         // The block's coverage is masked, so it is never recommended again.
         for run in &runs {
             assert!(
-                run.start_ref != refs[0] && run.end_ref != refs[0],
+                run.start_ref != refs[1] && run.end_ref != refs[1],
                 "the predicate recommended a covered row: {run:?}"
+            );
+            assert!(
+                run.start_ref != refs[0] && run.end_ref != refs[0],
+                "the predicate recommended the task statement: {run:?}"
             );
             let receipt = fold_session(&mut session, "call-next", &run.start_ref, &run.end_ref, &window);
             assert!(
