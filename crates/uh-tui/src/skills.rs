@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::settings::{Given, Object};
+use crate::json::{Given, Object};
 
 pub(crate) mod screen;
 

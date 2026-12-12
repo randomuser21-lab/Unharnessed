@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::fold::{Fold, Folds};
-use crate::settings::Object;
+use crate::json::Object;
 use crate::text::clean;
 use sent::Changed;
 
@@ -22,7 +22,7 @@ use sent::Changed;
 mod sent {
     use serde::Deserialize;
 
-    use crate::settings::{Given, Object};
+    use crate::json::{Given, Object};
 
     #[derive(Debug, Default, Deserialize)]
     pub(super) struct Changed {

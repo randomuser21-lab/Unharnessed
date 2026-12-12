@@ -8,9 +8,10 @@
 
 use std::collections::HashMap;
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{Map, Value};
+
+use crate::json::{Given, Object};
 
 pub(crate) mod screen;
 
@@ -68,50 +69,6 @@ pub(crate) struct Settings {
     reread: bool,
     /// The requests we sent that are ours, until their answer comes.
     asked: HashMap<i64, Asked>,
-}
-
-/// A field of one of the agent's answers, read so that a value of another
-/// type is absent rather than fatal: the agent writes these shapes, and one
-/// it wrote otherwise costs the field — or the row — never the answer around
-/// it. An answer the client cannot read whole would show as an agent that
-/// said nothing at all.
-///
-/// This is the one reader the three answer screens share; it belongs beside
-/// the other answer accessors in `json.rs`, which another lot holds.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Given<T>(pub(crate) Option<T>);
-
-impl<'de, T: DeserializeOwned> Deserialize<'de> for Given<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        Ok(Given(serde_json::from_value(value).ok()))
-    }
-}
-
-impl Given<String> {
-    /// The text it carried, empty when the agent wrote none: a field it may
-    /// leave out reads as the empty string it does not show.
-    pub(crate) fn said(&self) -> &str {
-        self.0.as_deref().unwrap_or_default()
-    }
-}
-
-/// One of the agent's answers, or one row of one: an object, as it writes
-/// them. A list written where an object belongs names none (serde would
-/// otherwise fill the fields in order from it), and a field of another type
-/// is absent rather than fatal, as [`Given`] reads it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Object<T>(pub(crate) Option<T>);
-
-impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        Ok(Object(if value.is_object() {
-            serde_json::from_value(value).ok()
-        } else {
-            None
-        }))
-    }
 }
 
 /// The answer to `settings/get` — and to `settings/set`, which answers alike
