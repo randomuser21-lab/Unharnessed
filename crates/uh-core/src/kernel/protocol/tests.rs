@@ -81,10 +81,6 @@ fn request_frame_matches_value_serialization() {
             replace: true,
         },
         Request::ListNames,
-        Request::McpStatus {
-            servers: vec!["a".into(), "b\"".into()],
-            timeout_ms: 42,
-        },
         Request::Shutdown,
     ];
     for request in requests {

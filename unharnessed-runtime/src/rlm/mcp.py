@@ -9,9 +9,6 @@ Two surfaces, one module:
   ``describe_tool`` (live tool metadata). Inventory calls are bounded and never
   return credentials; live tool schemas and results are passed through
   unmodified.
-- Host view: ``status(servers, timeout_ms)`` feeds the daemon's MCP
-  connections view (one bounded per-server listing, errors reported per
-  server).
 """
 
 from __future__ import annotations
@@ -75,11 +72,6 @@ _MAX_TOOL_PAGES = 25
 _DEFAULT_TOOL_SEARCH_LIMIT = 20
 _MAX_TOOL_SEARCH_LIMIT = 50
 _MAX_TOOL_SEARCH_SERVERS = 8
-# The host's connections view must not open an unbounded number of MCP
-# connections (sockets, threads, stdio subprocesses) from one request.
-_MAX_STATUS_SERVERS = 8
-_STATUS_TIMEOUT_CAP_SECONDS = _DEFAULT_CALL_TIMEOUT
-_STATUS_OVERALL_TIMEOUT = _DEFAULT_CALL_TIMEOUT * 2
 # Defensive only: the host must already whitelist safe metadata in inventory
 # entries. Never applied to live tool schemas or results — argument names there
 # are server-defined and legitimately credential-like.
@@ -102,8 +94,8 @@ class McpDiscoveryError(RuntimeError):
 class McpCredentialsUnavailable(RuntimeError):
     """Raised when a configured connection has no usable credentials.
 
-    The user must connect the service first (Settings > MCP: the
-    Marketplace, or a sign-in)."""
+    The user must configure the connection (server entry and credentials)
+    first."""
 
 
 class _StderrTail(io.TextIOBase):
@@ -463,7 +455,17 @@ class _Registry:
     async def _get_locked(self, server: str) -> _Generation:
         self._accepting_work()
         current = self._generations.get(server)
-        config = await _config(server)
+        try:
+            config = await _config(server)
+        except KeyError:
+            # The server is no longer declared: its cached generation (with
+            # any live subprocess/session) must not stay open until shutdown.
+            # Other config failures stay transient and preserve the cache.
+            if current:
+                await current.close()
+                if self._generations.get(server) is current:
+                    self._generations.pop(server, None)
+            raise
         self._accepting_work()
         if current and current.config == config and not current.closed:
             return current
@@ -631,49 +633,6 @@ def _cancel_owner_work(
 
 async def list_tools(server: str) -> list[dict[str, Any]]:
     return await _dispatch(lambda: _registry.tools(server))
-
-
-async def status(servers: list[str], timeout_ms: float) -> list[dict[str, Any]]:
-    """Per-server tool listing for the host's MCP connections view.
-
-    At most ``_MAX_STATUS_SERVERS`` servers are listed, with bounded concurrency
-    (and a bounded per-server and overall deadline); a server that fails or
-    times out reports a redacted, fixed error instead of failing the whole
-    request. Opening a not-yet-connected server is intended: the view exists to
-    show what each connection offers.
-    """
-    timeout = min(max(timeout_ms, 1.0), _STATUS_TIMEOUT_CAP_SECONDS * 1000) / 1000.0
-    loop = asyncio.get_running_loop()
-    overall_deadline = loop.time() + _STATUS_OVERALL_TIMEOUT
-    capacity = asyncio.Semaphore(_MAX_STATUS_SERVERS)
-
-    async def _one(server: str) -> dict[str, Any]:
-        async with capacity:
-            budget = min(timeout, overall_deadline - loop.time())
-            if budget <= 0:
-                # Queued behind earlier servers past the request deadline: do
-                # not open another connection just to report the timeout.
-                return {
-                    "server": server,
-                    "tools": None,
-                    "error": _bounded_error(TimeoutError()),
-                }
-            try:
-                tools = await asyncio.wait_for(list_tools(server), budget)
-            except Exception as exc:  # noqa: BLE001 - one broken server reports alone
-                # CancelledError is deliberately not caught: cancellation of
-                # the whole status request must propagate to its caller.
-                return {"server": server, "tools": None, "error": _bounded_error(exc)}
-            return {
-                "server": server,
-                "tools": [
-                    {"name": tool.get("name"), "description": tool.get("description") or ""}
-                    for tool in tools
-                ],
-                "error": None,
-            }
-
-    return list(await asyncio.gather(*(_one(server) for server in servers[:_MAX_STATUS_SERVERS])))
 
 
 async def call_tool(server: str, tool: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -876,8 +835,10 @@ async def _config(server: str) -> dict[str, Any]:
     try:
         async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
             config = await host_request("mcp.config", {"server": server})
-    except Exception as exc:
-        raise RuntimeError(f"Could not load MCP configuration for '{server}'") from exc
+    except Exception:
+        # `from None`: the bridge's raw error text can embed credential-bearing
+        # URLs, headers and bodies; it must not surface through __cause__.
+        raise RuntimeError(f"Could not load MCP configuration for '{server}'") from None
     if not config:
         raise KeyError(f"MCP server '{server}' is not declared in user settings")
     if config.get("enabled") is False:
@@ -905,49 +866,40 @@ def _bound_auth(provider: str, config: dict[str, Any]) -> dict[str, Any] | None:
 
 def _credentials_unavailable(server: str) -> McpCredentialsUnavailable:
     return McpCredentialsUnavailable(
-        f"MCP credentials for '{server}' are not available. Ask the user to connect it "
-        f"in Settings > MCP; do not ask them to set environment variables."
+        f"MCP credentials for '{server}' are not available. Ask the user to add or configure "
+        f"the server with `unharnessed mcp add` (or in settings); do not ask them to set "
+        f"environment variables."
     )
 
 
-async def _auth_identity(server: str, config: dict[str, Any]) -> str:
-    if config.get("credentialSource") == "static-token":
-        # A pasted static token has no refresh concept: it either resolves from
-        # the bound stored credential or the connection fails closed.
-        token = _static_token(server, config)
-        if not token:
-            raise _credentials_unavailable(server)
-        return hashlib.sha256(token.encode()).hexdigest()
+def _bearer_token(server: str, config: dict[str, Any]) -> str:
+    """The bearer for this server, or ``""`` when the connection is anonymous.
+
+    One resolution for both the auth identity and the request headers: a
+    ``bearerTokenEnvVar`` wins, then the endpoint-bound stored OAuth credential
+    while it is not within ``_EXPIRY_SKEW_MS`` of expiry (no refresh exists, so
+    an about-to-expire token is simply unavailable).
+    """
     env_name = config.get("bearerTokenEnvVar")
     token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
     if config.get("oauth") is True and not token:
-        provider = f"mcp:{server}"
-        cred = _bound_auth(provider, config)
+        cred = _bound_auth(f"mcp:{server}", config)
         expires = (cred or {}).get("expires")
         if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_MS:
             # No credential refresh exists anymore (mcp.refresh removed):
             # an expired bound credential is simply unavailable below.
             cred = None
         token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
+    return token
+
+
+async def _auth_identity(server: str, config: dict[str, Any]) -> str:
+    token = _bearer_token(server, config)
     if not token:
-        if config.get("oauth") is True or env_name:
+        if config.get("oauth") is True or config.get("bearerTokenEnvVar"):
             raise _credentials_unavailable(server)
         return "anonymous"
     return hashlib.sha256(token.encode()).hexdigest()
-
-
-def _static_token(server: str, config: dict[str, Any]) -> str:
-    """The pasted static token for a ``static-token`` connection.
-
-    Only the endpoint-BOUND stored credential counts (``_bound_auth``): a token
-    pasted for another endpoint never attaches here. The bearer is a literal
-    pasted value — never resolved as an env-var name or a ``!command``.
-    """
-    cred = _bound_auth(f"mcp:{server}", config)
-    bearer = (cred or {}).get("bearer")
-    if not isinstance(bearer, str):
-        return ""
-    return bearer.strip()
 
 
 async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
@@ -960,19 +912,10 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
     headers = dict(raw)
     if config.get("credentialSource") == "acp":
         return headers
-    if config.get("credentialSource") == "static-token":
-        token = _static_token(server, config)
-        if not token:
-            raise _credentials_unavailable(server)
-        return _bearer_headers(headers, token)
-    env_name = config.get("bearerTokenEnvVar")
-    token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
-    if config.get("oauth") is True and not token:
-        cred = _bound_auth(f"mcp:{server}", config)
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
+    token = _bearer_token(server, config)
     if token:
         headers = _bearer_headers(headers, token)
-    elif config.get("oauth") is True or env_name:
+    elif config.get("oauth") is True or config.get("bearerTokenEnvVar"):
         raise _credentials_unavailable(server)
     return headers
 

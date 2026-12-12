@@ -56,7 +56,8 @@ class NotEnabled(RuntimeError):
         self.server = server
         super().__init__(
             f"The '{server}' integration is not enabled: no credentials found. "
-            f"Tell the user to run `/mcp login {server}` in Unharnessed to connect it. "
+            f"Tell the user to add or configure the server with `unharnessed mcp add` "
+            f"(or in settings) and provide its credentials. "
             f"Do not ask them to set environment variables."
         )
 
