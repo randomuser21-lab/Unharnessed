@@ -95,11 +95,7 @@ impl Kept {
     /// The rows the pointer left and the rows it reached, as the last pass drew
     /// them: `None` when one of them is not the page's to paint again, where a
     /// menu or the plan panel lies over it.
-    pub(crate) fn lifting(
-        &self,
-        was: Option<Fold>,
-        now: Option<Fold>,
-    ) -> Option<Vec<Head>> {
+    pub(crate) fn lifting(&self, was: Option<Fold>, now: Option<Fold>) -> Option<Vec<Head>> {
         // What the pointer reaches must be a row this pass drew: a fold with
         // none is not on the page, or went under something else.
         if let Some(now) = now {

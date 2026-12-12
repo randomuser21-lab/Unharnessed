@@ -27,6 +27,15 @@ use uh_types::ai::Model;
 
 use crate::print_boundary::{compaction_end_success_event, compaction_end_unsuccessful_event};
 use crate::print_surface::PrintSurface;
+use crate::timed::{timed_ok, RunExit};
+
+/// The run telemetry's view of a command execution: a command that reported
+/// an error exits 1 (TS `promptAndWait` rejects, the print run exits 1).
+impl RunExit for SessionCommandExecution {
+    fn exit_code(&self) -> i32 {
+        i32::from(self.error.is_some())
+    }
+}
 
 /// `/compact <args>`: the args are the summary-focus instructions (the
 /// `customInstructions` field of both compaction events).
@@ -48,11 +57,25 @@ pub(crate) async fn execute_prompt_session_command(
     api_key: Option<String>,
     command: &SessionSlashCommand,
 ) -> SessionCommandExecution {
-    let started = std::time::Instant::now();
+    timed_ok(
+        "session_command",
+        execute_prompt_session_command_inner(engine, surface, model, api_key, command),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_prompt_session_command_inner(
+    engine: &Arc<SessionEngine>,
+    surface: &Arc<PrintSurface>,
+    model: &Model,
+    api_key: Option<String>,
+    command: &SessionSlashCommand,
+) -> SessionCommandExecution {
+    // Which command ran: the run's own telemetry names only the mode.
     tracing::info!(
         target: "harness.cli",
-        event = "run_start",
-        mode = "session_command",
+        event = "session_command",
         command = command.name,
     );
     // TS `_executeSelectedSessionCommand`: the action's `preparing` and
@@ -68,7 +91,7 @@ pub(crate) async fn execute_prompt_session_command(
         if let Some(instructions) = &custom_instructions {
             event["customInstructions"] = json!(instructions);
         }
-        surface.emit_stream_event(&event);
+        surface.emit(&event);
     }
     let mut params = SessionCommandParams { model, api_key };
     let execution = execute_session_command(engine, &mut params, command).await;
@@ -110,7 +133,7 @@ pub(crate) async fn execute_prompt_session_command(
                 custom_instructions.as_deref(),
             )
         };
-        surface.emit_stream_event(&end);
+        surface.emit(&end);
     }
     // The executor's first row is the echo (already streamed); the rest —
     // result rows, the failure row — follow in order.
@@ -118,15 +141,6 @@ pub(crate) async fn execute_prompt_session_command(
         surface.emit_row_pair(row);
     }
     surface.emit_queue_idle().await;
-    tracing::info!(
-        target: "harness.cli",
-        event = "run_end",
-        mode = "session_command",
-        command = command.name,
-        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        exit_code = i32::from(execution.error.is_some()),
-        error = execution.error.as_deref().unwrap_or("-"),
-    );
     execution
 }
 
@@ -257,28 +271,18 @@ mod tests {
                 uh_core::session_engine::engine::SessionEngineConfig {
                     cwd: dir.path().to_path_buf(),
                     agent_dir,
-                    mcp_manager: None,
                     model: Some(agent_model),
-                    thinking_level: None,
                     stream_fn: Some(stream_fn),
-                    tools: Vec::new(),
-                    custom_system_prompt: None,
-                    prompt_guidelines: Vec::new(),
                     session_manager: Some(session_manager),
-                    additional_skill_paths: Vec::new(),
-                    additional_prompt_paths: Vec::new(),
-                    extra_builtin_skill_overrides: Vec::new(),
                     model_info: Some(model.clone()),
-                    prewarm_ipython_kernel: None,
-                    queued_steering_probe: None,
-                    image_model_router: None,
+                    ..Default::default()
                 },
             )
             .await
             .unwrap(),
         );
         let (frames, sink) = capture_sink();
-        let surface = Arc::new(PrintSurface::with_sink(true, sink));
+        let surface = Arc::new(PrintSurface::with_sink(sink));
         Bed {
             engine,
             model,

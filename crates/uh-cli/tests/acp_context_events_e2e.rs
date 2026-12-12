@@ -183,7 +183,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -244,7 +247,7 @@ fn the_three_events_and_the_context_meta_are_published_once() {
     // system prompt and tool schemas on top, so the third turn lands at ~78 %
     // of the raw window — the eager band, safely under the 95 % backstop and
     // under the combined input+output ceiling.
-    let window = 46_000;
+    let window = 44_000;
     let task_one = blob("FIRST TASK", "first-task-body", 40_000);
     let task_two = blob("SECOND TASK", "second-task-body", 40_000);
     let task_three = blob("THIRD TASK", "third-task-body", 40_000);
@@ -357,7 +360,10 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
         .iter()
         .find(|text| text.starts_with("[Compression refused"))
         .unwrap_or_else(|| panic!("a refusal receipt: {results:?}"));
-    assert!(refusal.contains("nudge"), "it says what opens the window: {refusal}");
+    assert!(
+        refusal.contains("nudge"),
+        "it says what opens the window: {refusal}"
+    );
     assert!(refusal.contains("acp_status"), "{refusal}");
     // No percentage of the context leaks into the refusal.
     assert!(!refusal.contains('%'), "{refusal}");
@@ -377,10 +383,26 @@ fn a_compress_outside_the_window_is_refused_and_writes_nothing() {
 #[allow(clippy::too_many_lines)]
 fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     // Two ten-thousand-token prompts and one small one, each answered: the
-    // estimate lands at ~82 % of a 41 000-token window on the third turn (the
-    // eager band, under the combined ceiling), and the opening rows sit well
-    // outside the plan's protected tail (3 messages + 5 000 tokens).
-    let window = 41_000;
+    // estimate lands at ~77 % of a 44 000-token window on the third turn (the
+    // eager band, under the effective threshold), and the opening rows sit
+    // well outside the plan's protected tail (3 messages + 5 000 tokens).
+    //
+    // F1 raised this window from 41 000 (a declared fixture change): under
+    // the old CRITICAL-band-only gate the base arm never fired here, but F1
+    // gates it on the EFFECTIVE threshold at any band, and on the old window
+    // the threshold (32 808 = 41 000 - output reserve - headroom) sat BELOW
+    // the fixture's own context (measured: est 33 869) — the arm compacted at
+    // the fold turn's admission and the summarizer consumed the scripted
+    // compress call.
+    //
+    // The prose slice that moved the fold's writing rules into the nudge is
+    // the second declared fixture change: it removed 3 184 chars (~796 tokens)
+    // from the system prompt, so the anchored estimate at the crossing is
+    // 32 561, not 33 357 (both measured on the real binary). At 44 000 the
+    // eager floor (33 000) had moved ABOVE the new context and no nudge fired;
+    // 42 000 puts the floor at 31 500 and the threshold (window minus 8 192) at
+    // 33 808, i.e. 1 061 below and 1 247 above the context.
+    let window = 42_000;
     let summary_one = "## Summary\nThe opening: the user asked for the first two tasks and \
                        the assistant acknowledged both. Nothing else matters here.";
     let summary_two = "## Summary\nThe assistant's acknowledgement of the second task; the \
@@ -466,7 +488,11 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
 
     // One more task, so the rows after the block are outside the protected
     // tail again (3 messages + 5 000 tokens).
-    let updates = prompt(&mut client, &session_id, &blob("FOURTH TASK", "task-row-4", 8_000));
+    let updates = prompt(
+        &mut client,
+        &session_id,
+        &blob("FOURTH TASK", "task-row-4", 8_000),
+    );
     assert!(metas(&updates, "context_fold").is_empty(), "{updates:?}");
 
     // The second fold right after it: the credit was refreshed, not spent.

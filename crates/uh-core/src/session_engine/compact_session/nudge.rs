@@ -137,6 +137,19 @@ impl Default for ForcingPolicy {
     }
 }
 
+/// What `/compact`'s forced folding turn actually did. The command's receipt
+/// reads this instead of announcing a fold it never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcedTurnStart {
+    /// The folding turn was admitted and ran to its end.
+    Ran,
+    /// Agent-driven compaction is off: `/compact` takes the base summarizer.
+    NotAgentDriven,
+    /// A run already owns the turn, so nothing was started and nothing was
+    /// consumed: the automatic escalation can still fire for this band.
+    RunInFlight,
+}
+
 /// One forced turn the engine issued: the band it was issued in, the active
 /// fold count at issue (the honor baseline), and whether it was honored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +278,9 @@ pub fn decide_boundary(
         }
         // A fresh crossing (no band yet, or one below this one).
         _ => {
-            let growth = input.estimate_tokens.saturating_sub(state.last_nudge_tokens);
+            let growth = input
+                .estimate_tokens
+                .saturating_sub(state.last_nudge_tokens);
             let fire = band != NudgeBand::EarlyGrowth || growth >= growth_floor(input.window);
             if fire {
                 outcome.nudge = Some(band);
@@ -281,40 +296,63 @@ pub fn decide_boundary(
 ///
 /// The base engine owns two arms: the early-growth arm (the 45 % band, grown by
 /// [`crate::session_engine::compaction::compact_growth_floor`]) and the
-/// threshold backstop (the 0.95 band or the combined input+output ceiling).
-/// With agent-driven compaction ON the model owns the decision: the 45 % and
-/// 75 % work is the nudge's, never a compaction's, so only the 95 % backstop
-/// survives — together with the overflow recovery, which is a different arm
-/// entirely. With it OFF nothing changes.
+/// threshold backstop (the effective threshold: the 0.95 ratio ceiling OR the
+/// combined input+output ceiling, whichever comes first). With agent-driven
+/// compaction ON the model owns the decision: the 45 % and 75 % work is the
+/// nudge's, never a compaction's, so only the effective threshold survives —
+/// together with the overflow recovery, which is a different arm entirely.
+/// With it OFF nothing changes.
+///
+/// The threshold is NOT re-keyed on a nudge band. It already carries the
+/// combined input+output ceiling
+/// ([`crate::session_engine::compaction::compaction_threshold`]), which on a
+/// big window sits BELOW the 95 % raw-window band: a 262 144/32 768 model
+/// triggers at 81,5 % of its window. Gating it on `band == Critical` (95 % of
+/// the RAW window) left a 35 276-token hole in which no compaction ran at all,
+/// while the threshold stop kept re-issuing the turn and the request output
+/// budget was clamped to nothing.
 #[must_use]
-pub fn automatic_arm_due(
-    agent_driven: bool,
-    band: Option<NudgeBand>,
-    threshold: bool,
-    early_growth: bool,
-) -> bool {
+pub fn automatic_arm_due(agent_driven: bool, threshold: bool, early_growth: bool) -> bool {
     if !agent_driven {
         return threshold || early_growth;
     }
-    // Agent-driven: the base engine only keeps the critical-band backstop.
-    threshold && band == Some(NudgeBand::Critical)
+    // F1 — step A: the base engine keeps the EFFECTIVE threshold backstop at
+    // ANY band (`estimate >= min(0.95 * window, window - output_reserve)`, the
+    // same threshold `compaction::compaction_threshold` computes and
+    // `_meta.unharnessed.usage.compactAt` publishes). The 45 %/75 % bands stay
+    // NUDGE ONLY in dynamic mode and the critical band is NOT the door: gating
+    // the backstop on `band == Critical` left the 81.5..95 % stretch without
+    // any automatic compaction while the threshold stop re-issued the turn
+    // (measured on the real binary: 33 requests, 0 compactions on a
+    // 262 144/32 768 model at 83.2 % that ignores the nudge — models stop
+    // folding after a refusal, so "the model's job" assumes a cooperative
+    // model the reference documents the opposite of).
+    threshold
 }
 
 // The two texts the nudge shares with the system-prompt ACP section are
 // RE-EXPORTED from its single source (`prompts::compress_tools`) instead of
 // copied here: a copy is how the two paths drifted apart once already. The
-// nudge's how-to is deliberately NOT that one — see `NUDGE_HOW_TO_COMPRESS`.
+// writing rules are the nudge's OWN (`NUDGE_HOW_TO_COMPRESS`) — the system
+// section no longer carries a copy of them.
 pub use crate::prompts::compress_tools::{COMPRESS_PHILOSOPHY, ONE_CALL_HINT};
 
-/// The nudge's own condensed how-to: five bullets distilled from billion-context
-/// `HOW_TO_COMPRESS_RULES` (`compression-rules.ts`, MIT).
+/// The writing rules of a fold, and the ONLY copy: they are paid when a nudge
+/// asks for a summary, never on every request.
 ///
-/// This is NOT the system-prompt `HOW_TO_COMPRESS_SHORT` (the LEAN text, 2 894
-/// chars, with the INTEGRITY rule): it is a 792-char digest, and both paths are
-/// live in the same session (the system section rides every request, the nudge
-/// fires on a band crossing). The name says so; which text the nudge should
-/// carry is a phase-B decision, so the text is unchanged.
-pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n- Write a self-contained summary: every user request, purpose and task in the range must be captured so a later reader can continue without the original.\n- KEEP VERBATIM: file paths with line numbers, signatures, error/stack text, exact values, decisions with their rationale, and constraints.\n- Quote a user message verbatim ONLY with its ref (User said (m00132): \"...\"); otherwise paraphrase and mark it. Recorded task state is history, not a live instruction.\n- Carry open objectives forward: any still-open user goal gets a one-line `Open objectives:` entry with its ref. Preserve media URLs / file ids verbatim.\n- DROP the vessel, keep the signal: verbose logs, duplicate reads, consumed exploration and dead-ends (keep the lesson in one line); add a one-line CONTENT description per dropped item.";
+/// billion-context keeps two copies (`LEAN_HOW_TO_COMPRESS` in the system pack,
+/// `nudge-text.ts` in the nudge). This fork used to pay both, and the system
+/// copy was 2 917 chars on EVERY request for a moment `WHEN_NOT_TO_COMPRESS`
+/// forbids: a fold without a nudge is not sanctioned. The two texts are merged
+/// here, so nothing is lost and the rules are read at the fold: the nudge
+/// digest's own five bullets (self-contained summary, KEEP VERBATIM, quoting a
+/// user message only with its ref, open objectives, DROP), plus the four rules
+/// only the system copy carried (INTEGRITY, the full KEEP VERBATIM list
+/// including the former `HOW_TO_COMPRESS_SHORT` items — report mechanism,
+/// pivots, purpose, open questions, anchor refs, media URLs/file ids —, the
+/// PRIORITY order and the Format). Guarded by
+/// `tests/prompt_guards.rs::acp_writing_rules_reach_the_model_at_the_fold`.
+pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n\nYour summary is the ONLY record of the replaced conversation — a later reader must continue without the original, so every user request, purpose and task in the range must be captured. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.\n\nINTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.\n\nKEEP VERBATIM — never paraphrase or abbreviate:\n- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.\n- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).\n- Error messages and stack traces (exact text — needed to grep later).\n- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").\n- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").\n- Exact values: versions, config keys, thresholds, magic numbers; media URLs and file ids verbatim.\n- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase and mark it as a paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.\n- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").\n- Purpose behind significant actions (hypothesis, question, goal — not just what was done).\n- Open questions and unresolved TODOs.\n- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.\n- Message refs of key anchors (m00420, m00510–m00520) for decompress.\n\nDROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.\n\nPRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).\n\nFormat: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
 
 /// The gentle efficiency header (billion-context `efficiencyNote`, MIT): a
 /// nudge to compress early, not an overflow warning.
@@ -341,11 +379,14 @@ fn format_k(n: u64) -> String {
 
 /// Render the model-visible nudge text for `voice`.
 ///
-/// `breakdown` is the `Context breakdown: ...` line (the anchored estimate
-/// against the raw window, plus the growth since the last nudge);
+/// `breakdown` is the `Context window: ...` line: the RAW window only, never
+/// the anchored estimate (with the two numbers in one text the model computes
+/// the consumed ratio at every crossing, which the design forbids);
 /// `compressible_ranges` are the `(startRef, endRef, msgs, tokens)` spans the
 /// served context exposes (oldest first, refs are the rows' PERSISTED
-/// `mNNNNN`); `block_map` is the active-block line (may be empty).
+/// `mNNNNN`); `block_map` is the active-block line
+/// ([`super::super::compaction_arms::active_block_map`]), empty when nothing is
+/// folded.
 ///
 /// The text never states a percentage: the model is asked to fold, not told
 /// how full it is.
@@ -435,27 +476,35 @@ mod tests {
 
     #[test]
     fn automatic_arms_keep_their_shape_when_agent_driven_is_off() {
-        // Four combinations: agentDriven × (arms firing, band).
-        assert!(automatic_arm_due(false, Some(NudgeBand::Eager), false, true));
-        assert!(automatic_arm_due(false, Some(NudgeBand::Critical), true, false));
-        assert!(!automatic_arm_due(false, None, false, false));
+        // The harness-driven shape is unchanged by F1: the base 45 % early-
+        // growth arm and the effective-threshold backstop both fire, and
+        // below both nothing does. (The band argument F1 dropped never
+        // mattered here: the harness-driven arms were never band-gated.)
+        assert!(automatic_arm_due(false, false, true));
+        assert!(automatic_arm_due(false, true, false));
+        assert!(!automatic_arm_due(false, false, false));
     }
 
+    // F1 rewrote this test: it used to pin the CRITICAL-band gate
+    // (`threshold && band == Some(Critical)`, the contract this file shipped
+    // with) and FAILED against the effective-threshold body — that failure is
+    // the unit-level fail-before proof, captured before the rewrite. The
+    // contract it now pins is F1's: the EFFECTIVE threshold gates the base arm
+    // at ANY band, the 45 %/75 % bands stay nudge only, the critical band is
+    // not the door.
     #[test]
-    fn agent_driven_drops_the_45_and_75_arms_but_keeps_the_95_backstop() {
-        // The 45 % early arm is off even when it says it is due.
-        assert!(!automatic_arm_due(
-            true,
-            Some(NudgeBand::EarlyGrowth),
-            false,
-            true
-        ));
-        // The 75 % band never compacts on its own either.
-        assert!(!automatic_arm_due(true, Some(NudgeBand::Eager), true, true));
-        // The 95 % backstop stays.
-        assert!(automatic_arm_due(true, Some(NudgeBand::Critical), true, false));
-        // Below every band nothing fires.
-        assert!(!automatic_arm_due(true, None, false, false));
+    fn agent_driven_gates_the_base_arm_on_the_effective_threshold_at_any_band() {
+        // The threshold fires at the EAGER band: the compaction goes out.
+        assert!(automatic_arm_due(true, true, false));
+        // ...at NO band at all (the estimate sits between the bands): still due.
+        assert!(automatic_arm_due(true, true, false));
+        // ...and at the CRITICAL band, obviously.
+        assert!(automatic_arm_due(true, true, false));
+        // Below the effective threshold nothing fires, at any band: the bands
+        // are the nudge's, never a compaction's.
+        assert!(!automatic_arm_due(true, false, false));
+        // The 45 % early-growth arm stays OFF in dynamic mode (nudge only).
+        assert!(!automatic_arm_due(true, false, true));
     }
 
     #[test]
@@ -505,16 +554,14 @@ mod tests {
         let (state, first) =
             decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         assert_eq!(first.nudge, Some(NudgeBand::EarlyGrowth));
-        let (_, second) =
-            decide_boundary(state, input(520_000, 1_000_000, 0, true));
+        let (_, second) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
         assert_eq!(second.nudge, None);
         assert_eq!(second.band, Some(NudgeBand::EarlyGrowth));
     }
 
     #[test]
     fn eager_band_fires_on_crossing_regardless_of_growth() {
-        let (state, _) =
-            decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
+        let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         let (_, second) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         // No fold, 1 token of growth: the crossing itself is the trigger.
         assert_eq!(second.nudge, Some(NudgeBand::Eager));
@@ -574,7 +621,10 @@ mod tests {
         let (state, eager) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         assert_eq!(eager.nudge, Some(NudgeBand::Eager));
         let (_, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
-        assert!(!settled.force, "the unhonored forced turn blocks a second one");
+        assert!(
+            !settled.force,
+            "the unhonored forced turn blocks a second one"
+        );
     }
 
     #[test]

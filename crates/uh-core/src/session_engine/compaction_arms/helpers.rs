@@ -18,6 +18,10 @@ use serde::Deserialize;
 pub(super) struct NudgeView {
     pub estimate_tokens: u64,
     pub ranges: Vec<(String, String, usize, u64)>,
+    /// The active-block line the nudge carries (`Active blocks (n): b1=…`), so
+    /// the model can name a block the closer forbids it to guess. Empty when
+    /// no block is active.
+    pub block_map: String,
     pub folds: usize,
     /// The branch's last `context_compaction_request` row: the anchored
     /// estimate when it was admitted, and whether a fold line landed after it.
@@ -30,10 +34,13 @@ pub(super) struct NudgeView {
 /// The addressable rows of a served context with their persisted refs, the
 /// anchored estimate over them, and the compressible head (everything outside
 /// the recent-keep tail) as one oldest-first span.
-pub(super) fn nudge_view(
-    context: &crate::session::SessionContext,
-    keep_recent: u64,
-) -> NudgeView {
+pub(super) fn nudge_view(context: &crate::session::SessionContext, keep_recent: u64) -> NudgeView {
+    // TWO accumulators, because the nudge needs two different sets: the
+    // estimate covers EVERY served line (a `<context-fold>` line and a
+    // compaction summary are served context too, they just carry no ref), while
+    // the ranges may only ever name an addressable row. Sharing one accumulator
+    // dropped the summaries' weight from the estimate, so the band under-read
+    // the context it was measuring.
     let mut messages: Vec<SessionAgentMessage> = Vec::new();
     let mut refs: Vec<(String, u64)> = Vec::new();
     for row in &context.rows {
@@ -43,11 +50,11 @@ pub(super) fn nudge_view(
         if !super::super::messages::is_context_message(message) {
             continue;
         }
-        let Some(reference) = row.reference.clone() else {
-            continue;
-        };
-        refs.push((reference, compaction::estimate_tokens(message)));
+        let tokens = compaction::estimate_tokens(message);
         messages.push(message.clone());
+        if let Some(reference) = row.reference.clone() {
+            refs.push((reference, tokens));
+        }
     }
     let estimate_tokens = compaction::estimate_context_tokens(&messages).tokens;
     // The journal seed: the served order carries the forced request row and
@@ -97,6 +104,7 @@ pub(super) fn nudge_view(
     NudgeView {
         estimate_tokens,
         ranges,
+        block_map: active_block_map(context),
         folds: active_fold_count(context),
         journaled_forced,
     }
@@ -113,6 +121,52 @@ pub(super) fn active_fold_count(context: &crate::session::SessionContext) -> usi
     ids.sort_unstable();
     ids.dedup();
     ids.len()
+}
+
+/// The nudge's active-block line: `Active blocks (2): b1=m00012–m00019 ·
+/// b2=m00030`, one entry per block whose coverage still hides rows on this
+/// branch, block ids in id order and each entry naming the FIRST and LAST ref
+/// that block still masks.
+///
+/// The nudge's own closer ("Only use IDs from visible messages above") is
+/// unanswerable without this line: the block ids it asks the model to use are
+/// not visible messages at all, they are folded ranges. Empty when nothing is
+/// folded (an `Active blocks (0)` line would be noise on every nudge of a
+/// session that never folded).
+pub(super) fn active_block_map(context: &crate::session::SessionContext) -> String {
+    active_block_map_from(&context.folded)
+}
+
+/// [`active_block_map`] over the raw folded rows (the context only forwards
+/// them): the block id, its first ref and its last ref, in id order.
+pub(super) fn active_block_map_from(folded: &[crate::session::FoldedRow]) -> String {
+    let mut blocks: std::collections::BTreeMap<&str, (Option<&str>, Option<&str>)> =
+        std::collections::BTreeMap::new();
+    for row in folded {
+        let entry = blocks.entry(row.block_id.as_str()).or_default();
+        let Some(reference) = row.reference.as_deref() else {
+            continue;
+        };
+        if entry.0.is_none() {
+            entry.0 = Some(reference);
+        }
+        entry.1 = Some(reference);
+    }
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let entries = blocks
+        .iter()
+        .map(|(block_id, (first, last))| match (first, last) {
+            (Some(first), Some(last)) if first != last => {
+                format!("{block_id}={first}\u{2013}{last}")
+            }
+            (Some(reference), _) => format!("{block_id}={reference}"),
+            _ => (*block_id).to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
+    format!("Active blocks ({}): {entries}", blocks.len())
 }
 
 /// The compaction boundary timestamp one loop message carries, read as a

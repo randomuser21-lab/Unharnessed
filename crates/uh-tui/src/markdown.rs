@@ -498,7 +498,12 @@ pub(crate) fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Rc
     render_kept(text, width, base, Some(pages))
 }
 
-fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Rc<Vec<Line>> {
+fn render_kept(
+    text: &str,
+    width: usize,
+    base: Ink,
+    mut pages: Option<&mut Pages>,
+) -> Rc<Vec<Line>> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
     let key = Key {
         finger: finger(text),
@@ -845,9 +850,9 @@ fn whole(read: &Read<'_>, at: usize) -> bool {
             // A block or a list that goes on after the place: the rows it has
             // laid out are rows of it still, and its state holds what follows.
             Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote(_) | Tag::CodeBlock(_))
-            | Event::End(TagEnd::List(_) | TagEnd::Item | TagEnd::BlockQuote(_) | TagEnd::CodeBlock) => {
-                true
-            }
+            | Event::End(
+                TagEnd::List(_) | TagEnd::Item | TagEnd::BlockQuote(_) | TagEnd::CodeBlock,
+            ) => true,
             Event::Text(_) => fence,
             _ => false,
         }
@@ -1158,7 +1163,9 @@ impl Page {
         let whole = std::mem::replace(&mut fence.text, rest);
         for line in whole.split_inclusive('\n') {
             let body = line.strip_suffix('\n').unwrap_or(line);
-            let at = fence.src.saturating_add(u32::try_from(fence.off).unwrap_or(u32::MAX));
+            let at = fence
+                .src
+                .saturating_add(u32::try_from(fence.off).unwrap_or(u32::MAX));
             fence.off += line.len();
             if let Some((was, prev)) = fence.prev.replace((at, body.to_string())) {
                 code_rows(fence, &mut self.out, was, &prev);
@@ -1429,7 +1436,10 @@ mod tests {
                 true,
             ),
             (
-                format!("```\n{}\\n", "plain words that wrap around the page\n".repeat(8)),
+                format!(
+                    "```\n{}\\n",
+                    "plain words that wrap around the page\n".repeat(8)
+                ),
                 true,
             ),
             ("- a list item with several words in it\n".repeat(10), true),

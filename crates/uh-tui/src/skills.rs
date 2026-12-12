@@ -237,9 +237,16 @@ mod tests {
         }))
         .expect("a list of skills");
 
-        let names: Vec<&str> = read.skills.iter().map(|skill| skill.name.as_str()).collect();
+        let names: Vec<&str> = read
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
         assert_eq!(names, ["tidy", "old"], "a skill with no file is no row");
-        assert_eq!((read.skills[1].enabled, read.skills[1].active), (false, true));
+        assert_eq!(
+            (read.skills[1].enabled, read.skills[1].active),
+            (false, true)
+        );
         assert_eq!(read.skills[0].source, "user");
         assert_eq!(read.folders, ["~/.agents/skills"]);
         assert!(read.restart);
@@ -265,7 +272,10 @@ mod tests {
     fn an_answer_that_is_not_a_list_is_no_answer() {
         let mut skills = Skills::default();
         assert!(skills.sent(1, LIST, &json!({})));
-        assert_eq!(skills.answered(2, &answered_as(2, &json!({ "skills": [] }))), None);
+        assert_eq!(
+            skills.answered(2, &answered_as(2, &json!({ "skills": [] }))),
+            None
+        );
         assert_eq!(
             skills.answered(1, &answered_as(1, &json!({ "skills": "none" }))),
             Some(false)
@@ -286,7 +296,11 @@ mod tests {
         assert!(skills.view.as_ref().unwrap().skills[0].enabled);
 
         // The agent refuses: nothing changed, and it said why.
-        assert!(skills.sent(2, SET, &json!({ "path": "/skills/tidy/SKILL.md", "enabled": false })));
+        assert!(skills.sent(
+            2,
+            SET,
+            &json!({ "path": "/skills/tidy/SKILL.md", "enabled": false })
+        ));
         let refused = json!({ "jsonrpc": "2.0", "id": 2, "error": {
             "code": -32602,
             "message": "invalid params",
@@ -300,18 +314,31 @@ mod tests {
                 .map(String::as_str),
             Some("another entry of the skills setting turns it off")
         );
-        assert!(skills.view.as_ref().unwrap().skills[0].enabled, "no local flip");
+        assert!(
+            skills.view.as_ref().unwrap().skills[0].enabled,
+            "no local flip"
+        );
 
         // Taken: the answer is the new truth — off, and still active.
-        assert!(skills.sent(3, SET, &json!({ "path": "/skills/tidy/SKILL.md", "enabled": false })));
-        let took = answered_as(3, &json!({
-            "skills": [skill("tidy", false, true)],
-            "restart": true,
-        }));
+        assert!(skills.sent(
+            3,
+            SET,
+            &json!({ "path": "/skills/tidy/SKILL.md", "enabled": false })
+        ));
+        let took = answered_as(
+            3,
+            &json!({
+                "skills": [skill("tidy", false, true)],
+                "restart": true,
+            }),
+        );
         assert_eq!(skills.wrote(3, &took), Some(false));
         assert!(!skills.refused.contains_key("/skills/tidy/SKILL.md"));
         let view = skills.view.as_ref().unwrap();
-        assert_eq!((view.skills[0].enabled, view.skills[0].active), (false, true));
+        assert_eq!(
+            (view.skills[0].enabled, view.skills[0].active),
+            (false, true)
+        );
         assert!(view.restart);
         // A read's answer is not a toggle's.
         assert!(skills.sent(4, LIST, &json!({})));

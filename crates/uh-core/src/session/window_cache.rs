@@ -84,10 +84,6 @@ pub(super) struct Snapshot {
     /// serving a snapshot built before this field existed.
     #[serde(default)]
     pub todo: Option<crate::todos::TodoState>,
-    /// The latest `thread_ledger_state` row on the older path (hydrated like
-    /// `todo`, so a compacted session resumes with its decisions intact).
-    #[serde(default)]
-    pub ledger: Option<crate::ledger::LedgerState>,
     pub non_bootstrap: bool,
 }
 fn cache_path(path: &Path) -> PathBuf {

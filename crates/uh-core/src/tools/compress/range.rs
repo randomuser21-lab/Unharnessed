@@ -216,9 +216,9 @@ impl Note {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::Reversed { given, normalized } => format!(
-                "note: refs were given reversed ({given}), normalized to {normalized}"
-            ),
+            Self::Reversed { given, normalized } => {
+                format!("note: refs were given reversed ({given}), normalized to {normalized}")
+            }
             Self::OverlapsEarlier { range, earlier } => format!(
                 "Skipped range ({range}) — it overlaps an earlier range in the batch ({earlier}); \
                  the earlier range takes precedence. Keep ranges disjoint."
@@ -417,9 +417,11 @@ pub enum PlanError {
         /// The floor that failed.
         min: u32,
     },
-    /// The summary is not smaller than what it replaces.
+    /// The summary is not smaller than what it replaces. The text carries NO
+    /// prefix: `exec::Receipt::refused` wraps every refusal in
+    /// `[Compression refused: …]`, so repeating it here doubled it.
     #[error(
-        "Compression refused: no net shrink — the summary ({summary} tokens) is not smaller than \
+        "no net shrink — the summary ({summary} tokens) is not smaller than \
          the range it replaces ({covered} tokens). Nothing was folded. Supply a much shorter \
          summary, target a larger span, or continue your task without compressing"
     )]
@@ -602,10 +604,7 @@ fn resolve_ref(branch: &Branch, item: &str, wanted: MsgRef) -> Result<usize, Pla
 
 /// `m00012–m00019` for the receipt and the notes.
 fn range_label(branch: &Branch, start: usize, end: usize) -> String {
-    format!(
-        "{}–{}",
-        branch.entries[start].id, branch.entries[end].id
-    )
+    format!("{}–{}", branch.entries[start].id, branch.entries[end].id)
 }
 
 // ---------------------------------------------------------------------
@@ -660,10 +659,7 @@ fn parse_item(raw: &str) -> Result<ParsedRange, PlanError> {
     let (start, rest) = read_ref(item).map_err(syntax)?;
     let rest = rest.trim_start();
     if rest.is_empty() {
-        return Ok(ParsedRange {
-            start,
-            end: start,
-        });
+        return Ok(ParsedRange { start, end: start });
     }
     let after = strip_separator(rest).ok_or_else(|| {
         syntax(Syntax::Separator {
@@ -943,10 +939,13 @@ mod tests {
             let request = format!("m00012{separator}m00019");
             let parsed = parse_request(&request).expect("accepted");
             assert_eq!(parsed.len(), 1, "separator {separator:?}");
-            assert_eq!(parsed[0], ParsedRange {
-                start: MsgRef(12),
-                end: MsgRef(19),
-            });
+            assert_eq!(
+                parsed[0],
+                ParsedRange {
+                    start: MsgRef(12),
+                    end: MsgRef(19),
+                }
+            );
         }
         let parsed = parse_request("m00012 to m00019").expect("to is a word");
         assert_eq!(parsed[0].start, MsgRef(12));
@@ -958,14 +957,20 @@ mod tests {
     fn f11_spaces_are_ignored() {
         let parsed = parse_request("  m00012  –  m00019 ,  m00024  ").expect("accepted");
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], ParsedRange {
-            start: MsgRef(12),
-            end: MsgRef(19),
-        });
-        assert_eq!(parsed[1], ParsedRange {
-            start: MsgRef(24),
-            end: MsgRef(24),
-        });
+        assert_eq!(
+            parsed[0],
+            ParsedRange {
+                start: MsgRef(12),
+                end: MsgRef(19),
+            }
+        );
+        assert_eq!(
+            parsed[1],
+            ParsedRange {
+                start: MsgRef(24),
+                end: MsgRef(24),
+            }
+        );
     }
 
     // 12: a topic after the refs is stray text, not part of the range.
@@ -987,10 +992,13 @@ mod tests {
     #[test]
     fn f13_single_ref_range() {
         let parsed = parse_request("m00024").expect("accepted");
-        assert_eq!(parsed, vec![ParsedRange {
-            start: MsgRef(24),
-            end: MsgRef(24),
-        }]);
+        assert_eq!(
+            parsed,
+            vec![ParsedRange {
+                start: MsgRef(24),
+                end: MsgRef(24),
+            }]
+        );
     }
 
     // 14: an overlapping range is skipped with a note; the earlier one wins
@@ -1002,10 +1010,11 @@ mod tests {
         assert_eq!(plan.covered_ids.first().map(String::as_str), Some("m00012"));
         assert_eq!(plan.covered_ids.last().map(String::as_str), Some("m00020"));
         assert_eq!(plan.ranges.len(), 1);
-        assert!(plan.notes.iter().any(|note| *note == Note::OverlapsEarlier {
-            range: "m00015–m00030".to_string(),
-            earlier: "m00012–m00020".to_string(),
-        }));
+        assert!(plan.notes.iter().any(|note| *note
+            == Note::OverlapsEarlier {
+                range: "m00015–m00030".to_string(),
+                earlier: "m00012–m00020".to_string(),
+            }));
     }
 
     // 15: a reversed range is swapped and noted, never refused (list 2, #2).
@@ -1126,7 +1135,10 @@ mod tests {
     #[test]
     fn f20_summary_gates_judge_the_batch_total() {
         let branch = branch(40, 200, &[]);
-        assert_eq!(plan(&branch, "m00012–m00019", 0), Err(PlanError::SummaryEmpty));
+        assert_eq!(
+            plan(&branch, "m00012–m00019", 0),
+            Err(PlanError::SummaryEmpty)
+        );
         assert_eq!(
             plan(&branch, "m00012–m00019", 5),
             Err(PlanError::SummaryTooShort {
@@ -1144,9 +1156,8 @@ mod tests {
         );
         // A trivial range beside a large one does not kill the batch: the
         // floor sees the total summary, not one range's share.
-        let plan = fold(
-            plan(&branch, "m00012–m00019, m00024", MIN_SUMMARY_TOKENS).expect("planned"),
-        );
+        let plan =
+            fold(plan(&branch, "m00012–m00019, m00024", MIN_SUMMARY_TOKENS).expect("planned"));
         assert_eq!(plan.ranges.len(), 2);
         assert_eq!(plan.summary_tokens, MIN_SUMMARY_TOKENS);
     }
@@ -1189,9 +1200,8 @@ mod tests {
     #[test]
     fn f23_holes_are_free() {
         let branch = branch(40, 200, &[]);
-        let plan = fold(
-            plan(&branch, "m00012–m00014, m00020–m00022, m00030", 100).expect("planned"),
-        );
+        let plan =
+            fold(plan(&branch, "m00012–m00014, m00020–m00022, m00030", 100).expect("planned"));
         assert_eq!(
             plan.covered_ids,
             vec!["m00012", "m00013", "m00014", "m00020", "m00021", "m00022", "m00030"]

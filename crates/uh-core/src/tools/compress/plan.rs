@@ -100,9 +100,25 @@
 
 use std::collections::{HashMap, HashSet};
 
+use uh_types::ai::{AssistantContentBlock, UserContentBlock};
+use uh_types::session::AgentMessage;
+
 use super::range::{
     Decision, Note, Plan, MAX_SUMMARY_TOKENS, MIN_COVERAGE_TOKENS, MIN_SUMMARY_TOKENS,
 };
+
+/// The receipt prefixes that mark an exchange as having applied NOTHING: the
+/// next call reads them and stops protecting that exchange (objective rule 7,
+/// reference #4289/#4527). A success keeps the exchange protected.
+///
+/// They live next to [`OwnedEntry::from_message`], the one place that reads
+/// them back, so a new refusal prefix cannot be added without the fold rules
+/// seeing it.
+pub const FAILED_PREFIXES: [&str; 3] = [
+    "[Compression FAILED",
+    "[Compression refused",
+    "[Compression no-op",
+];
 
 /// How many of the NEWEST `compress`/`decompress` exchanges keep the metadata
 /// exemption; older ones become foldable (refinement E, reference #4348).
@@ -182,6 +198,319 @@ impl ServedEntry<'_> {
     fn is_acp_call(&self) -> bool {
         self.role == Role::ToolCall && self.tool_name.is_some_and(is_acp_tool)
     }
+}
+
+/// One addressable row of a served branch, OWNED: the shape both the planner
+/// and the readout tools (`acp_status`) need, so the extraction below has one
+/// home instead of one copy per caller.
+///
+/// `id` is the persisted `mNNNNN` ref, `entry_id` the journal id a block's
+/// coverage names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedEntry {
+    /// The persisted ref, `mNNNNN`.
+    pub id: String,
+    /// The session entry id the row carries.
+    pub entry_id: String,
+    /// The row's size, in tokens (chars/4).
+    pub tokens: u32,
+    /// Which half of a tool exchange this is, or a plain message.
+    pub role: Role,
+    /// The exchange id shared by the call and its result.
+    pub tool_call_id: Option<String>,
+    /// The tool name, when the row carries one.
+    pub tool_name: Option<String>,
+    /// The result half of an ACP exchange that applied NOTHING.
+    pub tool_failed: bool,
+    /// Media the row carries, if any.
+    pub media: Option<Media>,
+    /// The active block whose coverage already contains this row, if any.
+    pub covered_by: Option<String>,
+}
+
+impl OwnedEntry {
+    /// Extract one addressable row from the message it serves.
+    ///
+    /// Every field is decided on CONTENT (the tool name, the receipt prefix,
+    /// the media blocks) or on the caller's own walk (`tokens`, `covered_by`),
+    /// never on a position: the fold must not depend on where a row sits.
+    #[must_use]
+    pub fn from_message(
+        id: &str,
+        entry_id: &str,
+        tokens: u32,
+        message: &AgentMessage,
+        covered_by: Option<&str>,
+    ) -> Self {
+        let (role, tool_call_id, tool_name) = exchange_of(message);
+        Self {
+            id: id.to_string(),
+            entry_id: entry_id.to_string(),
+            tokens,
+            role,
+            tool_call_id: tool_call_id.map(str::to_string),
+            tool_name: tool_name.map(str::to_string),
+            tool_failed: acp_exchange_failed(message),
+            media: media_of(message),
+            covered_by: covered_by.map(str::to_string),
+        }
+    }
+
+    /// The borrowed view the planner reads.
+    #[must_use]
+    pub fn view(&self) -> ServedEntry<'_> {
+        ServedEntry {
+            id: &self.id,
+            tokens: self.tokens,
+            role: self.role,
+            tool_call_id: self.tool_call_id.as_deref(),
+            tool_name: self.tool_name.as_deref(),
+            tool_failed: self.tool_failed,
+            media: self.media.clone(),
+            covered_by: self.covered_by.as_deref(),
+        }
+    }
+}
+
+/// One maximal run of a served branch that `compress` can actually fold: the
+/// refs of its first and last row, its row count and its summed tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldableRun {
+    /// The run's first row, `mNNNNN`.
+    pub start_ref: String,
+    /// The run's last row, `mNNNNN`.
+    pub end_ref: String,
+    /// How many rows the run holds.
+    pub msgs: usize,
+    /// Their summed token estimate.
+    pub tokens: u64,
+}
+
+/// The foldable runs of a served branch: THE protection contract, applied
+/// once.
+///
+/// `acp_status` (and the nudge that reads it) used to build its own
+/// "foldable" spans from a keep-recent token budget alone, so it recommended
+/// ranges the planner then refused (`FullyProtected`, `TooSmall`, a straddled
+/// block). This function applies exactly what [`plan`] applies, in the same
+/// order: the recent tail ([`RECENT_MESSAGES`] rows and [`RECENT_TOKENS`]
+/// tokens), the [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live ACP exchanges,
+/// rows an active block already masks, media with no re-access handle, and —
+/// because a range that splits a tool pair is refused — a run is trimmed at
+/// any edge whose exchange mate it cannot contain. A run under
+/// [`MIN_COVERAGE_TOKENS`] is dropped: `compress` would refuse it.
+///
+/// The result names persisted refs in branch order and is a pure function of
+/// the branch, so two callers never disagree.
+#[must_use]
+pub fn foldable_runs(branch: &[OwnedEntry]) -> Vec<FoldableRun> {
+    let views: Vec<ServedEntry<'_>> = branch.iter().map(OwnedEntry::view).collect();
+    foldable_runs_of(&views)
+}
+
+/// [`foldable_runs`] over borrowed views (the planner's own shape).
+#[must_use]
+fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
+    let tail = protected_tail(branch);
+    let exchanges = protected_exchanges(branch);
+    let mut runs: Vec<FoldableRun> = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    for at in 0..branch.len() {
+        let entry = &branch[at];
+        let foldable = entry.covered_by.is_none()
+            && !tail.contains(&at)
+            && !exchanges.contains(&at)
+            && !matches!(entry.media, Some(Media::Unrecoverable));
+        if foldable {
+            run = Some(match run {
+                Some((start, _)) => (start, at),
+                None => (at, at),
+            });
+            continue;
+        }
+        if let Some((start, end)) = run.take() {
+            push_run(branch, start, end, &mut runs);
+        }
+    }
+    if let Some((start, end)) = run {
+        push_run(branch, start, end, &mut runs);
+    }
+    runs
+}
+
+/// Trim one candidate run at any edge whose tool-pair mate it cannot hold,
+/// then keep it when it still pays for a summary.
+fn push_run(branch: &[ServedEntry<'_>], start: usize, end: usize, runs: &mut Vec<FoldableRun>) {
+    let mates = mates_by_exchange(branch);
+    let (mut start, mut end) = (start, end);
+    loop {
+        if start > end {
+            return;
+        }
+        if mates
+            .get(branch[start].tool_call_id.unwrap_or_default())
+            .is_some_and(|positions| positions.iter().any(|at| *at < start || *at > end))
+        {
+            start += 1;
+            continue;
+        }
+        if mates
+            .get(branch[end].tool_call_id.unwrap_or_default())
+            .is_some_and(|positions| positions.iter().any(|at| *at < start || *at > end))
+        {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    let tokens: u64 = branch[start..=end]
+        .iter()
+        .map(|entry| u64::from(entry.tokens))
+        .sum();
+    if tokens < u64::from(MIN_COVERAGE_TOKENS) {
+        return;
+    }
+    runs.push(FoldableRun {
+        start_ref: branch[start].id.to_string(),
+        end_ref: branch[end].id.to_string(),
+        msgs: end - start + 1,
+        tokens,
+    });
+}
+
+/// Every row index grouped by the exchange id it belongs to.
+fn mates_by_exchange<'a>(branch: &'a [ServedEntry<'_>]) -> HashMap<&'a str, Vec<usize>> {
+    let mut mates: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, entry) in branch.iter().enumerate() {
+        if let Some(id) = entry.tool_call_id {
+            mates.entry(id).or_default().push(at);
+        }
+    }
+    mates
+}
+
+/// The role of a row in a tool exchange, plus the exchange id and tool name.
+fn exchange_of(message: &AgentMessage) -> (Role, Option<&str>, Option<&str>) {
+    match message {
+        AgentMessage::Assistant(assistant) => {
+            // The call half carries the exchange id: a range naming an
+            // assistant turn that called a tool must be widened to the result.
+            if let Some(call) = assistant.content.iter().find_map(|block| match block {
+                AssistantContentBlock::ToolCall(call) => Some(call),
+                _ => None,
+            }) {
+                return (
+                    Role::ToolCall,
+                    Some(call.id.as_str()),
+                    Some(call.name.as_str()),
+                );
+            }
+            (Role::Assistant, None, None)
+        }
+        AgentMessage::ToolResult(result) => (
+            Role::ToolResult,
+            Some(result.tool_call_id.as_str()),
+            (!result.tool_name.is_empty()).then_some(result.tool_name.as_str()),
+        ),
+        // Bash, custom and compaction rows render as user turns at the LLM
+        // boundary, so a fold treats them as user content.
+        _ => (Role::User, None, None),
+    }
+}
+
+/// Whether this is the result half of a `compress`/`decompress` exchange that
+/// applied NOTHING. Read from the receipt's own prefix (content only, never
+/// position): a failed exchange is not metadata and stays foldable.
+fn acp_exchange_failed(message: &AgentMessage) -> bool {
+    let AgentMessage::ToolResult(result) = message else {
+        return false;
+    };
+    if !ACP_TOOLS
+        .iter()
+        .any(|tool| tool.eq_ignore_ascii_case(&result.tool_name))
+    {
+        return false;
+    }
+    let text = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            UserContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim_start();
+    FAILED_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+/// Media carried by a row, decided on CONTENT only (refinement G): a re-access
+/// handle makes it foldable, bytes still on disk make it plain text, and
+/// anything else must stay visible.
+fn media_of(message: &AgentMessage) -> Option<Media> {
+    let blocks: &[UserContentBlock] = match message {
+        AgentMessage::User(user) => match &user.content {
+            uh_types::ai::UserContent::Blocks(blocks) => blocks,
+            uh_types::ai::UserContent::Text(_) => return None,
+        },
+        AgentMessage::Custom(custom) => match &custom.content {
+            uh_types::ai::UserContent::Blocks(blocks) => blocks,
+            uh_types::ai::UserContent::Text(_) => return None,
+        },
+        AgentMessage::ToolResult(result) => &result.content,
+        _ => return None,
+    };
+    let mut handles: Vec<String> = Vec::new();
+    let mut archived = false;
+    let mut unrecoverable = false;
+    for block in blocks {
+        let UserContentBlock::Image(image) = block else {
+            continue;
+        };
+        if let Some(handle) = image_handle(&image.rest) {
+            handles.push(handle);
+        } else if image_path(&image.rest).is_some_and(|path| std::path::Path::new(&path).exists()) {
+            // The bytes are still on disk: folding loses nothing, and the row
+            // folds like text.
+            archived = true;
+        } else {
+            unrecoverable = true;
+        }
+    }
+    if unrecoverable {
+        return Some(Media::Unrecoverable);
+    }
+    if !handles.is_empty() {
+        return Some(Media::Handle(handles.join(", ")));
+    }
+    archived.then_some(Media::Archived)
+}
+
+/// The re-access handle an image block carries, if any (a remote URL, a Files
+/// API id, a Google file uri).
+fn image_handle(rest: &uh_types::JsonMap) -> Option<String> {
+    ["url", "fileId", "file_id", "fileUri", "file_uri"]
+        .iter()
+        .find_map(|key| {
+            rest.get(*key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// A local path an image block names, if it names one.
+fn image_path(rest: &uh_types::JsonMap) -> Option<String> {
+    ["path", "filePath", "file_path"].iter().find_map(|key| {
+        rest.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// Case-insensitive ACP tool name match (hosts disagree on casing).
@@ -313,9 +642,9 @@ impl Adjustment {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
-            Self::Reversed { given, normalized } => format!(
-                "note: refs were given reversed ({given}), normalized to {normalized}"
-            ),
+            Self::Reversed { given, normalized } => {
+                format!("note: refs were given reversed ({given}), normalized to {normalized}")
+            }
             Self::Widened {
                 range,
                 widened,
@@ -474,9 +803,10 @@ pub enum Refusal {
         /// The floor that failed.
         min: u32,
     },
-    /// The summary is not smaller than what is left to replace.
+    /// The summary is not smaller than what is left to replace. No prefix
+    /// here either: the receipt wrapper already says `[Compression refused`.
     #[error(
-        "Compression refused: no net shrink — the summary ({summary} tokens) is not smaller than \
+        "no net shrink — the summary ({summary} tokens) is not smaller than \
          the range it replaces ({covered} tokens). Nothing was folded. Supply a much shorter \
          summary or target a larger span"
     )]
@@ -487,8 +817,10 @@ pub enum Refusal {
         summary: u32,
     },
     /// The caller's plan does not match the branch it says it resolved.
-    #[error("the compress plan does not match the served branch: {detail} — refusing to fold a \
-             coverage this planner cannot place")]
+    #[error(
+        "the compress plan does not match the served branch: {detail} — refusing to fold a \
+             coverage this planner cannot place"
+    )]
     Inconsistent {
         /// What does not line up.
         detail: String,
@@ -625,10 +957,7 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         }
 
         if widened.start != start || widened.end != end {
-            let widened_label = span(
-                branch[widened.start].id,
-                branch[widened.end].id,
-            );
+            let widened_label = span(branch[widened.start].id, branch[widened.end].id);
             adjustments.push(Adjustment::Widened {
                 range: requested.clone(),
                 widened: widened_label,
@@ -688,9 +1017,8 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
     }
 
     let mut seen_handles: HashSet<(String, String)> = HashSet::new();
-    media_handles.retain(|handle| {
-        seen_handles.insert((handle.reference.clone(), handle.handle.clone()))
-    });
+    media_handles
+        .retain(|handle| seen_handles.insert((handle.reference.clone(), handle.handle.clone())));
     Ok(Outcome::Fold(FoldPlan {
         coverage,
         covered_ids,
@@ -743,16 +1071,19 @@ fn index_branch<'a>(branch: &[ServedEntry<'a>]) -> Result<HashMap<&'a str, usize
 fn check_plan_fits(plan: &Plan, index: &HashMap<&str, usize>) -> Result<(), Refusal> {
     let mut last = 0usize;
     for range in &plan.ranges {
-        let start = index.get(range.start_ref.as_str()).copied().ok_or_else(|| {
-            Refusal::Inconsistent {
+        let start = index
+            .get(range.start_ref.as_str())
+            .copied()
+            .ok_or_else(|| Refusal::Inconsistent {
                 detail: format!("range start {} is not on the branch", range.start_ref),
-            }
-        })?;
-        let end = index.get(range.end_ref.as_str()).copied().ok_or_else(|| {
-            Refusal::Inconsistent {
-                detail: format!("range end {} is not on the branch", range.end_ref),
-            }
-        })?;
+            })?;
+        let end =
+            index
+                .get(range.end_ref.as_str())
+                .copied()
+                .ok_or_else(|| Refusal::Inconsistent {
+                    detail: format!("range end {} is not on the branch", range.end_ref),
+                })?;
         if start > end {
             return Err(Refusal::Inconsistent {
                 detail: format!("range {} descends", span(&range.start_ref, &range.end_ref)),
@@ -760,17 +1091,21 @@ fn check_plan_fits(plan: &Plan, index: &HashMap<&str, usize>) -> Result<(), Refu
         }
         if start < last {
             return Err(Refusal::Inconsistent {
-                detail: format!("range {} is out of branch order", span(&range.start_ref, &range.end_ref)),
+                detail: format!(
+                    "range {} is out of branch order",
+                    span(&range.start_ref, &range.end_ref)
+                ),
             });
         }
         last = start;
         let mut previous: Option<usize> = None;
         for id in &range.ids {
-            let at = index.get(id.as_str()).copied().ok_or_else(|| {
-                Refusal::Inconsistent {
+            let at = index
+                .get(id.as_str())
+                .copied()
+                .ok_or_else(|| Refusal::Inconsistent {
                     detail: format!("covered id {id} is not on the branch"),
-                }
-            })?;
+                })?;
             if at < start || at > end {
                 return Err(Refusal::Inconsistent {
                     detail: format!("covered id {id} sits outside its range"),
@@ -1036,7 +1371,6 @@ fn quoted(items: &[String]) -> String {
         .join(", ")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1113,8 +1447,12 @@ mod tests {
     /// tail does.
     fn aged_compresses() -> Vec<Spec> {
         let mut specs = plain(60, 300);
-        for (call_at, name) in [(2, "compress"), (10, "compress"), (12, "compress"), (14, "compress")]
-        {
+        for (call_at, name) in [
+            (2, "compress"),
+            (10, "compress"),
+            (12, "compress"),
+            (14, "compress"),
+        ] {
             let id = format!("c{call_at}");
             specs[call_at] = Spec::new(specs[call_at].id.clone(), 300).call(&id, name);
         }
@@ -1343,10 +1681,12 @@ mod tests {
         }
         let plan = fold(&specs, "m00029–m00040", 20);
         assert_eq!(
-            plan.adjustments.iter().find_map(|adjustment| match adjustment {
-                Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
-                _ => None,
-            }),
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
             Some(vec![
                 "m00038".to_string(),
                 "m00039".to_string(),
@@ -1362,10 +1702,12 @@ mod tests {
         let specs = plain(40, 1_000);
         let plan = fold(&specs, "m00015–m00040", 20);
         assert_eq!(
-            plan.adjustments.iter().find_map(|adjustment| match adjustment {
-                Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
-                _ => None,
-            }),
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedRecent { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
             Some(vec![
                 "m00036".to_string(),
                 "m00037".to_string(),
@@ -1508,11 +1850,9 @@ mod tests {
             ids(&plan),
             vec!["m00016", "m00017", "m00018", "m00019", "m00020"]
         );
-        assert!(plan
-            .adjustments
-            .contains(&Adjustment::FoldedNothing {
-                range: "m00003–m00005".to_string()
-            }));
+        assert!(plan.adjustments.contains(&Adjustment::FoldedNothing {
+            range: "m00003–m00005".to_string()
+        }));
     }
 
     // 21: media with no re-access handle drops its range by name.
@@ -1537,8 +1877,8 @@ mod tests {
     #[test]
     fn f22_handled_media_folds_and_names_its_handle() {
         let mut specs = plain(40, 300);
-        specs[5] = Spec::new("m00006", 300)
-            .media(Media::Handle("https://example.test/a.png".to_string()));
+        specs[5] =
+            Spec::new("m00006", 300).media(Media::Handle("https://example.test/a.png".to_string()));
         let plan = fold(&specs, "m00004–m00008", 20);
         assert!(ids(&plan).contains(&"m00006"));
         assert_eq!(

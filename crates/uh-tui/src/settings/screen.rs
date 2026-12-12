@@ -132,9 +132,7 @@ impl View {
     #[must_use]
     pub(crate) fn rows(&self) -> Vec<Row> {
         let mut names: Vec<&String> = self.values.keys().collect();
-        names.extend(
-            (self.defaults.keys()).filter(|name| !self.values.contains_key(*name)),
-        );
+        names.extend((self.defaults.keys()).filter(|name| !self.values.contains_key(*name)));
         names.into_iter().map(|name| self.row(name)).collect()
     }
 
@@ -260,11 +258,13 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             let all = view.rows();
             let on = sheet.on(&all).map(|row| row.name.clone());
             for row in &all {
-                if let Some((_, digits)) =
-                    sheet.typing.as_ref().filter(|(key, _)| *key == row.name)
+                if let Some((_, digits)) = sheet.typing.as_ref().filter(|(key, _)| *key == row.name)
                 {
                     rows.extend(words(
-                        &format!("{} — type a whole number, Enter writes it, Esc leaves it", row.name),
+                        &format!(
+                            "{} — type a whole number, Enter writes it, Esc leaves it",
+                            row.name
+                        ),
                         Ink::muted(),
                         2,
                         inner,
@@ -293,7 +293,14 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             ));
         }
     }
-    connect::page(canvas, ui, "Settings", rows, seen, (&sheet.top, &sheet.reveal))
+    connect::page(
+        canvas,
+        ui,
+        "Settings",
+        rows,
+        seen,
+        (&sheet.top, &sheet.reveal),
+    )
 }
 
 #[cfg(test)]
@@ -340,17 +347,26 @@ mod tests {
             ]
         );
         // A key the table does not know is read-only, whatever it holds.
-        let unknown = rows.iter().find(|row| row.name.starts_with("a.key")).unwrap();
+        let unknown = rows
+            .iter()
+            .find(|row| row.name.starts_with("a.key"))
+            .unwrap();
         assert_eq!(unknown.widget, None);
         assert_eq!(unknown.value, "7");
         assert!(!unknown.by_default);
         // Unset: the agent's default shows, and says so.
-        let unset = rows.iter().find(|row| row.name == "images.blockImages").unwrap();
+        let unset = rows
+            .iter()
+            .find(|row| row.name == "images.blockImages")
+            .unwrap();
         assert_eq!(unset.value, "off");
         assert!(unset.by_default);
         assert_eq!(unset.widget, Some(Widget::Toggle));
         // A key only the defaults have is still a row.
-        let only = rows.iter().find(|row| row.name == "only.a.default").unwrap();
+        let only = rows
+            .iter()
+            .find(|row| row.name == "only.a.default")
+            .unwrap();
         assert_eq!((only.value.as_str(), only.by_default), ("word", true));
     }
 
@@ -367,9 +383,15 @@ mod tests {
         assert_eq!(shown(None, "x"), "—");
         assert_eq!(shown(Some(&json!({})), "mcpServers"), "0 servers");
         assert_eq!(shown(Some(&json!({ "a": {} })), "mcpServers"), "1 server");
-        assert_eq!(shown(Some(&json!({ "a": {}, "b": {} })), "mcpServers"), "2 servers");
+        assert_eq!(
+            shown(Some(&json!({ "a": {}, "b": {} })), "mcpServers"),
+            "2 servers"
+        );
         assert_eq!(shown(Some(&json!([])), "modelInstructions"), "0 entries");
-        assert_eq!(shown(Some(&json!([{ "models": [] }])), "modelInstructions"), "1 entry");
+        assert_eq!(
+            shown(Some(&json!([{ "models": [] }])), "modelInstructions"),
+            "1 entry"
+        );
     }
 
     // The rows the screen writes are exactly the twelve it claims, and each
@@ -414,7 +436,12 @@ mod tests {
         assert_eq!(of("images.blockImages"), Widget::Toggle);
         // What is not written is shown all the same: an object has no widget,
         // and neither has a model key the screen does not offer.
-        for key in ["mcpServers", "modelInstructions", "auxiliaryModel", "retry.baseDelayMs"] {
+        for key in [
+            "mcpServers",
+            "modelInstructions",
+            "auxiliaryModel",
+            "retry.baseDelayMs",
+        ] {
             assert_eq!(widget(key), None, "{key}");
         }
     }
@@ -440,7 +467,9 @@ mod tests {
     /// What the screen drew, all of it, its padding and its wraps taken out:
     /// a message that wrapped is found whole, and in the order it was drawn.
     fn flat(canvas: &Canvas) -> String {
-        (canvas.text(0, 0, 100, 30).split_whitespace()).collect::<Vec<_>>().join(" ")
+        (canvas.text(0, 0, 100, 30).split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// The screen's rows, each as its line read, its padding taken out.
@@ -453,13 +482,8 @@ mod tests {
     /// Whether the row's line carries the `default` and `restart` marks.
     fn row_marks(row: &Row) -> (bool, bool) {
         let drawn = page_row(row, &Ui::default(), false, 40);
-        let text: String = (drawn.line.glyphs.iter())
-            .map(|glyph| glyph.ch)
-            .collect();
-        (
-            text.contains("default"),
-            text.contains("restart"),
-        )
+        let text: String = (drawn.line.glyphs.iter()).map(|glyph| glyph.ch).collect();
+        (text.contains("default"), text.contains("restart"))
     }
 
     // What must not happen with a file the agent could not read: the screen

@@ -4,9 +4,9 @@
 
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
-    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version, AgentMessage,
-    FileEntry, HashMap,
-    NewSessionOptions, Path, PathBuf, SessionHeader, SessionManager, CURRENT_SESSION_VERSION,
+    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version,
+    AgentMessage, FileEntry, HashMap, NewSessionOptions, Path, PathBuf, SessionHeader,
+    SessionManager, CURRENT_SESSION_VERSION,
 };
 
 /// The fork's branch copy (TS `forkFrom`'s entry loop): drop the source
@@ -153,6 +153,8 @@ impl SessionManager {
             next_seq: 1,
             reserving_seq: false,
             seq_reserved_through: 0,
+            block_id_scan_length: std::sync::atomic::AtomicU64::new(0),
+            block_id_scan_highest: std::sync::atomic::AtomicU64::new(0),
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
             branch_cache: std::sync::OnceLock::new(),
@@ -269,6 +271,12 @@ impl SessionManager {
         // one predicate for the durable-append rule.
         forked.refresh_has_assistant_entry(&branch);
         forked.adopt_entries(branch);
+        // The source was read without repairing it, so a row the parse skipped
+        // (a torn tail) is simply absent from the copy while its ordinal stays
+        // spent in the source. The journaled reservation is the only surviving
+        // record of those ordinals: re-issuing one would rename a row a summary
+        // in the fork already quotes.
+        forked.raise_seq_floor_to_reservation();
         forked.flush_now().map_err(|error| error.to_string())?;
         tracing::info!(
             event = "session_forked",
@@ -406,10 +414,7 @@ impl SessionManager {
                     // the transcription over a transient EIO, and starting a
                     // silent in-memory session would fake a successful resume.
                     // The refusal is therefore unstoppable on this path too.
-                    Err(error) => panic!(
-                        "refusing to open session {}: {error}",
-                        path.display()
-                    ),
+                    Err(error) => panic!("refusing to open session {}: {error}", path.display()),
                 },
             };
             self.refresh_has_assistant_entry(&entries);
@@ -449,14 +454,7 @@ impl SessionManager {
                 // row; the rows the repair dropped carried higher ordinals
                 // that a summary or an operator note may still quote, so the
                 // journaled reservation (`custom/seq_watermark`) is the floor.
-                let watermark = self
-                    .file_entries
-                    .iter()
-                    .filter_map(crate::session::seq_watermark_through)
-                    .max()
-                    .unwrap_or(0);
-                self.next_seq = self.next_seq.max(watermark + 1);
-                self.seq_reserved_through = self.seq_reserved_through.max(watermark);
+                self.raise_seq_floor_to_reservation();
             }
             tracing::info!(
                 event = "session_loaded",

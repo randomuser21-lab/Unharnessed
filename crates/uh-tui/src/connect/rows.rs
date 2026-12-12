@@ -47,13 +47,7 @@ pub(crate) fn words(text: &str, ink: Ink, x: usize, inner: usize) -> impl Iterat
 /// A field, `inner` cells wide from cell `x`: a surface three rows high,
 /// what is written on its middle row (what it asks for, while nothing is).
 /// The caret shows while what is typed goes to it.
-pub(crate) fn field(
-    draft: &Draft,
-    asks: &str,
-    live: bool,
-    x: usize,
-    inner: usize,
-) -> Vec<Row> {
+pub(crate) fn field(draft: &Draft, asks: &str, live: bool, x: usize, inner: usize) -> Vec<Row> {
     let surface = || Line::surface(RAISED, x, x + inner);
     let laid = draft.lay(inner.saturating_sub(4), 1, Ink::text());
     let row = laid.rows.into_iter().next().unwrap_or_default();

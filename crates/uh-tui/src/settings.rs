@@ -179,7 +179,6 @@ impl Settings {
     pub(crate) fn takes_reread(&mut self) -> bool {
         std::mem::take(&mut self.reread)
     }
-
 }
 
 #[cfg(test)]
@@ -249,7 +248,11 @@ mod tests {
         assert_eq!(settings.answered(1, &told(&json!({}))), Some(true));
         assert!(!settings.sent(2, "session/list", &json!({})));
         // The agent refuses: the row keeps its old value and says why.
-        assert!(settings.sent(2, SET, &json!({ "key": "compaction.preset", "value": "wild" })));
+        assert!(settings.sent(
+            2,
+            SET,
+            &json!({ "key": "compaction.preset", "value": "wild" })
+        ));
         let refused = json!({ "jsonrpc": "2.0", "id": 2, "error": {
             "code": -32602,
             "message": "invalid params",
@@ -257,7 +260,10 @@ mod tests {
         } });
         assert_eq!(settings.wrote(2, &refused), Some(true));
         assert_eq!(
-            settings.refused.get("compaction.preset").map(String::as_str),
+            settings
+                .refused
+                .get("compaction.preset")
+                .map(String::as_str),
             Some("compaction.preset takes one of: balanced, aggressive, conservative")
         );
         assert!(!settings.takes_reread(), "a refusal changes nothing");
@@ -271,7 +277,11 @@ mod tests {
         );
         assert_eq!(settings.answered(9, &told(&json!({}))), Some(true));
         // Written again and taken: the refusal goes and the settings are read again.
-        assert!(settings.sent(3, SET, &json!({ "key": "compaction.preset", "value": "balanced" })));
+        assert!(settings.sent(
+            3,
+            SET,
+            &json!({ "key": "compaction.preset", "value": "balanced" })
+        ));
         let took = json!({ "jsonrpc": "2.0", "id": 3, "result": {
             "values": { "compaction.preset": "balanced" },
             "defaults": { "compaction.preset": "balanced" },
@@ -282,7 +292,10 @@ mod tests {
         assert!(settings.takes_reread());
         assert!(!settings.takes_reread(), "the read is asked for once");
         assert_eq!(settings.value("compaction.preset"), &json!("balanced"));
-        assert_eq!(settings.view.as_ref().unwrap().restart, ["compaction.preset"]);
+        assert_eq!(
+            settings.view.as_ref().unwrap().restart,
+            ["compaction.preset"]
+        );
     }
 
     // The keys the agent says apply on its next start are read from its

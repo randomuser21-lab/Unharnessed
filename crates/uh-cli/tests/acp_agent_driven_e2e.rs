@@ -75,7 +75,10 @@ fn session_file(home: &Path) -> PathBuf {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "jsonl") {
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
                 let is_session = std::fs::read_to_string(&path)
                     .is_ok_and(|body| body.starts_with("{\"type\":\"session\""));
                 if is_session {
@@ -122,9 +125,7 @@ fn echoed_context(events: &[serde_json::Value]) -> String {
 fn tool_results(events: &[serde_json::Value]) -> Vec<String> {
     events
         .iter()
-        .filter(|event| {
-            event["type"] == "message_end" && event["message"]["role"] == "toolResult"
-        })
+        .filter(|event| event["type"] == "message_end" && event["message"]["role"] == "toolResult")
         .filter_map(|event| event["message"]["content"][0]["text"].as_str())
         .map(str::to_string)
         .collect()
@@ -160,8 +161,9 @@ fn compress_folds_in_place_and_survives_restarts() {
 
     // Three prompts, three long answers (~3 000 tokens per row), then a fourth
     // prompt whose turn carries the fold: the third turn's boundary crosses the
-    // eager band of the 30 000-token window (~79 % of it), which arms the
-    // nudge and opens the window the fourth turn folds in. The same turn asks
+    // eager band of the 28 000-token window while staying under the effective
+    // threshold (window minus the 4 096 reserve), which arms the nudge and opens
+    // the window the fourth turn folds in. The same turn asks
     // for the SAME range twice, so the second call is the documented no-op.
     let first = blob("FIRST PROMPT", "folded-row-1", 12_000);
     let second = blob("SECOND PROMPT", "folded-row-2", 12_000);
@@ -174,7 +176,7 @@ fn compress_folds_in_place_and_survives_restarts() {
         "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
     } });
     let script = serde_json::json!({
-        "contextWindow": 30_000,
+        "contextWindow": 28_000,
         "maxTokens": 512,
         "responses": [
             { "text": first_answer },
@@ -201,7 +203,10 @@ fn compress_folds_in_place_and_survives_restarts() {
         receipt.starts_with("Compressed 3 message(s) into b1"),
         "{receipt}"
     );
-    assert!(receipt.contains("<context-fold b1 m00004\u{2013}m00006>"), "{receipt}");
+    assert!(
+        receipt.contains("<context-fold b1 m00004\u{2013}m00006>"),
+        "{receipt}"
+    );
     // (d) The same turn's second call on the SAME refs is the documented
     // success no-op: it annonces no fold and journals no second block.
     let no_op = receipts
@@ -257,7 +262,10 @@ fn compress_folds_in_place_and_survives_restarts() {
         "the summary is served:\n{echoed_c}"
     );
     for covered in ["folded-row-1", "folded-row-2", "folded-row-3"] {
-        assert!(!echoed_c.contains(covered), "{covered} is masked:\n{echoed_c}");
+        assert!(
+            !echoed_c.contains(covered),
+            "{covered} is masked:\n{echoed_c}"
+        );
     }
     // The rows after the block are still visible, with their own refs.
     assert!(echoed_c.contains("visible-answer"), "{echoed_c}");
@@ -316,15 +324,23 @@ fn a_range_inside_the_recent_tail_is_refused_and_writes_nothing() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    // Two ten-thousand-token prompts with short answers: the second turn's
-    // boundary crosses the eager band of a 40 000-token window, which opens
-    // the window; the third turn then asks to fold a single short answer far
-    // below the coverage floor, so the fold refuses on SIZE (not on the
-    // window) and journals nothing.
+    // Two ten-thousand-token prompts with short answers: the boundary that
+    // admits the third turn crosses the eager band, which opens the window;
+    // the third turn then asks to fold a single short answer far below the
+    // coverage floor, so the fold refuses on SIZE (not on the window) and
+    // journals nothing.
+    //
+    // The window is a DECLARED fixture number, re-anchored when the ACP prose
+    // moved its writing rules into the nudge: measured on the real binary, the
+    // anchored estimate at that boundary is 29 721 tokens, not the 30 517 it
+    // was with 3 184 more system-prompt chars (~796 tokens). At 40 000 the
+    // eager floor (30 000) had moved above the context and the nudge never
+    // fired; 38 500 puts the floor at 28 875 and the threshold (window minus
+    // 8 192) at 30 308, i.e. 846 above the context and 587 below it.
     let first = blob("FIRST PROMPT", "big-row-1", 50_400);
     let second = blob("SECOND PROMPT", "big-row-2", 50_400);
     let script = serde_json::json!({
-        "contextWindow": 40_000,
+        "contextWindow": 38_500,
         "maxTokens": 512,
         "responses": [
             { "text": "the first answer" },

@@ -266,10 +266,11 @@ impl Agent {
         self.inner.follow_up_queue.lock().unwrap().mode
     }
 
-    /// Install or replace the natural-turn-end continuation hook (TS
-    /// `_installAgentContinuationHook`'s seam: the embedding that owns the
-    /// continuation policy wires it after the agent exists).
-    /// `None` uninstalls the hook; the loop's natural stop returns.
+    /// Install or replace the natural-turn-end continuation hook.
+    ///
+    /// The embedding that owns the continuation policy wires it once the agent
+    /// exists (the agent-driven compaction's escalation); `None` uninstalls it
+    /// and the loop stops naturally.
     ///
     /// # Panics
     ///

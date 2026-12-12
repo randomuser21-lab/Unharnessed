@@ -294,7 +294,7 @@ async fn overflow_compact_and_retry_streams_the_ts_surface() {
     )
     .await;
     let (sink, events) = capture_sink();
-    let mut boundary = TurnBoundary::with_sink(true, sink);
+    let mut boundary = TurnBoundary::with_sink(sink);
     admit(
         &mut boundary,
         &engine,

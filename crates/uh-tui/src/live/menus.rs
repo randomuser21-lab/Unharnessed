@@ -1,6 +1,6 @@
 use super::{
-    json, pick, providers, typed_query, KeyCode, KeyEvent, KeyModifiers, Models, Pick, Session, Spot,
-    KILL,
+    json, pick, providers, typed_query, KeyCode, KeyEvent, KeyModifiers, Models, Pick, Session,
+    Spot, KILL,
 };
 
 impl Session {
@@ -51,7 +51,8 @@ impl Session {
         match pick {
             Pick::Models(_) => {
                 let value = model.map(|model| model.value);
-                if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref()) {
+                if let Some(value) = value.filter(|value| Some(value) != self.chat.chosen.as_ref())
+                {
                     self.set("model", &value);
                 }
             }
@@ -152,7 +153,11 @@ impl Session {
     pub(super) fn spot(&mut self, spot: Spot) -> bool {
         match spot {
             Spot::Back => {
-                (self.desk.ui.history, self.desk.ui.sheet, self.desk.ui.skills) = (None, None, None);
+                (
+                    self.desk.ui.history,
+                    self.desk.ui.sheet,
+                    self.desk.ui.skills,
+                ) = (None, None, None);
             }
             Spot::Setting(key) => {
                 self.act(&key);

@@ -18,7 +18,10 @@ pub use crate::prompts::compress_tools::{
 };
 
 /// The `compress` parameters schema: a single open object with one string
-/// `content` (the advertised line form).
+/// `content` (the advertised line form), which the executor READS and cannot
+/// do without (`tool_bridge` reads it, `content::parse` refuses an empty one
+/// with `NoHeader`), so the schema requires it: a call that omits it is
+/// rejected by the loop's validator instead of costing a round trip.
 fn compress_parameters() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -27,7 +30,8 @@ fn compress_parameters() -> serde_json::Value {
                 "type": "string",
                 "description": "ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary markdown. Batch multiple ranges into ONE call — do not split into one call per range."
             }
-        }
+        },
+        "required": ["content"]
     })
 }
 
@@ -82,7 +86,16 @@ pub fn search_context_definition() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "query": { "type": "string", "description": "Search query" },
-                "limit": { "type": "number", "description": "Max results (default 5)" }
+                // `limit` is read with `as_u64`: an `integer` of at least 1 is
+                // the only shape that read honours. A `number` schema let
+                // `3.0`, `-1` and `0` through, and they were silently ignored
+                // (or read as 1) — the loop's validator coerces `3.0` to 3 and
+                // rejects the rest, so the schema now says what happens.
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Max results (default 5, at least 1)"
+                }
             },
             "required": ["query"]
         }),
@@ -201,11 +214,58 @@ mod tests {
             "array"
         );
         assert_eq!(defs[3].parameters["properties"]["refs"]["type"], "array");
-        assert_eq!(
-            defs[3].parameters["properties"]["toFile"]["type"],
-            "string"
-        );
+        assert_eq!(defs[3].parameters["properties"]["toFile"]["type"], "string");
         assert!(defs[3].parameters["properties"]["full"].is_null());
         assert!(defs[3].parameters["properties"]["blockId"].is_null());
+    }
+
+    // T3: `limit` is read with `as_u64`, so the schema must declare an integer
+    // of at least 1 — and the loop's own validator is what makes 3.0 honoured
+    // and -1 / 0 refused, instead of silently ignored.
+    #[test]
+    fn search_context_limit_is_an_integer_of_at_least_one() {
+        let defs = create_acp_tool_definitions();
+        let search = &defs[2];
+        let limit = &search.parameters["properties"]["limit"];
+        assert_eq!(limit["type"], "integer");
+        assert_eq!(limit["minimum"], 1);
+        assert_eq!(search.parameters["required"][0], "query");
+
+        let accepted = uh_agent::validation::validate_tool_arguments(
+            "search_context",
+            &search.parameters,
+            &serde_json::json!({ "query": "auth", "limit": 3.0 }),
+        )
+        .expect("an integral float is coerced, so the read honours it");
+        assert_eq!(accepted["limit"], 3);
+
+        for refused in [serde_json::json!(-1), serde_json::json!(0)] {
+            assert!(
+                uh_agent::validation::validate_tool_arguments(
+                    "search_context",
+                    &search.parameters,
+                    &serde_json::json!({ "query": "auth", "limit": refused }),
+                )
+                .is_err(),
+                "limit {refused} must be refused by the schema, not ignored"
+            );
+        }
+    }
+
+    // T8 support: the executor cannot fold without `content`, so the schema
+    // requires it; the prompt guard pins the same fact against the bridge.
+    #[test]
+    fn compress_requires_the_content_the_executor_reads() {
+        let defs = create_acp_tool_definitions();
+        assert_eq!(defs[0].parameters["required"][0], "content");
+        assert!(
+            uh_agent::validation::validate_tool_arguments(
+                "compress",
+                &defs[0].parameters,
+                &serde_json::json!({}),
+            )
+            .is_err(),
+            "a compress call with no content must be refused by the schema"
+        );
     }
 }

@@ -309,17 +309,31 @@ pub struct ContextRow {
 }
 
 impl SessionContext {
+    /// **The** domain of "on the branch": the entry ids this branch renders —
+    /// the rows it serves **plus** the rows an active block masks.
+    ///
+    /// Every judgement about a block's coverage is made on this set, and only
+    /// on it: the rebuild decides what to mask with it, and `decompress` decides
+    /// whether unmasking would change what the branch serves with it (its
+    /// `branch_ids` is this same set, computed from `rows` and `folded`). Two
+    /// domains for one notion is what made a block straddling a base-compaction
+    /// boundary permanently unfoldable: the rebuild counted rows the branch no
+    /// longer serves, `decompress` did not.
+    #[must_use]
+    pub fn branch_entry_ids(&self) -> std::collections::HashSet<&str> {
+        self.rows
+            .iter()
+            .map(|row| row.entry_id.as_str())
+            .chain(self.folded.iter().map(|row| row.entry_id.as_str()))
+            .collect()
+    }
+
     /// The `(ref, message)` couples of the served context, in model order:
     /// exactly what the boundary pass annotates.
-    pub fn refs_and_messages(
-        &self,
-    ) -> impl Iterator<Item = (Option<&str>, &AgentMessage)> + '_ {
-        self.rows.iter().map(|row| {
-            (
-                row.reference.as_deref(),
-                &self.messages[row.message_index],
-            )
-        })
+    pub fn refs_and_messages(&self) -> impl Iterator<Item = (Option<&str>, &AgentMessage)> + '_ {
+        self.rows
+            .iter()
+            .map(|row| (row.reference.as_deref(), &self.messages[row.message_index]))
     }
 }
 
@@ -340,20 +354,22 @@ impl BlockMasks {
         }
     }
 
-    /// Fold the journal of `entries` onto the branch at `path`.
+    /// Fold the journal of `entries` onto the branch that renders `served`
+    /// (the entry ids of its served rows plus the rows a block masks).
     ///
-    /// A block masks only when it is active (neither `expanded` nor
-    /// `retired`), its own row is on the branch (that is where its fold line
-    /// is served) and its whole coverage is on the branch (masking a hole
-    /// would hide rows the model still needs).
+    /// A block is served — one fold line at its own row's position — as soon as
+    /// it is active and anchored on the branch, and it masks exactly the covered
+    /// rows the branch holds ([`Block::masked_on`]). The header names those and
+    /// nothing else, so a block that lost a covered row to a rewind, a fork cut
+    /// or a crash repair keeps serving its summary instead of going inert.
     ///
-    /// A journal with a duplicated block id is not foldable at all: the fold
-    /// would have to pick one of the two rows for every transition. The
-    /// rebuild then serves the **unmasked** context (every original visible, a
-    /// louder but never lossy rendering) and logs the refusal, because a
-    /// served context is by contract infallible.
-    fn for_branch(entries: &[FileEntry], branch: &[&FileEntry]) -> Self {
-        let journal = match crate::context::BlockJournal::scan(entries) {
+    /// A journal the fold refuses (duplicated block id, two active blocks of the
+    /// branch covering one entry) is not folded at all: the rebuild then serves
+    /// the **unmasked** context (every original visible, a louder but never
+    /// lossy rendering) and logs the refusal, because a served context is by
+    /// contract infallible.
+    fn for_branch(entries: &[FileEntry], served: &std::collections::HashSet<&str>) -> Self {
+        let journal = match crate::context::BlockJournal::scan_on_branch(entries, served) {
             Ok(journal) => journal,
             Err(error) => {
                 tracing::error!(
@@ -367,36 +383,73 @@ impl BlockMasks {
         if journal.is_empty() {
             return Self::none();
         }
-        let ids: std::collections::HashSet<&str> = crate::context::branch_ids(branch);
-        let ordinals: HashMap<&str, u64> = branch
+        // Entries by id, for the refs a fold header names.
+        let by_id: HashMap<&str, &FileEntry> = entries
             .iter()
-            .filter_map(|entry| Some((entry.id()?, entry.seq()?)))
+            .filter_map(|entry| Some((entry.id()?, entry)))
             .collect();
         let mut masks = Self::none();
-        for block in journal.active_on(&ids) {
-            // The coverage refs, ascending, as the header must name them.
-            let mut coverage: Vec<u64> = block
-                .block
-                .coverage
-                .iter()
-                .filter_map(|id| ordinals.get(id.as_str()).copied())
-                .collect();
-            coverage.sort_unstable();
-            let coverage_refs: Vec<String> = coverage
-                .into_iter()
-                .map(uh_types::session::entry_ref)
-                .collect();
+        for block in journal.serving_on(served) {
+            // The ranks the rebuild actually hides: covered rows the branch
+            // holds AND that it would otherwise serve. A covered row that
+            // renders nothing (a settings change, a block row) is not named —
+            // the header promises exactly what disappears from the transcript.
+            let mut coverage_refs: Vec<String> = Vec::new();
+            for id in block.masked_on(served) {
+                let Some(entry) = by_id.get(id) else { continue };
+                if served_message(entry).is_none() {
+                    continue;
+                }
+                if let Some(seq) = entry.seq() {
+                    coverage_refs.push(uh_types::session::entry_ref(seq));
+                }
+            }
             let header = crate::context::fold_header(&block.block.block_id, &coverage_refs);
             masks.folds.insert(
                 block.entry_id.clone(),
                 format!("{header}\n\n{}", block.block.summary),
             );
-            for id in &block.block.coverage {
-                masks.covered.insert(id.clone(), block.block.block_id.clone());
+            for id in block.masked_on(served) {
+                masks
+                    .covered
+                    .insert(id.to_string(), block.block.block_id.clone());
             }
         }
         masks
     }
+}
+
+/// The index positions of `path` a rebuild renders, in served order.
+///
+/// With no compaction on the path that is every row. With one, it is the
+/// retained suffix the boundary names (`firstKeptEntryId`: the rows from there
+/// up to the boundary, when the boundary still names one of them), the boundary
+/// row itself, then every row after it. Those — and only those — are the rows
+/// the branch renders, so they are the domain every block's coverage is judged
+/// on.
+fn rendered_path(entries: &[FileEntry], path: &[usize], compaction: Option<usize>) -> Vec<usize> {
+    let Some(compaction_index) = compaction else {
+        return path.to_vec();
+    };
+    let before_boundary = path.partition_point(|&index| index < compaction_index);
+    let after_boundary = path.partition_point(|&index| index <= compaction_index);
+    let first_kept_id = match &entries[compaction_index] {
+        FileEntry::Compaction { payload, .. } => payload.first_kept_entry_id.as_str(),
+        _ => unreachable!("a compaction index names a compaction row"),
+    };
+    let mut rendered: Vec<usize> = Vec::with_capacity(path.len());
+    let mut found_first_kept = false;
+    for &index in &path[..before_boundary] {
+        if entries[index].id() == Some(first_kept_id) {
+            found_first_kept = true;
+        }
+        if found_first_kept {
+            rendered.push(index);
+        }
+    }
+    rendered.push(compaction_index);
+    rendered.extend_from_slice(&path[after_boundary..]);
+    rendered
 }
 
 /// Walk the parent chain from the leaf, reconstructing the model context
@@ -459,41 +512,45 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         }
     }
 
-    let branch: Vec<&FileEntry> = path.iter().map(|&index| &entries[index]).collect();
-    let masks = BlockMasks::for_branch(entries, &branch);
+    // The rows this rebuild renders, in branch-walk order. They are THE domain a
+    // block's coverage is judged on: a row a base compaction cut away is not
+    // part of the branch any more, so a block covering it stops claiming it.
+    let rendered = rendered_path(entries, &path, compaction);
+    let served: std::collections::HashSet<&str> = rendered
+        .iter()
+        .filter_map(|&index| entries[index].id())
+        .collect();
+    let masks = BlockMasks::for_branch(entries, &served);
     let mut messages: Vec<AgentMessage> = Vec::new();
     let mut rows: Vec<ContextRow> = Vec::new();
     let mut folded: Vec<FoldedRow> = Vec::new();
     let mut walk = 0usize;
 
-    if let Some(compaction_index) = compaction {
+    let boundary = compaction.and_then(|index| rendered.iter().position(|&row| row == index));
+    if let Some(boundary) = boundary {
+        let compaction_index = rendered[boundary];
         let payload = match &entries[compaction_index] {
             FileEntry::Compaction { payload, .. } => payload.clone(),
-            _ => unreachable!("compaction index checked above"),
+            _ => unreachable!("a compaction index names a compaction row"),
         };
-        let first_kept_id = payload.first_kept_entry_id.clone();
+        // Walk order is the branch's: the retained rows come first (they take
+        // the lowest positions), then the boundary row, then the rest.
         let mut retained_messages: Vec<AgentMessage> = Vec::new();
         let mut retained_rows: Vec<ContextRow> = Vec::new();
-        let mut found_first_kept = false;
-        for &index in &path[..path.partition_point(|&i| i < compaction_index)] {
-            if Some(entries[index].id().unwrap_or_default().to_string())
-                == Some(first_kept_id.clone())
-            {
-                found_first_kept = true;
-            }
-            if found_first_kept {
-                push_context_row(
-                    &entries[index],
-                    &masks,
-                    &mut retained_messages,
-                    &mut retained_rows,
-                    &mut folded,
-                    &mut walk,
-                );
-            }
+        for &index in &rendered[..boundary] {
+            push_context_row(
+                &entries[index],
+                &masks,
+                &mut retained_messages,
+                &mut retained_rows,
+                &mut folded,
+                &mut walk,
+            );
         }
         // The boundary summary is a rendering of the compaction row: it
-        // carries no ref, so it can never be folded into itself.
+        // carries no ref, so it can never be folded into itself. It is SERVED
+        // first (that is what a summary means to the model) at the walk
+        // position of its own row.
         messages.push(AgentMessage::CompactionSummary(CompactionSummaryMessage {
             summary: payload.summary,
             tokens_before: payload.tokens_before,
@@ -519,7 +576,7 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             row.message_index += retained_offset;
             row
         }));
-        for &index in &path[path.partition_point(|&i| i <= compaction_index)..] {
+        for &index in &rendered[boundary + 1..] {
             push_context_row(
                 &entries[index],
                 &masks,
@@ -530,7 +587,7 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             );
         }
     } else {
-        for &index in &path {
+        for &index in &rendered {
             push_context_row(
                 &entries[index],
                 &masks,
@@ -555,6 +612,70 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         service_tier,
         model,
     }
+}
+
+/// The active blocks a base compaction cutting at `first_kept_entry_id` would
+/// strand, named by block id, in journal order.
+///
+/// The invariant this exists for: **a base compaction may not cut through an
+/// active block's coverage.** The base compaction is the other writer of this
+/// journal, with a different unit (it keeps a *suffix of the branch*), and a cut
+/// taken without consulting the blocks silently takes a block apart: its own row
+/// may fall before the boundary (the summary the model was given is never served
+/// again) and its coverage may straddle it (the rows before the boundary leave
+/// the branch for good). Nothing tells the model; the journal still calls the
+/// block active.
+///
+/// A cut point that calls this must, for every id it returns, either journal a
+/// `retired` transition (`SessionManager::append_compression_block_state`) or
+/// re-anchor the block after the boundary — never cut silently. The cut points
+/// live in `session_engine`, so this is the predicate they call, not a rewrite of
+/// them.
+#[must_use]
+pub fn blocks_stranded_by_cut(entries: &[FileEntry], first_kept_entry_id: &str) -> Vec<String> {
+    let Ok(journal) = crate::context::BlockJournal::scan(entries) else {
+        // An unfoldable journal masks nothing, so there is no active coverage
+        // for a cut to strand.
+        return Vec::new();
+    };
+    let cut = entries
+        .iter()
+        .position(|entry| entry.id() == Some(first_kept_entry_id));
+    let Some(cut) = cut else {
+        // The boundary names no row of this file: every row is retained, nothing
+        // is cut away, nothing is stranded.
+        return Vec::new();
+    };
+    let by_id: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((entry.id()?, index)))
+        .collect();
+    journal
+        .blocks()
+        .iter()
+        .filter(|block| block.is_active())
+        .filter(|block| {
+            // The block's own row falls before the cut: its fold line stops
+            // being served.
+            let anchored_before = by_id
+                .get(block.entry_id.as_str())
+                .is_some_and(|&index| index < cut);
+            // The coverage straddles the cut: the rows before it leave the
+            // branch while the block still claims them.
+            let mut before = false;
+            let mut after = false;
+            for id in &block.block.coverage {
+                match by_id.get(id.as_str()).map(|&index| index < cut) {
+                    Some(true) => before = true,
+                    Some(false) => after = true,
+                    None => {}
+                }
+            }
+            anchored_before || (before && after)
+        })
+        .map(|block| block.block.block_id.clone())
+        .collect()
 }
 
 /// Serve one branch row into the context: masked rows are dropped, an active
@@ -797,8 +918,7 @@ mod rebuild_tests {
     use serde_json::Value;
     use uh_types::session::AgentMessage;
 
-    const HEADER: &str =
-        r#"{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}"#;
+    const HEADER: &str = r#"{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w","version":3}"#;
 
     fn file(rows: &[Value]) -> Vec<uh_types::session::FileEntry> {
         let mut body = String::from(HEADER);
@@ -885,6 +1005,20 @@ mod rebuild_tests {
                     "compressedTokens": 6000,
                     "createdAt": "2026-01-01T00:00:00.000Z",
                 },
+            }),
+        )
+    }
+
+    fn compaction(id: &str, parent: Option<&str>, seq: u64, first_kept_entry_id: &str) -> Value {
+        row(
+            id,
+            parent,
+            seq,
+            &serde_json::json!({
+                "type": "compaction",
+                "summary": "the story so far",
+                "firstKeptEntryId": first_kept_entry_id,
+                "tokensBefore": 1234,
             }),
         )
     }
@@ -1008,9 +1142,15 @@ mod rebuild_tests {
 
     /// (4)(5): a rewind past the block row leaves the coverage visible — the
     /// fold line has no position on that branch, so masking would drop the
-    /// summary silently. A coverage with a hole on the branch does the same.
+    /// summary silently.
+    ///
+    /// W17 replaced the "whole coverage on the branch" gate: a block that lost a
+    /// covered row still serves its summary and masks the rows the branch holds,
+    /// with a header that names only those. Going fully inert used to hide the
+    /// hole AND drop the summary, leaving the journal describing a block that
+    /// masks.
     #[test]
-    fn a_block_off_the_branch_or_with_a_hole_does_not_mask() {
+    fn a_block_off_the_branch_does_not_mask_and_a_hole_only_narrows_it() {
         let rows = vec![
             user("u1", None, 1, "first body"),
             user("u2", Some("u1"), 2, "second body"),
@@ -1029,9 +1169,10 @@ mod rebuild_tests {
         let all = served(&context).join("\n");
         assert!(!all.contains("<context-fold"), "{all}");
         assert!(all.contains("third body"), "{all}");
-        // A coverage with one row on another branch is a hole: masking it
-        // would hide the rows it still covers, so nothing masks and the fold
-        // line is not served either.
+        // A coverage with one row on another branch is a hole: the block still
+        // masks the row the branch holds and names exactly that rank. Nothing is
+        // hidden behind the summary that the model cannot reach, and the summary
+        // of the lost range survives.
         let holed = vec![
             user("u1", None, 1, "first body"),
             user("side", Some("u1"), 2, "side branch body"),
@@ -1039,8 +1180,206 @@ mod rebuild_tests {
         ];
         let context = build_session_context(&file(&holed), Some("b1row"));
         let all = served(&context).join("\n");
+        assert!(
+            all.contains("<context-fold b1 m00001>"),
+            "the header names the only rank really masked: {all}"
+        );
+        assert!(!all.contains("side branch body"), "{all}");
+        assert!(
+            !all.contains("first body"),
+            "the covered row is masked: {all}"
+        );
+        // `decompress` asks the same question of the same domain: unmasking
+        // would change what this branch serves.
+        let ids = context.branch_entry_ids();
+        assert!(ids.contains("b1row") && ids.contains("u1"));
+        assert!(!ids.contains("side"), "the hole is off the branch: {ids:?}");
+    }
+
+    /// J2 — THE BREAKING POINT. A block straddling a base-compaction boundary
+    /// used to be masked by the rebuild (which judged the whole parent chain)
+    /// while `decompress` judged served ∪ masked and answered "nothing to bring
+    /// back": the rows after the boundary stayed masked for ever, with no
+    /// transition and no way to reach them.
+    ///
+    /// One domain fixes both ends: the rows the branch renders are the rows the
+    /// coverage is judged on, so the covered rows the compaction cut away are
+    /// simply not masked, and the ones it kept are — with both predicates
+    /// agreeing.
+    #[test]
+    fn a_block_that_straddles_a_compaction_boundary_masks_only_what_is_served() {
+        let rows = vec![
+            user("u1", None, 1, "before the boundary one"),
+            user("u2", Some("u1"), 2, "before the boundary two"),
+            user("u3", Some("u2"), 3, "kept one"),
+            user("u4", Some("u3"), 4, "kept two"),
+            block(
+                "b1row",
+                Some("u4"),
+                5,
+                "b1",
+                &["u1", "u2", "u3", "u4"],
+                "summary",
+            ),
+            compaction("c1", Some("b1row"), 6, "u3"),
+            user("u5", Some("c1"), 7, "after the boundary"),
+        ];
+        let entries = file(&rows);
+        let context = build_session_context(&entries, None);
+        let all = served(&context).join("\n");
+        // The fold line is served (the block is anchored), and it names the
+        // ranks the rebuild really hides: the compaction kept m00003–m00004.
+        assert!(
+            all.contains("<context-fold b1 m00003\u{2013}m00004>"),
+            "the header names the served ranks only: {all}"
+        );
+        assert!(!all.contains("kept one"), "{all}");
+        assert!(!all.contains("kept two"), "{all}");
+        // The rows before the boundary are not part of the branch at all, so
+        // they are not in the domain and the block cannot claim them.
+        let domain = context.branch_entry_ids();
+        assert!(
+            !domain.contains("u1") && !domain.contains("u2"),
+            "{domain:?}"
+        );
+        assert!(domain.contains("u3") && domain.contains("u4"), "{domain:?}");
+        assert!(all.contains("after the boundary"), "{all}");
+        // And `decompress` gets the SAME answer on that SAME domain: unmasking
+        // changes what the branch serves, so a transition can be written.
+        let journal = crate::context::BlockJournal::scan_on_branch(entries.as_slice(), &domain)
+            .expect("foldable journal");
+        assert!(
+            journal.get("b1").expect("block b1").coverage_is_on(&domain),
+            "the two predicates must agree, or the mask becomes permanent"
+        );
+    }
+
+    /// J3 — a covered row that disappears (the crash repair drops a torn line)
+    /// used to leave the block permanently inert: nothing masked AND the summary
+    /// was not served, while the journal still called the block active. The fold
+    /// line is now served as soon as the block is anchored, and the header names
+    /// only the ranks that really disappear.
+    #[test]
+    fn a_block_that_lost_a_covered_row_still_serves_its_summary() {
+        let rows = vec![
+            user("u1", None, 1, "the survivor"),
+            // `gone` is named by the coverage but no row of the file carries it
+            // any more (the repair dropped it).
+            block("b1row", Some("u1"), 2, "b1", &["u1", "gone"], "the summary"),
+        ];
+        let context = build_session_context(&file(&rows), None);
+        let all = served(&context).join("\n");
+        assert!(
+            all.contains("<context-fold b1 m00001>"),
+            "the header names the only rank really masked: {all}"
+        );
+        assert!(all.contains("the summary"), "the summary is served: {all}");
+        assert!(
+            !all.contains("the survivor"),
+            "the survivor is masked: {all}"
+        );
+        assert_eq!(context.folded.len(), 1, "the masked row stays addressable");
+    }
+
+    /// J4 — a transition written on an abandoned branch must not change the
+    /// rendering of the served branch (prefix stability is per branch).
+    #[test]
+    fn a_transition_on_an_abandoned_branch_does_not_unfold_the_served_one() {
+        let rows = vec![
+            user("u1", None, 1, "covered body"),
+            // The branch the model is served.
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "summary"),
+            // The abandoned branch: the block row is not on it, so neither is
+            // the transition.
+            state("s1", Some("u1"), 3, "b1", true),
+        ];
+        let context = build_session_context(&file(&rows), Some("b1row"));
+        let all = served(&context).join("\n");
+        assert!(
+            all.contains("<context-fold b1 m00001>"),
+            "the off-branch `expanded` row must not unfold the served branch: {all}"
+        );
+        assert!(!all.contains("covered body"), "{all}");
+        // On the branch that wrote it, the same row applies.
+        let unfolded = build_session_context(&file(&rows), Some("s1"));
+        let all = served(&unfolded).join("\n");
+        assert!(all.contains("covered body"), "{all}");
         assert!(!all.contains("<context-fold"), "{all}");
-        assert!(all.contains("first body"), "{all}");
+    }
+
+    /// J5 — two active blocks covering one entry id would serve two fold lines
+    /// for one rank. The journal refuses it, and the rebuild then serves the
+    /// unmasked context: loud, and never lossy.
+    #[test]
+    fn two_active_blocks_covering_one_entry_serve_no_fold_line() {
+        let rows = vec![
+            user("u1", None, 1, "body one"),
+            user("u2", Some("u1"), 2, "body two"),
+            block("b1row", Some("u2"), 3, "b1", &["u1"], "first summary"),
+            block(
+                "b2row",
+                Some("b1row"),
+                4,
+                "b2",
+                &["u1", "u2"],
+                "second summary",
+            ),
+        ];
+        let base = file(&rows);
+        let journal = crate::context::BlockJournal::scan_on_branch(
+            base.as_slice(),
+            &crate::context::branch_ids(&base.iter().collect::<Vec<_>>()),
+        );
+        assert!(
+            journal.is_err(),
+            "two active blocks covering one entry must be refused"
+        );
+        let context = build_session_context(&base, None);
+        let all = served(&context).join("\n");
+        assert!(
+            all.contains("body one") && all.contains("body two"),
+            "{all}"
+        );
+        assert!(!all.contains("<context-fold"), "{all}");
+        assert!(context.folded.is_empty(), "{all}");
+    }
+
+    /// J6 — the predicate the base-compaction cut point must call: a cut that
+    /// would strand an active coverage is named, a cut that misses them is not.
+    #[test]
+    fn a_cut_through_an_active_coverage_is_named() {
+        use super::blocks_stranded_by_cut;
+        let rows = vec![
+            user("u1", None, 1, "covered one"),
+            user("u2", Some("u1"), 2, "covered two"),
+            block("b1row", Some("u2"), 3, "b1", &["u1", "u2"], "summary"),
+            user("u3", Some("b1row"), 4, "the tail"),
+        ];
+        let entries = file(&rows);
+        // A cut at u3 keeps everything from u3 on: the block row and its whole
+        // coverage fall before it, so the summary stops being served.
+        assert_eq!(blocks_stranded_by_cut(&entries, "u3"), ["b1"]);
+        // A cut at u1 keeps the whole coverage: nothing is stranded.
+        assert_eq!(blocks_stranded_by_cut(&entries, "u1"), Vec::<String>::new());
+        assert_eq!(
+            blocks_stranded_by_cut(&entries, "missing-row"),
+            Vec::<String>::new()
+        );
+        // An expanded block is not active: a cut may cross its coverage.
+        let mut unfolded = rows;
+        unfolded.push(state("s1", Some("u3"), 5, "b1", true));
+        let entries = file(&unfolded);
+        assert_eq!(blocks_stranded_by_cut(&entries, "u3"), Vec::<String>::new());
+        // A coverage that straddles the cut is stranded even when the block row
+        // itself would survive it: the rows before the boundary leave the
+        // branch while the block still claims them.
+        let straddling = vec![
+            user("u1", None, 1, "before the cut"),
+            user("u2", Some("u1"), 2, "kept"),
+            block("b2row", Some("u2"), 3, "b2", &["u1", "u2"], "summary"),
+        ];
+        let entries = file(&straddling);
+        assert_eq!(blocks_stranded_by_cut(&entries, "u2"), ["b2"]);
     }
 
     /// (6): a coverage whose refs are not consecutive names every real span
@@ -1074,7 +1413,14 @@ mod rebuild_tests {
         let rows = vec![
             user("u1", None, 1, "first"),
             assistant("a1", Some("u1"), 2, "answer"),
-            block("b1row", Some("a1"), 3, "b1", &["u1"], "summary of the first"),
+            block(
+                "b1row",
+                Some("a1"),
+                3,
+                "b1",
+                &["u1"],
+                "summary of the first",
+            ),
             user("u2", Some("b1row"), 4, "second"),
         ];
         let first = build_session_context(&file(&rows), None);

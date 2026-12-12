@@ -25,11 +25,18 @@
 //! exactly in publication order. The process exits when stdin closes or
 //! SIGTERM comes, after the final kernel snapshot.
 
+/// True when a faux script is driving this process. Debug builds only: the
+/// seam is compiled out of release, so a shipped daemon can never be steered
+/// by an environment variable.
+pub(crate) fn faux_script_active() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_some()
+}
+
 mod commands;
 mod compaction_arms;
 mod config_options;
-mod context_events;
 mod connection;
+mod context_events;
 mod events;
 mod handler;
 mod history;

@@ -99,13 +99,20 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
 pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemPromptBreakdown {
     let mut segments: Vec<PromptSegment> = Vec::new();
 
-    // The static prefix: the user's replacement prompt, or the layered files.
+    // The static prefix: the user's replacement preamble, or the default one.
+    // The REPL contract follows either, because a model that does not know how
+    // the tool is called cannot act on any prompt.
     match options.custom_prompt.as_deref() {
         Some(custom) if !custom.is_empty() => {
             segments.push(PromptSegment::static_segment(
                 "custom",
                 "--system-prompt",
                 custom.to_string(),
+            ));
+            segments.push(PromptSegment::static_segment(
+                "contract",
+                layers::CORE_LAYER_SOURCE,
+                layers::CONTRACT_LAYER.trim().to_string(),
             ));
         }
         _ => {
@@ -342,34 +349,43 @@ fn os_name() -> &'static str {
 }
 
 /// The agent-driven compaction section: the `<acp>` history tags, the
-/// compression rules, the guard against reading a summary as a live
-/// instruction, and the four tools. Every borrowed text lives in
-/// [`super::compress_tools`] (billion-context, MIT); this function only
-/// assembles it, so nothing here can drift from the tool descriptions.
+/// compression philosophy, the when-not-to gate, the guard against reading a
+/// summary as a live instruction, and the four tools. Every borrowed text lives
+/// in [`super::compress_tools`] (billion-context, MIT); this function only
+/// assembles it.
+///
+/// Two texts are deliberately NOT here, and they are the reason this section got
+/// cheap:
+///
+/// * the four tool DESCRIPTIONS — the provider already sends each one with its
+///   schema, so reciting them charged the same ~370 tokens twice per request;
+///   the roster names the four tools and points at their descriptions, and every
+///   literal argument form lives in the one description that owns it;
+/// * the WRITING RULES of a fold (`LEAN_HOW_TO_COMPRESS`) and the one-call hint
+///   — `WHEN NOT TO COMPRESS` forbids a spontaneous fold, so the only moment a
+///   summary gets written is a nudge, and the nudge is where those rules are now
+///   read (`compact_session::nudge::NUDGE_HOW_TO_COMPRESS`, which also carries
+///   the hint). They cost ~800 tokens per request here to be read at a moment
+///   the section itself says will not come.
+///
+/// Both are pinned by `tests/prompt_guards.rs::acp_section_stays_cheap`, and the
+/// rules that must not vanish are pinned wherever they end up by
+/// `acp_writing_rules_reach_the_model_at_the_fold`.
 fn acp_section() -> String {
     format!(
         "# Dynamic Context Compaction (ACP)\n\n\
 {tags}\n\n\
 {philosophy}\n\n\
 {when_not}\n\n\
-{how_to}\n\n\
 TOOLS\n\n\
-You have four context-management tools:\n\n\
-- `compress` — {compress}\n\
-- `decompress` — {decompress} Example: decompress({{ blockIds: [\"b3\"] }}) or decompress({{ blockIds: [\"b3\"], toFile: \"path\" }}).\n\
-- `search_context` — {search} Example: search_context({{ query: \"auth token refresh\" }}).\n\
-- `acp_status` — {status}\n\n\
-{one_call}\n\n\
+Four context-management tools — `compress` folds consumed ranges into a summary \
+(its description holds the content form), `decompress` brings content back, \
+`search_context` finds a block by keyword, `acp_status` reads context usage and \
+what is still foldable.\n\n\
 {summaries}\n",
         tags = compress_tools::ACP_TAGS,
         philosophy = compress_tools::COMPRESS_PHILOSOPHY,
         when_not = compress_tools::WHEN_NOT_TO_COMPRESS,
-        how_to = compress_tools::HOW_TO_COMPRESS_SHORT,
-        compress = compress_tools::COMPRESS_DESCRIPTION,
-        decompress = compress_tools::DECOMPRESS_DESCRIPTION,
-        search = compress_tools::SEARCH_CONTEXT_DESCRIPTION,
-        status = compress_tools::ACP_STATUS_DESCRIPTION,
-        one_call = compress_tools::ONE_CALL_HINT,
         summaries = compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
     )
 }
@@ -577,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_prompt_replaces_layers_keeps_tail() {
+    fn custom_prompt_replaces_the_prelude_keeps_the_contract_and_tail() {
         let mut options = base_options();
         options.custom_prompt = Some("Be terse.".to_string());
         options.context_files = vec![("AGENTS.md".to_string(), "Rule one.".to_string())];
@@ -588,8 +604,14 @@ mod tests {
         assert!(prompt.contains("## AGENTS.md\n\nRule one."));
         assert!(prompt.contains("Working directory: /w"));
         assert!(prompt.contains("Current date: "));
-        // The layered defaults are gone.
+        // The behavioural prelude is gone...
         assert!(!prompt.contains("# Unharnessed"));
+        assert!(!prompt.contains("## Rules"));
+        // ...but the REPL contract stays: a model that does not know how the
+        // tool is called cannot act on the custom prompt at all.
+        assert!(prompt.contains("## Functions in the REPL"));
+        assert!(prompt.contains("<tool_contract>"));
+        assert!(breakdown.segments.iter().any(|s| s.name == "contract"));
     }
 
     #[test]

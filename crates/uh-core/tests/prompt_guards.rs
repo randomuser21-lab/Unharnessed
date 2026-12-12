@@ -27,9 +27,14 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use uh_core::prompts::compress_tools;
+use uh_core::prompts::compress_tools::COMPRESS_DESCRIPTION;
+use uh_core::prompts::compress_tools::DECOMPRESS_DESCRIPTION;
 use uh_core::prompts::layers::{self, CORE_LAYER};
 use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
+};
+use uh_core::session_engine::compact_session::nudge::{
+    render_nudge, NudgeVoice, NUDGE_HOW_TO_COMPRESS,
 };
 use uh_core::skills::load_skills_from_dir;
 
@@ -479,10 +484,9 @@ fn core_layer_documents_the_real_tool_surface() {
 /// (`packages/coding-agent/skills/`) reduced to the three Unharnessed keeps,
 /// the kernel's API to the runtime (the generic `mcp` doc skill in, the
 /// per-service linear/notion pair out, `compact` out: the harness compacts
-/// on its own), plus the Unharnessed-only `todo` planning skill and the
-/// `ledger` skill for durable decisions across compactions. Keep this
+/// on its own), plus the Unharnessed-only `todo` planning skill. Keep this
 /// inventory in sync when adding or removing a bundled skill.
-const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "ledger", "mcp", "todo"];
+const TS_PACKAGED_SKILL_SET: &[&str] = &["attach-image", "mcp", "todo"];
 
 /// The bundled skills directory matches the TS packaged set name-for-name:
 /// the generic `mcp` skill is present and markdown-only, and the retired
@@ -565,12 +569,13 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
 // ---------------------------------------------------------------------
 
 /// The prose the model reads about dynamic compaction, all of it: the `<acp>`
-/// tag section, the philosophy and how-to, and the four tool descriptions.
+/// tag section, the philosophy, the writing rules a nudge carries, and the four
+/// tool descriptions.
 fn acp_prose() -> String {
     [
         compress_tools::ACP_TAGS,
         compress_tools::COMPRESS_PHILOSOPHY,
-        compress_tools::HOW_TO_COMPRESS_SHORT,
+        uh_core::session_engine::compact_session::nudge::NUDGE_HOW_TO_COMPRESS,
         compress_tools::WHEN_NOT_TO_COMPRESS,
         compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
         compress_tools::ONE_CALL_HINT,
@@ -639,10 +644,20 @@ fn call_arguments(text: &str, tool: &str) -> Vec<String> {
     calls
 }
 
-/// The parameter names a call's arguments spell: the leading identifier of
-/// each top-level part (`{ blockIds: [...] }` -> `blockIds`, `toFile` ->
-/// `toFile`); values, arrays and strings contribute nothing.
-fn cited_keys(arguments: &str) -> Vec<String> {
+/// One `key: value` citation inside a `tool(...)` call: what the prose TEACHES
+/// about a parameter, not just its name.
+#[derive(Clone, Debug, PartialEq)]
+struct Citation {
+    /// The parameter name the example spells.
+    key: String,
+    /// The JSON type its literal spells (`string`, `array`, `integer`, ...).
+    json_type: String,
+    /// The literal's value when it is a number (`limit: 10`).
+    number: Option<f64>,
+}
+
+/// The top-level `key: <literal>` parts of one call's arguments.
+fn split_call_parts(arguments: &str) -> Vec<String> {
     let mut body = arguments.trim();
     body = body.strip_prefix('{').unwrap_or(body);
     body = body.strip_suffix('}').unwrap_or(body);
@@ -682,31 +697,78 @@ fn cited_keys(arguments: &str) -> Vec<String> {
     }
     parts.push(current);
     parts
-        .iter()
-        .filter_map(|part| {
+}
+
+/// The JSON type a literal spells, and its numeric value when it is one.
+/// `None` for a value that is not a JSON literal at all (a bare word): an
+/// example the reader cannot copy is not an example.
+fn literal_type(value: &str) -> Option<(String, Option<f64>)> {
+    let value = value.trim();
+    if value.starts_with('"') {
+        return Some(("string".to_string(), None));
+    }
+    if value.starts_with('[') {
+        return Some(("array".to_string(), None));
+    }
+    if value.starts_with('{') {
+        return Some(("object".to_string(), None));
+    }
+    if value == "true" || value == "false" {
+        return Some(("boolean".to_string(), None));
+    }
+    if let Ok(number) = value.parse::<f64>() {
+        let integral = !value.contains('.') && !value.contains('e') && !value.contains('E');
+        let json_type = if integral { "integer" } else { "number" };
+        return Some((json_type.to_string(), Some(number)));
+    }
+    None
+}
+
+/// Every `key: value` the prose spells inside a `tool(...)` call, for that
+/// tool. The old guard here compared NAMES only, so a prose example could
+/// contradict the schema's type, its `minimum`, or its `required` list and
+/// nothing failed.
+fn prose_citations(prose: &str, tool: &str) -> Vec<Citation> {
+    let mut citations = Vec::new();
+    for arguments in call_arguments(prose, tool) {
+        for part in split_call_parts(&arguments) {
             let trimmed = part.trim_start_matches(['{', '(', ' ']);
             if trimmed.starts_with('"') || trimmed.starts_with('[') {
-                return None;
+                continue;
             }
             let key: String = trimmed
                 .chars()
                 .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
                 .collect();
             if key.is_empty() || key.starts_with(|ch: char| ch.is_ascii_digit()) {
-                None
-            } else {
-                Some(key)
+                continue;
             }
-        })
-        .collect()
-}
-
-/// Every key the prose spells inside a `tool(...)` call, for that tool.
-fn prose_cites(prose: &str, tool: &str) -> BTreeSet<String> {
-    call_arguments(prose, tool)
-        .iter()
-        .flat_map(|arguments| cited_keys(arguments))
-        .collect()
+            let Some(rest) = trimmed[key.len()..].trim_start().strip_prefix(':') else {
+                // A bare key (`decompress({ blockIds })`): teaches the name and
+                // nothing about its shape.
+                citations.push(Citation {
+                    key,
+                    json_type: String::new(),
+                    number: None,
+                });
+                continue;
+            };
+            let Some((json_type, number)) = literal_type(rest) else {
+                citations.push(Citation {
+                    key,
+                    json_type: "<not a json literal>".to_string(),
+                    number: None,
+                });
+                continue;
+            };
+            citations.push(Citation {
+                key,
+                json_type,
+                number,
+            });
+        }
+    }
+    citations
 }
 
 fn schema_properties(contract: &uh_core::ToolContract) -> BTreeSet<String> {
@@ -719,48 +781,643 @@ fn schema_properties(contract: &uh_core::ToolContract) -> BTreeSet<String> {
         })
 }
 
-/// The prose never teaches a parameter the registered schema does not
-/// declare: this is exactly what `decompress({ blockIds: [...] })` against a
-/// `blockId`-only schema used to violate.
-#[test]
-fn acp_prose_cites_only_parameters_the_schema_declares() {
-    let contracts = uh_core::acp_tool_contracts();
-    let prose = acp_prose();
-    let mut cited_any = false;
-    for contract in &contracts {
-        let declared = schema_properties(contract);
-        for cited in prose_cites(&prose, &contract.name) {
-            cited_any = true;
-            assert!(
-                declared.contains(&cited),
-                "the prose calls {} with parameter {cited:?}, which its schema does not declare \
-                 (declared: {declared:?}) — teach the schema or stop teaching the parameter",
-                contract.name
-            );
+fn declared_property<'a>(
+    contract: &'a uh_core::ToolContract,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    contract.parameters.get("properties")?.get(key)
+}
+
+fn declared_type(contract: &uh_core::ToolContract, key: &str) -> Option<String> {
+    declared_property(contract, key)?
+        .get("type")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Whether a schema's declared type accepts the type the prose teaches.
+/// `integer` is narrower than `number`: a `number`-declared parameter accepts
+/// an integral example, and an `integer`-declared one rejects `3.5`.
+fn type_accepts(declared: &str, cited: &str) -> bool {
+    if cited.is_empty() {
+        return true;
+    }
+    match declared {
+        "number" => cited == "number" || cited == "integer",
+        other => other == cited,
+    }
+}
+
+fn required_list(contract: &uh_core::ToolContract) -> BTreeSet<String> {
+    contract
+        .parameters
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(BTreeSet::new, |values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+/// Prose -> schema: every parameter the prose teaches must be DECLARED, with a
+/// type (and, for numbers, a range) that accepts what the example shows.
+///
+/// Returns how many citations were checked, so the caller can prove the guard
+/// is not vacuous. Errors are collected, not short-circuited: one run lists
+/// every contradiction.
+fn check_prose_against_schemas(
+    contracts: &[uh_core::ToolContract],
+    prose: &str,
+) -> Result<usize, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut checked = 0usize;
+    for contract in contracts {
+        for citation in prose_citations(prose, &contract.name) {
+            checked += 1;
+            let Some(declared) = declared_type(contract, &citation.key) else {
+                errors.push(format!(
+                    "the prose calls {} with parameter {:?}, which its schema does not declare",
+                    contract.name, citation.key
+                ));
+                continue;
+            };
+            if !type_accepts(&declared, &citation.json_type) {
+                errors.push(format!(
+                    "the prose calls {} with {} of type {}, but the schema declares {}",
+                    contract.name, citation.key, citation.json_type, declared
+                ));
+                continue;
+            }
+            if let (Some(minimum), Some(number)) = (
+                declared_property(contract, &citation.key)
+                    .and_then(|property| property.get("minimum"))
+                    .and_then(serde_json::Value::as_f64),
+                citation.number,
+            ) {
+                if number < minimum {
+                    errors.push(format!(
+                        "the prose calls {} with {} = {number}, below the schema's minimum {minimum}",
+                        contract.name, citation.key
+                    ));
+                }
+            }
         }
     }
+    if errors.is_empty() {
+        Ok(checked)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Schema -> prose: every parameter a schema ADVERTISES must be taught by an
+/// example inside a `tool(...)` call, with a type the schema accepts.
+///
+/// The previous rule fell back to `prose.contains(name)`, which any stray
+/// mention satisfied, so a phantom knob (`full`) validated itself by appearing
+/// in a sentence. There is no fallback now: a parameter is taught when the
+/// prose SHOWS it.
+fn check_schemas_against_prose(
+    contracts: &[uh_core::ToolContract],
+    prose: &str,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for contract in contracts {
+        let citations = prose_citations(prose, &contract.name);
+        for advertised in schema_properties(contract) {
+            let matching: Vec<&Citation> = citations
+                .iter()
+                .filter(|citation| citation.key == advertised)
+                .collect();
+            if matching.is_empty() {
+                errors.push(format!(
+                    "{} advertises parameter {advertised:?} that no `{}({{ … }})` example shows — \
+                     remove the phantom parameter or teach it",
+                    contract.name, contract.name
+                ));
+                continue;
+            }
+            let declared = declared_type(contract, &advertised).unwrap_or_default();
+            for citation in matching {
+                if !type_accepts(&declared, &citation.json_type) {
+                    errors.push(format!(
+                        "{} advertises {advertised:?} as {} but its example shows {}",
+                        contract.name, declared, citation.json_type
+                    ));
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// The parameters the EXECUTOR cannot run without, read from the bridge:
+/// `compress` reads `content` (an absent one is refused as `NoHeader`) and
+/// `search_context` reads `query`. Neither can be optional in the schema —
+/// the loop's validator is what turns a missing one into an error the model
+/// sees, instead of a wasted round trip.
+const EXECUTOR_REQUIRED: &[(&str, &str)] = &[("compress", "content"), ("search_context", "query")];
+
+/// The bridge source the executors live in: what "read by the executor" means.
+fn tool_bridge_source() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("session_engine")
+        .join("tool_bridge.rs");
+    std::fs::read_to_string(&path).expect("read the ACP tool bridge")
+}
+
+/// Required <-> executor: the schema requires exactly the parameters the
+/// executor cannot do without, and every advertised parameter is actually READ
+/// by the bridge (its name appears there as a string literal).
+fn check_required_matches_executor(
+    contracts: &[uh_core::ToolContract],
+    bridge: &str,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for contract in contracts {
+        let expected: BTreeSet<String> = EXECUTOR_REQUIRED
+            .iter()
+            .filter(|(tool, _)| *tool == contract.name)
+            .map(|(_, parameter)| (*parameter).to_string())
+            .collect();
+        let declared = required_list(contract);
+        if declared != expected {
+            errors.push(format!(
+                "{} requires {declared:?} but the executor requires {expected:?}",
+                contract.name
+            ));
+        }
+        for property in schema_properties(contract) {
+            if !bridge.contains(&format!("\"{property}\"")) {
+                errors.push(format!(
+                    "{} advertises {property:?}, which the executor never reads",
+                    contract.name
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// The prose never teaches a parameter a schema does not declare, WITH its
+/// type: this is what the old name-only guard let through.
+#[test]
+fn acp_prose_agrees_with_the_schemas() {
+    let contracts = uh_core::acp_tool_contracts();
+    let prose = acp_prose();
+    let checked = check_prose_against_schemas(&contracts, &prose)
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+    check_schemas_against_prose(&contracts, &prose)
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
     assert!(
-        cited_any,
-        "the guard extracted no parameter from the prose; it would be vacuous"
+        checked >= 6,
+        "the guard extracted {checked} parameter citation(s) from the prose; it would be vacuous"
     );
 }
 
-/// The schema never advertises a parameter the prose never names: a phantom
-/// knob (`full`, once) is a promise no executor has to keep.
+/// The `required` lists are the executor's, and every advertised parameter is
+/// read: a knob nobody reads is a promise nobody keeps.
 #[test]
-fn acp_schema_declares_only_parameters_the_prose_cites() {
+fn acp_required_parameters_are_the_ones_the_executor_reads() {
     let contracts = uh_core::acp_tool_contracts();
+    check_required_matches_executor(&contracts, &tool_bridge_source())
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")));
+}
+
+/// Re-injection: the guards must FAIL on the three defects they exist for.
+/// A guard that cannot fail is a comment.
+#[test]
+fn acp_guards_reject_a_phantom_parameter() {
+    let mut contracts = uh_core::acp_tool_contracts();
     let prose = acp_prose();
-    for contract in &contracts {
-        for advertised in schema_properties(contract) {
-            let named = prose_cites(&prose, &contract.name).contains(&advertised)
-                || prose.contains(&advertised);
+    let decompress = contracts
+        .iter_mut()
+        .find(|contract| contract.name == "decompress")
+        .expect("decompress contract");
+    decompress.parameters["properties"]["full"] = serde_json::json!({ "type": "boolean" });
+    let errors = check_schemas_against_prose(&contracts, &prose).expect_err(
+        "a phantom parameter the prose never shows in a call must fail the schema->prose guard",
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("\"full\"")),
+        "{errors:?}"
+    );
+}
+
+/// Re-injection: a type lie in the PROSE must fail (the prose is what the
+/// model copies).
+#[test]
+fn acp_guards_reject_a_parameter_type_lie() {
+    let contracts = uh_core::acp_tool_contracts();
+    let lying = DECOMPRESS_DESCRIPTION.replace(
+        "decompress({ blockIds: [\"b3\"] })",
+        "decompress({ blockIds: \"b3\" })",
+    );
+    assert_ne!(lying, DECOMPRESS_DESCRIPTION, "the example must exist");
+    let errors = check_prose_against_schemas(&contracts, &lying)
+        .expect_err("teaching blockIds as a string while the schema declares an array must fail");
+    assert!(
+        errors.iter().any(|error| error.contains("blockIds")),
+        "{errors:?}"
+    );
+}
+
+/// Re-injection: a required parameter that the executor needs but the schema
+/// leaves optional must fail.
+#[test]
+fn acp_guards_reject_a_missing_required_parameter() {
+    let mut contracts = uh_core::acp_tool_contracts();
+    let compress = contracts
+        .iter_mut()
+        .find(|contract| contract.name == "compress")
+        .expect("compress contract");
+    compress.parameters["required"] = serde_json::json!([]);
+    let errors = check_required_matches_executor(&contracts, &tool_bridge_source())
+        .expect_err("a schema that stops requiring `content` must fail");
+    assert!(
+        errors.iter().any(|error| error.contains("content")),
+        "{errors:?}"
+    );
+}
+
+/// T1: the prose teaches the header `fold_header` really renders — one span
+/// per covered run, comma separated, NO count. The old text promised
+/// `(18 entries)` and a count-based hole test the header never printed.
+#[test]
+fn decompress_prose_teaches_the_real_fold_header() {
+    let description = DECOMPRESS_DESCRIPTION;
+    assert!(
+        !description.contains("entries)"),
+        "the fold header carries no count: {description}"
+    );
+    assert!(
+        !description.contains("count lower than"),
+        "there is no count to compare against: {description}"
+    );
+    // …and the SHAPE it teaches (two comma-separated ref spans) is the shape
+    // the renderer produces: the refs themselves are the example's own, the
+    // spelling is the contract.
+    let holey = uh_core::context::fold_header(
+        "b3",
+        &[
+            "m00012".to_string(),
+            "m00013".to_string(),
+            "m00021".to_string(),
+        ],
+    );
+    assert_eq!(holey, "<context-fold b3 m00012–m00013,m00021>");
+    // The prose mentions a placeholder line (`<context-fold b3 …>`) and then
+    // the contiguous header; the holey one is what this test is about.
+    let taught = taught_spans(description, "b3")
+        .into_iter()
+        .find(|spans| spans.len() > 1)
+        .expect("the prose shows a holey b3 fold line");
+    let rendered = taught_spans(&holey, "b3")
+        .into_iter()
+        .next()
+        .expect("fold_header renders a b3 fold line");
+    assert_eq!(
+        taught,
+        vec!["m00012–m00019".to_string(), "m00021".to_string()],
+        "the prose must show a holey coverage as comma-separated ref spans"
+    );
+    assert_eq!(
+        taught.len(),
+        rendered.len(),
+        "taught {taught:?}, rendered {rendered:?}"
+    );
+    for span in &taught {
+        assert!(
+            span.starts_with('m')
+                && span
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || ch == 'm' || ch == '\u{2013}'),
+            "a taught span must be a ref or a ref range: {span:?}"
+        );
+    }
+}
+
+/// The comma-separated spans of every `<context-fold {block_id} …>` line in
+/// `text`, in order of appearance.
+fn taught_spans(text: &str, block_id: &str) -> Vec<Vec<String>> {
+    let open = format!("<context-fold {block_id} ");
+    let mut found = Vec::new();
+    let mut from = 0usize;
+    while let Some(at) = text[from..].find(&open) {
+        let start = from + at + open.len();
+        let Some(length) = text[start..].find('>') else {
+            break;
+        };
+        found.push(
+            text[start..start + length]
+                .split(',')
+                .map(|span| span.trim().to_string())
+                .collect(),
+        );
+        from = start + length;
+    }
+    found
+}
+
+/// T2: the two selectors do different things, and the prose must say so.
+#[test]
+fn decompress_prose_splits_the_two_selectors() {
+    let description = DECOMPRESS_DESCRIPTION;
+    assert!(
+        description.contains("UNFOLDS"),
+        "blockIds must be taught as an in-place unmask: {description}"
+    );
+    assert!(
+        description.contains("never unfolds"),
+        "refs must be taught as a render that does NOT unmask: {description}"
+    );
+    assert!(
+        description.contains("never folded"),
+        "refs must also work on an entry that was never folded: {description}"
+    );
+}
+
+/// T10: the prose names the alternative to folding (the engine's generic
+/// compaction, which loses the detail the model chose to keep) and forbids
+/// forging a fold marker — the reference had models write 17 fake ones.
+#[test]
+fn acp_prose_names_the_engine_fallback_and_bans_a_forged_marker() {
+    let prose = acp_prose();
+    assert!(
+        prose.contains("compacted by the engine")
+            && prose.contains("generic summary")
+            && prose.contains("detail you chose to keep is lost"),
+        "the fallback to the engine's whole-session compaction must be named"
+    );
+    assert!(
+        prose.contains("Never write such a line yourself")
+            && prose.contains("a hand-written one folds nothing"),
+        "the prose must forbid a hand-written <context-fold …> line"
+    );
+}
+
+/// T11: the ACP section is paid on EVERY request, so its cost is pinned in
+/// tokens (chars/4) by the real assembly, not by a transcription:
+/// 2 672 tokens before the prose pass (four tool descriptions recited on top
+/// of the schemas that already carry them), 2 054 after it, 1 253 once the
+/// writing rules stopped being paid here to be read at a fold (they moved into
+/// the nudge, which `acp_writing_rules_reach_the_model_at_the_fold` pins).
+#[test]
+fn acp_section_stays_cheap() {
+    let options = BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        messages_path: Some("/log.jsonl".to_string()),
+        model: Some("mock/mock-1"),
+        skills: sorted_bundled_skills(),
+        selected_tools: Some(vec!["ipython", "compress"]),
+        ..Default::default()
+    };
+    let breakdown = system_prompt_breakdown(&options);
+    let section = breakdown
+        .segments
+        .iter()
+        .find(|segment| segment.name == "acp")
+        .expect("the ACP section renders when compress is selected")
+        .text
+        .clone();
+    let tokens = section.chars().count() / 4;
+    // Only the descriptions the model is NOT already given may be absent; the
+    // roster must still name all four tools.
+    for tool in ["compress", "decompress", "search_context", "acp_status"] {
+        assert!(section.contains(tool), "the roster must name {tool}");
+    }
+    assert!(
+        !section.contains(COMPRESS_DESCRIPTION),
+        "the compress description is recited in the system prompt AND sent with the schema"
+    );
+    // Neither of the two texts that left may creep back in: the tool
+    // descriptions the schemas already carry, and the writing rules of a fold.
+    assert!(
+        !section.contains(uh_core::session_engine::compact_session::nudge::NUDGE_HOW_TO_COMPRESS),
+        "the fold's writing rules are recited in the system prompt AND carried by the nudge"
+    );
+    assert!(
+        !section.contains(compress_tools::ONE_CALL_HINT),
+        "the one-call hint is recited in the system prompt AND carried by the nudge"
+    );
+    assert!(
+        !section.contains("INTEGRITY") && !section.contains("PRIORITY when compacting"),
+        "the fold's writing rules are back in the section: they belong to the nudge"
+    );
+    assert!(
+        tokens <= 1_400,
+        "the ACP prose costs {tokens} tokens/request; the budget is 1 400 (it was 2 054)"
+    );
+}
+
+// ---------------------------------------------------------------------
+// T9: the REPL byte utility never answers to a compaction tool's name
+// ---------------------------------------------------------------------
+
+/// The kernel runtime package's source file, from the workspace layout.
+fn runtime_python(relative: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .join("unharnessed-runtime")
+        .join("src")
+        .join("rlm");
+    std::fs::read_to_string(root.join(relative))
+        .unwrap_or_else(|error| panic!("read rlm/{relative}: {error}"))
+}
+
+/// `rlm.compress(key, content)` used to exist, succeed, return a tombstone and
+/// fold NOTHING: a silent false success under three of the four compaction tool
+/// names. The Python surface and the wire both say `stash`/`scratchpad` now.
+#[test]
+fn the_repl_byte_utility_does_not_use_the_compaction_names() {
+    let init = runtime_python("__init__.py");
+    let stash = runtime_python("stash.py");
+    for name in ["compress", "decompress", "search_context"] {
+        for source in [&init, &stash] {
             assert!(
-                named,
-                "{} advertises parameter {advertised:?} that no prose ever names — remove the \
-                 phantom parameter or teach it",
-                contract.name
+                !source.contains(&format!("def {name}(")),
+                "the REPL exposes `{name}` again: it is a compaction tool name, and the byte \
+                 utility does none of what that name promises"
             );
         }
+    }
+    for request in ["scratchpad.put", "scratchpad.get", "scratchpad.find"] {
+        assert!(
+            stash.contains(request),
+            "the kernel must call the {request} host request"
+        );
+    }
+    assert!(
+        !stash.contains("context.compress") && !stash.contains("context.decompress"),
+        "the host request types are scratchpad.*: `context.*` collided with the tool surface"
+    );
+    // `stash` is reachable from the module the kernel binds (`rlm`).
+    assert!(init.contains("stash"), "rlm must expose the stash module");
+}
+// ---------------------------------------------------------------------
+// ACP: the writing rules of a fold reach the model WHEREVER they live
+//
+// They used to be paid twice (system section + nudge); they are paid once now,
+// in the nudge, because `WHEN NOT TO COMPRESS` forbids a spontaneous fold. That
+// move makes one failure possible that no other test can catch: a simplification
+// drops a rule from the text it moved to, and nothing asks for it again. This
+// region is pinned HERE, at the end of the file, so the `TS_PACKAGED_SKILL_SET`
+// edit next door merges cleanly.
+// ---------------------------------------------------------------------
+
+/// The rendered ACP section of the real assembly, with `compress` selected.
+fn acp_section_prose() -> String {
+    let options = BuildSystemPromptOptions {
+        cwd: "/w".to_string(),
+        messages_path: Some("/log.jsonl".to_string()),
+        model: Some("mock/mock-1"),
+        skills: sorted_bundled_skills(),
+        selected_tools: Some(vec!["ipython", "compress"]),
+        ..Default::default()
+    };
+    let breakdown = system_prompt_breakdown(&options);
+    breakdown
+        .segments
+        .iter()
+        .find(|segment| segment.name == "acp")
+        .expect("the ACP section renders when compress is selected")
+        .text
+        .clone()
+}
+
+/// One nudge as a boundary renders it: the raw window (never the estimate), no
+/// compressible range, no folded block. That is the text a request tail carries
+/// when the engine asks the model to fold.
+fn rendered_nudge(voice: NudgeVoice) -> String {
+    render_nudge(voice, "Context window: 200000 tokens", Vec::new(), "")
+}
+
+/// A rewrite fails silently if a rule leaves every text at once. Each entry is
+/// `(rule, needle)`: the needle is the rule's load-bearing wording, and the rule
+/// must be present in what the model is given — the system section OR a nudge.
+const ACP_FOLD_RULES: [(&str, &str); 6] = [
+    (
+        "INTEGRITY (no simulated transcript, unmade answers are PENDING)",
+        "INTEGRITY — record facts and state only",
+    ),
+    (
+        "Format (dense bullets, not narrative)",
+        "Format: dense scannable bullets",
+    ),
+    ("PRIORITY order 1..5", "PRIORITY when compacting: 1."),
+    (
+        "KEEP VERBATIM (the summary's fidelity contract)",
+        "KEEP VERBATIM",
+    ),
+    (
+        "the ban on a hand-written <context-fold> line",
+        "Never write such a line yourself",
+    ),
+    (
+        "the fold floor / summary budget (ranges under 1 250 tokens)",
+        "under 1 250 tokens",
+    ),
+];
+
+/// The rules that must reach the model AT THE MOMENT a fold is asked for: a
+/// nudge asks for a summary, so each nudge voice has to carry them (or the
+/// system section has to, if they are ever moved back).
+const ACP_WRITING_RULES: [(&str, &str); 4] = [
+    ("INTEGRITY", "INTEGRITY — record facts and state only"),
+    ("Format", "Format: dense scannable bullets"),
+    ("PRIORITY order", "PRIORITY when compacting: 1."),
+    ("KEEP VERBATIM", "KEEP VERBATIM"),
+];
+
+#[test]
+fn acp_writing_rules_reach_the_model_at_the_fold() {
+    let section = acp_section_prose();
+    let gentle = rendered_nudge(NudgeVoice::Gentle);
+    let emergency = rendered_nudge(NudgeVoice::Emergency);
+    // Failure list, one check each:
+    // 1. a rule disappears from the section AND from both nudges;
+    // 2. a rule only survives in a nudge voice this request will not send;
+    // 3. the system section is not where a rule lives any more and the nudge
+    //    does not carry it either.
+    for (rule, needle) in ACP_FOLD_RULES {
+        let found =
+            section.contains(needle) || gentle.contains(needle) || emergency.contains(needle);
+        assert!(
+            found,
+            "the ACP rule `{rule}` (needle {needle:?}) reaches the model in NO text: \
+             neither the system section nor either nudge voice"
+        );
+    }
+    for voice in [&gentle, &emergency] {
+        for (rule, needle) in ACP_WRITING_RULES {
+            assert!(
+                section.contains(needle) || voice.contains(needle),
+                "a nudge asks for a summary WITHOUT the `{rule}` rule (needle {needle:?}): \
+                 the fold would be written blind. Nudge text:\n{voice}"
+            );
+            assert!(
+                voice.contains(NUDGE_HOW_TO_COMPRESS),
+                "the nudge no longer carries the writing rules at all"
+            );
+        }
+    }
+    // The merged text is the single copy: paying it in the section again is the
+    // regression `acp_section_stays_cheap` catches, so state it here too.
+    assert!(
+        !section.contains(NUDGE_HOW_TO_COMPRESS),
+        "the fold's writing rules are paid on every request AND carried by the nudge"
+    );
+}
+
+/// The other half of the same contract: the rules that were NOT moved are still
+/// where the model reads them on every request, and the moved ones are gone —
+/// a rewrite that empties the section would otherwise pass the guard above
+/// through the nudge alone.
+#[test]
+fn the_acp_section_keeps_its_own_rules() {
+    let section = acp_section_prose();
+    for (rule, needle) in [
+        (
+            "the <acp> tag contract",
+            "NEVER echo, repeat, or reference these XML tags",
+        ),
+        (
+            "the ban on a hand-written fold line",
+            "a hand-written one folds nothing",
+        ),
+        ("the when-not-to gate", "WHEN NOT TO COMPRESS"),
+        ("the fold floor", "under 1 250 tokens"),
+        (
+            "the summary-is-history guard",
+            "COMPRESSION SUMMARIES IN CONTEXT",
+        ),
+        ("the engine-fallback warning", "compacted by the engine"),
+        (
+            "the four-tool roster",
+            "`search_context` finds a block by keyword",
+        ),
+    ] {
+        assert!(
+            section.contains(needle),
+            "the ACP section lost `{rule}` (needle {needle:?}): it is paid on every \
+             request because it is read then"
+        );
+    }
+    for tool in ["compress", "decompress", "search_context", "acp_status"] {
+        assert!(section.contains(tool), "the roster must name {tool}");
     }
 }

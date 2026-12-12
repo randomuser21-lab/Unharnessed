@@ -9,8 +9,8 @@ use uh_types::session::{
 };
 
 use super::{
-    migrate_to_current_version, parse_session_entries, validate_entry_refs, CURRENT_SESSION_VERSION,
-    SEQ_WATERMARK,
+    migrate_to_current_version, parse_session_entries, validate_entry_refs,
+    CURRENT_SESSION_VERSION, SEQ_WATERMARK,
 };
 
 // The inline unit battery moved to the child module at the same tree
@@ -145,6 +145,12 @@ pub struct SessionManager {
     /// the attribution point, so a session writes one reservation per chunk
     /// instead of one per row.
     seq_reserved_through: u64,
+    /// The whole-file block-ordinal scan, memoized by file length (see
+    /// [`Self::next_compression_block_id`]). Atomics because the allocator is a
+    /// `&self` read taken under the session lock: a torn pair only costs a
+    /// re-parse, never an answer from a stale scan.
+    block_id_scan_length: std::sync::atomic::AtomicU64,
+    block_id_scan_highest: std::sync::atomic::AtomicU64,
     persist_listeners: Vec<SessionPersistListener>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report

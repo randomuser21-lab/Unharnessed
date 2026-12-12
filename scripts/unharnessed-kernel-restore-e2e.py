@@ -45,12 +45,13 @@ def check(name, ok, detail=""):
 class Agent:
     """One `--mode acp` process and the frames it sent."""
 
-    def __init__(self, name, work, cell, resume=None):
+    def __init__(self, name, work, cell, resumed=False):
         script = json.dumps({"responses": [{"content": [{"type": "toolCall", "name": "ipython",
                                                           "arguments": {"code": cell}}]}, "ok", "spare"]})
         args = [BIN, "--mode", "acp", "--session-dir", str(work / "sessions")]
-        if resume:
-            args += ["--resume", str(resume)]
+        # A case's folder holds one conversation: -c opens it again.
+        if resumed:
+            args += ["-c"]
         self.err = open(OUT / f"{name}.err", "w")
         self.child = subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=self.err, text=True,
@@ -140,8 +141,8 @@ def first(case, cell):
     return work, saved, files[0] if files else None
 
 
-def resumed(case, work, session, file, wait_before_load=0.0):
-    agent = Agent(f"{case}-resumed", work, "spare", resume=file)
+def resumed(case, work, session, wait_before_load=0.0):
+    agent = Agent(f"{case}-resumed", work, "spare", resumed=True)
     # The kernel revives at startup: given time, before the session opens.
     time.sleep(wait_before_load)
     agent.wait(agent.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))
@@ -156,7 +157,7 @@ def resumed(case, work, session, file, wait_before_load=0.0):
 
 # A revive after the session opened: the watcher tells.
 work, session, file = first("at-once", "n = 42")
-agent, load = resumed("at-once", work, session, file)
+agent, load = resumed("at-once", work, session)
 restored = agent.restored()
 check("at-once: one notification, restored", [params for _, params in restored]
       == [{"sessionId": session, "restored": True}], f"{restored}")
@@ -166,7 +167,7 @@ print(f"INFO  at-once: variables lists the panel got: {agent.variables()}")
 agent.close(session)
 
 # A revive before the session opened: session/load tells, after the replay.
-agent, load = resumed("late", work, session, file, wait_before_load=20)
+agent, load = resumed("late", work, session, wait_before_load=20)
 restored = agent.restored()
 check("late: one notification, restored", [params for _, params in restored]
       == [{"sessionId": session, "restored": True}], f"{restored}")
@@ -177,7 +178,7 @@ agent.close(session)
 
 # Nothing was saved but the runtime's own names: nothing to tell.
 work, session, file = first("empty", "print(6 * 7)")
-agent, _ = resumed("empty", work, session, file)
+agent, _ = resumed("empty", work, session)
 agent.listen(15)
 check("empty: an empty namespace tells of no revive", agent.restored() == [], f"{agent.restored()}")
 agent.close(session)
@@ -189,7 +190,7 @@ mods.mkdir(parents=True, exist_ok=True)
 cell = f'thing = __import__("sys").path.insert(0, {str(mods)!r}) or __import__("gone_mod").Thing()'
 work, session, file = first("failed", cell)
 (mods / "gone_mod.py").unlink()
-agent, _ = resumed("failed", work, session, file)
+agent, _ = resumed("failed", work, session)
 restored = agent.restored()
 check("failed: one notification, not restored", [params for _, params in restored]
       == [{"sessionId": session, "restored": False}], f"{restored}")

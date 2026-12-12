@@ -1,13 +1,12 @@
-//! The runtime boundary: typed execution modes and options, mirroring the
-//! `resolveAppMode` / `runtimeConfigFromArgs` split in `main.ts`. The real
-//! runtime is [`crate::PrintRuntime`] (the headless print engine over the
-//! uh-core session engine), which `main_with_runtime` drives directly.
+//! The launch boundary: what the parsed command line asked this process to do.
+//! The real runtime is [`crate::print_runtime`] (the headless print engine over
+//! the uh-core session engine), which `main_with_runtime` drives directly.
 
 use std::path::PathBuf;
 
 use crate::args::{Args, Mode};
 
-/// The process-level execution mode, mirroring `AppMode` in main.ts.
+/// How this process serves the launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
     Interactive,
@@ -17,8 +16,21 @@ pub enum AppMode {
 }
 
 impl AppMode {
-    /// Resolve the execution mode from parsed args and stdin TTY state,
-    /// mirroring `resolveAppMode`.
+    /// The name this mode carries in the run's telemetry (`run_start`/
+    /// `run_end`): the same lowercase vocabulary as the run's other labels.
+    #[must_use]
+    pub fn log_name(self) -> &'static str {
+        match self {
+            AppMode::Interactive => "interactive",
+            AppMode::Print => "print",
+            AppMode::Json => "json",
+            AppMode::Acp => "acp",
+        }
+    }
+
+    /// Resolve the execution mode from parsed args and stdin TTY state: an
+    /// explicit `--mode` wins, then `-p` (or anything reading piped stdin),
+    /// then the terminal UI.
     #[must_use]
     pub fn resolve(parsed: &Args, stdin_is_tty: bool) -> AppMode {
         match parsed.mode {
@@ -35,67 +47,61 @@ impl AppMode {
     }
 }
 
-/// The typed per-session runtime configuration, mirroring
-/// `AgentSessionRuntimeConfig`. This is the API boundary the uh-core/uh-ai
-/// crates consume at merge time.
-#[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)] // the mirrored `AgentSessionRuntimeConfig` API shape is deliberate
-pub struct RuntimeConfig {
+/// Where this launch runs: the directories, resolved once, from the flags,
+/// the environment and the cwd-scoped settings, plus those settings
+/// themselves.
+///
+/// The settings manager is loaded once here and handed down: every consumer
+/// used to build its own (each build re-read and re-merged both settings
+/// files), so the run could read two different snapshots in one launch.
+#[derive(Clone)]
+pub struct Place {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
     pub session_dir: Option<PathBuf>,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub system_prompt: Option<String>,
-    pub append_system_prompt: Vec<String>,
-    pub thinking: Option<uh_types::ai::ModelThinkingLevel>,
-    pub skills: Vec<PathBuf>,
-    pub prompt_templates: Vec<PathBuf>,
-    /// `--background-wait-ms` (`None`: the 10-minute default).
-    pub background_wait_ms: Option<u64>,
+    /// The launch's settings, shared: `agent_dir/settings.json` merged with
+    /// `cwd/.unharnessed/settings.json`.
+    pub settings: std::sync::Arc<uh_core::settings::SettingsManager>,
 }
 
-/// Session selection options that stay client-side.
-#[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)] // the selection's flag set is the deliberate client-side surface
-pub struct SessionOptions {
-    /// `--continue`/`-c`: the launch surfaces the newest saved session for
-    /// the cwd through the agents view (preselected, never a blind reopen)
-    /// and falls back to a fresh session without a candidate.
-    pub continue_recent: bool,
-    pub resume_bare: bool,
-    pub resume: Option<String>,
-    pub fork: Option<String>,
-    pub no_session: bool,
-    pub session_dir: Option<PathBuf>,
-    /// True when `--cwd` selected the working directory; resumed sessions
-    /// then use that directory instead of the header cwd (main.ts
-    /// `explicitCwdOverride`).
-    pub cwd_from_flag: bool,
+impl std::fmt::Debug for Place {
+    /// The paths and whether the settings carry load errors: the manager
+    /// itself holds the whole document and has no terse rendering.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Place")
+            .field("cwd", &self.cwd)
+            .field("agent_dir", &self.agent_dir)
+            .field("session_dir", &self.session_dir)
+            .finish_non_exhaustive()
+    }
 }
 
-/// Everything the CLI hands to the runtime, mirroring what `main.ts` computes
-/// before entering the mode runners.
+/// The launch: the parsed command line, plus the directories it resolved to.
+///
+/// The flags are read from [`Launch::cli`] where they are used instead of
+/// being copied into a second structure, so a new flag costs its clap
+/// declaration and its read site, and nothing else.
+#[derive(Debug)]
+pub struct Launch {
+    pub cli: Args,
+    pub place: Place,
+}
+
+/// Everything the CLI hands to the runtime.
 #[derive(Debug)]
 pub struct RunOptions {
     pub app_mode: AppMode,
-    pub config: RuntimeConfig,
-    pub session: SessionOptions,
+    pub launch: Launch,
+    /// The opening messages: the positional words, then the piped stdin / `@file`
+    /// text folded into a single first prompt.
     pub messages: Vec<String>,
-    pub file_args: Vec<String>,
-    #[allow(clippy::option_option)]
-    pub list_models: Option<Option<String>>,
     /// The combined first prompt (stdin + @file text + first message).
     pub initial_message: Option<String>,
     /// The `@file` image attachments for the initial prompt (TS
     /// `initialImages`; only the non-interactive prompt path sends them -
     /// the interactive initial-message image arm is not yet wired).
     pub initial_images: Vec<uh_agent::types::ImageContent>,
-    /// The deferred piped-stdin read (`None` in ACP mode, which keeps
-    /// stdin for the transport, or when stdin is a TTY / the idle window
-    /// is disabled): started at launch so its idle window overlaps the
-    /// engine build, joined just before the initial message is built.
-    pub deferred_stdin: Option<crate::piped_stdin::DeferredStdinRead>,
     /// The launch again, for the agent process the terminal UI starts.
     pub agent: AgentLaunch,
 }
@@ -104,7 +110,7 @@ pub struct RunOptions {
 /// with the launch's own options, in the folder it was launched in (a
 /// relative `--cwd` then names the same folder again). The argv is
 /// deferred to the interactive mode, the only one that starts an agent.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentLaunch {
     /// The launch's argv, still unexpanded: only the mode that starts an
     /// agent pays the three command-line clones (see
@@ -113,64 +119,20 @@ pub struct AgentLaunch {
     pub dir: PathBuf,
 }
 
-/// Build the runtime config from parsed args, mirroring `runtimeConfigFromArgs`.
-pub fn runtime_config_from_args(
-    parsed: &Args,
-    cwd: PathBuf,
-    agent_dir: PathBuf,
-    session_dir: Option<PathBuf>,
-) -> RuntimeConfig {
-    // isLocalPath: only npm:/git:/github:/http(s):/ssh: sources are not local;
-    // everything else resolves against the session cwd (utils/paths.ts).
-    let is_local_path = |value: &str| {
-        let trimmed = value.trim();
-        !(trimmed.starts_with("npm:")
-            || trimmed.starts_with("git:")
-            || trimmed.starts_with("github:")
-            || trimmed.starts_with("http:")
-            || trimmed.starts_with("https:")
-            || trimmed.starts_with("ssh:"))
-    };
-    let resolve_cli_path = |paths: &[String]| -> Vec<PathBuf> {
-        paths
-            .iter()
-            .map(|value| {
-                if is_local_path(value) {
-                    if std::path::Path::new(value).is_absolute() {
-                        PathBuf::from(value)
-                    } else {
-                        cwd.join(value)
-                    }
-                } else {
-                    PathBuf::from(value)
-                }
-            })
-            .collect()
-    };
-    let skills = resolve_cli_path(&parsed.skills);
-    let prompt_templates = resolve_cli_path(&parsed.prompt_templates);
-    // The resolved launch shape, ids and paths only (no prompt, no key).
+/// Record the resolved launch shape: ids and paths only (no prompt, no key).
+pub fn trace_launch(launch: &Launch) {
     tracing::info!(
         target: "harness.cli",
         event = "cli_mode",
-        mode = parsed.mode.map_or("auto", Mode::as_str),
-        cwd = %cwd.display(),
-        agent_dir = %agent_dir.display(),
-        session_dir = session_dir.as_ref().map_or_else(|| "-".to_string(), |dir| dir.display().to_string()),
-        provider = parsed.provider.as_deref().unwrap_or("-"),
-        model = parsed.model.as_deref().unwrap_or("-"),
+        mode = launch.cli.mode.map_or("auto", Mode::as_str),
+        cwd = %launch.place.cwd.display(),
+        agent_dir = %launch.place.agent_dir.display(),
+        session_dir = launch
+            .place
+            .session_dir
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |dir| dir.display().to_string()),
+        provider = launch.cli.provider.as_deref().unwrap_or("-"),
+        model = launch.cli.model.as_deref().unwrap_or("-"),
     );
-    RuntimeConfig {
-        cwd,
-        agent_dir,
-        session_dir,
-        provider: parsed.provider.clone(),
-        model: parsed.model.clone(),
-        system_prompt: parsed.system_prompt.clone(),
-        append_system_prompt: parsed.append_system_prompt.clone(),
-        thinking: parsed.thinking,
-        skills,
-        prompt_templates,
-        background_wait_ms: parsed.background_wait_ms,
-    }
 }

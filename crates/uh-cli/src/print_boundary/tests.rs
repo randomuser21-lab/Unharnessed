@@ -74,26 +74,16 @@ async fn faux_engine_with_settings(
             ))
         })
         .expect("a session manager");
+    // The test engine never routes image turns and boots no kernel: both are
+    // the engine default (TS tests run the same un-configured defaults).
     let engine = create_session(SessionEngineConfig {
-        // The test engine never routes image turns (TS tests run the same
-        // un-configured image-model default).
-        image_model_router: None,
         cwd: dir.path().to_path_buf(),
         agent_dir,
-        mcp_manager: None,
         model: Some(agent_model),
-        thinking_level: None,
         stream_fn: Some(stream_fn),
-        tools: Vec::new(),
-        custom_system_prompt: None,
-        prompt_guidelines: Vec::new(),
         session_manager: Some(session_manager),
-        additional_skill_paths: Vec::new(),
-        additional_prompt_paths: Vec::new(),
-        extra_builtin_skill_overrides: Vec::new(),
         model_info: Some(model.clone()),
-        prewarm_ipython_kernel: None,
-        queued_steering_probe: None,
+        ..Default::default()
     })
     .await
     .expect("the faux session assembles");

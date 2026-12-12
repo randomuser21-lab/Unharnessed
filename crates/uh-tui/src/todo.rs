@@ -146,7 +146,10 @@ pub(crate) fn draw(
     let wide = WIDE_MAX
         .min(usize::from(column))
         .max(WIDE_MIN.min(usize::from(column)));
-    let rows = rows(state.unwrap_or(&TodoState::default()), wide.saturating_sub(4));
+    let rows = rows(
+        state.unwrap_or(&TodoState::default()),
+        wide.saturating_sub(4),
+    );
     let shown = rows.len().min(room).min(ROWS_MAX);
     float::panel(canvas, area, wide, &rows[..shown])
 }

@@ -68,19 +68,16 @@ impl SessionEngine {
     /// Returns an error when the full history cannot be read, or when
     /// `entry_id` is not on the current branch.
     pub async fn rewind_to(&self, entry_id: &str) -> anyhow::Result<()> {
-        // Ledger and todo ahead of the session to match the host-handler
-        // lock order (ledger/todo -> session).
-        let mut ledger = self.ledger_driver.lock().await;
+        // Todo ahead of the session to match the host-handler lock order
+        // (todo -> session).
         let mut todo = self.todo_driver.lock().await;
         self.session.rewind_to(entry_id).await?;
         let persistence = self.session.shared_persistence();
         let artifact_dir = {
             let session = persistence.lock().await;
             todo.reload_from_branch(&session);
-            ledger.reload_from_branch(&session);
             session.get_session_artifact_dir()
         };
-        drop(ledger);
         drop(todo);
         // Restore the kernel namespace to the rewound point. After the session
         // lock is released so the kernel request never runs under it.

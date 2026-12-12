@@ -1,9 +1,7 @@
-//! Initial message composition for non-interactive runs, ported from
-//! `cli/initial-message.ts`.
+//! Initial message composition for non-interactive runs.
 
 /// Combine stdin content, @file text, and the first CLI message into a single
-/// initial prompt, mirroring `buildInitialMessage`. The first message is
-/// consumed from `messages` in place.
+/// initial prompt. The first message is consumed from `messages` in place.
 pub fn build_initial_message(
     messages: &mut Vec<String>,
     file_text: Option<&str>,

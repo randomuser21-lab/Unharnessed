@@ -68,10 +68,16 @@ fn agent_response_hook_to_ai(
     )
 }
 
+/// The switchable provider target a running engine reads per call: the
+/// composition passes it in so a picker model switch swaps the live target
+/// (TS `setModel`'s stream re-registration). Defined once here because both
+/// the in-process print runtime and the ACP daemon hand each other values.
+pub type ProviderTargetSlot = std::sync::Arc<std::sync::RwLock<Option<ProviderTarget>>>;
+
 /// The mutable provider target a live session's stream reads per call:
 /// daemon `set_model` swaps it without rebuilding the session, and the
 /// provider-failover switch swaps it for the switched-to provider.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderTarget {
     pub api_key: Option<String>,
     pub model: Model,
@@ -81,6 +87,21 @@ pub struct ProviderTarget {
     /// `set_model` carries them through to the stream the same way the
     /// build-time resolution does.
     pub headers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+// Manual `Debug`: this is a credential carrier (api_key plus composed request
+// headers), and every other one in the tree redacts. A `{:?}` of it must never
+// be the reason a key lands in a log.
+impl std::fmt::Debug for ProviderTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderTarget")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("model", &self.model)
+            .field("service_tier", &self.service_tier)
+            .field("headers", &self.headers.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// A real uh-ai provider stream adapter for the agent loop, reading its
@@ -527,5 +548,46 @@ mod tests {
         assert_eq!(usage.output, 0);
         assert_eq!(usage.cost.total, 0.0);
         registration.unregister();
+    }
+
+    #[test]
+    fn the_provider_targets_debug_hides_its_credentials() {
+        let target = super::ProviderTarget {
+            api_key: Some("sk-LIVE-SECRET".to_string()),
+            model: uh_types::ai::Model {
+                id: "m".to_string(),
+                name: "m".to_string(),
+                api: "openai-completions".to_string(),
+                provider: "p".to_string(),
+                base_url: "https://x/v1".to_string(),
+                reasoning: false,
+                thinking_level_map: None,
+                input: vec![uh_types::ai::ModelInput::Text],
+                cost: uh_types::ai::ModelCost {
+                    input: 0.0.into(),
+                    output: 0.0.into(),
+                    cache_read: 0.0.into(),
+                    cache_write: 0.0.into(),
+                },
+                featured: None,
+                context_window: 1,
+                max_tokens: 1,
+                headers: None,
+                compat: None,
+            },
+            service_tier: None,
+            headers: Some(
+                [("Authorization".to_string(), "Bearer sk-SECRET2".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+        };
+        let printed = format!("{target:?}");
+        assert!(!printed.contains("sk-LIVE-SECRET"), "api_key: {printed}");
+        assert!(!printed.contains("sk-SECRET2"), "headers: {printed}");
+        assert!(
+            printed.contains("\"m\""),
+            "the model still identifies the target"
+        );
     }
 }

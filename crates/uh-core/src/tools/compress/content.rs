@@ -43,7 +43,8 @@
 
 /// The literal how-to the refusals restate, so a model that sent the wrong
 /// shape is told the right one.
-pub const CONTENT_HOW_TO: &str = "compress takes ONE 'content' STRING holding every range: each block starts with its \
+pub const CONTENT_HOW_TO: &str =
+    "compress takes ONE 'content' STRING holding every range: each block starts with its \
 'mNNNNN–mNNNNN optional topic' header line followed by that block's summary \
 markdown. Batch every range into one call.";
 
@@ -238,10 +239,7 @@ fn header(line: &str) -> Result<Option<(String, Option<String>)>, ParseError> {
             header: trimmed.to_string(),
         });
     }
-    Ok(Some((
-        refs,
-        (!topic.is_empty()).then(|| topic.to_string()),
-    )))
+    Ok(Some((refs, (!topic.is_empty()).then(|| topic.to_string()))))
 }
 
 /// The byte index just after the refs part of a line, or `None` when the line
@@ -296,7 +294,9 @@ fn one_ref(line: &str, from: usize) -> Option<usize> {
 
 /// Strip one accepted separator, longest first (the grammar's own set).
 fn strip_separator(text: &str) -> Option<&str> {
-    for separator in ["...", "..", "\u{2026}", "\u{2013}", "\u{2014}", "\u{2212}", "\u{ff0d}", "-", "~"] {
+    for separator in [
+        "...", "..", "\u{2026}", "\u{2013}", "\u{2014}", "\u{2212}", "\u{ff0d}", "-", "~",
+    ] {
         if let Some(rest) = text.strip_prefix(separator) {
             return Some(rest);
         }
@@ -360,7 +360,11 @@ mod tests {
     // 2: a first line with no ref is not a compress call.
     #[test]
     fn c02_prose_without_a_header_is_refused() {
-        for content in ["hello", "## Notes\nsummary text", "no refs here at all\nsummary"] {
+        for content in [
+            "hello",
+            "## Notes\nsummary text",
+            "no refs here at all\nsummary",
+        ] {
             assert_eq!(parse(content).expect_err("refused"), ParseError::NoHeader);
         }
     }
@@ -430,9 +434,8 @@ mod tests {
     // 8: several blocks split on each header, in the model's order.
     #[test]
     fn c08_several_blocks() {
-        let request = request(
-            "m00100–m00110 part A\n## A\nsummary A\nm00200–m00220 part B\nsummary B",
-        );
+        let request =
+            request("m00100–m00110 part A\n## A\nsummary A\nm00200–m00220 part B\nsummary B");
         assert_eq!(request.ranges, "m00100–m00110, m00200–m00220");
         assert_eq!(request.topic, "part A");
         assert_eq!(

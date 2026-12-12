@@ -214,7 +214,11 @@ mod tests {
         // and what the user had set is gone with the first opening, so the
         // folds are not: the key must not come back to what it was.
         folds.toggle_all();
-        assert_ne!(folds.print(1), before.0, "back where it was, it is not the same key");
+        assert_ne!(
+            folds.print(1),
+            before.0,
+            "back where it was, it is not the same key"
+        );
 
         // The conversation goes back to before turn 2: what turn 2 had is gone
         // with it, and a turn that comes back there is not the one that left.

@@ -15,39 +15,43 @@
     clippy::cast_precision_loss
 )]
 
-//! uh-cli: the `unharnessed` binary. The argument surface, command routing,
-//! help output, and validation are faithful ports of the TypeScript product's
-//! `packages/coding-agent/src/main.ts` and `src/cli/*.ts`. Runtime execution
-//! lives behind the typed [`mode::RunOptions`] boundary, driven by
-//! [`main_with_runtime`] over [`PrintRuntime`].
+//! uh-cli: the `unharnessed` binary. It owns the argument surface, command
+//! routing, help output and validation. Runtime execution lives behind the
+//! typed [`mode::RunOptions`] boundary, driven by [`main_with_runtime`] over
+//! the mode dispatch in [`print_runtime`].
+//!
+//! The CLI was ported from a TypeScript product; comments still name its
+//! files (`main.ts`, `cli/*.ts`) to explain where a counterintuitive
+//! behaviour comes from. None of them is a file in this repository.
 
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/uh-cli/README.md).
 pub(crate) mod args;
-pub(crate) mod command_registry;
+pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod file_processor;
-pub(crate) mod fuzzy;
-pub(crate) mod global_flags;
 pub(crate) mod image_load;
 pub(crate) mod initial_message;
 pub(crate) mod list_models;
 pub(crate) mod mcp_command;
 pub(crate) mod mode;
-pub(crate) mod prompt_command;
 pub(crate) mod public_command;
+pub(crate) mod runtime;
 pub(crate) mod timed;
 use std::path::PathBuf;
 
 pub(crate) mod piped_stdin;
 pub(crate) mod print_boundary;
+/// The scripted-provider seam, for verification runs only: compiled out of
+/// every release binary, so `UNHARNESSED_FAUX_SCRIPT` cannot replace the
+/// model in a shipped build.
+#[cfg(debug_assertions)]
 pub(crate) mod print_faux;
 pub(crate) mod print_image_route;
 pub(crate) mod print_rows;
 pub mod print_runtime;
 pub(crate) mod print_session_command;
 pub(crate) mod print_surface;
-pub use print_runtime::PrintRuntime;
 
 /// Install the process-wide harness diagnostic log
 /// (`<agentDir>/logs/harness.jsonl`, `UNHARNESSED_LOG` to filter,
@@ -72,6 +76,16 @@ pub fn init_logging() -> Option<PathBuf> {
 /// decided (0 for help/list/prompt dumps) instead of a panic. Returns
 /// `false` when the line could not be written, so multi-line dumps can
 /// stop early rather than re-trying a dead pipe.
+/// Write one rendered page. clap's `render_help` already ends with a newline,
+/// so a page is written as-is: [`stdout_line`] would leave a blank line under
+/// every page.
+pub(crate) fn stdout_page(text: &str) -> bool {
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(text.as_bytes()).is_ok()
+}
+
 pub(crate) fn stdout_line(text: &str) -> bool {
     use std::io::Write as _;
     let stdout = std::io::stdout();
@@ -138,14 +152,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         argc = args.len(),
         log = uh_log::log_path().map_or_else(|| "-".to_string(), |path| path.display().to_string()),
     );
-    let offline_mode = args.iter().any(|arg| arg == "--offline")
-        || crate::config::is_truthy_env_flag(
-            std::env::var(crate::config::ENV_OFFLINE).ok().as_deref(),
-        );
-    if offline_mode {
-        std::env::set_var(crate::config::ENV_OFFLINE, "1");
-    }
-
     // Install-time kernel preparation (TS cli-main.ts): the installer invokes
     // `unharnessed --unharnessed-bootstrap` after extracting a release, so
     // the venv is ready before the first session.
@@ -163,37 +169,45 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
 
     let parsed = args::parse_args(&args);
     if !parsed.diagnostics.is_empty() {
+        // Every parse diagnostic is fatal: print them all, then stop, so a
+        // launch never runs with half a command line.
         for diagnostic in &parsed.diagnostics {
-            let label = if diagnostic.is_error {
-                "Error"
-            } else {
-                "Warning"
-            };
-            crate::stderr_line(&format!("{label}: {}", diagnostic.message));
+            crate::stderr_line(&format!("Error: {}", diagnostic.message));
         }
-        if parsed.diagnostics.iter().any(|d| d.is_error) {
-            return Ok(1);
-        }
+        return Ok(1);
+    }
+
+    // A clap subcommand runs and exits before any session is assembled.
+    if let Some(invocation) = parsed.mcp.clone() {
+        return match invocation.run() {
+            Ok(message) => {
+                crate::stdout_line(&message);
+                Ok(0)
+            }
+            Err(error) => {
+                crate::stderr_line(&format!("Error: {error}"));
+                Ok(1)
+            }
+        };
+    }
+
+    // `completions <shell>` and `man`: clap matched the verb, so serve the
+    // document here instead of starting a session that answers nothing. The
+    // parse is the only reader of the argv — a second, earlier one that looked
+    // at the first word only missed the verb behind a global flag.
+    if let Some(document) = parsed.document.clone() {
+        return completions::serve(&document);
     }
 
     let app_mode = mode::AppMode::resolve(&parsed, std::io::stdin().is_terminal());
-
-    if parsed.resume_bare && app_mode != mode::AppMode::Interactive {
-        return Err(
-            "--resume without a session selector requires an interactive terminal".to_string(),
-        );
-    }
 
     if parsed.version {
         crate::stdout_line(crate::config::version());
         return Ok(0);
     }
-    if parsed.help {
-        crate::stdout_line(&command_registry::format_top_level_help());
-        return Ok(0);
-    }
 
-    if parsed.mode == Some(args::Mode::Acp) && !parsed.file_args.is_empty() {
+    // `app_mode` was resolved just above: one decision, not a second test.
+    if app_mode == mode::AppMode::Acp && !parsed.file_args.is_empty() {
         return Err("@file arguments are not supported in ACP mode".to_string());
     }
 
@@ -201,9 +215,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         let mut conflicting_flags: Vec<&str> = Vec::new();
         if parsed.continue_ {
             conflicting_flags.push("--continue");
-        }
-        if parsed.has_resume() {
-            conflicting_flags.push("--resume");
         }
         if parsed.no_session {
             conflicting_flags.push("--no-session");
@@ -240,6 +251,11 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     };
 
     let agent_dir = crate::config::get_agent_dir();
+    // The launch's settings, loaded once: the session dir and the image
+    // handling below read this manager, and the runtime reads the same one
+    // instead of building its own copies.
+    let settings =
+        std::sync::Arc::new(uh_core::settings::SettingsManager::create(&cwd, &agent_dir));
     // No whole-table lease sweep here: it walked (and, for every provably
     // dead owner, guard-locked and renamed) the shared lease table before
     // the first byte of output, on every mode's startup path - the `-p` and
@@ -255,16 +271,16 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         .or_else(crate::config::get_session_dir_env_override)
         // main.ts sessionDir resolution: the cwd-scoped settings manager is
         // consulted after the flag and env overrides, before the default.
-        .or_else(|| uh_core::settings::SettingsManager::create(&cwd, &agent_dir).get_session_dir());
+        .or_else(|| settings.get_session_dir());
 
     let mut cli_messages = parsed.messages.clone();
     // TS main's startup branches read piped stdin for every mode but the
     // stdio-protocol one (acp keeps stdin for the transport),
     // with the idle window so an open, silent pipe cannot hang the boot.
-    // The reader starts now and is joined after the engine build (just
+    // The reader starts now and is finished after the engine build (just
     // before the initial message), so the idle window overlaps startup
     // instead of blocking the first output on a silent pipe.
-    let mut deferred_stdin = if app_mode == mode::AppMode::Acp {
+    let mut piped_stdin = if app_mode == mode::AppMode::Acp {
         None
     } else {
         piped_stdin::spawn_piped_stdin(piped_stdin::resolve_stdin_idle_timeout_ms(
@@ -279,8 +295,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
     let (file_text, initial_images) = if parsed.file_args.is_empty() {
         (None, Vec::new())
     } else {
-        let auto_resize =
-            uh_core::settings::SettingsManager::create(&cwd, &agent_dir).get_image_auto_resize();
+        let auto_resize = settings.get_image_auto_resize();
         match file_processor::process_file_arguments(&parsed.file_args, &cwd, auto_resize) {
             Ok(processed) => (
                 Some(processed.text).filter(|text| !text.is_empty()),
@@ -293,81 +308,76 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
             }
         }
     };
-    let stdin_content = deferred_stdin
-        .as_mut()
-        .and_then(piped_stdin::DeferredStdinRead::finish);
+    let stdin_content = piped_stdin.take().and_then(piped_stdin::StdinRead::finish);
     let initial_message = initial_message::build_initial_message(
         &mut cli_messages,
         file_text.as_deref(),
         stdin_content.as_deref(),
     );
     // Only the terminal UI starts an agent, so the launch keeps its argv
-    // unexpanded: the `-p`/`--json`/ACP paths never clone the command line
+    // unexpanded: the `-p`/`--mode json`/ACP paths never clone the command line
     // three times before their first output.
-    let agent_launch = AgentLaunchArgs::capture(&args, &parsed);
+    let agent_launch = AgentLaunchArgs::capture(&parsed);
     let agent = mode::AgentLaunch {
         launch: agent_launch,
         dir: launched_in,
     };
+    let launch = mode::Launch {
+        cli: parsed,
+        place: mode::Place {
+            cwd,
+            agent_dir,
+            session_dir,
+            settings,
+        },
+    };
+    mode::trace_launch(&launch);
     let options = mode::RunOptions {
         app_mode,
-        config: mode::runtime_config_from_args(&parsed, cwd, agent_dir, session_dir.clone()),
-        session: mode::SessionOptions {
-            continue_recent: parsed.continue_,
-            resume_bare: parsed.resume_bare,
-            resume: parsed.resume.clone(),
-            fork: parsed.fork.clone(),
-            no_session: parsed.no_session,
-            session_dir,
-            cwd_from_flag: parsed.cwd.is_some(),
-        },
+        launch,
         messages: cli_messages,
         initial_message,
         initial_images,
-        file_args: parsed.file_args.clone(),
-        list_models: parsed.list_models,
         agent,
-        deferred_stdin,
     };
 
-    Ok(print_runtime::PrintRuntime.run(&options))
+    Ok(print_runtime::run(&options))
 }
 
-/// The launch's argv, kept unexpanded until the terminal UI asks for it.
+/// The launch's parsed options, kept unexpanded until the terminal UI asks
+/// for them.
 ///
-/// `args::agent_args` clones the whole command line once per conversation
-/// kind, so building the three copies up front made every `-p`/`--json`/ACP
-/// run pay for an agent it never starts. The expansion is a pure function
-/// of the captured argv, so deferring it to `run_interactive` - the one
-/// mode that starts an agent - produces exactly what the eager version did.
-#[derive(Debug, Clone, Default)]
+/// `args::agent_args` builds three child command lines, so building them up
+/// front made every `-p`/`--mode json`/ACP run pay for an agent it never starts.
+/// The expansion is a pure function of the parsed options, so deferring it
+/// to `run_interactive` - the one mode that starts an agent - produces
+/// exactly what the eager version did.
+#[derive(Debug, Clone)]
 pub struct AgentLaunchArgs {
-    args: Vec<String>,
     parsed: Box<args::Args>,
 }
 
 impl AgentLaunchArgs {
-    /// Capture what the expansion reads: `args` is the post-routing argv
-    /// (after the public-command rewrites), exactly what the eager version
-    /// expanded. An empty capture (the `Default` a `RunOptions` literal
-    /// gets) expands to the bare `--mode acp` the agent always needs.
+    /// Capture what the expansion reads. An empty capture (the `Default` a
+    /// `RunOptions` literal gets) expands to the bare `--mode acp` the agent
+    /// always needs.
     #[must_use]
-    pub fn capture(args: &[String], parsed: &args::Args) -> Self {
+    pub fn capture(parsed: &args::Args) -> Self {
         Self {
-            args: args.to_vec(),
             parsed: Box::new(parsed.clone()),
         }
     }
 
     /// The argv the terminal UI starts its agent with (`--mode acp`): the
     /// launch's own options, then the same for another conversation than
-    /// the launch's - a new one, and a saved one (`--resume=<file>`).
+    /// the launch's - a new one, and a saved one (the terminal UI adds the
+    /// internal `--unharnessed-resume=<file>` selector to that copy).
     #[must_use]
     pub fn expand(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
         (
-            args::agent_args(&self.args, &self.parsed, args::AgentOn::Launch),
-            args::agent_args(&self.args, &self.parsed, args::AgentOn::New),
-            args::agent_args(&self.args, &self.parsed, args::AgentOn::Saved),
+            args::agent_args(&self.parsed, args::AgentOn::Launch),
+            args::agent_args(&self.parsed, args::AgentOn::New),
+            args::agent_args(&self.parsed, args::AgentOn::Saved),
         )
     }
 }
@@ -377,19 +387,13 @@ impl AgentLaunchArgs {
 /// the bootstrap error text and exit 1 (the installer surfaces them and the
 /// retry happens on first Python use).
 fn run_runtime_bootstrap() -> Result<i32, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    match runtime.block_on(uh_core::kernel::ensure_kernel_python(
-        uh_core::kernel::EnsureKernelPythonOptions::default(),
-    )) {
-        Ok(python) => {
-            crate::stdout_line(&format!("kernel python: {}", python.display()));
-            Ok(0)
-        }
-        Err(error) => Err(format!("{error:#}")),
-    }
+    let python = crate::runtime::block_on(async {
+        uh_core::kernel::ensure_kernel_python(uh_core::kernel::EnsureKernelPythonOptions::default())
+            .await
+            .map_err(|error| format!("{error:#}"))
+    })?;
+    crate::stdout_line(&format!("kernel python: {}", python.display()));
+    Ok(0)
 }
 
 /// Format an io error the way Node.js prints it for the same syscall, so the

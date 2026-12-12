@@ -7,9 +7,7 @@
 //! of billion-context (MIT, github.com/ranxianglei/billion-context @935d3ae);
 //! no code is ported.
 
-use super::{
-    atomic_write_durable, parse_session_entries, validate_entry_refs, FileEntry, Path,
-};
+use super::{atomic_write_durable, parse_session_entries, validate_entry_refs, FileEntry, Path};
 
 pub(super) fn serialize_entry(entry: &FileEntry) -> String {
     serde_json::to_string(entry).unwrap_or_default()

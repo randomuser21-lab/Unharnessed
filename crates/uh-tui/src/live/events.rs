@@ -1,7 +1,7 @@
 use super::{
     io, message, Came, Click, Cow, Duration, Event, Instant, Job, KeyEventKind, MouseEvent,
-    MouseEventKind, PathBuf, Phase, Pick, RecvTimeoutError, Session, SystemTime, Told, TryRecvError,
-    BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
+    MouseEventKind, PathBuf, Phase, Pick, RecvTimeoutError, Session, SystemTime, Told,
+    TryRecvError, BATCH, FRAME, FRAME_LEAST, IDLE, SAID, SETTLE,
 };
 
 impl Session {

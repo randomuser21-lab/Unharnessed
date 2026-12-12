@@ -21,9 +21,11 @@ mod tests {
     //! 15. the hit set is not deterministic / `limit` is ignored;
     //! 16. the status estimate counts the masked rows;
     //! 17. the status/nudge ranges are positional;
-    //! 18. a foldable run straddles an active block.
-    use crate::session_engine::compact_session::acp::*;
+    //! 18. a foldable run straddles an active block;
+    //! 19. a block a rewind left behind is counted active, so the status and
+    //!     `_meta` announce a fold that masks nothing.
     use crate::session::manager::SessionManager;
+    use crate::session_engine::compact_session::acp::*;
     use std::sync::Arc;
     use uh_types::session::AgentMessage;
 
@@ -134,6 +136,15 @@ mod tests {
         (session, refs)
     }
 
+    /// 12 rows of 2 000 tokens: big enough that the planner's protection
+    /// (last 3 entries / last 5 000 tokens, coverage floor 1 250) leaves an
+    /// offerable run, which the 700-token session above cannot.
+    fn foldable_big() -> (SessionManager, Vec<String>) {
+        let mut session = session();
+        let refs = seed(&mut session, 12, 2_000);
+        (session, refs)
+    }
+
     fn folded() -> (SessionManager, Vec<String>) {
         let (mut session, refs) = foldable();
         fold(&mut session, &format!("{}–{}", refs[0], refs[2]), SUMMARY);
@@ -195,17 +206,15 @@ mod tests {
     async fn t03_an_unknown_block_aborts_before_any_write() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let error = acp_decompress(
-            &rt,
-            &["b1".to_string(), "b99".to_string()],
-            &[],
-            None,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let error = acp_decompress(&rt, &["b1".to_string(), "b99".to_string()], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("no block b99"), "{error}");
-        assert!(error.contains("known: b1"), "the error names what exists: {error}");
+        assert!(
+            error.contains("known: b1"),
+            "the error names what exists: {error}"
+        );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "nothing was written");
     }
@@ -268,7 +277,10 @@ mod tests {
         assert!(out.contains("marker-1"), "the ref's own row:\n{out}");
         assert!(!out.contains("marker-0"), "not its neighbour:\n{out}");
         assert!(!out.contains("marker-3"), "{out}");
-        assert!(out.contains("folded into b1"), "it says what hides it: {out}");
+        assert!(
+            out.contains("folded into b1"),
+            "it says what hides it: {out}"
+        );
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "a ref never unmasks a block");
     }
@@ -298,7 +310,10 @@ mod tests {
         let out = acp_decompress(&rt, &[], &[refs[0].clone()], None)
             .await
             .unwrap();
-        assert!(out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"), "{out}");
+        assert!(
+            out.contains("[... 9000 chars omitted (total 20000 bytes) ...]"),
+            "{out}"
+        );
         assert!(out.contains("head of the log"), "{out}");
     }
 
@@ -327,7 +342,11 @@ mod tests {
         assert!(written.contains("marker-2"), "{written}");
         let session = rt.session.lock().await;
         assert_eq!(state_rows(&session), 0, "toFile does not unmask");
-        assert_eq!(session.active_context().folded.len(), 3, "nothing came back");
+        assert_eq!(
+            session.active_context().folded.len(),
+            3,
+            "nothing came back"
+        );
     }
 
     // 12 + 13: search reads folded originals (not just summaries) and names
@@ -419,37 +438,51 @@ mod tests {
         );
     }
 
-    // 17: every range the status offers is named by its rows' real refs, and a
-    // fold moves the positions away from the refs it prints.
+    // 17 (R6): every range the status offers is named by its rows' real refs
+    // AND is one the planner would actually fold: the last 3 entries / last
+    // 5 000 tokens are never offered, and neither is a run under the coverage
+    // floor. The old readout offered the whole head including the protected
+    // tail, i.e. advice `compress` refused.
     #[tokio::test]
     async fn t17_the_foldable_ranges_are_real_refs() {
-        let (session, refs) = foldable();
+        let (session, refs) = foldable_big();
         let rt = test_runtime(session);
         let mut session = rt.session.lock().await;
         let status = acp_status(&rt, &session);
         assert!(
-            status.contains(&format!("foldable: {}–{}", refs[0], refs[11])),
+            status.contains(&format!("foldable: {}–{}", refs[0], refs[8])),
             "{status}"
         );
-        // Fold the middle rows: a fold line now holds a POSITION no ref names,
-        // so a positional label would drift.
+        for protected in &refs[9..] {
+            assert!(
+                !status.contains(protected),
+                "the protected tail is offered: {status}"
+            );
+        }
+        // Fold the middle rows: a fold line now sits where refs[1]–refs[2] were,
+        // so the head and the body are offered on their own, by ref, never by
+        // position.
         fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
         let status = acp_status(&rt, &session);
         assert!(
-            status.contains(&format!("foldable: {}–{}", refs[3], refs[11])),
+            status.contains(&format!("foldable: {}–{}", refs[0], refs[0])),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!("foldable: {}–{}", refs[3], refs[8])),
             "{status}"
         );
         assert!(
             !status.contains("foldable: m00001–m00009"),
-            "the range is named by refs, never by position: {status}"
+            "no positional label: {status}"
         );
     }
 
-    // 18: a run never straddles an active block: the head before it and the
-    // body after it are offered on their own.
+    // 18 (R6): a run never straddles an active block: the visible rows before
+    // and after it are offered as separate runs.
     #[tokio::test]
     async fn t18_a_run_never_straddles_an_active_block() {
-        let (session, refs) = foldable();
+        let (session, refs) = foldable_big();
         let rt = test_runtime(session);
         let mut session = rt.session.lock().await;
         fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
@@ -463,7 +496,7 @@ mod tests {
             "{ranges:?}"
         );
         assert!(
-            ranges.contains(&(refs[3].clone(), refs[11].clone())),
+            ranges.contains(&(refs[3].clone(), refs[8].clone())),
             "{ranges:?}"
         );
         for (start, end) in ranges {
@@ -479,8 +512,132 @@ mod tests {
     async fn an_empty_selector_is_an_error() {
         let (session, _refs) = folded();
         let rt = test_runtime(session);
-        let error = acp_decompress(&rt, &[], &[], None).await.unwrap_err().to_string();
+        let error = acp_decompress(&rt, &[], &[], None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("blockIds"), "{error}");
         assert!(error.contains("refs"), "{error}");
+    }
+
+    // 19 (failure 19, reversing R8): a REWIND BEFORE A BLOCK. The block is
+    // journaled and still answers `decompress b1` ("covers rows this branch no
+    // longer holds"), but the served branch folds nothing, so the status and
+    // `_meta.unharnessed.context.blocks` — one `ContextStatus`, two renderings
+    // — must stop counting it active at the same moment the masked numbers go
+    // to zero. Counting the journal made the same line say "1 active block(s)
+    // mask 0 entries".
+    #[tokio::test]
+    async fn t19_a_block_a_rewind_left_behind_is_not_counted_active() {
+        let (session, refs) = folded();
+        let rt = test_runtime(session);
+        {
+            let mut session = rt.session.lock().await;
+            let before = session
+                .retained_entries()
+                .iter()
+                .find(|entry| entry.ref_id().as_deref() == Some(refs[0].as_str()))
+                .expect("the first covered row")
+                .id()
+                .expect("row id")
+                .to_string();
+            // The rewind target sits BEFORE the block's own row, so the branch
+            // holds neither the fold line nor a mask.
+            session.branch(&before);
+        }
+        {
+            let session = rt.session.lock().await;
+            let status = acp_context_status(&rt, &session);
+            let text = acp_status(&rt, &session);
+            assert_eq!(status.blocks, Vec::<String>::new(), "{text}");
+            assert_eq!(status.masked_entries, 0, "{text}");
+            assert_eq!(status.saved_tokens(), 0, "{text}");
+            assert!(text.contains("compressed: 0 active block(s)"), "{text}");
+            assert!(text.contains("mask 0 entr"), "{text}");
+        }
+        // The journal still owns the block: the receipt keeps saying why it
+        // brings nothing back on this branch.
+        let out = acp_decompress(&rt, &["b1".to_string()], &[], None)
+            .await
+            .unwrap();
+        assert!(out.contains("no longer holds"), "{out}");
+        // And a branch that holds the fold line counts it again: the count is
+        // the served view's, so it follows the branch back.
+        {
+            let mut session = rt.session.lock().await;
+            let tip = session
+                .retained_entries()
+                .last()
+                .expect("the folded session's last row")
+                .id()
+                .expect("row id")
+                .to_string();
+            session.branch(&tip);
+        }
+        let session = rt.session.lock().await;
+        let status = acp_context_status(&rt, &session);
+        assert_eq!(
+            status.blocks,
+            vec!["b1".to_string()],
+            "a branch holding the block"
+        );
+        assert_eq!(status.masked_entries, 3, "the three covered rows");
+    }
+
+    // 20 (R5): the status threshold is the live trigger's: the CONFIGURED
+    // reserve plus the request's output budget, not the default reserve and a
+    // zero output budget.
+    #[tokio::test]
+    async fn t20_the_status_threshold_uses_the_configured_reserve_and_output_budget() {
+        let (session, _refs) = foldable();
+        let rt = test_runtime(session).with_threshold(4_096, 8_000);
+        let session = rt.session.lock().await;
+        let status = acp_status(&rt, &session);
+        // min(0.95 * 100 000, 100 000 - 8 000 - 4 096) = 87 904.
+        assert!(status.contains("(threshold 87904)"), "{status}");
+    }
+
+    // 21 (R7): a write failure on block 2 keeps block 1 and names it, so the
+    // caller rebuilds instead of leaving journal and loop divergent.
+    #[test]
+    fn t21_a_mid_batch_transition_failure_reports_what_landed() {
+        let (applied, failure) = apply_expansions(&["b1", "b2", "b3"], |block_id| {
+            if block_id == "b2" {
+                Err(std::io::Error::other("disk full"))
+            } else {
+                Ok(block_id.to_string())
+            }
+        });
+        assert_eq!(applied, vec!["b1"]);
+        let failure = failure.expect("the failing block is named");
+        assert!(failure.contains("b2"), "{failure}");
+        let (all, none) = apply_expansions(&["b1", "b3"], |id| Ok(id.to_string()));
+        assert_eq!(all, vec!["b1", "b3"]);
+        assert!(none.is_none());
+    }
+
+    // 22 (R9): a character whose lowercase is LONGER in bytes (U+0130) sits
+    // before the match; the snippet still contains the matched needle instead
+    // of drifting by the bytes the lowercase copy added.
+    #[test]
+    fn t22_a_lowercasing_length_change_does_not_shift_the_snippet() {
+        // 100 U+0130 before the match: each lowercases to two bytes, so the
+        // lowercased copy is 100 bytes LONGER than the original and the old
+        // offset slicing started AFTER the match (RADIUS 80) and never
+        // contained it.
+        let content = format!(
+            "{}{} needle lives here",
+            "x".repeat(10),
+            "\u{130}".repeat(100)
+        );
+        let snippet = snippet_around(&content, "needle").expect("a match");
+        assert!(
+            snippet.contains("needle"),
+            "the window missed the match: {snippet}"
+        );
+        assert!(
+            snippet.is_char_boundary(0),
+            "a char boundary was split: {snippet}"
+        );
     }
 }

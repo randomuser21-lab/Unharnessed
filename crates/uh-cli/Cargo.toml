@@ -6,6 +6,9 @@ license.workspace = true
 description = "The unharnessed binary."
 
 [dependencies]
+# Lock policy: no poisoning, one `.lock()` that cannot fail. Already in the
+# lockfile (transitive), so declaring it costs no build.
+parking_lot = "0.12"
 uh-types = { path = "../uh-types" }
 uh-core = { path = "../uh-core" }
 uh-ai = { path = "../uh-ai" }
@@ -22,6 +25,10 @@ serde_json = { workspace = true }
 base64 = "0.22"
 # argv parsing: clap derive is the single source of truth for the flag surface.
 clap = { version = "4", features = ["derive"] }
+# `unharnessed completions <shell>` and `unharnessed man` render that same
+# clap tree (nothing is listed a second time by hand).
+clap_complete = "4"
+clap_mangen = "0.3"
 # MCP `add --url` validation/normalization goes through the `url` crate.
 url = "2"
 

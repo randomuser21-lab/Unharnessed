@@ -946,7 +946,10 @@ mod tests {
                 break (passes, moved.ui.hover);
             }
         };
-        assert_eq!(passes, 1, "the page moved under the pointer, and is laid out once");
+        assert_eq!(
+            passes, 1,
+            "the page moved under the pointer, and is laid out once"
+        );
         // What a full layout makes of that page: the same place, the same fold
         // under the pointer, drawn from nothing (so it settles in two passes).
         let reference = laid_out(&mut chat, &ui, moved.ui.top, Some(cell), now);

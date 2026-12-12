@@ -263,7 +263,12 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             }
             let all = view.rows();
             if all.is_empty() {
-                rows.extend(words("The agent resolves no skill.", Ink::muted(), 0, inner));
+                rows.extend(words(
+                    "The agent resolves no skill.",
+                    Ink::muted(),
+                    0,
+                    inner,
+                ));
             }
             let columns = Columns::of(&all);
             let on = sheet.on(&all).map(|row| row.path.clone());
@@ -288,7 +293,14 @@ pub(crate) fn draw(canvas: &mut Canvas, chat: &Chat, ui: &Ui, sheet: &Sheet) -> 
             ));
         }
     }
-    connect::page(canvas, ui, "Skills", rows, seen, (&sheet.top, &sheet.reveal))
+    connect::page(
+        canvas,
+        ui,
+        "Skills",
+        rows,
+        seen,
+        (&sheet.top, &sheet.reveal),
+    )
 }
 
 #[cfg(test)]
@@ -402,15 +414,17 @@ mod tests {
         let mut canvas = Canvas::new(100, 40);
         draw(&mut canvas, &chat, &Ui::default(), &Sheet::default());
         let shown = flat(&canvas);
-        let row = (shown.find("tidy"))
-            .unwrap_or_else(|| panic!("no row on the screen:\n{shown}"));
+        let row = (shown.find("tidy")).unwrap_or_else(|| panic!("no row on the screen:\n{shown}"));
         let refused = (shown.find("another entry of the skills setting turns it off"))
             .unwrap_or_else(|| panic!("no refusal on the screen:\n{shown}"));
         assert!(row < refused, "the refusal is under its row:\n{shown}");
         let line = (lines(&canvas).into_iter())
             .find(|line| line.starts_with("tidy "))
             .unwrap_or_else(|| panic!("no row's line:\n{shown}"));
-        assert!(line.ends_with("on"), "the state the answer gave it: {line:?}");
+        assert!(
+            line.ends_with("on"),
+            "the state the answer gave it: {line:?}"
+        );
     }
 
     // A skill that fails silently is the worst case this screen exists to
@@ -443,10 +457,12 @@ mod tests {
             .unwrap_or_else(|| panic!("no restart notice:\n{shown}"));
         let folder = (shown.find("~/.agents/skills"))
             .unwrap_or_else(|| panic!("no folders on the screen:\n{shown}"));
-        let row = (shown.find("tidy"))
-            .unwrap_or_else(|| panic!("no row on the screen:\n{shown}"));
+        let row = (shown.find("tidy")).unwrap_or_else(|| panic!("no row on the screen:\n{shown}"));
         assert!(problem < message && message < path, "{shown}");
-        assert!(path < restart && restart < folder && folder < row, "{shown}");
+        assert!(
+            path < restart && restart < folder && folder < row,
+            "{shown}"
+        );
         // Said once: not on every row.
         assert_eq!(shown.matches("A change applies").count(), 1, "{shown}");
     }

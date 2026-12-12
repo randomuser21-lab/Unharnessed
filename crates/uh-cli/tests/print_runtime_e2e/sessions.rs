@@ -48,45 +48,6 @@ fn print_mode_no_session_writes_nothing() {
 }
 
 #[test]
-fn print_mode_resume_appends_to_the_same_session_file() {
-    let home = isolated_home();
-    let script = serde_json::json!({ "responses": ["first answer"] });
-    let (stdout, stderr, code) = run_in_home(home.path(), &["-p", "first"], &script);
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "first answer\n");
-    let files = session_files(home.path());
-    assert_eq!(files.len(), 1);
-
-    let session_id = read_entries(&files[0])[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let before = read_entries(&files[0]).len();
-
-    // A uuid-v7 prefix selects the saved session; the run continues it.
-    let selector = &session_id[..8];
-    let script = serde_json::json!({ "responses": ["second answer"] });
-    let (stdout, stderr, code) = run_in_home(
-        home.path(),
-        &["--resume", selector, "-p", "second"],
-        &script,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "second answer\n");
-
-    let after_files = session_files(home.path());
-    assert_eq!(after_files.len(), 1, "resume reuses the saved session");
-    let entries = read_entries(&after_files[0]);
-    assert!(entries.len() > before, "new messages were appended");
-    let texts: Vec<&str> = entries
-        .iter()
-        .filter(|entry| entry["type"] == "message")
-        .filter_map(|entry| entry["message"]["content"][0]["text"].as_str())
-        .collect();
-    assert!(texts.contains(&"second"));
-}
-
-#[test]
 fn print_mode_continue_recent_reuses_the_latest_session() {
     let home = isolated_home();
     let script = serde_json::json!({ "responses": ["one"] });
@@ -102,24 +63,6 @@ fn print_mode_continue_recent_reuses_the_latest_session() {
         session_files(home.path()).len(),
         1,
         "continue reuses the saved session"
-    );
-}
-
-#[test]
-fn print_mode_resume_unknown_selector_fails_with_browse_hint() {
-    let home = isolated_home();
-    let script = serde_json::json!({ "responses": [] });
-    let (stdout, stderr, code) =
-        run_in_home(home.path(), &["--resume", "deadbeef", "-p", "hi"], &script);
-    assert_eq!(code, 1);
-    assert_eq!(stdout, "");
-    assert!(
-        stderr.contains("No session found matching 'deadbeef'"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("Open unharnessed and press left-arrow to browse sessions."),
-        "stderr: {stderr}"
     );
 }
 

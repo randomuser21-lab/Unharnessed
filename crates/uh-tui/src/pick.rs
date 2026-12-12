@@ -43,7 +43,10 @@ pub(crate) enum Pick {
     /// The models' menu opened from the settings screen, for one of the
     /// agent's keys: what it picks is written to that key instead of the
     /// session's model.
-    Setting { key: String, models: Models },
+    Setting {
+        key: String,
+        models: Models,
+    },
     Effort,
 }
 

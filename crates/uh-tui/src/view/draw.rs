@@ -32,8 +32,8 @@ use super::hit::{Area, Hit, Screen};
 use super::kept::{key, still, Head, Kept, KeptTurn, Key};
 use super::state::{Edited, Editing, Menu, Ui, Waiting};
 use super::{
-    CODE_ROWS, GONE, LEAD, LEAVES, MARGIN, MENU_MAX, MENU_MIN, MENU_ROWS, OUTPUT_ROWS,
-    PANEL_FROM, QUEUE_ROWS, QUIET, RAIL, ROOMY_FROM, SAID, THOUGHT_ROWS, TOP,
+    CODE_ROWS, GONE, LEAD, LEAVES, MARGIN, MENU_MAX, MENU_MIN, MENU_ROWS, OUTPUT_ROWS, PANEL_FROM,
+    QUEUE_ROWS, QUIET, RAIL, ROOMY_FROM, SAID, THOUGHT_ROWS, TOP,
 };
 
 pub(crate) mod composer;
@@ -73,7 +73,12 @@ pub(crate) fn draw(
         let mut screen = settings::draw(canvas, chat, ui, sheet);
         // The models' menu opens over the page, for a key that holds a model.
         if let Some(pick) = &ui.pick {
-            let area = (MARGIN, TOP + 2, h.saturating_sub(1), connect::column(canvas));
+            let area = (
+                MARGIN,
+                TOP + 2,
+                h.saturating_sub(1),
+                connect::column(canvas),
+            );
             if let Some((_, spots)) = pick::draw(canvas, pick, chat, ui, area) {
                 screen.spots.extend(spots);
             }
@@ -688,16 +693,17 @@ fn transcript(chat: &Chat, ui: &Ui, width: usize, now: f64, kept: &mut Kept) -> 
         kept.with = drawn;
     }
     let mut parts: Vec<Part> = Vec::new();
-    let mut place = |rows: usize, turn: Option<usize>, lines: Option<Vec<Line>>, key: Option<Key>| {
-        let end = parts.last().map_or(0, |part| part.from + part.rows);
-        parts.push(Part {
-            from: if end > 0 { end + BETWEEN } else { 0 },
-            rows,
-            turn,
-            lines,
-            key,
-        });
-    };
+    let mut place =
+        |rows: usize, turn: Option<usize>, lines: Option<Vec<Line>>, key: Option<Key>| {
+            let end = parts.last().map_or(0, |part| part.from + part.rows);
+            parts.push(Part {
+                from: if end > 0 { end + BETWEEN } else { 0 },
+                rows,
+                turn,
+                lines,
+                key,
+            });
+        };
     // Whether any fold is on its way, looked at once for the whole frame: a turn
     // that is still then costs no search of the fold set.
     let folds_moving = ui.folds.moving(ui.wall);
@@ -1086,9 +1092,7 @@ fn item_lines(
                     .collect::<Vec<Line>>(),
             )
         }
-        Kind::Compaction { .. } => {
-            Rc::new(compaction(item, Fold::Item(index, at), ui, width, now))
-        }
+        Kind::Compaction { .. } => Rc::new(compaction(item, Fold::Item(index, at), ui, width, now)),
         Kind::ContextFold { .. } => Rc::new(context_fold(item, Fold::Item(index, at), ui, width)),
         Kind::Kernel { restored: true } => {
             let words = glyphs("Python kernel restored", Ink::text(), 0);
@@ -1199,7 +1203,11 @@ fn context_fold(item: &Item, fold: Fold, ui: &Ui, width: usize) -> Vec<Line> {
         chevron(open > 0.5),
         glyphs(
             &format!(" {block_id}"),
-            if *expanded { Ink::muted() } else { Ink::accent() },
+            if *expanded {
+                Ink::muted()
+            } else {
+                Ink::accent()
+            },
             0,
         ),
     ]);

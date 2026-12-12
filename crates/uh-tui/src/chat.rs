@@ -337,7 +337,8 @@ pub(crate) struct Chat {
     /// The open session's id, as the agent gave it.
     pub session: Option<String>,
     /// The saved conversation the session writes to, as the agent names
-    /// it: its id and its file, either of which `--resume` takes.
+    /// it: its id and its file, either of which a saved-conversation
+    /// launch takes.
     pub saved: Option<(String, String)>,
     /// The plan panel's state, read on a signal rather than on a frame.
     pub plan: crate::todo::Panel,
@@ -644,7 +645,10 @@ mod tests {
                     "the launch's answer is not the history screen's"
                 );
                 if id == 1 {
-                    assert_eq!(after, before, "the launch's answer leaves the screen as it was");
+                    assert_eq!(
+                        after, before,
+                        "the launch's answer leaves the screen as it was"
+                    );
                 } else {
                     assert_eq!(
                         after.as_deref(),
@@ -659,7 +663,9 @@ mod tests {
         let mut chat = Chat::default();
         chat.sent(0.0, &request(3));
         chat.received(0.0, &answer(3, "saved"));
-        assert!(chat.history.is_none(), "an unrecorded answer changes nothing");
+        assert!(
+            chat.history.is_none(),
+            "an unrecorded answer changes nothing"
+        );
     }
 }
-

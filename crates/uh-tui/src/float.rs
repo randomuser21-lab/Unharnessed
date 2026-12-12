@@ -24,7 +24,10 @@ impl Row {
 
     /// A row of glyphs built elsewhere, not a heading.
     pub(crate) fn plain(glyphs: Vec<Glyph>) -> Row {
-        Row { glyphs, head: false }
+        Row {
+            glyphs,
+            head: false,
+        }
     }
 }
 

@@ -56,6 +56,10 @@ mod recent_state_anchor;
 // the tests glob).
 mod prepare;
 pub use prepare::{prepare_compaction, CompactSkip, CompactionPreparation};
+
+// The cut's resolution against the fold journal (`des-model` D3): a base
+// compaction never cuts through an active block's coverage.
+mod block_cut;
 // The session-cut test seam is re-exported for the tests glob only (prod has no
 // `compute_cut` re-export).
 #[cfg(test)]
@@ -141,6 +145,24 @@ fn message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
 fn context_tokens(entries: &[FileEntry], leaf_id: Option<&str>) -> u64 {
     let context = crate::session::build_session_context(entries, leaf_id);
     estimate_context_tokens(&context.messages).tokens
+}
+
+/// The post-compaction ceiling a re-anchored cut must respect: the compaction
+/// exists to bring the context back under `window - reserve`, so a cut moved
+/// back to keep an active block whole is accepted only while the retained tail
+/// still fits that ceiling. Beyond it the block is retired instead, and the
+/// compaction still reaches its target.
+///
+/// An unknown window (0) falls back to [`super::compaction::DEFAULT_CONTEXT_WINDOW`]
+/// like the threshold arithmetic does; the reserve is the session's resolved
+/// `compaction.reserveTokens`.
+fn post_compaction_ceiling(options: &CompactOptions<'_>) -> u64 {
+    let window = if options.model.context_window == 0 {
+        super::compaction::DEFAULT_CONTEXT_WINDOW
+    } else {
+        options.model.context_window
+    };
+    window.saturating_sub(options.settings.reserve_tokens)
 }
 
 /// The loaded rows on the leaf's ancestor path, in file order. A local
@@ -244,7 +266,32 @@ pub async fn execute_compaction(
             return Ok(CompactOutcome::Skipped(skip.user_message()));
         }
     };
-    let cut = preparation.cut;
+    // D3 (`des-model`, LE POINT DE RUPTURE): a base compaction may not cut
+    // through an active block's coverage. The cut is resolved against the
+    // journal BEFORE anything is summarized: a stranded block either re-anchors
+    // the cut back to its coverage head (the whole fold stays served, accepted
+    // only while the retained tail still fits the post-compaction ceiling) or is
+    // journaled `retired` once the compaction commits, so the journal never
+    // claims an active coverage nobody serves.
+    let plan = block_cut::resolve_cut_around_blocks(
+        &entries,
+        preparation.cut,
+        preparation.boundary_start,
+        post_compaction_ceiling(&options),
+    );
+    if plan.cut != preparation.cut || !plan.retired.is_empty() {
+        super::compaction_trace::trace(
+            "compact.block_cut",
+            &serde_json::json!({
+                "decision": if plan.retired.is_empty() { "shifted" } else { "retired" },
+                "naturalCut": preparation.cut.first_kept_entry_index,
+                "chosenCut": plan.cut.first_kept_entry_index,
+                "variant": if plan.cut.is_split_turn { "split-turn" } else { "turn" },
+                "retired": plan.retired,
+            }),
+        );
+    }
+    let cut = plan.cut;
     let previous_summary = preparation.previous_summary;
     let recent_state_anchor = preparation.recent_state_anchor;
     let first_kept_entry = entries
@@ -496,7 +543,7 @@ pub async fn execute_compaction(
 
     // The summarizer resolved while the run was aborted: the compaction is
     // cancelled before it commits (TS `_performCompaction`'s
-    // `if (signal.aborted) throw` between the summary and the ledger).
+    // `if (signal.aborted) throw` between the summary and the persist).
     if options
         .abort
         .is_some_and(uh_agent::abort::AbortSignal::is_aborted)
@@ -520,10 +567,6 @@ pub async fn execute_compaction(
     // flush through the sink here, in the final summary's own order. A
     // client accumulating every delta therefore holds precisely the text
     // the settled `compaction_end` carries.
-    // The task ledger is spliced MECHANICALLY: the summarizer was told to
-    // preserve it, but its output is lossy by design. What the model wrote
-    // with `ledger.*` comes back verbatim, not as the summarizer's guess.
-    let ledger_block = crate::ledger::ledger_block(session.active_ledger_state().as_ref());
     if let Some(sink) = options.summary_delta.as_ref() {
         let mut remainder = match &turn_prefix_slice {
             Some(prefix) => split_summary("", &prefix.summary),
@@ -533,10 +576,6 @@ pub async fn execute_compaction(
             &details.read_files,
             &details.modified_files,
         ));
-        if let Some(block) = &ledger_block {
-            remainder.push_str("\n\n");
-            remainder.push_str(block);
-        }
         if !remainder.is_empty() {
             sink(&remainder);
         }
@@ -552,10 +591,6 @@ pub async fn execute_compaction(
         &details.read_files,
         &details.modified_files,
     ));
-    if let Some(block) = &ledger_block {
-        summary.push_str("\n\n");
-        summary.push_str(block);
-    }
     let mut slices = vec![history_slice];
     if let Some(prefix) = turn_prefix_slice {
         slices.push(prefix);
@@ -573,6 +608,27 @@ pub async fn execute_compaction(
     // `fromHook`, `customInstructions` and `usage` ride on the durable row alongside the summary, boundary,
     // and token count.
     session.append_compaction(entry.clone())?;
+    // The compaction is committed; the cut now decides what the journal must
+    // say about the blocks it could not keep whole. One `retired` event per
+    // stranded block — never a mutation — so a restart folds the same journal
+    // the run served.
+    for block_id in &plan.retired {
+        match session.append_compression_block_state(
+            &crate::context::CompressionBlockState::retired(block_id),
+        ) {
+            Ok(_) => super::compaction_trace::trace(
+                "compact.block_retired",
+                &serde_json::json!({ "blockId": block_id }),
+            ),
+            Err(error) => tracing::warn!(
+                event = "compaction_block_retire_failed",
+                block_id = %block_id,
+                error = %error,
+                "a base compaction cut through an active block and the retired \
+                 transition could not be journaled"
+            ),
+        }
+    }
     super::compaction_trace::trace(
         "compact.entry_appended",
         &serde_json::json!({

@@ -59,7 +59,7 @@ over an agent process of its own.
   templates, the skills under the name the agent has for them
   (`/skill:<name>`; its built-in ones are its own business), then the
   screen's own (`/new`, `/history`, `/model`, `/effort`, `/todo`, `/panel`,
-  `/btw`, `/quit`). A row each: the name, what it takes, what it does. What is
+  `/settings`, `/skills`, `/btw`, `/quit`). A row each: the name, what it takes, what it does. What is
   typed keeps the ones whose name has it, those that start with it first;
   a skill is found by its short name too, `/history` and `/quit` by
   `/resume` and `/exit`. The arrows choose one; Tab writes its name and a
@@ -173,13 +173,24 @@ over an agent process of its own.
   provider's name, whether a credential is configured for it, and a local
   server's models). The list is read again with
   `_unharnessed/providers/reload` each time the models menu opens, so a
-  `models.json` edited by hand is picked up without leaving the
+  `models.toml` edited by hand is picked up without leaving the
   conversation. There is no providers' screen and no `/login`: the API
-  key lives in the user's `models.json`, edited by hand.
-- **The settings** (`settings.rs`), from the agent's `_unharnessed/settings/get`:
-  the effective settings and their defaults, read where they are used (the
-  image model, whether images are blocked, whether they are shrunk). Their
-  screen is gone; the file is edited by hand.
+  key lives in the user's `models.toml`, edited by hand.
+- **The settings** (`settings.rs`), over the agent's `_unharnessed/settings/*`
+  and `skills/*` methods. `/settings` opens the screen in the conversation's
+  place: one row per key the agent reports, whether the file sets it or the
+  agent's default does, the eight that only apply at the next start marked as
+  such, and the whole file's errors above the rows when it could not be read.
+  The twelve writable ones are a switch, a bounded number typed in its row, the
+  preset's three words, or a model picked from the models' menu; a write goes
+  to the agent, which is what refuses it, and the refusal shows under its row
+  while the row keeps what it had. `/skills` lists the skills the agent finds,
+  each with its source (the agent's own, the user's, a folder, the project) and
+  its state: a skill turned off but still running says `on → off` rather than
+  one of the two, since skills load when the agent starts. What keeps a skill
+  from loading is listed above them, with its file. Enter turns a skill on or
+  off through `_unharnessed/skills/set`, and the answer is what the rows show.
+  A screen is left with Esc; nothing but its command opens one.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
   (`session/set_config_option`). A click on the bar's model or
   `/model` opens the models over the message box: each with its
@@ -196,7 +207,7 @@ over an agent process of its own.
   refuses is put back and told in the conversation.
 - **The saved conversations** (`history.rs`): "History"
   on the wordmark's row, `/resume` or `/history` opens their
-  screen in the conversation's place, and `--resume` alone starts on it.
+  screen in the conversation's place.
   The folder's conversations (`session/list`), the newest first, each
   with the start of its first message and how long ago it was written to;
   the open one has the check; from eight on a field filters them, and

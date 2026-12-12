@@ -100,7 +100,10 @@ pub enum AcpEngineEvent {
         gain: u64,
     },
     /// A context nudge was armed for the next request.
-    ContextNudge { band: u64, text: String },
+    ContextNudge {
+        band: u64,
+        text: String,
+    },
     /// The forced compaction turn was admitted.
     ContextCompactionRequest {
         band: Option<u64>,

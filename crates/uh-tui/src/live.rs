@@ -41,7 +41,7 @@ use crate::connect::Spot;
 use crate::desk::{self, Click, Desk, FRAME, FRAME_LEAST};
 use crate::draft::Draft;
 use crate::files;
-use crate::history::{self, History};
+use crate::history;
 use crate::kernel::{Phase, TAIL_LINES};
 use crate::mention::{self, Paths};
 use crate::message::{self, Attached, Message, MOST, UNNAMED};
@@ -54,10 +54,10 @@ use crate::view::{Edited, Editing, Ui};
 mod events;
 mod keys;
 mod menus;
-mod setting;
-mod skills;
 mod protocol;
 mod queue;
+mod setting;
+mod skills;
 mod switch;
 
 /// How often the screen is drawn again while something breathes but the
@@ -110,16 +110,14 @@ pub struct Image {
 pub struct Start {
     pub launch: Launch,
     /// The agent's arguments for another conversation than the launch's:
-    /// a new one, and a saved one (`--resume=<file>` is added to them).
+    /// a new one, and a saved one (the internal
+    /// `--unharnessed-resume=<file>` selector is added to them).
     pub fresh: Vec<String>,
     pub saved: Vec<String>,
     /// The session's folder.
     pub cwd: String,
     /// The agent was launched on a saved conversation: it comes back first.
     pub resumes: bool,
-    /// The launch left the conversation to choose (`--resume` alone): the
-    /// session opens on the saved ones.
-    pub choose: bool,
     /// The message the launch came with, and its images: sent first. Then
     /// the launch's other messages, each in its turn.
     pub first: Option<String>,
@@ -530,7 +528,10 @@ fn new_session(start: Start, agent: Agent, tell: Tell, comes: Receiver<Came>, ui
         chat: Chat::default(),
         agent: Some(agent),
         stage: Stage::Fresh,
-        owed: start.choose,
+        // The launch no longer opens the saved conversations by itself: the
+        // CLI's resume selector names the conversation, and `/history` is
+        // the way to the screen.
+        owed: false,
         commands: Arc::default(),
         edit: None,
         pending_side: None,
@@ -590,8 +591,6 @@ pub fn run(start: Start) -> i32 {
     let reader = reader(tell.clone());
     let mut ui = Ui {
         commands: Arc::new(slash::with_own(&[])),
-        // `--resume` alone: the saved conversations, to choose from.
-        history: start.choose.then(History::default),
         ..Ui::default()
     };
     for text in &start.then {
@@ -620,10 +619,13 @@ pub fn run(start: Start) -> i32 {
         return 1;
     }
     // Its file is written at its first prompt.
-    if let Some((id, _)) =
-        (session.chat.saved.as_ref()).filter(|(_, file)| Path::new(file).exists())
+    if session
+        .chat
+        .saved
+        .as_ref()
+        .is_some_and(|(_, file)| Path::new(file).exists())
     {
-        println!("To come back to this conversation: unharnessed --resume {id}");
+        println!("To come back to this conversation: /resume in this terminal.");
     }
     match played {
         Ok(()) => 0,
@@ -706,7 +708,10 @@ mod tests {
         // The frame the test put there is still the only one: the send gave up
         // rather than wait for room that never came.
         assert!(
-            matches!(comes.recv_timeout(Duration::from_millis(100)), Ok(Came::Gone)),
+            matches!(
+                comes.recv_timeout(Duration::from_millis(100)),
+                Ok(Came::Gone)
+            ),
             "the queue is as leaving left it"
         );
         assert!(comes.try_recv().is_err(), "nothing else was queued");
@@ -726,14 +731,21 @@ mod tests {
             "a frame that fits nowhere waits instead of being dropped"
         );
         // The loop takes one frame: room comes, and the waiting frame lands.
-        assert!(comes.recv_timeout(Duration::from_secs(1)).is_ok(), "one frame left");
         assert!(
-            went.recv_timeout(Duration::from_secs(5)).expect("room came"),
+            comes.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "one frame left"
+        );
+        assert!(
+            went.recv_timeout(Duration::from_secs(5))
+                .expect("room came"),
             "the frame is sent once there is room"
         );
         sending.join().unwrap();
         assert!(
-            matches!(comes.recv_timeout(Duration::from_secs(1)), Ok(Came::Files(_))),
+            matches!(
+                comes.recv_timeout(Duration::from_secs(1)),
+                Ok(Came::Files(_))
+            ),
             "the frame that waited is on the queue"
         );
     }

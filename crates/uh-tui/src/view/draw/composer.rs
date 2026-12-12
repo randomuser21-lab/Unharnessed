@@ -586,24 +586,56 @@ fn aside(chat: &Chat, room: usize, left: (usize, usize)) -> Option<Aside> {
     let rungs: [(bool, [Part; 4]); 8] = [
         (
             true,
-            [(&context, false), (&cost, true), (&compact_at, false), (&speed, false)],
+            [
+                (&context, false),
+                (&cost, true),
+                (&compact_at, false),
+                (&speed, false),
+            ],
         ),
         (
             true,
-            [(&numbers, false), (&cost, true), (&compact_at, false), (&speed, false)],
+            [
+                (&numbers, false),
+                (&cost, true),
+                (&compact_at, false),
+                (&speed, false),
+            ],
         ),
         (
             true,
-            [(&numbers, false), (&cost, true), (&compact_short, false), (&speed, false)],
+            [
+                (&numbers, false),
+                (&cost, true),
+                (&compact_short, false),
+                (&speed, false),
+            ],
         ),
         (
             true,
-            [(&numbers, false), (&cost, true), (&compact_short, false), (&[], false)],
+            [
+                (&numbers, false),
+                (&cost, true),
+                (&compact_short, false),
+                (&[], false),
+            ],
         ),
-        (true, [(&numbers, false), (&cost, true), (&[], false), (&[], false)]),
-        (true, [(&numbers, false), (&[], false), (&[], false), (&[], false)]),
-        (true, [(&[], false), (&[], false), (&[], false), (&[], false)]),
-        (false, [(&[], false), (&[], false), (&[], false), (&[], false)]),
+        (
+            true,
+            [(&numbers, false), (&cost, true), (&[], false), (&[], false)],
+        ),
+        (
+            true,
+            [(&numbers, false), (&[], false), (&[], false), (&[], false)],
+        ),
+        (
+            true,
+            [(&[], false), (&[], false), (&[], false), (&[], false)],
+        ),
+        (
+            false,
+            [(&[], false), (&[], false), (&[], false), (&[], false)],
+        ),
     ];
     let stop_w = width(&stop);
     let (whole, parts) = (rungs.iter()).find(|(whole, parts)| {
@@ -644,7 +676,8 @@ fn spent(usage: Option<Usage>) -> Vec<Glyph> {
 /// never reuse a prompt, and a permanent `saved $0.00` is noise in a bar that
 /// has to fit in one row.
 fn saved(usage: Option<Usage>) -> Vec<Glyph> {
-    let Some(usage) = usage.filter(|usage| usage.cache_saved.is_finite() && usage.cache_saved > 0.0)
+    let Some(usage) =
+        usage.filter(|usage| usage.cache_saved.is_finite() && usage.cache_saved > 0.0)
     else {
         return Vec::new();
     };
@@ -773,4 +806,3 @@ fn chip(mut glyphs: Vec<Glyph>, lit: bool) -> Vec<Glyph> {
     }
     glyphs
 }
-

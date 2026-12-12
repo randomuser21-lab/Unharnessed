@@ -145,7 +145,6 @@ pub(crate) struct Paths {
     ranked: Mutex<Ranked>,
 }
 
-
 /// A file of the folder that matches the query `find` ranked, and how well.
 #[derive(Clone, Copy, Debug)]
 struct Hit {
@@ -201,8 +200,13 @@ impl Ranked {
         if grew {
             let lower = &paths.lower;
             self.hits.retain_mut(|hit| {
-                match rank_from(&lower[hit.file], paths.masks[hit.file], hit.at, hit.grade, &asked)
-                {
+                match rank_from(
+                    &lower[hit.file],
+                    paths.masks[hit.file],
+                    hit.at,
+                    hit.grade,
+                    &asked,
+                ) {
                     Some((grade, at)) => {
                         (hit.grade, hit.at) = (grade, at);
                         true
@@ -401,13 +405,7 @@ fn rank_text(path: &str, from: u8, asked: &Asked) -> Option<u8> {
 /// query this one grew from — a rank only stays or gets worse, so the checks
 /// below `from` are skipped, and the letters found before are not looked for
 /// again (they ended at `at`). `have` is the characters the path holds.
-fn rank_from(
-    path: &str,
-    have: u32,
-    at: usize,
-    from: u8,
-    asked: &Asked,
-) -> Option<(u8, usize)> {
+fn rank_from(path: &str, have: u32, at: usize, from: u8, asked: &Asked) -> Option<(u8, usize)> {
     // A path without one of the query's characters holds no part of it.
     if asked.need & !have != 0 {
         return None;
@@ -676,8 +674,8 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         let typed = [
-            "m", "ma", "mai", "main", "main/", "main/x", "m", "ma", "", "r", "re", "rea",
-            "read", "d", "dr", "dra", "drai", "drain", "é", "é/", "ü",
+            "m", "ma", "mai", "main", "main/", "main/x", "m", "ma", "", "r", "re", "rea", "read",
+            "d", "dr", "dra", "drai", "drain", "é", "é/", "ü",
         ];
         let growing = Paths::of(files.clone());
         for query in typed {
@@ -699,7 +697,9 @@ mod tests {
         }
         // A menu that filled up on files holding the query, then emptied as it
         // grew: the file whose letters are only in order is still offered.
-        let mut thinned: Vec<String> = (0..SHOWN + 20).map(|at| format!("abc/{at:03}.rs")).collect();
+        let mut thinned: Vec<String> = (0..SHOWN + 20)
+            .map(|at| format!("abc/{at:03}.rs"))
+            .collect();
         thinned.push("a/x/b/c/d.rs".to_string());
         let growing = Paths::of(thinned.clone());
         for query in ["abc", "abcd", "abc", "a", "ab", "abc"] {

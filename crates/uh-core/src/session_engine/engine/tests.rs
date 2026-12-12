@@ -170,3 +170,167 @@ async fn create_session_registers_ipython_tool() {
         "tools: {names:?}"
     );
 }
+
+// The `compaction.preset` knob (`balanced | aggressive | conservative`): a
+// settings value the settings UI exposes and documents, whose failure list is
+// written here before the code.
+//
+//  1. a preset is exposed and documented but no code reads it, so `aggressive`
+//     folds exactly like `balanced` (the knob lies);
+//  2. `conservative` does not keep more (neither a larger reserve nor a larger
+//     resident tail);
+//  3. `balanced` / no preset drifts from the engine's historical defaults;
+//  4. an explicitly set `reserveTokens` is overridden by the preset;
+//  5. an explicitly set `keepRecentTokens` is overridden by the preset;
+//  6. a typo'd preset (`"yolo"`) does not fall back to the defaults (it would
+//     take the budgets down with it).
+mod compaction_preset {
+    use super::*;
+
+    /// One engine built from a session settings document written to
+    /// `agent_dir/settings.json` (the real loader path the daemon and the CLI
+    /// take), and the compaction budgets it resolved. Each call registers its
+    /// own faux provider under a unique model id, so the process-global faux
+    /// seam never collides with a sibling test.
+    async fn resolved(
+        settings: serde_json::Value,
+    ) -> crate::session_engine::compaction::CompactionSettings {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = format!("preset-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let registration =
+            uh_ai::faux::register_faux_provider(uh_ai::faux::RegisterFauxProviderOptions {
+                models: Some(vec![uh_ai::faux::FauxModelDefinition {
+                    id: id.clone(),
+                    name: Some("Preset Model".to_string()),
+                    reasoning: Some(false),
+                    input: Some(vec![uh_types::ai::ModelInput::Text]),
+                    cost: None,
+                    context_window: Some(200_000),
+                    max_tokens: Some(4_096),
+                }]),
+                ..Default::default()
+            });
+        let model = registration.get_model();
+        let stream_fn =
+            crate::session_engine::provider_adapter::real_stream_fn(None, model.clone());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        std::fs::write(
+            dir.path().join("agent").join("settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
+        let engine = create_session(SessionEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir: dir.path().join("agent"),
+            model: Some(uh_agent::types::Model::from(model)),
+            stream_fn: Some(stream_fn),
+            tools: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let resolved = engine.session.compaction_settings();
+        drop(engine);
+        registration.unregister();
+        resolved
+    }
+
+    fn defaults() -> crate::session_engine::compaction::CompactionSettings {
+        crate::session_engine::compaction::CompactionSettings::default()
+    }
+
+    /// (1), (2), (3): each preset moves the two existing knobs in its stated
+    /// direction, and `balanced` (or no preset at all) is the engine default.
+    #[tokio::test]
+    async fn each_preset_moves_the_folding_budgets_in_its_stated_direction() {
+        let baseline = defaults();
+        let balanced =
+            resolved(serde_json::json!({ "compaction": { "preset": "balanced" } })).await;
+        assert_eq!(balanced, baseline);
+
+        let unset = resolved(serde_json::json!({})).await;
+        assert_eq!(unset, baseline);
+
+        // (1) aggressive: fold earlier, keep a smaller resident tail.
+        let aggressive =
+            resolved(serde_json::json!({ "compaction": { "preset": "aggressive" } })).await;
+        assert!(
+            aggressive.keep_recent_tokens < baseline.keep_recent_tokens,
+            "aggressive keeps {} vs {}",
+            aggressive.keep_recent_tokens,
+            baseline.keep_recent_tokens
+        );
+        assert!(
+            aggressive.reserve_tokens < baseline.reserve_tokens,
+            "aggressive reserves {} vs {}",
+            aggressive.reserve_tokens,
+            baseline.reserve_tokens
+        );
+
+        // (2) conservative: keep more, reserve more.
+        let conservative =
+            resolved(serde_json::json!({ "compaction": { "preset": "conservative" } })).await;
+        assert!(
+            conservative.keep_recent_tokens > baseline.keep_recent_tokens,
+            "conservative keeps {} vs {}",
+            conservative.keep_recent_tokens,
+            baseline.keep_recent_tokens
+        );
+        assert!(
+            conservative.reserve_tokens > baseline.reserve_tokens,
+            "conservative reserves {} vs {}",
+            conservative.reserve_tokens,
+            baseline.reserve_tokens
+        );
+    }
+
+    /// (4), (5): a preset is a DEFAULT, never an override — each explicitly set
+    /// knob wins, and the knob left unset still follows the preset.
+    #[tokio::test]
+    async fn explicitly_set_budgets_win_over_the_preset() {
+        let baseline = defaults();
+        let preset =
+            resolved(serde_json::json!({ "compaction": { "preset": "aggressive" } })).await;
+        let explicit = resolved(serde_json::json!({
+            "compaction": {
+                "preset": "aggressive",
+                "reserveTokens": 12_345,
+                "keepRecentTokens": 6_789
+            }
+        }))
+        .await;
+        assert_eq!(explicit.reserve_tokens, 12_345);
+        assert_eq!(explicit.keep_recent_tokens, 6_789);
+        // Each knob alone: the other keeps following the preset.
+        let only_reserve = resolved(serde_json::json!({
+            "compaction": { "preset": "aggressive", "reserveTokens": 12_345 }
+        }))
+        .await;
+        assert_eq!(only_reserve.reserve_tokens, 12_345);
+        assert_eq!(only_reserve.keep_recent_tokens, preset.keep_recent_tokens);
+        assert_ne!(only_reserve.keep_recent_tokens, baseline.keep_recent_tokens);
+        let only_tail = resolved(serde_json::json!({
+            "compaction": { "preset": "conservative", "keepRecentTokens": 6_789 }
+        }))
+        .await;
+        assert_eq!(only_tail.keep_recent_tokens, 6_789);
+        let conservative =
+            resolved(serde_json::json!({ "compaction": { "preset": "conservative" } })).await;
+        assert_eq!(only_tail.reserve_tokens, conservative.reserve_tokens);
+    }
+
+    /// (6): a wrong preset value unsets the preset alone (the lenient
+    /// deserializer's contract); the budgets stay the defaults and the rest of
+    /// the `compaction` block survives.
+    #[tokio::test]
+    async fn a_typo_preset_falls_back_to_the_defaults() {
+        let resolved = resolved(serde_json::json!({
+            "compaction": { "preset": "yolo", "enabled": true }
+        }))
+        .await;
+        assert_eq!(resolved, defaults());
+        assert!(resolved.enabled);
+    }
+}
