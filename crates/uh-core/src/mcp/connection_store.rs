@@ -198,6 +198,32 @@ fn write_records(
     Ok(())
 }
 
+/// A fresh pending record for one connection (verification fills the rest).
+/// Test-only: the install path that created these went away with the
+/// external service catalog.
+#[cfg(test)]
+pub fn new_pending_record(
+    connection_id: &str,
+    service_id: &str,
+    label: &str,
+    endpoint: &str,
+) -> McpConnectionRecord {
+    let now = super::now_ms();
+    McpConnectionRecord {
+        connection_id: connection_id.to_string(),
+        service_id: service_id.to_string(),
+        endpoint: endpoint.to_string(),
+        label: label.to_string(),
+        status: McpRecordStatus::Pending,
+        created_at: now,
+        updated_at: now,
+        verified_at: None,
+        tool_count: None,
+        last_error: None,
+        attempt_id: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
