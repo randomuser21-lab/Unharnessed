@@ -63,6 +63,9 @@ impl Filter {
                 rejected.push(part.to_string());
             }
         }
+        // Most specific first: `level_enabled` then stops at the first match
+        // instead of walking the whole list on every event and span.
+        directives.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         Self {
             default: default.unwrap_or(LevelFilter::INFO),
             directives,
@@ -102,18 +105,24 @@ impl Filter {
     /// The same decision on the level and target alone, so the precedence
     /// rules are testable without building a callsite.
     pub(crate) fn level_enabled(&self, level: tracing::Level, target: &str) -> bool {
-        let mut best: Option<(usize, LevelFilter)> = None;
         for (prefix, max) in &self.directives {
-            let matches = target == prefix
-                || (target.len() > prefix.len()
-                    && target.starts_with(prefix.as_str())
-                    && target.as_bytes()[prefix.len()] == b':');
-            if matches && best.is_none_or(|(len, _)| prefix.len() > len) {
-                best = Some((prefix.len(), *max));
+            if matches_prefix(target, prefix) {
+                return LevelFilter::from(level) <= *max;
             }
         }
-        LevelFilter::from(level) <= best.map_or(self.default, |(_, max)| max)
+        LevelFilter::from(level) <= self.default
     }
+}
+
+/// Whether a directive target covers a callsite's module path: the path itself,
+/// or a prefix ending on a `::` segment boundary, so `uh_core::mcp` covers
+/// `uh_core::mcp::manager` but never `uh_core::mcp2` (EnvFilter matches that
+/// one, which silently widens a directive).
+fn matches_prefix(target: &str, prefix: &str) -> bool {
+    target == prefix
+        || (target.len() > prefix.len()
+            && target.starts_with(prefix)
+            && target.as_bytes()[prefix.len()] == b':')
 }
 
 /// `off`/`none`/`0` disable the sink; the level names are case-insensitive.
