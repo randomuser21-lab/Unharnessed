@@ -183,15 +183,20 @@ impl Writer {
             return true;
         }
         if let Some(parent) = self.path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+            // The entries carry tool paths and arguments: owner-only, whatever
+            // the umask says.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            if builder.create(parent).is_err() {
                 return false;
             }
         }
-        match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        // `mode` only applies to the creation; an existing file keeps its own.
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&self.path) {
             Ok(file) => {
                 sink.live = Some(file);
                 self.purge();
