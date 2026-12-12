@@ -49,7 +49,13 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(crate) fn next_base(&self) -> EntryBase {
+    /// The ONE place an entry ordinal is attributed: every durable row this
+    /// manager writes takes its `seq` here, so refs are monotone, distinct
+    /// and never reused (a row whose write failed still consumed its `seq`,
+    /// which leaves a gap, never a collision).
+    pub(crate) fn next_base(&mut self) -> EntryBase {
+        let seq = self.next_seq;
+        self.next_seq += 1;
         EntryBase {
             id: Some(if self.window.is_some() {
                 uuid::Uuid::new_v4().to_string()
@@ -58,6 +64,7 @@ impl SessionManager {
             }),
             parent_id: self.leaf_id.clone(),
             timestamp: Some(format_iso_now()),
+            seq: Some(seq),
             rest: uh_types::JsonMap::new(),
         }
     }

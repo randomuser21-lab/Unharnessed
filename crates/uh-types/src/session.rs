@@ -562,6 +562,22 @@ impl FileEntry {
         }
     }
 
+    /// The persisted entry ordinal, when this entry carries one.
+    #[must_use]
+    pub fn seq(&self) -> Option<u64> {
+        match self {
+            FileEntry::Header { .. } => None,
+            FileEntry::Unknown { rest } => rest.get("seq").and_then(Value::as_u64),
+            _ => self.base()?.seq,
+        }
+    }
+
+    /// The ref token (`m00012`) of this entry, when it carries a `seq`.
+    #[must_use]
+    pub fn ref_id(&self) -> Option<String> {
+        self.seq().map(entry_ref)
+    }
+
     /// ISO-8601 entry timestamp; empty string when absent (older v1 lines).
     #[must_use]
     pub fn timestamp(&self) -> &str {
@@ -594,8 +610,24 @@ pub struct EntryBase {
     /// ISO-8601 timestamp.
     #[serde(default)]
     pub timestamp: Option<String>,
+    /// Persisted entry ordinal: monotone, never reused, assigned once by the
+    /// writer's single append point (design from billion-context, MIT,
+    /// github.com/ranxianglei/billion-context @935d3ae: stable refs instead
+    /// of per-request renumbering). It is the stable `mNNNNN` ref that
+    /// compression blocks cover and that the context rebuild annotates, so
+    /// the ref survives compaction, decompression and every later rebuild.
+    /// Absent on sessions written before the ref format; the loader refuses
+    /// those (no migration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(flatten)]
     pub rest: JsonMap,
+}
+
+/// Stable ref token for a persisted entry ordinal (`m00012`).
+#[must_use]
+pub fn entry_ref(seq: u64) -> String {
+    format!("m{seq:05}")
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ fn message_entry(id: &str, parent: &str, message: AgentMessage) -> FileEntry {
             id: Some(id.to_string()),
             parent_id: Some(parent.to_string()),
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     }

@@ -2,7 +2,9 @@
 //! serialized-entry wire, the bounded damage scan, the torn-tail
 //! repair, and the header-validating load.
 
-use super::{atomic_write_durable, parse_session_entries, FileEntry, Path};
+use super::{
+    atomic_write_durable, parse_session_entries, validate_entry_refs, FileEntry, Path,
+};
 
 pub(super) fn serialize_entry(entry: &FileEntry) -> String {
     serde_json::to_string(entry).unwrap_or_default()
@@ -157,9 +159,14 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) {
 /// truncates what it believes is an empty (corrupt) file, so a transient
 /// read failure must never be reported as zero entries.
 ///
+/// A session whose rows carry no entry `seq` is refused outright (no
+/// migration, see [`validate_entry_refs`]): an invented ref would silently
+/// break every block coverage and every annotation that follows.
+///
 /// # Errors
 ///
-/// Returns the read error when the file exists but cannot be read.
+/// Returns the read error when the file exists but cannot be read, and an
+/// `InvalidData` error when the session predates the entry-ref format.
 pub fn load_entries_from_file(
     file_path: &Path,
     repair: bool,
@@ -171,7 +178,14 @@ pub fn load_entries_from_file(
         repair_jsonl_damage(file_path);
     }
     let content = std::fs::read_to_string(file_path)?;
-    Ok(finalize_loaded_entries(parse_session_entries(&content)))
+    let entries = finalize_loaded_entries(parse_session_entries(&content));
+    validate_entry_refs(&entries).map_err(|message| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {message}", file_path.display()),
+        )
+    })?;
+    Ok(entries)
 }
 
 /// Finalize: entries need a valid header first; attributions fold in.

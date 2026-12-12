@@ -254,17 +254,15 @@ fn fork_from_copies_the_branch_under_a_fresh_header() {
     source.append_message(assistant).unwrap();
     let assistant_id = source.get_leaf_id().unwrap().to_string();
     // A git_state row: dropped by the fork, its child re-linked.
+    // The row goes through the manager's single attribution point, like
+    // every row a real writer produces (id, parent, seq).
+    let git_state_base = source.next_base();
     source
         .append_entry(FileEntry::GitState {
             payload: uh_types::session::GitStateEntry {
                 git: GitContext::default(),
             },
-            base: EntryBase {
-                id: Some("gitstate1".to_string()),
-                parent_id: Some(assistant_id.clone()),
-                timestamp: Some(format_iso_now()),
-                rest: serde_json::Map::default(),
-            },
+            base: git_state_base,
         })
         .unwrap();
     source
@@ -347,7 +345,7 @@ fn fork_from_never_rewrites_the_source() {
     let dir = tmp.path().join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("torn.jsonl");
-    let content = "{\"type\":\"session\",\"version\":3,\"id\":\"torn-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"custom\",\"customType\":\"kept\",\"data\":{},\"id\":\"keep1\",\"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\"}\n{\"type\":\"custo";
+    let content = "{\"type\":\"session\",\"version\":3,\"id\":\"torn-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"custom\",\"customType\":\"kept\",\"data\":{},\"id\":\"keep1\",\"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":1}\n{\"type\":\"custo";
     std::fs::write(&file, content).unwrap();
     let target_dir = tmp.path().join("fork-sessions");
     let forked = SessionManager::fork_from(&file, tmp.path(), &target_dir)
@@ -373,9 +371,9 @@ fn fork_from_terminates_on_cyclic_git_state_parents() {
     // parent at each other, and a surviving custom row under one of them.
     let file = dir.join("cyclic.jsonl");
     let header = "{\"type\":\"session\",\"version\":3,\"id\":\"cyc-head\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}";
-    let git_a = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc01\",\"parentId\":\"cyc02\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
-    let git_b = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc02\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
-    let custom = "{\"type\":\"custom\",\"customType\":\"survivor\",\"data\":{},\"id\":\"cyc03\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}";
+    let git_a = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc01\",\"parentId\":\"cyc02\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":2}";
+    let git_b = "{\"type\":\"git_state\",\"git\":{},\"id\":\"cyc02\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":3}";
+    let custom = "{\"type\":\"custom\",\"customType\":\"survivor\",\"data\":{},\"id\":\"cyc03\",\"parentId\":\"cyc01\",\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":4}";
     std::fs::write(&file, format!("{header}\n{git_a}\n{git_b}\n{custom}\n")).unwrap();
 
     let target_dir = tmp.path().join("fork-sessions");
@@ -469,5 +467,108 @@ fn fork_from_rejects_a_non_regular_source() {
             "Cannot fork: source session file is not a regular file: {}",
             dir_source.display()
         )
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Entry refs (`seq`): the pre-written failure list this battery pins.
+//
+// (a) two appends share an ordinal, or hand one out out of order;
+// (b) a reload renumbers rows (a ref read before the reopen names another
+//     row after it);
+// (c) a session whose rows carry no `seq` loads with invented refs instead
+//     of being refused.
+// ---------------------------------------------------------------------------
+
+fn ref_assistant() -> AgentMessage {
+    AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+        content: vec![],
+        api: "openai-completions".to_string(),
+        provider: "test".to_string(),
+        model: "m".to_string(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: uh_types::ai::Usage::default(),
+        stop_reason: uh_types::ai::StopReason::Stop,
+        stop_reason_raw: None,
+        error_message: None,
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    })
+}
+
+fn ref_user(text: &str) -> AgentMessage {
+    AgentMessage::User(uh_types::ai::UserMessage {
+        content: uh_types::ai::UserContent::Text(text.to_string()),
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    })
+}
+
+#[test]
+fn appends_attribute_distinct_increasing_seqs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    let first = manager.append_message(ref_user("one")).unwrap();
+    let second = manager.append_message(ref_user("two")).unwrap();
+    manager.append_session_info("named").unwrap();
+    let seqs: Vec<Option<u64>> = manager.get_entries().iter().map(FileEntry::seq).collect();
+    assert_eq!(seqs, vec![Some(1), Some(2), Some(3)]);
+    let by_id: Vec<Option<String>> = manager
+        .get_entries()
+        .iter()
+        .map(uh_types::session::FileEntry::ref_id)
+        .collect();
+    assert_eq!(
+        by_id,
+        vec![
+            Some("m00001".to_string()),
+            Some("m00002".to_string()),
+            Some("m00003".to_string())
+        ]
+    );
+    assert_ne!(first, second);
+}
+
+#[test]
+fn reload_keeps_every_seq_and_continues_above_the_highest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    manager.append_message(ref_user("one")).unwrap();
+    manager.append_message(ref_assistant()).unwrap();
+    let file = manager.get_session_file().unwrap().to_path_buf();
+    let before: Vec<Option<u64>> = manager.get_entries().iter().map(FileEntry::seq).collect();
+    let mut reopened = SessionManager::open(tmp.path(), &dir, &file);
+    let after: Vec<Option<u64>> = reopened.get_entries().iter().map(FileEntry::seq).collect();
+    assert_eq!(before, after, "a reload renumbers nothing");
+    reopened.append_message(ref_assistant()).unwrap();
+    assert_eq!(
+        reopened.get_entries().last().and_then(FileEntry::seq),
+        Some(3),
+        "the next append continues above the highest ref on disk"
+    );
+}
+
+#[test]
+fn a_session_without_seqs_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("pre-ref.jsonl");
+    std::fs::write(
+        &file,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"old\",\"cwd\":\"/tmp\",\"timestamp\":\"2024-01-01T00:00:00.000Z\"}\n",
+            "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}\n"
+        ),
+    )
+    .unwrap();
+    let error = super::load_entries_from_file(&file, false)
+        .expect_err("a session without refs is refused, never loaded");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("entry e1 has no seq"),
+        "the refusal names the offending entry: {error}"
     );
 }
