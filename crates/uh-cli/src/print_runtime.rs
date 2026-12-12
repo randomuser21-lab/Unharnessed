@@ -22,10 +22,6 @@ use prompts::run_prompts_and_emit;
 pub use engine::ProviderTargetSlot;
 pub(crate) use engine::{resolve_thinking_level, HeadlessEngine};
 
-/// The runtime: implements the print (text) mode against the merged session
-/// engine. Modes not wired here still report their typed missing subsystem.
-pub struct PrintRuntime;
-
 /// Build a tokio runtime with the `shutdown_timeout` bound ACP needs: after
 /// SIGTERM the stdin reader stays blocked in its read, which nothing can
 /// cancel; the runtime gives other blocking work a moment, not that read
@@ -81,12 +77,11 @@ fn run_inner(options: &RunOptions) -> i32 {
     }
 }
 
-impl PrintRuntime {
-    /// Execute the requested mode, returning the process exit code.
-    #[must_use]
-    pub fn run(&self, options: &RunOptions) -> i32 {
-        crate::timed::timed_run_sync(&format!("{:?}", options.app_mode), || run_inner(options))
-    }
+/// Execute the requested mode against the session engine, returning the
+/// process exit code.
+#[must_use]
+pub fn run(options: &RunOptions) -> i32 {
+    crate::timed::timed_run_sync(&format!("{:?}", options.app_mode), || run_inner(options))
 }
 
 /// The terminal UI (crates/uh-tui): it starts this binary again as its

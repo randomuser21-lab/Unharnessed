@@ -1,6 +1,6 @@
 //! The runtime boundary: typed execution modes and options, mirroring the
 //! `resolveAppMode` / `runtimeConfigFromArgs` split in `main.ts`. The real
-//! runtime is [`crate::PrintRuntime`] (the headless print engine over the
+//! runtime is [`crate::print_runtime`] (the headless print engine over the
 //! uh-core session engine), which `main_with_runtime` drives directly.
 
 use std::path::PathBuf;

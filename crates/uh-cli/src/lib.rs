@@ -19,7 +19,7 @@
 //! help output, and validation are faithful ports of the TypeScript product's
 //! `packages/coding-agent/src/main.ts` and `src/cli/*.ts`. Runtime execution
 //! lives behind the typed [`mode::RunOptions`] boundary, driven by
-//! [`main_with_runtime`] over [`PrintRuntime`].
+//! [`main_with_runtime`] over the mode dispatch in [`print_runtime`].
 
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/uh-cli/README.md).
@@ -46,7 +46,6 @@ pub(crate) mod print_rows;
 pub mod print_runtime;
 pub(crate) mod print_session_command;
 pub(crate) mod print_surface;
-pub use print_runtime::PrintRuntime;
 
 /// Install the process-wide harness diagnostic log
 /// (`<agentDir>/logs/harness.jsonl`, `UNHARNESSED_LOG` to filter,
@@ -332,7 +331,7 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         deferred_stdin,
     };
 
-    Ok(print_runtime::PrintRuntime.run(&options))
+    Ok(print_runtime::run(&options))
 }
 
 /// The launch's argv, kept unexpanded until the terminal UI asks for it.
