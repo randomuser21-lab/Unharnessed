@@ -267,7 +267,7 @@ async fn watch_models(
     mode: AcpModeState,
     auth_changes: Arc<tokio::sync::Notify>,
 ) {
-    // The model catalog is gone: the only models are the user's models.json
+    // The model catalog is gone: the only models are the user's models.toml
     // entries. Rediscover them at startup (the interval's first tick is
     // immediate), hourly, and after each auth change.
     let mut hourly = tokio::time::interval(std::time::Duration::from_hours(1));
