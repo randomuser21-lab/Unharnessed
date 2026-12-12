@@ -41,7 +41,6 @@ impl McpConnectionStatus {
 #[derive(Debug, Clone)]
 pub(crate) struct HttpStatusResult {
     pub status: McpConnectionStatus,
-    pub login_pending: bool,
     pub setup_hint: Option<String>,
 }
 
@@ -68,24 +67,11 @@ pub(crate) fn http_connection_status(
 ) -> HttpStatusResult {
     let connection_id = options.connection_id;
     let record = records.get(connection_id).cloned();
-    if record
-        .as_ref()
-        .is_some_and(|record| record.attempt_id.is_some())
-    {
-        return HttpStatusResult {
-            status: McpConnectionStatus::Pending,
-            login_pending: true,
-            setup_hint: Some(
-                "Login in progress. Finish it or remove the account to cancel.".to_string(),
-            ),
-        };
-    }
     if let Some(env_var) = options.bearer_token_env_var {
         if !bearer_token_present(env_var) {
             if record.is_some() {
                 return HttpStatusResult {
                     status: McpConnectionStatus::Error,
-                    login_pending: false,
                     setup_hint: Some(format!(
                         "The {env_var} environment variable is no longer set. Reconnect required."
                     )),
@@ -93,7 +79,6 @@ pub(crate) fn http_connection_status(
             }
             return HttpStatusResult {
                 status: McpConnectionStatus::NotConnected,
-                login_pending: false,
                 setup_hint: Some(format!(
                     "Set the {env_var} environment variable to use this server."
                 )),
@@ -111,14 +96,12 @@ pub(crate) fn http_connection_status(
             Some(record) => record_driven(Some(&record)),
             None => HttpStatusResult {
                 status: McpConnectionStatus::Connected,
-                login_pending: false,
                 setup_hint: None,
             },
         };
     }
     HttpStatusResult {
         status: McpConnectionStatus::NotConnected,
-        login_pending: false,
         setup_hint: None,
     }
 }
@@ -127,22 +110,18 @@ fn record_driven(record: Option<&McpConnectionRecord>) -> HttpStatusResult {
     match record.map(|record| record.status) {
         Some(RecordStatus::Connected) => HttpStatusResult {
             status: McpConnectionStatus::Connected,
-            login_pending: false,
             setup_hint: None,
         },
         Some(RecordStatus::Pending) => HttpStatusResult {
             status: McpConnectionStatus::Pending,
-            login_pending: false,
             setup_hint: record.and_then(|r| r.last_error.clone()),
         },
         Some(RecordStatus::Error) => HttpStatusResult {
             status: McpConnectionStatus::Error,
-            login_pending: false,
             setup_hint: record.and_then(|r| r.last_error.clone()),
         },
         None => HttpStatusResult {
             status: McpConnectionStatus::Pending,
-            login_pending: false,
             setup_hint: Some("Bearer token present; connection verification pending.".to_string()),
         },
     }
@@ -156,10 +135,7 @@ pub struct McpPluginView {
     pub service_id: String,
     pub label: String,
     pub connection_status: McpConnectionStatus,
-    /// Active login ownership, distinct from pending endpoint verification.
-    pub login_pending: Option<bool>,
     pub uses_oauth: bool,
-    pub source: ViewSource,
     /// Kernel dispatch ids; empty unless credentials make dispatch possible.
     pub connection_ids: Vec<String>,
     /// Honest requirement or failure detail; non-empty for error states.
@@ -188,9 +164,7 @@ fn user_server_view(
             } else {
                 McpConnectionStatus::Connected
             },
-            login_pending: None,
             uses_oauth: false,
-            source: ViewSource::User,
             connection_ids: if disabled {
                 Vec::new()
             } else {
@@ -224,19 +198,17 @@ fn user_server_view(
         } else {
             state.status
         },
-        login_pending: state.login_pending.then_some(true),
         uses_oauth,
-        source: ViewSource::User,
         // A disabled server is never dispatchable, even when a stale record
-        // survives for it: the enabled/auth gate comes BEFORE the record
-        // lookup, so no dispatch id leaks from a leftover record.
-        connection_ids: if disabled {
-            Vec::new()
-        } else if records.contains_key(name) {
-            vec![name.to_string()]
-        } else if state.status == McpConnectionStatus::Error
-            || state.status == McpConnectionStatus::NotConnected
-        {
+        // survives for it, and neither is one whose last verification failed
+        // (Error) or that has nothing to connect with (NotConnected): the
+        // status gate comes BEFORE the record lookup, so no dispatch id
+        // leaks from a leftover record.
+        connection_ids: if disabled
+            || matches!(
+                state.status,
+                McpConnectionStatus::Error | McpConnectionStatus::NotConnected
+            ) {
             Vec::new()
         } else {
             vec![name.to_string()]
@@ -258,10 +230,9 @@ pub fn build_plugin_views(
     let rank = |view: &McpPluginView| -> i32 {
         match view.connection_status {
             McpConnectionStatus::Connected => 0,
-            _ if view.login_pending == Some(true) => 1,
-            McpConnectionStatus::Pending => 2,
-            _ if !view.connection_ids.is_empty() => 3,
-            _ => 4,
+            McpConnectionStatus::Pending => 1,
+            _ if !view.connection_ids.is_empty() => 2,
+            _ => 3,
         }
     };
     views.sort_by(|left, right| {
@@ -342,7 +313,9 @@ pub fn build_connection_views(
             status: plugin.connection_status,
             uses_oauth: plugin.uses_oauth,
             transport: config.server_type().to_string(),
-            login_pending: plugin.login_pending,
+            // Kept in the kernel host-request contract, but no login flow
+            // exists to own a pending attempt.
+            login_pending: None,
             source: ViewSource::User,
             setup_hint: plugin.setup_hint,
         });
@@ -455,6 +428,27 @@ mod tests {
         assert_eq!(view.connection_status, McpConnectionStatus::Pending);
         assert_eq!(view.connection_ids, vec!["remote".to_string()]);
         std::env::remove_var(env_var);
+    }
+
+    /// How it can fail: a stale record keeps a failed connection in the
+    /// dispatch inventory - the card says Error but still hands out the id.
+    #[test]
+    fn an_error_record_does_not_make_a_server_dispatchable() {
+        let mut records = HashMap::new();
+        let mut record = crate::mcp::connection_store::new_pending_record(
+            "remote",
+            "remote",
+            "Remote",
+            "https://example.test/mcp",
+        );
+        record.status = RecordStatus::Error;
+        records.insert("remote".to_string(), record);
+        let view = user_server_view("remote", &http_config(false), &records);
+        assert_eq!(view.connection_status, McpConnectionStatus::Error);
+        assert!(
+            view.connection_ids.is_empty(),
+            "an errored connection is not dispatchable"
+        );
     }
 
     /// The `buildConnectionViews` contract for local servers: user-declared

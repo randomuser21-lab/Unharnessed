@@ -26,11 +26,11 @@
 //!
 //! Keys are the file's dotted paths (`compaction.enabled`).
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
+use uh_core::mcp::McpServerConfig;
 use uh_core::session_engine::{compaction, provider_failover, provider_park, provider_retry};
 use uh_core::settings::{SettingsManager, SettingsScope};
 
@@ -288,20 +288,21 @@ fn check_mcp_servers(value: &Value) -> Result<Value, String> {
         .as_object()
         .ok_or_else(|| "mcpServers takes an object of servers".to_string())?;
     for (name, config) in servers {
-        if !super::mcp::server_name_matches_pattern(name, super::mcp::SERVER_NAME_PATTERN_MAX) {
+        if !McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX) {
             return Err(format!(
                 "MCP server {name:?}: a name is 1 to 64 letters, digits, - or _, starting with a letter or digit"
             ));
         }
-        match serde_json::from_value::<uh_core::mcp::McpServerConfig>(config.clone()) {
-            Ok(uh_core::mcp::McpServerConfig::Http { url, .. }) => check_mcp_url(name, &url)?,
-            Ok(uh_core::mcp::McpServerConfig::Stdio { command, .. })
-                if command.trim().is_empty() =>
-            {
-                return Err(format!("MCP server {name}: the command is empty"));
-            }
-            Ok(_) => {}
-            Err(error) => return Err(format!("MCP server {name}: {error}")),
+        // The same entry shape the CLI and the manager read. A serde message
+        // quotes the offending value, which may be a credential, so the
+        // refusal names the server only.
+        let config = serde_json::from_value::<McpServerConfig>(config.clone())
+            .map_err(|_| format!("MCP server {name}: invalid config"))?;
+        config
+            .validate(name)
+            .map_err(|error| format!("MCP server {name}: {error}"))?;
+        if let McpServerConfig::Http { url, .. } = &config {
+            check_mcp_url(name, url)?;
         }
     }
     Ok(value.clone())
@@ -317,143 +318,26 @@ fn normalize_mcp_servers(value: Value) -> Result<Value, String> {
         return Err("mcpServers takes an object of servers".to_string());
     };
     for (name, config) in &mut servers {
-        let Ok(uh_core::mcp::McpServerConfig::Http { url, .. }) =
-            serde_json::from_value::<uh_core::mcp::McpServerConfig>(config.clone())
+        let Ok(McpServerConfig::Http { url, .. }) =
+            serde_json::from_value::<McpServerConfig>(config.clone())
         else {
             continue;
         };
-        let parsed =
-            url::Url::parse(&url).map_err(|_| format!("MCP server {name}: the URL is invalid"))?;
+        let parsed = McpServerConfig::parse_http_url(&url)
+            .map_err(|_| format!("MCP server {name}: the URL is invalid"))?;
         config["url"] = json!(parsed.to_string());
     }
     Ok(Value::Object(servers))
 }
 
-/// The URL must be one the kernel's MCP transport will actually open:
-/// https, or plain http only to a loopback/private host. The kernel
-/// lowercases the scheme and host before it applies that rule (`_require_secure_url`
-/// in `mcp_base.py`), so classify the same way; the write path then stores the
-/// parsed URL's WHATWG serialization.
+/// The URL must be one the kernel's MCP transport will actually open: the
+/// shared [`McpServerConfig::parse_http_url`] rule (http(s), no embedded
+/// credentials, plain http only toward a loopback/private host). The write
+/// path stores the parser's WHATWG serialization.
 fn check_mcp_url(name: &str, url: &str) -> Result<(), String> {
-    if url.trim().is_empty() {
-        return Err(format!("MCP server {name}: the URL is empty"));
-    }
-    // `mcp::ParsedUrl::parse` is the `url` crate's WHATWG parser: it yields
-    // the lowercased scheme and rejects a missing or malformed scheme;
-    // `rest` is the raw text after `scheme:`, absent when the input does not
-    // separate that way (which the parser rejects as well).
-    let Some(parsed) = super::mcp::ParsedUrl::parse(url) else {
-        return Err(format!(
-            "MCP server {name}: MCP endpoint requires https:// (got no scheme)"
-        ));
-    };
-    let scheme = parsed.scheme;
-    let Some(rest) = parsed.rest.as_deref() else {
-        return Err(format!(
-            "MCP server {name}: MCP endpoint requires https:// (got no scheme)"
-        ));
-    };
-    if scheme == "https" {
-        // `urlsplit("https:foo").hostname` is `None`: the authority must be
-        // present, not just a path with a scheme in front of it. The kernel
-        // would fail to open such a URL at connect time.
-        let authority = rest.strip_prefix("//").unwrap_or_default();
-        if authority.starts_with(['/', '\\']) || url_host(authority).is_none() {
-            return Err(format!("MCP server {name}: the URL has no host"));
-        }
-        return Ok(());
-    }
-    if scheme != "http" {
-        return Err(format!(
-            "MCP server {name}: MCP endpoint requires https:// (got {scheme} scheme)"
-        ));
-    }
-    let host = url_host(rest).unwrap_or_default().to_ascii_lowercase();
-    if !allows_plaintext_http(&host) {
-        return Err(format!(
-            "MCP server {name}: MCP endpoint requires https:// (plain http is only allowed for loopback or private hosts)"
-        ));
-    }
-    Ok(())
-}
-
-/// The host of an absolute URL's authority, the way `urlsplit().hostname`
-/// sees it: userinfo, port and path/query/fragment are not part of it.
-fn url_host(rest: &str) -> Option<&str> {
-    let authority = rest
-        .trim_start_matches(['/', '\\'])
-        .split(['/', '?', '#', '\\'])
-        .next()
-        .unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if let Some(inside) = host_port.strip_prefix('[') {
-        return inside
-            .split_once(']')
-            .map(|(host, _)| host)
-            .filter(|host| !host.is_empty());
-    }
-    let host = host_port
-        .split_once(':')
-        .map_or(host_port, |(host, _)| host);
-    (!host.is_empty()).then_some(host)
-}
-
-/// Whether a bearer may travel in cleartext to `host`, mirroring the
-/// kernel's `_allows_plaintext_http`: loopback names and literal
-/// loopback/private/link-local/unspecified addresses. Hostnames that are not
-/// literal addresses stay https-only, as does anything global. Shared with
-/// the ACP session admission, which applies the same transport policy.
-pub(super) fn allows_plaintext_http(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    // The kernel checks the loopback NAMES exactly, not a suffix: accepting
-    // `foo.localhost` here would store a URL the kernel refuses to open.
-    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
-        return true;
-    }
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback() || python_private_v4(v4),
-        Ok(IpAddr::V6(v6)) => {
-            if let Some(v4) = v6.to_ipv4() {
-                return allows_plaintext_http(&v4.to_string());
-            }
-            v6.is_loopback() || python_private_v6(v6)
-        }
-        Err(_) => false,
-    }
-}
-
-/// `ipaddress.ip_address(ip).is_private` on the kernel's Python 3.11, which
-/// is wider than `Ipv4Addr::is_private` (RFC1918 only) and narrower than a
-/// blanket "non-global" rule (it excludes CGNAT 100.64/10 and multicast).
-fn python_private_v4(v4: std::net::Ipv4Addr) -> bool {
-    let [a, b, _, d] = v4.octets();
-    let prefix = |bytes: &[u8]| v4.octets()[..bytes.len()] == bytes[..];
-    a == 0
-        || prefix(&[10])
-        || (a == 172 && (16..=31).contains(&b))
-        // Python 3.11 treats 192.0.0.0/29 plus .8 and .11-.15 as private;
-        // .9 and .10 are not. Mirror that exact set.
-        || prefix(&[192, 0, 0]) && matches!(d, 0..=8 | 11..=15)
-        || prefix(&[192, 0, 2])
-        || prefix(&[192, 168])
-        || (a == 198 && (18..=19).contains(&b))
-        || prefix(&[198, 51, 100])
-        || prefix(&[203, 0, 113])
-        || a >= 240
-        || (a == 169 && b == 254)
-        // The whole 127/8 is loopback (and private to `ipaddress`), not just
-        // 127.0.0.1: the kernel's `is_loopback` accepts every address there.
-        || a == 127
-}
-
-/// Python 3.11's IPv6 `is_private`: loopback, ULA `fc00::/7`, link-local
-/// `fe80::/10`, unspecified, and the documentation range `2001:db8::/32`.
-fn python_private_v6(v6: std::net::Ipv6Addr) -> bool {
-    let s = v6.segments();
-    v6.is_unspecified()
-        || v6.is_unicast_link_local()
-        || (s[0] & 0xfe00) == 0xfc00
-        || (s[0] == 0x2001 && s[1] == 0x0db8)
+    McpServerConfig::parse_http_url(url)
+        .map(|_| ())
+        .map_err(|error| format!("MCP server {name}: {error}"))
 }
 
 /// Each group needs a model and a text, or it would never reach a prompt.
@@ -605,11 +489,16 @@ mod tests {
             "http://mcp.example/mcp",
             "http://8.8.8.8/mcp",
             "http://localhost.example.com/mcp",
-            "http://user:pw@mcp.example/mcp",
         ] {
             let error = check(&json!({ "x": { "type": "http", "url": url } })).unwrap_err();
             assert!(error.contains("requires https://"), "{url}: {error}");
         }
+        // Embedded credentials are refused on every scheme, with the shared
+        // parser's own reason.
+        let error =
+            check(&json!({ "x": { "type": "http", "url": "http://user:pw@mcp.example/mcp" } }))
+                .unwrap_err();
+        assert!(error.contains("embedded credentials"), "{error}");
         // The scheme and host are classified the way the runtime classifies
         // them (lowercased), and a valid URL is stored as given.
         for url in [
@@ -622,10 +511,22 @@ mod tests {
             "http://192.168.1.2/mcp",
             "http://169.254.1.1/mcp",
             "http://[::1]:8080/mcp",
+            // The kernel's `ipaddress` calls these private; std's
+            // RFC1918-only view did not.
+            "http://192.0.2.1/mcp",
+            "http://198.18.0.1/mcp",
+            "http://240.0.0.1/mcp",
+            "http://[::ffff:10.0.0.1]/mcp",
+            "http://[2001:db8::1]/mcp",
         ] {
             let servers = json!({ "x": { "type": "http", "url": url } });
             assert_eq!(check(&servers).unwrap(), servers, "{url}");
         }
+        // An IPv4-compatible (not -mapped) IPv6 literal is not the IPv4
+        // address it embeds: the kernel refuses it.
+        let error = check(&json!({ "x": { "type": "http", "url": "http://[::10.0.0.1]/mcp" } }))
+            .unwrap_err();
+        assert!(error.contains("requires https://"), "{error}");
         // The refusals the settings screen already shows keep their details.
         assert_eq!(
             check(&json!([])).unwrap_err(),
@@ -637,29 +538,36 @@ mod tests {
         );
     }
 
-    /// `https` without an authority is not a URL the transport can open;
-    /// a scheme with a path (but no `//`) is no better than an empty one.
+    /// `https` without an authority is not a URL the transport can open.
+    /// A scheme with a path (but no `//`) is a full URL to the WHATWG
+    /// parser, which supplies the authority, so it passes.
     #[test]
-    fn an_https_url_without_a_host_is_refused() {
+    fn an_https_url_is_read_by_the_whatwg_parser() {
+        for url in ["https:", "https://"] {
+            let error = check(&json!({ "x": { "type": "http", "url": url } })).unwrap_err();
+            assert_eq!(error, "MCP server x: Invalid MCP URL", "{url}");
+        }
         for url in [
-            "https:",
-            "https://",
             "https:foo",
             "https:/foo",
             "https:///foo",
             "https:////mcp.example",
         ] {
-            let error = check(&json!({ "x": { "type": "http", "url": url } })).unwrap_err();
-            assert_eq!(error, "MCP server x: the URL has no host", "{url}");
-        }
-        // A real https authority, including userinfo and a port, still passes.
-        for url in [
-            "https://mcp.example/mcp",
-            "https://user:pw@mcp.example:443/mcp",
-        ] {
             let servers = json!({ "x": { "type": "http", "url": url } });
             assert_eq!(check(&servers).unwrap(), servers, "{url}");
         }
+        // A real https authority, with a port, still passes.
+        for url in ["https://mcp.example/mcp", "https://mcp.example:443/mcp"] {
+            let servers = json!({ "x": { "type": "http", "url": url } });
+            assert_eq!(check(&servers).unwrap(), servers, "{url}");
+        }
+        // Embedded credentials are refused (the kernel's transport never
+        // needs them, and this settings file reaches logs).
+        let error = check(
+            &json!({ "x": { "type": "http", "url": "https://user:pw@mcp.example:443/mcp" } }),
+        )
+        .unwrap_err();
+        assert!(error.contains("embedded credentials"), "{error}");
     }
 
     /// The picker must show the value the agent uses: a project file wins
@@ -727,6 +635,8 @@ mod tests {
             "value": { "x": { "type": "http", "url": "https://exa mple/x" } },
         }))
         .unwrap_err();
-        assert_eq!(error, "MCP server x: the URL is invalid");
+        // The shared parser now refuses it in the check pass, before the
+        // normalizer runs.
+        assert_eq!(error, "MCP server x: Invalid MCP URL");
     }
 }

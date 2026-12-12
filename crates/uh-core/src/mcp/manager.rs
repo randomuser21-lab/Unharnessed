@@ -17,15 +17,11 @@ mod host_requests;
 #[cfg(test)]
 mod tests;
 
-/// A resolved integration: a user-declared server entry plus auth state.
+/// A resolved integration: a user-declared server entry plus its name.
 #[derive(Debug, Clone)]
-// The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface, not a refactor target).
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ResolvedIntegration {
     pub(crate) server: String,
     pub(crate) config: McpServerConfig,
-    pub(crate) uses_oauth: bool,
 }
 
 /// Options for constructing an [`McpManager`].
@@ -81,6 +77,21 @@ impl McpManager {
                 Some(
                     McpServerConfig::parse_server_entries(settings.settings().mcp_servers.as_ref())
                         .into_iter()
+                        .filter(|(name, config)| {
+                            // The same shape rule the CLI applies. The reason
+                            // stays fixed: a validate message names a field,
+                            // and this line reaches logs and terminals.
+                            let valid = config.validate(name).is_ok();
+                            if !valid {
+                                tracing::warn!(
+                                    event = "mcp_error",
+                                    server = %name,
+                                    reason = "invalid config",
+                                    "ignoring invalid MCP server config"
+                                );
+                            }
+                            valid
+                        })
                         .collect(),
                 )
             }),
@@ -100,7 +111,9 @@ impl McpManager {
         self.resolve_integrations();
     }
 
-    /// enablement; TS `isAuthed` over the declared servers).
+    /// Whether a resolved server may be dispatched (TS `isAuthed` over the
+    /// declared servers): enabled, and for HTTP either a present bearer or
+    /// no OAuth requirement.
     ///
     /// MCP OAuth was removed: a service that requires an OAuth
     /// credential has no credential shape left to authorize dispatch
@@ -129,7 +142,7 @@ impl McpManager {
         // A user server with neither OAuth nor a token env var is a
         // declared no-auth endpoint: nothing to hold, the kernel handshakes
         // (the views' `declared_no_auth` rule).
-        !integration.uses_oauth
+        !super::uses_oauth(&integration.config)
     }
 
     /// The enabled persistent generic servers the system prompt's MCP
@@ -156,7 +169,10 @@ impl McpManager {
             .filter(|integration| {
                 // The name check first: `is_authed` reads the environment and
                 // must not run for integrations filtered out anyway.
-                is_generic_server_name(&integration.server) && Self::is_authed(integration)
+                McpServerConfig::is_valid_server_name(
+                    &integration.server,
+                    McpServerConfig::SERVER_NAME_MAX,
+                ) && Self::is_authed(integration)
             })
             .map(|integration| integration.server.clone())
             .collect();
@@ -170,14 +186,7 @@ impl McpManager {
         let user_servers = (self.get_user_servers)().unwrap_or_default();
         let mut integrations: HashMap<String, ResolvedIntegration> = HashMap::new();
         for (server, config) in user_servers {
-            integrations.insert(
-                server.clone(),
-                ResolvedIntegration {
-                    server,
-                    uses_oauth: super::uses_oauth(&config),
-                    config,
-                },
-            );
+            integrations.insert(server.clone(), ResolvedIntegration { server, config });
         }
         self.integrations = integrations;
     }
@@ -246,14 +255,10 @@ impl McpManager {
     }
 }
 
+/// Test-only alias for the manager test module, which still names the
+/// pre-consolidation helper; the grammar itself is
+/// [`McpServerConfig::is_valid_server_name`].
+#[cfg(test)]
 fn is_generic_server_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 {
-        return false;
-    }
-    let mut chars = name.chars();
-    let first = chars.next().expect("checked non-empty");
-    if !(first.is_ascii_alphanumeric()) {
-        return false;
-    }
-    chars.all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '-')
+    McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX)
 }
