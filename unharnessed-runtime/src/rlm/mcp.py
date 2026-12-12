@@ -20,20 +20,16 @@ import io
 import os
 import re
 import threading
-import time
 from contextlib import AsyncExitStack, nullcontext
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 from . import host_request
 from .mcp_base import (
-    _EXPIRY_SKEW_MS,
     _bearer_headers,
     _open_http_transport,
     _parse_result,
-    _read_auth,
     _require_secure_url,
-    _resolve_config_value,
     _resolve_streamable_http,
     _tool_row,
 )
@@ -96,6 +92,10 @@ class McpCredentialsUnavailable(RuntimeError):
 
     The user must configure the connection (server entry and credentials)
     first."""
+
+
+class _McpServerDisabled(RuntimeError):
+    """The server entry is explicitly disabled in settings (a permanent state)."""
 
 
 class _StderrTail(io.TextIOBase):
@@ -457,10 +457,12 @@ class _Registry:
         current = self._generations.get(server)
         try:
             config = await _config(server)
-        except KeyError:
-            # The server is no longer declared: its cached generation (with
-            # any live subprocess/session) must not stay open until shutdown.
-            # Other config failures stay transient and preserve the cache.
+        except (KeyError, McpCredentialsUnavailable, _McpServerDisabled):
+            # A deterministic config failure (server no longer declared,
+            # disabled, or credentials unavailable): its cached generation
+            # (with any live subprocess/session) must not stay open until
+            # shutdown. Transient failures (bridge RuntimeError/TimeoutError)
+            # preserve the cache.
             if current:
                 await current.close()
                 if self._generations.get(server) is current:
@@ -842,7 +844,7 @@ async def _config(server: str) -> dict[str, Any]:
     if not config:
         raise KeyError(f"MCP server '{server}' is not declared in user settings")
     if config.get("enabled") is False:
-        raise RuntimeError(f"MCP server '{server}' is disabled")
+        raise _McpServerDisabled(f"MCP server '{server}' is disabled")
     if config.get("type") == "http":
         config = dict(config)
         if config.get("credentialSource") != "acp":
@@ -850,54 +852,41 @@ async def _config(server: str) -> dict[str, Any]:
     return config
 
 
-def _bound_auth(provider: str, config: dict[str, Any]) -> dict[str, Any] | None:
-    """The stored credential, only when bound to this exact endpoint: a token
-    that is unbound or bound elsewhere (login finished after a retarget) must
-    never be attached — re-login is required. Exact match: both strings come
-    from the same settings entry, so any difference means the entry changed."""
-    cred = _read_auth(provider)
-    if cred is None:
-        return None
-    endpoint = cred.get("endpoint")
-    if not isinstance(endpoint, str) or endpoint != str(config.get("url", "")):
-        return None
-    return cred
-
-
-def _credentials_unavailable(server: str) -> McpCredentialsUnavailable:
-    return McpCredentialsUnavailable(
-        f"MCP credentials for '{server}' are not available. Ask the user to add or configure "
-        f"the server with `unharnessed mcp add` (or in settings); do not ask them to set "
-        f"environment variables."
-    )
+def _credentials_unavailable(
+    server: str, config: dict[str, Any] | None = None
+) -> McpCredentialsUnavailable:
+    env_name = (config or {}).get("bearerTokenEnvVar")
+    if isinstance(env_name, str) and env_name:
+        hint = f"Ask the user to set the {env_name} environment variable."
+    elif (config or {}).get("oauth") is True:
+        hint = (
+            "This server is configured for OAuth, but no OAuth credential can be stored "
+            "(the login flow was removed) and `unharnessed mcp add` cannot provide one. "
+            "Configure a bearer token environment variable or literal headers instead."
+        )
+    else:
+        hint = "Ask the user to add or configure the server with `unharnessed mcp add` (or in settings)."
+    return McpCredentialsUnavailable(f"MCP credentials for '{server}' are not available. {hint}")
 
 
 def _bearer_token(server: str, config: dict[str, Any]) -> str:
     """The bearer for this server, or ``""`` when the connection is anonymous.
 
-    One resolution for both the auth identity and the request headers: a
-    ``bearerTokenEnvVar`` wins, then the endpoint-bound stored OAuth credential
-    while it is not within ``_EXPIRY_SKEW_MS`` of expiry (no refresh exists, so
-    an about-to-expire token is simply unavailable).
+    ``bearerTokenEnvVar`` is the only credential source (matching the host's
+    ``is_authed`` gate): an unset, empty-named or empty-valued variable means no
+    bearer. One resolution feeds both the auth identity and the request headers.
     """
     env_name = config.get("bearerTokenEnvVar")
-    token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
-    if config.get("oauth") is True and not token:
-        cred = _bound_auth(f"mcp:{server}", config)
-        expires = (cred or {}).get("expires")
-        if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_MS:
-            # No credential refresh exists anymore (mcp.refresh removed):
-            # an expired bound credential is simply unavailable below.
-            cred = None
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
-    return token
+    if not isinstance(env_name, str) or not env_name:
+        return ""
+    return os.environ.get(env_name, "").strip()
 
 
 async def _auth_identity(server: str, config: dict[str, Any]) -> str:
     token = _bearer_token(server, config)
     if not token:
         if config.get("oauth") is True or config.get("bearerTokenEnvVar"):
-            raise _credentials_unavailable(server)
+            raise _credentials_unavailable(server, config)
         return "anonymous"
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -916,7 +905,7 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
     if token:
         headers = _bearer_headers(headers, token)
     elif config.get("oauth") is True or config.get("bearerTokenEnvVar"):
-        raise _credentials_unavailable(server)
+        raise _credentials_unavailable(server, config)
     return headers
 
 

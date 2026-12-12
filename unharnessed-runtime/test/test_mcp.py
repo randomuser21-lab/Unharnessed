@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -187,6 +188,44 @@ class McpRegistryTest(unittest.TestCase):
         self.assertTrue(generation.closed)
         self.assertNotIn("svc", mcp._registry._generations)
 
+    def test_disabled_server_config_closes_cached_generation(self):
+        # A server switched off in settings is a deterministic failure: its
+        # cached generation must be closed, not kept until shutdown.
+        generation = self.generation({"type": "http", "url": "a"}, [])
+        mcp._registry._generations["svc"] = generation
+
+        async def host_request(_method, _payload):
+            return {"type": "http", "url": "https://example.test/mcp", "enabled": False}
+
+        async def scenario():
+            with mock.patch.object(mcp, "host_request", host_request):
+                with self.assertRaises(mcp._McpServerDisabled):
+                    await mcp._registry.get("svc")
+
+        run(scenario())
+        self.assertTrue(generation.closed)
+        self.assertNotIn("svc", mcp._registry._generations)
+
+    def test_credentials_unavailable_config_closes_cached_generation(self):
+        # No stored credential exists to fall back on: an unset bearer env var
+        # is deterministic, so the cached generation is closed too.
+        generation = self.generation({"type": "http", "url": "a"}, [])
+        mcp._registry._generations["svc"] = generation
+
+        async def host_request(_method, _payload):
+            return {"type": "http", "url": "https://example.test/mcp", "bearerTokenEnvVar": "SVC_TOKEN"}
+
+        async def scenario():
+            with mock.patch.dict(os.environ, {"SVC_TOKEN": ""}, clear=False), mock.patch.object(
+                mcp, "host_request", host_request
+            ):
+                with self.assertRaises(mcp.McpCredentialsUnavailable):
+                    await mcp._registry.get("svc")
+
+        run(scenario())
+        self.assertTrue(generation.closed)
+        self.assertNotIn("svc", mcp._registry._generations)
+
     def test_config_failure_does_not_chain_the_bridge_exception(self):
         async def host_request(_method, _payload):
             raise RuntimeError("bridge: Authorization: Bearer tok-123-secret")
@@ -194,7 +233,10 @@ class McpRegistryTest(unittest.TestCase):
         with mock.patch.object(mcp, "host_request", host_request):
             with self.assertRaises(RuntimeError) as caught:
                 run(mcp._config("svc"))
-        self.assertIsNone(caught.exception.__cause__)
+        error = caught.exception
+        self.assertIsNone(error.__cause__)
+        self.assertTrue(error.__suppress_context__)
+        self.assertNotIn("tok-123-secret", str(error))
 
     def test_reload_waits_for_in_flight_first_open(self):
         opening = asyncio.Event()
@@ -357,8 +399,7 @@ class McpRegistryTest(unittest.TestCase):
             "headers": {"Authorization": "Bearer task-token"},
             "credentialSource": "acp",
         }
-        with mock.patch.object(mcp, "_read_auth", side_effect=AssertionError("auth.json must not be read")):
-            headers = run(mcp._headers("linear", config))
+        headers = run(mcp._headers("linear", config))
         self.assertEqual(headers, {"Authorization": "Bearer task-token"})
 
     def test_acp_config_skips_oauth_identity_and_refresh(self):
@@ -381,36 +422,44 @@ class McpRegistryTest(unittest.TestCase):
             env = mcp._stdio_env({"credentialSource": "acp", "env": {"TOKEN": "task-secret"}})
         self.assertEqual(env, {"PATH": "/bin", "TOKEN": "task-secret"})
 
-    def test_endpoint_bound_credential_never_attaches_to_another_url(self):
-        cred = {"access": "old-token", "endpoint": "https://old.example/mcp"}
-        config = {"oauth": True, "url": "https://new.example/mcp"}
-        with mock.patch.object(mcp, "_read_auth", return_value=cred):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._headers("remote", config))
-            # Exact match only: even a trailing-slash difference is a changed entry.
-            config["url"] = "https://old.example/mcp/"
-            with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._headers("remote", config))
-            config["url"] = "https://old.example/mcp"
+    def test_oauth_without_bearer_env_is_unavailable(self):
+        # MCP OAuth was removed and auth.json is ignored: an `oauth: true`
+        # server with no bearer env var must fail honestly, never fall back to
+        # a stored credential.
+        config = {"oauth": True, "url": "https://srv.example/mcp"}
+        for resolve in (mcp._headers, mcp._auth_identity):
+            with self.subTest(resolve=resolve.__name__):
+                with self.assertRaises(mcp.McpCredentialsUnavailable) as caught:
+                    asyncio.run(resolve("remote", config))
+                self.assertIn("OAuth", str(caught.exception))
+                self.assertIn("unharnessed mcp add", str(caught.exception))
+
+    def test_bearer_env_feeds_headers_and_identity(self):
+        # One shared bearer resolution: the header token and the auth identity
+        # are the same environment value.
+        config = {"url": "https://srv.example/mcp", "bearerTokenEnvVar": "SVC_TOKEN"}
+        with mock.patch.dict(os.environ, {"SVC_TOKEN": "tok-abc"}, clear=False):
             headers = asyncio.run(mcp._headers("remote", config))
-        self.assertEqual(headers["Authorization"], "Bearer old-token")
+            identity = asyncio.run(mcp._auth_identity("remote", config))
+        self.assertEqual(headers["Authorization"], "Bearer tok-abc")
+        self.assertEqual(identity, hashlib.sha256(b"tok-abc").hexdigest())
 
-    def test_unbound_credential_requires_relogin(self):
-        config = {"oauth": True, "url": "https://srv.example/mcp"}
-        with mock.patch.object(mcp, "_read_auth", return_value={"access": "unbound-token"}):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._headers("remote", config))
+    def test_empty_bearer_env_name_has_no_bearer(self):
+        # An empty env name counts as not configured: no bearer and no OAuth
+        # fallback (the stored-credential path is gone).
+        config = {"url": "https://srv.example/mcp", "bearerTokenEnvVar": ""}
+        headers = asyncio.run(mcp._headers("remote", config))
+        identity = asyncio.run(mcp._auth_identity("remote", config))
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(identity, "anonymous")
 
-    def test_near_expiry_credential_is_unavailable_for_headers_and_identity(self):
-        # One shared bearer resolution: the expiry skew applies to the headers
-        # exactly as it does to the auth identity (no stale token on the wire).
-        config = {"oauth": True, "url": "https://srv.example/mcp"}
-        cred = {"access": "almost-expired", "endpoint": config["url"], "expires": (time.time() + 1) * 1000}
-        with mock.patch.object(mcp, "_read_auth", return_value=cred):
-            with self.assertRaises(RuntimeError):
+    def test_credentials_unavailable_message_names_the_bearer_env(self):
+        config = {"url": "https://srv.example/mcp", "bearerTokenEnvVar": "SVC_TOKEN"}
+        with mock.patch.dict(os.environ, {"SVC_TOKEN": ""}, clear=False):
+            with self.assertRaises(mcp.McpCredentialsUnavailable) as caught:
                 asyncio.run(mcp._headers("remote", config))
-            with self.assertRaises(RuntimeError):
-                asyncio.run(mcp._auth_identity("remote", config))
+        self.assertIn("SVC_TOKEN", str(caught.exception))
+        self.assertNotIn("do not ask them to set environment variables", str(caught.exception))
 
     def test_diagnostics_do_not_contain_headers_or_env_secrets(self):
         async def host_request(*_args):
@@ -962,8 +1011,7 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         generation.server = "a"
         broken = mcp.McpCredentialsUnavailable(
             "MCP credentials for 'b' are not available. Ask the user to add or configure"
-            " the server with `unharnessed mcp add` (or in settings); do not ask them to"
-            " set environment variables."
+            " the server with `unharnessed mcp add` (or in settings)."
         )
 
         async def get_locked(server):
@@ -1132,21 +1180,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         image = SimpleNamespace(data="raw")
         result = type("R", (), {"content": [image], "structuredContent": None, "isError": False})()
         self.assertEqual(mcp._parse_result(result), [image])
-
-    def test_resolve_config_value_env_literal_and_command_forms(self):
-        with mock.patch.dict(os.environ, {"MY_MCP_KEY": "resolved-secret"}, clear=False):
-            self.assertEqual(mcp._resolve_config_value("MY_MCP_KEY"), "resolved-secret")
-        self.assertEqual(mcp._resolve_config_value("key-abc"), "key-abc")
-        self.assertEqual(mcp._resolve_config_value("!security find-key"), "")
-        self.assertEqual(mcp._resolve_config_value("  "), "")
-
-    def test_read_auth_reads_provider_entry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cred = {"type": "oauth", "access": "tok", "refresh": "r", "expires": 1, "endpoint": "https://e.test/mcp"}
-            (Path(tmp) / "auth.json").write_text(json.dumps({"mcp:demo": cred, "other": "junk"}))
-            with mock.patch.dict(os.environ, {"UNHARNESSED_CODING_AGENT_DIR": tmp}, clear=False):
-                self.assertEqual(mcp._read_auth("mcp:demo"), cred)
-                self.assertIsNone(mcp._read_auth("mcp:missing"))
 
     def test_resolve_streamable_http_returns_callable(self):
         self.assertTrue(callable(mcp._resolve_streamable_http()))
