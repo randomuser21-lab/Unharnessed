@@ -3005,27 +3005,6 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         self._assert_pair(old_payload, old_manifest)
         self._assert_only_pair_files()
 
-    def test_manifest_replace_failure_leaves_new_payload_old_manifest(self):
-        # The documented unavoidable failure state between the two renames.
-        old_payload, old_manifest = self._old_pair()
-        ns = {"keep": 2, "big": b"x" * 100_000}
-        real_replace = os.replace
-
-        def failing_manifest_replace(src, dst):
-            if dst == self.manifest_path:
-                raise OSError("rename failed")
-            return real_replace(src, dst)
-
-        with mock.patch("os.replace", failing_manifest_replace):
-            result = self._snap(ns, max_variable_bytes=1024, prune_oversized=True)
-        self.assertTrue(result["error"].startswith("manifest write failed"))
-        with open(self.path, "rb") as fh:
-            self.assertNotEqual(fh.read(), old_payload)  # new payload committed
-        with open(self.manifest_path, "rb") as fh:
-            self.assertEqual(fh.read(), old_manifest)  # old manifest intact
-        self._assert_only_pair_files()
-        self.assertIn("big", ns)  # not pruned
-
     def test_manifest_replace_failure_rolls_back_the_payload(self):
         # The manifest rename fails after the payload was published: the old
         # payload must be put back so the pair stays consistent.

@@ -1911,7 +1911,9 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if "error" not in result:
                 result["background"] = background or _user_background_work()
             return result
-        replace = req.get("replace", False)
+        # Absent means a pre-contract caller: keep the historical wholesale
+        # replace. The Rust manager always sends the field explicitly.
+        replace = req.get("replace", True)
         if not isinstance(replace, bool):
             return {"error": "replace must be a boolean"}
         return _restore_state(
