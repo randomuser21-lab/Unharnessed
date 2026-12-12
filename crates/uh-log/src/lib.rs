@@ -111,6 +111,9 @@ static INSTALLED: OnceLock<Installed> = OnceLock::new();
 pub fn init_with_agent_dir(agent_dir: &Path) -> Option<PathBuf> {
     let dir = std::env::var(ENV_LOG_DIR)
         .ok()
+        // A blank value is not a directory: trimming keeps " " from becoming
+        // a literal subdirectory of the working directory.
+        .map(|dir| dir.trim().to_string())
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| agent_dir.join("logs"), PathBuf::from);
     init_in(&dir)
