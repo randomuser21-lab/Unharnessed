@@ -136,11 +136,19 @@ impl Receipt {
 }
 
 /// The refusal a call outside the nudge window gets: it says what makes a fold
-/// legitimate and where the foldable ranges are, and never how full the context
-/// is (the band is a threshold, not a percentage of the context).
+/// legitimate and when the window reopens, and never how full the context is
+/// (the band is a threshold, not a percentage of the context).
+///
+/// It deliberately does NOT send the model to `acp_status`. That readout lists
+/// the foldable ranges WITHOUT filtering them on the window (`acp.rs::compressible_spans`
+/// ignores its `rt`), so the old wording ("`acp_status` lists the ranges
+/// available then") started a three-turn loop: refuse → read the same range →
+/// resend it → same refusal. Only a new nudge opens the window; until then there
+/// is nothing to ask a readout.
 pub const NO_WINDOW_REFUSAL: &str = "compress is only legitimate inside the window a context nudge \
-opens. Keep working on the task; the engine nudges you when folding is worth it, and \
-`acp_status` lists the ranges available then. Nothing was folded.";
+opens. Keep working on the task; the engine nudges you when folding is worth it, and only a new \
+nudge opens the window again — until it does, no fold will be accepted, so do not resend the same \
+range. Nothing was folded.";
 
 /// Run one `compress` call against the session.
 ///
@@ -875,10 +883,32 @@ mod tests {
     }
 
     // 18: the out-of-window refusal says what to do and leaks no percentage.
+    //
+    // This test used to assert `contains("acp_status")`, i.e. it pinned the
+    // DEFECT: `acp_status` does not filter its "foldable" list on the window,
+    // so sending the model there re-taught it the exact range the refusal had
+    // just refused (refuse → read → resend → refuse). The refusal now says what
+    // actually reopens the window. Failure list:
+    //  a. the refusal stops naming why it refused (`nudge`);
+    //  b. it sends the model back to a readout that cannot answer (`acp_status`);
+    //  c. it stops telling the model not to resend the same range;
+    //  d. it leaks a percentage of the context (the band is a threshold).
     #[test]
     fn e18_the_window_refusal_is_actionable_and_percentage_free() {
-        assert!(NO_WINDOW_REFUSAL.contains("nudge"));
-        assert!(NO_WINDOW_REFUSAL.contains("acp_status"));
+        assert!(NO_WINDOW_REFUSAL.contains("nudge"), "case a: {NO_WINDOW_REFUSAL}");
+        assert!(
+            !NO_WINDOW_REFUSAL.contains("acp_status"),
+            "case b: a readout that lists ranges without filtering them on the window \
+             cannot be the way out of the refusal: {NO_WINDOW_REFUSAL}"
+        );
+        assert!(
+            NO_WINDOW_REFUSAL.contains("only a new nudge opens the window"),
+            "case c: the refusal must say what reopens the window: {NO_WINDOW_REFUSAL}"
+        );
+        assert!(
+            NO_WINDOW_REFUSAL.contains("do not resend the same range"),
+            "case c: {NO_WINDOW_REFUSAL}"
+        );
         assert!(!NO_WINDOW_REFUSAL.contains('%'));
         assert!(!NO_WINDOW_REFUSAL.contains("window of "));
     }
