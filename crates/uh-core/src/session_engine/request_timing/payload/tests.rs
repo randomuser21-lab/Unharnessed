@@ -43,6 +43,13 @@ pub(crate) fn wait_for_payload_files(dir: &Path, count: usize) {
     }
 }
 
+/// Arm the process writer and wait out whatever a previous test left
+/// queued: a test that must own the whole queue starts from empty.
+pub(crate) fn settle_the_shared_writer() {
+    super::capture_writer().expect("the writer is armed");
+    wait_for_drained_queue();
+}
+
 /// Wait until the writer's queue is empty (every reservation released).
 pub(crate) fn wait_for_drained_queue() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -537,23 +544,25 @@ fn a_record_hands_off_without_waiting_for_the_write() {
 /// The saturated-queue handoff stays O(1): the queue's slot reserve
 /// precedes the payload clone, so a writer stalled on a full queue drops
 /// the next capture without paying the copy. The queue is saturated
-/// deterministically (the reserve counter itself is the observable), and
-/// the self-calibrating bound compares the probe's handoff against the
-/// same body's directly measured clone cost.
+/// deterministically (the reserve counter itself is the observable, and
+/// the writer is held so it cannot take a job and free a slot), and the
+/// self-calibrating bound compares the probe's handoff against the same
+/// body's directly measured clone cost.
 #[test]
 fn a_saturated_queue_drops_without_cloning() {
     let _writer_lock = super::WRITER_TEST_LOCK.blocking_lock();
+    // The writer is shared by the whole test binary: start from its
+    // drained state so this test owns every queued job.
+    settle_the_shared_writer();
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path().join("request-payloads");
     // The ring keeps every body: the count assertions need no eviction.
     let capture = RequestPayloadCapture::at(&dir_path, 4 * REQUEST_PAYLOAD_CAPTURE_KEEP);
-    // The stall body: a many-node body the writer serializes for far
-    // longer than the whole test window, so no slot frees mid-probe.
-    let stall = json!({
-        "marker": "stall",
-        "messages": (0..100_000_u32).map(|seq| json!({ "seq": seq })).collect::<Vec<_>>()
-    });
-    capture.record(&stall, &agent_model(), Some("sess-timing"), 1);
+    // The hold: the writer takes no job while it is engaged, so no slot
+    // frees under the probe. A stall *body* cannot promise that — the
+    // counter releases a slot the moment the writer takes the job, not
+    // when its write settles.
+    let hold = super::writer_hold::hold();
     // The fill: the queue is saturated against the reserve counter.
     let fills = fill_until_saturated(&capture, "fill");
     // The probe: the same shape as the calibration body — its clone is
@@ -571,9 +580,10 @@ fn a_saturated_queue_drops_without_cloning() {
         probe_cost + probe_cost < clone_cost,
         "the saturated handoff must not pay the clone: probe {probe_cost:?} vs clone {clone_cost:?}"
     );
-    // The drain lands the stall body and every fill; the probe never
-    // queued, so it never lands. A fresh handoff after the drain still
-    // reserves and lands (no reservation leak).
+    // The drain lands every fill; the probe never queued, so it never
+    // lands. A fresh handoff after the drain still reserves and lands (no
+    // reservation leak).
+    drop(hold);
     wait_for_drained_queue();
     capture.record(
         &json!({ "marker": "recovered" }),
@@ -581,7 +591,7 @@ fn a_saturated_queue_drops_without_cloning() {
         Some("sess-timing"),
         u64::MAX,
     );
-    wait_for_payload_files(&dir_path, fills + 2);
+    wait_for_payload_files(&dir_path, fills + 1);
     let landed = payload_files(&dir_path);
     let fill_count = landed
         .iter()
@@ -596,8 +606,8 @@ fn a_saturated_queue_drops_without_cloning() {
     );
     assert_eq!(
         landed.len(),
-        fill_count + 2,
-        "the stall body, every fill, and the recovery — the probe exists nowhere"
+        fill_count + 1,
+        "every fill and the recovery — the probe exists nowhere"
     );
     assert!(
         !landed.iter().any(|name| {
@@ -616,18 +626,19 @@ fn a_saturated_queue_drops_without_cloning() {
 #[test]
 fn concurrent_producers_drop_at_the_reserve_when_the_queue_is_full() {
     let _writer_lock = super::WRITER_TEST_LOCK.blocking_lock();
+    // The writer is shared by the whole test binary: start from its
+    // drained state so this test owns every queued job.
+    settle_the_shared_writer();
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path().join("request-payloads");
     // The ring keeps every body: the count assertions need no eviction.
     let capture = RequestPayloadCapture::at(&dir_path, 4 * REQUEST_PAYLOAD_CAPTURE_KEEP);
-    // The stall body: a many-node body the writer serializes for far
-    // longer than the whole storm window, so no queue slot frees mid
-    // storm.
-    let stall = json!({
-        "marker": "stall",
-        "messages": (0..100_000_u32).map(|seq| json!({ "seq": seq })).collect::<Vec<_>>()
-    });
-    capture.record(&stall, &agent_model(), Some("sess-timing"), 1);
+    // The hold: the writer takes no job while it is engaged, so the queue
+    // stays at capacity for the whole storm. A stall body cannot promise
+    // that — the counter releases a slot the moment the writer *takes* a
+    // job, so a writer that pops the stall inside the storm window frees
+    // exactly one slot and the producer that wins it lands.
+    let hold = super::writer_hold::hold();
     let fills = fill_until_saturated(&capture, "fill");
     // The storm: many concurrent producers, each with its own marker,
     // racing the full queue. Every one drops at the reserve check —
@@ -662,13 +673,14 @@ fn concurrent_producers_drop_at_the_reserve_when_the_queue_is_full() {
                 .map(|writer| writer.queued.load(Ordering::Relaxed))
         })
         .expect("the writer is armed");
-    assert!(
-        queued_after <= REQUEST_PAYLOAD_CAPTURE_KEEP,
-        "the reserve counter stays within the capacity: {queued_after}"
+    assert_eq!(
+        queued_after, REQUEST_PAYLOAD_CAPTURE_KEEP,
+        "every storm producer dropped at the reserve: the counter is untouched"
     );
-    // The drain lands the stall body and every fill, and a fresh
-    // handoff still reserves after the storm — a leaked reservation
-    // would report saturation forever.
+    // The drain lands every fill, and a fresh handoff still reserves
+    // after the storm — a leaked reservation would report saturation
+    // forever.
+    drop(hold);
     wait_for_drained_queue();
     capture.record(
         &json!({ "marker": "recovered" }),
@@ -676,7 +688,7 @@ fn concurrent_producers_drop_at_the_reserve_when_the_queue_is_full() {
         Some("sess-timing"),
         u64::MAX,
     );
-    wait_for_payload_files(&dir_path, fills + 2);
+    wait_for_payload_files(&dir_path, fills + 1);
     let landed = payload_files(&dir_path);
     let storm_body = landed.iter().any(|name| {
         std::fs::read_to_string(dir_path.join(name)).is_ok_and(|content| content.contains("storm-"))
@@ -687,7 +699,7 @@ fn concurrent_producers_drop_at_the_reserve_when_the_queue_is_full() {
     );
     assert_eq!(
         landed.len(),
-        fills + 2,
-        "the stall body, every fill, and the recovery body: the queue bound held"
+        fills + 1,
+        "every fill and the recovery body: the queue bound held"
     );
 }
