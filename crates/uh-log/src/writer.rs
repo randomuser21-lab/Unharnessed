@@ -9,9 +9,23 @@ use std::sync::Mutex;
 
 use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES};
 
+/// Appends skipped before a rotation that failed is retried: a rotation that
+/// cannot rename (a directory in the way, a read-only archive) used to pay the
+/// whole chain per line.
+const ROTATE_BACKOFF: u32 = 64;
+
 // ---------------------------------------------------------------------------
 // Sink
 // ---------------------------------------------------------------------------
+
+/// What only the sink mutex may touch.
+struct Sink {
+    /// The live file, `None` until the first append, after a write failure and
+    /// after every rotation.
+    live: Option<File>,
+    /// Appends left before a failed rotation is attempted again.
+    rotate_backoff: u32,
+}
 
 /// The append-only file: opened on the first record, rotated by the size of
 /// the live file, one `write_all` per line.
@@ -19,7 +33,7 @@ pub(crate) struct Writer {
     pub(crate) path: PathBuf,
     /// The open live file. The file's own length is the byte counter: every
     /// `append` reads it, so no cached total can drift from the disk.
-    file: Mutex<Option<File>>,
+    state: Mutex<Sink>,
     max_bytes: u64,
     keep: u32,
     /// Lines dropped by an `open`, rotation or write failure.
@@ -37,7 +51,10 @@ impl Writer {
     pub(crate) fn with_limits(path: PathBuf, max_bytes: u64, keep: u32) -> Self {
         Self {
             path,
-            file: Mutex::new(None),
+            state: Mutex::new(Sink {
+                live: None,
+                rotate_backoff: 0,
+            }),
             max_bytes,
             keep,
             lost: AtomicU64::new(0),
@@ -47,22 +64,29 @@ impl Writer {
     /// Append one line. Every failure is swallowed: a broken log must never
     /// break the operation being logged.
     pub(crate) fn append(&self, line: &str) {
-        let Ok(mut guard) = self.file.lock() else {
+        let Ok(mut sink) = self.state.lock() else {
             self.lost.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if guard.is_none() && !self.open(&mut guard) {
+        if !self.open(&mut sink) {
             self.lost.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if self.over_cap(&guard, line.len() as u64) {
-            self.rotate(&mut guard);
-            if !self.open(&mut guard) {
-                self.lost.fetch_add(1, Ordering::Relaxed);
-                return;
+        if self.over_cap(&sink, line.len() as u64) {
+            if sink.rotate_backoff > 0 {
+                sink.rotate_backoff -= 1;
+            } else {
+                let rotated = self.rotate(&mut sink);
+                sink.rotate_backoff = if rotated { 0 } else { ROTATE_BACKOFF };
+                // The rotation closed the live file whether it renamed
+                // anything or not: reopen before writing the line.
+                if !self.open(&mut sink) {
+                    self.lost.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
         }
-        let wrote = match guard.as_mut() {
+        let wrote = match sink.live.as_mut() {
             Some(file) => write_line(file, line),
             None => false,
         };
@@ -70,7 +94,7 @@ impl Writer {
             // A failed write may have left a partial record (a full disk cuts
             // mid-line) and the descriptor may be dead: drop it so the next
             // append reopens, and count the line instead of losing it silently.
-            *guard = None;
+            sink.live = None;
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -86,15 +110,19 @@ impl Writer {
     /// and the archives are not; an empty live file never rotates, so a record
     /// longer than the cap costs one oversized line instead of a rotation per
     /// line.
-    fn over_cap(&self, guard: &Option<File>, len: u64) -> bool {
-        guard.as_ref().is_some_and(|file| {
+    fn over_cap(&self, sink: &Sink, len: u64) -> bool {
+        sink.live.as_ref().is_some_and(|file| {
             let size = file.metadata().map_or(0, |meta| meta.len());
             size > 0 && size.saturating_add(len) > self.max_bytes
         })
     }
 
-    /// Open the log, creating its directory. `false` when it stays closed.
-    fn open(&self, guard: &mut Option<File>) -> bool {
+    /// Open the log, creating its directory. `false` when it stays closed, and
+    /// a no-op when it is already open.
+    fn open(&self, sink: &mut Sink) -> bool {
+        if sink.live.is_some() {
+            return true;
+        }
         if let Some(parent) = self.path.parent() {
             if std::fs::create_dir_all(parent).is_err() {
                 return false;
@@ -106,7 +134,7 @@ impl Writer {
             .open(&self.path)
         {
             Ok(file) => {
-                *guard = Some(file);
+                sink.live = Some(file);
                 true
             }
             Err(_) => false,
@@ -114,16 +142,17 @@ impl Writer {
     }
 
     /// Move the full log to the next numbered archive (`.1` newest, `.keep`
-    /// oldest) and drop the one past the retention. A failed rotation keeps
-    /// appending: the log is never lost, only capped.
-    fn rotate(&self, guard: &mut Option<File>) {
-        *guard = None;
+    /// oldest) and drop the one past the retention. `false` when a rename
+    /// failed and the chain is only partly shifted: the caller keeps appending
+    /// (the log is never lost) and backs off before trying the chain again.
+    fn rotate(&self, sink: &mut Sink) -> bool {
+        sink.live = None;
         if self.keep == 0 {
             // No archive wanted: the live file itself is the generation that
             // goes, otherwise the empty rename range below makes the rotation
             // a no-op and the live file grows without bound after the cap.
-            let _ = std::fs::remove_file(&self.path);
-            return;
+            return std::fs::remove_file(&self.path)
+                .map_or_else(|error| error.kind() == std::io::ErrorKind::NotFound, |()| true);
         }
         for index in (1..=self.keep).rev() {
             let from = self.archive(index - 1);
@@ -133,9 +162,10 @@ impl Writer {
                 let _ = std::fs::remove_file(&to);
             }
             if from.exists() && std::fs::rename(&from, &to).is_err() {
-                break;
+                return false;
             }
         }
+        true
     }
 
     /// The archive path for a generation: `harness.jsonl.1` .. `.keep`, and
