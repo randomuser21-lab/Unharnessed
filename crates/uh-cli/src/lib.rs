@@ -58,7 +58,13 @@ pub use print_runtime::PrintRuntime;
 /// dir.
 #[must_use]
 pub fn init_logging() -> Option<PathBuf> {
-    uh_log::init_with_agent_dir(&crate::config::get_agent_dir())
+    let agent_dir = crate::config::get_agent_dir();
+    let path = uh_log::init_with_agent_dir(&agent_dir);
+    // After the sink, never as its argument: an event evaluated while resolving
+    // the directory went to the no-op dispatch, which is why this line used to
+    // be missing from every log.
+    tracing::debug!(target: "harness.cli", event = "cli_agent_dir", path = %agent_dir.display());
+    path
 }
 
 /// Write one line to stdout without panicking on a closed pipe: a reader
