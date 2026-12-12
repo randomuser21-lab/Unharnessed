@@ -62,7 +62,10 @@ pub(crate) struct AcpModeState {
     /// `session/close` releases. Shared with the engine's prompt gating.
     pub(super) mcp: Arc<std::sync::Mutex<uh_core::mcp::McpManager>>,
     pub(super) mcp_owner_id: Arc<String>,
-    pub(super) mcp_server_names: Arc<Mutex<Vec<String>>>,
+    /// The names admitted on this connection. A std mutex: the lock is never
+    /// held across an await, so the release can run from a drop guard (an
+    /// async mutex could not be taken there).
+    pub(super) mcp_server_names: Arc<std::sync::Mutex<Vec<String>>>,
     /// The session file's runtime lease, released by `session/close` and
     /// re-taken before a replacement session is admitted.
     pub(super) session_lease: Arc<Mutex<AcpSessionLease>>,

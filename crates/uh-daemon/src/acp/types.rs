@@ -379,16 +379,20 @@ pub struct NewSessionParams {
 
 impl NewSessionParams {
     /// Parse `session/new` params. Unknown fields are ignored, matching the
-    /// TS SDK's tolerance of forward-compatible params.
-    pub fn parse(params: &Value) -> NewSessionParams {
-        NewSessionParams {
-            cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
-            mcp_servers: params
-                .get("mcpServers")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        }
+    /// TS SDK's tolerance of forward-compatible params; a known field of the
+    /// wrong JSON kind is an `invalid params` detail, not silently absent.
+    pub fn parse(params: &Value) -> Result<NewSessionParams, String> {
+        let cwd = match params.get("cwd") {
+            None => None,
+            Some(Value::String(cwd)) => Some(cwd.clone()),
+            Some(_) => return Err("cwd must be a string".to_string()),
+        };
+        let mcp_servers = match params.get("mcpServers") {
+            None => Vec::new(),
+            Some(Value::Array(servers)) => servers.clone(),
+            Some(_) => return Err("mcpServers must be an array".to_string()),
+        };
+        Ok(NewSessionParams { cwd, mcp_servers })
     }
 }
 
@@ -508,6 +512,20 @@ mod tests {
                 "_meta": { "unharnessed": {} },
             })
         );
+    }
+
+    /// A known `session/new` field of the wrong JSON kind is an error, not
+    /// silently absent: an empty server list would drop the client's
+    /// intent without a word.
+    #[test]
+    fn new_session_params_reject_known_fields_of_the_wrong_kind() {
+        let params = NewSessionParams::parse(&json!({ "cwd": "/tmp", "mcpServers": [] })).unwrap();
+        assert_eq!(params.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(params.mcp_servers, Vec::<Value>::new());
+        let error = NewSessionParams::parse(&json!({ "mcpServers": {} })).unwrap_err();
+        assert_eq!(error, "mcpServers must be an array");
+        let error = NewSessionParams::parse(&json!({ "cwd": 1 })).unwrap_err();
+        assert_eq!(error, "cwd must be a string");
     }
 
     #[test]

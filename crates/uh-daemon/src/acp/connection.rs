@@ -121,7 +121,7 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         // through the same manager the kernel `mcp.*` handlers resolve.
         mcp: options.engine.mcp_manager.clone(),
         mcp_owner_id: Arc::new(uuid::Uuid::new_v4().to_string()),
-        mcp_server_names: Arc::new(Mutex::new(Vec::new())),
+        mcp_server_names: Arc::new(std::sync::Mutex::new(Vec::new())),
         session_lease: Arc::new(Mutex::new(AcpSessionLease::new(options.session_lease))),
         model_catalog: Arc::new(tokio::sync::Mutex::new(
             config_options::ModelCatalogCache::new(),

@@ -5,6 +5,9 @@
 //! The faux provider registry is process-global, so every test holds
 //! `crate::FAUX_TEST_LOCK` like the daemon engine tests.
 
+// A shared bed serves batteries that use different parts of it.
+#![allow(dead_code)]
+
 use serde_json::json;
 use tokio::sync::Mutex;
 use uh_core::session::manager::SessionManager;
@@ -145,6 +148,7 @@ impl AcpBed {
                 config_refresh: None,
             }),
             session_close_in_flight: false,
+            ..Default::default()
         }));
         let mode = AcpModeState {
             engine: engine.clone(),
@@ -159,7 +163,7 @@ impl AcpBed {
             service_tier: std::sync::Arc::new(Mutex::new(uh_types::ai::ServiceTier::Default)),
             mcp: engine.mcp_manager.clone(),
             mcp_owner_id: std::sync::Arc::new("acp-test-owner".to_string()),
-            mcp_server_names: std::sync::Arc::new(Mutex::new(Vec::new())),
+            mcp_server_names: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             session_lease: std::sync::Arc::new(Mutex::new(super::AcpSessionLease::default())),
             model_catalog: std::sync::Arc::new(tokio::sync::Mutex::new(
                 super::config_options::ModelCatalogCache::new(),
@@ -177,6 +181,26 @@ impl AcpBed {
             engine,
             _dir: dir,
         }
+    }
+
+    /// The composition state, for tests that drive the handlers directly.
+    pub(super) fn mode(&self) -> &AcpModeState {
+        &self.mode
+    }
+
+    /// The hosted-session slot the handlers mutate.
+    pub(super) fn state(&self) -> &std::sync::Arc<Mutex<ConnectionState>> {
+        &self.state
+    }
+
+    /// The connection's write queue, for handlers that answer directly.
+    pub(super) fn tx(&self) -> &super::producer::FrameSink {
+        &self.tx
+    }
+
+    /// The id of the session the bed installed.
+    pub(super) fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Admit one prompt through the real ACP prompt handler and read
@@ -233,7 +257,7 @@ impl AcpBed {
 
     /// Send the `session/cancel` notification for the hosted session.
     pub(super) async fn notify_cancel(&self) {
-        super::handle_notification(
+        super::handler::handle_notification(
             "session/cancel".to_string(),
             json!({ "sessionId": self.session_id }),
             self.state.clone(),
@@ -248,13 +272,12 @@ impl AcpBed {
     pub(super) async fn next_response(&mut self) -> serde_json::Value {
         let id = self.pending_id.clone().expect("a fired prompt");
         loop {
-            let frame = match tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv()).await {
-                Err(_) => panic!(
-                    "no ACP response for request {id} within {RESPONSE_TIMEOUT:?}"
-                ),
-                Ok(None) => panic!("ACP frame channel closed before the response"),
-                Ok(Some(frame)) => frame,
-            };
+            let frame = tokio::time::timeout(RESPONSE_TIMEOUT, self.frames.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("no ACP response for request {id} within {RESPONSE_TIMEOUT:?}")
+                })
+                .unwrap_or_else(|| panic!("ACP frame channel closed before the response"));
             if frame.get("id") == Some(&id)
                 && (frame.get("result").is_some() || frame.get("error").is_some())
             {
@@ -336,5 +359,4 @@ impl AcpBed {
             .await
             .get_entries()
     }
-
 }
