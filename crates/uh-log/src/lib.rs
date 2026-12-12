@@ -75,6 +75,12 @@ const MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// How many archives a rotation keeps (`.1` .. `.keep`, oldest first).
 const KEEP: u32 = 5;
 
+/// The most archives `UNHARNESSED_LOG_KEEP` may ask for. A rotation walks one
+/// `stat` and one `rename` per archive inside the sink lock, so an absurd
+/// value (a typo, a 32-bit overflow) would freeze the process on its first
+/// event.
+const MAX_KEEP: u32 = 1024;
+
 /// The installed subscriber, kept so a second `init` is a no-op that still
 /// reports the path.
 static SUBSCRIBER: OnceLock<Arc<HarnessSubscriber>> = OnceLock::new();
