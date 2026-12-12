@@ -46,7 +46,8 @@
 pub const CONTENT_HOW_TO: &str =
     "compress takes ONE 'content' STRING holding every range: each block starts with its \
 'mNNNNN–mNNNNN optional topic' header line followed by that block's summary \
-markdown. Batch every range into one call.";
+markdown, and blocks are separated by ONE BLANK LINE (one header line per range). \
+Batch every range into one call.";
 
 /// One parsed `content` string.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +99,17 @@ pub enum ParseError {
         /// The header as written.
         header: String,
     },
+    /// More than one range on one header line.
+    #[error(
+        "the block header \"{header}\" puts more than one range on one line — one header line per \
+         range (\"m00012–m00019 topic\" then a blank line then \"m00024 topic\"), because the folded \
+         block shows its coverage from that line and a second range here would be claimed but \
+         never folded. Refusing to narrow it to the first range. (nothing was folded)"
+    )]
+    SecondRange {
+        /// The header as written.
+        header: String,
+    },
 }
 
 /// The chars/4 token estimate of a text, saturating (the counter the whole
@@ -116,8 +128,19 @@ pub fn parse(content: &str) -> Result<Request, ParseError> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut current: Option<Block> = None;
     let mut seen_header = false;
+    // A header opens the content or follows a blank line. A ref-led line INSIDE
+    // a summary is body text: it is how the model quotes anchors ("m00420–m00425
+    // the refresh fix") for a later decompress, and promoting it would fold a
+    // range the model never asked to fold while cutting its summary in two.
+    let mut opens_block = true;
     for line in content.lines() {
-        if let Some(header) = header(line)? {
+        let blank = line.trim().is_empty();
+        let opened = if opens_block && !blank {
+            header(line)?
+        } else {
+            None
+        };
+        if let Some(header) = opened {
             seen_header = true;
             if let Some(done) = current.take() {
                 blocks.push(finish(done));
@@ -127,8 +150,10 @@ pub fn parse(content: &str) -> Result<Request, ParseError> {
                 topic: header.1,
                 body: String::new(),
             });
+            opens_block = false;
             continue;
         }
+        opens_block = blank;
         let Some(block) = current.as_mut() else {
             // Lines before the first header carry no range: ignored, except
             // that a call with NO header at all is refused below.
@@ -225,7 +250,12 @@ fn clamp(text: &str, limit: usize) -> String {
 ///
 /// # Errors
 /// [`ParseError::UnrecognizedSeparator`] when the line is a ref followed by a
-/// separator no rule accepts and then another ref.
+/// separator no rule accepts and then another ref, and
+/// [`ParseError::SecondRange`] when one header line carries more than one
+/// range (`m00012–m00019, m00024 topic`): the grammar would read the first
+/// range and drop the rest into the topic, and [`header_line`] would then
+/// write a coverage the block does not hold into the stored summary — the one
+/// corruption the model cannot see and cannot undo.
 fn header(line: &str) -> Result<Option<(String, Option<String>)>, ParseError> {
     let trimmed = line.trim();
     let Some(end) = refs_end(trimmed) else {
@@ -234,12 +264,36 @@ fn header(line: &str) -> Result<Option<(String, Option<String>)>, ParseError> {
     let refs = trimmed[..end].trim_end().to_string();
     let tail = &trimmed[end..];
     let topic = tail.trim();
+    if carries_another_range(tail) {
+        return Err(ParseError::SecondRange {
+            header: trimmed.to_string(),
+        });
+    }
     if looks_like_unrecognized_separator(tail) {
         return Err(ParseError::UnrecognizedSeparator {
             header: trimmed.to_string(),
         });
     }
     Ok(Some((refs, (!topic.is_empty()).then(|| topic.to_string()))))
+}
+
+/// Whether a header line's tail opens another range instead of a topic: an
+/// optional `,`/`;` (the list punctuation a model uses for a second range),
+/// then whitespace, then a ref.
+///
+/// `m00012–m00019, m00024 sujet` and `m00012–m00019, m00006–m00010 sujet` both
+/// answer `true`; `m00012–m00019 we fixed a, b and c` answers `false` (the
+/// comma's next word is not a ref), and so does a topic that merely CONTAINS a
+/// ref later on.
+fn carries_another_range(tail: &str) -> bool {
+    let mut rest = tail.trim_start();
+    if let Some(after) = rest.strip_prefix([',', ';']) {
+        rest = after.trim_start();
+        return rest.split_whitespace().next().is_some_and(is_ref_like);
+    }
+    // A separator no rule accepts (`=>`, `->`) is the other refusal's job; a
+    // bare ref here means `refs_end` already refused to pair them.
+    false
 }
 
 /// The byte index just after the refs part of a line, or `None` when the line
@@ -258,6 +312,13 @@ fn refs_end(line: &str) -> Option<usize> {
         return Some(end);
     }
     let Some(after) = strip_separator(&line[at..]) else {
+        // `m00012, m00024 topic` opens a header so that `header()` can refuse
+        // the second range by name; without this the line would carry no
+        // header at all and vanish into a `NoHeader` (or a previous block's
+        // body), folding nothing while reading as a request.
+        if carries_another_range(&line[at..]) {
+            return Some(end);
+        }
         // `m00012 topic` is a header; `m00012foo` is not (reference boundary
         // rule: EOL, whitespace or a separator after the ref).
         return saw_space.then_some(end);
@@ -380,9 +441,12 @@ mod tests {
             other => panic!("expected a missing summary, got {other:?}"),
         }
         assert!(error.to_string().contains("has no summary after it"));
-        // The same in a mixed batch: the batch is atomic, nothing folds.
+        // The same in a mixed batch: the batch is atomic, nothing folds. The
+        // second header is announced by a blank line — without one it would be
+        // body text (see c16/c19: a header opens the content or follows a
+        // blank line).
         assert!(matches!(
-            parse("m00001–m00005 ok\nbody\nm00010–m00020 no body").expect_err("refused"),
+            parse("m00001–m00005 ok\nbody\n\nm00010–m00020 no body").expect_err("refused"),
             ParseError::MissingSummary { .. }
         ));
     }
@@ -434,8 +498,10 @@ mod tests {
     // 8: several blocks split on each header, in the model's order.
     #[test]
     fn c08_several_blocks() {
+        // The blocks are separated by a blank line: a header only opens a block
+        // at the content's start or after a blank line (c16).
         let request =
-            request("m00100–m00110 part A\n## A\nsummary A\nm00200–m00220 part B\nsummary B");
+            request("m00100–m00110 part A\n## A\nsummary A\n\nm00200–m00220 part B\nsummary B");
         assert_eq!(request.ranges, "m00100–m00110, m00200–m00220");
         assert_eq!(request.topic, "part A");
         assert_eq!(
@@ -496,6 +562,201 @@ mod tests {
         // A block with no body at all is refused before a topic is derived.
         assert!(matches!(
             parse("m00001–m00002\n\n\n").expect_err("refused"),
+            ParseError::MissingSummary { .. }
+        ));
+    }
+
+    // 14: two ranges on one header line are refused, never narrowed: the
+    // stored header line would claim a coverage the block does not hold.
+    // Failure list: comma, semicolon, a second range with a topic, a block id
+    // after the comma, three ranges, and a single ref followed by a comma.
+    #[test]
+    fn c14_second_range_on_one_header_line_is_refused() {
+        for content in [
+            "m00012\u{2013}m00019, m00024 sujet\nbody",
+            "m00012\u{2013}m00019; m00024 sujet\nbody",
+            "m00001\u{2013}m00005, m00006\u{2013}m00009 topic\nbody",
+            "m00001\u{2013}m00005, b3 folded\nbody",
+            "m00001\u{2013}m00005, m00006\u{2013}m00009, m00011 topic\nbody",
+            "m00024, m00025 topic\nbody",
+            "m00012-m00019 , m00024 sujet\nbody",
+        ] {
+            let error = parse(content).expect_err("refused");
+            assert!(
+                matches!(error, ParseError::SecondRange { .. }),
+                "{content:?} -> {error:?}"
+            );
+            assert!(error.to_string().contains("one header line per range"));
+            assert!(error.to_string().contains("nothing was folded"));
+        }
+    }
+
+    // 15: a comma inside prose is ordinary topic text, not a second range:
+    // the word after it is not a ref.
+    #[test]
+    fn c15_comma_in_prose_stays_topic_text() {
+        let prose = request("m00001 \u{2013} m00005 we fixed a, b and c\nbody");
+        assert_eq!(prose.ranges, "m00001 \u{2013} m00005");
+        assert_eq!(prose.topic, "we fixed a, b and c");
+        // A ref quoted deeper in the topic is prose too (only the word right
+        // after the comma decides).
+        let deeper = request("m00001\u{2013}m00005, then m00009 was the culprit\nbody");
+        assert_eq!(deeper.topic, ", then m00009 was the culprit");
+    }
+
+    // 16: a summary line that merely STARTS with an anchor ref is body text,
+    // not a second block: promoting it folds a range the model never asked to
+    // fold and cuts its summary in two. Failure list (written before the code):
+    // mid-block anchor, anchor on the last line, anchor right under the header.
+    #[test]
+    fn c16_ref_led_summary_line_stays_body_text() {
+        for content in [
+            "m00001\u{2013}m00005 head\nintro\nm00420\u{2013}m00425 fix du refresh\ntail",
+            "m00001\u{2013}m00005 head\nintro\nm00420\u{2013}m00425 fix du refresh",
+            "m00001\u{2013}m00005 head\nm00420\u{2013}m00425 fix du refresh",
+            "m00001\u{2013}m00005 head\n- m00420\u{2013}m00425 fix\nm00006 the next one",
+        ] {
+            let request = request(content);
+            assert_eq!(request.ranges, "m00001\u{2013}m00005", "{content:?}");
+            assert_eq!(request.summary, content, "{content:?}");
+        }
+    }
+
+    // 17: one block per range, separated by a blank line, still splits: the
+    // documented multi-range shape keeps working, and a blank line between
+    // summary paragraphs does not close the block for plain prose.
+    #[test]
+    fn c17_blank_line_opens_the_next_block() {
+        let request = request(
+            "m00001\u{2013}m00005 part A\npara one\n\npara two\n\nm00012\u{2013}m00019 part B\nsummary B",
+        );
+        assert_eq!(request.ranges, "m00001\u{2013}m00005, m00012\u{2013}m00019");
+        assert_eq!(
+            request.summary,
+            "m00001\u{2013}m00005 part A\npara one\n\npara two\n\nm00012\u{2013}m00019 part B\nsummary B"
+        );
+    }
+
+    // 18: the content itself may open with a header after leading blank lines.
+    #[test]
+    fn c18_leading_blank_lines_keep_the_first_header() {
+        let request = request("\n\nm00001\u{2013}m00005 head\nbody");
+        assert_eq!(request.ranges, "m00001\u{2013}m00005");
+    }
+
+    // 20: the coverage a stored header DECLARES is exactly the coverage the
+    // block holds. The header line is the only thing a later reader (and the
+    // model itself) sees of a folded block, so a header naming a ref the block
+    // does not cover is the one corruption nothing can undo. Cases: one range,
+    // two ranges, two ranges with topics, a coverage with a HOLE, a reversed
+    // range.
+    #[test]
+    fn c20_the_stored_header_declares_exactly_the_coverage() {
+        use crate::tools::compress::range;
+        use std::collections::{BTreeSet, HashSet};
+
+        fn branch(count: u32) -> range::Branch {
+            range::Branch::new(
+                (1..=count)
+                    .map(|at| range::BranchEntry {
+                        id: format!("m{at:05}"),
+                        // 700 a row: the two-row cases clear the batch floor
+                        // on their own, so the test measures coverage only.
+                        tokens: 700,
+                    })
+                    .collect(),
+                HashSet::new(),
+            )
+        }
+
+        /// The refs the stored summary claims, read the way a later reader
+        /// reads them: every header line (the first, and each line after a
+        /// blank line).
+        fn declared(summary: &str) -> BTreeSet<u32> {
+            let mut out = BTreeSet::new();
+            let mut opens = true;
+            for line in summary.lines() {
+                let blank = line.trim().is_empty();
+                if opens && !blank {
+                    if let Ok(Some((refs, _))) = super::header(line) {
+                        // A header names one ref or a pair: the pair claims
+                        // EVERY ref between its ends, which is the whole point.
+                        let values: Vec<u32> = refs
+                            .split(|ch: char| !ch.is_ascii_alphanumeric())
+                            .filter_map(|token| token.strip_prefix('m'))
+                            .filter_map(|digits| digits.parse().ok())
+                            .collect();
+                        if let (Some(low), Some(high)) = (values.iter().min(), values.iter().max())
+                        {
+                            out.extend(*low..=*high);
+                        }
+                    }
+                }
+                opens = blank;
+            }
+            out
+        }
+
+        for (content, expected, uncvrd) in [
+            // one range
+            ("m00001\u{2013}m00003 one\nbody", vec![1, 2, 3], 4),
+            // two ranges
+            (
+                "m00001\u{2013}m00002 a\nbody\n\nm00005\u{2013}m00006 b\nbody",
+                vec![1, 2, 5, 6],
+                3,
+            ),
+            // two ranges, each with a topic
+            (
+                "m00001\u{2013}m00002 part A\nbody\n\nm00005\u{2013}m00006 part B\nbody",
+                vec![1, 2, 5, 6],
+                3,
+            ),
+            // a coverage with a hole: nothing may claim the rows in it
+            (
+                "m00001\u{2013}m00002 head\nbody\n\nm00007\u{2013}m00008 tail\nbody",
+                vec![1, 2, 7, 8],
+                5,
+            ),
+            // a reversed range: the set, not the direction, is what counts
+            ("m00006\u{2013}m00003 reversed\nbody", vec![3, 4, 5, 6], 7),
+        ] {
+            let request = request(content);
+            let plan = range::plan(&branch(12), &request.ranges, 20).expect("the range resolves");
+            let range::Decision::Fold(plan) = plan else {
+                panic!("expected a fold plan for {content:?}, got {plan:?}");
+            };
+            let covered: BTreeSet<u32> = plan
+                .ranges
+                .iter()
+                .flat_map(|resolved| resolved.ids.iter())
+                .map(|id| id.trim_start_matches('m').parse().expect("a numeric ref"))
+                .collect();
+            let claimed = declared(&request.summary);
+            assert_eq!(
+                claimed, covered,
+                "the stored header of {content:?} claims {claimed:?} but the block covers \
+                 {covered:?}"
+            );
+            assert_eq!(
+                covered,
+                expected.iter().copied().collect::<BTreeSet<u32>>(),
+                "{content:?}"
+            );
+            assert!(
+                !claimed.contains(&uncvrd),
+                "{content:?} claims the hole at m{uncvrd:05}"
+            );
+        }
+    }
+
+    // 19: a closing header with no body is still refused, and so is one named
+    // after a blank line (the blank line is what makes a line a header).
+    #[test]
+    fn c19_header_without_a_body_is_refused() {
+        assert!(matches!(
+            parse("m00001\u{2013}m00005 ok\nbody\n\nm00010\u{2013}m00020 no body")
+                .expect_err("refused"),
             ParseError::MissingSummary { .. }
         ));
     }

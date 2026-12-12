@@ -95,6 +95,32 @@ async fn await_process_gone(pid: i32) {
     }
 }
 
+/// Poll until no live kernel child of this process remains.
+///
+/// The drop's teardown can outlive the dropped handle, and a boot in
+/// flight is settled *after* `dispose()` returns: a boot that finishes
+/// after the dispose shuts its kernel down from the boot task
+/// (`run_startup`'s raced-dispose arm), and a boot that failed
+/// transiently and was retried shuts the failed attempt down before the
+/// next spawn. Waiting for one pid and asserting the process table empty
+/// in the same instant therefore raced that post-drop teardown; waiting
+/// for the drained table asserts the same end state — a real leak never
+/// drains and fails here on the deadline, with the survivors named.
+async fn await_no_kernel_processes() {
+    let deadline = Instant::now() + Duration::from_mins(1);
+    loop {
+        let kernels = own_kernel_processes();
+        if kernels.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kernel processes outlived the drop of their owner (teardown gap): {kernels:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Every live `python -m rlm.repl` child of this process (the session-path
 /// test finds its kernel this way, without reaching into engine internals).
 fn own_kernel_processes() -> Vec<i32> {
@@ -274,10 +300,7 @@ async fn session_engine_drop_kills_the_prewarmed_kernel_process() {
             drop(engine);
             let pid = *pid;
             await_process_gone(pid).await;
-            assert!(
-                own_kernel_processes().is_empty(),
-                "the dropped session left extra kernel processes behind"
-            );
+            await_no_kernel_processes().await;
             return;
         }
         assert!(

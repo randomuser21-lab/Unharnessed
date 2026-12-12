@@ -1,6 +1,7 @@
 use super::reverse_lines::ReverseLines;
 use super::*;
 use serde_json::json;
+use std::io::Write as _;
 
 /// Number the rows: every non-header row carries the monotone `seq` a real
 /// writer attributes. The window reader declines — and the loader refuses —
@@ -465,6 +466,96 @@ fn sparse_settings_and_sibling_changes_match_full_context() {
             expected.model
         )
     );
+}
+
+/// Failure list for the torn-append class, written before the fix:
+/// (1) an append torn mid-line (ENOSPC) followed by a valid row merges both
+///     into one unparsable line — the repair drops it, and the valid row AND
+///     its node are lost, so the parent chain of every later row breaks and
+///     the served context restarts at the tail;
+/// (2) a partial write that *does* parse (`{"a":1}` of `{"a":1,...}`) survives
+///     as a bogus row and is served;
+/// (3) two writers appending at once interleave into one torn line;
+/// (4) the file already ends in a newline: no extra blank row may be written;
+/// (5) an empty (headerless) file must not grow a leading newline.
+#[test]
+fn a_torn_append_never_swallows_the_next_valid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("torn-append.jsonl");
+    let mut rows: Vec<serde_json::Value> = fixture()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.push(json!({"type":"message","id":"before","parentId":"leaf","message":{"role":"user","content":"kept","timestamp":0},"seq":920}));
+    let body: String = numbered(rows)
+        .into_iter()
+        .map(|row| row.to_string() + "\n")
+        .collect();
+    std::fs::write(&path, &body).unwrap();
+    WindowedSessionStore::open(&path).unwrap().unwrap();
+
+    // (1) The disk filled up mid-row: the prefix sits on disk with no newline.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"type\":\"custom\",\"customType\":\"compression_block\",\"id\":\"t1\",")
+        .unwrap();
+    let valid = format!(
+        "{}\n",
+        json!({"type":"message","id":"after","parentId":"before","message":{"role":"user","content":"must survive","timestamp":0},"seq":921})
+    );
+    append_cached(&path, valid.as_bytes(), AppendOwnership::SessionLeaseHeld).unwrap();
+    // And the turn goes on: this row's parent is the one the merge would eat.
+    let tail = format!(
+        "{}\n",
+        json!({"type":"message","id":"tail","parentId":"after","message":{"role":"user","content":"the last turn","timestamp":0},"seq":922})
+    );
+    append_cached(&path, tail.as_bytes(), AppendOwnership::SessionLeaseHeld).unwrap();
+
+    let entries = super::super::manager::load_entries_from_file(&path, true).unwrap();
+    assert!(
+        entries.iter().any(|entry| entry.id() == Some("after")),
+        "the row appended after a torn row was swallowed by the repair"
+    );
+    let context = build_session_context(&entries, Some("tail"));
+    let served = serde_json::to_string(&context.messages).unwrap();
+    assert!(
+        served.contains("kept"),
+        "the parent chain broke: the served context restarted at the tail: {served}"
+    );
+    assert!(
+        served.contains("must survive"),
+        "the row between the torn one and the tip is missing: {served}"
+    );
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"id\":\"t1\""),
+        "the torn row's bytes are still on disk"
+    );
+    assert!(
+        std::fs::read_to_string(&path).unwrap().ends_with('\n'),
+        "the repaired file must end in a newline"
+    );
+}
+
+#[test]
+fn a_clean_tail_gains_no_blank_row() {
+    // (4)/(5): the newline guard must be a no-op on a terminated file and on
+    // an absent one.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clean.jsonl");
+    std::fs::write(&path, format!("{}\n", fixture().trim_end())).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    append_cached(
+        &path,
+        b"{\"type\":\"session_info\"}\n",
+        AppendOwnership::SessionLeaseHeld,
+    )
+    .unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(after, format!("{before}{{\"type\":\"session_info\"}}\n"));
 }
 
 #[test]

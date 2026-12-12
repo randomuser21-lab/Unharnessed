@@ -192,6 +192,9 @@ pub(super) fn replay(entries: &[FileEntry], leaf: Option<&str>) -> Vec<Vec<AcpSe
                 replay.push_event(&AcpEngineEvent::CompactionEnd {
                     tokens_before: Some(payload.tokens_before),
                     summary: Some(payload.summary.clone()),
+                    // A journaled compaction row is a compaction that RAN.
+                    outcome: super::events::CompactionEndOutcome::Ran,
+                    error: None,
                 });
                 // It is `/compact`'s answer: its turn is over, as a command's is.
                 if replay.command {

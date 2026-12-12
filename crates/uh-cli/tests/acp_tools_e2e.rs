@@ -324,10 +324,17 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
         folded.contains("user:<context-fold b1 "),
         "the block is served as ONE line:\n{folded}"
     );
-    for (filler, _) in &bodies[..covered] {
+    // `bodies[0]` is the session's opening task statement: the planner never
+    // folds it (fidelity C7), so the covered rows are the prefix of `bodies[1..]`
+    // and the statement itself is still served verbatim.
+    assert!(
+        folded.contains(bodies[0].0),
+        "the task statement is never masked:\n{folded}"
+    );
+    for (filler, _) in &bodies[1..=covered] {
         assert!(!folded.contains(filler), "{filler} is masked:\n{folded}");
     }
-    for (filler, _) in &bodies[covered..] {
+    for (filler, _) in &bodies[covered + 1..] {
         assert!(folded.contains(filler), "{filler} stays visible:\n{folded}");
     }
 
@@ -377,7 +384,7 @@ fn decompress_restores_the_context_byte_for_byte_and_survives_a_restart() {
     );
     assert_eq!(code, 0, "restored echo stderr: {stderr}");
     let restored = echoed_context(&events(&stdout));
-    for (filler, body) in &bodies[..covered] {
+    for (filler, body) in &bodies[1..=covered] {
         assert!(restored.contains(*body), "{filler} is back, byte for byte");
     }
     // BYTE FOR BYTE: the whole pre-fold rendering — the "fourth prompt" turn
@@ -529,9 +536,12 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
     // effective threshold (35 808) must sit above the context (~31 000) at the
     // fold turn, or F1's arm compacts at its admission and the summarizer
     // consumes the scripted compress call.
-    let first = blob("FIRST PROMPT", "needle-in-the-original", 16_450);
+    // The needle sits in the SECOND prompt: the opening FIRST PROMPT is the
+    // session's task statement and never folds (fidelity C7), so a motif in it
+    // would never be searchable through the journal.
+    let first = blob("FIRST PROMPT", "statement-row", 16_450);
     let answer = blob("FIRST ANSWER", "folded-row-2", 16_450);
-    let second = blob("SECOND PROMPT", "folded-row-3", 16_450);
+    let second = blob("SECOND PROMPT", "needle-in-the-original", 16_450);
     let second_answer = blob("SECOND ANSWER", "visible-answer", 16_450);
     let third = blob("THIRD PROMPT", "visible-prompt", 16_450);
     let third_answer = blob("THIRD ANSWER", "later-answer", 16_450);
@@ -591,10 +601,21 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
         hit.contains("folded into b1"),
         "it says what hides it: {hit}"
     );
-    let first_ref = range.split('\u{2013}').next().expect("the range start");
+    let (range_start, range_end) = range
+        .split_once('\u{2013}')
+        .unwrap_or((range.as_str(), range.as_str()));
+    let value = |reference: &str| reference.trim_start_matches('m').parse::<u32>().ok();
+    let hit_ref = hit
+        .lines()
+        .find_map(|line| line.strip_prefix("- "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the hit names its ref");
     assert!(
-        hit.contains(first_ref),
-        "the hit names its ref ({first_ref}): {hit}"
+        matches!(
+            (value(range_start), value(range_end), value(hit_ref)),
+            (Some(low), Some(high), Some(at)) if at >= low && at <= high
+        ),
+        "the hit names a ref inside the folded range ({range}): {hit}"
     );
     assert!(!hit.contains("visible-answer"), "{hit}");
 

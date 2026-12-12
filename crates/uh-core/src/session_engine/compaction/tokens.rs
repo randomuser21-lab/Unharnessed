@@ -82,7 +82,14 @@ fn user_content_tokens(content: &uh_types::ai::UserContent) -> u64 {
     })
 }
 
-/// Chars/4 heuristic token estimate (conservative; overestimates).
+/// Chars/4 heuristic token estimate — an APPROXIMATION with no fixed sign:
+/// it overestimates Latin prose and JSON (where a token is ~4 chars) and
+/// `UNDER`estimates scripts that pack a token into one or two characters (CJK:
+/// ~1 token per char, so this returns a quarter of the real count), because
+/// [`counted_chars`] counts `char`s while the divisor assumes Latin. It feeds
+/// the nudge bands and `acp_status`, so a CJK-heavy session reaches a band
+/// later than its real usage says; the threshold arm keeps its own anchor on
+/// the provider's reported usage, which is not this estimate.
 #[must_use]
 pub fn estimate_tokens(message: &AgentMessage) -> u64 {
     match message {

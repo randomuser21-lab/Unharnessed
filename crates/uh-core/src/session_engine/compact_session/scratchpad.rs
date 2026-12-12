@@ -98,16 +98,35 @@ impl Scratchpad {
         self.dir.join(format!("{name}.json"))
     }
 
-    /// Store `content` under `key`, replacing any prior blob for the key, and
-    /// return the record (the tombstone is built from it).
+    /// Store `content` under `key` and return the record (the tombstone is
+    /// built from it).
+    ///
+    /// A key that is already stored is REFUSED, never overwritten. Failure
+    /// list (written before the fix): (1) the agent stashes a log under `b7`,
+    /// the tombstone for `b7` is served and survives the turn; (2) a fresh
+    /// runtime re-derives `b7` from its own counter and puts a DIFFERENT
+    /// result under it; (3) the model replays the tombstone and receives the
+    /// other result's bytes presented as its own — a silent lie about the
+    /// past, in the one place the history is supposed to be immutable. There
+    /// is no legitimate overwrite: the key names a historical position, so a
+    /// caller that wants different bytes picks a fresh key (the
+    /// [`Self::next_free_block_index`] answers which one is free).
     ///
     /// # Errors
     ///
-    /// Returns an error when `key` is empty or the store file cannot be
-    /// written.
+    /// Returns an error when `key` is empty or already stored (the refusal
+    /// names the key), or when the store file cannot be written.
     pub fn put(&self, key: &str, content: &str) -> anyhow::Result<StoredContext> {
         if key.is_empty() {
             anyhow::bail!("scratchpad key must be a non-empty string");
+        }
+        if self.file_for(key).exists() {
+            anyhow::bail!(
+                "scratchpad key {key:?} is already stored: a tombstone in the transcript points \
+                 at it, so it cannot be replaced. Pick an unused key, e.g. the next free block \
+                 key {:?}",
+                format!("b{}", self.next_free_block_index())
+            );
         }
         let record = StoredContext {
             key: key.to_string(),
@@ -115,7 +134,11 @@ impl Scratchpad {
             chars: content.chars().count(),
             created_at_millis: now_millis(),
         };
-        std::fs::create_dir_all(&self.dir)?;
+        crate::platform::perms::create_dir_all_private(&self.dir)?;
+        // mkdir semantics leave an existing directory at the mode it was made
+        // with, so a store created by an older build stays `0755` and every
+        // later blob is readable through it. Tighten it on every write.
+        crate::platform::perms::restrict_dir(&self.dir)?;
         let file = self.file_for(key);
         write_record_atomic(&file, &record)?;
         Ok(record)
@@ -165,8 +188,26 @@ impl Scratchpad {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let raw = std::fs::read_to_string(&path)?;
-            let record: StoredContext = serde_json::from_str(&raw)?;
+            // One unreadable or torn blob (a crash mid-replace, a
+            // hand-truncated file) must not fail the WHOLE search: the other
+            // keys are still findable, and a blob that does not parse has no
+            // content to match anyway.
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                tracing::warn!(
+                    event = "scratchpad_blob_unreadable",
+                    path = %path.display(),
+                    "skipping an unreadable scratchpad blob"
+                );
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<StoredContext>(&raw) else {
+                tracing::warn!(
+                    event = "scratchpad_blob_unparsable",
+                    path = %path.display(),
+                    "skipping an unparsable scratchpad blob"
+                );
+                continue;
+            };
             if let Some(snippet) = snippet_around(&record.content, &needle) {
                 hits.push(SearchHit {
                     key: record.key,
@@ -180,20 +221,29 @@ impl Scratchpad {
         Ok(hits)
     }
 
-    /// The highest `b<n>` block index currently stored, or 0 when none. Seeds
-    /// the agent-driven compaction monotonic block counter so a fresh runtime
-    /// (e.g. after a restart) never reuses a key the disk-backed store holds.
+    /// The smallest `b<n>` block index the store does not hold (`b1` for an
+    /// empty store): the key an agent should pick next.
+    ///
+    /// This is the allocator [`Self::put`]'s refusal points at. A fresh
+    /// runtime that re-derives `b<n>` from its own counter would otherwise
+    /// overwrite a blob a tombstone in the transcript still names — the model
+    /// would replay that tombstone and receive another result's bytes. Keys
+    /// that are not `b<n>` are ignored: the caller names them.
     #[must_use]
-    pub fn max_block_index(&self) -> u64 {
-        let mut max = 0u64;
+    pub fn next_free_block_index(&self) -> u64 {
+        let mut highest = 0u64;
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return 0;
+            return 1;
         };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
+            // The file name is the key's hash, so the key itself can only come
+            // from the record. A blob that does not parse cannot claim an
+            // index here; `get` reports it, and the refusal in `put` still
+            // keeps the key it names.
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -203,12 +253,12 @@ impl Scratchpad {
             if let Some(rest) = record.key.strip_prefix('b') {
                 if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
                     if let Ok(n) = rest.parse::<u64>() {
-                        max = max.max(n);
+                        highest = highest.max(n);
                     }
                 }
             }
         }
-        max
+        highest + 1
     }
 }
 
@@ -257,12 +307,23 @@ fn now_millis() -> u64 {
         .map_or_default(|duration| duration.as_millis() as u64)
 }
 
-/// Write `record` as JSON to `file`, replacing it atomically via a temp file.
+/// Write `record` as JSON to `file`, replacing it atomically.
+///
+/// Two failure modes decide the shape (the list was written before the fix):
+/// (1) `std::fs::write` + `rename` claims "the bytes are on disk" while
+///     neither is synced: a power cut can leave the rename visible and the
+///     file empty, so the tombstone in the transcript points at nothing — the
+///     session JSONL is fsynced per turn but the blob behind it was not;
+/// (2) the temp was created with the umask (`0644`), so the verbatim
+///     conversation text set aside here was readable by every local account
+///     while the same text in the `0600` session file was not.
+///
+/// `platform::atomic_write` (private temp + `restrict_file` + `sync_all` +
+/// parent-directory sync) answers both. The record is re-parsed on read, so a
+/// file torn by anything else is still refused there, not served.
 fn write_record_atomic(file: &Path, record: &StoredContext) -> anyhow::Result<()> {
     let json = serde_json::to_string(record)?;
-    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, file)?;
+    crate::platform::atomic_write(file, &json, crate::platform::Durability::Fsync)?;
     Ok(())
 }
 
@@ -321,5 +382,91 @@ pub fn handle_scratchpad_host_request(
             Ok(serde_json::json!({ "hits": hits }))
         }
         _ => anyhow::bail!("unknown scratchpad request type \"{request_type}\""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Failure list for the scratchpad blob, written before the fix:
+    /// (1) the blob lands at `0644` although the session it paraphrases is
+    ///     `0600` -- any local account can read the verbatim conversation text;
+    /// (2) a torn blob (crash mid-replace, `truncate -s 0`) makes `find` fail
+    ///     for the WHOLE store, so every other key becomes unfindable;
+    /// (3) `put` on an already-stored key silently replaces the bytes a
+    ///     tombstone in the transcript still points at;
+    /// (4) a store directory created by an older build is `0755` and mkdir
+    ///     semantics leave it that way on every later write.
+    #[cfg(unix)]
+    #[test]
+    fn a_blob_is_owner_only_and_the_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Scratchpad::new(dir.path().join("scratchpad"));
+        pad.put("b1", "verbatim conversation text").unwrap();
+        let blob = pad.file_for("b1");
+        let mode = std::fs::metadata(&blob).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the blob holds verbatim session text");
+        let dir_mode = std::fs::metadata(&pad.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "the store directory must be owner-only");
+        // No temp left behind next to the blob.
+        let leftovers: Vec<_> = std::fs::read_dir(&pad.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn a_torn_blob_does_not_fail_the_whole_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Scratchpad::new(dir.path().join("scratchpad"));
+        pad.put("b1", "the needle is here").unwrap();
+        pad.put("b2", "another blob").unwrap();
+        // (2) The disk died mid-replace: the file is there and empty.
+        std::fs::write(pad.file_for("b2"), "").unwrap();
+        let hits = pad
+            .find("needle")
+            .expect("one torn blob must not fail find");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "b1");
+        // Reading the torn blob itself still reports the parse error rather
+        // than pretending the key is absent: the tombstone needs the truth.
+        assert!(pad.get("b2").is_err());
+    }
+
+    /// (4) A store an older build made world-readable is tightened by the next
+    /// write, instead of staying readable through the directory forever.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_loose_store_directory_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("scratchpad");
+        let pad = Scratchpad::new(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        pad.put("b1", "verbatim conversation text").unwrap();
+        let dir_mode = std::fs::metadata(&pad.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "an existing loose store must be tightened");
+    }
+
+    #[test]
+    fn a_stored_key_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Scratchpad::new(dir.path().join("scratchpad"));
+        let first = pad.put("b7", "the original bytes").unwrap();
+        assert_eq!(first.chars, "the original bytes".chars().count());
+        let error = pad.put("b7", "someone else's bytes").unwrap_err();
+        assert!(error.to_string().contains("already stored"), "{error}");
+        let served = pad.get("b7").unwrap().unwrap();
+        assert_eq!(served.content, "the original bytes");
+        assert_eq!(pad.next_free_block_index(), 8);
     }
 }

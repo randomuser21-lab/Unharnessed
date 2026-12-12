@@ -30,10 +30,20 @@ fn acp_compact_command_publishes_the_compaction_meta_and_end_turn() {
         })
         .expect("a compaction meta frame");
     let meta = &compaction["params"]["update"]["_meta"]["unharnessed"];
+    // This assertion used to be `json!({})` ("a skipped compaction publishes
+    // the empty payload") — it pinned the very frame errors C3 is about: a
+    // skip, a failure and a cancel were byte-identical. The skip now says so
+    // and carries its reason.
     assert_eq!(
-        meta["compaction"],
-        json!({}),
-        "a skipped compaction publishes the empty payload"
+        meta["compaction"]["outcome"], "skipped",
+        "a skipped compaction names its outcome"
+    );
+    assert!(
+        meta["compaction"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "the skip carries its reason: {}",
+        meta["compaction"]
     );
     assert_eq!(meta["phase"], "event");
 
