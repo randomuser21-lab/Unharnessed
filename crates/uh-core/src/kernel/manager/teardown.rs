@@ -147,6 +147,10 @@ impl Inner {
                 *stdin = None;
             }
             let pid = child.pid;
+            // Detached descendants (MCP servers run in their own session)
+            // leave the kernel's process group and are not journaled, so the
+            // kernel's kill below would orphan them: reap them first.
+            kill_descendants(pid);
             let signaled = kill_process(pid, kill_signal);
             // Inactive only when the signal proved the pid still named our child.
             if pid > 0 && signaled {
@@ -171,4 +175,40 @@ impl Inner {
 
 fn kill_process(pid: i32, signal: Signal) -> bool {
     crate::platform::process::kill_pid(pid, signal)
+}
+
+/// Kill every live descendant of the kernel before the kernel itself is
+/// killed. A child that detached into its own session (an MCP server) is
+/// outside the kernel's process group and not in the `bash()` orphan journal,
+/// so nothing else would reap it: it would outlive the kernel as an orphan.
+fn kill_descendants(root: i32) {
+    let mut descendants = Vec::new();
+    collect_descendants(root, &mut descendants);
+    // Deepest first (the collection pushes a child after its own subtree):
+    // killing a parent only re-parents what is below it, never the list.
+    for pid in descendants {
+        let _ = crate::platform::process::kill_process_group_or_pid(pid);
+    }
+}
+
+/// Depth-first collection of `pid`'s descendants through
+/// `/proc/<pid>/task/*/children` (one file per thread: a child is listed
+/// under the thread that forked it). A missing `/proc` (non-Linux Unix)
+/// collects nothing and leaves the kernel's own kill as the fallback.
+fn collect_descendants(pid: i32, out: &mut Vec<i32>) {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return;
+    };
+    for task in tasks.flatten() {
+        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for child in children
+            .split_whitespace()
+            .filter_map(|child| child.parse::<i32>().ok())
+        {
+            collect_descendants(child, out);
+            out.push(child);
+        }
+    }
 }

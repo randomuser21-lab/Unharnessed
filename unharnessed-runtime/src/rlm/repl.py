@@ -2291,6 +2291,13 @@ def _owner_watchdog(owner: int, initial_ppid: int) -> None:
             time.sleep(1.0)
     # Event-loop-independent by design: a synchronous cell monopolizes the
     # loop, so the queued EOF shutdown can never run; hard-exit from here.
+    #
+    # _kill_live_handles covers only this kernel's bash() children. MCP
+    # server processes are spawned inside the mcp library's stdio transport
+    # and have no handle or journal here, so they are not reachable from this
+    # watchdog: the host reaps them by walking the kernel's process tree when
+    # it tears the kernel down. On this path the host is already gone, so
+    # nothing here can kill them without a pgid captured at spawn.
     try:
         _kill_live_handles()
     except BaseException:  # noqa: BLE001
