@@ -318,10 +318,14 @@ fn compat_from_value(value: Option<&serde_json::Value>) -> Option<ModelCompat> {
     serde_json::from_value(value.clone()).ok()
 }
 
-/// Compat merge: override fields win; nested routing objects merge.
+/// Compat merge: override fields win; nested routing objects merge. Without
+/// an override the base is carried over unchanged, so a caller can merge a
+/// provider compat with an optional per-model one in a single call.
 #[must_use]
 pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Option<ModelCompat> {
-    let over = over?;
+    let Some(over) = over else {
+        return base.cloned();
+    };
     let mut merged = base.map(|compat| compat.raw.clone()).unwrap_or_default();
     for (key, value) in over.raw {
         // Routing sub-objects merge instead of replacing.
@@ -384,7 +388,14 @@ pub fn load_custom_models_from_config(config: &ModelsConfig) -> CustomModelsResu
                 .clone()
                 .or_else(|| provider_config.base_url.clone());
             let Some(base_url) = base_url else { continue };
-            let compat = merge_compat(None, compat_from_value(provider_config.compat.as_ref()));
+            // TS `parseModels`: the model's compat overrides the provider's
+            // field by field. Reading only the provider's table silently
+            // dropped every per-model `[providers.<p>.models.compat]` entry.
+            let provider_compat = compat_from_value(provider_config.compat.as_ref());
+            let compat = merge_compat(
+                provider_compat.as_ref(),
+                compat_from_value(model_def.compat.as_ref()),
+            );
             result.models.push(Model {
                 id: model_def.id.clone(),
                 name: model_def
@@ -464,6 +475,68 @@ mod tests {
             .expect("compat table parsed");
         assert_eq!(compat["supportsDeveloperRole"], serde_json::json!(false));
         assert_eq!(compat["maxTokensField"], serde_json::json!("max_tokens"));
+    }
+
+    /// TS `parseModels`: a model definition's compat overrides its
+    /// provider's table field by field. Reading only the provider's entry
+    /// left a `[providers.<p>.models.compat]` table parsed but applied
+    /// nowhere, so a per-model quirk never reached the request.
+    #[test]
+    fn merges_a_model_definitions_compat_over_the_providers() {
+        let result = load_custom_models(
+            r#"
+            [providers.custom]
+            base_url = "http://x"
+            api_key = "k"
+            api = "openai-completions"
+            [providers.custom.compat]
+            supportsDeveloperRole = false
+            maxTokensField = "max_completion_tokens"
+            [[providers.custom.models]]
+            id = "m"
+            [providers.custom.models.compat]
+            supportsDeveloperRole = true
+            "#,
+        );
+        assert!(result.error.is_none());
+        let compat = result.models[0]
+            .compat
+            .as_ref()
+            .expect("a model definition's compat reaches the model")
+            .raw
+            .clone();
+        assert_eq!(compat["supportsDeveloperRole"], serde_json::json!(true));
+        // The provider's other keys survive the merge.
+        assert_eq!(
+            compat["maxTokensField"],
+            serde_json::json!("max_completion_tokens")
+        );
+    }
+
+    /// A model without its own compat table keeps the provider's entire
+    /// entry (the merge must not read an absent override as "no compat").
+    #[test]
+    fn keeps_the_providers_compat_for_a_model_without_its_own() {
+        let result = load_custom_models(
+            r#"
+            [providers.custom]
+            base_url = "http://x"
+            api_key = "k"
+            api = "openai-completions"
+            [providers.custom.compat]
+            supportsStore = false
+            [[providers.custom.models]]
+            id = "m"
+            "#,
+        );
+        assert!(result.error.is_none());
+        let compat = result.models[0]
+            .compat
+            .as_ref()
+            .expect("the provider compat reaches the model")
+            .raw
+            .clone();
+        assert_eq!(compat["supportsStore"], serde_json::json!(false));
     }
 
     #[test]
