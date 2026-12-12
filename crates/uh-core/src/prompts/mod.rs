@@ -13,6 +13,7 @@
 //! dump exactly what the model sees; the cache-safety and tool-surface guard
 //! tests pin the boundary and the documented API surface.
 
+pub mod compress_tools;
 pub mod layers;
 
 pub mod system_prompt;

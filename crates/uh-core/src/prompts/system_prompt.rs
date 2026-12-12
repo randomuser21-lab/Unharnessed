@@ -4,7 +4,7 @@
 use crate::settings::ModelInstructions;
 use crate::skills::{format_skills_for_prompt, Skill};
 
-use super::layers;
+use super::{compress_tools, layers};
 
 /// Whether a prompt segment belongs to the cache-stable prefix or the
 /// session-specific tail.
@@ -216,9 +216,9 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    // Agent-driven dynamic compaction: when the `compress` / `acp_status` tools
-    // are active, describe the `<acp>` history tags and the two tools.
-    if tools.contains(&"compress") || tools.contains(&"acp_status") {
+    // Agent-driven dynamic compaction: when `compress` is in the toolset, its
+    // three companion tools are too, so describe the tags and all four.
+    if tools.contains(&"compress") {
         segments.push(PromptSegment::dynamic_segment(
             "acp",
             "agent-driven compaction",
@@ -341,13 +341,34 @@ fn os_name() -> &'static str {
     }
 }
 
-/// The agent-driven compaction section: the `<acp>` history tags and the
-/// `compress` / `acp_status` tools (descriptions verbatim from the billion-context
-/// ACP surface).
+/// The agent-driven compaction section: the `<acp>` history tags, the
+/// compression rules and the four tools. Every borrowed text lives in
+/// [`super::compress_tools`] (billion-context, MIT); this function only
+/// assembles it, so nothing here can drift from the tool descriptions.
 fn acp_section() -> String {
-    "# Dynamic Context Compaction (ACP)\n\n
-Addressable messages are annotated with an <acp tokens=\"2.1K\" type=\"tool:bash\">m00175</acp> tag showing the reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo, repeat, or reference these XML tags in your responses. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper.\n\n
-- `compress`: Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call. Use when content is genuinely consumed.\n- `acp_status`: Show context usage and compressible ranges. No args = overview.\n- `search_context`: Search through compressed block summaries by keyword. Use BEFORE decompressing to find the right block.\n- `decompress`: Restores previously compressed content. Use when you need exact details lost in compression. By default restores one tier up. Use full:true for all the way to original messages. Use toFile to write to file instead of inflating context.\n".to_string()
+    format!(
+        "# Dynamic Context Compaction (ACP)\n\n\
+ACP TAGS\n\n\
+Addressable messages in the conversation are annotated with a <acp tokens=\"2.1K\" type=\"tool:bash\">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the harness. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.\n\n\
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.\n\n\
+A folded range is replaced IN PLACE by ONE line naming its block: `<context-fold b3 m00012–m00019>` followed by the summary of that range. The original messages stay in the session log — `decompress` stops the block being folded and puts them back.\n\n\
+{philosophy}\n\n\
+{how_to}\n\n\
+TOOLS\n\n\
+You have four context-management tools:\n\n\
+- `compress` — {compress}\n\
+- `decompress` — {decompress} Example: decompress({{ blockIds: [\"b3\"] }}) or decompress({{ blockIds: [\"b3\"], toFile: \"path\" }}).\n\
+- `search_context` — {search} Example: search_context({{ query: \"auth token refresh\" }}).\n\
+- `acp_status` — {status}\n\n\
+{one_call}\n",
+        philosophy = compress_tools::COMPRESS_PHILOSOPHY,
+        how_to = compress_tools::HOW_TO_COMPRESS_SHORT,
+        compress = compress_tools::COMPRESS_DESCRIPTION,
+        decompress = compress_tools::DECOMPRESS_DESCRIPTION,
+        search = compress_tools::SEARCH_CONTEXT_DESCRIPTION,
+        status = compress_tools::ACP_STATUS_DESCRIPTION,
+        one_call = compress_tools::ONE_CALL_HINT,
+    )
 }
 
 /// Detached background cells: the `background` flag and the `bg` manager.
