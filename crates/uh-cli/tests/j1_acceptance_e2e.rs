@@ -12,10 +12,11 @@
 //! (b) unfolding a block renders the pre-fold context again, byte for byte on
 //!     every row the control session also carries (the tolerated suffix is the
 //!     tested session's own later turns, which the control does not have);
-//! (c) three successive processes keep the same `mNNNNN` on the same rows and
-//!     the last two render the same context byte for byte (the third replays
-//!     the second from the very same file state, so the whole echo is
-//!     comparable rather than a prefix of it);
+//! (c) three successive processes keep the same `mNNNNN` on the same rows: the
+//!     third starts from the SECOND state (so a restart that re-mints a `seq`
+//!     is visible), and a fourth, replayed from the first state, renders the
+//!     same context byte for byte as the second (whole echoes compared, not a
+//!     prefix);
 //! (d) a rewind after a fold keeps the refs and no block masks by mistake:
 //!     rewound inside the block's branch the coverage stays masked; rewound
 //!     before the block it masks nothing and the receipt says why;
@@ -691,7 +692,8 @@ fn c_three_restarts_keep_the_refs_and_render_the_same_context_byte_for_byte() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    // A first process writes the session; the next two are restarts of it.
+    // A first process writes the session; the next ones are restarts of it, and
+    // the last one is a restart of a RESTART — never of the first state.
     let first = blob("FIRST PROMPT", "row-1", 2_000);
     let first_answer = blob("FIRST ANSWER", "row-2", 2_000);
     let second = blob("SECOND PROMPT", "row-3", 2_000);
@@ -724,12 +726,16 @@ fn c_three_restarts_keep_the_refs_and_render_the_same_context_byte_for_byte() {
     let second_file = home.path().join("j1-second-process.jsonl");
     std::fs::copy(&file, &second_file).expect("save the second state");
 
-    // The third process: a restart from the FIRST state, running the very
-    // same command. Same session state + same request => same bytes.
-    restore_session(&saved, &file);
+    // The third process: a restart from the SECOND state, with no restoration.
+    // This is the criterion's real shape — three successive states — and it is
+    // the one that catches a restart re-minting a `seq` the second process
+    // already minted (a queue repair or a watermark that re-arms). Restoring
+    // the first state here made the whole file comparable instead, and a
+    // re-minted `seq` on restart could never show up: the third process never
+    // saw the second one's rows.
     let (stdout, stderr, code) = run_in_home(
         home.path(),
-        &["--continue", "--mode", "json", "-p", "probe two"],
+        &["--continue", "--mode", "json", "-p", "probe three"],
         &script,
     );
     assert_eq!(code, 0, "third process stderr: {stderr}");
@@ -737,18 +743,66 @@ fn c_three_restarts_keep_the_refs_and_render_the_same_context_byte_for_byte() {
     let third_file = home.path().join("j1-third-process.jsonl");
     std::fs::copy(&file, &third_file).expect("save the third state");
 
-    // Byte for byte, whole echoes: no per-request renumbering, no temporal or
-    // positional drift.
+    // No row of the second state was renumbered, and no row of the third state
+    // reuses a `seq` the second state already minted: a restart that re-arms
+    // the allocator shows up here as a duplicate or as a moved `seq`.
+    let second_seqs = seqs_by_id(&second_file);
+    let third_seqs = seqs_by_id(&third_file);
+    for (id, seq) in &second_seqs {
+        assert_eq!(
+            third_seqs.get(id),
+            Some(seq),
+            "the third process renumbered row {id} (it was {seq})"
+        );
+    }
+    let reused: Vec<(String, u64)> = appended_rows(&second_file, &third_file)
+        .into_iter()
+        .filter(|(_, seq)| second_seqs.values().any(|minted| minted == seq))
+        .collect();
+    assert!(
+        reused.is_empty(),
+        "the third process re-minted seqs the second one already used: {reused:?}"
+    );
+    let mut final_seqs: Vec<u64> = rows(&third_file)
+        .into_iter()
+        .filter_map(|row| row["seq"].as_u64())
+        .collect();
+    let minted = final_seqs.len();
+    final_seqs.sort_unstable();
+    final_seqs.dedup();
     assert_eq!(
-        second_echo, third_echo,
-        "the last two processes render the same context byte for byte"
+        final_seqs.len(),
+        minted,
+        "two rows of the final state share a `seq`"
+    );
+
+    // The replay criterion, still byte for byte: a fourth process starts from
+    // the FIRST state (the very same file) and runs the very same command as
+    // the second one, so the two echoes are the whole context, not a prefix.
+    restore_session(&saved, &file);
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "probe two"],
+        &script,
+    );
+    assert_eq!(code, 0, "fourth process stderr: {stderr}");
+    let replay_echo = echoed_context(&events(&stdout));
+    let replay_file = home.path().join("j1-fourth-process.jsonl");
+    std::fs::copy(&file, &replay_file).expect("save the replayed state");
+    assert_eq!(
+        second_echo, replay_echo,
+        "the two processes started from the same state render the same context byte for byte"
     );
 
     // The same rows carry the same refs: every `id -> seq` pair the first
-    // process wrote survives both restarts untouched.
+    // process wrote survives every restart untouched.
     let first_seqs = seqs_by_id(&saved);
     assert!(!first_seqs.is_empty(), "the first state has rows");
-    for (label, state) in [("second", &second_file), ("third", &third_file)] {
+    for (label, state) in [
+        ("second", &second_file),
+        ("third", &third_file),
+        ("replay", &replay_file),
+    ] {
         let seqs = seqs_by_id(state);
         for (id, seq) in &first_seqs {
             assert_eq!(
@@ -758,11 +812,11 @@ fn c_three_restarts_keep_the_refs_and_render_the_same_context_byte_for_byte() {
             );
         }
     }
-    // ... and the new rows mint the same refs in both replays.
+    // ... and the new rows mint the same refs in both replays of the same state.
     assert_eq!(
         appended_rows(&saved, &second_file),
-        appended_rows(&saved, &third_file),
-        "the two restarts mint the same refs for the same new rows"
+        appended_rows(&saved, &replay_file),
+        "the two restarts of the same state mint the same refs for the same new rows"
     );
 
     // Every tag the model reads names the row the file gave that `seq`.
@@ -1079,6 +1133,12 @@ fn f_an_invalid_compress_writes_nothing_and_renders_the_same_rows() {
 
 /// Spawn the ACP binary with agent-driven compaction on (the settings file the
 /// in-process session resolves at assembly).
+///
+/// The ESCALATION (`compaction.forceTurn`) is off here: a forced turn is an
+/// extra model call the engine admits on its own, so it spends a scripted
+/// response and lands wherever the band crossings fall — the escalation has its
+/// own unit tests (`compact_session::nudge`), and criterion (d) is about the
+/// nudge window and the rewinds, not about it. The passive nudge still arms.
 fn spawn_acp(script: &Value) -> AcpChild {
     use std::process::Stdio;
     let home = tempfile::TempDir::new().unwrap();
@@ -1089,6 +1149,7 @@ fn spawn_acp(script: &Value) -> AcpChild {
         json!({
             "compaction": {
                 "agentDriven": true,
+                "forceTurn": false,
                 "keepRecentTokens": 3_000,
                 "reserveTokens": 4_096,
             }
@@ -1223,48 +1284,239 @@ fn status_numbers(status: &str) -> (u64, u64, usize, u64, u64) {
     )
 }
 
+/// A window no band and no trigger can reach: the probe reads the raw estimate
+/// of the scenario's conversation state, nothing else. A sentinel, not a
+/// fixture — no band arithmetic is done against it.
+const UNBOUNDED_WINDOW: u64 = 1 << 31;
+
+/// The band the fold turn must run inside: `NudgeBand::EAGER_RATIO`, the
+/// fraction of the RAW window at which the nudge arms and the fold window
+/// opens. The RATIO is the contract; every token window below is derived from
+/// it.
+const EAGER_BAND_RATIO: f64 = 0.75;
+
+/// What one probe run measured on the real binary: the readout turn's own
+/// numbers, under the window the probe ran with.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    /// The estimate `acp_status` reports at the readout turn (the band anchor).
+    estimate: u64,
+    /// The largest usage the engine reported in that turn: what the compaction
+    /// trigger compares against its threshold.
+    peak_usage: u64,
+    /// The window the probe ran under.
+    window: u64,
+    /// The threshold that window printed (the effective compaction ceiling).
+    threshold: u64,
+}
+
+impl Geometry {
+    /// Whether the engine's trigger stays quiet for this turn's usage.
+    fn under_threshold(&self) -> bool {
+        self.peak_usage <= self.threshold
+    }
+}
+
+/// The `(threshold N)` of one `acp_status` readout.
+fn status_threshold(status: &str) -> u64 {
+    status
+        .split("(threshold ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("the threshold in the readout: {status}"))
+}
+
+/// The largest `usage.tokens` a turn reported: the number the engine's
+/// threshold arm compares against the effective threshold.
+fn peak_usage(updates: &[Value]) -> u64 {
+    updates
+        .iter()
+        .filter_map(|update| {
+            update["params"]["update"]["_meta"]["unharnessed"]["usage"]["tokens"].as_u64()
+        })
+        .max()
+        .unwrap_or_else(|| panic!("a usage readout in the turn: {updates:?}"))
+}
+
+/// Probe THIS scenario's geometry on the real binary: one throwaway session
+/// runs the same exchanges (same byte counts, same script) through the readout
+/// turn and the turn after it, under the window it is given.
+///
+/// This is the measurement the fixture's window is derived from. That window
+/// used to be typed in (28 000, then 38 500, then 44 000, then 42 000) and
+/// re-anchored by hand every time the ACP prose changed the length of the
+/// system prompt. The last drift left the readout 38 tokens under the threshold:
+/// the engine auto-compacted at the next turn boundary, spent a scripted
+/// response on its summary, and every later tool call shifted by one turn.
+fn probe_geometry(tasks: [&str; 3], answers: &[Value], window: u64) -> Geometry {
+    let mut responses = vec![
+        answers[0].clone(),
+        answers[1].clone(),
+        answers[2].clone(),
+        call("acp_status", &json!({})),
+        json!({ "text": "checked" }),
+        // The turn AFTER the readout: the boundary the nudge is armed at rides
+        // its request, so this is where the scenario's real peak usage is.
+        json!({ "text": "probed" }),
+    ];
+    // Padding only absorbs a turn the engine adds on its own; it carries no tool
+    // call, so it cannot satisfy any readout below.
+    responses.extend((0..4).map(|index| json!({ "text": format!("pad-{index}") })));
+    let script = json!({ "contextWindow": window, "maxTokens": 512, "responses": responses });
+    let mut client = spawn_acp(&script);
+    let session_id = open_acp_session(&mut client);
+    for task in tasks {
+        acp_prompt(&mut client, &session_id, task);
+    }
+    let updates = acp_prompt(&mut client, &session_id, "how is the context?");
+    let results = acp_tool_results(&updates);
+    let status = results
+        .iter()
+        .find(|text| text.contains("context: ~"))
+        .unwrap_or_else(|| panic!("a probe acp_status readout: {results:?}"))
+        .clone();
+    let after = acp_prompt(&mut client, &session_id, "and now?");
+    let geometry = Geometry {
+        estimate: status_numbers(&status).0,
+        // The readout turn plus the nudge-carrying turn after it: the engine
+        // compacts on either, and only the larger number matters.
+        peak_usage: peak_usage(&updates).max(peak_usage(&after)),
+        window: status_numbers(&status).1,
+        threshold: status_threshold(&status),
+    };
+    let _ = client.request("session/close", &json!({ "sessionId": session_id }));
+    assert!(geometry.estimate > 0, "the probe measured an estimate: {status:?}");
+    geometry
+}
+
+/// The smallest window the measured estimate already reaches the eager band
+/// (`NudgeBand::EAGER_RATIO` of the raw window) under: the candidate the second
+/// probe measures the nudge-carrying turns with.
+fn eager_floor_window(unbounded: &Geometry) -> u64 {
+    (unbounded.estimate as f64 / EAGER_BAND_RATIO).ceil() as u64
+}
+
+/// The window the scenario needs, from two measured bounds: the compaction
+/// threshold must stay above the nudge-carrying peak usage (an engine
+/// compaction spends a scripted response) while the readout turn must still
+/// reach the eager band (the fold turn runs inside the window the nudge opened).
+///
+/// A scenario whose own numbers leave no such window fails HERE, loudly, with
+/// what to change — it never re-points the arithmetic.
+fn derived_window(measured: &Geometry) -> u64 {
+    let reserve = measured.window.saturating_sub(measured.threshold);
+    let lowest = measured.peak_usage + reserve + 1;
+    let highest = eager_floor_window(measured);
+    assert!(
+        highest > lowest,
+        "the scenario leaves no window: its nudge-carrying peak usage is {} tokens, so the \
+         trigger needs a window above {lowest}, while the eager band ({} of the window) needs \
+         one below {highest}. Lengthen the scripted exchanges (they buy room at {} per 4 \
+         characters) or shorten the nudge; do not re-point this arithmetic.",
+        measured.peak_usage,
+        EAGER_BAND_RATIO,
+        highest - lowest
+    );
+    lowest + (highest - lowest) / 2
+}
+
+/// A turn whose scripted responses the scenario still needs must not
+/// auto-compact: the engine would spend the next response on its summary and
+/// every later tool call would shift by one turn.
+fn assert_no_auto_compaction(turn: &str, updates: &[Value], threshold: u64) {
+    let compacted = acp_metas(updates, "compaction");
+    assert!(
+        compacted.is_empty(),
+        "the engine auto-compacted at the {turn:?} turn, spending a scripted response: \
+         {compacted:?}"
+    );
+    let peak = peak_usage(updates);
+    assert!(
+        peak <= threshold,
+        "the {turn:?} turn reached {peak} tokens, above the threshold {threshold}: the next \
+         boundary compacts and shifts the script"
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     // Three ten-thousand-token prompts: the third crosses the eager band, so
     // the nudge arms and the fold turn after it runs inside that window. The
-    // window keeps the effective threshold ABOVE the context at the fold turn,
-    // so no automatic compaction can consume a scripted response.
-    //
-    // 42 000 is a DECLARED fixture number, re-anchored when the ACP prose moved
-    // its writing rules into the nudge (a 3 184-char, ~796-token lighter
-    // system prompt): measured on the real binary, the anchored estimate at
-    // the crossing is 32 561. The eager floor is 31 500 (measured margin) and
-    // the threshold (window minus 8 192) is 33 808.
-    let window = 42_000;
-    let task_one = blob("FIRST TASK", "task-row-1", 40_000);
-    let task_two = blob("SECOND TASK", "task-row-2", 40_000);
+    // window itself is DERIVED from a probe of this same scenario (see
+    // `probe_geometry`), never typed in: it has to sit above the peak usage (so
+    // no automatic compaction spends a scripted response) and below
+    // `peak / 0.75` (so the eager band is already crossed when the fold turn
+    // starts).
+    let task_one = blob("FIRST TASK", "task-row-1", 55_000);
+    let task_two = blob("SECOND TASK", "task-row-2", 55_000);
     let task_three = blob("THIRD TASK", "task-row-3", 8_000);
-    let summary = "## Summary\nThe opening: the user asked for the first two tasks and the \
-                   assistant acknowledged both. Nothing else matters here.";
-    let mut responses = vec![
+    let answers = [
         json!({ "text": blob("ANSWER ONE", "answer-row-1", 8_000) }),
         json!({ "text": blob("ANSWER TWO", "answer-row-2", 8_000) }),
         json!({ "text": blob("ANSWER THREE", "answer-row-3", 8_000) }),
+    ];
+    // The measurement: a first probe under a window no band or trigger can
+    // reach reads the scenario's own estimate (the sentinel carries no band
+    // arithmetic); the smallest window that puts that estimate in the eager band
+    // is then derived from it, and a second probe measures the turn again under
+    // exactly that window — with the nudge it arms. The fold fixture's window is
+    // therefore measured, not typed.
+    let unbounded = probe_geometry([&task_one, &task_two, &task_three], &answers, UNBOUNDED_WINDOW);
+    let candidate = eager_floor_window(&unbounded);
+    let measured = probe_geometry([&task_one, &task_two, &task_three], &answers, candidate);
+    let window = derived_window(&measured);
+    // The run itself, under the derived window: its own readout is the last
+    // measurement, and it has to print exactly the geometry the probe predicted.
+    let geometry = probe_geometry([&task_one, &task_two, &task_three], &answers, window);
+    assert_eq!(geometry.window, window, "the probe ran under the derived window");
+    assert!(
+        geometry.under_threshold(),
+        "the fold turn's own usage {} is above the threshold {} the derived window {window} \
+         prints: the engine would auto-compact and spend a scripted response. Shorten the \
+         scripted exchanges; do not re-point this arithmetic.",
+        geometry.peak_usage, geometry.threshold
+    );
+    let summary = "## Summary\nThe opening: the user asked for the first two tasks and the \
+                   assistant acknowledged both. Nothing else matters here.";
+    let mut responses = vec![
+        answers[0].clone(),
+        answers[1].clone(),
+        answers[2].clone(),
         call("acp_status", &json!({})),
         json!({ "text": "checked" }),
         call("compress", &json!({ "content": format!("m00004\u{2013}m00006 the opening\n{summary}") })),
         json!({ "text": "folded once" }),
         call("acp_status", &json!({})),
         json!({ "text": "checked again" }),
-        // The first rewind: the block's branch is still the live one.
-        call("decompress", &json!({ "refs": ["m00004"] })),
+        // The first rewind lands inside the block's branch, BEFORE its
+        // transition: the coverage is still masked and the block must expand on
+        // THIS branch (the branch holds the block row, not the transition).
+        call("acp_status", &json!({})),
+        call("decompress", &json!({ "blockIds": ["b1"] })),
         call("acp_status", &json!({})),
         json!({ "text": "after the rewind" }),
-        // The second rewind: back before the block was journaled.
+        // The second rewind lands on the very position the first one started
+        // from — after the block row, before the transition the previous turn
+        // journaled, on a branch that is now abandoned: the block must expand
+        // AGAIN, never answer "already expanded" off the file-level journal.
+        call("acp_status", &json!({})),
+        call("decompress", &json!({ "blockIds": ["b1"] })),
+        json!({ "text": "expanded again" }),
+        // The third rewind lands before the block was journaled: nothing masks,
+        // and the receipt must say why instead of pretending the block is
+        // active here.
         call("acp_status", &json!({})),
         call("decompress", &json!({ "blockIds": ["b1"] })),
         call("decompress", &json!({ "refs": ["m00004"] })),
         json!({ "text": "before the fold" }),
     ];
-    // Padding only absorbs a scripted turn the engine adds on its own; it
-    // carries no tool call, so it cannot satisfy any assertion above.
-    responses.extend((0..5).map(|index| json!({ "text": format!("pad-{index}") })));
+    // Padding only absorbs a scripted turn the engine adds on its own (the last
+    // turn's decompression of a 40 000-char body pushes the context past the
+    // threshold, so the engine compacts once on its way out); it carries no
+    // tool call, so it cannot satisfy any assertion above.
+    responses.extend((0..6).map(|index| json!({ "text": format!("pad-{index}") })));
     let script = json!({ "contextWindow": window, "maxTokens": 512, "responses": responses });
     let mut client = spawn_acp(&script);
     let session_id = open_acp_session(&mut client);
@@ -1284,11 +1536,55 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         status.contains("foldable: m00004\u{2013}m0000"),
         "the status offers the opening rows: {status}"
     );
+    // The fixture's arithmetic, checked on the run that carries it: this is
+    // what fails loudly when the scenario drifts, instead of a shifted turn
+    // three prompts later.
+    let (estimate, printed_window, ..) = status_numbers(status);
+    let threshold = status_threshold(status);
+    assert_eq!(
+        printed_window, window,
+        "the run carries the window the probe derived: {status}"
+    );
+    assert_eq!(
+        threshold, geometry.threshold,
+        "the run prints the threshold the probe measured: {status}"
+    );
+    assert!(
+        estimate.abs_diff(geometry.estimate) <= 64,
+        "the run reaches the estimate the probe measured ({} vs {}): {status}",
+        estimate, geometry.estimate
+    );
+    assert!(
+        geometry.peak_usage <= threshold,
+        "the probe's peak usage {} is above the threshold {threshold}: the scenario would \
+         auto-compact and spend a scripted response",
+        geometry.peak_usage
+    );
+    // The observable form of "the fold turn runs inside the eager band": the
+    // `_meta.unharnessed.context` payload of the assistant message that carries
+    // the fold names the band the session sits in (`75` = the nudge band the
+    // fold window opens with).
+    let readout_band = context_meta_at_tool_call(&updates)["band"].as_u64();
+    // The nudge the fold turn rides must be armed by now; the readout is the
+    // turn it is armed for.
+    assert_no_auto_compaction("how is the context?", &updates, threshold);
     let before_fold = context_meta_at_tool_call(&updates);
     assert_eq!(before_fold["savedTokens"], 0, "{before_fold}");
 
     // The fold, inside the window the nudge opened.
     let updates = acp_prompt(&mut client, &session_id, "fold the opening now");
+    assert_no_auto_compaction("fold the opening now", &updates, threshold);
+    let fold_meta = context_meta_at_tool_call(&updates);
+    let fold_band = fold_meta["band"].as_u64().map_or_else(
+        || panic!("the fold turn names the band it starts in: {fold_meta}"),
+        |band| band,
+    );
+    assert!(
+        fold_band >= EAGER_BAND_RATIO as u64 * 100,
+        "the fold turn must start inside the eager band (band {fold_band} of the {window}-token \
+         window, readout at {estimate}; the previous turn ended in {readout_band:?}): \
+         the nudge never armed, so the fold window never opened"
+    );
     let results = acp_tool_results(&updates);
     let receipt = results
         .iter()
@@ -1304,8 +1600,7 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     let tokens_after = folded["tokensAfter"].as_u64().expect("the after count");
     assert_eq!(tokens_before.saturating_sub(tokens_after), gain, "{folded}");
     // Where the conversation stood before this prompt: the rewind target that
-    // is still AFTER the block row would have been journaled only by a LATER
-    // turn, so this one takes us back before the fold — saved for part two.
+    // takes us back before the fold — saved for the third rewind.
     let rewind_before_fold = turn_start_at(&updates)["rewindTo"]
         .as_str()
         .expect("a rewind target")
@@ -1316,6 +1611,7 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     // differ by the estimate's rounding — documented here, bounded at 20
     // tokens on a saving of this size.
     let updates = acp_prompt(&mut client, &session_id, "status again");
+    assert_no_auto_compaction("status again", &updates, threshold);
     let results = acp_tool_results(&updates);
     let status = results
         .iter()
@@ -1341,8 +1637,10 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         .expect("a rewind target")
         .to_string();
 
-    // (1) A rewind INSIDE the block's branch: the coverage stays masked, the
-    // refs still name their rows and no other block appears.
+    // (1) A rewind INSIDE the block's branch, before its transition: the
+    // coverage stays masked, the refs still name their rows, and the block
+    // expands on this branch — the receipt must not answer "already expanded"
+    // off the file-level journal (the state W3 fixed).
     let rewind = client.request(
         "_unharnessed/session/rewind",
         &json!({ "sessionId": session_id, "to": rewind_inside }),
@@ -1350,29 +1648,24 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     let (response, _) = client.wait_response(rewind, TIMEOUT);
     assert_eq!(response["result"], json!({}), "the rewind: {response}");
     let updates = acp_prompt(&mut client, &session_id, "check after the rewind");
+    assert_no_auto_compaction("check after the rewind", &updates, threshold);
     let results = acp_tool_results(&updates);
-    let recalled = results
+    let statuses: Vec<&String> = results
         .iter()
-        .find(|text| text.contains("decompress: m00004"))
-        .unwrap_or_else(|| panic!("the ref's content survives the rewind: {results:?}"));
-    assert!(
-        recalled.contains(&task_one),
-        "m00004 still names the row it named before the rewind"
-    );
-    let status = results
-        .iter()
-        .find(|text| text.contains("mask "))
-        .unwrap_or_else(|| panic!("a status after the rewind: {results:?}"));
+        .filter(|text| text.contains("mask "))
+        .collect();
+    assert!(statuses.len() >= 2, "two acp_status readouts around the expansion: {results:?}");
+    let (masked_status, served_status) = (statuses[0], statuses[1]);
     let (after_estimate, _window, after_entries, after_masked, after_summary) =
-        status_numbers(status);
+        status_numbers(masked_status);
     assert_eq!(
         (after_entries, after_masked, after_summary),
         (masked_entries, masked_tokens, summary_tokens),
-        "the coverage is not served after the rewind: {status}"
+        "the coverage is not served after the rewind: {masked_status}"
     );
     assert!(
         after_estimate < 20_000,
-        "the folded rendering is still the served one: {status}"
+        "the folded rendering is still the served one: {masked_status}"
     );
     let meta = context_meta_at_tool_call(&updates);
     assert_eq!(
@@ -1381,10 +1674,75 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
         "the saving is unmoved by the rewind: {meta}"
     );
     assert_eq!(meta["blocks"], json!(["b1"]), "{meta}");
+    // The branch holds the block row and not its transition, so the block
+    // expands here: a receipt that says otherwise is the invariants-C1 lie.
+    let expansion = results
+        .iter()
+        .find(|text| text.contains("b1 expanded"))
+        .unwrap_or_else(|| panic!("the block expands on this branch: {results:?}"));
+    assert!(
+        expansion.contains(&format!("{masked_entries} covered entries")),
+        "{expansion}"
+    );
+    // ... and the expansion is served at once.
+    let (served_estimate, _window, served_entries, served_masked, _served_summary) =
+        status_numbers(served_status);
+    assert_eq!(
+        (served_entries, served_masked),
+        (0, 0),
+        "the coverage comes back after the expansion: {served_status}"
+    );
+    assert!(
+        served_estimate > 30_000,
+        "the covered rows are served again after the expansion: {served_status}"
+    );
+    // This turn's own origin: after the block row, before the transition it
+    // just journaled. That is the intermediate rewind position.
+    let rewind_intermediate = turn_start_at(&updates)["rewindTo"]
+        .as_str()
+        .expect("a rewind target")
+        .to_string();
 
-    // (2) A rewind BEFORE the block: nothing masks, the coverage is served
-    // again, the refs still name their rows, and the receipt says why the
-    // block brings nothing back instead of pretending it is active here.
+    // (2) A rewind to that intermediate position: the block row is on the
+    // branch, the transition is not (it was journaled by a turn this branch no
+    // longer holds). The block must expand AGAIN — the receipt reads the
+    // BRANCH, never the file journal that now carries a transition for `b1`.
+    let rewind = client.request(
+        "_unharnessed/session/rewind",
+        &json!({ "sessionId": session_id, "to": rewind_intermediate }),
+    );
+    let (response, _) = client.wait_response(rewind, TIMEOUT);
+    assert_eq!(response["result"], json!({}), "the rewind: {response}");
+    let updates = acp_prompt(&mut client, &session_id, "the same position again");
+    assert_no_auto_compaction("the same position again", &updates, threshold);
+    let results = acp_tool_results(&updates);
+    let status = results
+        .iter()
+        .find(|text| text.contains("mask "))
+        .unwrap_or_else(|| panic!("a status at the intermediate rewind: {results:?}"));
+    let (intermediate_estimate, _window, intermediate_entries, intermediate_masked, _) =
+        status_numbers(status);
+    assert_eq!(
+        (intermediate_entries, intermediate_masked),
+        (masked_entries, masked_tokens),
+        "the transition of an abandoned branch masks nothing here: {status}"
+    );
+    assert!(
+        intermediate_estimate < 20_000,
+        "the folded rendering is served at this position too: {status}"
+    );
+    let expansion = results
+        .iter()
+        .find(|text| text.contains("b1 expanded"))
+        .unwrap_or_else(|| panic!("the block expands again on this branch: {results:?}"));
+    assert!(
+        !expansion.contains("already expanded"),
+        "the receipt must not read the file-level journal: {expansion}"
+    );
+
+    // (3) A rewind BEFORE the block: nothing masks, the coverage is served
+    // again, the refs still name their rows, and the receipt says why the block
+    // brings nothing back instead of pretending it is active here.
     let rewind = client.request(
         "_unharnessed/session/rewind",
         &json!({ "sessionId": session_id, "to": rewind_before_fold }),
