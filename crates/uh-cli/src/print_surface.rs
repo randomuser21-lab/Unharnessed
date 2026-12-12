@@ -8,14 +8,26 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use uh_types::session::CustomMessage;
 
-/// Where the boundary's json events go: stdout in the product, a captured
-/// buffer in tests (the same sink contract `print_boundary` uses).
+/// Where the run's json events go: stdout in json mode, nowhere in text mode
+/// (text mode's surface is the durable rows), a captured buffer in tests.
 pub(crate) type EventSink = std::sync::Arc<dyn Fn(&Value) + Send + Sync>;
+
+/// The sink for a run in `json_mode`: the product's stdout, or the no-op that
+/// keeps text mode quiet. The output mode is decided here, once, so the
+/// emitters stream their events instead of each re-testing the flag.
+pub(crate) fn event_sink(json_mode: bool) -> EventSink {
+    if json_mode {
+        Arc::new(|event: &Value| {
+            crate::stdout_line(&event.to_string());
+        })
+    } else {
+        Arc::new(|_: &Value| {})
+    }
+}
 
 /// The print run's event surface: the action-phase frames and the durable
 /// row pairs the session-command path streams.
 pub(crate) struct PrintSurface {
-    json_mode: bool,
     sink: EventSink,
     /// The last `session_action_update` snapshot emitted (TS `_emitQueueUpdate`
     /// stays silent on an unchanged projection).
@@ -25,10 +37,7 @@ pub(crate) struct PrintSurface {
 impl PrintSurface {
     pub(crate) fn new(json_mode: bool) -> Self {
         Self {
-            json_mode,
-            sink: Arc::new(|event| {
-                crate::stdout_line(&event.to_string());
-            }),
+            sink: event_sink(json_mode),
             last_action_snapshot: Mutex::new(Value::Null),
         }
     }
@@ -36,19 +45,16 @@ impl PrintSurface {
     /// A surface with an explicit event sink (json-mode verifiers; the
     /// product path always uses [`PrintSurface::new`]).
     #[cfg(test)]
-    pub(crate) fn with_sink(json_mode: bool, sink: EventSink) -> Self {
+    pub(crate) fn with_sink(sink: EventSink) -> Self {
         Self {
-            json_mode,
             sink,
             last_action_snapshot: Mutex::new(Value::Null),
         }
     }
 
-    /// One JSON event, written only when the surface is in JSON mode.
+    /// One JSON event, to the sink (which decides whether it is written).
     pub(crate) fn emit(&self, event: &Value) {
-        if self.json_mode {
-            (self.sink)(event);
-        }
+        (self.sink)(event);
     }
 
     /// The queue snapshot frame (TS `getSessionActionSnapshot` ->

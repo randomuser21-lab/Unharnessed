@@ -57,7 +57,7 @@ async fn threshold_compaction_streams_the_ts_event_pair() {
     )
     .await;
     let (sink, events) = capture_sink();
-    let mut boundary = TurnBoundary::with_sink(true, sink);
+    let mut boundary = TurnBoundary::with_sink(sink);
     // The seed turn stays below the headroom: no compaction events.
     admit(&mut boundary, &engine, &model, "seed turn".to_string())
         .await
@@ -165,7 +165,7 @@ async fn pre_turn_threshold_arm_compacts_a_resumed_session_before_the_prompt() {
     )
     .await;
     let (sink, events) = capture_sink();
-    let mut boundary = TurnBoundary::with_sink(true, sink);
+    let mut boundary = TurnBoundary::with_sink(sink);
     boundary
         .run_pre_turn(&engine_b, &model_b, None)
         .await
@@ -217,7 +217,7 @@ async fn pre_turn_abort_arm_continues() {
     )
     .await;
     let (sink, events) = capture_sink();
-    let mut boundary = TurnBoundary::with_sink(true, sink);
+    let mut boundary = TurnBoundary::with_sink(sink);
     admit(&mut boundary, &engine, &model, "seed turn".to_string())
         .await
         .unwrap();

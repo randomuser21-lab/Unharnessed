@@ -268,7 +268,7 @@ mod tests {
             .unwrap(),
         );
         let (frames, sink) = capture_sink();
-        let surface = Arc::new(PrintSurface::with_sink(true, sink));
+        let surface = Arc::new(PrintSurface::with_sink(sink));
         Bed {
             engine,
             model,
