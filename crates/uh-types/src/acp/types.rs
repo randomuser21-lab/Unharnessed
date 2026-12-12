@@ -217,7 +217,10 @@ pub struct AvailableCommand {
     pub input: Option<AvailableCommandInput>,
     /// `{ "unharnessed": { "kind": "command" | "prompt" | "skill" } }`; a
     /// skill's also says its `source`.
-    #[serde(rename = "_meta")]
+    ///
+    /// Absent reads as no namespace at all: ACP's `_meta` is optional by
+    /// definition, so an entry that says nothing under it is still a command.
+    #[serde(rename = "_meta", default)]
     pub meta: Value,
 }
 

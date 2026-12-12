@@ -14,8 +14,9 @@
 use std::collections::HashSet;
 
 use serde_json::Value;
+use uh_types::acp::types::ProviderEntry;
 
-use crate::json::{flag, text};
+use crate::text::clean;
 
 pub(crate) const LIST: &str = "_unharnessed/providers/list";
 /// Re-reads the catalog first, and answers the same rows.
@@ -43,17 +44,17 @@ pub(crate) struct Providers {
 }
 
 fn rows(result: &Value) -> Option<Vec<Provider>> {
+    // The answer's own key is the method's envelope, which the contract does
+    // not model; the rows are its, read one at a time so a row it cannot read
+    // is left out rather than costing the list.
     let rows = result.get("providers")?.as_array()?;
     Some(
         rows.iter()
-            .filter_map(|row| {
-                Some(Provider {
-                    key: Key {
-                        id: row.get("id")?.as_str()?.to_string(),
-                    },
-                    name: text(row, "name")?,
-                    connected: flag(row, "connected"),
-                })
+            .filter_map(|row| serde_json::from_value::<ProviderEntry>(row.clone()).ok())
+            .map(|row| Provider {
+                key: Key { id: row.id },
+                name: clean(&row.name),
+                connected: row.connected,
             })
             .collect(),
     )

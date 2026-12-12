@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+use uh_types::acp::config_options::{ModelPair, SessionConfigSelectOption};
+use uh_types::acp::meta::UnharnessedModelMeta;
 
 use crate::providers::Provider;
 use crate::text::clean;
@@ -31,6 +33,10 @@ pub(crate) struct Model {
 /// it by its session) stays as `known` had it.
 #[must_use]
 pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
+    // The option's own fields are the chat lot's to read; what is read here is
+    // its `options`, flattened. The grouping (`{ "group", "options" }`) has no
+    // shape in the contract -- a `select` carries none today -- so the nesting
+    // stays raw JSON and a group ACP adds later arrives without a change here.
     let entries = option.get("options").and_then(Value::as_array);
     let flat = entries.into_iter().flatten().flat_map(|entry| {
         match entry.get("options").and_then(Value::as_array) {
@@ -38,38 +44,61 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
             None => vec![entry],
         }
     });
-    flat.filter_map(|choice| {
-        let value = choice.get("value")?.as_str()?;
-        let meta = choice.pointer("/_meta/unharnessed/model");
-        if let (None, Some(known)) = (meta, known.iter().find(|model| model.value == value)) {
-            return Some(known.clone());
-        }
-        let said = |key: &str| meta?.get(key)?.as_str().map(clean);
-        // Without details, the value is the `["provider", "id"]` pair.
-        let pair = uh_types::acp::config_options::ModelPair::from_wire(value);
-        let name = choice.get("name").and_then(Value::as_str).map(clean);
-        let cost = |key: &str| meta?.pointer(&format!("/cost/{key}"))?.as_f64();
-        Some(Model {
-            value: value.to_string(),
-            id: (said("id").or_else(|| pair.as_ref().map(|pair| clean(&pair.model))))
-                .unwrap_or_else(|| clean(value)),
-            name: (said("name").or(name)).unwrap_or_else(|| clean(value)),
-            provider: (said("provider")
-                .or_else(|| pair.as_ref().map(|pair| clean(&pair.provider))))
-            .unwrap_or_default(),
-            window: (meta.and_then(|meta| meta.get("contextWindow")))
-                .map_or(0, |window| window.as_u64().unwrap_or(0)),
-            cost: cost("input").zip(cost("output")),
-            input: (meta.and_then(|meta| meta.get("input")))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
+    (flat)
+        .filter_map(|choice| {
+            // One choice at a time: a choice the contract cannot read is left
+            // out, as a choice without a value always was, and never costs the
+            // list.
+            let choice: SessionConfigSelectOption = serde_json::from_value(choice.clone()).ok()?;
+            // The details ride in the value's `_meta`; their absence is what
+            // makes a value the one already in use, so presence, not
+            // readability, decides whether `known` is consulted.
+            let details =
+                (choice.meta.as_ref()).and_then(|meta| meta.pointer("/unharnessed/model"));
+            if let (None, Some(known)) = (
+                details,
+                known.iter().find(|model| model.value == choice.value),
+            ) {
+                return Some(known.clone());
+            }
+            let details: Option<UnharnessedModelMeta> =
+                (details.cloned()).and_then(|model| serde_json::from_value(model).ok());
+            let said = |of: Option<&str>| of.map(clean);
+            let value = choice.value;
+            // Without details, the value is the `["provider", "id"]` pair.
+            let pair = ModelPair::from_wire(&value);
+            let name = said(Some(choice.name.as_str()));
+            let cost = (details.as_ref())
+                .and_then(|details| details.cost.as_ref())
+                .and_then(|price| Some((price.input?.as_f64(), price.output?.as_f64())));
+            Some(Model {
+                value: value.clone(),
+                id: said((details.as_ref()).and_then(|details| details.id.as_deref()))
+                    .or_else(|| pair.as_ref().map(|pair| clean(&pair.model)))
+                    .unwrap_or_else(|| clean(&value)),
+                name: said((details.as_ref()).and_then(|details| details.name.as_deref()))
+                    .or(name)
+                    .unwrap_or_else(|| clean(&value)),
+                provider: said((details.as_ref()).and_then(|details| details.provider.as_deref()))
+                    .or_else(|| pair.as_ref().map(|pair| clean(&pair.provider)))
+                    .unwrap_or_default(),
+                window: (details.as_ref())
+                    .and_then(|details| details.context_window)
+                    .unwrap_or(0),
+                cost,
+                input: (details.as_ref())
+                    .and_then(|details| details.input.as_deref())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|input| match input {
+                        uh_types::ai::ModelInput::Image => "image".to_string(),
+                        uh_types::ai::ModelInput::Text => "text".to_string(),
+                        uh_types::ai::ModelInput::Other => "other".to_string(),
+                    })
+                    .collect(),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// A model as the agent's settings name one: `provider/model-id`, the
@@ -78,8 +107,7 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
 /// [`uh_types::acp::config_options::ModelPair`]'s to define.
 #[must_use]
 pub(crate) fn reference(model: &Model) -> String {
-    uh_types::acp::config_options::ModelPair::new(model.provider.clone(), model.id.clone())
-        .reference()
+    ModelPair::new(model.provider.clone(), model.id.clone()).reference()
 }
 
 /// The row of provider `id` that is in use.

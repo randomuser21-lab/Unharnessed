@@ -7,6 +7,7 @@
 use std::cell::Cell;
 
 use serde_json::Value;
+use uh_types::acp::types::SessionListEntry;
 
 use crate::canvas::Canvas;
 use crate::chat::Chat;
@@ -38,25 +39,35 @@ pub(crate) struct Saved {
     pub current: bool,
 }
 
+/// The rows of a `session/list` answer, one at a time: the answer's own key is
+/// the method's envelope (the contract types the rows, not the envelopes), and
+/// a row it cannot read is left out rather than costing the list.
+#[must_use]
+pub(crate) fn rows(result: &Value) -> Vec<SessionListEntry> {
+    let rows = result.get("sessions").and_then(Value::as_array);
+    (rows.into_iter().flatten())
+        .filter_map(|row| serde_json::from_value(row.clone()).ok())
+        .collect()
+}
+
 /// The conversations a `session/list` answered, in its order.
 #[must_use]
 pub(crate) fn listed(result: &Value) -> Vec<Saved> {
-    let rows = result.get("sessions").and_then(Value::as_array);
-    (rows.into_iter().flatten())
+    (rows(result).into_iter())
         .filter_map(|row| {
-            let said = |key: &str| row.get(key).and_then(Value::as_str);
             // As it was written, on one line: the links of its mentions are the agent's.
-            let title = said("title")
-                .map(|title| clean(&one_line(without_links(title))))
+            let title = row
+                .title
+                .map(|title| clean(&one_line(without_links(&title))))
                 .filter(|title| !title.is_empty());
+            // A row without its file is no conversation an agent could open.
+            let meta = row.meta?;
             Some(Saved {
-                id: said("sessionId")?.to_string(),
+                id: row.session_id,
                 title,
-                updated: said("updatedAt").and_then(seconds),
-                path: (row.pointer("/_meta/unharnessed/path"))
-                    .and_then(Value::as_str)?
-                    .to_string(),
-                current: row.pointer("/_meta/unharnessed/current") == Some(&Value::Bool(true)),
+                updated: row.updated_at.as_deref().and_then(seconds),
+                path: meta.unharnessed.path,
+                current: meta.unharnessed.current,
             })
         })
         .collect()
