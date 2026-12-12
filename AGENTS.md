@@ -13,6 +13,7 @@
 - Toolchain note: this project pins `1.98.1` in `rust-toolchain.toml`, but `forge` builds with its own pinned `nightly-2026-11-13`; `forge doctor` warns about this and it is expected. Use `forge +1.98.1 ...` only when you specifically need the project's toolchain (LLVM path).
 - For tests and E2E, export a roomy `TMPDIR` (for example `~/.cache/uh-tmp`): a small `/tmp` fills up fast with the kernel's venvs.
 - A single `main` branch, a single worktree. Delete each worktree after integrating its commits.
+- **Never use `git stash` while more than one worktree is live**: the stash stack is per repository, not per worktree, so a `git stash pop` in one checkout can take another checkout's work. To prove a test fails before a fix, copy the files to `/tmp` and `git checkout --` them, or use `git stash create` (returns a sha, leaves the stack alone) and `git apply` it.
 - Do not commit `.md` report files: replayable traces (command + output) go in the conversation and the git history.
 - Delivered surface: terminal only (TUI + ACP + MCP). Preserve `--model`, `--append-system-prompt`, `--session-dir` and `--continue`.
 - For a fast, isolated correctness+complexity check of ONE function (no project rebuild), use the `isolated-proptest` skill: a standalone scratch crate (`uh-scratch/`, gitignored) with proptest; paste v1 (reference) + v2 (candidate) into `tests/diff.rs`, `cargo test` (~1s) returns equivalence + a complexity verdict.
