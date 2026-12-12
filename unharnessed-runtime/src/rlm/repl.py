@@ -186,15 +186,64 @@ def _protocol_write_failed(exc: OSError) -> None:
         pass
 
 
+_PROTOCOL_SIGNALS = (signal.SIGINT, signal.SIGVTALRM)
+
+
+def _park_protocol_handlers() -> tuple[dict[int, Any], list[int]]:
+    """Swap the protocol interrupt handlers for a recorder during one frame.
+
+    A Python signal handler runs between bytecodes, including between two
+    writes of the same frame, so letting it raise KeyboardInterrupt there
+    truncates the frame and desynchronizes the host's line reader. Only the
+    main thread may install handlers, and only our own are parked: a cell may
+    have rebound SIGINT to a handler of its own whose semantics (it need not
+    raise) must be left untouched. Returns the saved handlers and the signals
+    received while parked, to be re-delivered once the frame is complete.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return {}, []
+    saved: dict[int, Any] = {}
+    recorded: list[int] = []
+
+    def record(received: int, _frame: types.FrameType | None) -> None:
+        # Standard signals do not queue: several SIGINTs during one blocked
+        # write are one interrupt, exactly as the kernel would coalesce them.
+        if received not in recorded:
+            recorded.append(received)
+
+    for signum in _PROTOCOL_SIGNALS:
+        handler = signal.getsignal(signum)
+        if handler is not _sigint_handler and handler is not _cpu_budget_handler:
+            continue
+        saved[signum] = handler
+        signal.signal(signum, record)
+    return saved, recorded
+
+
+def _restore_protocol_handlers(saved: dict[int, Any], recorded: list[int]) -> None:
+    """Restore the parked handlers, then re-deliver what they recorded."""
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
+    for signum in recorded:
+        signal.raise_signal(signum)
+
+
 def _write_frame_parts(parts: tuple[bytes, ...]) -> None:
     """Write one protocol frame (one or more buffers) as an indivisible unit.
 
-    Runs under the write lock and parks SIGINT/SIGVTALRM for the duration: a
-    Python handler running between two writes could raise KeyboardInterrupt
-    and leave a truncated frame that desynchronizes the host's line reader.
-    The parked signals stay pending in the kernel and are delivered right
-    after the frame. A KeyboardInterrupt from any other source still finishes
-    the frame before it is re-raised.
+    Runs under the write lock. On the main thread the interrupt handlers are
+    parked for the duration (see _park_protocol_handlers) and the recorded
+    signals are re-delivered right after the frame, so an interrupt is
+    delayed, never lost. A write blocked on backpressure is therefore not
+    interruptible: frame integrity wins over prompt Ctrl-C delivery, and the
+    host draining the pipe ends the write.
+
+    A KeyboardInterrupt from another source (a monkeypatched write, a C
+    extension) is still re-raised, but the count of the interrupted call is
+    lost: the frame is never rewritten from 0, which would duplicate the
+    prefix that call may already have written. A known prefix is completed
+    from the last count; an interrupt on the first write leaves the frame
+    possibly torn, so the protocol is marked dead instead of emitting more.
     """
     if _protocol_dead:
         return
@@ -202,31 +251,45 @@ def _write_frame_parts(parts: tuple[bytes, ...]) -> None:
     with _write_lock:
         if _protocol_dead:
             return
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGVTALRM})
+        saved, recorded = _park_protocol_handlers()
         interrupt: BaseException | None = None
         try:
+            unknown = False
             try:
                 if len(parts) == 1:
                     written = os.write(_protocol_fd, parts[0])
                 else:
                     written = os.writev(_protocol_fd, parts)
             except KeyboardInterrupt as exc:
-                interrupt, written = exc, 0
+                interrupt, unknown = exc, True
             except OSError as exc:
                 _protocol_write_failed(exc)
                 return
-            if written < total:
+            if unknown:
+                # The call may have written a prefix whose count never reached
+                # us: no safe offset exists, and a torn frame would desync every
+                # later frame, so stop emitting.
+                _protocol_write_failed(OSError("frame torn by KeyboardInterrupt"))
+            elif written < total:
                 view = memoryview(b"".join(parts))[written:]
+                stalled = -1
                 while view:
                     try:
                         view = view[os.write(_protocol_fd, view) :]
                     except KeyboardInterrupt as exc:
                         interrupt = interrupt or exc
+                        if len(view) == stalled:
+                            # No progress since the previous interrupt: stop
+                            # instead of retrying a write that keeps tearing.
+                            _protocol_write_failed(OSError("frame torn by KeyboardInterrupt"))
+                            break
+                        stalled = len(view)
                     except OSError as exc:
                         _protocol_write_failed(exc)
-                        return
+                        # Not `return`: a pending KeyboardInterrupt must escape.
+                        break
         finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            _restore_protocol_handlers(saved, recorded)
         if interrupt is not None:
             raise interrupt
 
@@ -684,11 +747,15 @@ class _TaggedWriter(io.TextIOBase):
             _tagged_flush_state.active = was_flushing
 
     def flush(self) -> None:
+        # Hold the frame lock through the send: releasing it after taking
+        # _pending lets another thread interleave its own frame before this
+        # text ships (stdout after done). Reentrancy is already handled by the
+        # per-thread _tagged_flush_state guard, so _send cannot flush back in.
         with self._frame_lock:
             pending, self._pending = self._pending, []
             self._flush_scheduled = False
-        if pending:
-            self._send_chunks(pending)
+            if pending:
+                self._send_chunks(pending)
 
     def fileno(self) -> int:
         return self._fallback_fd
@@ -777,12 +844,22 @@ def _cpu_budget_handler(signum: int, frame: types.FrameType | None) -> None:
     also prevents a late signal from hitting the next request.
     """
     global _sigint_target
-    with _interrupt_lock:
+    # Signal context: the interrupted thread may already hold _interrupt_lock
+    # (_finish_request, _run_guarded, the request backstop, ...), so a blocking
+    # acquire is a guaranteed deadlock. Take the lock only when it is free; the
+    # fallback is a dict read plus two single reference/bool stores (atomic
+    # under the GIL), and _sigint_handler revalidates the target against
+    # _active/_finishing_rid before acting on it.
+    locked = _interrupt_lock.acquire(blocking=False)
+    try:
         rid = _active["rid"]
         if rid is None:
             return
         _sigint_target = rid
         _active["interrupted"] = True
+    finally:
+        if locked:
+            _interrupt_lock.release()
     _sigint_handler(signum, frame)
 
 
