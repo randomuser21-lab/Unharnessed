@@ -10,6 +10,7 @@ use crate::canvas::Canvas;
 use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
 use crate::connect::Spot;
+use crate::float::{self, Row};
 use crate::fold::Fold;
 use crate::history;
 use crate::line::{cells, Line};
@@ -473,7 +474,7 @@ fn lifted(mut glyphs: Vec<Glyph>, hover: bool) -> Vec<Glyph> {
 /// its width): the question, then the agent's answer as it streams. Answers
 /// the first row it covers. It is never part of the transcript.
 fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<u16> {
-    let (x, top, bottom, column) = area;
+    let (_, top, bottom, column) = area;
     let wide = usize::from(column);
     let inner = wide.saturating_sub(4);
     let room = usize::from(bottom.saturating_sub(top)).saturating_sub(3);
@@ -506,21 +507,8 @@ fn side(canvas: &mut Canvas, turn: &Turn, area: (u16, u16, u16, u16)) -> Option<
         rows.push(fit(glyphs("thinking…", Ink::faint(), 0), inner));
     }
     let shown = rows.len().min(room);
-    if shown == 0 {
-        return None;
-    }
-    let first = bottom - cells(shown) - 2;
-    canvas.wipe(first - 1, x, x + column);
-    for y in first..bottom {
-        canvas.wipe(y, x, x + column);
-        canvas.line(x, y, column, &Line::surface(RAISED_2, 0, wide));
-    }
-    let end = x + cells(wide);
-    for (at, row) in rows.into_iter().take(shown).enumerate() {
-        let y = first + 1 + cells(at);
-        canvas.put(x + 2, y, end, &row, 1.0);
-    }
-    Some(first - 1)
+    let rows: Vec<Row> = rows.into_iter().take(shown).map(Row::plain).collect();
+    float::panel(canvas, area, wide, &rows)
 }
 
 struct Part {

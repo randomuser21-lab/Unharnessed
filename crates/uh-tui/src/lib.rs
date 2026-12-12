@@ -22,6 +22,7 @@ mod connect;
 mod desk;
 mod draft;
 mod files;
+mod float;
 mod fold;
 mod history;
 mod json;

@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use uh_core::todos::{parse_plan_md, TodoItem, TodoState, TodoStatus, PLAN_FILE_NAME};
 
 use crate::canvas::Canvas;
-use crate::line::{cells, Line};
-use crate::text::{fit, glyphs, Glyph, Ink};
-use crate::theme::{INK, RAISED_2};
+use crate::float::{self, Row};
+use crate::text::{fit, glyphs, Ink};
 
 /// The widest the panel runs, and the narrowest.
 const WIDE_MAX: usize = 88;
@@ -35,21 +34,6 @@ pub(crate) fn read(saved: Option<&(String, String)>) -> Option<TodoState> {
     let (id, file) = saved?;
     let text = std::fs::read_to_string(plan_path(id, file)?).ok()?;
     parse_plan_md(&text)
-}
-
-/// One row of the panel: its glyphs, and whether it is a phase heading.
-struct Row {
-    glyphs: Vec<Glyph>,
-    head: bool,
-}
-
-impl Row {
-    fn new(text: &str, ink: Ink, wide: usize, head: bool) -> Row {
-        Row {
-            glyphs: fit(glyphs(text, ink, 0), wide),
-            head,
-        }
-    }
 }
 
 /// The panel's rows: a heading per phase in ascending order, then its steps
@@ -100,7 +84,7 @@ pub(crate) fn draw(
     state: &TodoState,
     area: (u16, u16, u16, u16),
 ) -> Option<u16> {
-    let (x, top, bottom, column) = area;
+    let (_, top, bottom, column) = area;
     let room = usize::from(bottom.saturating_sub(top)).saturating_sub(3);
     if room == 0 {
         return None;
@@ -110,28 +94,13 @@ pub(crate) fn draw(
         .max(WIDE_MIN.min(usize::from(column)));
     let rows = rows(state, wide.saturating_sub(4));
     let shown = rows.len().min(room).min(ROWS_MAX);
-    if shown == 0 {
-        return None;
-    }
-    let first = bottom - cells(shown) - 2;
-    canvas.wipe(first - 1, x, x + column);
-    for y in first..bottom {
-        canvas.wipe(y, x, x + column);
-        canvas.line(x, y, column, &Line::surface(RAISED_2, 0, wide));
-    }
-    let end = x + cells(wide);
-    for (at, row) in rows.into_iter().take(shown).enumerate() {
-        let y = first + 1 + cells(at);
-        if row.head {
-            canvas.fill(y, x, end, INK, 0.06);
-        }
-        canvas.put(x + 2, y, end, &row.glyphs, 1.0);
-    }
-    Some(first - 1)
+    float::panel(canvas, area, wide, &rows[..shown])
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::text::Glyph;
+
     use super::*;
 
     fn item(id: u64, text: &str, status: TodoStatus, phase: Option<u32>) -> TodoItem {
