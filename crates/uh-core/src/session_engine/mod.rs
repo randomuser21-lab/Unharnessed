@@ -16,7 +16,6 @@ pub mod compaction_trace;
 pub mod compaction_utils;
 pub mod engine;
 pub mod headless;
-pub mod hierarchical_compaction;
 pub mod image_model_routing;
 pub mod ipython_jobs;
 pub mod ipython_state;

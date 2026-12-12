@@ -128,8 +128,8 @@ impl AgentSession {
 
     /// Install the agent-driven compaction runtime (billion-context style): the
     /// turn boundary reads its window / keep-recent budget and compressible spans
-    /// to build the adoption nudge. `None` (hierarchical path) leaves the nudge
-    /// dormant.
+    /// to build the adoption nudge. `None` (agent-driven compaction off) leaves
+    /// the nudge dormant.
     pub fn set_acp_runtime(
         &mut self,
         runtime: Option<Arc<super::compact_session::acp::AcpRuntime>>,
@@ -144,7 +144,7 @@ impl AgentSession {
     /// text as a `display:false` custom message into the live loop context so the
     /// model sees it and humans do not. Gated to at most once per
     /// [`nudge::NUDGE_MIN_TURNS`] turns and per growth floor (the emergency voice
-    /// bypasses the turn gate). A no-op on the hierarchical path.
+    /// bypasses the turn gate). A no-op when no runtime is installed.
     pub async fn maybe_inject_agent_nudge(&self) {
         let Some(runtime) = self.acp.as_ref() else {
             return;
@@ -436,12 +436,12 @@ impl AgentSession {
                 auxiliary: self.auxiliary_model.as_ref(),
                 summary_delta,
             };
-            crate::session_engine::hierarchical_compaction::execute_hierarchical_compaction(
-                &mut session,
-                options,
-                crate::session_engine::hierarchical_compaction::HierarchicalConfig::default(),
-            )
-            .await?
+            // The base harness engine: one history summary (update mode on the
+            // prior summary) plus the turn-prefix summary when the cut lands
+            // mid-turn, so nothing between the boundary and the kept tail is
+            // dropped unsummarized.
+            crate::session_engine::compact_session::execute_compaction(&mut session, options)
+                .await?
         };
         if matches!(outcome, CompactOutcome::Skipped(_)) {
             compaction_trace::trace("compact.skipped", &serde_json::Value::Null);
