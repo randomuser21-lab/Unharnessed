@@ -93,7 +93,18 @@ impl SessionManager {
     fn reserve_seq_ordinals(&mut self) {
         // An in-memory session has no file to repair and never outlives the
         // process, so it needs no reservation (and must not grow rows for one).
-        if !self.persist || self.reserving_seq || !self.next_seq.is_multiple_of(SEQ_RESERVATION) {
+        if !self.persist || self.reserving_seq {
+            return;
+        }
+        // Reserve only what is spent: a reservation per append would grow the
+        // refs by a chunk per row (and the file with them). The first chunk
+        // starts at the first boundary, so a short session journals nothing.
+        let due = if self.seq_reserved_through == 0 {
+            self.next_seq.is_multiple_of(SEQ_RESERVATION)
+        } else {
+            self.next_seq > self.seq_reserved_through
+        };
+        if !due {
             return;
         }
         self.reserving_seq = true;
@@ -101,13 +112,18 @@ impl SessionManager {
         let data = serde_json::json!({ "through": through });
         let result = self.append_custom_entry(SEQ_WATERMARK, Some(data));
         self.reserving_seq = false;
-        if let Err(error) = result {
-            tracing::warn!(
+        match result {
+            // The claim reached the file: later allocations ride it.
+            Ok(_) => self.seq_reserved_through = through,
+            // A failed write leaves the in-memory claim where it was, so the
+            // very next allocation retries instead of spending an uncovered
+            // ordinal.
+            Err(error) => tracing::warn!(
                 event = "session_seq_watermark_failed",
                 session_id = %self.session_id,
                 through,
                 "could not journal the entry-ordinal watermark: {error}"
-            );
+            ),
         }
     }
 

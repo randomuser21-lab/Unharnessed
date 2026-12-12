@@ -4,7 +4,8 @@
 
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
-    load_entries_from_file, migrate_to_current_version, AgentMessage, FileEntry, HashMap,
+    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version, AgentMessage,
+    FileEntry, HashMap,
     NewSessionOptions, Path, PathBuf, SessionHeader, SessionManager, CURRENT_SESSION_VERSION,
 };
 
@@ -151,6 +152,7 @@ impl SessionManager {
             unpersisted_leaf_id: None,
             next_seq: 1,
             reserving_seq: false,
+            seq_reserved_through: 0,
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
             branch_cache: std::sync::OnceLock::new(),
@@ -387,12 +389,19 @@ impl SessionManager {
     ) {
         self.window = None;
         self.session_file = Some(session_file);
+        // Set by the crash repair: the highest `seq` on disk is no longer the
+        // highest one the file ever carried, so the ordinal seed below has to
+        // honour the reservation too.
+        let mut damaged_open = false;
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
             let path = self.session_file.clone().unwrap();
             let mut entries = match preloaded_entries {
                 Some(entries) => entries,
-                None => match load_entries_from_file(&path, self.persist) {
-                    Ok(entries) => entries,
+                None => match load_entries_reporting_damage(&path, self.persist) {
+                    Ok((entries, damaged)) => {
+                        damaged_open = damaged;
+                        entries
+                    }
                     // Unreadable is not empty: truncating here would destroy
                     // the transcription over a transient EIO, and starting a
                     // silent in-memory session would fake a successful resume.
@@ -435,6 +444,20 @@ impl SessionManager {
                 self.rewrite_file();
             }
             self.build_index();
+            if damaged_open {
+                // `build_index` seeded `next_seq` from the highest surviving
+                // row; the rows the repair dropped carried higher ordinals
+                // that a summary or an operator note may still quote, so the
+                // journaled reservation (`custom/seq_watermark`) is the floor.
+                let watermark = self
+                    .file_entries
+                    .iter()
+                    .filter_map(crate::session::seq_watermark_through)
+                    .max()
+                    .unwrap_or(0);
+                self.next_seq = self.next_seq.max(watermark + 1);
+                self.seq_reserved_through = self.seq_reserved_through.max(watermark);
+            }
             tracing::info!(
                 event = "session_loaded",
                 session_id = %self.session_id,

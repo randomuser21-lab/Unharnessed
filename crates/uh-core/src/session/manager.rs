@@ -95,6 +95,7 @@ pub use git::{capture_git_context, capture_git_context_async};
 // persist/append write arms + the test child).
 mod repair;
 pub use repair::load_entries_from_file;
+pub(super) use repair::load_entries_reporting_damage;
 use repair::serialize_entry;
 
 /// A persist observer; must not break session writes (panics are contained).
@@ -139,6 +140,11 @@ pub struct SessionManager {
     /// Re-entrancy guard for the ordinal reservation: the reservation row is
     /// itself an append (`next_base`), and it must not reserve again.
     reserving_seq: bool,
+    /// The highest ordinal a journaled [`SEQ_WATERMARK`] row already covers.
+    /// Seeded from the loaded rows by [`Self::build_index`] and advanced by
+    /// the attribution point, so a session writes one reservation per chunk
+    /// instead of one per row.
+    seq_reserved_through: u64,
     persist_listeners: Vec<SessionPersistListener>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report

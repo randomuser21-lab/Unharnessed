@@ -70,15 +70,20 @@ fn tail_looks_damaged(target_path: &Path) -> bool {
 }
 
 /// Repair crash damage (torn tail, zero-filled append) once at open.
-pub(super) fn repair_jsonl_damage(file_path: &Path) {
+///
+/// Returns `true` when the file was damaged — a row dropped or the tail
+/// re-terminated — because a caller seeding the next entry ordinal has to
+/// know that the highest `seq` on disk may no longer be the highest one the
+/// file ever carried (see `SessionManager::build_index`).
+pub(super) fn repair_jsonl_damage(file_path: &Path) -> bool {
     if !tail_looks_damaged(file_path) {
-        return;
+        return false;
     }
     let Ok(buffer) = std::fs::read(file_path) else {
-        return;
+        return false;
     };
     if buffer.is_empty() {
-        return;
+        return false;
     }
     let mut kept_lines: Vec<&[u8]> = Vec::new();
     let mut dropped_lines = 0usize;
@@ -127,7 +132,7 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) {
         start = end + 1;
     }
     if !dirty {
-        return;
+        return false;
     }
     let mut content = String::new();
     for (index, line) in kept_lines.iter().enumerate() {
@@ -151,6 +156,7 @@ pub(super) fn repair_jsonl_damage(file_path: &Path) {
         );
     }
     let _ = (repaired_tail, dropped_lines);
+    true
 }
 
 /// Load entries from a session file (repairing damage first when persisting).
@@ -171,12 +177,33 @@ pub fn load_entries_from_file(
     file_path: &Path,
     repair: bool,
 ) -> Result<Vec<FileEntry>, std::io::Error> {
+    load_entries_reporting_damage(file_path, repair).map(|(entries, _damaged)| entries)
+}
+
+/// [`load_entries_from_file`], also reporting whether the crash repair had to
+/// drop anything.
+///
+/// The resume path needs that fact: the next entry ordinal is seeded from the
+/// highest `seq` on disk, which a repair just lowered, so a damaged open must
+/// also honour the ordinal reservation the file journaled
+/// (`custom/seq_watermark`). A clean open must not — it would skip the unused
+/// tail of the last chunk on every resume.
+///
+/// # Errors
+///
+/// Same as [`load_entries_from_file`].
+pub(crate) fn load_entries_reporting_damage(
+    file_path: &Path,
+    repair: bool,
+) -> Result<(Vec<FileEntry>, bool), std::io::Error> {
     if !file_path.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
-    if repair {
-        repair_jsonl_damage(file_path);
-    }
+    let damaged = if repair {
+        repair_jsonl_damage(file_path)
+    } else {
+        false
+    };
     let content = std::fs::read_to_string(file_path)?;
     let entries = finalize_loaded_entries(parse_session_entries(&content));
     validate_entry_refs(&entries).map_err(|message| {
@@ -185,7 +212,7 @@ pub fn load_entries_from_file(
             format!("{}: {message}", file_path.display()),
         )
     })?;
-    Ok(entries)
+    Ok((entries, damaged))
 }
 
 /// Finalize: entries need a valid header first; attributions fold in.
