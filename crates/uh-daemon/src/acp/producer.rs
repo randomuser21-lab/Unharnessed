@@ -47,7 +47,7 @@ use super::events::{acp_updates_for_event, AcpEngineEvent, MappingState};
 use super::jsonrpc;
 use super::meta::{
     unharnessed_meta, UnharnessedEventPhase, UnharnessedOutcome, UnharnessedSessionMeta,
-    UNHARNESSED_META_NAMESPACE,
+    UNHARNESSED_META_NAMESPACE, UNREADABLE_META_FIELD,
 };
 use super::types::AcpSessionUpdate;
 use serde_json::{json, Value};
@@ -218,6 +218,39 @@ enum AdmissionMode {
     Buffering,
     Open,
     Closed,
+}
+
+/// Stamp the correlation fields onto an update's `_meta.unharnessed` payload.
+///
+/// The payload is merged, never rebuilt: a producer's own keys (ipython rich
+/// output, a command's source) survive a frame, and a payload this daemon
+/// cannot read — a corrupt or foreign `_meta.unharnessed`, most plausibly
+/// replayed from a session file — is fenced instead of being replaced by a
+/// default at every published frame. Only a non-object payload, which has no
+/// room for keys, is moved under [`UNREADABLE_META_FIELD`] so the value is
+/// still delivered rather than dropped.
+fn stamp_correlation(namespace: &mut Value, correlation: &UnharnessedSessionMeta) {
+    // `UnharnessedSessionMeta` always serializes to an object (it has no
+    // custom serializer); a failure would mean nothing to stamp.
+    let Ok(Value::Object(fields)) = serde_json::to_value(correlation) else {
+        return;
+    };
+    if let Value::Object(payload) = namespace {
+        payload.extend(fields);
+        return;
+    }
+    let existing = std::mem::replace(namespace, Value::Null);
+    let mut payload = serde_json::Map::new();
+    if !existing.is_null() {
+        tracing::warn!(
+            "the _meta.unharnessed payload of a published frame is not an object; \
+             it is delivered under {}",
+            UNREADABLE_META_FIELD
+        );
+        payload.insert(UNREADABLE_META_FIELD.to_string(), existing);
+    }
+    payload.extend(fields);
+    *namespace = Value::Object(payload);
 }
 
 impl UpdateProducer {
@@ -453,13 +486,7 @@ impl UpdateProducer {
             .expect("_meta is a namespaced object")
             .entry(UNHARNESSED_META_NAMESPACE.to_string())
             .or_insert_with(|| json!({}));
-        let mut payload =
-            serde_json::from_value::<UnharnessedSessionMeta>(namespace.clone()).unwrap_or_default();
-        payload.prompt_turn_id = correlation.prompt_turn_id;
-        payload.event_sequence = correlation.event_sequence;
-        payload.phase = correlation.phase;
-        payload.outcome = correlation.outcome;
-        *namespace = serde_json::to_value(&payload).expect("meta payload serializes");
+        stamp_correlation(namespace, &correlation);
         jsonrpc::notification(
             "session/update",
             &json!({ "sessionId": self.session_id, "update": value }),
@@ -497,5 +524,64 @@ impl UpdateProducer {
     /// publisher keeps the non-blocking [`Self::send`].
     async fn send_awaiting(&self, frame: Value) -> bool {
         self.sink.inner.send(frame).await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn correlation() -> UnharnessedSessionMeta {
+        UnharnessedSessionMeta {
+            prompt_turn_id: Some(7),
+            event_sequence: Some(11),
+            phase: Some(UnharnessedEventPhase::ResponseBoundary),
+            outcome: Some(UnharnessedOutcome::Result),
+            ..Default::default()
+        }
+    }
+
+    /// The stamp merges: a producer's own payload keys (ipython rich output,
+    /// a command's source) stay on the delivered frame next to the
+    /// correlation fields, and the payload is never rebuilt from the typed
+    /// struct.
+    #[test]
+    fn stamping_keeps_the_other_payload_keys() {
+        let mut namespace = json!({ "ipython": { "diffs": 2 }, "kind": "tool" });
+        stamp_correlation(&mut namespace, &correlation());
+        assert_eq!(
+            namespace,
+            json!({
+                "ipython": { "diffs": 2 },
+                "kind": "tool",
+                "promptTurnId": 7,
+                "eventSequence": 11,
+                "phase": "responseBoundary",
+                "outcome": "result"
+            })
+        );
+    }
+
+    /// A payload the typed shape cannot read (a known key with the wrong
+    /// type) used to be replaced by a default at every published frame. It is
+    /// fenced: the original value is still delivered, with the correlation
+    /// fields stamped beside it.
+    #[test]
+    fn an_unreadable_payload_is_not_replaced() {
+        let mut namespace = json!({ "usage": "not a usage object", "saved": { "sessionId": "s" } });
+        stamp_correlation(&mut namespace, &correlation());
+        assert_eq!(namespace["usage"], json!("not a usage object"));
+        assert_eq!(namespace["saved"], json!({ "sessionId": "s" }));
+        assert_eq!(namespace["eventSequence"], json!(11));
+    }
+
+    /// A non-object payload has no room for keys: it is delivered under the
+    /// fence key instead of being dropped.
+    #[test]
+    fn a_non_object_payload_is_fenced() {
+        let mut namespace = json!("a bare string");
+        stamp_correlation(&mut namespace, &correlation());
+        assert_eq!(namespace[UNREADABLE_META_FIELD], json!("a bare string"));
+        assert_eq!(namespace["promptTurnId"], json!(7));
     }
 }
