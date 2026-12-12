@@ -159,13 +159,6 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         return run_runtime_bootstrap();
     }
 
-    // `completions <shell>` and `man` print a document generated from the clap
-    // tree and exit, before any session machinery: the two are verbs only as
-    // the first argument (`unharnessed -p "..."` still sees them as text).
-    if let Some(result) = completions::handle(args) {
-        return result;
-    }
-
     // Public command routing: help requests, removed commands, management
     // commands, and the model/session rewrites.
     let public_command = public_command::handle_public_command(args);
@@ -198,9 +191,10 @@ fn main_impl(args: &[String]) -> Result<i32, String> {
         };
     }
 
-    // The same two documents, when a global flag came first and the pre-parse
-    // fast path missed them: clap matched the verb, so serve it here instead of
-    // starting a session that answers nothing.
+    // `completions <shell>` and `man`: clap matched the verb, so serve the
+    // document here instead of starting a session that answers nothing. The
+    // parse is the only reader of the argv — a second, earlier one that looked
+    // at the first word only missed the verb behind a global flag.
     if let Some(document) = parsed.document.clone() {
         return completions::serve(&document);
     }

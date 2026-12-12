@@ -326,3 +326,21 @@ fn a_page_does_not_end_with_a_blank_line() {
         );
     }
 }
+
+// clap's own suggestion for a misspelt option was thrown away; it is what a
+// user needs most on the page that names forty flags.
+#[test]
+fn a_misspelt_option_gets_claps_suggestion() {
+    let (_, stderr, code) = run(&["--provder", "x"]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("Unknown option: --provder. Did you mean --provider?"),
+        "got: {stderr}"
+    );
+
+    // A word that is not a flag still reports as an argument, without a
+    // suggestion that would name an option nobody typed.
+    let (_, stderr, code) = run(&["mcp", "list", "extra"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("Unexpected argument: extra"), "got: {stderr}");
+}

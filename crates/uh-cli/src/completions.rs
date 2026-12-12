@@ -25,20 +25,7 @@ const COMPLETIONS_VERB: &str = "completions";
 /// The argv verb that prints the roff man page.
 const MAN_VERB: &str = "man";
 
-/// Answer the argv when it asks for a generated completion script or man page,
-/// `None` when it does not (the launch then parses it as usual: `completions`
-/// and `man` are verbs, not prompts, only as the first argument).
-pub(crate) fn handle(args: &[String]) -> Option<Result<i32, String>> {
-    match args.first().map(String::as_str) {
-        Some(COMPLETIONS_VERB) => Some(completions_command(&args[1..])),
-        Some(MAN_VERB) => Some(man_command(&args[1..])),
-        _ => None,
-    }
-}
-
-/// Serve a document the parser matched. `handle` above only sees a verb in
-/// first position; a global flag pushes it later (`-p completions bash`), so
-/// the parsed form is served through the same two functions.
+/// Serve the document the parser matched.
 pub(crate) fn serve(document: &crate::args::DocumentCommand) -> Result<i32, String> {
     match document {
         crate::args::DocumentCommand::Completions { shell: Some(shell) } => {

@@ -163,20 +163,14 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
                 format!("A command is required: {}", children.join(", "))
             }
         }
-        // clap lists the missing arguments on the lines after "not provided:".
+        // clap records the missing arguments as `InvalidArg` strings, which
+        // survives a reworded render (the text block used to be parsed).
         ErrorKind::MissingRequiredArgument => {
-            let text = error.to_string();
-            let name = text
-                .lines()
-                .skip_while(|line| !line.contains("not provided"))
-                .nth(1)
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with("Usage"))
-                .unwrap_or_default();
-            if name.is_empty() {
+            let names = context_strings(error, ContextKind::InvalidArg);
+            if names.is_empty() {
                 "A required argument is missing".to_string()
             } else {
-                format!("Missing required argument: {name}")
+                format!("Missing required argument: {}", names.join(", "))
             }
         }
         // A value given to a flag that takes none (`--print=1`): the option
@@ -193,7 +187,12 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
         ErrorKind::UnknownArgument => {
             let token = invalid_arg().unwrap_or_default();
             if token.starts_with('-') {
-                format!("Unknown option: {token}")
+                match context_string(error, ContextKind::SuggestedArg) {
+                    Some(suggestion) => {
+                        format!("Unknown option: {token}. Did you mean {suggestion}?")
+                    }
+                    None => format!("Unknown option: {token}"),
+                }
             } else {
                 format!("Unexpected argument: {token}")
             }
