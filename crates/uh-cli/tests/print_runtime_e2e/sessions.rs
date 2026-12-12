@@ -44,7 +44,7 @@ fn print_mode_no_session_writes_nothing() {
     let (stdout, stderr, code) = run_in_home(home.path(), &["-p", "hi", "--no-session"], &script);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "gone\n");
-    assert!(session_files(home.path()).is_empty());
+    assert_eq!(session_files(home.path()).len(), 0);
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn print_mode_resume_unknown_selector_fails_with_browse_hint() {
     let (stdout, stderr, code) =
         run_in_home(home.path(), &["--resume", "deadbeef", "-p", "hi"], &script);
     assert_eq!(code, 1);
-    assert!(stdout.is_empty());
+    assert_eq!(stdout, "");
     assert!(
         stderr.contains("No session found matching 'deadbeef'"),
         "stderr: {stderr}"

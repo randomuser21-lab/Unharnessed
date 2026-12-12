@@ -511,7 +511,7 @@ mod tests {
         wakes.withdraw_ipython_notice("cell-1");
 
         let mut state = wakes.state();
-        assert!(state.ipython_notices.is_empty());
+        assert_eq!(state.ipython_notices.len(), 0);
         let Some(Wake::IpythonDone(rows)) = state.requeued.pop_front() else {
             panic!("the unconsumed notice must stay requeued");
         };

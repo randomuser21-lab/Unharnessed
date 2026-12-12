@@ -115,7 +115,7 @@ fn is_disabled(resources: &[ResolvedResource], suffix: &str) -> bool {
 fn resolve_without_configured_sources_returns_only_auto_resources() {
     let fixture = Fixture::new();
     let result = fixture.manager.resolve();
-    assert!(result.prompts.is_empty());
+    assert_eq!(result.prompts.len(), 0);
     assert!(result.skills.iter().all(|r| {
         r.metadata.source == MetadataSource::Auto && r.metadata.origin == ResourceOrigin::TopLevel
     }));

@@ -478,8 +478,8 @@ async fn partial_output_failure_never_switches_or_retries() {
     })];
     let harness = drive(&fast_failover(), &candidates, vec![partial]).await;
     assert_eq!(harness.attempts, 1);
-    assert!(harness.switches.is_empty());
-    assert!(harness.waits.is_empty());
+    assert_eq!(harness.switches.len(), 0);
+    assert_eq!(harness.waits.len(), 0);
     assert_eq!(
         harness.events.as_slice(),
         &[AutoRetryEvent::End {
@@ -633,7 +633,7 @@ async fn permanent_failures_never_walk_the_chain_but_disclose() {
     )];
     let harness = drive(&fast_failover(), &candidates, script).await;
     assert_eq!(harness.attempts, 1);
-    assert!(harness.switches.is_empty());
+    assert_eq!(harness.switches.len(), 0);
     assert_eq!(
         harness.events.as_slice(),
         &[AutoRetryEvent::End {
@@ -659,7 +659,7 @@ async fn unsupported_tool_failures_never_walk_the_chain_but_disclose() {
     )];
     let harness = drive(&fast_failover(), &candidates, script).await;
     assert_eq!(harness.attempts, 1);
-    assert!(harness.switches.is_empty());
+    assert_eq!(harness.switches.len(), 0);
     // The capability mismatch still discloses at attempt 0.
     assert_eq!(
         harness.events.as_slice(),
@@ -686,7 +686,7 @@ async fn disabled_failover_or_no_candidates_is_the_plain_quick_loop() {
         .collect();
     let harness = drive(&disabled, &candidates, script).await;
     assert_eq!(harness.attempts, 4);
-    assert!(harness.switches.is_empty());
+    assert_eq!(harness.switches.len(), 0);
     // Jittered around the 2s/4s/8s ladder (±20% with rounding
     // headroom: [1600, 2800], [3200, 5600], [6400, 11200]).
     let band = |base: u64| (base * 4 / 5, base * 7 / 5);
@@ -716,7 +716,7 @@ async fn disabled_failover_or_no_candidates_is_the_plain_quick_loop() {
         .collect();
     let harness = drive(&fast_failover(), &[], script).await;
     assert_eq!(harness.attempts, 4);
-    assert!(harness.switches.is_empty());
+    assert_eq!(harness.switches.len(), 0);
     let band = |base: u64| (base * 4 / 5, base * 7 / 5);
     for (wait, base) in harness.waits.iter().zip([2000u64, 4000, 8000]) {
         let (low, high) = band(base);
@@ -734,9 +734,9 @@ async fn success_without_retries_emits_no_events() {
     let candidates = vec![model("backup-a")];
     let harness = drive(&fast_failover(), &candidates, vec![ok_message("done")]).await;
     assert_eq!(harness.attempts, 1);
-    assert!(harness.events.is_empty());
-    assert!(harness.switches.is_empty());
-    assert!(harness.restores.is_empty());
+    assert_eq!(harness.events.len(), 0);
+    assert_eq!(harness.switches.len(), 0);
+    assert_eq!(harness.restores.len(), 0);
 }
 
 /// A context overflow fails identically on every provider (TS
@@ -750,7 +750,7 @@ async fn context_overflow_never_walks_the_provider_chain() {
     overflow.error_message = Some("prompt is too long: 213462 tokens > 200000 maximum".to_string());
     let harness = drive(&fast_failover(), &candidates, vec![overflow]).await;
     assert_eq!(harness.attempts, 1);
-    assert!(harness.events.is_empty());
-    assert!(harness.switches.is_empty());
-    assert!(harness.restores.is_empty());
+    assert_eq!(harness.events.len(), 0);
+    assert_eq!(harness.switches.len(), 0);
+    assert_eq!(harness.restores.len(), 0);
 }

@@ -251,7 +251,7 @@ fn print_mode_stale_overflow_recovers_before_the_next_prompt_after_a_resume() {
     let probe = format!("overflow probe {}", "x".repeat(48_000));
     let (stdout, stderr, code) = run_in_home(home.path(), &["-p", &seed, &probe], &script);
     assert_eq!(code, 1, "stderr: {stderr}");
-    assert!(stdout.is_empty());
+    assert_eq!(stdout, "");
 
     // Run two: the resumed session with compaction enabled — the pre-turn
     // arm compacts the stale overflow before the prompt runs.

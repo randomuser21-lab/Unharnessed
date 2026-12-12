@@ -244,7 +244,7 @@ mod tests {
             names(&matching(&models, "claude-a", &providers, None)),
             ["Claude A"]
         );
-        assert!(matching(&models, "gpt claude", &providers, None).is_empty());
+        assert_eq!(matching(&models, "gpt claude", &providers, None).len(), 0);
     }
 
     // How a model could be read wrong from the option: one in a group is

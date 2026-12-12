@@ -162,8 +162,7 @@ impl SettingsManager {
         let owned_keys: Vec<String> = serde_json::to_value(Settings::default())
             .ok()
             .and_then(|value| value.as_object().cloned())
-            .map(|map| map.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|map| map.keys().cloned().collect());
 
         self.storage
             .with_lock(SettingsScope::Global, &mut |current| {

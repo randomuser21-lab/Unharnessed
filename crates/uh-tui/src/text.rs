@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(rows("a\n\nb", 5), ["a", "", "b"]);
         assert_eq!(rows("e\u{301}x", 1), ["e\u{301}", "x"]);
         assert_eq!(rows("漢a", 1), ["a"]);
-        assert!(rows("anything", 0).is_empty());
+        assert_eq!(rows("anything", 0).len(), 0);
     }
 
     #[test]

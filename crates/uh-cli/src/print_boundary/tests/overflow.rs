@@ -99,7 +99,7 @@ async fn overflow_retry_succeeds_on_the_compacted_context() {
     .unwrap();
 
     assert_eq!(compaction_count(&engine).await, 1);
-    assert!(outcome_rows(&engine).await.is_empty());
+    assert_eq!(outcome_rows(&engine).await.len(), 0);
     let last = last_assistant(&engine).await.expect("a settled turn");
     let text = last
         .content
@@ -213,7 +213,7 @@ async fn stale_overflow_error_recovers_before_the_next_prompt_after_a_resume() {
     .await
     .unwrap();
     assert_eq!(compaction_count(&engine_a).await, 0);
-    assert!(outcome_rows(&engine_a).await.is_empty());
+    assert_eq!(outcome_rows(&engine_a).await.len(), 0);
 
     // Run two: a fresh boundary over the persisted session (the
     // `--continue` shape) with compaction enabled — the pre-turn arm
@@ -250,7 +250,7 @@ async fn stale_overflow_error_recovers_before_the_next_prompt_after_a_resume() {
         1,
         "the pre-turn arm compacted the stale overflow"
     );
-    assert!(outcome_rows(&engine_b).await.is_empty());
+    assert_eq!(outcome_rows(&engine_b).await.len(), 0);
     // The stale error turn left the loop context: the admitted prompt
     // runs on the compacted context.
     let stale = last_assistant(&engine_b).await;
@@ -353,7 +353,7 @@ async fn non_overflow_error_never_triggers_the_arm() {
         .await
         .unwrap();
     assert_eq!(compaction_count(&engine).await, 0);
-    assert!(outcome_rows(&engine).await.is_empty());
+    assert_eq!(outcome_rows(&engine).await.len(), 0);
     let last = last_assistant(&engine)
         .await
         .expect("the settled error turn");
@@ -387,7 +387,7 @@ async fn overflow_error_with_compaction_disabled_ends_without_recovery() {
         .await
         .unwrap();
     assert_eq!(compaction_count(&engine).await, 0);
-    assert!(outcome_rows(&engine).await.is_empty());
+    assert_eq!(outcome_rows(&engine).await.len(), 0);
     let last = last_assistant(&engine)
         .await
         .expect("the settled error turn");

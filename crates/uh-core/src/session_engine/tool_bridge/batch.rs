@@ -86,14 +86,13 @@ fn batch_mode(params: &serde_json::Value) -> (bool, Vec<String>) {
     let wait_for = params
         .get("wait_for")
         .and_then(serde_json::Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(serde_json::Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     (background, wait_for)
 }
 
@@ -153,19 +152,16 @@ fn per_call_details(
     let mut rebuilt = serde_json::Map::new();
     for (key, value) in map {
         if key.as_str() == "cells" {
-            let mine: Vec<serde_json::Value> = value
-                .as_array()
-                .map(|cells| {
-                    cells
-                        .iter()
-                        .filter(|cell| {
-                            cell.get("sourceIndex").and_then(serde_json::Value::as_u64)
-                                == Some(local as u64)
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mine: Vec<serde_json::Value> = value.as_array().map_or_default(|cells| {
+                cells
+                    .iter()
+                    .filter(|cell| {
+                        cell.get("sourceIndex").and_then(serde_json::Value::as_u64)
+                            == Some(local as u64)
+                    })
+                    .cloned()
+                    .collect()
+            });
             // No matching cell: keep the full array, as the in-place edit did.
             let cells = if mine.is_empty() {
                 value.clone()

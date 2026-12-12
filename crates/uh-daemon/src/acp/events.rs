@@ -287,7 +287,7 @@ fn ipython_rich_output(result: &Value) -> Option<Value> {
     let attachments = details
         .get("attachments")
         .and_then(Value::as_array)
-        .map(|attachments| {
+        .map_or_default(|attachments| {
             attachments
                 .iter()
                 .map(|attachment| {
@@ -304,8 +304,7 @@ fn ipython_rich_output(result: &Value) -> Option<Value> {
                     Value::Object(meta)
                 })
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
     let diff_count = details
         .get("diffs")
         .and_then(Value::as_array)
@@ -413,7 +412,7 @@ mod tests {
             },
             &mut state,
         );
-        assert!(updates.is_empty());
+        assert_eq!(updates.len(), 0);
     }
 
     #[test]
@@ -549,6 +548,6 @@ mod tests {
         let values = update_values(&AcpEngineEvent::MessageStart {
             role: "user".into(),
         });
-        assert!(values.is_empty());
+        assert_eq!(values.len(), 0);
     }
 }

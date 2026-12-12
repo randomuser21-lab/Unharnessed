@@ -363,10 +363,7 @@ pub async fn acp_compress(rt: &AcpRuntime, content: &str) -> anyhow::Result<Stri
     let summary = summary_parts.join("\n\n");
     // The compaction replaces up to the last range's end; the first kept entry
     // is the message right after it (empty when the range reaches the end).
-    let first_kept_entry_id = items
-        .get(last_end)
-        .map(|(id, _)| id.clone())
-        .unwrap_or_default();
+    let first_kept_entry_id = items.get(last_end).map_or_default(|(id, _)| id.clone());
     let tokens_before =
         estimate_context_tokens(&items.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()).tokens;
     session.append_compaction(uh_types::session::CompactionEntry {

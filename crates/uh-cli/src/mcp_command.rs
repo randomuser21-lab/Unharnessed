@@ -290,7 +290,7 @@ pub fn run_mcp_management_command(args: &[String]) -> Result<String> {
 }
 
 fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
-    let action = args.first().map(String::as_str).unwrap_or_default();
+    let action = args.first().map_or_default(String::as_str);
     match action {
         "list" => {
             require_count(args, 1, "mcp list")?;
@@ -413,12 +413,7 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
                 if env.contains_key(child.as_str()) {
                     bail!("Duplicate child environment variable: {child}");
                 }
-                env.insert(
-                    child.clone(),
-                    EnvRef {
-                        env: source.clone(),
-                    },
-                );
+                env.insert(child, EnvRef { env: source });
             }
         }
         index += 2;

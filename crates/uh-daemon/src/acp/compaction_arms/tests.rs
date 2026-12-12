@@ -294,7 +294,7 @@ async fn threshold_arm_compacts_and_publishes_the_acp_meta() {
         .prompt(format!("seed turn {}", "x".repeat(48_000)))
         .await;
     assert_eq!(response["result"]["stopReason"], "end_turn");
-    assert!(AcpTestBed::compaction_metas(&notifications).is_empty());
+    assert_eq!(AcpTestBed::compaction_metas(&notifications).len(), 0);
     // The threshold-crossing turn: the settled usage fires one
     // compaction at the boundary (the summarizer consumed the third
     // scripted response).
@@ -324,7 +324,7 @@ async fn below_headroom_no_arm_fires() {
     let mut bed = acp_test_bed(json!({ "responses": [{ "text": "small reply" }] }), 1, 10).await;
     let (response, notifications) = bed.prompt("small turn".to_string()).await;
     assert_eq!(response["result"]["stopReason"], "end_turn");
-    assert!(AcpTestBed::compaction_metas(&notifications).is_empty());
+    assert_eq!(AcpTestBed::compaction_metas(&notifications).len(), 0);
     assert!(!bed
         .entries()
         .await

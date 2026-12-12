@@ -126,7 +126,7 @@ mod tests {
         let g = phase_gate(&done_one);
         assert_eq!(g.current_phase, 1);
         assert!(g.open);
-        assert!(g.blockers.is_empty());
+        assert_eq!(g.blockers.len(), 0);
         assert_eq!(g.next_phase, None);
 
         // Active phase has blockers: gate closed, blockers listed.

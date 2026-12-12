@@ -49,7 +49,7 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
     // The in-run continuation turn overflows and the settled boundary
     // recovered it: one compaction, the retry settled, no failure rows.
     assert_eq!(compaction_count(&engine).await, 1);
-    assert!(outcome_rows(&engine).await.is_empty());
+    assert_eq!(outcome_rows(&engine).await.len(), 0);
     let last = last_assistant(&engine).await.expect("a settled turn");
     assert_eq!(last.stop_reason, uh_types::ai::StopReason::Stop);
     let text = last

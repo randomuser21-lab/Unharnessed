@@ -1115,10 +1115,9 @@ fn tool(item: &Item, fold: Fold, running: bool, ui: &Ui, width: usize, now: f64)
         joined([lead(mark(cell.is_some(), shell, failed)), verb])
     };
     let opens = cell.is_some();
-    let target = cell.map_or_else(
-        || Cow::Borrowed(title.as_str()),
-        |cell| Cow::Owned(cell.target),
-    );
+    let target = cell.map_or(Cow::Borrowed(title.as_str()), |cell| {
+        Cow::Owned(cell.target)
+    });
     let meta = match error {
         Some(error) if failed => joined([
             glyphs(" · ", Ink::faint(), 0),
