@@ -47,14 +47,14 @@ fn shell_names() -> Vec<String> {
 
 fn completions_usage() -> String {
     format!(
-        "usage: {APP_NAME} {COMPLETIONS_VERB} <{}>",
+        "Usage: {APP_NAME} {COMPLETIONS_VERB} <{}>",
         shell_names().join("|")
     )
 }
 
 fn man_usage() -> String {
     format!(
-        "usage: {APP_NAME} {MAN_VERB}\n\nPrint the manual page (roff) of the {APP_NAME} command line."
+        "Usage: {APP_NAME} {MAN_VERB}\n\nPrint the manual page (roff) of the {APP_NAME} command line."
     )
 }
 

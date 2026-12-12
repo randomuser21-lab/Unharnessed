@@ -28,7 +28,7 @@ pub(super) struct Cli {
     /// Print a response and exit
     #[arg(global = true, long = "print", short = 'p', help_heading = "Run options")]
     print: bool,
-    /// Select the output mode (default: text)
+    /// Select the output mode (without it, the answer is written as text)
     #[arg(
         global = true,
         long = "mode",
