@@ -84,29 +84,20 @@ impl McpConnectionStore {
         store
     }
 
-    /// In-memory store (tests, embedded hosts).
-    pub fn in_memory() -> Self {
-        Self {
-            path: PathBuf::new(),
-            records: HashMap::new(),
-        }
-    }
-
     /// Re-read the latest on-disk state (another process may have written).
     /// An unreadable or corrupt file keeps the last good snapshot: it is not
     /// an empty store, and a write over it is refused in
     /// [`Self::with_disk_state`] anyway.
     pub fn load(&mut self) {
-        if self.path.as_os_str().is_empty() {
-            return;
-        }
-        match read_records(&self.path) {
-            Ok(records) => self.records = records,
-            Err(error) => tracing::warn!(
+        if let Ok(records) = read_records(&self.path) {
+            self.records = records;
+        } else {
+            tracing::warn!(
                 event = "mcp_error",
                 path = %self.path.display(),
-                "keeping the last MCP connection records: {error}"
-            ),
+                reason = "unreadable or corrupt connections file",
+                "keeping the last MCP connection records"
+            );
         }
     }
 
@@ -127,17 +118,13 @@ impl McpConnectionStore {
     }
 
     /// Locked read-modify-write: reload the disk state, apply the change,
-    /// write back atomically. In-memory stores just mutate. A file that
-    /// exists but cannot be read or fully parsed refuses the write: an empty
-    /// document must never replace records that were merely unreadable.
+    /// write back atomically. A file that exists but cannot be read or fully
+    /// parsed refuses the write: an empty document must never replace
+    /// records that were merely unreadable.
     fn with_disk_state(
         &mut self,
         change: impl FnOnce(&mut HashMap<String, McpConnectionRecord>),
     ) -> Result<(), anyhow::Error> {
-        if self.path.as_os_str().is_empty() {
-            change(&mut self.records);
-            return Ok(());
-        }
         let lock = acquire_lock(&self.path)?;
         let mut records = read_records(&self.path)?;
         change(&mut records);
@@ -207,10 +194,11 @@ fn read_records(path: &Path) -> anyhow::Result<HashMap<String, McpConnectionReco
                 server = %id,
                 "dropping invalid MCP connection record"
             ),
-            Err(error) => tracing::warn!(
+            Err(_) => tracing::warn!(
                 event = "mcp_error",
                 server = %id,
-                "dropping unparsable MCP connection record: {error}"
+                reason = "unparsable record",
+                "dropping unparsable MCP connection record"
             ),
         }
     }
@@ -323,5 +311,51 @@ mod tests {
         let error = store.remove("anything").unwrap_err();
         assert!(error.to_string().contains("parse"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    /// How it can fail: a corrupt file empties the store's snapshot, so the
+    /// views lose every record until a restart (the next write refuses the
+    /// file anyway, so the records are not lost on disk - only hidden).
+    #[test]
+    fn load_keeps_the_last_snapshot_when_the_file_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let record = new_pending_record("c1", "acme", "Acme", "https://acme.example/mcp");
+        write_records(
+            &path,
+            &HashMap::from([(record.connection_id.clone(), record.clone())]),
+        )
+        .unwrap();
+        let mut store = McpConnectionStore::open(&path);
+        assert_eq!(store.records(), vec![record.clone()]);
+        std::fs::write(&path, "{ not json").unwrap();
+        store.load();
+        assert_eq!(store.records(), vec![record]);
+    }
+
+    /// How it can fail: a short lock contention (a peer mid-write) is
+    /// treated as a hard failure instead of being retried, so this process's
+    /// record change is dropped.
+    #[test]
+    fn a_write_retries_through_a_short_lock_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let record = new_pending_record("c1", "acme", "Acme", "https://acme.example/mcp");
+        write_records(
+            &path,
+            &HashMap::from([(record.connection_id.clone(), record)]),
+        )
+        .unwrap();
+        let mut store = McpConnectionStore::open(&path);
+        let holder = LockDir::acquire(&path, STALE_AFTER).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(holder);
+        });
+        // The peer's lock is fresh (not stale), so this succeeds only by
+        // retrying until the release.
+        store.remove("c1").unwrap();
+        release.join().unwrap();
+        assert!(read_records(&path).unwrap().is_empty());
     }
 }

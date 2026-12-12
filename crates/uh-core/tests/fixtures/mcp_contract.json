@@ -37,12 +37,10 @@
   },
   "connection_view": {
     "connectionId": "session-http",
-    "serviceId": null,
     "label": "session-http",
     "status": "connected",
     "usesOauth": false,
     "transport": "http",
-    "loginPending": null,
     "source": "acp",
     "setupHint": null
   },

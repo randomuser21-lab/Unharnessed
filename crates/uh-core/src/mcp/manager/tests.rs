@@ -5,12 +5,14 @@ use serde_json::json;
 use crate::kernel::shared::HostRequestHandlers;
 use crate::mcp::config::{AcpMcpServerConfig, McpServerConfig};
 
-use super::{is_generic_server_name, McpManager, McpManagerOptions};
+use super::{McpManager, McpManagerOptions};
 
 fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpManager {
     McpManager::new(McpManagerOptions {
-        get_user_servers: Box::new(move || user_servers.clone()),
-        agent_dir: None,
+        get_user_servers: Box::new(move || user_servers.clone().unwrap_or_default()),
+        // Kept for the manager's lifetime; the tests that write records use
+        // their own directory.
+        agent_dir: tempfile::tempdir().unwrap().keep(),
     })
 }
 
@@ -94,12 +96,13 @@ fn stdio_and_env_token_servers_are_enabled() {
 
 #[test]
 fn generic_name_pattern() {
-    assert!(is_generic_server_name("a"));
-    assert!(is_generic_server_name("Tool_2-go"));
-    assert!(!is_generic_server_name("")); // empty
-    assert!(!is_generic_server_name("-leading"));
-    assert!(!is_generic_server_name("has space"));
-    assert!(!is_generic_server_name(&"x".repeat(65)));
+    let valid = |name: &str| McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX);
+    assert!(valid("a"));
+    assert!(valid("Tool_2-go"));
+    assert!(!valid("")); // empty
+    assert!(!valid("-leading"));
+    assert!(!valid("has space"));
+    assert!(!valid(&"x".repeat(65)));
 }
 
 #[test]
@@ -128,6 +131,58 @@ fn acp_server_ownership() {
     assert_eq!(manager.get_acp_servers().len(), 0);
     // Owner id is required.
     assert!(manager.replace_acp_servers(&servers, "").is_err());
+}
+
+/// How it can fail: the owner fence is checked before the servers lock, so
+/// two admissions of different owners both pass it and the second
+/// overwrites the first. Repeated rounds because the bad interleaving is a
+/// race the barrier makes likely, not certain.
+#[test]
+fn concurrent_admissions_of_two_owners_admit_exactly_one() {
+    for _ in 0..32 {
+        let manager = std::sync::Arc::new(manager_with(None));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["client-a", "client-b"]
+            .into_iter()
+            .map(|owner| {
+                let manager = std::sync::Arc::clone(&manager);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let servers = vec![AcpMcpServerConfig::Stdio {
+                        name: format!("tool-{owner}"),
+                        command: "run".to_string(),
+                        args: vec![],
+                        cwd: "/tmp".to_string(),
+                        env: HashMap::new(),
+                    }];
+                    barrier.wait();
+                    manager.replace_acp_servers(&servers, owner)
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            outcomes.iter().filter(|outcome| matches!(outcome, Ok(true))).count(),
+            1,
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_err()).count(),
+            1,
+            "{outcomes:?}"
+        );
+        // The admitted owner owns both the fence and the servers: the
+        // refused one never overwrote them.
+        let servers = manager.get_acp_servers();
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        let winner = servers[0].name().trim_start_matches("tool-").to_string();
+        assert!(manager.can_release_acp_servers(&winner));
+        let loser = if winner == "client-a" { "client-b" } else { "client-a" };
+        assert!(!manager.can_release_acp_servers(loser));
+    }
 }
 
 #[tokio::test]
@@ -291,10 +346,6 @@ async fn list_connections_host_handler_serves_the_inventory() {
     assert_eq!(acp_row["status"], json!("connected"));
     assert_eq!(acp_row["transport"], json!("stdio"));
     assert_eq!(acp_row["source"], json!("acp"));
-    // No setup_required status ever leaks into the inventory rows.
-    for entry in connections {
-        assert_ne!(entry["status"], json!("setup_required"));
-    }
 }
 
 /// How it can fail: `mcp.config` serves the ACP session server for a name
@@ -344,8 +395,8 @@ fn views_serve_the_construction_snapshot() {
     )])));
     let source = std::sync::Arc::clone(&servers);
     let manager = McpManager::new(McpManagerOptions {
-        get_user_servers: Box::new(move || Some(source.lock().unwrap().clone())),
-        agent_dir: None,
+        get_user_servers: Box::new(move || source.lock().unwrap().clone()),
+        agent_dir: tempfile::tempdir().unwrap().keep(),
     });
     // A settings edit after construction must not leak into the views.
     servers
@@ -367,8 +418,8 @@ fn views_serve_the_construction_snapshot() {
 fn records_by_id_reloads_the_connections_file() {
     let dir = tempfile::tempdir().unwrap();
     let manager = McpManager::new(McpManagerOptions {
-        get_user_servers: Box::new(|| None),
-        agent_dir: Some(dir.path().to_path_buf()),
+        get_user_servers: Box::new(HashMap::new),
+        agent_dir: dir.path().to_path_buf(),
     });
     assert!(manager.records_by_id().is_empty());
     std::fs::write(

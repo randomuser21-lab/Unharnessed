@@ -53,6 +53,13 @@ class McpContractTest(unittest.TestCase):
         env = mcp._stdio_env(acp_stdio)
         self.assertEqual(env["LITERAL"], "literal-value")
 
+    def test_connection_view_is_a_kernel_inventory_entry(self):
+        # The host's connection rows cross the kernel as inventory entries:
+        # the dispatch id must survive the defensive sanitizer unchanged.
+        view = FIXTURE["connection_view"]
+        sanitized = mcp._sanitize_inventory_entry(view)
+        self.assertEqual(sanitized["connectionId"], view["connectionId"])
+
     def test_urls_match_the_kernel_rule(self):
         for case in FIXTURE["urls"]:
             with self.subTest(url=case["url"]):
