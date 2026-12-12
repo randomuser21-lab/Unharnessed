@@ -4,6 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::{ENV_LOG_KEEP, ENV_LOG_MAX_BYTES, KEEP, MAX_BYTES};
@@ -21,6 +22,8 @@ pub(crate) struct Writer {
     file: Mutex<Option<File>>,
     max_bytes: u64,
     keep: u32,
+    /// Lines dropped by an `open`, rotation or write failure.
+    lost: AtomicU64,
 }
 
 impl Writer {
@@ -37,6 +40,7 @@ impl Writer {
             file: Mutex::new(None),
             max_bytes,
             keep,
+            lost: AtomicU64::new(0),
         }
     }
 
@@ -44,22 +48,37 @@ impl Writer {
     /// break the operation being logged.
     pub(crate) fn append(&self, line: &str) {
         let Ok(mut guard) = self.file.lock() else {
+            self.lost.fetch_add(1, Ordering::Relaxed);
             return;
         };
         if guard.is_none() && !self.open(&mut guard) {
+            self.lost.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if self.over_cap(&guard, line.len() as u64) {
             self.rotate(&mut guard);
             if !self.open(&mut guard) {
+                self.lost.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
-        let Some(file) = guard.as_ref() else {
-            return;
+        let wrote = match guard.as_mut() {
+            Some(file) => write_line(file, line),
+            None => false,
         };
-        let mut handle = file;
-        let _ = handle.write_all(line.as_bytes());
+        if !wrote {
+            // A failed write may have left a partial record (a full disk cuts
+            // mid-line) and the descriptor may be dead: drop it so the next
+            // append reopens, and count the line instead of losing it silently.
+            *guard = None;
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The lines this sink dropped: an unwritable directory, a full disk, a
+    /// failed rotation. Zero while every event landed.
+    pub(crate) fn lost_lines(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Whether `len` more bytes would pass the cap. The live file's own length
@@ -129,6 +148,16 @@ impl Writer {
         name.push(format!(".{index}"));
         PathBuf::from(name)
     }
+}
+
+/// One line, and on failure one newline so a partial record cannot swallow the
+/// next one. `false` when the write failed.
+fn write_line(file: &mut File, line: &str) -> bool {
+    if file.write_all(line.as_bytes()).is_ok() {
+        return true;
+    }
+    let _ = file.write_all(b"\n");
+    false
 }
 
 /// A non-negative `u64` env override, or the default when unset or bogus.
