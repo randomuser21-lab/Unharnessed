@@ -46,7 +46,6 @@ pub(crate) fn entry_type(entry: &FileEntry) -> &'static str {
         FileEntry::CustomMessage { .. } => "custom_message",
         FileEntry::Label { .. } => "label",
         FileEntry::SessionInfo { .. } => "session_info",
-        FileEntry::SessionState { .. } => "session_state",
         FileEntry::GitState { .. } => "git_state",
         FileEntry::Unknown { .. } => "unknown",
     }

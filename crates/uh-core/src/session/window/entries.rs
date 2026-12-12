@@ -22,7 +22,6 @@ pub(super) fn entry_kind(entry: &FileEntry) -> &str {
         FileEntry::ChildUsageAttributed { .. } => "child_usage_attributed",
         FileEntry::Label { .. } => "label",
         FileEntry::SessionInfo { .. } => "session_info",
-        FileEntry::SessionState { .. } => "session_state",
         FileEntry::GitState { .. } => "git_state",
         FileEntry::CustomMessage { .. } => "custom_message",
         FileEntry::Unknown { rest } => rest

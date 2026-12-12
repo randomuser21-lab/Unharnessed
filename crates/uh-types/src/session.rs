@@ -239,28 +239,6 @@ pub struct SessionInfoEntry {
     pub name: Option<String>,
 }
 
-/// `type: "session_state"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionState {
-    pub status: SessionStateStatus,
-}
-
-/// Lifecycle status of a session file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SessionStateStatus {
-    Active,
-    Archived,
-    Crash,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionStateEntry {
-    pub state: SessionState,
-}
-
 /// `type: "git_state"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -363,12 +341,6 @@ pub enum FileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
-    SessionState {
-        #[serde(flatten)]
-        payload: SessionStateEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
     GitState {
         #[serde(flatten)]
         payload: GitStateEntry,
@@ -457,12 +429,6 @@ enum KnownFileEntry {
         #[serde(flatten)]
         base: EntryBase,
     },
-    SessionState {
-        #[serde(flatten)]
-        payload: SessionStateEntry,
-        #[serde(flatten)]
-        base: EntryBase,
-    },
     GitState {
         #[serde(flatten)]
         payload: GitStateEntry,
@@ -496,7 +462,6 @@ impl From<KnownFileEntry> for FileEntry {
             }
             KnownFileEntry::Label { payload, base } => Self::Label { payload, base },
             KnownFileEntry::SessionInfo { payload, base } => Self::SessionInfo { payload, base },
-            KnownFileEntry::SessionState { payload, base } => Self::SessionState { payload, base },
             KnownFileEntry::GitState { payload, base } => Self::GitState { payload, base },
             KnownFileEntry::CustomMessage { payload, base } => {
                 Self::CustomMessage { payload, base }
@@ -537,7 +502,6 @@ impl FileEntry {
             | FileEntry::ChildUsageAttributed { base, .. }
             | FileEntry::Label { base, .. }
             | FileEntry::SessionInfo { base, .. }
-            | FileEntry::SessionState { base, .. }
             | FileEntry::GitState { base, .. }
             | FileEntry::CustomMessage { base, .. } => Some(base),
         }

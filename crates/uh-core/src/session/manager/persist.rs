@@ -222,10 +222,7 @@ impl SessionManager {
         if !self.persist || self.session_file.is_none() {
             return Ok(());
         }
-        let is_session_state_or_info = matches!(
-            self.file_entries[index],
-            FileEntry::SessionState { .. } | FileEntry::SessionInfo { .. }
-        );
+        let is_session_info = matches!(self.file_entries[index], FileEntry::SessionInfo { .. });
         // Bootstrap deferral belongs to a whole-file rewrite: it leaves
         // `flushed = false`, and `flush_now` would then call
         // `try_rewrite_file`, which cannot run with a window attached (and
@@ -234,7 +231,7 @@ impl SessionManager {
         // retained rows contain an assistant message. This keeps the flag
         // honest after `adopt_window` without sending a later `flush_now`
         // into the window-failing rewrite path.
-        if self.window.is_none() && !self.has_assistant_entry && !is_session_state_or_info {
+        if self.window.is_none() && !self.has_assistant_entry && !is_session_info {
             self.flushed = false;
             return Ok(());
         }

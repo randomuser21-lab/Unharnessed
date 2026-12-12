@@ -155,11 +155,7 @@ impl WindowedSessionStore {
             } else if window_done
                 && (matches!(
                     kind,
-                    "session_info"
-                        | "session_state"
-                        | "agent_status"
-                        | "git_state"
-                        | "child_usage_attributed"
+                    "session_info" | "agent_status" | "git_state" | "child_usage_attributed"
                 ) || matches!(
                     (kind, entry_custom_type(&entry)),
                     (
@@ -288,7 +284,7 @@ impl WindowedSessionStore {
             let value: serde_json::Value = serde_json::from_str(row)?;
             let kind = value["type"].as_str().unwrap_or("");
             match kind {
-                "session_info" | "session_state" | "git_state" => {
+                "session_info" | "git_state" => {
                     latest.insert(kind.to_owned(), index);
                 }
                 "child_usage_attributed"
