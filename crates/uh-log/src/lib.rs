@@ -166,10 +166,10 @@ pub fn init_in_with(dir: &Path, max_bytes: u64, keep: u32) -> Option<PathBuf> {
     )
 }
 
-/// `UNHARNESSED_LOG`, parsed. The sink is built by one of the `init_*` entry
-/// points and the slot keeps the first verdict, so the environment is read once
-/// per process: the loser of that race reads it too, then throws its own sink
-/// away rather than installing a second one.
+/// `UNHARNESSED_LOG`, parsed. Each `init_*` call reads it, but only the first
+/// call's verdict is kept: a later call reads the environment again and then
+/// throws its own sink away instead of installing a second one, so changing the
+/// variable after the first `init_*` has no effect.
 fn env_filter() -> Filter {
     Filter::parse(&std::env::var(ENV_LOG).unwrap_or_else(|_| "info".to_string()))
 }
