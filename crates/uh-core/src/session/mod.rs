@@ -311,7 +311,10 @@ pub fn validate_session_id(id: &str) -> Result<(), String> {
 ///
 /// Returns the human-readable refusal: the format version when the file is
 /// older than [`CURRENT_SESSION_VERSION`], otherwise the id of the first entry
-/// without a `seq`.
+/// without a `seq`, and the first content entry whose `seq` an earlier content row
+/// already used (naming its ref). The `custom/seq_watermark` row is exempt:
+/// it spends a chunk's high ordinal as bookkeeping, so a reservation retried
+/// after a failed `fsync` may legitimately leave it on disk twice.
 pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
     // A file written by an older format is refused exactly like a pre-ref one:
     // this build reads one schema, and it never rewrites a session it does not
@@ -330,16 +333,35 @@ pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
              and start a new session)"
         ));
     }
+    let mut seen: HashSet<u64> = HashSet::with_capacity(entries.len());
     for entry in entries {
         if matches!(entry, FileEntry::Header { .. }) {
             continue;
         }
-        if entry.seq().is_none() {
+        let Some(seq) = entry.seq() else {
             let id = entry.id().unwrap_or("<no id>");
             return Err(format!(
                 "session entry {id} has no seq: this session was written before the \
                  mNNNNN entry-ref format and this build does not load older sessions \
                  (delete the session file and start a new session)"
+            ));
+        };
+        // A `seq_watermark` row is bookkeeping, not content: it is not
+        // addressable by a ref, and a reservation retried after a failed fsync
+        // (`append_seq_reservation`) can leave the same row on disk twice.
+        // Refusing it would brick a session the writer itself produced.
+        if seq_watermark_through(entry).is_some() {
+            continue;
+        }
+        if !seen.insert(seq) {
+            let id = entry.id().unwrap_or("<no id>");
+            return Err(format!(
+                "session entry {id} repeats the entry ref {}: two content rows carry the \
+                 same seq, so every ref of that ordinal is ambiguous (a decompress would \
+                 serve one of them, silently). This build refuses such a session; repair \
+                 the file by giving the duplicate row its own seq, or delete the session \
+                 and start a new one",
+                uh_types::session::entry_ref(seq)
             ));
         }
     }
@@ -2092,5 +2114,124 @@ mod session_id_tests {
         let id = "x".repeat(MAX_SESSION_ID_LEN + 1);
         let error = validate_session_id(&id).expect_err("an unbounded id is refused");
         assert!(error.contains("over the"), "{error}");
+    }
+}
+// ---------------------------------------------------------------------------
+// `validate_entry_refs`: the failure list this battery pins, written before the
+// uniqueness check existed.
+//
+// (a) two CONTENT rows share one ordinal -> load refused, naming `mNNNNN`;
+// (b) a `seq_watermark` row repeats (a reservation retried after a failed
+//     `fsync`) -> load ACCEPTED: the row is not addressable, and refusing it
+//     would brick a session the writer itself produced;
+// (c) a chunked session (watermark rows above content rows, gaps allowed)
+//     loads;
+// (d) an un-modeled row carrying a `seq` is content for this check: a foreign
+//     writer's duplicate must not slip through because the row parses as
+//     `Unknown`.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod validate_refs_tests {
+    use super::*;
+
+    fn row(json: &str) -> FileEntry {
+        serde_json::from_str(json).expect("deserialize entry")
+    }
+
+    fn message(id: &str, seq: u64) -> FileEntry {
+        row(&format!(
+            "{{\"type\":\"message\",\"id\":\"{id}\",\"parentId\":null,\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":{seq},\
+             \"message\":{{\"role\":\"user\",\"content\":\"{id}\",\"timestamp\":0}}}}"
+        ))
+    }
+
+    fn watermark(id: &str, through: u64) -> FileEntry {
+        row(&format!(
+            "{{\"type\":\"custom\",\"customType\":\"{SEQ_WATERMARK}\",\
+             \"data\":{{\"through\":{through}}},\"id\":\"{id}\",\
+             \"parentId\":null,\"timestamp\":\"2024-01-01T00:00:00.000Z\",\
+             \"seq\":{through}}}"
+        ))
+    }
+
+    fn header() -> FileEntry {
+        row("{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp\",\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\"}")
+    }
+
+    #[test]
+    fn a_duplicated_content_seq_is_refused_and_named() {
+        let entries = vec![
+            header(),
+            watermark("w1", 106),
+            message("a1", 43),
+            message("a2", 44),
+            message("a3", 43),
+        ];
+        let error = validate_entry_refs(&entries).expect_err("two rows, one ref");
+        assert!(
+            error.contains("m00043"),
+            "the refusal names the ambiguous ref: {error}"
+        );
+        assert!(
+            error.contains("a3"),
+            "the refusal names the offending row: {error}"
+        );
+        assert!(
+            error.contains("repair the file"),
+            "the refusal says what the operator can do: {error}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_watermark_row_is_exempt() {
+        // The retried-reservation state: the same row on disk twice, same id
+        // and same `through`. It is not content and no ref addresses it.
+        let entries = vec![
+            header(),
+            watermark("w1", 64),
+            message("a1", 1),
+            watermark("w1", 64),
+            message("a2", 2),
+        ];
+        assert_eq!(validate_entry_refs(&entries), Ok(()));
+    }
+
+    #[test]
+    fn a_chunked_session_loads() {
+        // Two reservation boundaries: the watermark rows sit above the content
+        // rows and the ordinals they claim are never handed out as content.
+        let entries = vec![
+            header(),
+            watermark("w1", 64),
+            message("a1", 1),
+            message("a2", 2),
+            watermark("w2", 128),
+            message("a3", 65),
+            message("a4", 66),
+        ];
+        assert_eq!(validate_entry_refs(&entries), Ok(()));
+    }
+
+    #[test]
+    fn an_unmodeled_row_carrying_a_seq_is_counted() {
+        let foreign = row(
+            "{\"type\":\"some_future_kind\",\"id\":\"f1\",\"parentId\":null,\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\",\"seq\":7}",
+        );
+        assert!(validate_entry_refs(&[header(), message("a1", 7), foreign]).is_err());
+    }
+
+    #[test]
+    fn a_row_without_a_seq_is_still_refused() {
+        let bare = row(
+            "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\
+             \"timestamp\":\"2024-01-01T00:00:00.000Z\",\
+             \"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}",
+        );
+        let error = validate_entry_refs(&[header(), bare]).expect_err("no seq");
+        assert!(error.contains("entry e1 has no seq"), "{error}");
     }
 }
