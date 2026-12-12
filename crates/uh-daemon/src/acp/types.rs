@@ -67,7 +67,9 @@ pub struct AgentInfo {
     pub version: String,
 }
 
-/// The agent-facing classification of a tool call (`kind` field).
+/// The agent-facing classification of a tool call (`kind` field). Kept local
+/// (unlike the two enums below): its `of_tool` map is an inherent method, and
+/// an alias would need a trait in scope at every call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcpToolKind {
     #[serde(rename = "read")]
@@ -103,28 +105,12 @@ impl AcpToolKind {
     }
 }
 
-/// The lifecycle status of a tool call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AcpToolStatus {
-    Pending,
-    InProgress,
-    Completed,
-    Failed,
-}
-
-/// The terminal stop reason of a `session/prompt` request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AcpStopReason {
-    #[serde(rename = "end_turn")]
-    EndTurn,
-    #[serde(rename = "max_tokens")]
-    MaxTokens,
-    #[serde(rename = "max_turn_requests")]
-    MaxTurnRequests,
-    #[serde(rename = "cancelled")]
-    Cancelled,
-}
+/// The lifecycle status of a tool call and the terminal stop reason, taken
+/// from the SDK schema instead of redeclared: their serde names are the wire
+/// contract (`in_progress`, `end_turn`, ...).
+pub use agent_client_protocol::v1::schema::{
+    StopReason as AcpStopReason, ToolCallStatus as AcpToolStatus,
+};
 
 /// The `session/prompt` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
