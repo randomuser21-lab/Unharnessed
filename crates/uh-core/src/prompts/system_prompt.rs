@@ -107,7 +107,7 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
             segments.push(PromptSegment::static_segment(
                 "custom",
                 "--system-prompt",
-                custom.trim().to_string(),
+                custom.to_string(),
             ));
             segments.push(PromptSegment::static_segment(
                 "contract",

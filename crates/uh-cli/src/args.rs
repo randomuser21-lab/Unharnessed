@@ -405,6 +405,22 @@ pub(crate) fn command_tree() -> clap::Command {
     Cli::command()
 }
 
+/// The same tree with every `subcommand_required` requirement relaxed: the
+/// help probe reads where the flag sits, it does not validate the command.
+fn relax_subcommand_requirements(command: clap::Command) -> clap::Command {
+    let names: Vec<String> = command
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    let mut command = command.subcommand_required(false);
+    for name in names {
+        command = command.mut_subcommand(name, |sub| {
+            relax_subcommand_requirements(sub).arg_required_else_help(false)
+        });
+    }
+    command
+}
+
 /// The top-level help, rendered by clap.
 #[must_use]
 pub fn render_top_level_help() -> String {
@@ -431,40 +447,33 @@ pub fn render_command_help(path: &[&str]) -> Option<String> {
     Some(found.render_help().to_string())
 }
 
-/// The command path the leading words name: the longest prefix of `words`
-/// that clap declares as commands (`["mcp", "list"]` for `mcp list --help`,
-/// `["mcp"]` for `mcp bogus --help`), walked over the tree once.
-#[must_use]
-pub(crate) fn command_path(words: &[String]) -> Vec<String> {
-    let mut command = command_tree();
-    let mut path = Vec::new();
-    for word in words {
-        let next = command
-            .get_subcommands()
-            .find(|sub| sub.get_name() == word.as_str())
-            .cloned();
-        let Some(next) = next else { break };
-        path.push(word.clone());
-        command = next;
-    }
-    path
-}
-
-
-/// The help page the argv asks for, read once: `help <command...>`, or a
-/// `--help`/`-h` before the `--` separator, which asks about the command path
-/// the words before it name (the tree's own page when they name none). `None`
-/// when the argv asks for no page: `help me fix the tests` is a message.
-///
-/// The empty path is the tree's own page. A `--help` (or `-h`) meant as a
-/// value still spells `--flag=-h`.
+/// The help page the argv asks for, read once by clap: the command path the
+/// `--help`/`-h` flag sits in, the tree's own page (the empty path) when it
+/// sits at the top. `None` when the argv asks for no page — `unharnessed help`
+/// is a message, and a flag meant as a value still spells `--flag=-h`.
 #[must_use]
 pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
-    let separator = args.iter().position(|arg| arg == "--");
-    let flag = args.iter().enumerate().position(|(index, arg)| {
-        (arg == "--help" || arg == "-h") && separator.is_none_or(|sep| index < sep)
-    })?;
-    Some(command_path(&args[..flag]))
+    // Ask clap, do not re-read the argv: it knows that `-ph` is a cluster of
+    // `-p` and `-h`, that `--` ends the flags, and which subcommand a page
+    // belongs to. A probe parse keeps one tokenizer in the crate.
+    // A page can be asked for a parent that has no verb yet
+    // (`unharnessed mcp --help`): the probe must not complain about the
+    // missing subcommand, only report where the flag sits.
+    let mut command = relax_subcommand_requirements(command_tree());
+    let probe: Vec<&str> = std::iter::once("unharnessed")
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let matches = command.try_get_matches_from_mut(probe).ok()?;
+    if !matches.get_flag("help") {
+        return None;
+    }
+    let mut path: Vec<String> = Vec::new();
+    let mut cursor = &matches;
+    while let Some((name, sub)) = cursor.subcommand() {
+        path.push(name.to_string());
+        cursor = sub;
+    }
+    Some(path)
 }
 
 
