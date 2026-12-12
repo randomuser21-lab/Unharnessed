@@ -28,9 +28,9 @@ The session engine.
   environment). `prompt_guards` keeps `core.md` equal to the real surface.
 - `mcp` — the host side of MCP: the `mcpServers` setting, the connection
   views for the declared servers, and the `mcp.*` host requests the
-  kernel's MCP client calls. (The external service catalog and the MCP
-  OAuth/paste-token flows were removed.) The MCP protocol itself runs
-  in the kernel.
+  kernel's MCP client calls. (The external service catalog, the
+  connection-record store and the MCP OAuth/paste-token flows were
+  removed.) The MCP protocol itself runs in the kernel.
 - `auth`, `models`, `settings`, `goals`, `platform` (process
   control, locks, permissions, shell selection, atomic rename), `tools`
   (`ipython` and the code previews).

@@ -18,9 +18,8 @@ use super::same_cwd;
 use super::session::AcpSession;
 use super::types::{initialize_result, session_id_params, AcpSessionUpdate, NewSessionParams};
 use super::{
-    commands, history, in_process_config, internal_error, jsonrpc, kernel, mcp, mcp_servers, meta,
-    producer, prompt, providers, rewind, settings, skills, steer, AcpModeState, ConnectionState,
-    SessionEntry,
+    commands, history, in_process_config, internal_error, jsonrpc, kernel, mcp, meta, producer,
+    prompt, providers, rewind, settings, skills, steer, AcpModeState, ConnectionState, SessionEntry,
 };
 
 /// The SDK dispatch handler: every incoming frame the official
@@ -119,7 +118,6 @@ async fn handle_request(
 ) -> bool {
     let (cwd, agent_dir) = (&mode.actual_cwd, &mode.agent_dir);
     if settings::handle_request(&id, method, &params, cwd, agent_dir, &tx).await
-        || mcp_servers::handle_request(&id, method, &params, cwd, agent_dir, &tx).await
         || skills::handle_request(
             &id,
             method,

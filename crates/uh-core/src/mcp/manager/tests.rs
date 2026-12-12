@@ -10,9 +10,6 @@ use super::{McpManager, McpManagerOptions};
 fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpManager {
     McpManager::new(McpManagerOptions {
         get_user_servers: Box::new(move || user_servers.clone().unwrap_or_default()),
-        // Kept for the manager's lifetime; the tests that write records use
-        // their own directory.
-        agent_dir: tempfile::tempdir().unwrap().keep(),
     })
 }
 
@@ -396,7 +393,6 @@ fn views_serve_the_construction_snapshot() {
     let source = std::sync::Arc::clone(&servers);
     let manager = McpManager::new(McpManagerOptions {
         get_user_servers: Box::new(move || source.lock().unwrap().clone()),
-        agent_dir: tempfile::tempdir().unwrap().keep(),
     });
     // A settings edit after construction must not leak into the views.
     servers
@@ -409,37 +405,4 @@ fn views_serve_the_construction_snapshot() {
         .map(|view| view.service_id)
         .collect();
     assert_eq!(ids, vec!["first".to_string()]);
-}
-
-/// How it can fail: `records_by_id` serves the store's open-time cache,
-/// so a record written by another process after the manager started is
-/// invisible until a restart.
-#[test]
-fn records_by_id_reloads_the_connections_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let manager = McpManager::new(McpManagerOptions {
-        get_user_servers: Box::new(HashMap::new),
-        agent_dir: dir.path().to_path_buf(),
-    });
-    assert!(manager.records_by_id().is_empty());
-    std::fs::write(
-        dir.path().join("mcp-connections.json"),
-        json!({
-            "version": 1,
-            "connections": {
-                "fresh": {
-                    "connectionId": "fresh",
-                    "serviceId": "fresh",
-                    "endpoint": "https://fresh.example/mcp",
-                    "label": "Fresh",
-                    "status": "connected",
-                    "createdAt": 1,
-                    "updatedAt": 2
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert!(manager.records_by_id().contains_key("fresh"));
 }

@@ -334,25 +334,9 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
         "remove" => {
             require_count(args, 2, "mcp remove <name>")?;
             let name = validate_name(&args[1])?;
-            // The settings entry and the connection record are independent
-            // stores: the settings transaction goes first, then the record
-            // file (`<agent-dir>/mcp-connections.json`) is cleaned even when
-            // the settings entry was already gone (edited by hand). Each
-            // store reports its own outcome; only both-missing is an error.
-            let settings_outcome = remove_global_mcp_server(name)?;
-            let record_removed = uh_core::mcp::remove_connection_record(&get_agent_dir(), name)
-                .map_err(|error| anyhow!("{error}"))?;
-            match (settings_outcome, record_removed) {
-                (RemoveOutcome::Removed, true) => Ok(format!(
-                    "Removed MCP server \"{name}\" and its connection record."
-                )),
-                (RemoveOutcome::Removed, false) => Ok(format!("Removed MCP server \"{name}\".")),
-                (RemoveOutcome::NotFound, true) => Ok(format!(
-                    "Removed the connection record of MCP server \"{name}\"."
-                )),
-                (RemoveOutcome::NotFound, false) => {
-                    bail!("MCP server \"{name}\" was not found.")
-                }
+            match remove_global_mcp_server(name)? {
+                RemoveOutcome::Removed => Ok(format!("Removed MCP server \"{name}\".")),
+                RemoveOutcome::NotFound => bail!("MCP server \"{name}\" was not found."),
             }
         }
         "add" => {
