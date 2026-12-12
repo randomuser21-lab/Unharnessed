@@ -34,13 +34,32 @@ const ABOUT_ROWS: usize = 3;
 /// The agent's commands the menu offers: what each takes after its name,
 /// what it does in a line of the menu, and said whole (the agent's own
 /// descriptions are terse). Its others (`/goal`) run typed.
-const TOLD: [(&str, &str, &str, &str); 1] = [(
-    "compact",
-    "instructions",
-    "Summarizes the conversation to free context.",
-    "Summarizes the conversation so far, to free room in the context. \
+const TOLD: [(&str, &str, &str, &str); 3] = [
+    (
+        "compact",
+        "instructions",
+        "Summarizes the conversation to free context.",
+        "Summarizes the conversation so far, to free room in the context. \
          Instructions, if you write some, say what the summary should keep.",
-)];
+    ),
+    (
+        "context",
+        "",
+        "Shows the context's folds and what is left to fold.",
+        "Shows the dynamic compaction state: how much context the model is \
+         served, the active blocks with the refs they fold and what they \
+         saved, what is still foldable, and the nudge band. It reads the same \
+         numbers as the model's `acp_status`.",
+    ),
+    (
+        "decompress",
+        "blockId",
+        "Unfolds a compression block, or restores one entry by ref.",
+        "Unfolds a compression block by its id (`b3`), or restores one entry \
+         by its ref (`m00123`), in the conversation. Unfolding a block that is \
+         already unfolded changes nothing; an unknown id is an error.",
+    ),
+];
 /// The screen's own commands: the name of each, the other names it goes
 /// by, and what it does.
 const OWN: [(&str, &[&str], &str); 7] = [
@@ -143,7 +162,9 @@ pub(crate) fn listed(update: &Value) -> Vec<Command> {
         };
         let told = (TOLD.iter()).find(|told| kind == Kind::Command && told.0 == name);
         let takes = match kind {
-            Kind::Command => told.map(|told| told.1.to_string()),
+            Kind::Command => told
+                .map(|told| told.1.to_string())
+                .filter(|takes| !takes.is_empty()),
             // A template says what it takes itself.
             Kind::Prompt => said(entry.get("input"), "hint"),
             Kind::Skill | Kind::Own => Some(TAKES.to_string()),
@@ -611,6 +632,36 @@ mod tests {
         ] {
             assert_eq!(goes(text), text);
         }
+    }
+
+    // The failure list: the dynamic-compaction commands are not offered, or
+    // one is offered with no words for what it takes, or a typed prefix does
+    // not find it.
+    #[test]
+    fn the_context_commands_are_offered_with_what_they_take() {
+        let update = json!({ "availableCommands": [
+            { "name": "context", "description": "About context." },
+            { "name": "decompress", "description": "About decompress." },
+        ]});
+        let commands = with_own(&listed(&update));
+        let context = commands.iter().find(|c| c.name == "context").unwrap();
+        assert_eq!(context.takes, None);
+        assert_eq!(context.kind, Kind::Command);
+        let decompress = commands.iter().find(|c| c.name == "decompress").unwrap();
+        assert_eq!(decompress.takes.as_deref(), Some("blockId"));
+        assert_eq!(decompress.kind, Kind::Command);
+        let found = |text: &str| {
+            (offer(text, &commands).unwrap().found)
+                .into_iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("/con"), ["context"]);
+        assert_eq!(found("/dec"), ["decompress"]);
+        assert_eq!(
+            offer("/decompress b3", &commands).unwrap().written,
+            Some(2)
+        );
     }
 
     #[test]

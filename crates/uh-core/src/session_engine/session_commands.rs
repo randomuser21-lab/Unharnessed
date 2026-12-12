@@ -1,5 +1,6 @@
 //! Session slash-command execution: the daemon-side behavior behind
-//! `/compact`. Port of
+//! `/compact`, and the user-facing dynamic-compaction surface (`/context`,
+//! `/decompress`). Port of
 //! agent-session.ts `_executeSelectedSessionCommand` (the durable echo
 //! row) and `_executeQueuedSessionCommand` (the per-command executors and
 //! their result rows).
@@ -7,10 +8,49 @@
 //! The host runtime owns persistence of what this returns: the messages
 //! (echo, result, status rows) and the compaction record. Errors carry the
 //! exact TS message; the host renders the `Command failed: ...` result row.
+//!
+//! # Failure list (written BEFORE the code; one check per family)
+//!
+//! Registration:
+//! 1. `/context` or `/decompress` is not a session command, so it goes to the
+//!    model as a prompt instead of running here;
+//! 2. the TUI's command menu does not offer them, or offers them with no
+//!    words for what they take.
+//!
+//! `/context`:
+//! 3. it computes its own numbers and they diverge from `acp_status` for the
+//!    same state (two truths);
+//! 4. it reports a block whose coverage is not served on this branch, or
+//!    counts a block that masks nothing;
+//! 5. it shows a nudge band when none is computable (no window, agent-driven
+//!    off), or a percentage in place of the band;
+//! 6. agent-driven compaction off: it fabricates an empty state instead of
+//!    saying the state does not exist;
+//! 7. its result row is served to the model (a user-facing percentage leaking
+//!    into a prompt layer).
+//!
+//! `/decompress`:
+//! 8. no argument: it writes nothing and names what it takes instead of
+//!    silently expanding the last block;
+//! 9. an argument that is neither `bN` nor `mNNNNN` is taken for a block id;
+//! 10. an unknown block id crashes the command instead of appending a named
+//!     `Command failed:` row;
+//! 11. an already-expanded block is reported as an error (it is a no-op
+//!     success) or written a second time;
+//! 12. two ids where one is unknown: the valid one is expanded anyway (a
+//!     second unfold path, a partial write);
+//! 13. a ref (`m00123`) does not work although the tool takes it;
+//! 14. after the unfold the live loop still serves the folded context.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use uh_types::session::CustomMessage;
 
+use super::compact_session::acp::{acp_decompress, acp_status, AcpRuntime};
+use super::compact_session::nudge;
 use super::compact_session::CompactOutcome;
+use super::compaction::estimate_tokens;
 use super::engine::SessionEngine;
 use super::messages::{
     SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
@@ -146,6 +186,8 @@ pub async fn execute_session_command(
     }
     let result = match command.name {
         "compact" => execute_compact(engine, params, command, &mut execution).await,
+        "context" => execute_context(engine, command, &mut execution).await,
+        "decompress" => execute_decompress(engine, command, &mut execution).await,
         other => Err(format!("Unknown session command: {other}")),
     };
     if let Err(message) = result {
@@ -250,6 +292,181 @@ async fn execute_compact(
             });
         }
     }
+    Ok(())
+}
+
+/// The agent-driven runtime, or the reason this surface does not exist for
+/// the session. `/context` and `/decompress` are the user's readout and
+/// controls over the dynamic compaction state: with `compaction.agentDriven`
+/// off that state (and the journal it reads) is not there, so pretending it
+/// is would be a lie the user cannot check.
+fn acp_runtime(engine: &SessionEngine) -> Result<std::sync::Arc<AcpRuntime>, String> {
+    engine.session.acp.clone().ok_or_else(|| {
+        "dynamic compaction is off (compaction.agentDriven is not enabled), so there \
+         is no block journal to report or unfold"
+            .to_string()
+    })
+}
+
+/// `/context`: the user's readout of the dynamic compaction state. The shared
+/// numbers come from [`acp_status`] itself (one computation, so the command and
+/// the model's tool can never disagree); the block detail and the nudge band
+/// are added around them.
+///
+/// The band is shown only when it is computable and honest: the runtime's raw
+/// window and the served estimate feed the same [`nudge::band_for`] the turn
+/// boundary uses. The *percentage of the window* the command may show is
+/// user-facing only: the result row is a `session_slash_command_result`, which
+/// [`super::messages::is_context_message`] never serves to the model, so it can
+/// never reach a prompt layer.
+async fn execute_context(
+    engine: &SessionEngine,
+    command: &SessionSlashCommand,
+    execution: &mut SessionCommandExecution,
+) -> Result<(), String> {
+    let runtime = acp_runtime(engine)?;
+    let session = runtime.session.lock().await;
+    let mut text = acp_status(&runtime, &session);
+    let context = session.active_context();
+    // Active blocks, in block-id order: the refs their coverage still hides on
+    // this branch, and the tokens those rows carry. Read from the served
+    // context (the same walk `acp_status` counts), never from a side store.
+    let mut blocks: BTreeMap<&str, (Vec<&str>, u64)> = BTreeMap::new();
+    for row in &context.folded {
+        let entry = blocks.entry(row.block_id.as_str()).or_default();
+        if let Some(reference) = row.reference.as_deref() {
+            entry.0.push(reference);
+        }
+        entry.1 += estimate_tokens(&row.message);
+    }
+    // The journal's own words for each block: its topic and a preview of the
+    // summary the rebuild serves in the block's place. The originals are in
+    // the session; this is what the user sees without opening it.
+    let summaries: BTreeMap<String, (String, String)> =
+        crate::context::BlockJournal::scan(session.retained_entries()).map_or_else(
+            |_| BTreeMap::new(),
+            |journal| {
+                journal
+                    .blocks()
+                    .iter()
+                    .map(|block| {
+                        (
+                            block.block.block_id.clone(),
+                            (block.block.topic.clone(), block.block.summary.clone()),
+                        )
+                    })
+                    .collect()
+            },
+        );
+    let estimate = super::compaction::estimate_context_tokens(&context.messages).tokens;
+    drop(session);
+    text.push_str("\nactive blocks:");
+    if blocks.is_empty() {
+        text.push_str(" (none)");
+    } else {
+        for (block_id, (references, tokens)) in &blocks {
+            // The very header the rebuild serves for this block: the screen
+            // and the model name the coverage the same way.
+            let header = crate::context::fold_header(
+                block_id,
+                &references.iter().map(|r| (*r).to_string()).collect::<Vec<_>>(),
+            );
+            let _ = write!(
+                text,
+                "\n- {header} ({} entr{}, ~{tokens} tokens saved)",
+                references.len(),
+                if references.len() == 1 { "y" } else { "ies" },
+            );
+            if let Some((topic, summary)) = summaries.get(*block_id) {
+                if !topic.is_empty() {
+                    let _ = write!(text, " — {topic}:");
+                }
+                let _ = write!(text, " {}", summary_preview(summary));
+            }
+        }
+    }
+    match nudge::band_for(estimate, runtime.window) {
+        Some(band) => {
+            let _ = write!(
+                text,
+                "\nnudge: {} band (from {}% of the window) — the next request asks \
+                 the model to fold",
+                match band {
+                    nudge::NudgeBand::EarlyGrowth => "early-growth",
+                    nudge::NudgeBand::Eager => "eager",
+                    nudge::NudgeBand::Critical => "critical",
+                },
+                (band.ratio() * 100.0) as u64,
+            );
+        }
+        None => text.push_str("\nnudge: none (below the early-growth band)"),
+    }
+    execution.messages.push(slash_command_result(
+        command,
+        text,
+        true,
+        "info",
+        None,
+        true,
+    ));
+    Ok(())
+}
+
+/// The first words of a block's summary, on one line: enough for the user to
+/// recognize what a block holds without dumping a summary the size of a page.
+fn summary_preview(summary: &str) -> String {
+    const MOST: usize = 160;
+    let one_line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MOST {
+        return one_line;
+    }
+    let kept: String = one_line.chars().take(MOST).collect();
+    format!("{kept}…")
+}
+
+/// `/decompress <blockId|mNNNNN>...`: unfold blocks, or restore one entry, by
+/// the SAME executor the `decompress` tool uses. There is one unfold path, so
+/// there is one truth: the tool's resolve-before-write, atomicity, already-
+/// expanded no-op and named unknown-id error are all inherited, not re-derived.
+async fn execute_decompress(
+    engine: &SessionEngine,
+    command: &SessionSlashCommand,
+    execution: &mut SessionCommandExecution,
+) -> Result<(), String> {
+    let mut block_ids: Vec<String> = Vec::new();
+    let mut refs: Vec<String> = Vec::new();
+    for token in command.args.split([',', ' ', '\t', '\n', '\r']) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token.starts_with('b') {
+            block_ids.push(token.to_string());
+        } else if token.starts_with('m') {
+            refs.push(token.to_string());
+        } else {
+            return Err(format!(
+                "`/decompress` takes block ids (`b3`) or entry refs (`m00123`), not `{token}`"
+            ));
+        }
+    }
+    if block_ids.is_empty() && refs.is_empty() {
+        return Err(
+            "`/decompress` needs a block id (`b3`) or an entry ref (`m00123`)".to_string(),
+        );
+    }
+    let runtime = acp_runtime(engine)?;
+    let text = acp_decompress(&runtime, &block_ids, &refs, None)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    execution.messages.push(slash_command_result(
+        command,
+        text,
+        true,
+        "info",
+        None,
+        true,
+    ));
     Ok(())
 }
 
