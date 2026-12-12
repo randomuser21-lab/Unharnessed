@@ -2,7 +2,7 @@
 //! every provider the user's model configuration knows, whether a usable
 //! credential is configured for it, and its display name. There is no
 //! credential-management surface anymore: the API key lives in the model
-//! configuration (`models.json` today), never in a credential store
+//! configuration (`models.toml` today), never in a credential store
 //! written from a screen.
 
 use std::path::PathBuf;
@@ -67,14 +67,14 @@ impl ProviderCatalog {
 fn rows_blocking(agent_dir: &std::path::Path) -> Vec<ProviderRow> {
     let registry = uh_core::models::ModelRegistry::create(
         uh_core::auth::AuthStorage::create(agent_dir),
-        agent_dir.join("models.json"),
+        agent_dir.join("models.toml"),
     );
     if let Some(error) = registry.get_error() {
         tracing::warn!(
             target: "harness.daemon",
             event = "provider_catalog",
             error = %error,
-            "models.json load error"
+            "models.toml load error"
         );
     }
     let mut providers: Vec<String> = registry
