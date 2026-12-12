@@ -33,7 +33,7 @@ const ABOUT_ROWS: usize = 3;
 
 /// The agent's commands the menu offers: what each takes after its name,
 /// what it does in a line of the menu, and said whole (the agent's own
-/// descriptions are terse). Its others (`/autonomous`) run typed.
+/// descriptions are terse). Its others (`/goal`) run typed.
 const TOLD: [(&str, &str, &str, &str); 1] = [(
     "compact",
     "instructions",
@@ -421,7 +421,7 @@ mod tests {
     use super::{listed, offer, sent, with_own, Command, Kind, Slash};
 
     // Listed before the code, how the menu can fail:
-    // - a built-in skill is offered, or `/autonomous`; `/compact` or `/goal` is not;
+    // - a built-in skill is offered; `/compact` or `/goal` is not;
     // - a name with an escape sequence or a line break reaches the screen,
     //   or one with a space in it, which could never be typed;
     // - a `/` further in the message, or after a space, opens the menu;
@@ -465,7 +465,6 @@ mod tests {
         json!({ "availableCommands": [
             entry("compact", "command", None, Some("[instructions]")),
             entry("goal", "command", None, Some("[objective]")),
-            entry("autonomous", "command", None, Some("[status|off|on]")),
             entry("review", "prompt", None, Some("[what to review]")),
             entry("regoal", "prompt", None, None),
             entry("new", "prompt", None, None),
@@ -598,7 +597,6 @@ mod tests {
         assert_eq!(goes("/Tidy up"), "/skill:tidy up");
         assert_eq!(goes("/loud"), "/skill:Loud");
         assert_eq!(goes("/GOAL  ship it "), "/goal  ship it ");
-        assert_eq!(goes("/Autonomous on"), "/autonomous on");
         for text in [
             "/skill:tidy the docs",
             "/review the diff",

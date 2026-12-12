@@ -16,7 +16,7 @@ fn extra_recorded_skills_do_not_force_reinstall() {
         recorded.as_deref(),
         &[
             skill("edit", "/skills/edit", "h1"),
-            skill("goal", "/skills/goal", "h3")
+            skill("deploy", "/skills/deploy", "h3")
         ],
     ));
     // A changed pyproject hash does force a sync.
@@ -45,7 +45,7 @@ async fn skill_sync_batches_missing_installs_into_one_uv_call() {
     let venv = dir.path().join("venv");
     std::fs::create_dir_all(&venv).unwrap();
     std::fs::create_dir_all(dir.path().join("skills/edit")).unwrap();
-    std::fs::create_dir_all(dir.path().join("skills/goal")).unwrap();
+    std::fs::create_dir_all(dir.path().join("skills/deploy")).unwrap();
     write_bootstrap_version(
         &venv,
         "sha256:rt",
@@ -63,8 +63,8 @@ async fn skill_sync_batches_missing_installs_into_one_uv_call() {
             "h1",
         ),
         skill(
-            "goal",
-            dir.path().join("skills/goal").to_str().unwrap(),
+            "deploy",
+            dir.path().join("skills/deploy").to_str().unwrap(),
             "h2",
         ),
     ];
@@ -81,7 +81,7 @@ async fn skill_sync_batches_missing_installs_into_one_uv_call() {
     let calls = uv_invocations(dir.path());
     assert_eq!(calls.len(), 1, "one batched uv invocation: {calls:?}");
     assert!(
-        calls[0].contains("goal"),
+        calls[0].contains("deploy"),
         "the missing skill installs: {calls:?}"
     );
     assert!(

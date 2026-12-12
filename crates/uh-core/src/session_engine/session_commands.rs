@@ -1,5 +1,5 @@
 //! Session slash-command execution: the daemon-side behavior behind
-//! `/compact` and `/autonomous`. Port of
+//! `/compact`. Port of
 //! agent-session.ts `_executeSelectedSessionCommand` (the durable echo
 //! row) and `_executeQueuedSessionCommand` (the per-command executors and
 //! their result rows).
@@ -10,11 +10,6 @@
 
 use uh_types::session::CustomMessage;
 
-use crate::autonomous::{
-    autonomous_status, set_autonomous_enabled, set_autonomous_limits, AutonomousRuntimeState,
-};
-use crate::autonomous::{format_autonomous_status, parse_autonomous_command, AutonomousCommand};
-
 use super::compact_session::CompactOutcome;
 use super::engine::SessionEngine;
 use super::messages::{
@@ -22,16 +17,12 @@ use super::messages::{
 };
 use super::slash_commands::SessionSlashCommand;
 
-pub use crate::autonomous::AUTONOMOUS_STATUS_CUSTOM_TYPE;
-
 /// Inputs the host runtime supplies to one execution.
 pub struct SessionCommandParams<'a> {
     /// The resolved model for summarizer calls.
     pub model: &'a uh_types::ai::Model,
     /// Resolved API key (None falls back to provider resolution).
     pub api_key: Option<String>,
-    /// The session's autonomous runtime state, held by the host runtime.
-    pub autonomous: &'a mut AutonomousRuntimeState,
 }
 
 /// A completed compaction to persist: the session record plus the
@@ -150,7 +141,6 @@ pub async fn execute_session_command(
     }
     let result = match command.name {
         "compact" => execute_compact(engine, params, command, &mut execution).await,
-        "autonomous" => execute_autonomous(params, command, &mut execution),
         other => Err(format!("Unknown session command: {other}")),
     };
     if let Err(message) = result {
@@ -219,34 +209,6 @@ async fn execute_compact(
     Ok(())
 }
 
-/// `/autonomous`: status, on (with budget flags), off. Emits the durable
-/// `autonomous_status` row (TS `_emitAutonomousStatus`).
-fn execute_autonomous(
-    params: &mut SessionCommandParams<'_>,
-    command: &SessionSlashCommand,
-    execution: &mut SessionCommandExecution,
-) -> Result<(), String> {
-    let parsed = parse_autonomous_command(&command.args)?;
-    match parsed {
-        AutonomousCommand::Status => {}
-        AutonomousCommand::On { config } => {
-            set_autonomous_enabled(params.autonomous, true);
-            set_autonomous_limits(params.autonomous, &config);
-        }
-        AutonomousCommand::Off => set_autonomous_enabled(params.autonomous, false),
-    }
-    let status = autonomous_status(params.autonomous);
-    execution.messages.push(CustomMessage {
-        custom_type: AUTONOMOUS_STATUS_CUSTOM_TYPE.to_string(),
-        content: uh_types::ai::UserContent::Text(format_autonomous_status(&status)),
-        display: true,
-        details: serde_json::to_value(&status).ok(),
-        timestamp: now_millis(),
-        rest: serde_json::Map::default(),
-    });
-    Ok(())
-}
-
 /// The rows are durable in the session's own entry chain: the live
 /// context rebuild and a later `/compact` see the same rows the host
 /// runtime persists (TS pushes each row onto `agent.state.messages`).
@@ -273,7 +235,6 @@ async fn persist_rows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uh_types::ai::UserContent;
 
     fn command(name: &'static str, args: &str) -> SessionSlashCommand {
         let text = if args.is_empty() {
@@ -334,40 +295,5 @@ mod tests {
             true,
         );
         assert_eq!(failed.details.unwrap()["error"], serde_json::json!("boom"));
-    }
-
-    #[tokio::test]
-    async fn autonomous_status_row_emitted() {
-        // A scripted engine is not needed: the executor's autonomous branch
-        // touches only the runtime state.
-        let mut autonomous = crate::autonomous::create_autonomous_runtime_state(None, None);
-        let mut execution = SessionCommandExecution::default();
-        execute_autonomous(
-            &mut SessionCommandParams {
-                model: &scripted_model(),
-                api_key: None,
-                autonomous: &mut autonomous,
-            },
-            &command("autonomous", "on --max-turns 5"),
-            &mut execution,
-        )
-        .unwrap();
-        assert!(autonomous.enabled);
-        assert_eq!(autonomous.limits.max_turns, 5);
-        assert_eq!(execution.messages.len(), 1);
-        let status = &execution.messages[0];
-        assert_eq!(status.custom_type, "autonomous_status");
-        assert!(message_text(status).starts_with("[autonomous-status: on]"));
-        assert!(matches!(status.content, UserContent::Text(_)));
-    }
-
-    fn scripted_model() -> uh_types::ai::Model {
-        serde_json::from_value(serde_json::json!({
-            "id": "m", "name": "m", "api": "openai-completions", "provider": "test",
-            "baseUrl": "http://localhost", "reasoning": false, "input": ["text"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 1000, "maxTokens": 100
-        }))
-        .unwrap()
     }
 }

@@ -9,7 +9,7 @@ pub use uh_types::slash_commands::{
     SESSION_SLASH_COMMAND_NAMES,
 };
 
-/// A parsed session slash command (compact/autonomous).
+/// A parsed session slash command (`/compact`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSlashCommand {
     pub name: &'static str,

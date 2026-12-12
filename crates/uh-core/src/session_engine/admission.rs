@@ -7,7 +7,7 @@ use super::{
 };
 
 impl AgentSession {
-    /// Submit a prompt. Session commands (compact/autonomous)
+    /// Submit a prompt. Session commands (`/compact`)
     /// are recognized before admission and never reach the model.
     ///
     /// # Errors
