@@ -8,10 +8,7 @@ use uh_types::session::{
     AgentMessage, ChildUsageOrigin, EntryBase, FileEntry, GitContext, SessionHeader,
 };
 
-use super::{
-    migrate_to_current_version, parse_session_entries, validate_entry_refs,
-    CURRENT_SESSION_VERSION, SEQ_WATERMARK,
-};
+use super::{parse_session_entries, validate_entry_refs, CURRENT_SESSION_VERSION, SEQ_WATERMARK};
 
 // The inline unit battery moved to the child module at the same tree
 // position (session::manager::tests); its use-super glob keeps resolving

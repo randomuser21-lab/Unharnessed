@@ -198,20 +198,8 @@ pub fn seq_watermark_through(entry: &FileEntry) -> Option<u64> {
     payload.data.as_ref()?.get("through")?.as_u64()
 }
 
-/// v3 renamed the `hookMessage` role to `custom`.
-fn migrate_v2_to_v3(entries: &mut [FileEntry]) {
-    for entry in entries.iter_mut() {
-        if let FileEntry::Header { header } = entry {
-            header.version = Some(3);
-        }
-        // hookMessage -> custom: AgentMessage deserializes unknown roles into
-        // Unknown variant, where the rewrite happens through raw JSON. The
-        // Unknown arm is intentionally empty here; the payload-level rewrite
-        // happens in migrate hooks upstream. See v2->v3 in the TS port:
-    }
-}
-
-/// Refuse a session whose rows predate the entry-ref format.
+/// Refuse a session this build cannot read: an older format, or rows that
+/// predate the entry-ref format.
 ///
 /// Design from billion-context (MIT, github.com/ranxianglei/billion-context
 /// @935d3ae): the ref is persisted with the row, so coverage and annotation
@@ -226,8 +214,27 @@ fn migrate_v2_to_v3(entries: &mut [FileEntry]) {
 ///
 /// # Errors
 ///
-/// Returns the human-readable refusal naming the first entry without a `seq`.
+/// Returns the human-readable refusal: the format version when the file is
+/// older than [`CURRENT_SESSION_VERSION`], otherwise the id of the first entry
+/// without a `seq`.
 pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
+    // A file written by an older format is refused exactly like a pre-ref one:
+    // this build reads one schema, and it never rewrites a session it does not
+    // fully model. v1 carries no header version at all, v2 still names the
+    // `hookMessage` role; both are "delete the file and start a new session".
+    // No header means no claim about the format: an empty or truncated file is
+    // the caller's "empty or invalid" case, not an old one.
+    let header_version = entries.iter().find_map(|entry| match entry {
+        FileEntry::Header { header } => Some(header.version.unwrap_or(1)),
+        _ => None,
+    });
+    if let Some(version) = header_version.filter(|version| *version < CURRENT_SESSION_VERSION) {
+        return Err(format!(
+            "session format v{version}: this build writes and reads v{CURRENT_SESSION_VERSION} \
+             only, and an older session is never rewritten in place (delete the session file \
+             and start a new session)"
+        ));
+    }
     for entry in entries {
         if matches!(entry, FileEntry::Header { .. }) {
             continue;
@@ -242,28 +249,6 @@ pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Migrate entries to the current version; true when a rewrite happened.
-pub fn migrate_to_current_version(entries: &mut [FileEntry]) -> bool {
-    let version = entries
-        .iter()
-        .find_map(|entry| match entry {
-            FileEntry::Header { header } => Some(header.version.unwrap_or(1)),
-            _ => None,
-        })
-        .unwrap_or(1);
-    if version >= CURRENT_SESSION_VERSION {
-        return false;
-    }
-    // There is no v1 migration on purpose. A v1 file carries no entry `seq`,
-    // and minting ids for it would invalidate every block coverage and every
-    // ref a summary quotes; `validate_entry_refs` has already refused such a
-    // file before any caller gets here (see its documentation).
-    if version < 3 {
-        migrate_v2_to_v3(entries);
-    }
-    true
 }
 
 /// Reconstructed conversation state at a leaf.
@@ -1594,5 +1579,41 @@ mod rebuild_tests {
             context.rows.last().expect("last row").reference.as_deref(),
             Some("m00003")
         );
+    }
+}
+
+#[cfg(test)]
+mod version_refusal_tests {
+    //! A session file this build does not model is refused, never rewritten.
+    //!
+    //! Failure list:
+    //! (1) a v2 file (the `hookMessage` role) is loaded anyway and a
+    //!     `hookMessage` row silently disappears from the transcript;
+    //! (2) a v1 file (no `version` field at all) is accepted as if current;
+    //! (3) the refusal does not say which format it found, so the operator
+    //!     cannot tell an old file from a corrupt one.
+    use super::{parse_session_entries, validate_entry_refs};
+
+    fn load(header_version: &str) -> Result<(), String> {
+        let body = format!(
+            r#"{{"type":"session","id":"s","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/w"{header_version}}}
+{{"type":"message","id":"m1","parentId":null,"seq":1,"timestamp":"2024-01-01T00:00:01.000Z","message":{{"role":"custom","customType":"hookMessage","content":"x"}}}}"#
+        );
+        let entries = parse_session_entries(&body);
+        validate_entry_refs(&entries)
+    }
+
+    #[test]
+    fn an_older_format_is_refused_by_version() {
+        let v2 = load(r#","version":2"#).expect_err("a v2 file must be refused");
+        assert!(v2.contains("format v2"), "{v2}");
+        assert!(v2.contains("start a new session"), "{v2}");
+        let v1 = load("").expect_err("a v1 file must be refused");
+        assert!(v1.contains("format v1"), "{v1}");
+    }
+
+    #[test]
+    fn the_current_format_still_loads() {
+        load(r#","version":3"#).expect("a v3 file is the one this build reads");
     }
 }

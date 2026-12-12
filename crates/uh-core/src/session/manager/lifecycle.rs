@@ -4,9 +4,9 @@
 
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
-    load_entries_from_file, load_entries_reporting_damage, migrate_to_current_version,
-    AgentMessage, FileEntry, HashMap, NewSessionOptions, Path, PathBuf, SessionHeader,
-    SessionManager, CURRENT_SESSION_VERSION,
+    load_entries_from_file, load_entries_reporting_damage, validate_entry_refs, AgentMessage,
+    FileEntry, HashMap, NewSessionOptions, Path, PathBuf, SessionHeader, SessionManager,
+    CURRENT_SESSION_VERSION,
 };
 
 /// The fork's branch copy (TS `forkFrom`'s entry loop): drop the source
@@ -254,7 +254,10 @@ impl SessionManager {
                 source_path.display()
             ));
         }
-        migrate_to_current_version(&mut entries);
+        // The source is read as it is: a fork never upgrades the format under
+        // the user, so an older source is refused here rather than copied into
+        // a fresh v3 header.
+        validate_entry_refs(&entries).map_err(|message| format!("Cannot fork: {message}"))?;
 
         let mut forked = Self::persisted(target_cwd, session_dir);
         // A fresh unique id + header (TS `createUniqueSessionFileTarget`):
@@ -443,11 +446,7 @@ impl SessionManager {
             });
             self.session_id = header_id.unwrap_or_else(create_session_id);
 
-            let should_rewrite = migrate_to_current_version(&mut entries);
             self.file_entries = entries;
-            if should_rewrite {
-                self.rewrite_file();
-            }
             self.build_index();
             if damaged_open {
                 // `build_index` seeded `next_seq` from the highest surviving
