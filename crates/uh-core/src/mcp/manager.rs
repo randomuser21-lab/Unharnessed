@@ -10,7 +10,9 @@ use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
 use super::connection_store::{McpConnectionRecord, McpConnectionStore};
-use super::plugin_views::{build_connection_views, build_plugin_views, AcpServerRow};
+use super::plugin_views::{
+    bearer_token_present, build_connection_views, build_plugin_views, AcpServerRow,
+};
 
 mod acp;
 mod host_requests;
@@ -31,6 +33,10 @@ pub(crate) struct ResolvedIntegration {
 
 /// Options for constructing an [`McpManager`].
 pub struct McpManagerOptions {
+    /// Legacy auth shim: the MCP manager keeps no credential store (there
+    /// is nothing left that persists an MCP credential), so it is accepted
+    /// and ignored. It stays on the struct only for its remaining callers;
+    /// delete it with them.
     pub auth_storage: AuthStorage,
     /// Reads the current `mcpServers` setting; re-read on refresh.
     pub get_user_servers: Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
@@ -42,7 +48,6 @@ pub struct McpManagerOptions {
 /// Host-side MCP manager: auth gating, config resolution, `mcp.*` host
 /// requests, and ACP session servers.
 pub struct McpManager {
-    auth_storage: Arc<tokio::sync::Mutex<AuthStorage>>,
     pub(crate) get_user_servers:
         Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
     pub(crate) integrations: HashMap<String, ResolvedIntegration>,
@@ -54,13 +59,13 @@ pub struct McpManager {
 impl McpManager {
     #[must_use]
     pub fn new(options: McpManagerOptions) -> Self {
+        // `options.auth_storage` is deliberately dropped: see its field doc.
         let agent_dir = options.agent_dir;
         let connection_store = std::sync::Arc::new(std::sync::Mutex::new(match &agent_dir {
             Some(dir) => McpConnectionStore::open(dir.join("mcp-connections.json")),
             None => McpConnectionStore::in_memory(),
         }));
         let mut manager = Self {
-            auth_storage: Arc::new(tokio::sync::Mutex::new(options.auth_storage)),
             get_user_servers: options.get_user_servers,
             integrations: HashMap::new(),
             connection_store,
@@ -110,14 +115,15 @@ impl McpManager {
         })
     }
 
-    /// Re-read settings and re-resolve integrations; call after a reload.
+    /// Re-read settings and re-resolve [`Self::integrations`] in place.
+    ///
+    /// The integrations are this session's snapshot: host handlers
+    /// registered before the refresh keep the copy they captured, and the
+    /// views read the snapshot too. A settings edit therefore reaches the
+    /// running MCP surface only through a restart (the product already
+    /// answers `restart: true`).
     pub fn refresh(&mut self) {
         self.resolve_integrations();
-    }
-
-    /// The shared auth store the login flow persists into.
-    pub(crate) fn auth_storage_handle(&self) -> Arc<tokio::sync::Mutex<AuthStorage>> {
-        Arc::clone(&self.auth_storage)
     }
 
     /// enablement; TS `isAuthed` over the declared servers).
@@ -144,7 +150,7 @@ impl McpManager {
         if let Some(env_var) = bearer_token_env_var {
             // The configured env var is the ONLY credential source for this
             // server.
-            return std::env::var(env_var).is_ok_and(|value| !value.trim().is_empty());
+            return bearer_token_present(env_var);
         }
         // A user server with neither OAuth nor a token env var is a
         // declared no-auth endpoint: nothing to hold, the kernel handshakes
@@ -175,9 +181,8 @@ impl McpManager {
             .integrations
             .values()
             .filter(|integration| {
-                // The name check first: `is_authed` reads the auth store and
-                // must not run for integrations filtered out anyway (async
-                // callers).
+                // The name check first: `is_authed` reads the environment and
+                // must not run for integrations filtered out anyway.
                 is_generic_server_name(&integration.server) && Self::is_authed(integration)
             })
             .map(|integration| integration.server.clone())
@@ -204,14 +209,25 @@ impl McpManager {
         self.integrations = integrations;
     }
 
-    /// Records keyed by connectionId (view + status computations).
+    /// Records keyed by connectionId (view + status computations). Re-reads
+    /// the file first: another process (the interactive client, another
+    /// daemon worker) may have written since this store opened.
     pub(crate) fn records_by_id(&self) -> HashMap<String, McpConnectionRecord> {
-        self.connection_store
-            .lock()
-            .unwrap()
+        let mut store = self.connection_store.lock().unwrap();
+        store.load();
+        store
             .records()
             .into_iter()
             .map(|record| (record.connection_id.clone(), record))
+            .collect()
+    }
+
+    /// The user-declared servers of this manager's resolved snapshot (not a
+    /// fresh settings read: the session keeps the photo it started with).
+    fn resolved_user_servers(&self) -> HashMap<String, McpServerConfig> {
+        self.integrations
+            .iter()
+            .map(|(name, integration)| (name.clone(), integration.config.clone()))
             .collect()
     }
 
@@ -219,8 +235,7 @@ impl McpManager {
     /// connected-first.
     pub fn plugin_views(&self) -> Vec<super::plugin_views::McpPluginView> {
         let records = self.records_by_id();
-        let user_servers = (self.get_user_servers)().unwrap_or_default();
-        build_plugin_views(&user_servers, &records)
+        build_plugin_views(&self.resolved_user_servers(), &records)
     }
 
     /// The kernel connection inventory for `mcp.list_connections`: the
@@ -231,34 +246,31 @@ impl McpManager {
         acp_servers: &[super::AcpMcpServerConfig],
     ) -> Vec<super::plugin_views::McpConnectionView> {
         let records = self.records_by_id();
-        let user_servers = (self.get_user_servers)().unwrap_or_default();
         build_connection_views(
-            &user_servers,
+            &self.resolved_user_servers(),
             &records,
             &AcpServerRow::from_configs(acp_servers),
         )
     }
 
-    /// The async handles one connection acts through (credential store,
-    /// records): gathered under a short manager lock, used freely.
+    /// The handles one connection acts through (records): gathered under a
+    /// short manager lock, used freely.
     pub fn connection_handles(&self) -> McpConnectionHandles {
         McpConnectionHandles {
-            auth_storage: self.auth_storage_handle(),
             store: Arc::clone(&self.connection_store),
         }
     }
 }
 
-/// The async handles for one connection's install/remove flow.
+/// The handles for one connection's remove flow.
 #[derive(Clone)]
 pub struct McpConnectionHandles {
-    auth_storage: Arc<tokio::sync::Mutex<crate::auth::AuthStorage>>,
     store: Arc<std::sync::Mutex<McpConnectionStore>>,
 }
 
-/// Remove one connection: delete its credential and its connection record
-/// in one step — the view's remove-account action. Returns whether the
-/// credential was removed.
+/// Remove one connection's record from the connections file - the view's
+/// remove-account action. Blocking file I/O: callers on an async runtime
+/// run it on a blocking thread.
 ///
 /// # Errors
 ///
@@ -268,21 +280,11 @@ pub struct McpConnectionHandles {
 /// # Panics
 ///
 /// Panics if the connection store mutex is poisoned.
-pub async fn remove_mcp_connection(
-    handles: &McpConnectionHandles,
-    server: &str,
-) -> Result<bool, String> {
-    let provider_id = format!("mcp:{server}");
-    let credential_removed = {
-        let mut auth = handles.auth_storage.lock().await;
-        auth.remove(&provider_id);
-        auth.drain_errors().is_empty()
-    };
+pub fn remove_mcp_connection(handles: &McpConnectionHandles, server: &str) -> Result<(), String> {
     let mut store = handles.store.lock().unwrap();
     store
         .remove(server)
-        .map_err(|error| format!("connection record write failed: {error}"))?;
-    Ok(credential_removed)
+        .map_err(|error| format!("connection record write failed: {error}"))
 }
 
 fn is_generic_server_name(name: &str) -> bool {
@@ -295,4 +297,44 @@ fn is_generic_server_name(name: &str) -> bool {
         return false;
     }
     chars.all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '-')
+}
+
+#[cfg(test)]
+mod records_reload_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// How it can fail: `records_by_id` serves the store's open-time cache,
+    /// so a record written by another process after the manager started is
+    /// invisible until a restart.
+    #[test]
+    fn records_by_id_reloads_the_connections_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = McpManager::new(McpManagerOptions {
+            auth_storage: AuthStorage::default(),
+            get_user_servers: Box::new(|| None),
+            agent_dir: Some(dir.path().to_path_buf()),
+        });
+        assert!(manager.records_by_id().is_empty());
+        std::fs::write(
+            dir.path().join("mcp-connections.json"),
+            json!({
+                "version": 1,
+                "connections": {
+                    "fresh": {
+                        "connectionId": "fresh",
+                        "serviceId": "fresh",
+                        "endpoint": "https://fresh.example/mcp",
+                        "label": "Fresh",
+                        "status": "connected",
+                        "createdAt": 1,
+                        "updatedAt": 2
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(manager.records_by_id().contains_key("fresh"));
+    }
 }
