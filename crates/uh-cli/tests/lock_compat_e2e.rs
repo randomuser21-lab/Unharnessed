@@ -22,18 +22,38 @@
 //! binary, which then proceeds. Fixture agent dirs only.
 #![cfg(unix)]
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn sandbox(prefix: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "uh-cli-lock-compat-{prefix}-{}",
-        std::process::id()
-    ));
-    for dir in ["home", "cwd", "agent", "tmp"] {
-        std::fs::create_dir_all(base.join(dir)).expect("create sandbox directory");
+/// A fixture sandbox: a unique directory tree kept for the test's lifetime
+/// and removed when it ends (the `TempDir` guard is held, never leaked).
+struct Sandbox {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl Deref for Sandbox {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
     }
-    base
+}
+
+fn sandbox(prefix: &str) -> Sandbox {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("uh-cli-lock-compat-{prefix}-"))
+        .tempdir()
+        .expect("create sandbox");
+    let base = dir.path().to_path_buf();
+    for name in ["home", "cwd", "agent", "tmp"] {
+        std::fs::create_dir_all(base.join(name)).expect("create sandbox directory");
+    }
+    Sandbox {
+        _dir: dir,
+        path: base,
+    }
 }
 
 fn run(binary: &Path, args: &[&str], sandbox: &Path) -> (Option<i32>, String, String) {

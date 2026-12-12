@@ -33,15 +33,18 @@ pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::
     // One temp per writer: a pid-only name lets two threads of this process
     // truncate each other's temp and publish a torn document (`models.json`
     // has no process lock). `create_new` turns a collision into an error
-    // instead of a silent overwrite.
+    // instead of a silent overwrite. The name is built from the path's
+    // `OsString`: `display()` is lossy for a non-UTF-8 destination and would
+    // put the temp next to a different path than the one renamed onto.
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temp = PathBuf::from(format!(
-        "{}.{}-{}.tmp",
-        path.display(),
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(format!(
+        ".{}-{}.tmp",
         std::process::id(),
         TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    {
+    let temp = PathBuf::from(temp_name);
+    let write = || -> std::io::Result<()> {
         let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);
         crate::platform::perms::set_private_mode(&mut options);
@@ -50,22 +53,26 @@ pub fn atomic_write(path: &Path, content: &str, durability: Durability) -> std::
         if durability == Durability::Fsync {
             file.sync_all()?;
         }
-    }
-    // Tighten the temp before it is published: the rename preserves the
-    // temp's mode, so restricting only the destination afterwards would
-    // leave an exposure window. On failure the temp holds the full new
-    // content, so it is removed rather than left behind next to the
-    // destination.
-    if let Err(error) = crate::platform::perms::restrict_file(&temp) {
+        drop(file);
+        // Tighten the temp before it is published: the rename preserves the
+        // temp's mode, so restricting only the destination afterwards would
+        // leave an exposure window.
+        crate::platform::perms::restrict_file(&temp)?;
+        fs::rename(&temp, path)?;
+        if durability == Durability::Fsync {
+            // Without this the fsynced temp inode can be lost on a hard crash
+            // even though its bytes were flushed before the rename.
+            #[cfg(unix)]
+            sync_parent_dir(path)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = write() {
+        // A failed write/sync/rename leaves the full new content in the
+        // temp: remove it rather than leaving it next to the destination.
+        // (After a successful rename this is a no-op ENOENT.)
         let _ = fs::remove_file(&temp);
         return Err(error);
-    }
-    fs::rename(&temp, path)?;
-    if durability == Durability::Fsync {
-        // Without this the fsynced temp inode can be lost on a hard crash
-        // even though its bytes were flushed before the rename.
-        #[cfg(unix)]
-        sync_parent_dir(path)?;
     }
     Ok(())
 }

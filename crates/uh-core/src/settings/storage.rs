@@ -285,11 +285,15 @@ impl SettingsStorage for FileSettingsStorage {
         // mutex it guards (reverse declaration order at drop).
         let _reentry = enter_lock(LockKey::File(path.to_path_buf()))?;
         let _process_guard = process_lock(path);
-        let now_identity = fs::metadata(path)
-            .ok()
-            .and_then(|metadata| stat_identity(&metadata));
-        // No file: `with_lock`'s read arm delivers `None` without a lock
-        // protocol, and so does this.
+        let now_identity = match fs::metadata(path) {
+            Ok(metadata) => stat_identity(&metadata),
+            // No file: `with_lock`'s read arm delivers `None` without a lock
+            // protocol, and so does this.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // A permission or I/O failure is not an absent document: masking
+            // it as `None` would let a later write clobber the real file.
+            Err(error) => return Err(error.into()),
+        };
         let Some(identity) = now_identity else {
             return Ok(None);
         };
@@ -356,6 +360,19 @@ impl SettingsStorage for FileSettingsStorage {
                 }
             }
             if let Some(content) = next {
+                if let Some(guard) = &held {
+                    // The lock may have been judged stale and taken over
+                    // while the update ran: never write under a lock this
+                    // guard no longer holds.
+                    if !guard.still_held() {
+                        return Err(anyhow!(
+                            "the settings lock was taken over; refusing to write {}",
+                            path.display()
+                        ));
+                    }
+                    // Keep the hold fresh across the write.
+                    guard.refresh()?;
+                }
                 atomic_write(path, &content)?;
             }
         }

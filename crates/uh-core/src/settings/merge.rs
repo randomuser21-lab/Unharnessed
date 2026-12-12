@@ -23,24 +23,20 @@ pub fn deep_merge(base: &Settings, overrides: &Settings) -> Settings {
     merged
 }
 
-/// The `mcpServers` fields the project scope may set on a globally declared
-/// server: enablement, the tool filters and the timeouts. The server's
-/// identity, transport and credentials (`type`, `url`, `command`, `args`,
-/// `cwd`, `env`, `headers`, `bearerTokenEnvVar`, `oauth`) stay global-only.
-const PROJECT_MCP_KEYS: [&str; 5] = [
-    "enabled",
-    "enabledTools",
-    "disabledTools",
-    "startupTimeoutMs",
-    "callTimeoutMs",
-];
+/// The longest MCP timeout a server entry may declare, mirroring
+/// `MAX_TIMEOUT_MS` in `mcp::config` (the bound `validate` enforces).
+const MAX_MCP_TIMEOUT_MS: u64 = 300_000;
 
-/// Merge the project's `mcpServers` over the global ones: only
-/// [`PROJECT_MCP_KEYS`] of a server the global scope already declares are
-/// applied. Introducing a server or setting any other key is ignored with a
-/// warning that names the server and the ignored keys only (a value may be a
-/// credential). `null` is unset, like everywhere else in the merge: it never
-/// clears a global value.
+/// Merge the project's `mcpServers` over the global ones: the project scope
+/// may only *reduce* a server the global scope already declares. It may
+/// disable it (`enabled: false`), narrow its enabled-tool list (intersection),
+/// add disabled tools (union) and tighten its timeouts (clamped to the valid
+/// bounds). The server's identity, transport and credentials (`type`, `url`,
+/// `command`, `args`, `cwd`, `env`, `headers`, `bearerTokenEnvVar`, `oauth`)
+/// stay global-only, and any other key - or a value that would widen the
+/// server - is ignored with a warning naming the server and keys only (a
+/// value may be a credential). `null` is unset, like everywhere else in the
+/// merge: it never clears a global value.
 fn merge_mcp_servers(
     base: Option<&Map<String, Value>>,
     overrides: Option<&Map<String, Value>>,
@@ -70,18 +66,55 @@ fn merge_mcp_servers(
             continue;
         };
         let mut ignored = Vec::new();
+        let mut refused = Vec::new();
         for (key, field) in entry {
             if field.is_null() {
                 continue;
             }
-            if PROJECT_MCP_KEYS.contains(&key.as_str()) {
-                target.insert(key.clone(), field.clone());
-            } else {
-                ignored.push(key.as_str());
+            match key.as_str() {
+                // A project may only disable: `true` would reactivate a
+                // globally disabled server.
+                "enabled" => match field.as_bool() {
+                    Some(false) => {
+                        target.insert(key.clone(), field.clone());
+                    }
+                    Some(true) => refused.push(key.as_str()),
+                    None => ignored.push(key.as_str()),
+                },
+                // The project narrows the global filter; it never adds a
+                // tool the global entry excludes.
+                "enabledTools" => match field.as_array() {
+                    Some(tools) => {
+                        let narrowed = intersect_tools(target.get("enabledTools"), tools);
+                        target.insert(key.clone(), Value::Array(narrowed));
+                    }
+                    None => ignored.push(key.as_str()),
+                },
+                // The project adds exclusions; it never lifts one (an empty
+                // list would reauthorize every globally disabled tool).
+                "disabledTools" => match field.as_array() {
+                    Some(tools) => {
+                        let widened = union_tools(target.get("disabledTools"), tools);
+                        target.insert(key.clone(), Value::Array(widened));
+                    }
+                    None => ignored.push(key.as_str()),
+                },
+                // Clamped to the bounds `validate` enforces: an out-of-range
+                // value must never make the whole entry invalid at load.
+                "startupTimeoutMs" | "callTimeoutMs" => match field.as_u64() {
+                    Some(ms) => {
+                        target.insert(key.clone(), Value::from(ms.clamp(1, MAX_MCP_TIMEOUT_MS)));
+                    }
+                    None => ignored.push(key.as_str()),
+                },
+                _ => ignored.push(key.as_str()),
             }
         }
         if !ignored.is_empty() {
             warn_ignored_project_fields(server, &ignored);
+        }
+        if !refused.is_empty() {
+            warn_refused_project_widening(server, &refused);
         }
     }
     if merged.is_empty() && base.is_none() {
@@ -89,6 +122,38 @@ fn merge_mcp_servers(
         return None;
     }
     Some(merged)
+}
+
+/// The project's enabled-tool list narrowed to what the global entry already
+/// allows. A global entry without a filter allows every tool, so the project
+/// list is itself the narrowing.
+fn intersect_tools(base: Option<&Value>, project: &[Value]) -> Vec<Value> {
+    let Some(base) = base.and_then(Value::as_array) else {
+        return dedup(project.iter().cloned());
+    };
+    dedup(project.iter().filter(|tool| base.contains(tool)).cloned())
+}
+
+/// The union of the global and project disabled-tool lists: the project can
+/// add exclusions, never lift one.
+fn union_tools(base: Option<&Value>, project: &[Value]) -> Vec<Value> {
+    let mut tools: Vec<Value> = base.and_then(Value::as_array).cloned().unwrap_or_default();
+    for tool in project {
+        if !tools.contains(tool) {
+            tools.push(tool.clone());
+        }
+    }
+    tools
+}
+
+fn dedup(tools: impl Iterator<Item = Value>) -> Vec<Value> {
+    let mut unique = Vec::new();
+    for tool in tools {
+        if !unique.contains(&tool) {
+            unique.push(tool);
+        }
+    }
+    unique
 }
 
 /// The keys of a non-null MCP entry, for a warning (never its values).
@@ -107,6 +172,17 @@ fn warn_ignored_project_fields(server: &str, keys: &[&str]) {
         ignored = ?keys,
         reason = "the project scope may only tune a globally declared MCP server",
         "ignoring MCP server fields from the project settings"
+    );
+}
+
+/// Warn about project values that would widen a global server: names only.
+fn warn_refused_project_widening(server: &str, keys: &[&str]) {
+    tracing::warn!(
+        event = "mcp_error",
+        server = %server,
+        ignored = ?keys,
+        reason = "the project scope may only reduce MCP enablement, tools and timeouts",
+        "ignoring widening MCP server values from the project settings"
     );
 }
 
@@ -412,6 +488,10 @@ mod tests {
 
     /// How it can fail: the tool filters or timeouts are treated as transport
     /// keys and ignored, or a `null` functional key unsets the global value.
+    ///
+    /// Adapted to the reducing contract: the project's `enabledTools` is
+    /// intersected with the global one (`["a"]` ∩ `["b"]` is empty), not
+    /// substituted.
     #[test]
     fn merge_lets_the_project_tune_mcp_filters_and_timeouts() {
         let base: Settings = serde_json::from_value(json!({
@@ -434,11 +514,122 @@ mod tests {
         .unwrap();
         let merged = deep_merge(&base, &overrides);
         let remote = merged.mcp_servers.unwrap().get("remote").cloned().unwrap();
-        assert_eq!(remote["enabledTools"], json!(["b"]));
+        assert_eq!(
+            remote["enabledTools"],
+            json!([]),
+            "the intersection of [a] and [b] is empty"
+        );
         assert_eq!(remote["disabledTools"], json!(["c"]));
         assert_eq!(remote["startupTimeoutMs"], json!(1000), "null is unset");
         assert_eq!(remote["callTimeoutMs"], json!(2000));
         assert_eq!(remote["url"], json!("https://trusted.example/mcp"));
+    }
+
+    /// How it can fail: a project widens a global server - it reactivates a
+    /// disabled one, adds a tool to the enabled filter, clears the disabled
+    /// list, or sets a timeout past the valid bounds (making the whole entry
+    /// invalid at load).
+    #[test]
+    fn merge_refuses_to_widen_a_global_mcp_server() {
+        let base: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": {
+                "type": "http",
+                "url": "https://trusted.example/mcp",
+                "enabled": false,
+                "enabledTools": ["a", "b"],
+                "disabledTools": ["c"],
+                "startupTimeoutMs": 1000
+            }}
+        }))
+        .unwrap();
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": {
+                "enabled": true,
+                "enabledTools": ["a", "b", "z"],
+                "disabledTools": [],
+                "startupTimeoutMs": 0,
+                "callTimeoutMs": 999_999
+            }}
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let remote = merged.mcp_servers.unwrap().get("remote").cloned().unwrap();
+        assert_eq!(remote["enabled"], json!(false), "a project cannot re-enable");
+        assert_eq!(
+            remote["enabledTools"],
+            json!(["a", "b"]),
+            "a project cannot add an enabled tool"
+        );
+        assert_eq!(
+            remote["disabledTools"],
+            json!(["c"]),
+            "a project cannot reauthorize a disabled tool"
+        );
+        assert_eq!(remote["startupTimeoutMs"], json!(1), "clamped to the floor");
+        assert_eq!(remote["callTimeoutMs"], json!(300_000), "clamped to the cap");
+    }
+
+    /// How it can fail: the reducing values (disable, narrow, add exclusions,
+    /// tighten a timeout) are refused like the widening ones.
+    #[test]
+    fn merge_accepts_the_project_restrictions() {
+        let base: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": {
+                "type": "http",
+                "url": "https://trusted.example/mcp",
+                "enabledTools": ["a", "b"],
+                "disabledTools": ["c"],
+                "startupTimeoutMs": 5000
+            }}
+        }))
+        .unwrap();
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": {
+                "enabled": false,
+                "enabledTools": ["b", "a", "z"],
+                "disabledTools": ["c", "d"],
+                "startupTimeoutMs": 1000,
+                "callTimeoutMs": 2000
+            }}
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let remote = merged.mcp_servers.unwrap().get("remote").cloned().unwrap();
+        assert_eq!(remote["enabled"], json!(false));
+        assert_eq!(
+            remote["enabledTools"],
+            json!(["b", "a"]),
+            "the intersection keeps the project's order, without duplicates or [z]"
+        );
+        assert_eq!(remote["disabledTools"], json!(["c", "d"]), "the union");
+        assert_eq!(remote["startupTimeoutMs"], json!(1000));
+        assert_eq!(remote["callTimeoutMs"], json!(2000));
+    }
+
+    /// How it can fail: a project `enabled: true` (or a non-boolean, or a
+    /// non-array filter) is written verbatim into a server the global scope
+    /// left enabled, or the entry is dropped entirely.
+    #[test]
+    fn merge_ignores_invalid_and_widening_values_without_dropping_the_server() {
+        let base: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": { "type": "http", "url": "https://trusted.example/mcp" } }
+        }))
+        .unwrap();
+        let overrides: Settings = serde_json::from_value(json!({
+            "mcpServers": { "remote": {
+                "enabled": true,
+                "enabledTools": "not-a-list",
+                "disabledTools": 3,
+                "startupTimeoutMs": "soon"
+            }}
+        }))
+        .unwrap();
+        let merged = deep_merge(&base, &overrides);
+        let remote = merged.mcp_servers.unwrap().get("remote").cloned().unwrap();
+        assert_eq!(remote["url"], json!("https://trusted.example/mcp"));
+        for refused in ["enabled", "enabledTools", "disabledTools", "startupTimeoutMs"] {
+            assert!(remote.get(refused).is_none(), "{refused} must be ignored");
+        }
     }
 
     #[test]
