@@ -879,7 +879,11 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let held =
             crate::lease::acquire_runtime_session_lease(&path, mode.agent_dir.as_path()).unwrap();
-        *mode.session_lease.lock().await = super::super::AcpSessionLease::new(Some(held));
+        *mode
+            .session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            super::super::AcpSessionLease::new(Some(held));
 
         bed.fire_prompt("hold the run".to_string()).await;
         tokio::time::timeout(std::time::Duration::from_secs(30), entered_rx)
@@ -911,7 +915,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            mode.session_lease.lock().await.abandoned,
+            mode.session_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .abandoned,
             "a run that never went idle abandons the lease"
         );
         // A replacement session must not join the possibly-live writer under
