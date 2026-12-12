@@ -7,8 +7,14 @@ use super::{
 impl Session {
     /// Something came; answers whether the session goes on.
     pub(super) fn take(&mut self, came: Came) -> bool {
-        // Every arrival draws at once: a key must show as it is typed.
-        self.fresh = true;
+        // What the user did is drawn at once: a key must show as it is typed.
+        // A frame of an agent's answer is not: it changes what is on the
+        // screen, but the pace (`FRAME`) is what decides when that is laid
+        // out, so an answer arriving sixty chunks a second cannot make the
+        // loop draw sixty times a second. `stirred` below keeps the pace on it.
+        if !matches!(came, Came::Agent(_, Told::Frame(_))) {
+            self.fresh = true;
+        }
         // Only a Screen key or a paste into the message box is input alone;
         // the rest changes what the screen holds, so it keeps the pace of
         // what moves after it. A mouse does too: `moving` covers a click
@@ -104,6 +110,9 @@ impl Session {
 
     /// The session on the screen, until the user leaves.
     pub(super) fn play(&mut self, terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+        // When the last frame was drawn, in `now`'s seconds: negative until one
+        // is, so that the first frame of the session is drawn at once.
+        let mut drawn_at = -1.0;
         loop {
             self.tick();
             let now = self.now();
@@ -140,22 +149,43 @@ impl Session {
                 || reading
                 || self.chat.busy()
                 || now - self.stirred < SETTLE;
+            // What is moving is drawn at its pace and no oftener: an arrival
+            // that only adds text to an answer must not pull the next frame
+            // forward, or the loop draws at the agent's event rate instead of
+            // the pace it names. What the user did is drawn at once either way.
+            let pace = if breathing {
+                Duration::from_millis(IDLE)
+            } else if animated {
+                Duration::from_millis(FRAME)
+            } else {
+                Duration::ZERO
+            };
+            let due = !pace.is_zero() && now - drawn_at >= pace.as_secs_f64();
             // No rebuild when nothing moved: the diff in `draw` already kept
             // unchanged frames off the terminal, now it also keeps the whole
             // screen from being laid out four times for one visible change.
-            if self.fresh || turned || animated {
+            if self.fresh || turned || due {
+                // From when this frame *began*: a frame that costs 40 ms must
+                // not put the next one 140 ms after it. What a frame costs is
+                // the pace's business only when it costs more than the pace.
+                drawn_at = now;
                 self.desk.draw(terminal, &mut self.chat, now)?;
             }
             // The frame a key or a paste asked for is drawn; only what
             // changes the screen keeps the pace after it.
             self.fresh = false;
             let drawn = Instant::now();
-            let wait = if breathing {
-                Duration::from_millis(IDLE)
-            } else if animated {
-                Duration::from_millis(FRAME)
-            } else {
+            let wait = if pace.is_zero() {
                 Self::next_tick(wall)
+            } else if due {
+                // The frame was drawn just now; the next is a pace away.
+                pace
+            } else {
+                // Not due yet: wake when it is, or sooner if something comes.
+                // Waiting the whole pace here would put the next frame a whole
+                // pace past the deadline it already missed.
+                let left = pace.as_secs_f64() - (now - drawn_at);
+                Duration::from_secs_f64(left.max(0.001))
             };
             match self.comes.recv_timeout(wait) {
                 Ok(came) => {
