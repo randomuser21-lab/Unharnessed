@@ -165,7 +165,7 @@ pub(crate) async fn build_faux_engine_with(
         .and_then(|cost| serde_json::from_value::<uh_types::ai::ModelCost>(cost).ok());
     // The stable faux identity (`api: "faux"`, `provider: "faux"`) the
     // daemon's scripted engine registers under: verification fixtures can
-    // declare faux-provider models in models.json, and the ACP pickers'
+    // declare faux-provider models in models.toml, and the ACP pickers'
     // in-process discovery then resolves them like real auth-configured
     // models.
     let registration =

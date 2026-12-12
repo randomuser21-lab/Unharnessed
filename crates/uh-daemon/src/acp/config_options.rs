@@ -163,7 +163,7 @@ impl RefreshKey {
 /// The cache is keyed by the models slice's identity (its buffer address
 /// and length): the catalog is only ever replaced wholesale — a catalog
 /// refresh, an auth change that alters the available set, or a
-/// `models.json` edit hands back a different slice — so a matching
+/// `models.toml` edit hands back a different slice — so a matching
 /// generation/len means the same rendered head. An unchanged catalog (the
 /// `AgentEnd` common case) reuses the head and only recomputes the small
 /// current-model / thinking-level parts.
@@ -367,12 +367,12 @@ pub async fn publish_config_options(
 }
 
 /// The in-process transport's model discovery: the registry the CLI
-/// composition resolved against (auth storage + `models.json`, with the
+/// composition resolved against (auth storage + `models.toml`, with the
 /// private-authorization cache adopted), reading the auth-configured
 /// available models (the TS `refreshAvailableModels` seam).
 pub(crate) fn acp_model_registry(agent_dir: &Path) -> uh_core::models::ModelRegistry {
     let auth = uh_core::auth::AuthStorage::create(agent_dir);
-    uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"))
+    uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.toml"))
 }
 
 /// The in-process transport's discovery result (TS
@@ -380,7 +380,7 @@ pub(crate) fn acp_model_registry(agent_dir: &Path) -> uh_core::models::ModelRegi
 /// caller reports as "unavailable, try again later".
 pub(crate) fn discover_available_models(agent_dir: &Path) -> anyhow::Result<Vec<Model>> {
     let registry = acp_model_registry(agent_dir);
-    // A malformed models.json must surface as a discovery failure (the
+    // A malformed models.toml must surface as a discovery failure (the
     // handler's "try again later"), never as an empty catalog the picker
     // then answers with "Unavailable model".
     if let Some(error) = registry.get_error() {
@@ -391,17 +391,17 @@ pub(crate) fn discover_available_models(agent_dir: &Path) -> anyhow::Result<Vec<
 
 /// The in-process transport's cached discovery (the TS
 /// `refreshAvailableModels` memo): a fresh [`ModelRegistry`] per
-/// discovery rebuilds the whole catalog (auth storage + `models.json` +
+/// discovery rebuilds the whole catalog (auth storage + `models.toml` +
 /// the private-authorization cache), which is pure overhead when nothing
 /// the registry reads changed. The available list is cached against the
 /// auth document's identity (device/inode/mtime/length — a login, logout
-/// or key edit rewrites it) and the `models.json` identity; only a change
+/// or key edit rewrites it) and the `models.toml` identity; only a change
 /// re-runs discovery. `refresh_after_auth_change` passes `force` so the
 /// hourly/startup rediscovery is always observed even when the auth
 /// document is untouched.
 pub(crate) struct ModelCatalogCache {
     auth: Option<FileIdentity>,
-    models_json: Option<FileIdentity>,
+    models_toml: Option<FileIdentity>,
     available: Vec<Model>,
 }
 
@@ -444,24 +444,24 @@ impl ModelCatalogCache {
     pub(crate) fn new() -> Self {
         Self {
             auth: None,
-            models_json: None,
+            models_toml: None,
             available: Vec::new(),
         }
     }
 
     /// The available models, rediscovering only when the auth document or
-    /// `models.json` changed (or when `force`, the post-catalog-refresh
+    /// `models.toml` changed (or when `force`, the post-catalog-refresh
     /// path). A discovery failure keeps the last list, exactly like the
     /// previous "a failed discovery keeps the last list" behaviour.
     pub(crate) fn discover(&mut self, agent_dir: &Path, force: bool) -> anyhow::Result<&[Model]> {
         let auth = file_identity(&agent_dir.join("auth.json"));
-        let models_json = file_identity(&agent_dir.join("models.json"));
-        if !force && self.auth == auth && self.models_json == models_json {
+        let models_toml = file_identity(&agent_dir.join("models.toml"));
+        if !force && self.auth == auth && self.models_toml == models_toml {
             return Ok(&self.available);
         }
         let discovered = discover_available_models(agent_dir)?;
         self.auth = auth;
-        self.models_json = models_json;
+        self.models_toml = models_toml;
         self.available = discovered;
         Ok(&self.available)
     }

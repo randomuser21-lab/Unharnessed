@@ -2,7 +2,7 @@
 //! the terminal UI's model pickers read. There is no key management
 //! surface anymore — no key-saving, credential-removal or local-server
 //! management methods: the API key and the local servers live in the
-//! user's `models.json`, edited by hand.
+//! user's `models.toml`, edited by hand.
 //!
 //! - `_unharnessed/providers/list` answers `{ providers }`: one row per
 //!   provider of the catalog ([`crate::provider_auth::ProviderCatalog`]),
@@ -32,7 +32,7 @@ pub(super) const RELOAD: &str = "_unharnessed/providers/reload";
 #[derive(Clone)]
 pub(super) struct Providers {
     catalog: Arc<ProviderCatalog>,
-    /// Where models.json is, with the local servers.
+    /// Where models.toml is, with the local servers.
     agent_dir: Arc<PathBuf>,
     /// Signalled on a reload: the model pickers follow.
     catalog_changes: Arc<tokio::sync::Notify>,
@@ -46,7 +46,7 @@ struct ProviderEntry {
     name: String,
     /// A usable credential for this provider exists in the configuration.
     connected: bool,
-    /// A local server's address and models, from models.json.
+    /// A local server's address and models, from models.toml.
     #[serde(skip_serializing_if = "Option::is_none")]
     local: Option<LocalEntry>,
 }
@@ -100,8 +100,8 @@ impl Providers {
 
     /// The catalog rows (connected first), with the local servers merged in.
     async fn entries(&self) -> Vec<ProviderEntry> {
-        let models_json = self.agent_dir.join("models.json");
-        let servers = tokio::task::spawn_blocking(move || local::local_providers(&models_json));
+        let models_toml = self.agent_dir.join("models.toml");
+        let servers = tokio::task::spawn_blocking(move || local::local_providers(&models_toml));
         let (rows, servers) = tokio::join!(self.catalog.rows(), servers);
         let servers = servers.unwrap_or_default();
         rows.iter()

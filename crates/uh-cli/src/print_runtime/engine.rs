@@ -82,7 +82,7 @@ async fn build_headless_engine_with(
 ) -> Result<HeadlessEngine, String> {
     let config = &options.config;
 
-    // Model registry: composed catalog + models.json with real auth. Auth
+    // Model registry: composed catalog + models.toml with real auth. Auth
     // resolution may refresh an expired subscription token (a thread join
     // plus the cross-process refresh lock), so keep the whole blocking
     // resolution off the async worker assembling the session.
@@ -93,7 +93,7 @@ async fn build_headless_engine_with(
     let (model, resolved) = tokio::task::spawn_blocking(move || {
         let auth = uh_core::auth::AuthStorage::create(&agent_dir);
         let mut registry =
-            uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
+            uh_core::models::ModelRegistry::create(auth, agent_dir.join("models.toml"));
         let settings = uh_core::settings::SettingsManager::create(&cwd, &agent_dir);
         let model = select_model(
             &mut registry,
@@ -300,7 +300,7 @@ fn select_model(
         }
         let all: Vec<Model> = registry.get_all().to_vec();
         return all.first().cloned().ok_or_else(|| {
-            "No models available. Check your installation or add models to models.json.".to_string()
+            "No models available. Check your installation or add models to models.toml.".to_string()
         });
     };
     let resolved = uh_core::models::resolve_cli_model(provider, model_name, &available);

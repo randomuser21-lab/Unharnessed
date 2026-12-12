@@ -46,9 +46,9 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
     let config = &options.config;
     let auth = uh_core::auth::AuthStorage::create(&config.agent_dir);
     let mut registry =
-        uh_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.json"));
+        uh_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.toml"));
     if let Some(error) = registry.get_error() {
-        crate::stderr_line(&format!("Warning: errors loading models.json:\n{error}"));
+        crate::stderr_line(&format!("Warning: errors loading models.toml:\n{error}"));
     }
     let models = registry.refresh_available_models().await;
     if models.is_empty() {
@@ -81,11 +81,11 @@ async fn list_inner(options: &RunOptions) -> Result<i32, String> {
 }
 
 /// The TS `formatNoModelsAvailableMessage`: guidance toward a
-/// models.json entry (the bundled providers.md/models.md docs it used
+/// models.toml entry (the bundled providers.md/models.md docs it used
 /// to point at no longer ship). There is no login surface anymore: the
 /// API key lives in that file.
 fn no_models_available_message() -> String {
-    "No models available. Add a provider with models to models.json.".to_string()
+    "No models available. Add a provider with models to models.toml.".to_string()
 }
 
 /// One table row's rendered columns.
