@@ -18,7 +18,6 @@
 //! (`settings.rs`). The running agent keeps the servers and sign-ins it
 //! started with: a change applies when it restarts.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -63,7 +62,9 @@ pub(super) async fn handle_request(
     };
     let answer = match serve(change, Arc::clone(cwd), Arc::clone(agent_dir)).await {
         Ok(servers) => jsonrpc::response(id, &json!({ "servers": servers })),
-        Err(details) => super::mcp::invalid_params(id, &details),
+        // Past the `id` check, a failure is the task or the connection store,
+        // not the caller's arguments: answer an internal error.
+        Err(details) => super::internal_error(id, &details),
     };
     let _ = tx.send(answer).await;
     true
@@ -140,11 +141,13 @@ struct ListKey {
     connections: Option<u64>,
 }
 
-/// The process-global memo of built `list` rows, keyed by [`ListKey`].
-type ListCache = HashMap<ListKey, Vec<Value>>;
+/// The process-global memo of the last built `list` rows, with the
+/// [`ListKey`] they were built for: one entry is enough, since a changed key
+/// rebuilds and replaces it.
+type ListCache = Mutex<Option<(ListKey, Vec<Value>)>>;
 
-fn list_cache() -> &'static Mutex<ListCache> {
-    static CACHE: OnceLock<Mutex<ListCache>> = OnceLock::new();
+fn list_cache() -> &'static ListCache {
+    static CACHE: OnceLock<ListCache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -172,14 +175,17 @@ fn list_cache_key(cwd: &Path, agent_dir: &Path) -> ListKey {
     }
 }
 
-/// Drop any memoized rows for `agent_dir`: a logout changed the files
-/// under the key, so the next list must rebuild even when a coarse
+/// Drop the memoized rows when they are `agent_dir`'s: a logout changed the
+/// files under the key, so the next list must rebuild even when a coarse
 /// filesystem mtime did not tick.
 fn invalidate_list_cache(agent_dir: &Path) {
-    list_cache()
-        .lock()
-        .unwrap()
-        .retain(|key, _| key.agent_dir != agent_dir);
+    let mut cache = list_cache().lock().unwrap();
+    if cache
+        .as_ref()
+        .is_some_and(|(key, _)| key.agent_dir == agent_dir)
+    {
+        *cache = None;
+    }
 }
 
 /// The `list` rows, memoized per [`ListKey`]: a warm list (the three files
@@ -192,16 +198,15 @@ async fn memoized_list(cwd: Arc<PathBuf>, agent_dir: Arc<PathBuf>) -> Result<Vec
     // the build.
     off_loop(move || {
         let key = list_cache_key(&cwd, &agent_dir);
-        if let Some(rows) = list_cache().lock().unwrap().get(&key) {
-            return rows.clone();
+        if let Some((cached_key, rows)) = list_cache().lock().unwrap().as_ref() {
+            if *cached_key == key {
+                return rows.clone();
+            }
         }
         let rows = list(&cwd, &agent_dir);
-        // Bound the memo: keep only the key just built. A warm list returns
-        // above without reaching here, so a single entry still serves the
-        // common case, while repeated settings saves cannot grow the map.
-        let mut cache = list_cache().lock().unwrap();
-        cache.clear();
-        cache.insert(key, rows.clone());
+        // Keep only the key just built: repeated settings saves replace the
+        // entry instead of growing a map.
+        *list_cache().lock().unwrap() = Some((key, rows.clone()));
         rows
     })
     .await
@@ -250,9 +255,9 @@ mod tests {
     async fn memoized_list_rebuilds_after_a_project_settings_edit() {
         let _guard = cache_guard().await;
         let (_dir, cwd, agent_dir) = temp_dirs();
-        let settings = project_settings(&cwd);
+        // The server is declared globally; the project can only tune it.
         write_with_mtime(
-            &settings,
+            &agent_dir.join("settings.json"),
             &json!({ "mcpServers": { "before": { "type": "stdio", "command": "run" } } })
                 .to_string(),
             1,
@@ -261,16 +266,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows[0]["id"], json!("before"));
+        assert_eq!(rows[0]["status"], json!("connected"));
         write_with_mtime(
-            &settings,
-            &json!({ "mcpServers": { "project-tool": { "type": "stdio", "command": "run" } } })
-                .to_string(),
+            &project_settings(&cwd),
+            &json!({ "mcpServers": { "before": { "enabled": false } } }).to_string(),
             2,
         );
         let rows = memoized_list(Arc::clone(&cwd), Arc::clone(&agent_dir))
             .await
             .unwrap();
-        assert_eq!(rows[0]["id"], json!("project-tool"));
+        assert_eq!(rows[0]["id"], json!("before"));
+        assert_eq!(
+            rows[0]["status"],
+            json!("disabled"),
+            "the project edit rebuilt the rows"
+        );
     }
 
     /// How it can fail: logout leaves the record behind, so the relisted
@@ -323,8 +333,8 @@ mod tests {
         );
     }
 
-    /// How it can fail: invalidation drops every memoized list (not just the
-    /// agent dir's), or none at all.
+    /// How it can fail: invalidation drops another agent dir's memoized list,
+    /// or keeps its own.
     #[tokio::test]
     async fn invalidate_list_cache_drops_only_the_agent_dirs_rows() {
         let _guard = cache_guard().await;
@@ -335,15 +345,13 @@ mod tests {
             project_settings: None,
             connections: None,
         };
-        {
-            let mut cache = list_cache().lock().unwrap();
-            cache.clear();
-            cache.insert(key("a"), vec![]);
-            cache.insert(key("b"), vec![]);
-        }
+        *list_cache().lock().unwrap() = Some((key("a"), vec![]));
+        invalidate_list_cache(Path::new("b"));
+        assert!(
+            list_cache().lock().unwrap().is_some(),
+            "another agent dir's rows stay"
+        );
         invalidate_list_cache(Path::new("a"));
-        let cache = list_cache().lock().unwrap();
-        assert!(!cache.contains_key(&key("a")));
-        assert!(cache.contains_key(&key("b")));
+        assert!(list_cache().lock().unwrap().is_none());
     }
 }
