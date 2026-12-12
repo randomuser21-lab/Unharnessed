@@ -130,14 +130,24 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
     let message = match error.kind() {
         // A word clap could not place under a command it does own: name it as a
         // command, not as an option it never was.
-        ErrorKind::InvalidSubcommand => format!(
-            "Unknown command: {}",
-            context_string(error, ContextKind::InvalidSubcommand).unwrap_or_default()
-        ),
-        // Missing subcommand under a known command (`unharnessed mcp`): the
-        // usage line, not clap's about text.
+        ErrorKind::InvalidSubcommand => {
+            let typed = context_string(error, ContextKind::InvalidSubcommand).unwrap_or_default();
+            // clap already computed the near miss; do not second-guess it.
+            match context_strings(error, ContextKind::SuggestedSubcommand).first() {
+                Some(suggestion) => format!("Unknown command: {typed}. Did you mean {suggestion}?"),
+                None => format!("Unknown command: {typed}"),
+            }
+        }
+        // A known command with no verb (`unharnessed mcp`): clap records the
+        // command's real children, so a parent with two verbs never answers
+        // with another command's list.
         ErrorKind::MissingSubcommand => {
-            "A command is required: add, list, get, remove".to_string()
+            let children = context_strings(error, ContextKind::ValidSubcommand);
+            if children.is_empty() {
+                "A command is required".to_string()
+            } else {
+                format!("A command is required: {}", children.join(", "))
+            }
         }
         // clap lists the missing arguments on the lines after "not provided:".
         ErrorKind::MissingRequiredArgument => {
@@ -186,7 +196,16 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
 fn context_string(error: &clap::Error, kind: clap::error::ContextKind) -> Option<String> {
     match error.get(kind) {
         Some(clap::error::ContextValue::String(text)) => Some(text.clone()),
+        Some(clap::error::ContextValue::StyledStr(text)) => Some(text.to_string()),
         _ => None,
+    }
+}
+
+/// One of clap's recorded contexts, as a list of strings.
+fn context_strings(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<String> {
+    match error.get(kind) {
+        Some(clap::error::ContextValue::Strings(values)) => values.clone(),
+        _ => Vec::new(),
     }
 }
 
@@ -449,23 +468,3 @@ pub(crate) fn help_request(args: &[String]) -> Option<Vec<String>> {
 }
 
 
-/// The subcommand names clap declares under `path` (empty for a path that is
-/// not a command, so a typo suggests nothing).
-#[must_use]
-pub fn child_command_names(path: &[&str]) -> Vec<String> {
-    let mut command = command_tree();
-    for name in path {
-        let next = command
-            .get_subcommands()
-            .find(|sub| sub.get_name() == *name)
-            .cloned();
-        let Some(next) = next else {
-            return Vec::new();
-        };
-        command = next;
-    }
-    command
-        .get_subcommands()
-        .map(|sub| sub.get_name().to_string())
-        .collect()
-}

@@ -145,14 +145,18 @@ pub(super) enum CliCommand {
     #[command(
         disable_help_flag = true,
         disable_version_flag = true,
-        disable_help_subcommand = true
+        disable_help_subcommand = true,
+        subcommand_required = true,
+        arg_required_else_help = false
     )]
     Mcp(McpArgs),
     /// Inspect available models
     #[command(
         disable_help_flag = true,
         disable_version_flag = true,
-        disable_help_subcommand = true
+        disable_help_subcommand = true,
+        subcommand_required = true,
+        arg_required_else_help = false
     )]
     Model(ModelArgs),
 }

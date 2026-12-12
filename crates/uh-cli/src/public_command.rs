@@ -82,19 +82,13 @@ fn print_requested_help(path: &[String]) -> PublicCommandResult {
         crate::stdout_line(&help);
         return handled();
     }
-    let parent: Vec<&str> = path[..path.len() - 1].iter().map(String::as_str).collect();
-    let candidates: Vec<String> = crate::args::child_command_names(&parent);
-    let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    let suggestion = uh_types::slash_commands::find_slash_command_suggestion(
-        &path[path.len() - 1],
-        &candidate_refs,
-    );
-    let message = format!("Unknown command: {}", path.join(" "));
-    let hint = suggestion.map(|suggestion| {
-        let mut full = parent.clone();
-        full.push(suggestion);
-        format!("Did you mean \"{APP_NAME} help {}\"?", full.join(" "))
-    });
-    fail(message, hint)
+    // Unreachable today: `args::help_request` only ever names a command clap
+    // declares, so the page above always renders. Kept as one honest message
+    // instead of a suggestion pointing at the `help` verb, which no longer
+    // exists.
+    fail(
+        format!("Unknown command: {}", path.join(" ")),
+        Some(format!("Run \"{APP_NAME} --help\" for the command list.")),
+    )
 }
 
