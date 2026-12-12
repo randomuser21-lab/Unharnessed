@@ -186,6 +186,14 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
         // typed.
         ErrorKind::UnknownArgument => {
             let token = invalid_arg().unwrap_or_default();
+            // A short flag followed by `=value`: clap splits the cluster, hands
+            // back the `=` it could not place, and that is not a word the user
+            // typed (`-c=1` answered "Unknown option: -=").
+            if token.starts_with("-=") {
+                return Diagnostic::error(
+                    "Short options take no =value: separate the value with a space.".to_string(),
+                );
+            }
             if token.starts_with('-') {
                 match context_string(error, ContextKind::SuggestedArg) {
                     Some(suggestion) => {

@@ -242,3 +242,18 @@ fn value_flag_consumes_at_value_and_fork_equals_selects() {
 fn requires_value_names_only_the_flag() {
     assert_eq!(last_error(&parse(&["--mode"])), "--mode requires a value");
 }
+
+#[test]
+fn a_short_flag_with_an_equals_value_names_no_invented_option() {
+    // clap hands back the `=` it could not place, so the message used to read
+    // "Unknown option: -=", which is not a word anyone typed.
+    for args in [["-c=1"], ["-p=1"]] {
+        let parsed = parse(&args);
+        let error = last_error(&parsed);
+        assert!(
+            error.contains("separate the value with a space"),
+            "{args:?}: {error}"
+        );
+        assert!(!error.contains("-="), "{args:?}: {error}");
+    }
+}
