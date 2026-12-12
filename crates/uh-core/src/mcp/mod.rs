@@ -29,11 +29,3 @@ fn uses_oauth(config: &McpServerConfig) -> bool {
     )
 }
 
-/// Wall-clock milliseconds since the Unix epoch, saturating to `0` on an
-/// unreadable clock (the shared `now_ms` shape).
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or_default()
-}

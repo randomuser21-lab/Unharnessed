@@ -544,7 +544,9 @@ async fn run_child_process(
         () = tokio::time::sleep(timeout) => {
             if let Some(pid) = child.id() {
                 if let Ok(pid) = i32::try_from(pid) {
-                    crate::platform::process::kill_process_group_or_pid(pid);
+                    // Best-effort kill: the awaited `child.kill()` below is
+                    // the authoritative reap.
+                    let _ = crate::platform::process::kill_process_group_or_pid(pid);
                 }
             }
             let _ = child.kill().await;
