@@ -71,15 +71,17 @@ pub fn expand_tilde_path(path: &str) -> PathBuf {
 }
 
 /// The agent state directory, honoring `UNHARNESSED_CODING_AGENT_DIR`.
+///
+/// It emits nothing: `init_logging` logs the resolved directory *after* the
+/// sink is installed, because an event emitted from here runs as an argument of
+/// that very `init` call and was always lost.
 pub fn get_agent_dir() -> PathBuf {
-    let dir = match std::env::var(ENV_AGENT_DIR) {
+    match std::env::var(ENV_AGENT_DIR) {
         Ok(dir) if !dir.is_empty() => expand_tilde_path(&dir),
         _ => uh_types::platform::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(CONFIG_DIR_NAME),
-    };
-    tracing::debug!(target: "harness.cli", event = "cli_agent_dir", path = %dir.display());
-    dir
+    }
 }
 
 /// The session directory override from the environment, if any.
