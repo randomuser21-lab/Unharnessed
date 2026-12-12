@@ -255,6 +255,12 @@ impl Session {
                 return;
             }
         };
-        self.read_images(job);
+        if !self.read_images(job) {
+            let now = self.now();
+            self.chat.told(
+                now,
+                "Too many images are waiting to be read: this one was not attached.",
+            );
+        }
     }
 }

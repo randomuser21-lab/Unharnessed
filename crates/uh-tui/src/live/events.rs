@@ -106,7 +106,13 @@ impl Session {
             match message::images(text, home.as_deref()) {
                 Some(paths) => {
                     let shrinks = self.shrinks();
-                    self.read_images(Job::Paths(paths, shrinks));
+                    if !self.read_images(Job::Paths(paths, shrinks)) {
+                        let now = self.now();
+                        self.chat.told(
+                            now,
+                            "Too many images are waiting to be read: this one was not attached.",
+                        );
+                    }
                 }
                 // Cmd+V on an image alone: the terminal pastes the text it found, none.
                 None if text.is_empty() => self.clip(None),

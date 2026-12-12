@@ -206,6 +206,11 @@ enum Job {
     Bytes(String, Vec<u8>, bool),
 }
 
+/// The most image reads that may wait for the one thread that does them. A
+/// clipboard job carries the whole image, so an unbounded queue is memory the
+/// user can paste into existence; past this many, a paste is refused and said.
+const READING_MOST: usize = 8;
+
 /// Where the session is with the agent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -308,7 +313,7 @@ struct Reading {
     /// Where a paste's images are read, once one was; the thread behind it
     /// reads them one at a time, in the order they were pasted, and ends with
     /// the session (its queue goes with it).
-    images: Option<mpsc::Sender<Job>>,
+    images: Option<mpsc::SyncSender<Job>>,
 }
 
 impl Session {
@@ -500,15 +505,19 @@ impl Session {
     /// keyboard keep their pace meanwhile. The jobs wait in the order they
     /// were asked in, so the images are attached in the order they were
     /// pasted, and only one is read at a time.
-    fn read_images(&mut self, job: Job) {
+    /// Answers whether the job was taken: a paste loop that outruns the reader
+    /// is refused rather than queued without a bound, since a clipboard job
+    /// holds the whole image.
+    fn read_images(&mut self, job: Job) -> bool {
         let jobs = self.reading.images.get_or_insert_with(|| {
-            let (jobs, queue) = mpsc::channel();
+            let (jobs, queue) = mpsc::sync_channel(READING_MOST);
             let tell = self.tell.clone();
             std::thread::spawn(move || reading(&queue, &tell));
             jobs
         });
-        // The thread is gone only if the session is: then nothing is read.
-        let _ = jobs.send(job);
+        // The thread is gone only if the session is: then nothing is read, and
+        // a full queue is a paste the reader has not caught up with.
+        jobs.try_send(job).is_ok()
     }
 }
 
