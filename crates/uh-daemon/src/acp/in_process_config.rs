@@ -23,6 +23,7 @@ use super::producer;
 use super::session::AcpSession;
 use super::types;
 use super::{internal_error, AcpModeState, ConnectionState};
+use super::faux_script_active;
 
 /// The in-process picker state: the published options, the discovered
 /// models, and the serialized queue every config operation runs through
@@ -683,7 +684,7 @@ pub(super) async fn refresh_after_auth_change(
         // discovered: a refresh landing after the session opened must not
         // switch the harness off it.
         let scripted =
-            current.provider == "faux" && std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_some();
+            current.provider == "faux" && faux_script_active();
         let available = scripted
             || models
                 .iter()

@@ -4,6 +4,13 @@
 
 use crate::mode::{AppMode, RunOptions};
 
+/// True when a faux script is driving this run. A release binary has no such
+/// seam at all (`debug_assertions` off), so the answer there is always `false`
+/// and the provider path can never be replaced by an environment variable.
+pub(crate) fn faux_script_active() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_some()
+}
+
 // The engine assembly (model resolution, session persistence, the engine
 // facade and its session-manager/lease resolution) moved to the child
 // module; the mode drivers reach it through the `use` below, and the
@@ -20,6 +27,9 @@ use engine::{build_headless_engine, build_headless_engine_parts_with_lease};
 use prompts::run_prompts_and_emit;
 
 pub use engine::ProviderTargetSlot;
+/// The two engine pieces the scripted-provider seam borrows; nothing else
+/// reaches them through this module, and the seam is debug-only.
+#[cfg(debug_assertions)]
 pub(crate) use engine::{resolve_thinking_level, HeadlessEngine};
 
 /// The mode dispatch, without the run bookends. It never fails: a runtime

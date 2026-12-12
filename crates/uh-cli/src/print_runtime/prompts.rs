@@ -212,7 +212,7 @@ pub(super) async fn run_prompts_and_emit(
             cwd: options.launch.place.cwd.clone(),
             agent_dir: options.launch.place.agent_dir.clone(),
             provider_target: std::sync::Arc::clone(provider_target),
-            failover: std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_none(),
+            failover: !crate::print_runtime::faux_script_active(),
             max_park: wake_limit,
         },
     );

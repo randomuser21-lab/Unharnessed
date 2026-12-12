@@ -17,6 +17,7 @@ use super::super::{internal_error, jsonrpc, producer, stop_reason_response, AcpM
 use super::super::{AcpStopReason, ConnectionState};
 use super::images::image_refusal;
 use super::run::run_prompt_turn;
+use crate::acp::faux_script_active;
 
 pub(crate) async fn handle_session_prompt(
     id: Value,
@@ -297,7 +298,7 @@ pub(super) async fn retry_failed_turn(
                 cwd: &cwd,
                 agent_dir: &agent_dir,
                 provider_target: &provider_target,
-                failover: std::env::var_os("UNHARNESSED_FAUX_SCRIPT").is_none(),
+                failover: !faux_script_active(),
                 max_park: None,
             };
             // ACP has no retry update; the outcome row persists.

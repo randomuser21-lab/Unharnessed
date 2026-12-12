@@ -42,6 +42,10 @@ use std::path::PathBuf;
 
 pub(crate) mod piped_stdin;
 pub(crate) mod print_boundary;
+/// The scripted-provider seam, for verification runs only: compiled out of
+/// every release binary, so `UNHARNESSED_FAUX_SCRIPT` cannot replace the
+/// model in a shipped build.
+#[cfg(debug_assertions)]
 pub(crate) mod print_faux;
 pub(crate) mod print_image_route;
 pub(crate) mod print_rows;

@@ -50,6 +50,9 @@ pub(super) async fn build_headless_engine_parts_with_lease(
     options: &RunOptions,
 ) -> Result<(HeadlessEngine, Option<uh_daemon::lease::SessionLease>), String> {
     let (session_manager, lease) = select_session_manager_with_lease(options).await?;
+    // Verification seam: a debug build runs a scripted provider instead of the
+    // network (release builds compile this arm out entirely).
+    #[cfg(debug_assertions)]
     if let Ok(script) = std::env::var("UNHARNESSED_FAUX_SCRIPT") {
         let engine =
             crate::print_faux::build_faux_engine_with(options, &script, session_manager).await?;
