@@ -34,12 +34,30 @@ impl SessionManager {
         // `seq`, so the next ordinal is one past the highest one on disk —
         // a reload renumbers nothing and a later append cannot collide with
         // a row written by an earlier run.
+        //
+        // The seed is the highest `seq` on disk, so a clean reload renumbers
+        // nothing and keeps the refs dense. It is *not* enough after a crash
+        // repair dropped torn rows: the ordinals those rows carried are gone
+        // from the file, yet a ref naming one may survive outside it (a
+        // summary quoting `m00132`, an operator note). The watermark row the
+        // attribution point journals (`custom/seq_watermark`) claims every
+        // ordinal up to a reserved bound; a damaged open raises the seed to it
+        // (see `set_session_file`) — a clean open must not, or every resume
+        // would skip the unused tail of its chunk.
         self.next_seq = self
             .file_entries
             .iter()
             .filter_map(uh_types::session::FileEntry::seq)
             .max()
             .map_or(1, |seq| seq + 1);
+        // Ride the surviving reservation: the ordinals it claimed are spent,
+        // so the attribution point re-claims only once it crosses the chunk.
+        self.seq_reserved_through = self
+            .file_entries
+            .iter()
+            .filter_map(crate::session::seq_watermark_through)
+            .max()
+            .unwrap_or(0);
         for (index, entry) in self.file_entries.iter().enumerate() {
             if matches!(entry, FileEntry::Header { .. }) {
                 continue;

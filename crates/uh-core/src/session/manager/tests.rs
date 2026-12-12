@@ -572,3 +572,97 @@ fn a_session_without_seqs_is_refused() {
         "the refusal names the offending entry: {error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Suffix-blind allocation and the ordinal reservation.
+//
+// (a) a windowed resume allocates a block id from the retained suffix, so the
+//     file ends up with two rows claiming `b1`; a `decompress b1` then
+//     unmasks the stale block and a `retired b1` disables the wrong one
+//     (B2);
+// (b) crash repair drops the rows above the highest surviving `seq`, so a
+//     resumed session re-issues an ordinal a summary already quotes (S1).
+// ---------------------------------------------------------------------------
+
+fn test_block(block_id: &str, coverage: &[&str]) -> crate::context::CompressionBlock {
+    crate::context::CompressionBlock {
+        block_id: block_id.to_string(),
+        run_id: "r1".to_string(),
+        tier: 0,
+        topic: "setup".to_string(),
+        summary: "what happened".to_string(),
+        coverage: coverage.iter().map(|id| (*id).to_string()).collect(),
+        compressed_tokens: 6_000,
+        created_at: "2026-01-01T00:00:00.000Z".to_string(),
+    }
+}
+
+#[test]
+fn the_next_block_id_sees_the_rows_before_the_retained_suffix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    manager.append_message(ref_user("one")).unwrap();
+    manager
+        .append_compression_block(&test_block("b1", &["m1"]))
+        .unwrap();
+    manager.append_message(ref_assistant()).unwrap();
+    // A windowed resume keeps the rows from the last compaction row on: the
+    // `b1` row is off-memory while the file still holds it. (adopt_entries is
+    // the same in-memory replacement the windowed open performs.)
+    manager.adopt_entries(Vec::new());
+    assert!(
+        manager.get_entries().is_empty(),
+        "the retained suffix must not hold the block row"
+    );
+    assert_eq!(
+        manager.next_compression_block_id(),
+        "b2",
+        "allocation must fold the file, not just the retained suffix"
+    );
+}
+
+#[test]
+fn crash_repair_never_reuses_a_reserved_ordinal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions");
+    let mut manager = SessionManager::persisted(tmp.path(), &dir);
+    // The bootstrap rule defers the first writes until an assistant row
+    // exists; without one nothing would reach the file.
+    manager.append_message(ref_assistant()).unwrap();
+    // 64 allocations is where the attribution point journals its first
+    // reservation (through 127).
+    for index in 0..70 {
+        manager
+            .append_message(ref_user(&format!("turn {index}")))
+            .unwrap();
+    }
+    let file = manager.get_session_file().unwrap().to_path_buf();
+    let content = std::fs::read_to_string(&file).unwrap();
+    let mut kept = String::new();
+    let mut reservation_seq = None;
+    for line in content.lines() {
+        let entry: FileEntry = serde_json::from_str(line).unwrap();
+        if entry.seq().unwrap_or(0) > 64 {
+            break;
+        }
+        if crate::session::seq_watermark_through(&entry).is_some() {
+            reservation_seq = entry.seq();
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    // A torn tail: the repair drops every row above the reservation, so the
+    // highest `seq` left on disk is below the ordinals those rows carried.
+    kept.push_str("{\"type\":\"message\",\"id\":\"tor");
+    std::fs::write(&file, &kept).unwrap();
+    assert!(reservation_seq.is_some(), "the fixture journals a reservation");
+
+    let mut reopened = SessionManager::open(tmp.path(), &dir, &file);
+    reopened.append_message(ref_assistant()).unwrap();
+    let next = reopened.get_entries().last().and_then(FileEntry::seq);
+    assert!(
+        next.unwrap_or(0) > 127,
+        "ordinals up to the reservation are never handed out again, got {next:?}"
+    );
+}

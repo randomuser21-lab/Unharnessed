@@ -62,9 +62,15 @@ impl SessionManager {
             .or_else(|| self.get_leaf_id())
     }
 
-    /// Drop the memoized [`Self::active_context`]; every arm that changes
-    /// the entries or the leaf must call it.
-    pub(super) fn invalidate_context_cache(&mut self) {
+    /// Drop the memoized [`Self::active_context`] and the branch memo.
+    ///
+    /// Every arm that appends a row or moves the leaf calls it, and so must
+    /// every arm that changes the rendered context without doing either —
+    /// the memos are keyed on `(file_entries.len(), served leaf)` and cannot
+    /// see such a mutation (a masking set, a settings overlay held outside
+    /// the entries). `pub(crate)` because that caller may sit outside this
+    /// module.
+    pub(crate) fn invalidate_context_cache(&mut self) {
         self.context_cache = std::sync::OnceLock::new();
         self.branch_cache = std::sync::OnceLock::new();
     }

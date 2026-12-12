@@ -7,7 +7,6 @@ mod window_cache;
 
 use std::collections::HashMap;
 
-use uh_types::session::EntryBase;
 use uh_types::session::{
     AgentMessage, CompactionSummaryMessage, CustomMessage, CustomMessageEntry, FileEntry,
 };
@@ -151,79 +150,28 @@ fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
     }
 }
 
-fn generate_id(existing: &std::collections::HashSet<String>) -> String {
-    for _ in 0..100 {
-        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-        if !existing.contains(&id) {
-            return id;
-        }
-    }
-    uuid::Uuid::new_v4().to_string()
-}
+/// `customType` of the entry-ordinal watermark row (see
+/// [`seq_watermark_through`] and `SessionManager::next_base`).
+///
+/// Design from billion-context (MIT, github.com/ranxianglei/billion-context
+/// @935d3ae), extended: the ref is a persisted ordinal, so the ordinal the
+/// writer already spent has to survive a crash repair that drops the rows
+/// carrying it — otherwise a resumed session re-issues a ref the file (or a
+/// summary quoting it) already used.
+pub const SEQ_WATERMARK: &str = "seq_watermark";
 
-/// v1 had no ids; threads are the whole file.
-fn migrate_v1_to_v2(entries: &mut [FileEntry]) {
-    let mut ids = std::collections::HashSet::new();
-    let mut prev_id: Option<String> = None;
-    let mut compaction_fixes: Vec<(usize, usize)> = Vec::new();
-    let mut position = 0usize;
-    for entry in entries.iter_mut() {
-        if let FileEntry::Header { header } = entry {
-            header.version = Some(2);
-            position += 1;
-            continue;
-        }
-        let id = generate_id(&ids);
-        ids.insert(id.clone());
-        if let Some(base) = entry_base_mut(entry) {
-            base.id = Some(id.clone());
-            base.parent_id.clone_from(&prev_id);
-        }
-        prev_id = Some(id);
-        // Compaction firstKeptEntryIndex references an earlier entry whose id
-        // this pass just assigned; resolve after the loop.
-        if let FileEntry::Compaction { payload, .. } = entry {
-            if let Some(index) = payload
-                .details
-                .as_ref()
-                .and_then(|details| details.get("firstKeptEntryIndex"))
-                .and_then(serde_json::Value::as_u64)
-            {
-                compaction_fixes.push((position, index as usize));
-            }
-        }
-        position += 1;
+/// The ordinal high-water mark a [`SEQ_WATERMARK`] row claims: every entry
+/// ordinal up to and including it was handed out by a writer, whether or not
+/// the row that carried that ordinal still parses after crash repair.
+#[must_use]
+pub fn seq_watermark_through(entry: &FileEntry) -> Option<u64> {
+    let FileEntry::Custom { payload, .. } = entry else {
+        return None;
+    };
+    if payload.custom_type != SEQ_WATERMARK {
+        return None;
     }
-    for (compaction_position, target_index) in compaction_fixes {
-        let Some(target_id) = entries
-            .get(target_index)
-            .and_then(|entry| entry.id())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        if let FileEntry::Compaction { payload, .. } = &mut entries[compaction_position] {
-            payload.first_kept_entry_id = target_id;
-        }
-    }
-}
-
-fn entry_base_mut(entry: &mut FileEntry) -> Option<&mut EntryBase> {
-    match entry {
-        FileEntry::Header { .. } | FileEntry::Unknown { .. } => None,
-        FileEntry::Message { base, .. }
-        | FileEntry::ThinkingLevelChange { base, .. }
-        | FileEntry::ServiceTierChange { base, .. }
-        | FileEntry::ModelChange { base, .. }
-        | FileEntry::Compaction { base, .. }
-        | FileEntry::Custom { base, .. }
-        | FileEntry::ChildUsageAttributed { base, .. }
-        | FileEntry::Label { base, .. }
-        | FileEntry::SessionInfo { base, .. }
-        | FileEntry::SessionState { base, .. }
-        | FileEntry::GitState { base, .. }
-        | FileEntry::CustomMessage { base, .. } => Some(base),
-    }
+    payload.data.as_ref()?.get("through")?.as_u64()
 }
 
 /// v3 renamed the `hookMessage` role to `custom`.
@@ -284,9 +232,10 @@ pub fn migrate_to_current_version(entries: &mut [FileEntry]) -> bool {
     if version >= CURRENT_SESSION_VERSION {
         return false;
     }
-    if version < 2 {
-        migrate_v1_to_v2(entries);
-    }
+    // There is no v1 migration on purpose. A v1 file carries no entry `seq`,
+    // and minting ids for it would invalidate every block coverage and every
+    // ref a summary quotes; `validate_entry_refs` has already refused such a
+    // file before any caller gets here (see its documentation).
     if version < 3 {
         migrate_v2_to_v3(entries);
     }

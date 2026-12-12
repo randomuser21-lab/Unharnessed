@@ -10,6 +10,7 @@ use uh_types::session::{
 
 use super::{
     migrate_to_current_version, parse_session_entries, validate_entry_refs, CURRENT_SESSION_VERSION,
+    SEQ_WATERMARK,
 };
 
 // The inline unit battery moved to the child module at the same tree
@@ -94,6 +95,7 @@ pub use git::{capture_git_context, capture_git_context_async};
 // persist/append write arms + the test child).
 mod repair;
 pub use repair::load_entries_from_file;
+pub(super) use repair::load_entries_reporting_damage;
 use repair::serialize_entry;
 
 /// A persist observer; must not break session writes (panics are contained).
@@ -108,7 +110,11 @@ pub struct NewSessionOptions {
 
 /// The stateful session writer/reader.
 // The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface, not a refactor target).
+// product's own surface, not a refactor target): `persist`, `flushed` and
+// `has_assistant_entry` are the ported durability flags, and `reserving_seq`
+// is the ordinal reservation's re-entrancy guard (the reservation row is an
+// append, and an append is what asks for an ordinal).
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionManager {
     session_id: String,
     session_file: Option<PathBuf>,
@@ -131,6 +137,14 @@ pub struct SessionManager {
     /// `next_base`, the single attribution point, so a ref is handed out
     /// once per row and never re-used across appends, reloads or forks.
     next_seq: u64,
+    /// Re-entrancy guard for the ordinal reservation: the reservation row is
+    /// itself an append (`next_base`), and it must not reserve again.
+    reserving_seq: bool,
+    /// The highest ordinal a journaled [`SEQ_WATERMARK`] row already covers.
+    /// Seeded from the loaded rows by [`Self::build_index`] and advanced by
+    /// the attribution point, so a session writes one reservation per chunk
+    /// instead of one per row.
+    seq_reserved_through: u64,
     persist_listeners: Vec<SessionPersistListener>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report
@@ -139,6 +153,14 @@ pub struct SessionManager {
     /// branch and clones every message. The cache is invalidated by the
     /// append/reindex/replace arms, so a read that follows a write
     /// rebuilds; a read that follows a read is served from here.
+    ///
+    /// The key is `(file_entries.len(), served leaf)`, so it only notices a
+    /// mutation that appends a row or moves the leaf. **Any other mutation
+    /// that changes the rendered context must call
+    /// [`Self::invalidate_context_cache`]** (it is `pub(crate)` for that
+    /// reason: a masking set held outside `file_entries` flips the rendered
+    /// context without appending anything, and the memo would keep serving
+    /// the pre-masking snapshot to the provider).
     context_cache:
         std::sync::OnceLock<(u64, Option<String>, std::sync::Arc<super::SessionContext>)>,
     /// The served branch's rows, root-first, and the entry state it was
