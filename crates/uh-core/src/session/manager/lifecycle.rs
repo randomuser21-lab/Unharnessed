@@ -149,6 +149,7 @@ impl SessionManager {
             labels_by_id: HashMap::new(),
             leaf_id: None,
             unpersisted_leaf_id: None,
+            next_seq: 1,
             persist_listeners: Vec::new(),
             context_cache: std::sync::OnceLock::new(),
             branch_cache: std::sync::OnceLock::new(),
@@ -279,8 +280,11 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the blocking open task fails to join. A window
-    /// the reader declines is not an error: the full open answers instead.
+    /// Returns an error when the blocking open task fails to join, and when
+    /// the full reader refuses the file (a session written before the
+    /// entry-ref format): the refusal reaches the caller instead of a silent
+    /// empty session. A window the reader declines for any other reason is
+    /// not an error: the full open answers instead.
     pub async fn open_windowed(
         cwd: &Path,
         session_dir: &Path,
@@ -295,7 +299,16 @@ impl SessionManager {
                 // (torn/zero row, generation mismatch, unterminated tail), so
                 // repairing here only duplicated the tail scan + parse on a
                 // clean resume. The fallback open repairs anyway.
-                return Ok(Self::open(&cwd, &session_dir, &path));
+                let manager = Self::open(&cwd, &session_dir, &path);
+                // The full open reports a read failure by leaving the session
+                // file unset (`set_session_file` restores the previous one)
+                // and starting fresh. Re-read the refusal so a refused file
+                // fails the resume loudly instead of presenting an empty
+                // session the operator would then append to.
+                if manager.session_file.is_none() && path.exists() {
+                    load_entries_from_file(&path, false)?;
+                }
+                return Ok(manager);
             };
             let mut manager = Self::persisted(&cwd, &session_dir);
             manager.session_id = match window.entries().first() {

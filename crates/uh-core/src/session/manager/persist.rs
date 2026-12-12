@@ -30,6 +30,16 @@ impl SessionManager {
         // tip: its id may name a row absent from the new entries, which
         // would leave `active_context` serving an empty context.
         self.unpersisted_leaf_id = None;
+        // Refs are derived state: the loader proved every row carries a
+        // `seq`, so the next ordinal is one past the highest one on disk —
+        // a reload renumbers nothing and a later append cannot collide with
+        // a row written by an earlier run.
+        self.next_seq = self
+            .file_entries
+            .iter()
+            .filter_map(uh_types::session::FileEntry::seq)
+            .max()
+            .map_or(1, |seq| seq + 1);
         for (index, entry) in self.file_entries.iter().enumerate() {
             if matches!(entry, FileEntry::Header { .. }) {
                 continue;

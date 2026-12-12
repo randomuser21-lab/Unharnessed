@@ -75,6 +75,7 @@ fn raw_user_entry(id: &str, text: &str) -> FileEntry {
             id: Some(id.to_string()),
             parent_id: None,
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     }
@@ -92,6 +93,7 @@ fn raw_compaction_entry(id: &str, first_kept: &str, summary: &str) -> FileEntry 
             id: Some(id.to_string()),
             parent_id: None,
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     }
@@ -124,6 +126,7 @@ fn raw_assistant_text_entry(id: &str, text: &str) -> FileEntry {
             id: Some(id.to_string()),
             parent_id: None,
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     }
@@ -184,6 +187,7 @@ fn prepare_compaction_anchors_on_the_newest_kept_tail_assistant_text() {
             id: Some("a2".to_string()),
             parent_id: None,
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     };
@@ -342,6 +346,7 @@ fn prepare_compaction_skips_an_empty_cut() {
         id: Some(id.to_string()),
         parent_id: parent.map(str::to_string),
         timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+        seq: None,
         rest: serde_json::Map::default(),
     };
     // A prior compaction names the tool result as its kept boundary, so

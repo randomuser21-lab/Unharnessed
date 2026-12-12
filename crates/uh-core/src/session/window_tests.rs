@@ -2,6 +2,24 @@ use super::reverse_lines::ReverseLines;
 use super::*;
 use serde_json::json;
 
+/// Number the rows: every non-header row carries the monotone `seq` a real
+/// writer attributes. The window reader declines — and the loader refuses —
+/// a row without one (no pre-ref compatibility).
+fn numbered(rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut seq = 1;
+    rows.into_iter()
+        .map(|mut row| {
+            let is_header =
+                row.get("type").and_then(serde_json::Value::as_str) == Some("session");
+            if !is_header && row.get("seq").is_none() {
+                row["seq"] = json!(seq);
+                seq += 1;
+            }
+            row
+        })
+        .collect()
+}
+
 fn fixture() -> String {
     let mut rows = vec![
         json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
@@ -17,7 +35,10 @@ fn fixture() -> String {
     // A sibling compaction must not replace the one on the active path.
     rows.push(json!({"type":"compaction","id":"sibling","parentId":"u0","summary":"wrong","firstKeptEntryId":"u0","tokensBefore":999}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"compact","message":{"role":"user","content":"latest","timestamp":0}}));
-    rows.into_iter().map(|row| row.to_string() + "\n").collect()
+    numbered(rows)
+        .into_iter()
+        .map(|row| row.to_string() + "\n")
+        .collect()
 }
 
 /// An attribution targeting a discarded-prefix (older-path) assistant:
@@ -50,7 +71,7 @@ fn older_path_stats_fold_child_usage_attributions() {
         "aggregateUsage":{"input":150,"output":15,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
         "cost":{"input":0.15,"output":0.015,"cacheRead":0,"cacheWrite":0,"total":0.165}}}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"attr","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = rows
+    let body: String = numbered(rows)
         .into_iter()
         .map(|row| {
             row.to_string()
@@ -110,7 +131,7 @@ fn older_path_stats_keep_a_targets_last_aggregate() {
         "aggregateUsage":{"input":180,"output":18,"cacheRead":5,"cacheWrite":0,"totalTokens":115,
         "cost":{"input":0.18,"output":0.018,"cacheRead":0,"cacheWrite":0,"total":0.198}}}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"attr2","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    let body: String = numbered(rows).into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
     let store = WindowedSessionStore::open(&path).unwrap().unwrap();
     let stats = store.older_path_stats();
@@ -146,7 +167,7 @@ fn older_path_stats_skip_malformed_aggregates() {
         "cost":{"input":0.05,"output":0.005,"cacheRead":0,"cacheWrite":0,"total":0.0625}},
         "aggregateUsage":null}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"attr","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    let body: String = numbered(rows).into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
     let store = WindowedSessionStore::open(&path).unwrap().unwrap();
     let stats = store.older_path_stats();
@@ -171,7 +192,7 @@ fn warm_cache_reads_only_header_and_suffix_and_append_stays_warm() {
         serde_json::to_value(cold.context().messages).unwrap()
     );
     let row =
-        json!({"type":"thinking_level_change","id":"new","parentId":"leaf","thinkingLevel":"low"});
+        json!({"type":"thinking_level_change","id":"new","parentId":"leaf","thinkingLevel":"low","seq":900});
     append_cached(
         &path,
         format!("{row}\n").as_bytes(),
@@ -195,7 +216,7 @@ fn warm_cache_reads_only_header_and_suffix_and_append_stays_warm() {
 #[test]
 fn blank_rows_and_uncompacted_context_are_warm() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, body) in [("blank", fixture().replace('\n', "\n\n")), ("plain", r#"{"type":"session","version":3,"id":"s","cwd":"/tmp","timestamp":"now"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"hi","timestamp":0}}\n"#.replace("\\n", "\n"))] {
+    for (name, body) in [("blank", fixture().replace('\n', "\n\n")), ("plain", r#"{"type":"session","version":3,"id":"s","cwd":"/tmp","timestamp":"now"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"hi","timestamp":0},"seq":1}\n"#.replace("\\n", "\n"))] {
         let path = dir.path().join(name);
         std::fs::write(&path, &body).unwrap();
         WindowedSessionStore::open(&path).unwrap().unwrap();
@@ -212,7 +233,7 @@ fn unleased_append_invalidates_without_certification() {
     let path = dir.path().join("unleased.jsonl");
     std::fs::write(&path, fixture()).unwrap();
     WindowedSessionStore::open(&path).unwrap().unwrap();
-    let row = json!({"type":"session_info","id":"info","parentId":"leaf","name":"updated"});
+    let row = json!({"type":"session_info","id":"info","parentId":"leaf","name":"updated","seq":901});
     append_cached(
         &path,
         format!("{row}\n").as_bytes(),
@@ -242,7 +263,7 @@ fn explicit_null_tier_append_stays_warm() {
     std::fs::write(&path, fixture()).unwrap();
     WindowedSessionStore::open(&path).unwrap().unwrap();
     let first =
-        json!({"type":"service_tier_change","id":"tier","parentId":"leaf","serviceTier":"default"});
+        json!({"type":"service_tier_change","id":"tier","parentId":"leaf","serviceTier":"default","seq":902});
     append_cached(
         &path,
         format!("{first}\n").as_bytes(),
@@ -250,7 +271,7 @@ fn explicit_null_tier_append_stays_warm() {
     )
     .unwrap();
     let clear =
-        json!({"type":"service_tier_change","id":"clear","parentId":"tier","serviceTier":null});
+        json!({"type":"service_tier_change","id":"clear","parentId":"tier","serviceTier":null,"seq":903});
     append_cached(
         &path,
         format!("{clear}\n").as_bytes(),
@@ -347,7 +368,7 @@ async fn metadata_and_concurrent_disk_append_survive_hydration() {
         .append(true)
         .open(&path)
         .unwrap();
-    writeln!(file, "{}", json!({"type":"message","id":"appended","parentId":"leaf","message":{"role":"user","content":"new","timestamp":0}})).unwrap();
+    writeln!(file, "{}", json!({"type":"message","id":"appended","parentId":"leaf","message":{"role":"user","content":"new","timestamp":0},"seq":904})).unwrap();
     store.ensure_full_history().await.unwrap();
     assert_eq!(store.leaf_id(), "leaf");
     assert_eq!(store.entries().last().unwrap().id(), Some("appended"));
@@ -416,10 +437,10 @@ fn sparse_settings_and_sibling_changes_match_full_context() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     rows[1]["parentId"] = json!("tier");
-    rows.insert(1, json!({"type":"model_change","id":"model","parentId":null,"provider":"openai","modelId":"gpt-test"}));
-    rows.insert(2, json!({"type":"service_tier_change","id":"tier","parentId":"model","serviceTier":"default"}));
-    rows.insert(rows.len() - 1, json!({"type":"thinking_level_change","id":"other-settings","parentId":"sibling","thinkingLevel":"low"}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    rows.insert(1, json!({"type":"model_change","id":"model","parentId":null,"provider":"openai","modelId":"gpt-test","seq":905}));
+    rows.insert(2, json!({"type":"service_tier_change","id":"tier","parentId":"model","serviceTier":"default","seq":906}));
+    rows.insert(rows.len() - 1, json!({"type":"thinking_level_change","id":"other-settings","parentId":"sibling","thinkingLevel":"low","seq":907}));
+    let body: String = numbered(rows).into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
     let expected = build_session_context(&super::super::parse_session_entries(&body), Some("leaf"));
     let actual = WindowedSessionStore::open(&path)
@@ -482,9 +503,9 @@ fn windowed_context_is_byte_identical_to_the_cold_parse() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    rows.push(serde_json::json!({"type":"model_change","id":"model","parentId":"leaf","provider":"openai","modelId":"gpt-5"}));
-    rows.push(serde_json::json!({"type":"message","id":"leaf2","parentId":"model","message":{"role":"user","content":"after the switch","timestamp":0}}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    rows.push(serde_json::json!({"type":"model_change","id":"model","parentId":"leaf","provider":"openai","modelId":"gpt-5","seq":908}));
+    rows.push(serde_json::json!({"type":"message","id":"leaf2","parentId":"model","message":{"role":"user","content":"after the switch","timestamp":0},"seq":909}));
+    let body: String = numbered(rows).into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
     let reference = build_session_context(&super::super::parse_session_entries(&body), None);
     let reference_bytes = serde_json::to_vec(&(
@@ -530,7 +551,7 @@ fn sequential_appends_keep_reopens_amortized() {
     let mut parent = "leaf".to_owned();
     for i in 0..40 {
         let id = format!("n{i}");
-        let row = serde_json::json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":format!("appended {i}"),"timestamp":0}});
+        let row = serde_json::json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":format!("appended {i}"),"timestamp":0},"seq":910});
         let line = format!("{row}\n");
         appended_bytes += line.len() as u64;
         append_cached(&path, line.as_bytes(), AppendOwnership::SessionLeaseHeld).unwrap();
@@ -560,9 +581,9 @@ fn adopted_context_matches_unadopted_window_byte_for_byte() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    rows.push(json!({"type":"model_change","id":"model","parentId":"leaf","provider":"openai","modelId":"gpt-5"}));
-    rows.push(json!({"type":"message","id":"leaf2","parentId":"model","message":{"role":"user","content":"after the switch","timestamp":0}}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    rows.push(json!({"type":"model_change","id":"model","parentId":"leaf","provider":"openai","modelId":"gpt-5","seq":911}));
+    rows.push(json!({"type":"message","id":"leaf2","parentId":"model","message":{"role":"user","content":"after the switch","timestamp":0},"seq":912}));
+    let body: String = numbered(rows).into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
     for phase in ["cold", "warm"] {
         // The reference opens FIRST in the cold pass (the adopted open in
@@ -662,7 +683,7 @@ async fn adopted_manager_live_appends_match_full_reopen() {
         "usage":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":12,
         "cost":{"input":0.01,"output":0.002,"cacheRead":0.0,"cacheWrite":0.0,"total":0.012}}}}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"a1","message":{"role":"user","content":"latest","timestamp":0}}));
-    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    let body: String = numbered(rows).into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
 
     let mut manager =
@@ -746,7 +767,7 @@ fn turn_rows_share_one_durability_sync() {
     let mut parent = "leaf".to_owned();
     for id in ["r1", "r2", "r3"] {
         let row =
-            json!({"type":"thinking_level_change","id":id,"parentId":parent,"thinkingLevel":"low"});
+            json!({"type":"thinking_level_change","id":id,"parentId":parent,"thinkingLevel":"low","seq":913});
         append_cached(
             &path,
             format!("{row}\n").as_bytes(),

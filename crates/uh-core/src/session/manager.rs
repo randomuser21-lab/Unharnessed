@@ -8,7 +8,9 @@ use uh_types::session::{
     AgentMessage, ChildUsageOrigin, EntryBase, FileEntry, GitContext, SessionHeader,
 };
 
-use super::{migrate_to_current_version, parse_session_entries, CURRENT_SESSION_VERSION};
+use super::{
+    migrate_to_current_version, parse_session_entries, validate_entry_refs, CURRENT_SESSION_VERSION,
+};
 
 // The inline unit battery moved to the child module at the same tree
 // position (session::manager::tests); its use-super glob keeps resolving
@@ -124,6 +126,11 @@ pub struct SessionManager {
     /// and must stay in the served context, but it is not the durable tip
     /// that the next row parents to. Only `active_context` reads it.
     unpersisted_leaf_id: Option<String>,
+    /// The next entry ordinal to attribute (`seq`). Derived from the loaded
+    /// rows by [`Self::build_index`] (max `seq` + 1) and advanced only by
+    /// `next_base`, the single attribution point, so a ref is handed out
+    /// once per row and never re-used across appends, reloads or forks.
+    next_seq: u64,
     persist_listeners: Vec<SessionPersistListener>,
     /// The last [`build_session_context`](super::build_session_context)
     /// result and the entry/leaf state it was built from: the usage report

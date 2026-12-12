@@ -605,6 +605,7 @@ mod tests {
                     id: Some(format!("e{index}")),
                     parent_id: None,
                     timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+                    seq: None,
                     rest: serde_json::Map::default(),
                 },
             })

@@ -239,6 +239,39 @@ fn migrate_v2_to_v3(entries: &mut [FileEntry]) {
     }
 }
 
+/// Refuse a session whose rows predate the entry-ref format.
+///
+/// Design from billion-context (MIT, github.com/ranxianglei/billion-context
+/// @935d3ae): the ref is persisted with the row, so coverage and annotation
+/// survive every rebuild. This build keeps no compatibility with the
+/// pre-ref format.
+///
+/// Every non-header row carries a persisted `seq` (the `mNNNNN` ref a
+/// compression block covers and the rebuild annotates). There is no
+/// migration: a session written before the ref format, or one hand-edited
+/// into missing one, is refused with the offending entry id so the operator
+/// can delete it and start again — never silently loaded with invented refs.
+///
+/// # Errors
+///
+/// Returns the human-readable refusal naming the first entry without a `seq`.
+pub fn validate_entry_refs(entries: &[FileEntry]) -> Result<(), String> {
+    for entry in entries {
+        if matches!(entry, FileEntry::Header { .. }) {
+            continue;
+        }
+        if entry.seq().is_none() {
+            let id = entry.id().unwrap_or("<no id>");
+            return Err(format!(
+                "session entry {id} has no seq: this session was written before the \
+                 mNNNNN entry-ref format and this build does not load older sessions \
+                 (delete the session file and start a new session)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Migrate entries to the current version; true when a rewrite happened.
 pub fn migrate_to_current_version(entries: &mut [FileEntry]) -> bool {
     let version = entries

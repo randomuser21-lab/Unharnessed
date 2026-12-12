@@ -33,6 +33,7 @@ fn message_extraction_skips_compaction_keeps_tool_results() {
             id: Some("c".to_string()),
             parent_id: None,
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     };
@@ -52,6 +53,7 @@ fn message_extraction_skips_compaction_keeps_tool_results() {
             id: Some("t".to_string()),
             parent_id: None,
             timestamp: Some("2024-01-01T00:00:00.000Z".to_string()),
+            seq: None,
             rest: serde_json::Map::default(),
         },
     };

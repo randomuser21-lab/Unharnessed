@@ -124,6 +124,13 @@ impl WindowedSessionStore {
                 }
             }
             let kind = entry_kind(&entry);
+            // A row without a persisted `seq` belongs to a session written
+            // before the entry-ref format. This reader does not serve such a
+            // session: decline here so the full reader answers with its
+            // explicit refusal instead of a window of unref'd rows.
+            if kind != "session" && entry.seq().is_none() {
+                return Ok(None);
+            }
             if kind == "session" {
                 if reader.position != 0
                     || reader
@@ -454,6 +461,15 @@ impl WindowedSessionStore {
         }
         if entries.last().and_then(FileEntry::id) != Some(snapshot.leaf.as_str())
             || !snapshot.generation.valid(file, path)?
+        {
+            return Ok(None);
+        }
+        // A cached snapshot can never describe a pre-ref session, but the
+        // window contract is the same either way: rows without a `seq` go to
+        // the full reader, which refuses them explicitly.
+        if entries
+            .iter()
+            .any(|entry| !matches!(entry, FileEntry::Header { .. }) && entry.seq().is_none())
         {
             return Ok(None);
         }

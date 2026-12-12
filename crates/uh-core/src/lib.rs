@@ -43,6 +43,7 @@ pub use tools::path_utils::resolve_read_path;
 
 pub mod auth;
 pub mod autonomous;
+pub mod context;
 pub mod kernel;
 pub mod ledger;
 pub mod mcp;
