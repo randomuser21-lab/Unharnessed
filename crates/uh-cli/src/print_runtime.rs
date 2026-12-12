@@ -18,6 +18,13 @@ pub(crate) fn faux_script_active() -> bool {
 // path (`print_runtime::HeadlessEngine` and friends).
 mod engine;
 
+// The image-router arm/settle contract and the print-mode MCP wiring. This
+// module was left out of the tree when `print_runtime` was split into
+// children, so its tests never ran and its call sites drifted from the
+// signatures they exercise.
+#[cfg(test)]
+mod tests;
+
 // The prompt loop (the turn-boundary crossings, the json/text emission and
 // the exit contract) moved to the child module; the print-mode driver
 // reaches it through the `use` below.

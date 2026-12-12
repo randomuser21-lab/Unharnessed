@@ -35,13 +35,18 @@ fn is_valid_env_name(value: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum McpServerConfig {
-    #[serde(rename = "http")]
+    // The per-variant attribute is what renames the FIELDS: `rename_all` on the
+    // enum only renames the variants. Without it this writer stored
+    // `bearer_token_env_var` while `uh_core::mcp::config::McpServerConfig`
+    // reads `bearerTokenEnvVar`, so a token name was accepted, written, and
+    // then silently ignored at connect time.
+    #[serde(rename = "http", rename_all = "camelCase")]
     Http {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bearer_token_env_var: Option<String>,
     },
-    #[serde(rename = "stdio")]
+    #[serde(rename = "stdio", rename_all = "camelCase")]
     Stdio {
         command: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,7 +400,14 @@ fn build_add_config(
     };
     Ok(McpServerConfig::Http {
         url: validate_http_url(&url)?,
-        bearer_token_env_var,
+        // A variable NAME, never a token: the value written here is read back
+        // as the name of the variable to ask for at connect time, so a literal
+        // token pasted here would be persisted to settings.json and echoed by
+        // the UI's setup hint.
+        bearer_token_env_var: match bearer_token_env_var {
+            Some(name) => Some(validate_env_name(&name, "--bearer-token-env-var")?),
+            None => None,
+        },
     })
 }
 

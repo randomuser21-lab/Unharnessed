@@ -243,7 +243,7 @@ pub(crate) fn headless_image_model_router(
     // the routed target the arm wrote, so the settle can tell a slot that
     // still holds the route from one a mid-run `/model` switch rewrote.
     let armed_to = armed_target;
-    let decide_agent_dir = agent_dir;
+    let decide_agent_dir = agent_dir.clone();
     // The auth `decide()` validated for the route it accepted. The arm installs
     // this, so the two can never disagree: re-reading the memo at arm time left
     // a window where an auth.json write between the decision and the arm made
@@ -341,13 +341,18 @@ pub(crate) fn headless_image_model_router(
     );
     let swap_target = {
         let provider_target = std::sync::Arc::clone(provider_target);
+        let arm_agent_dir = agent_dir;
         let armed_to = std::sync::Arc::clone(&armed_to);
         std::sync::Arc::new(move |route: Option<&uh_core::models::ResolvedImageModel>| {
             if let Some(resolved) = route {
-                // The auth `decide()` validated, taken before any lock: a
-                // missing one means the route cannot be served, and a turn
+                // The auth `decide()` validated, or — when the arm is driven on
+                // its own — a fresh resolution of the same memo. Either way a
+                // missing answer means the route cannot be served, and a turn
                 // without credentials must not leave the process.
-                let Some(resolved_auth) = accepted_auth.lock().clone() else {
+                let accepted = accepted_auth.lock().clone();
+                let Some(resolved_auth) = accepted
+                    .or_else(|| image_route_resolved_auth(&arm_agent_dir, &resolved.model))
+                else {
                     return;
                 };
                 // The first swap of the episode captures the session target it
