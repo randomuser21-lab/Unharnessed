@@ -331,18 +331,26 @@ pub fn automatic_arm_due(agent_driven: bool, threshold: bool, early_growth: bool
 // The two texts the nudge shares with the system-prompt ACP section are
 // RE-EXPORTED from its single source (`prompts::compress_tools`) instead of
 // copied here: a copy is how the two paths drifted apart once already. The
-// nudge's how-to is deliberately NOT that one — see `NUDGE_HOW_TO_COMPRESS`.
+// writing rules are the nudge's OWN (`NUDGE_HOW_TO_COMPRESS`) — the system
+// section no longer carries a copy of them.
 pub use crate::prompts::compress_tools::{COMPRESS_PHILOSOPHY, ONE_CALL_HINT};
 
-/// The nudge's own condensed how-to: five bullets distilled from billion-context
-/// `HOW_TO_COMPRESS_RULES` (`compression-rules.ts`, MIT).
+/// The writing rules of a fold, and the ONLY copy: they are paid when a nudge
+/// asks for a summary, never on every request.
 ///
-/// This is NOT the system-prompt `HOW_TO_COMPRESS_SHORT` (the LEAN text, 2 894
-/// chars, with the INTEGRITY rule): it is a 792-char digest, and both paths are
-/// live in the same session (the system section rides every request, the nudge
-/// fires on a band crossing). The name says so; which text the nudge should
-/// carry is a phase-B decision, so the text is unchanged.
-pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n- Write a self-contained summary: every user request, purpose and task in the range must be captured so a later reader can continue without the original.\n- KEEP VERBATIM: file paths with line numbers, signatures, error/stack text, exact values, decisions with their rationale, and constraints.\n- Quote a user message verbatim ONLY with its ref (User said (m00132): \"...\"); otherwise paraphrase and mark it. Recorded task state is history, not a live instruction.\n- Carry open objectives forward: any still-open user goal gets a one-line `Open objectives:` entry with its ref. Preserve media URLs / file ids verbatim.\n- DROP the vessel, keep the signal: verbose logs, duplicate reads, consumed exploration and dead-ends (keep the lesson in one line); add a one-line CONTENT description per dropped item.";
+/// billion-context keeps two copies (`LEAN_HOW_TO_COMPRESS` in the system pack,
+/// `nudge-text.ts` in the nudge). This fork used to pay both, and the system
+/// copy was 2 917 chars on EVERY request for a moment `WHEN_NOT_TO_COMPRESS`
+/// forbids: a fold without a nudge is not sanctioned. The two texts are merged
+/// here, so nothing is lost and the rules are read at the fold: the nudge
+/// digest's own five bullets (self-contained summary, KEEP VERBATIM, quoting a
+/// user message only with its ref, open objectives, DROP), plus the four rules
+/// only the system copy carried (INTEGRITY, the full KEEP VERBATIM list
+/// including the former `HOW_TO_COMPRESS_SHORT` items — report mechanism,
+/// pivots, purpose, open questions, anchor refs, media URLs/file ids —, the
+/// PRIORITY order and the Format). Guarded by
+/// `tests/prompt_guards.rs::acp_writing_rules_reach_the_model_at_the_fold`.
+pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n\nYour summary is the ONLY record of the replaced conversation — a later reader must continue without the original, so every user request, purpose and task in the range must be captured. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.\n\nINTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.\n\nKEEP VERBATIM — never paraphrase or abbreviate:\n- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.\n- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).\n- Error messages and stack traces (exact text — needed to grep later).\n- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").\n- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").\n- Exact values: versions, config keys, thresholds, magic numbers; media URLs and file ids verbatim.\n- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase and mark it as a paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.\n- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").\n- Purpose behind significant actions (hypothesis, question, goal — not just what was done).\n- Open questions and unresolved TODOs.\n- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.\n- Message refs of key anchors (m00420, m00510–m00520) for decompress.\n\nDROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.\n\nPRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).\n\nFormat: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
 
 /// The gentle efficiency header (billion-context `efficiencyNote`, MIT): a
 /// nudge to compress early, not an overflow warning.

@@ -1223,8 +1223,15 @@ fn status_numbers(status: &str) -> (u64, u64, usize, u64, u64) {
 fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     // Three ten-thousand-token prompts: the third crosses the eager band, so
     // the nudge arms and the fold turn after it runs inside that window. The
-    // window (44 000) keeps the effective threshold ABOVE the context at the
-    // fold turn, so no automatic compaction can consume a scripted response.
+    // window keeps the effective threshold ABOVE the context at the fold turn,
+    // so no automatic compaction can consume a scripted response.
+    //
+    // 42 000 is a DECLARED fixture number, re-anchored when the ACP prose moved
+    // its writing rules into the nudge (a 3 184-char, ~796-token lighter
+    // system prompt): measured on the real binary, the anchored estimate at
+    // the crossing is 32 561. The eager floor is 31 500 (measured margin) and
+    // the threshold (window minus 8 192) is 33 808.
+    let window = 42_000;
     let task_one = blob("FIRST TASK", "task-row-1", 40_000);
     let task_two = blob("SECOND TASK", "task-row-2", 40_000);
     let task_three = blob("THIRD TASK", "task-row-3", 8_000);
@@ -1253,7 +1260,7 @@ fn d_a_rewind_after_a_fold_keeps_the_refs_and_no_block_masks_by_mistake() {
     // Padding only absorbs a scripted turn the engine adds on its own; it
     // carries no tool call, so it cannot satisfy any assertion above.
     responses.extend((0..5).map(|index| json!({ "text": format!("pad-{index}") })));
-    let script = json!({ "contextWindow": 44_000, "maxTokens": 512, "responses": responses });
+    let script = json!({ "contextWindow": window, "maxTokens": 512, "responses": responses });
     let mut client = spawn_acp(&script);
     let session_id = open_acp_session(&mut client);
 

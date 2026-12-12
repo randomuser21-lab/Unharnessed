@@ -387,10 +387,16 @@ fn a_fold_inside_the_window_passes_and_refreshes_the_credit() {
     // the threshold (32 808 = 41 000 - output reserve - headroom) sat BELOW
     // the fixture's own context (measured: est 33 869) — the arm compacted at
     // the fold turn's admission and the summarizer consumed the scripted
-    // compress call. At 44 000 the threshold (35 808) sits above the context
-    // and the eager floor (33 000) below it: the nudge fires, the arm does
-    // not, and both have real margin.
-    let window = 44_000;
+    // compress call.
+    //
+    // The prose slice that moved the fold's writing rules into the nudge is
+    // the second declared fixture change: it removed 3 184 chars (~796 tokens)
+    // from the system prompt, so the anchored estimate at the crossing is
+    // 32 561, not 33 357 (both measured on the real binary). At 44 000 the
+    // eager floor (33 000) had moved ABOVE the new context and no nudge fired;
+    // 42 000 puts the floor at 31 500 and the threshold (window minus 8 192) at
+    // 33 808, i.e. 1 061 below and 1 247 above the context.
+    let window = 42_000;
     let summary_one = "## Summary\nThe opening: the user asked for the first two tasks and \
                        the assistant acknowledged both. Nothing else matters here.";
     let summary_two = "## Summary\nThe assistant's acknowledgement of the second task; the \

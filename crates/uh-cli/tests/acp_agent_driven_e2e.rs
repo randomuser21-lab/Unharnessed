@@ -316,15 +316,23 @@ fn a_range_inside_the_recent_tail_is_refused_and_writes_nothing() {
     let home = tempfile::TempDir::new().unwrap();
     write_agent_driven_settings(home.path());
 
-    // Two ten-thousand-token prompts with short answers: the second turn's
-    // boundary crosses the eager band of a 40 000-token window, which opens
-    // the window; the third turn then asks to fold a single short answer far
-    // below the coverage floor, so the fold refuses on SIZE (not on the
-    // window) and journals nothing.
+    // Two ten-thousand-token prompts with short answers: the boundary that
+    // admits the third turn crosses the eager band, which opens the window;
+    // the third turn then asks to fold a single short answer far below the
+    // coverage floor, so the fold refuses on SIZE (not on the window) and
+    // journals nothing.
+    //
+    // The window is a DECLARED fixture number, re-anchored when the ACP prose
+    // moved its writing rules into the nudge: measured on the real binary, the
+    // anchored estimate at that boundary is 29 721 tokens, not the 30 517 it
+    // was with 3 184 more system-prompt chars (~796 tokens). At 40 000 the
+    // eager floor (30 000) had moved above the context and the nudge never
+    // fired; 38 500 puts the floor at 28 875 and the threshold (window minus
+    // 8 192) at 30 308, i.e. 846 above the context and 587 below it.
     let first = blob("FIRST PROMPT", "big-row-1", 50_400);
     let second = blob("SECOND PROMPT", "big-row-2", 50_400);
     let script = serde_json::json!({
-        "contextWindow": 40_000,
+        "contextWindow": 38_500,
         "maxTokens": 512,
         "responses": [
             { "text": "the first answer" },
