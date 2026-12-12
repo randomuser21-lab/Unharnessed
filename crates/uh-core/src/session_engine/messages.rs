@@ -336,23 +336,189 @@ fn text_block(text: String) -> UserContentBlock {
     })
 }
 
-/// How many of the most recent tool-result pairs keep their full content;
-/// older tool results collapse to a [`cleared_tool_result_marker`].
-const KEPT_TOOL_RESULT_PAIRS: usize = 3;
+/// Tool results whose chars/4 estimate exceeds this many tokens render as a
+/// pointer instead of their body (design: the arrival placeholder, ported from
+/// billion-context, MIT). The rule is CONTENT-ONLY and word-for-word stable:
+/// the same result always renders the same pointer, so a new turn never
+/// rewrites an earlier message's rendering, and no result is positional.
+const LARGE_TOOL_RESULT_TOKENS: u64 = 4_000;
 
-/// The placeholder a cleared tool result carries in model context: the tool
-/// name and the file path it acted on (empty when the call named none).
-fn cleared_tool_result_marker(tool_name: &str, path: &str) -> String {
-    format!("[tool result cleared: {tool_name} {path}]")
+/// The chars one image block counts as in the estimate (the same flat weight
+/// `compaction::estimate_tokens` uses).
+const IMAGE_ESTIMATE_CHARS: u64 = 4_800;
+
+/// The marker `ipython_jobs::truncate_tool_output` writes when a background
+/// cell's captured output moved to a file, and the separator that ends the
+/// path in that note.
+const FULL_OUTPUT_NOTE: &str = "full output at: ";
+const FULL_OUTPUT_NOTE_END: &str = " \u{2014} read it with: ";
+
+/// The capture path named by a truncation note (`full output at: <path> —
+/// read it with: ...`), or `None` when the text carries no note.
+fn note_output_path(text: &str) -> Option<String> {
+    let start = text.find(FULL_OUTPUT_NOTE)? + FULL_OUTPUT_NOTE.len();
+    let rest = &text[start..];
+    let end = rest
+        .find(FULL_OUTPUT_NOTE_END)
+        .or_else(|| rest.find('\n'))
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim();
+    (!path.is_empty()).then(|| path.to_string())
 }
 
-/// The file path a tool call acted on, read from its `path` argument.
-fn tool_call_path(call: &uh_types::ai::ToolCall) -> String {
-    call.arguments
-        .get("path")
+/// The full-output file a tool result names: its `details.outputPath` (the
+/// ipython background jobs record their capture there), else the truncation
+/// note in its text. Deterministic: reads content only.
+fn named_output_path(details: Option<&serde_json::Value>, texts: &[&str]) -> Option<String> {
+    details
+        .and_then(|details| details.get("outputPath"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string()
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .or_else(|| texts.iter().find_map(|text| note_output_path(text)))
+}
+
+/// The pointer a tool result over [`LARGE_TOOL_RESULT_TOKENS`] renders as in
+/// model context: the tool, its stable `mNNNNN` ref when known, its size, and
+/// the `ipython` capture path it names (with the read hint the model needs).
+/// Plain content math, never the turn index or the clock.
+fn large_tool_result_placeholder(
+    tool_name: &str,
+    chars: u64,
+    reference: Option<&str>,
+    output_path: Option<&str>,
+) -> String {
+    let tool_name = if tool_name.is_empty() {
+        "tool"
+    } else {
+        tool_name
+    };
+    let reference = reference.map_or_else(String::new, |reference| format!(", ref {reference}"));
+    let tokens = chars.div_ceil(4);
+    match output_path {
+        Some(path) => format!(
+            "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
+             full output at: {path} \u{2014} read it with: print(open('{path}', encoding='utf-8').read())]"
+        ),
+        None => format!(
+            "[tool result elided: {tool_name}{reference}, {chars} chars (~{tokens} tokens); \
+             the session entry keeps it]"
+        ),
+    }
+}
+
+/// The chars a session tool result counts as (text blocks, a flat image
+/// weight, un-modeled blocks zero) and the text blocks it carries.
+fn session_tool_result_chars(result: &uh_types::ai::ToolResultMessage) -> (u64, Vec<&str>) {
+    let mut chars = 0u64;
+    let mut texts = Vec::new();
+    for block in &result.content {
+        match block {
+            UserContentBlock::Text(text) => {
+                chars = chars.saturating_add(text.text.chars().count() as u64);
+                texts.push(text.text.as_str());
+            }
+            UserContentBlock::Image(_) => chars = chars.saturating_add(IMAGE_ESTIMATE_CHARS),
+            UserContentBlock::Raw(_) => {}
+        }
+    }
+    (chars, texts)
+}
+
+/// Whether a session tool result is over [`LARGE_TOOL_RESULT_TOKENS`].
+fn is_large_tool_result(result: &uh_types::ai::ToolResultMessage) -> bool {
+    session_tool_result_chars(result).0.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
+}
+
+/// The same test for a loop-wire tool result.
+fn is_large_loop_tool_result(result: &uh_agent::types::ToolResultMessage) -> bool {
+    loop_tool_result_chars(result).0.div_ceil(4) > LARGE_TOOL_RESULT_TOKENS
+}
+
+/// The chars a loop-wire tool result counts as and the text blocks it carries.
+fn loop_tool_result_chars(result: &uh_agent::types::ToolResultMessage) -> (u64, Vec<&str>) {
+    let mut chars = 0u64;
+    let mut texts = Vec::new();
+    for block in &result.content {
+        match block {
+            uh_agent::types::ToolResultContent::Text(text) => {
+                chars = chars.saturating_add(text.text.chars().count() as u64);
+                texts.push(text.text.as_str());
+            }
+            uh_agent::types::ToolResultContent::Image(_) => {
+                chars = chars.saturating_add(IMAGE_ESTIMATE_CHARS);
+            }
+            uh_agent::types::ToolResultContent::Raw(_) => {}
+        }
+    }
+    (chars, texts)
+}
+
+/// Replace the text blocks of a session tool result with `placeholder`, keeping
+/// non-text blocks (images) and every other field untouched.
+fn session_tool_result_with_placeholder(
+    result: &uh_types::ai::ToolResultMessage,
+    placeholder: &str,
+) -> uh_types::ai::ToolResultMessage {
+    let mut content: Vec<UserContentBlock> = Vec::with_capacity(result.content.len());
+    let mut replaced = false;
+    for block in &result.content {
+        if matches!(block, UserContentBlock::Text(_)) {
+            if !replaced {
+                content.push(text_block(placeholder.to_string()));
+                replaced = true;
+            }
+        } else {
+            content.push(block.clone());
+        }
+    }
+    if !replaced {
+        content.insert(0, text_block(placeholder.to_string()));
+    }
+    uh_types::ai::ToolResultMessage {
+        content,
+        ..result.clone()
+    }
+}
+
+/// The loop-wire twin of [`session_tool_result_with_placeholder`].
+fn loop_tool_result_with_placeholder(
+    result: &uh_agent::types::ToolResultMessage,
+    placeholder: &str,
+) -> uh_agent::types::ToolResultMessage {
+    let mut content: Vec<uh_agent::types::ToolResultContent> =
+        Vec::with_capacity(result.content.len());
+    let mut replaced = false;
+    for block in &result.content {
+        if matches!(block, uh_agent::types::ToolResultContent::Text(_)) {
+            if !replaced {
+                content.push(uh_agent::types::ToolResultContent::Text(
+                    uh_agent::types::TextContent {
+                        text: placeholder.to_string(),
+                        text_signature: None,
+                        rest: serde_json::Map::default(),
+                    },
+                ));
+                replaced = true;
+            }
+        } else {
+            content.push(block.clone());
+        }
+    }
+    if !replaced {
+        content.insert(
+            0,
+            uh_agent::types::ToolResultContent::Text(uh_agent::types::TextContent {
+                text: placeholder.to_string(),
+                text_signature: None,
+                rest: serde_json::Map::default(),
+            }),
+        );
+    }
+    uh_agent::types::ToolResultMessage {
+        content,
+        ..result.clone()
+    }
 }
 
 /// Whether `message` survives the LLM-boundary conversion as model context.
@@ -377,36 +543,13 @@ pub fn is_context_message(message: &AgentMessage) -> bool {
 }
 
 /// The LLM message view of session messages: session-only roles become user
-/// text turns; bookkeeping custom types drop out entirely. Tool results older
-/// than the last [`KEPT_TOOL_RESULT_PAIRS`] pairs collapse to a
-/// [`cleared_tool_result_marker`], keeping the recent tool output intact.
+/// text turns; bookkeeping custom types drop out entirely. A tool result over
+/// [`LARGE_TOOL_RESULT_TOKENS`] renders as its pointer
+/// ([`large_tool_result_placeholder`]) instead of its body; the session entry
+/// keeps the whole result, so nothing is destroyed and the rendering depends
+/// on content only.
 #[must_use]
 pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
-    // How many tool results to keep whole: the newest
-    // `KEPT_TOOL_RESULT_PAIRS`; the rest clear. The common case (a handful
-    // of results) allocates nothing: the call-id -> path map is built only
-    // when a result is actually cleared.
-    let total_tool_results = messages
-        .iter()
-        .filter(|message| matches!(message, AgentMessage::ToolResult(_)))
-        .count();
-    let cleared_tool_results = total_tool_results.saturating_sub(KEPT_TOOL_RESULT_PAIRS);
-    let call_paths = if cleared_tool_results == 0 {
-        std::collections::HashMap::new()
-    } else {
-        let mut paths = std::collections::HashMap::new();
-        for message in messages {
-            if let AgentMessage::Assistant(assistant) = message {
-                for block in &assistant.content {
-                    if let uh_types::ai::AssistantContentBlock::ToolCall(call) = block {
-                        paths.insert(call.id.clone(), tool_call_path(call));
-                    }
-                }
-            }
-        }
-        paths
-    };
-    let mut tool_result_seen = 0usize;
     let mut out = Vec::new();
     for message in messages {
         // Bookkeeping rows and excluded bash never reach the model; the same
@@ -443,18 +586,22 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 rest: serde_json::Map::default(),
             }),
             AgentMessage::ToolResult(result) => {
-                let index = tool_result_seen;
-                tool_result_seen += 1;
-                if index < cleared_tool_results {
-                    let path = call_paths
-                        .get(&result.tool_call_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let marker = cleared_tool_result_marker(&result.tool_name, &path);
-                    AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
-                        content: vec![text_block(marker)],
-                        ..result.clone()
-                    })
+                if is_large_tool_result(result) {
+                    let (chars, texts) = session_tool_result_chars(result);
+                    let path = named_output_path(result.details.as_ref(), &texts);
+                    // TODO(integration: ref): `convert_to_llm` sees messages,
+                    // not entries, so it has no persisted `seq` yet; the ref
+                    // joins here once the rebuild passes it.
+                    let placeholder = large_tool_result_placeholder(
+                        &result.tool_name,
+                        chars,
+                        None,
+                        path.as_deref(),
+                    );
+                    AgentMessage::ToolResult(session_tool_result_with_placeholder(
+                        result,
+                        &placeholder,
+                    ))
                 } else {
                     message.clone()
                 }
@@ -502,6 +649,30 @@ pub fn loop_convert_to_llm_ai(
     for message in messages {
         match message {
             uh_agent::types::AgentMessage::Standard(message) => {
+                // The live provider path is this one (the session rules above
+                // only run for custom rows), so the large-result placeholder
+                // is applied here too, on the same content-only test.
+                let message = match message {
+                    uh_agent::types::Message::ToolResult(result)
+                        if is_large_loop_tool_result(&result) =>
+                    {
+                        let (chars, texts) = loop_tool_result_chars(&result);
+                        let path = named_output_path(result.details.as_ref(), &texts);
+                        // TODO(integration: ref): no persisted `seq` here yet;
+                        // the rebuild passes the ref once it lands.
+                        let placeholder = large_tool_result_placeholder(
+                            &result.tool_name,
+                            chars,
+                            None,
+                            path.as_deref(),
+                        );
+                        uh_agent::types::Message::ToolResult(loop_tool_result_with_placeholder(
+                            &result,
+                            &placeholder,
+                        ))
+                    }
+                    other => other,
+                };
                 match uh_types::ai::Message::try_from(&message) {
                     Ok(ai) => out.push(ai),
                     Err(error) => {
@@ -771,5 +942,174 @@ state
             timestamp: 0,
         });
         assert_eq!(convert_to_llm(std::slice::from_ref(&excluded)).len(), 0);
+    }
+
+    // -- The large-tool-result placeholder ---------------------------------
+    //
+    // Failure list written before the code (no test merely mirrors it):
+    // F1 the bound is strict: exactly 4 000 tokens keeps the body, one char
+    //    more elides it; F2 the pointer names the tool, the chars and the
+    //    ~tokens and drops the body; F3 the rendering is byte-identical on a
+    //    second call; F4 it does not depend on the message's position; F5
+    //    `details.outputPath` is named; F6 the truncation note's path is
+    //    named; F7 an image survives the replacement; F8 an empty tool name
+    //    renders `tool`; F9 the live loop path applies the same rule.
+
+    fn tool_result(
+        tool_name: &str,
+        text: &str,
+        details: Option<serde_json::Value>,
+    ) -> AgentMessage {
+        AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+            tool_call_id: "call-1".to_string(),
+            tool_name: tool_name.to_string(),
+            content: vec![text_block(text.to_string())],
+            details,
+            is_error: false,
+            timestamp: 1,
+            rest: serde_json::Map::default(),
+        })
+    }
+
+    fn rendered_text(message: &AgentMessage) -> String {
+        match message {
+            AgentMessage::ToolResult(result) => result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    UserContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => panic!("expected a tool result"),
+        }
+    }
+
+    #[test]
+    fn large_tool_result_bound_is_strict_and_pointer_names_the_size() {
+        // F1: exactly 4 000 estimated tokens (16 000 chars) keeps the body.
+        let at_bound = tool_result("ipython", &"a".repeat(16_000), None);
+        let rendered = rendered_text(&convert_to_llm(std::slice::from_ref(&at_bound))[0]);
+        assert_eq!(rendered, "a".repeat(16_000));
+        // One char more elides it (F2: tool, chars, ~tokens, no body).
+        let over = tool_result("ipython", &"a".repeat(16_001), None);
+        let rendered = rendered_text(&convert_to_llm(std::slice::from_ref(&over))[0]);
+        assert!(
+            rendered.starts_with("[tool result elided: ipython"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("16001 chars (~4001 tokens)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("aaa"), "the body leaked: {rendered}");
+    }
+
+    #[test]
+    fn large_tool_result_pointer_is_stable_and_position_independent() {
+        // F3/F4: same result, same bytes, whether it sits first or last.
+        let big = tool_result("ipython", &"b".repeat(20_000), None);
+        let small_a = tool_result("bash", "small a", None);
+        let small_b = tool_result("bash", "small b", None);
+        let first = convert_to_llm(&[big.clone(), small_a.clone(), small_b.clone()]);
+        let last = convert_to_llm(&[small_a, small_b, big]);
+        let first_pointer = rendered_text(&first[0]);
+        let last_pointer = rendered_text(&last[2]);
+        assert_eq!(first_pointer, last_pointer);
+        assert_eq!(
+            first_pointer,
+            rendered_text(&convert_to_llm(std::slice::from_ref(&first[0]))[0])
+        );
+    }
+
+    #[test]
+    fn large_tool_result_pointer_names_the_ipython_capture_path() {
+        // F5: the structured output path wins and is named verbatim.
+        let from_details = tool_result(
+            "ipython",
+            &"c".repeat(20_000),
+            Some(serde_json::json!({ "outputPath": "/tmp/s/ipython-output/bg-1.out" })),
+        );
+        let rendered = rendered_text(&convert_to_llm(std::slice::from_ref(&from_details))[0]);
+        assert!(
+            rendered.contains("full output at: /tmp/s/ipython-output/bg-1.out"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("print(open('/tmp/s/ipython-output/bg-1.out'"),
+            "{rendered}"
+        );
+        // F6: without details, the truncation note in the text is enough.
+        let note = "head\n\n[... 9000 chars omitted (total 20000 bytes); full output at: /tmp/s/bg-2.out \u{2014} read it with: print(open('/tmp/s/bg-2.out', encoding='utf-8').read()) ...]\n\ntail";
+        let from_note = tool_result("ipython", &format!("{note}{}", "d".repeat(20_000)), None);
+        let rendered = rendered_text(&convert_to_llm(std::slice::from_ref(&from_note))[0]);
+        assert!(
+            rendered.contains("full output at: /tmp/s/bg-2.out"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn large_tool_result_pointer_keeps_images_and_defaults_the_name() {
+        // F7: an image block survives next to the placeholder.
+        let with_image = AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+            tool_call_id: "call-2".to_string(),
+            tool_name: String::new(),
+            content: vec![
+                text_block("e".repeat(20_000)),
+                UserContentBlock::Image(uh_types::ai::ImageContent {
+                    data: "png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    rest: serde_json::Map::default(),
+                }),
+            ],
+            details: None,
+            is_error: false,
+            timestamp: 1,
+            rest: serde_json::Map::default(),
+        });
+        let converted = convert_to_llm(std::slice::from_ref(&with_image));
+        let AgentMessage::ToolResult(result) = &converted[0] else {
+            panic!("expected a tool result");
+        };
+        assert_eq!(result.content.len(), 2);
+        assert!(matches!(result.content[1], UserContentBlock::Image(_)));
+        // F8: no tool name still renders a usable pointer.
+        assert!(
+            rendered_text(&converted[0]).starts_with("[tool result elided: tool,"),
+            "{}",
+            rendered_text(&converted[0])
+        );
+    }
+
+    #[test]
+    fn large_tool_result_placeholder_applies_on_the_live_loop_path() {
+        // F9: the provider path never calls `convert_to_llm` for standard
+        // rows, so the rule must live there too.
+        let standard: uh_agent::types::AgentMessage = serde_json::from_value(serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": "call-3",
+            "toolName": "ipython",
+            "content": [ { "type": "text", "text": "f".repeat(20_000) } ],
+            "isError": false,
+            "timestamp": 1
+        }))
+        .unwrap();
+        let converted = loop_convert_to_llm_ai(vec![standard]);
+        let uh_types::ai::Message::ToolResult(result) = &converted[0] else {
+            panic!("expected a tool result");
+        };
+        let text = result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                UserContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.starts_with("[tool result elided: ipython"), "{text}");
+        assert!(text.contains("20000 chars (~5000 tokens)"), "{text}");
     }
 }

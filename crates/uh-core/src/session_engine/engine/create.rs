@@ -507,8 +507,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let log_session_id = session_id.clone();
 
     // The LLM-boundary conversion: the session rules, then — when agent-driven
-    // compaction is on — the `<acp>` history tags, applied AFTER the cleared-
-    // tool-result collapse so the tags annotate the final model-visible messages.
+    // compaction is on — the `<acp>` history tags, applied AFTER the
+    // large-tool-result placeholders so the tags annotate the final
+    // model-visible messages.
     let base_convert = crate::session_engine::messages::engine_convert_to_llm();
     let convert_to_llm_fn: uh_agent::agent_loop::ConvertToLlmFn = if acp_enabled {
         Arc::new(move |messages| {
