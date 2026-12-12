@@ -39,8 +39,8 @@ use super::producer::UpdateProducer;
 use super::types::AcpSessionUpdate;
 use super::meta::UnharnessedEventPhase;
 
-/// The band as the threshold it is: `45`, `75` or `95`. Never the context's
-/// fill — the percentage of the context consumed is not an observable.
+/// The band as the threshold it is: `45` or `75`. Never the context's fill —
+/// the percentage of the context consumed is not an observable.
 #[must_use]
 pub(super) fn band_percent(band: NudgeBand) -> u64 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -139,12 +139,12 @@ pub(super) async fn publish_context_meta(
 mod tests {
     use super::*;
 
-    /// The band is the threshold it names, and the three bands are exactly the
-    /// ones the forcing scale uses (the `45 / 75 / 95` of the contract).
+    /// The band is the threshold it names, and the two bands are exactly the
+    /// ones the forcing scale uses (the `45 / 75` of the contract; the raw
+    /// window's top is preempted by the engine's own threshold compaction).
     #[test]
     fn bands_render_as_their_thresholds() {
         assert_eq!(band_percent(NudgeBand::EarlyGrowth), 45);
         assert_eq!(band_percent(NudgeBand::Eager), 75);
-        assert_eq!(band_percent(NudgeBand::Critical), 95);
     }
 }

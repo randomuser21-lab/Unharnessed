@@ -29,8 +29,8 @@ mod summarization;
 // compaction lives on the session journal (`mod acp` below).
 pub mod scratchpad;
 // Agent-driven dynamic compaction (billion-context style): `<acp>` history tags
-// and the `compress` / `acp_status` tools the model drives itself. The gentle /
-// emergency nudge that drives adoption lives in the child; both are adapted from
+// and the `compress` / `acp_status` tools the model drives itself. The nudge
+// that drives adoption lives in the child; both are adapted from
 // billion-context (https://github.com/ranxianglei/billion-context, MIT).
 pub mod acp;
 #[cfg(test)]

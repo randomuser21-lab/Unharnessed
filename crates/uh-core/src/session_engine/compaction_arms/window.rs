@@ -26,8 +26,8 @@
 //! (`context_compaction_request`) refreshes the window too: it is an explicit
 //! invitation to fold, whether it came from the escalation or from `/compact`.
 //!
-//! Nothing here reveals a percentage: the band is a threshold (45 / 75 / 95),
-//! and the refusal text names what to do, not how full the context is.
+//! Nothing here reveals a percentage: the band is a threshold (45 / 75), and
+//! the refusal text names what to do, not how full the context is.
 //!
 //! # Notifications
 //!

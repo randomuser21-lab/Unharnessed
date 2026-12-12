@@ -89,12 +89,7 @@ async fn boundary_decision(
         // the text the model computes the consumed ratio at every crossing,
         // which "never reveal the percentage" forbids.
         let breakdown = format!("Context window: {window} tokens");
-        let text = nudge::render_nudge(
-            band.voice(),
-            &breakdown,
-            view.ranges.clone(),
-            &view.block_map,
-        );
+        let text = nudge::render_nudge(&breakdown, &view.ranges, &view.block_map);
         if let Some(runtime) = runtime {
             // One event per crossing (the crossing state above is what makes
             // this fire once), and the window the model may fold in opens
@@ -786,6 +781,24 @@ impl AgentSession {
             "compact.rebuilt_context",
             &serde_json::json!({ "messages": rebuilt_message_count }),
         );
+        // A nudge queued before this compaction measured the context it just
+        // replaced: its refs may no longer be served and its ranges may name
+        // rows the summary absorbed. So does the crossing that armed it — the
+        // band was decided on the replaced estimate, and the armed text never
+        // reached the model (it was dropped, not served). Drop BOTH, exactly
+        // like `rewind_to` and `/compact` drop the queued text, so the next
+        // boundary re-arms from the rebuilt context instead of counting a band
+        // it never announced as served.
+        //
+        // Measured on the real binary (window 262 144 / max output 32 000, one
+        // turn reported at 95.4 %): the same boundary crossed a band AND the
+        // effective threshold, and the next request's tail carried "Context
+        // limit reached" naming ranges the generic summary had just removed.
+        {
+            let mut state = self.nudge.lock().await;
+            state.pending = None;
+            state.last_band = None;
+        }
         // TS `_performCompaction` ends with
         // `_syncKernelStateAfterCompaction()`: a kernel that survived the
         // compaction gets its persistence notice — a durable
