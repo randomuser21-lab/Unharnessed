@@ -74,6 +74,7 @@ use super::nudge;
 use crate::context::{BlockJournal, CompressionBlockState};
 use crate::session::manager::SessionManager;
 use crate::session::SessionContext;
+use crate::tools::compress::plan::OwnedEntry;
 
 /// The shared runtime the ACP tools reach: the live session (the served branch
 /// and the block append), the agent (context rebuild), the model window and the
@@ -83,6 +84,16 @@ pub struct AcpRuntime {
     pub agent: OnceLock<Arc<Agent>>,
     pub window: u64,
     pub keep_recent: u64,
+    /// `compaction.reserveTokens`: the configured headroom under the combined
+    /// input+output ceiling. The status must report the SAME threshold the
+    /// automatic trigger and `_meta.unharnessed.usage.compactAt` use, which
+    /// read the configured reserve, never the default.
+    pub reserve_tokens: u64,
+    /// The output budget the trigger reserves
+    /// ([`crate::session_engine::compaction::output_reserve`]). A zero here
+    /// (the old hard-coded call) made the reported threshold LATER than the
+    /// real one, so the model read a number the engine would never honour.
+    pub max_output_tokens: u64,
     /// The `compress` window credit (the forcing scale's state): the tool
     /// refuses outside it, and only the nudge / forced-turn seams open it.
     window_credit: Arc<WindowCredit>,
@@ -102,8 +113,21 @@ impl AcpRuntime {
             agent: OnceLock::new(),
             window,
             keep_recent,
+            reserve_tokens: super::super::compaction::DEFAULT_RESERVE_TOKENS,
+            max_output_tokens: 0,
             window_credit: Arc::new(WindowCredit::default()),
             notifications: Arc::new(NotificationSink::default()),
+        }
+    }
+
+    /// The threshold inputs the live trigger uses: the configured reserve and
+    /// the output budget the model's request reserves.
+    #[must_use]
+    pub fn with_threshold(self, reserve_tokens: u64, max_output_tokens: u64) -> Self {
+        Self {
+            reserve_tokens,
+            max_output_tokens,
+            ..self
         }
     }
 
@@ -241,67 +265,42 @@ pub async fn acp_compress(
     Ok(receipt.text)
 }
 
-/// One foldable span of the served branch: the persisted refs of its first and
-/// last row, the message count and the summed token estimate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompressibleSpan {
-    pub start_ref: String,
-    pub end_ref: String,
-    pub msgs: usize,
-    pub tokens: u64,
-}
-
-/// The foldable spans of the live context: maximal runs of served rows outside
-/// the recent-keep tail (by token budget), split at every row an active block
-/// already hides.
+/// The foldable spans of the served branch, THE planner's own predicate: a
+/// re-export of [`crate::tools::compress::plan::FoldableRun`], so `acp_status`
+/// and the nudge can never recommend a range the tool refuses — the
+/// protection contract is applied once, in [`plan::foldable_runs`], and both
+/// readers consume it.
 ///
-/// The single source of truth the `acp_status` readout and the agent-driven
-/// nudge both build their `mNNNNN–mNNNNN` ranges from. The refs are the rows'
-/// persisted ones, and a run never straddles a block: a range spanning one
-/// would be refused by `compress` as an already-covered straddle, so offering
-/// it would be advice the tool cannot honour.
+/// (R6, resolved upstream on `fix-tools` and merged: the unique predicate is
+/// [`plan::foldable_runs(branch: &[OwnedEntry])`]; this module no longer
+/// recomputes the recent tail, the live ACP exchanges, the media rule or the
+/// size floor locally.)
+pub use crate::tools::compress::plan::FoldableRun as CompressibleSpan;
+
+/// The foldable spans of the served branch, oldest first: the planner's own
+/// [`plan::foldable_runs`] over the rows this readout serves.
+///
+/// The walk is the same [`branch_entries`] merge the three readout tools use;
+/// each row is lifted into the planner's owned shape with
+/// [`OwnedEntry::from_message`], so the extraction (role, exchange id, failed
+/// receipt, media) has one home instead of one copy per caller.
 #[must_use]
-pub fn compressible_spans(rt: &AcpRuntime, session: &SessionManager) -> Vec<CompressibleSpan> {
+pub fn compressible_spans(_rt: &AcpRuntime, session: &SessionManager) -> Vec<CompressibleSpan> {
     let context = session.active_context();
     let entries = branch_entries(&context);
-    // The recent-keep tail (by token budget) is not compressible.
-    let mut kept_tokens = 0u64;
-    let mut keep_from = entries.len();
-    for (index, entry) in entries.iter().enumerate().rev() {
-        if kept_tokens + entry.tokens > rt.keep_recent {
-            break;
-        }
-        kept_tokens += entry.tokens;
-        keep_from = index;
-    }
-    let mut spans: Vec<CompressibleSpan> = Vec::new();
-    let mut run: Option<(usize, usize, u64)> = None;
-    for (index, entry) in entries.iter().enumerate().take(keep_from) {
-        if entry.covered_by.is_some() {
-            if let Some((start, end, tokens)) = run.take() {
-                spans.push(span_of(&entries, start, end, tokens));
-            }
-            continue;
-        }
-        run = Some(match run {
-            Some((start, _, tokens)) => (start, index, tokens + entry.tokens),
-            None => (index, index, entry.tokens),
-        });
-    }
-    if let Some((start, end, tokens)) = run {
-        spans.push(span_of(&entries, start, end, tokens));
-    }
-    spans
-}
-
-/// The span naming the persisted refs of `entries[start..=end]`.
-fn span_of(entries: &[BranchEntry], start: usize, end: usize, tokens: u64) -> CompressibleSpan {
-    CompressibleSpan {
-        start_ref: entries[start].reference.clone(),
-        end_ref: entries[end].reference.clone(),
-        msgs: end - start + 1,
-        tokens,
-    }
+    let owned: Vec<OwnedEntry> = entries
+        .iter()
+        .map(|entry| {
+            OwnedEntry::from_message(
+                &entry.reference,
+                &entry.entry_id,
+                u32::try_from(entry.tokens).unwrap_or(u32::MAX),
+                &entry.message,
+                entry.covered_by.as_deref(),
+            )
+        })
+        .collect();
+    crate::tools::compress::plan::foldable_runs(&owned)
 }
 
 /// The context readout, from ONE walk: `acp_status` (the model-facing text)
@@ -355,22 +354,42 @@ impl ContextStatus {
 pub fn acp_context_status(rt: &AcpRuntime, session: &SessionManager) -> ContextStatus {
     let context = session.active_context();
     let estimate = estimate_context_tokens(&context.messages);
+    // R5: the same three inputs as the live trigger and
+    // `_meta.unharnessed.usage.compactAt` — the configured reserve and the
+    // request's output budget. The old call used the default reserve and a
+    // zero output budget, so the status announced a threshold the engine
+    // would never fire on.
     let settings = CompactionSettings {
         enabled: true,
-        reserve_tokens: super::super::compaction::DEFAULT_RESERVE_TOKENS,
+        reserve_tokens: rt.reserve_tokens,
         keep_recent_tokens: rt.keep_recent,
     };
-    let threshold = compaction_threshold(rt.window, 0, &settings);
+    let threshold = compaction_threshold(rt.window, rt.max_output_tokens, &settings);
     let masked_tokens: u64 = context
         .folded
         .iter()
         .map(|row| estimate_tokens(&row.message))
         .sum();
-    let mut blocks: Vec<String> = context
-        .folded
-        .iter()
-        .map(|row| row.block_id.clone())
-        .collect();
+    // R8: count from the JOURNAL, not from what currently masks. A block whose
+    // coverage a rewind removed still exists and still answers `decompress b1`
+    // ("covers rows this branch no longer holds"), so announcing it as absent
+    // contradicted the tool. The journal is the block count; the masked figures
+    // stay the served walk's.
+    let mut blocks: Vec<String> = match BlockJournal::scan(session.retained_entries()) {
+        Ok(journal) => journal
+            .blocks()
+            .iter()
+            .filter(|block| !block.expanded && !block.retired)
+            .map(|block| block.block.block_id.clone())
+            .collect(),
+        // An unreadable journal serves the context unmasked; report what the
+        // served walk sees rather than inventing block ids.
+        Err(_) => context
+            .folded
+            .iter()
+            .map(|row| row.block_id.clone())
+            .collect(),
+    };
     blocks.sort_unstable();
     blocks.dedup();
     let summary_tokens: u64 = context
@@ -520,14 +539,22 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
 
 /// A window of `content` around the first match of `needle` (already
 /// lowercased), bounded to keep the snippet short.
-fn snippet_around(content: &str, needle: &str) -> Option<String> {
+///
+/// Lowercasing can CHANGE byte lengths (`İ` lowercases to two chars, `ẞ` to
+/// `ß`), so a byte offset found in the lowercased copy does not index the
+/// original: searching the original with the lowercased copy's offset sliced a
+/// window that drifted by one byte per such character. The offset is therefore
+/// mapped back through a per-char table built while lowering.
+pub(crate) fn snippet_around(content: &str, needle: &str) -> Option<String> {
     const RADIUS: usize = 80;
-    let lower = content.to_lowercase();
+    let (lower, to_original) = lowercase_with_offsets(content);
     let at = lower.find(needle)?;
-    // Lowercasing can change byte lengths, so the offset is mapped back to a
-    // char boundary of the original on a best-effort basis (exact for ASCII).
-    let start = char_boundary_at(content, at.saturating_sub(RADIUS));
-    let end = char_boundary_at(content, (at + needle.len() + RADIUS).min(content.len()));
+    // The match spans `at..at + needle.len()` of the lowercased copy; map its
+    // start and end back to byte offsets of the original.
+    let start_at = offset_in_original(&to_original, at);
+    let end_at = offset_in_original(&to_original, at.saturating_add(needle.len()));
+    let start = char_boundary_at(content, start_at.saturating_sub(RADIUS));
+    let end = char_boundary_at(content, end_at.saturating_add(RADIUS).min(content.len()));
     let mut snippet = content[start..end].to_string();
     if start > 0 {
         snippet.insert_str(0, "...");
@@ -536,6 +563,38 @@ fn snippet_around(content: &str, needle: &str) -> Option<String> {
         snippet.push_str("...");
     }
     Some(snippet)
+}
+
+/// `content.to_lowercase()` plus, for every byte offset of the lowercase form,
+/// the byte offset of the original character that produced it.
+///
+/// `to_original` is non-decreasing and ends at `content.len()`; an offset past
+/// its last entry maps to the end of the original.
+fn lowercase_with_offsets(content: &str) -> (String, Vec<usize>) {
+    let mut lower = String::with_capacity(content.len());
+    let mut to_original: Vec<usize> = Vec::with_capacity(content.len() + 1);
+    for (original_offset, character) in content.char_indices() {
+        let before = lower.len();
+        for lowered in character.to_lowercase() {
+            lower.push(lowered);
+        }
+        let produced = lower.len() - before;
+        // Every byte the character produced maps back to its own start; the
+        // final sentinel maps the end of the string.
+        to_original.extend(std::iter::repeat_n(original_offset, produced));
+    }
+    to_original.push(content.len());
+    (lower, to_original)
+}
+
+/// The original byte offset for a lowercased byte offset (`lower.len()` and
+/// past map to the end of the original).
+fn offset_in_original(to_original: &[usize], at: usize) -> usize {
+    to_original
+        .get(at)
+        .copied()
+        .or_else(|| to_original.last().copied())
+        .unwrap_or(0)
 }
 
 /// The nearest char boundary at or before `index`.
@@ -683,12 +742,12 @@ pub async fn acp_decompress(
     let entries = branch_entries(&context);
     let journal = BlockJournal::scan(session.retained_entries())
         .map_err(|error| anyhow::anyhow!("decompress: {error}"))?;
-    let branch_ids: HashSet<&str> = context
-        .rows
-        .iter()
-        .map(|row| row.entry_id.as_str())
-        .chain(context.folded.iter().map(|row| row.entry_id.as_str()))
-        .collect();
+    // R13: THE domain of "on the branch" — the rows this branch serves plus
+    // the rows an active block masks — is [`SessionContext::branch_entry_ids`].
+    // Two domains for one notion is what made a block straddling a
+    // base-compaction boundary permanently unfoldable, so `decompress` no
+    // longer recomputes the union inline: it consumes the predicate.
+    let branch_ids: HashSet<&str> = context.branch_entry_ids();
     let by_ref: HashMap<&str, &BranchEntry> = entries
         .iter()
         .map(|entry| (entry.reference.as_str(), entry))
@@ -766,27 +825,45 @@ pub async fn acp_decompress(
     }
 
     // In place: journal one transition per active block, then rebuild once.
+    //
+    // R7: the rebuild runs even when a later append FAILS. A failure on block 2
+    // used to skip it, so block 1's transition reached the file while the loop
+    // kept serving the pre-call context — journal and loop diverged with no
+    // note. One transition per block is still one atomic append each (the
+    // manager's own `append_entry`), and the error names exactly what landed,
+    // so the live loop is never behind the journal.
+    let transitions: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|(block_id, outcome)| {
+            matches!(outcome, BlockOutcome::Expand { maskable: true })
+                .then_some(block_id.as_str())
+        })
+        .collect();
+    let (applied, failure) = apply_expansions(&transitions, |block_id| {
+        session.append_compression_block_state(&CompressionBlockState::expanded(block_id))
+    });
     let mut lines: Vec<String> = Vec::with_capacity(outcomes.len());
-    let mut applied = false;
     for (block_id, outcome) in &outcomes {
-        if let BlockOutcome::Expand { maskable: true } = outcome {
-            let state = CompressionBlockState::expanded(block_id);
-            session
-                .append_compression_block_state(&state)
-                .map_err(|error| anyhow::anyhow!("decompress: journal {block_id}: {error}"))?;
-            applied = true;
-        }
         let coverage = journal
             .get(block_id)
             .map_or(0, |block| block.block.coverage.len());
         lines.push(outcome.line(block_id, coverage));
     }
-    if applied {
-        let rebuilt = super::rebuilt_context_after_compaction(&session);
-        drop(session);
+    let rebuilt = super::rebuilt_context_after_compaction(&session);
+    drop(session);
+    if !applied.is_empty() {
         install_rebuilt(rt, rebuilt).await;
-    } else {
-        drop(session);
+    }
+    if let Some(failure) = failure {
+        anyhow::bail!(
+            "{failure} \u{2014} the context was rebuilt from the journal; applied before the \
+             failure: {}",
+            if applied.is_empty() {
+                "none".to_string()
+            } else {
+                applied.join(", ")
+            }
+        );
     }
     let mut out = lines.join("\n");
     for (entry, text) in &restored {
@@ -804,6 +881,28 @@ pub async fn acp_decompress(
         );
     }
     Ok(out)
+}
+
+/// Apply the `expanded` transitions in order and stop at the first write
+/// failure, returning what landed. Split out of [`acp_decompress`] so the
+/// failure path is testable: the caller rebuilds whenever `applied` is
+/// non-empty, even when `failure` is set, so the journal and the live loop can
+/// never diverge (R7).
+pub(crate) fn apply_expansions<'a>(
+    transitions: &[&'a str],
+    mut append: impl FnMut(&str) -> std::io::Result<String>,
+) -> (Vec<&'a str>, Option<String>) {
+    let mut applied: Vec<&'a str> = Vec::with_capacity(transitions.len());
+    for block_id in transitions {
+        if let Err(error) = append(block_id) {
+            return (
+                applied,
+                Some(format!("decompress: journal {block_id}: {error}")),
+            );
+        }
+        applied.push(block_id);
+    }
+    (applied, None)
 }
 
 /// The blocks a session journal holds, for an unknown-id refusal to name them.

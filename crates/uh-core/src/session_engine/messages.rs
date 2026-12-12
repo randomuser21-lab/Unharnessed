@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use uh_types::ai::{TextContent, UserContent, UserContentBlock, UserMessage};
 use uh_types::session::AgentMessage;
 
@@ -797,7 +796,7 @@ pub fn loop_convert_to_llm_ai_with_context(
     tag_acp: bool,
 ) -> Vec<uh_types::ai::Message> {
     let mut out = Vec::new();
-    let mut served = context.map(ServedRows::new);
+    let mut served = context.map(|context| ServedRows::new(context, &messages));
     let mut cursor = 0usize;
     for (index, message) in messages.into_iter().enumerate() {
         let reference = served
@@ -820,7 +819,7 @@ pub fn loop_convert_to_llm_ai_with_context(
                         let placeholder = large_tool_result_placeholder(
                             &result.tool_name,
                             weight.chars,
-                            reference.as_ref().map(|(reference, _)| reference.as_str()),
+                            reference.as_deref(),
                             path.as_deref(),
                             !middle_was_dropped(&texts),
                         );
@@ -855,7 +854,17 @@ pub fn loop_convert_to_llm_ai_with_context(
             }
         }
         if tag_acp {
-            if let Some((reference, tokens)) = reference {
+            if let Some(reference) = reference {
+                // R10: the size figure describes what the model READS, not
+                // the row: a 14 000-token tool result rendered as a 3-line
+                // pointer is tagged with the pointer's size. Measured after
+                // the placeholder replaced the body.
+                let tokens: u64 = produced.iter().map(wire_message_tokens).sum();
+                if !produced.is_empty() {
+                    if let Some(served) = served.as_mut() {
+                        served.note_tagged();
+                    }
+                }
                 produced = produced
                     .into_iter()
                     .map(|message| annotate_with_ref(message, &reference, tokens))
@@ -864,58 +873,216 @@ pub fn loop_convert_to_llm_ai_with_context(
         }
         out.extend(produced);
     }
+    if tag_acp {
+        if let Some(served) = served.as_ref() {
+            served.report_untagged();
+        }
+    }
     out
 }
 
+/// The chars/4 estimate of one rendered wire message: exactly what the model
+/// reads for this row, placeholders included. Mirrors
+/// [`crate::session_engine::compaction::estimate_tokens`] on the wire types.
+fn wire_message_tokens(message: &uh_types::ai::Message) -> u64 {
+    fn chars(text: &str) -> u64 {
+        u64::try_from(text.chars().count()).unwrap_or(u64::MAX)
+    }
+    fn div4(total: u64) -> u64 {
+        (total / 4).saturating_add(u64::from(!total.is_multiple_of(4)))
+    }
+    fn blocks(content: &[UserContentBlock]) -> u64 {
+        content.iter().fold(0u64, |total, block| {
+            total.saturating_add(match block {
+                UserContentBlock::Text(text) => chars(&text.text),
+                UserContentBlock::Image(_) => 4_800,
+                UserContentBlock::Raw(_) => 0,
+            })
+        })
+    }
+    match message {
+        uh_types::ai::Message::User(user) => match &user.content {
+            UserContent::Text(text) => div4(chars(text)),
+            UserContent::Blocks(content) => div4(blocks(content)),
+        },
+        uh_types::ai::Message::Assistant(assistant) => {
+            let mut total = 0u64;
+            for block in &assistant.content {
+                total = total.saturating_add(match block {
+                    uh_types::ai::AssistantContentBlock::Text(text) => chars(&text.text),
+                    uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
+                        chars(&thinking.thinking)
+                    }
+                    uh_types::ai::AssistantContentBlock::ToolCall(call) => {
+                        chars(&call.name).saturating_add(
+                            serde_json::to_string(&call.arguments)
+                                .map_or(0, |json| chars(&json)),
+                        )
+                    }
+                    uh_types::ai::AssistantContentBlock::Raw(_) => 0,
+                });
+            }
+            div4(total)
+        }
+        uh_types::ai::Message::ToolResult(result) => div4(blocks(&result.content)),
+        // An un-modeled row is served verbatim; its JSON bytes are what the
+        // model reads.
+        uh_types::ai::Message::Raw(value) => {
+            div4(serde_json::to_string(value).map_or(0, |json| chars(&json)))
+        }
+    }
+}
+
 /// The identity of one conversation row, shared by the served row's session
-/// message and the loop message built from it. The digest covers the
-/// model-visible content (text, thinking, tool-call name and arguments, image
-/// bytes) and nothing ephemeral — no timestamp, no id, no position. Two
-/// messages with the same key are the same row; the ORDER of equal keys is
-/// what tells two identical consecutive messages apart.
+/// message and the loop message built from it. It covers the model-visible
+/// content (text, thinking, tool-call name and arguments, image bytes) and
+/// nothing ephemeral — no timestamp, no id, no position — encoded into a
+/// canonical byte string.
+///
+/// The bytes ARE the identity, not a digest of them: a 64-bit digest collides
+/// eventually, and a collision would silently name a different row, which is
+/// the one failure mode this whole pairing exists to remove. Two messages with
+/// the same key are the same row; the ORDER of equal keys is what tells two
+/// identical consecutive messages apart (see [`ServedRows`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MessageKey {
     role: WireRole,
     tool_call_id: Option<String>,
-    digest: u64,
+    content: Vec<u8>,
 }
 
-/// The served rows indexed by message identity. The loop list is a superset of
-/// these rows, in order, so a message consumes the earliest served row with its
-/// own identity that the cursor has not passed; anything else consumes nothing.
+/// Length-prefixed canonical encoding: each piece is written as its byte
+/// length (u64 LE) followed by its bytes, so `"ab" + "c"` can never encode the
+/// same as `"a" + "bc"`.
+#[derive(Default)]
+struct Canonical(Vec<u8>);
+
+impl Canonical {
+    fn tag(&mut self, tag: &str) {
+        self.bytes(tag.as_bytes());
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        self.0
+            .extend_from_slice(&(data.len() as u64).to_le_bytes());
+        self.0.extend_from_slice(data);
+    }
+
+    fn text(&mut self, tag: &str, text: &str) {
+        self.tag(tag);
+        self.bytes(text.as_bytes());
+    }
+
+    fn json<T: serde::Serialize>(&mut self, tag: &str, value: &T) {
+        self.tag(tag);
+        match serde_json::to_string(value) {
+            Ok(text) => self.bytes(text.as_bytes()),
+            // Both sides of the boundary serialize the same way, so the
+            // placeholder is a stable identity, never a false match.
+            Err(_) => self.bytes(b"<unserializable>"),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+/// The served rows indexed by message identity.
+///
+/// The loop list is a SUPERSET of the served rows, in order, so a message pairs
+/// with the served row of its own identity the cursor has not passed; anything
+/// else pairs with nothing.
+///
+/// Identity is content, so two OCCURRENCES of equal content are the same key,
+/// and in-run a fold leaves a stale copy of a covered row in the loop while the
+/// served set has moved on. Equal-content rows therefore pair from the END of
+/// each key's occurrence list: the loop occurrences beyond the served count are
+/// the stale copies (they consume nothing and get no tag), and the last N pair
+/// with the N served rows. Pairing the first free entry instead gave the ref to
+/// the covered copy and left the served row untagged.
 struct ServedRows<'a> {
     context: &'a crate::session::SessionContext,
     by_key: HashMap<MessageKey, VecDeque<usize>>,
+    /// Loop occurrences of a key beyond the served ones, consumed from the
+    /// front without taking a row.
+    skip: HashMap<MessageKey, usize>,
+    /// Served rows that carry a ref (the taggable ones), for the untagged
+    /// counter.
+    taggable_rows: usize,
+    /// Served rows that were actually tagged, for the untagged counter.
+    tagged_rows: usize,
+}
+
+/// Whether a loop message that found no served row is the AMBIGUOUS case the
+/// `acp_ref_row_mismatch` diagnostic exists for: same role AND same
+/// `toolCallId`, different content. That is the shape an index pairing could
+/// have named with another entry's ref. A role or call mismatch is benign (a
+/// header message, another tool's result) and stays quiet — the old predicate
+/// was the exact inverse, silent where it mattered and noisy everywhere else.
+fn mismatch_is_ambiguous(row_key: &MessageKey, key: &MessageKey) -> bool {
+    row_key.role == key.role && row_key.tool_call_id == key.tool_call_id
 }
 
 impl<'a> ServedRows<'a> {
-    fn new(context: &'a crate::session::SessionContext) -> Self {
+    fn new(context: &'a crate::session::SessionContext, messages: &[uh_agent::types::AgentMessage]) -> Self {
         let mut by_key: HashMap<MessageKey, VecDeque<usize>> = HashMap::new();
+        let mut taggable_rows = 0usize;
         for (position, row) in context.rows.iter().enumerate() {
             let Some(message) = context.messages.get(row.message_index) else {
                 continue;
             };
+            if row.reference.is_some() {
+                taggable_rows += 1;
+            }
             by_key
                 .entry(session_message_key(message))
                 .or_default()
                 .push_back(position);
         }
-        Self { context, by_key }
+        let mut loop_counts: HashMap<MessageKey, usize> = HashMap::new();
+        for message in messages {
+            if let Some(key) = loop_message_key(message) {
+                *loop_counts.entry(key).or_default() += 1;
+            }
+        }
+        let skip = by_key
+            .iter()
+            .filter_map(|(key, queue)| {
+                let extra = loop_counts.get(key).copied().unwrap_or(0).saturating_sub(queue.len());
+                (extra > 0).then(|| (key.clone(), extra))
+            })
+            .collect();
+        Self {
+            context,
+            by_key,
+            skip,
+            taggable_rows,
+            tagged_rows: 0,
+        }
     }
 
-    /// The row this loop message IS, with its stable ref and size figure, when
-    /// the served rows still carry it; `None` when they do not (a header
-    /// message, or a message an active block has folded away). A matched row
-    /// with no ref (the compaction rendering, the inline fold line) is consumed
-    /// and yields no tag: consuming it is what keeps the following messages on
-    /// their own rows.
+    /// The row this loop message IS, with its stable ref, when the served rows
+    /// still carry it; `None` when they do not (a header message, a stale copy
+    /// of a message an active block folded away, or a message the drop rules
+    /// removed). A matched row with no ref (the compaction rendering, the
+    /// inline fold line) is consumed and yields no tag: consuming it is what
+    /// keeps the following messages on their own rows.
     fn take(
         &mut self,
         message: &uh_agent::types::AgentMessage,
         cursor: &mut usize,
         index: usize,
-    ) -> Option<(String, u64)> {
+    ) -> Option<String> {
         let key = loop_message_key(message)?;
+        if let Some(skip) = self.skip.get_mut(&key) {
+            if *skip > 0 {
+                // The stale copies sit before the served occurrences of this
+                // key; they name no row and must not consume one.
+                *skip -= 1;
+                return None;
+            }
+        }
         let queue = self.by_key.get_mut(&key)?;
         while let Some(position) = queue.pop_front() {
             if position < *cursor {
@@ -923,24 +1090,45 @@ impl<'a> ServedRows<'a> {
             }
             *cursor = position + 1;
             let row = self.context.rows.get(position)?;
-            let reference = row.reference.clone()?;
-            // The tag's size figure: the same chars/4 estimate compaction uses.
-            let tokens = self
-                .context
-                .messages
-                .get(row.message_index)
-                .map_or(0, crate::session_engine::compaction::estimate_tokens);
-            return Some((reference, tokens));
+            return row.reference.clone();
         }
         self.warn_disagreement(*cursor, index, &key);
         None
     }
 
+    /// Note that a returned ref was actually served (the row rendered a wire
+    /// message). A ref that produced nothing is not a tag.
+    fn note_tagged(&mut self) {
+        self.tagged_rows += 1;
+    }
+
+    /// R12: report the served rows that got no tag. The pairing is honest —
+    /// an unmatched row is left untagged rather than named by a neighbour's
+    /// ref — but a SYSTEMATIC gap (an assistant row carrying a block the loop
+    /// vocabulary cannot model, a reordered list) must be visible instead of
+    /// silent. A counter is enough: the caller logs it as one warning.
+    fn report_untagged(&self) -> usize {
+        let untagged = self.taggable_rows.saturating_sub(self.tagged_rows);
+        if untagged > 0 {
+            tracing::warn!(
+                event = "acp_ref_untagged_served",
+                untagged,
+                taggable = self.taggable_rows,
+                "served rows left untagged: the loop list and the served rows did \
+                 not pair for every row (an unmodeled block, a reordered list, or a \
+                 stale copy that outnumber the served occurrence)"
+            );
+        }
+        untagged
+    }
+
     /// A message that found no row still dates the row at the cursor when the
-    /// two are DIFFERENT messages of the same role (or two tool results of
-    /// different calls): the case where the old index pairing named a ref that
-    /// pointed at another entry. A header message that merely sits ahead of an
-    /// unrelated row is not a disagreement and stays quiet.
+    /// two are DIFFERENT messages of the same role and call (same role, same
+    /// `toolCallId`, different content): that is the ambiguous case where the
+    /// old index pairing named a ref that pointed at another entry, so it is
+    /// exactly the case that must be reported. A header message ahead of
+    /// another role's row, or a tool result of another call, is benign and
+    /// stays quiet.
     fn warn_disagreement(&self, cursor: usize, index: usize, key: &MessageKey) {
         let Some(row) = self.context.rows.get(cursor) else {
             return;
@@ -949,7 +1137,7 @@ impl<'a> ServedRows<'a> {
             return;
         };
         let row_key = session_message_key(session_message);
-        if row_key.role == key.role && row_key.tool_call_id == key.tool_call_id {
+        if !mismatch_is_ambiguous(&row_key, key) {
             return;
         }
         tracing::warn!(
@@ -965,39 +1153,39 @@ impl<'a> ServedRows<'a> {
 
 /// The identity of a served session message.
 fn session_message_key(message: &AgentMessage) -> MessageKey {
-    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    let mut content = Canonical::default();
     let (role, tool_call_id) = match message {
         AgentMessage::User(user) => {
-            hash_session_user_content(&user.content, &mut digest);
+            session_user_content(&mut content, &user.content);
             (WireRole::User, None)
         }
         AgentMessage::Assistant(assistant) => {
-            hash_session_assistant_content(&assistant.content, &mut digest);
+            session_assistant_content(&mut content, &assistant.content);
             (WireRole::Assistant, None)
         }
         AgentMessage::ToolResult(result) => {
-            hash_session_user_blocks(&result.content, &mut digest);
+            session_user_blocks(&mut content, &result.content);
             (WireRole::ToolResult, Some(result.tool_call_id.clone()))
         }
         AgentMessage::BashExecution(bash) => {
-            bash.command.hash(&mut digest);
-            bash.output.hash(&mut digest);
+            content.text("command", &bash.command);
+            content.text("output", &bash.output);
             (WireRole::User, None)
         }
         AgentMessage::Custom(custom) => {
-            custom.custom_type.hash(&mut digest);
-            hash_session_user_content(&custom.content, &mut digest);
+            content.text("customType", &custom.custom_type);
+            session_user_content(&mut content, &custom.content);
             (WireRole::User, None)
         }
         AgentMessage::CompactionSummary(summary) => {
-            summary.summary.hash(&mut digest);
+            content.text("summary", &summary.summary);
             (WireRole::User, None)
         }
     };
     MessageKey {
         role,
         tool_call_id,
-        digest: digest.finish(),
+        content: content.finish(),
     }
 }
 
@@ -1005,19 +1193,19 @@ fn session_message_key(message: &AgentMessage) -> MessageKey {
 /// [`session_message_key`]: a custom loop row crosses to the session shape it
 /// was persisted as before it is fingerprinted.
 fn loop_message_key(message: &uh_agent::types::AgentMessage) -> Option<MessageKey> {
-    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    let mut content = Canonical::default();
     let (role, tool_call_id) = match message {
         uh_agent::types::AgentMessage::Standard(standard) => match standard {
             uh_agent::types::Message::User(user) => {
-                hash_loop_user_content(&user.content, &mut digest);
+                loop_user_content(&mut content, &user.content);
                 (WireRole::User, None)
             }
             uh_agent::types::Message::Assistant(assistant) => {
-                hash_loop_assistant_content(&assistant.content, &mut digest);
+                loop_assistant_content(&mut content, &assistant.content);
                 (WireRole::Assistant, None)
             }
             uh_agent::types::Message::ToolResult(result) => {
-                hash_loop_tool_result_content(&result.content, &mut digest);
+                loop_tool_result_content(&mut content, &result.content);
                 (WireRole::ToolResult, Some(result.tool_call_id.clone()))
             }
         },
@@ -1028,148 +1216,104 @@ fn loop_message_key(message: &uh_agent::types::AgentMessage) -> Option<MessageKe
     Some(MessageKey {
         role,
         tool_call_id,
-        digest: digest.finish(),
+        content: content.finish(),
     })
 }
 
-/// Hash a JSON-valued field (tool-call arguments, an unmodeled block) through
-/// its wire text, so both sides of the uh-core/uh-agent boundary agree.
-fn hash_json<T: serde::Serialize>(value: &T, digest: &mut DefaultHasher) {
-    match serde_json::to_string(value) {
-        Ok(text) => text.hash(digest),
-        Err(_) => "unserializable".hash(digest),
+fn session_user_content(content: &mut Canonical, value: &UserContent) {
+    match value {
+        UserContent::Text(text) => content.text("text", text),
+        UserContent::Blocks(blocks) => session_user_blocks(content, blocks),
     }
 }
 
-fn hash_session_user_content(content: &UserContent, digest: &mut DefaultHasher) {
-    match content {
-        UserContent::Text(text) => {
-            "text".hash(digest);
-            text.hash(digest);
-        }
-        UserContent::Blocks(blocks) => hash_session_user_blocks(blocks, digest),
-    }
-}
-
-fn hash_session_user_blocks(blocks: &[UserContentBlock], digest: &mut DefaultHasher) {
+fn session_user_blocks(content: &mut Canonical, blocks: &[UserContentBlock]) {
     for block in blocks {
         match block {
-            UserContentBlock::Text(text) => {
-                "text".hash(digest);
-                text.text.hash(digest);
-            }
+            UserContentBlock::Text(text) => content.text("text", &text.text),
             UserContentBlock::Image(image) => {
-                "image".hash(digest);
-                image.mime_type.hash(digest);
-                image.data.hash(digest);
+                content.tag("image");
+                content.text("mime", &image.mime_type);
+                content.text("data", &image.data);
             }
-            UserContentBlock::Raw(value) => {
-                "raw".hash(digest);
-                hash_json(value, digest);
-            }
+            UserContentBlock::Raw(value) => content.json("raw", value),
         }
     }
 }
 
-fn hash_session_assistant_content(
+fn session_assistant_content(
+    content: &mut Canonical,
     blocks: &[uh_types::ai::AssistantContentBlock],
-    digest: &mut DefaultHasher,
 ) {
     for block in blocks {
         match block {
-            uh_types::ai::AssistantContentBlock::Text(text) => {
-                "text".hash(digest);
-                text.text.hash(digest);
-            }
+            uh_types::ai::AssistantContentBlock::Text(text) => content.text("text", &text.text),
             uh_types::ai::AssistantContentBlock::Thinking(thinking) => {
-                "thinking".hash(digest);
-                thinking.thinking.hash(digest);
+                content.text("thinking", &thinking.thinking);
             }
             uh_types::ai::AssistantContentBlock::ToolCall(call) => {
-                "call".hash(digest);
-                call.id.hash(digest);
-                call.name.hash(digest);
-                hash_json(&call.arguments, digest);
+                content.tag("call");
+                content.text("id", &call.id);
+                content.text("name", &call.name);
+                content.json("arguments", &call.arguments);
             }
-            uh_types::ai::AssistantContentBlock::Raw(value) => {
-                "raw".hash(digest);
-                hash_json(value, digest);
-            }
+            uh_types::ai::AssistantContentBlock::Raw(value) => content.json("raw", value),
         }
     }
 }
 
-fn hash_loop_user_content(content: &uh_agent::types::UserContent, digest: &mut DefaultHasher) {
-    match content {
-        uh_agent::types::UserContent::Text(text) => {
-            "text".hash(digest);
-            text.hash(digest);
-        }
+fn loop_user_content(content: &mut Canonical, value: &uh_agent::types::UserContent) {
+    match value {
+        uh_agent::types::UserContent::Text(text) => content.text("text", text),
         uh_agent::types::UserContent::Parts(parts) => {
             for part in parts {
                 match part {
-                    uh_agent::types::UserPart::Text(text) => {
-                        "text".hash(digest);
-                        text.text.hash(digest);
-                    }
+                    uh_agent::types::UserPart::Text(text) => content.text("text", &text.text),
                     uh_agent::types::UserPart::Image(image) => {
-                        "image".hash(digest);
-                        image.mime_type.hash(digest);
-                        image.data.hash(digest);
+                        content.tag("image");
+                        content.text("mime", &image.mime_type);
+                        content.text("data", &image.data);
                     }
-                    uh_agent::types::UserPart::Raw(value) => {
-                        "raw".hash(digest);
-                        hash_json(value, digest);
-                    }
+                    uh_agent::types::UserPart::Raw(value) => content.json("raw", value),
                 }
             }
         }
     }
 }
 
-fn hash_loop_assistant_content(
+fn loop_assistant_content(
+    content: &mut Canonical,
     blocks: &[uh_agent::types::AssistantContent],
-    digest: &mut DefaultHasher,
 ) {
     for block in blocks {
         match block {
-            uh_agent::types::AssistantContent::Text(text) => {
-                "text".hash(digest);
-                text.text.hash(digest);
-            }
+            uh_agent::types::AssistantContent::Text(text) => content.text("text", &text.text),
             uh_agent::types::AssistantContent::Thinking(thinking) => {
-                "thinking".hash(digest);
-                thinking.thinking.hash(digest);
+                content.text("thinking", &thinking.thinking);
             }
             uh_agent::types::AssistantContent::ToolCall(call) => {
-                "call".hash(digest);
-                call.id.hash(digest);
-                call.name.hash(digest);
-                hash_json(&call.arguments, digest);
+                content.tag("call");
+                content.text("id", &call.id);
+                content.text("name", &call.name);
+                content.json("arguments", &call.arguments);
             }
         }
     }
 }
 
-fn hash_loop_tool_result_content(
+fn loop_tool_result_content(
+    content: &mut Canonical,
     blocks: &[uh_agent::types::ToolResultContent],
-    digest: &mut DefaultHasher,
 ) {
     for block in blocks {
         match block {
-            uh_agent::types::ToolResultContent::Text(text) => {
-                "text".hash(digest);
-                text.text.hash(digest);
-            }
+            uh_agent::types::ToolResultContent::Text(text) => content.text("text", &text.text),
             uh_agent::types::ToolResultContent::Image(image) => {
-                "image".hash(digest);
-                image.mime_type.hash(digest);
-                image.data.hash(digest);
+                content.tag("image");
+                content.text("mime", &image.mime_type);
+                content.text("data", &image.data);
             }
-            uh_agent::types::ToolResultContent::Raw(value) => {
-                "raw".hash(digest);
-                hash_json(value, digest);
-            }
+            uh_agent::types::ToolResultContent::Raw(value) => content.json("raw", value),
         }
     }
 }
@@ -2161,5 +2305,150 @@ state
         for message in &first[1..] {
             assert!(wire_text(message).contains("<acp"), "{}", wire_text(message));
         }
+    }
+
+    // -- Review rev2 rounds: R2, R3, R10, R11, R12 --------------------------
+
+    /// R2: the diagnostic fires on the ambiguous case it exists for — same
+    /// role, same `toolCallId`, different content — and stays quiet on the
+    /// benign ones. The old code was the exact inverse.
+    #[test]
+    fn the_mismatch_predicate_is_the_ambiguous_case_only() {
+        let row_key = session_message_key(&session_user("served body"));
+        let other_user = session_message_key(&session_user("another body"));
+        assert!(
+            mismatch_is_ambiguous(&row_key, &other_user),
+            "same role, different content is the ambiguous case"
+        );
+        let tool_a = session_message_key(&session_tool_result("call-A", "body"));
+        let tool_b = session_message_key(&session_tool_result("call-B", "body"));
+        assert!(!mismatch_is_ambiguous(&tool_a, &tool_b), "another call is benign");
+        assert!(!mismatch_is_ambiguous(&row_key, &tool_a), "another role is benign");
+    }
+
+    /// R3 (E6): after an in-run fold the loop still carries a stale copy of a
+    /// covered row whose bytes equal a still-served row. Occurrences pair from
+    /// the END, so the stale copy is untagged and the served row keeps its ref.
+    #[test]
+    fn a_stale_copy_never_takes_the_served_rows_ref() {
+        let context = context(
+            vec![
+                session_custom(crate::context::CONTEXT_FOLD, "<context-fold b1 m00004\u{2013}m00010> summary"),
+                session_user("SAME"),
+            ],
+            // The fold line is a served row with no ref (not addressable); the
+            // one served row that carries a ref is the SECOND occurrence.
+            vec![served_row(None, "fold-line", 0), served_row(Some("m00012"), "r12", 1)],
+        );
+        let converted = loop_convert_to_llm_ai_with_context(
+            vec![loop_user("SAME"), loop_user("SAME")],
+            Some(&context),
+            true,
+        );
+        assert_eq!(converted.len(), 2);
+        assert!(
+            !wire_text(&converted[0]).contains("m00012"),
+            "the stale copy consumed the served row's ref: {}",
+            wire_text(&converted[0])
+        );
+        assert!(
+            wire_text(&converted[1]).contains(">m00012</acp>"),
+            "the served occurrence lost its ref: {}",
+            wire_text(&converted[1])
+        );
+    }
+
+    /// R11: the identity is a length-prefixed canonical encoding, so two
+    /// different block splits can never encode to the same bytes (the failure
+    /// a bare digest already has once it collides).
+    #[test]
+    fn the_identity_encoding_is_unambiguous() {
+        let mut split_a = Canonical::default();
+        split_a.text("text", "ab");
+        split_a.text("text", "c");
+        let mut split_b = Canonical::default();
+        split_b.text("text", "a");
+        split_b.text("text", "bc");
+        assert_ne!(
+            split_a.finish(),
+            split_b.finish(),
+            "concatenated blocks must not share an identity"
+        );
+    }
+
+    /// R10: the `tokens=` tag counts what the MODEL reads. A large tool result
+    /// rendered as a pointer is tagged with the pointer's size, not the
+    /// 14 000-token body it no longer serves.
+    #[test]
+    fn the_tag_counts_the_rendered_pointer_not_the_body() {
+        let body = "y".repeat(20_000);
+        let context = context(
+            vec![AgentMessage::ToolResult(uh_types::ai::ToolResultMessage {
+                tool_call_id: "call-1".to_string(),
+                tool_name: "ipython".to_string(),
+                content: vec![text_block(body.clone())],
+                details: None,
+                is_error: false,
+                timestamp: 1,
+                rest: serde_json::Map::default(),
+            })],
+            vec![served_row(Some("m00009"), "t1", 0)],
+        );
+        let converted = loop_convert_to_llm_ai_with_context(
+            vec![loop_tool_result("call-1", &body)],
+            Some(&context),
+            true,
+        );
+        let text = wire_text(&converted[0]);
+        let tagged = text
+            .split("<acp tokens=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .and_then(|tokens| tokens.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("a token figure: {text}"));
+        assert!(
+            tagged < 200,
+            "the tag describes the pointer, not the 5 000-token body: {tagged} ({text})"
+        );
+    }
+
+    /// R12: the untagged-served-row counter is what makes a systematic pairing
+    /// gap (an assistant row carrying a block the loop vocabulary cannot model)
+    /// visible instead of silent.
+    #[test]
+    fn served_rows_without_a_tag_are_counted() {
+        let raw_row = AgentMessage::Assistant(uh_types::ai::AssistantMessage {
+            content: vec![uh_types::ai::AssistantContentBlock::Raw(
+                serde_json::json!({ "type": "unmodeled" }),
+            )],
+            ..serde_json::from_value(serde_json::json!({
+                "role": "assistant",
+                "content": [],
+                "api": "openai-completions",
+                "provider": "openai",
+                "model": "test",
+                "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+                "stopReason": "stop",
+                "timestamp": 0
+            }))
+            .expect("assistant")
+        });
+        let context = context(
+            vec![raw_row, session_user("shown")],
+            vec![served_row(Some("m00001"), "r1", 0), served_row(Some("m00002"), "r2", 1)],
+        );
+        let loop_messages = vec![loop_assistant("modeled text"), loop_user("shown")];
+        let mut served = ServedRows::new(&context, &loop_messages);
+        let mut cursor = 0usize;
+        for (index, message) in loop_messages.iter().enumerate() {
+            if served.take(message, &mut cursor, index).is_some() {
+                served.note_tagged();
+            }
+        }
+        assert_eq!(
+            served.report_untagged(),
+            1,
+            "the assistant row with an unmodeled block stays untagged and is counted"
+        );
     }
 }

@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use crate::abort::{AbortController, AbortSignal};
 use crate::agent_loop::{
     AgentEventSink, AgentLoopConfig, BeforeToolCallFn, ConvertToLlmFn, GetContinuationMessagesFn,
-    OutputLimitMessageFn, PollMessagesFn, ShouldStopAfterTurnFn, ShouldStopBeforeTurnFn,
-    TransformContextFn,
+    OutputLimitMessageFn, PollMessagesFn, RefreshContextFn, ShouldStopAfterTurnFn,
+    ShouldStopBeforeTurnFn, TransformContextFn,
 };
 use crate::stream::StreamFn;
 use crate::types::{AgentEvent, AgentMessage, Model, ToolExecutionMode, Usage};
@@ -357,6 +357,18 @@ impl AgentInner {
         };
         let continuation = self.get_continuation_messages.lock().unwrap().clone();
         let should_stop_after_turn = self.should_stop_after_turn.lock().unwrap().clone();
+        // The transcript snapshot the run serves at each turn boundary: a
+        // rebuild installed mid-run (ACP fold/expansion, base compaction)
+        // replaces the agent state, and the loop must re-read it or keep
+        // serving the rows the session already masked.
+        let refresh_inner = Arc::clone(self);
+        let refresh = {
+            Arc::new(move || {
+                let inner = Arc::clone(&refresh_inner);
+                Box::pin(async move { Some(inner.shared.lock().await.state.messages.clone()) })
+                    as crate::BoxFut<'static, Option<Arc<Vec<AgentMessage>>>>
+            }) as RefreshContextFn
+        };
 
         // A routed run serves every LLM request on the override model with
         // its own thinking level (TS `createLoopConfig`'s `modelOverride`
@@ -383,6 +395,7 @@ impl AgentInner {
         config
             .output_limit_message
             .clone_from(&self.output_limit_message);
+        config.refresh_context = Some(refresh);
         config.tool_execution = self.tool_execution;
         config.before_tool_call.clone_from(&self.before_tool_call);
         config

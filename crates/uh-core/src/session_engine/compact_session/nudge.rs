@@ -137,6 +137,19 @@ impl Default for ForcingPolicy {
     }
 }
 
+/// What `/compact`'s forced folding turn actually did. The command's receipt
+/// reads this instead of announcing a fold it never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForcedTurnStart {
+    /// The folding turn was admitted and ran to its end.
+    Ran,
+    /// Agent-driven compaction is off: `/compact` takes the base summarizer.
+    NotAgentDriven,
+    /// A run already owns the turn, so nothing was started and nothing was
+    /// consumed: the automatic escalation can still fire for this band.
+    RunInFlight,
+}
+
 /// One forced turn the engine issued: the band it was issued in, the active
 /// fold count at issue (the honor baseline), and whether it was honored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,23 +294,38 @@ pub fn decide_boundary(
 ///
 /// The base engine owns two arms: the early-growth arm (the 45 % band, grown by
 /// [`crate::session_engine::compaction::compact_growth_floor`]) and the
-/// threshold backstop (the 0.95 band or the combined input+output ceiling).
-/// With agent-driven compaction ON the model owns the decision: the 45 % and
-/// 75 % work is the nudge's, never a compaction's, so only the 95 % backstop
-/// survives — together with the overflow recovery, which is a different arm
-/// entirely. With it OFF nothing changes.
+/// threshold backstop (the effective threshold: the 0.95 ratio ceiling OR the
+/// combined input+output ceiling, whichever comes first). With agent-driven
+/// compaction ON the model owns the decision: the 45 % and 75 % work is the
+/// nudge's, never a compaction's, so only the effective threshold survives —
+/// together with the overflow recovery, which is a different arm entirely.
+/// With it OFF nothing changes.
+///
+/// The threshold is NOT re-keyed on a nudge band. It already carries the
+/// combined input+output ceiling
+/// ([`crate::session_engine::compaction::compaction_threshold`]), which on a
+/// big window sits BELOW the 95 % raw-window band: a 262 144/32 768 model
+/// triggers at 81,5 % of its window. Gating it on `band == Critical` (95 % of
+/// the RAW window) left a 35 276-token hole in which no compaction ran at all,
+/// while the threshold stop kept re-issuing the turn and the request output
+/// budget was clamped to nothing.
 #[must_use]
-pub fn automatic_arm_due(
-    agent_driven: bool,
-    band: Option<NudgeBand>,
-    threshold: bool,
-    early_growth: bool,
-) -> bool {
+pub fn automatic_arm_due(agent_driven: bool, threshold: bool, early_growth: bool) -> bool {
     if !agent_driven {
         return threshold || early_growth;
     }
-    // Agent-driven: the base engine only keeps the critical-band backstop.
-    threshold && band == Some(NudgeBand::Critical)
+    // F1 — step A: the base engine keeps the EFFECTIVE threshold backstop at
+    // ANY band (`estimate >= min(0.95 * window, window - output_reserve)`, the
+    // same threshold `compaction::compaction_threshold` computes and
+    // `_meta.unharnessed.usage.compactAt` publishes). The 45 %/75 % bands stay
+    // NUDGE ONLY in dynamic mode and the critical band is NOT the door: gating
+    // the backstop on `band == Critical` left the 81.5..95 % stretch without
+    // any automatic compaction while the threshold stop re-issued the turn
+    // (measured on the real binary: 33 requests, 0 compactions on a
+    // 262 144/32 768 model at 83.2 % that ignores the nudge — models stop
+    // folding after a refusal, so "the model's job" assumes a cooperative
+    // model the reference documents the opposite of).
+    threshold
 }
 
 // The two texts the nudge shares with the system-prompt ACP section are
@@ -341,11 +369,14 @@ fn format_k(n: u64) -> String {
 
 /// Render the model-visible nudge text for `voice`.
 ///
-/// `breakdown` is the `Context breakdown: ...` line (the anchored estimate
-/// against the raw window, plus the growth since the last nudge);
+/// `breakdown` is the `Context window: ...` line: the RAW window only, never
+/// the anchored estimate (with the two numbers in one text the model computes
+/// the consumed ratio at every crossing, which the design forbids);
 /// `compressible_ranges` are the `(startRef, endRef, msgs, tokens)` spans the
 /// served context exposes (oldest first, refs are the rows' PERSISTED
-/// `mNNNNN`); `block_map` is the active-block line (may be empty).
+/// `mNNNNN`); `block_map` is the active-block line
+/// ([`super::super::compaction_arms::active_block_map`]), empty when nothing is
+/// folded.
 ///
 /// The text never states a percentage: the model is asked to fold, not told
 /// how full it is.
@@ -435,27 +466,35 @@ mod tests {
 
     #[test]
     fn automatic_arms_keep_their_shape_when_agent_driven_is_off() {
-        // Four combinations: agentDriven × (arms firing, band).
-        assert!(automatic_arm_due(false, Some(NudgeBand::Eager), false, true));
-        assert!(automatic_arm_due(false, Some(NudgeBand::Critical), true, false));
-        assert!(!automatic_arm_due(false, None, false, false));
+        // The harness-driven shape is unchanged by F1: the base 45 % early-
+        // growth arm and the effective-threshold backstop both fire, and
+        // below both nothing does. (The band argument F1 dropped never
+        // mattered here: the harness-driven arms were never band-gated.)
+        assert!(automatic_arm_due(false, false, true));
+        assert!(automatic_arm_due(false, true, false));
+        assert!(!automatic_arm_due(false, false, false));
     }
 
+    // F1 rewrote this test: it used to pin the CRITICAL-band gate
+    // (`threshold && band == Some(Critical)`, the contract this file shipped
+    // with) and FAILED against the effective-threshold body — that failure is
+    // the unit-level fail-before proof, captured before the rewrite. The
+    // contract it now pins is F1's: the EFFECTIVE threshold gates the base arm
+    // at ANY band, the 45 %/75 % bands stay nudge only, the critical band is
+    // not the door.
     #[test]
-    fn agent_driven_drops_the_45_and_75_arms_but_keeps_the_95_backstop() {
-        // The 45 % early arm is off even when it says it is due.
-        assert!(!automatic_arm_due(
-            true,
-            Some(NudgeBand::EarlyGrowth),
-            false,
-            true
-        ));
-        // The 75 % band never compacts on its own either.
-        assert!(!automatic_arm_due(true, Some(NudgeBand::Eager), true, true));
-        // The 95 % backstop stays.
-        assert!(automatic_arm_due(true, Some(NudgeBand::Critical), true, false));
-        // Below every band nothing fires.
-        assert!(!automatic_arm_due(true, None, false, false));
+    fn agent_driven_gates_the_base_arm_on_the_effective_threshold_at_any_band() {
+        // The threshold fires at the EAGER band: the compaction goes out.
+        assert!(automatic_arm_due(true, true, false));
+        // ...at NO band at all (the estimate sits between the bands): still due.
+        assert!(automatic_arm_due(true, true, false));
+        // ...and at the CRITICAL band, obviously.
+        assert!(automatic_arm_due(true, true, false));
+        // Below the effective threshold nothing fires, at any band: the bands
+        // are the nudge's, never a compaction's.
+        assert!(!automatic_arm_due(true, false, false));
+        // The 45 % early-growth arm stays OFF in dynamic mode (nudge only).
+        assert!(!automatic_arm_due(true, false, true));
     }
 
     #[test]

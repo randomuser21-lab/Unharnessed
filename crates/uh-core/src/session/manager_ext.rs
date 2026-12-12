@@ -56,7 +56,7 @@ impl SessionManager {
     ///
     /// Returns the underlying I/O error when the durable append fails.
     pub fn append_git_state(&mut self, git: GitContext) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::GitState {
             payload: GitStateEntry { git },
@@ -116,7 +116,7 @@ impl SessionManager {
         display: bool,
         details: Option<serde_json::Value>,
     ) -> std::io::Result<String> {
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::CustomMessage {
             payload: CustomMessageEntry {
@@ -149,7 +149,7 @@ impl SessionManager {
             self.get_entry_by_id(target_id).is_some(),
             "Entry {target_id} not found"
         );
-        let base = self.next_base();
+        let base = self.next_base()?;
         let id = base.id.clone().unwrap_or_default();
         self.append_entry(FileEntry::Label {
             payload: LabelEntry {
@@ -281,13 +281,23 @@ mod tests {
         let mut manager = SessionManager::persisted(tmp.path(), &dir);
         let a = manager.append_message(user("first")).unwrap();
         let b = manager.append_message(assistant()).unwrap();
-        assert_eq!(manager.get_branch(None).len(), 2);
+        // The branch counts the writer's ordinal reservation as the row it is
+        // (W17 J1 journals it before the first attribution); the payload rows
+        // are the two messages.
+        let payload_rows = |manager: &SessionManager| {
+            manager
+                .get_branch(None)
+                .into_iter()
+                .filter(|entry| crate::session::seq_watermark_through(entry).is_none())
+                .count()
+        };
+        assert_eq!(payload_rows(&manager), 2);
         // Branch from a: the path is just [a].
         manager.branch(&a);
-        assert_eq!(manager.get_branch(None).len(), 1);
+        assert_eq!(payload_rows(&manager), 1);
         // Append after branching creates a sibling of b.
         let c = manager.append_message(user("again")).unwrap();
-        assert_eq!(manager.get_branch(None).len(), 2);
+        assert_eq!(payload_rows(&manager), 2);
         assert!(manager.get_entry_by_id(&c).is_some());
         // b still exists (sibling branch).
         assert!(manager.get_entry_by_id(&b).is_some());
