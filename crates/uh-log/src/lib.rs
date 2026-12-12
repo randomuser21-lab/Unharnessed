@@ -21,23 +21,51 @@
 //! - **Reserved keys.** `ts`, `level`, `target`, `msg`, `pid`, `file`,
 //!   `line` are the sink's; a caller field of the same name is dropped so an
 //!   entry can never be misclassified. `msg` is present only when the event
-//!   carries a message.
+//!   carries a message, and the raw `message` key is folded into it. A
+//!   `span_end` line carries `ts`, `event`, `name`, `duration_ms` and the
+//!   span's fields, and those four always win over a field of the same name.
+//! - **Bounded.** No field value is kept beyond 4 KiB (it is cut and marked),
+//!   and at most 4096 spans stay open; past that the oldest is forgotten.
+//! - **Synchronous.** Records are written with one `write_all` on the calling
+//!   thread and never buffered, so there is nothing to flush at exit and no
+//!   guard to keep alive. A `process::abort`, a `SIGKILL` or an unwinding
+//!   panic still loses what was never written, including the `span_end` of
+//!   every span still open at that moment.
+//! - **No span context.** `enter`/`exit`, `follows_from` and the parent of a
+//!   span are not tracked: `Span::current()` is always empty, and neither an
+//!   event nor a `span_end` carries a span id to correlate them by.
 //!
 //! Configuration (environment, read once at [`init_with_agent_dir`]):
 //!
-//! - `UNHARNESSED_LOG`: `off`, `error`, `warn`, `info` (default), `debug`,
-//!   `trace`, or a comma-separated directive list
-//!   (`info,uh_core::mcp=debug`); a bare level sets the default, `target=level`
-//!   overrides one target subtree (longest prefix wins).
-//! - `UNHARNESSED_LOG_DIR`: the log directory instead of
-//!   `<agentDir>/logs` (tests, isolated runs).
+//! - `UNHARNESSED_LOG`: `off` (or `none`), `error`, `warn`, `info` (default),
+//!   `debug`, `trace`, the numbers `0`..`5`, or a comma-separated directive
+//!   list (`info,uh_core::mcp=debug`); a bare level sets the default, the last
+//!   one in the list winning, and `target=level` overrides one target subtree
+//!   (longest prefix wins). A directive target is a `module_path`, so it uses
+//!   underscores, not the crate's Cargo name (`uh_core`, never `uh-core`), and
+//!   it covers a subtree on a `::` segment boundary (`uh_core::mcp` covers
+//!   `uh_core::mcp::manager`, not `uh_core::mcp2`). Unlike `EnvFilter`, a list
+//!   made only of directives still logs `info` everywhere else, a bare target
+//!   (`uh_core::mcp`) and an empty level (`uh_core::mcp=`) are not accepted,
+//!   and there is no span/field syntax. Anything the parser cannot use is
+//!   reported in the log itself as a `log_config_rejected` warning; a value
+//!   that is not valid UTF-8 falls back to `info` like an unset one.
+//! - `UNHARNESSED_LOG_DIR`: the log directory instead of `<agentDir>/logs`
+//!   (tests, isolated runs); a blank value counts as unset, and a relative one
+//!   is resolved against the directory the process started in.
 //! - `UNHARNESSED_LOG_MAX_BYTES`: the rotation cap in bytes (default 20 MiB).
 //! - `UNHARNESSED_LOG_KEEP`: the number of numbered archives kept (default 5).
+//! - `UNHARNESSED_LOG_MAX_ARCHIVES`: how many archives a restart reads back to
+//!   resume the byte counter (default: `UNHARNESSED_LOG_KEEP`).
 //!
 //! Event naming: the `event` field is the stable, lowercase, snake-case
 //! handle (`session_created`, `request_end`, `tool_end`, ...); the `target`
 //! is the module path. Per-token and per-frame events are forbidden: the log
 //! is for the harness's lifecycle, not for the stream's contents.
+//!
+//! Only primitives keep their JSON type: a `str`, `bool`, `i64`, `u64` or
+//! finite `f64` lands as itself, everything else (a `?value`, an error, a
+//! non-finite float) lands as its `Debug` text in a string.
 
 mod filter;
 mod subscriber;
