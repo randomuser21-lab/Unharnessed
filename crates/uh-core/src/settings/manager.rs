@@ -134,15 +134,19 @@ pub(super) fn load_scope(
             return (Settings::default(), Some(message));
         }
     };
-    // Migrate the raw document, then load leniently.
-    let migrated = match value {
-        serde_json::Value::Object(mut map) => {
-            migrate(&mut map);
-            serde_json::Value::Object(map)
-        }
-        other => other,
+    // Migrate the raw document, then load leniently. A present document that
+    // is not an object is a load error, not a silent default: its fields are
+    // unreachable, and the caller must know before overwriting it.
+    let serde_json::Value::Object(mut map) = value else {
+        let message = "the settings file must contain a JSON object".to_string();
+        errors.push(SettingsError {
+            scope,
+            message: message.clone(),
+        });
+        return (Settings::default(), Some(message));
     };
-    (from_value_lenient(&migrated), None)
+    migrate(&mut map);
+    (from_value_lenient(&serde_json::Value::Object(map)), None)
 }
 
 /// The load log's path rendering: an absent path logs empty, never `None`.

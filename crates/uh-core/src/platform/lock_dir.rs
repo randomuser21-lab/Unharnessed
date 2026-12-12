@@ -15,7 +15,9 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// Minimum staleness threshold, like proper-lockfile's floor.
@@ -54,10 +56,24 @@ fn set_mtime(path: &Path, tv_sec: i64, tv_nsec: i64) -> io::Result<()> {
 }
 
 /// An exclusive cross-process lock on `{path}.lock`, released on drop by
-/// removing the directory.
+/// removing the directory it created.
 #[derive(Debug)]
 pub struct LockDir {
     path: PathBuf,
+    /// `(device, inode)` of the directory this guard created: a lock
+    /// reclaimed and re-created by another process has another identity and
+    /// is not ours to remove (the mtime alone cannot tell a takeover from a
+    /// refreshed hold).
+    identity: (u64, u64),
+    /// The mtime this guard last wrote, as the filesystem recorded it. A
+    /// different value at release means another holder touched the lock
+    /// since: removing it would delete theirs.
+    mtime: Mutex<(i64, i64)>,
+}
+
+/// The error of an operation on a lock another process took over.
+fn taken_over(path: &Path) -> io::Error {
+    io::Error::other(format!("lock was taken over: {}", path.display()))
 }
 
 impl LockDir {
@@ -106,7 +122,7 @@ impl LockDir {
         let path = Self::path_for(file);
         let stale_after = stale_after.max(MIN_STALE);
         match Self::create(&path) {
-            Ok(()) => Ok(LockDir { path }),
+            Ok(guard) => Ok(guard),
             // Only an existing path is a lock collision; any other failure
             // (missing parent, permissions) is a real error, like the TS
             // protocol's non-EEXIST path - never masked as contention.
@@ -115,7 +131,7 @@ impl LockDir {
                 // The judge path removed (or raced away) the incumbent: one
                 // fresh attempt; a reappearing rival is contention.
                 match Self::create(&path) {
-                    Ok(()) => Ok(LockDir { path }),
+                    Ok(guard) => Ok(guard),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
@@ -130,15 +146,65 @@ impl LockDir {
     }
 
     /// The mkdir is the acquisition signal: EEXIST is the only collision.
-    fn create(path: &Path) -> io::Result<()> {
+    fn create(path: &Path) -> io::Result<Self> {
         fs::create_dir(path)?;
-        let (sec, nanos) = probe_mtime();
-        if let Err(error) = set_mtime(path, sec, nanos) {
+        let created = Self::adopt(path);
+        if created.is_err() {
             // Never leave a lock artifact behind a failed probe.
             let _ = fs::remove_dir(path);
-            return Err(error);
         }
+        created
+    }
+
+    /// Record the identity and mtime of the directory just created, after
+    /// writing the freshness probe.
+    fn adopt(path: &Path) -> io::Result<Self> {
+        let (sec, nanos) = probe_mtime();
+        set_mtime(path, sec, nanos)?;
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(LockDir {
+            path: path.to_path_buf(),
+            identity: (metadata.dev(), metadata.ino()),
+            mtime: Mutex::new((metadata.mtime(), metadata.mtime_nsec())),
+        })
+    }
+
+    /// Bump the lock's mtime so a long hold (a paused or swapped-out holder)
+    /// is not judged stale, and fail when the directory is no longer the one
+    /// this guard created. Call it before each write under the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the lock directory is gone, or an error
+    /// when another process took it over.
+    pub fn refresh(&self) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if (metadata.dev(), metadata.ino()) != self.identity {
+            return Err(taken_over(&self.path));
+        }
+        let (sec, nanos) = probe_mtime();
+        set_mtime(&self.path, sec, nanos)?;
+        let metadata = fs::symlink_metadata(&self.path)?;
+        // Re-check: a takeover between the first stat and the bump must not
+        // be recorded as ours.
+        if (metadata.dev(), metadata.ino()) != self.identity {
+            return Err(taken_over(&self.path));
+        }
+        *self.mtime.lock().unwrap_or_else(PoisonError::into_inner) =
+            (metadata.mtime(), metadata.mtime_nsec());
         Ok(())
+    }
+
+    /// Whether the lock directory is still the one this guard created: same
+    /// identity, and an mtime this guard wrote (a reclaimed lock may reuse the
+    /// inode, but not its mtime).
+    #[must_use]
+    pub fn still_held(&self) -> bool {
+        let expected = *self.mtime.lock().unwrap_or_else(PoisonError::into_inner);
+        fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            (metadata.dev(), metadata.ino()) == self.identity
+                && (metadata.mtime(), metadata.mtime_nsec()) == expected
+        })
     }
 
     /// Decide the fate of an incumbent at `path`. Returns only when the
@@ -203,21 +269,68 @@ impl LockDir {
             && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
     }
 
-    /// Release: remove the lock directory. A missing directory means someone
-    /// else already reclaimed it (e.g. a stale takeover) - matching the TS
-    /// release, which tolerates ENOENT. Other failures are surfaced to the
-    /// trace log; `Drop` cannot propagate.
+    /// Release: remove the lock directory this guard created. A missing
+    /// directory means someone else already reclaimed it (e.g. a stale
+    /// takeover) - matching the TS release, which tolerates ENOENT. A
+    /// directory whose identity or mtime is no longer ours belongs to a new
+    /// holder and is left alone. Other failures are surfaced to the trace
+    /// log; `Drop` cannot propagate.
     pub fn release(&self) {
-        if let Err(error) = fs::remove_dir(&self.path) {
-            if error.kind() != io::ErrorKind::NotFound {
+        let metadata = match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
                 tracing::warn!(
                     event = "lock_release",
                     path = %self.path.display(),
                     "failed to release lock: {error}"
                 );
+                return;
             }
-        } else {
-            tracing::debug!(event = "lock_release", path = %self.path.display());
+        };
+        if (metadata.dev(), metadata.ino()) != self.identity {
+            tracing::warn!(
+                event = "lock_release",
+                path = %self.path.display(),
+                "lock was taken over; not removing it"
+            );
+            return;
+        }
+        // TOCTOU: re-read right before the removal. A different mtime means
+        // another holder refreshed or re-created the lock since this guard
+        // last wrote it; removing it would delete theirs.
+        let expected = *self.mtime.lock().unwrap_or_else(PoisonError::into_inner);
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata)
+                if (metadata.dev(), metadata.ino()) == self.identity
+                    && (metadata.mtime(), metadata.mtime_nsec()) == expected => {}
+            Ok(_) => {
+                tracing::warn!(
+                    event = "lock_release",
+                    path = %self.path.display(),
+                    "lock changed since it was acquired; not removing it"
+                );
+                return;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(
+                    event = "lock_release",
+                    path = %self.path.display(),
+                    "failed to release lock: {error}"
+                );
+                return;
+            }
+        }
+        match fs::remove_dir(&self.path) {
+            Ok(()) => tracing::debug!(event = "lock_release", path = %self.path.display()),
+            // Released by someone else first: the TS release tolerates it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                event = "lock_release",
+                path = %self.path.display(),
+                "failed to release lock: {error}"
+            ),
         }
     }
 }
@@ -299,6 +412,49 @@ mod tests {
         assert!(metadata.is_dir());
         drop(guard);
         assert!(!stale.exists());
+    }
+
+    /// How it can fail: a lock reclaimed and re-created by another process
+    /// (a different directory) is refreshed or removed by the old guard,
+    /// clobbering the new holder.
+    #[test]
+    fn a_taken_over_lock_is_neither_refreshed_nor_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        std::fs::write(&file, "{}").unwrap();
+        let guard = LockDir::acquire(&file, MIN_STALE).unwrap();
+        // Replace the lock directory with another one (a different inode),
+        // as a stale takeover does.
+        let takeover = dir.path().join("takeover");
+        std::fs::create_dir(&takeover).unwrap();
+        std::fs::rename(&takeover, lock_of(&file)).unwrap();
+        assert!(!guard.still_held());
+        assert!(guard.refresh().is_err());
+        drop(guard);
+        assert!(
+            lock_of(&file).exists(),
+            "the new holder's lock must survive the old guard's drop"
+        );
+        std::fs::remove_dir(lock_of(&file)).unwrap();
+    }
+
+    /// How it can fail: a long hold (paused, swapped out) is judged stale
+    /// because nothing renews its mtime.
+    #[test]
+    fn refresh_renews_a_long_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        std::fs::write(&file, "{}").unwrap();
+        let guard = LockDir::acquire(&file, MIN_STALE).unwrap();
+        // Age the lock as a long pause would, then renew it.
+        set_mtime(&lock_of(&file), 1, 0).unwrap();
+        guard.refresh().unwrap();
+        let metadata = std::fs::metadata(lock_of(&file)).unwrap();
+        assert!(
+            metadata.mtime() > 1,
+            "refresh must move the mtime past the aged value"
+        );
+        assert!(guard.still_held(), "the refreshed lock is still ours");
     }
 
     #[test]

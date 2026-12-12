@@ -225,7 +225,9 @@ pub(super) async fn handle_request(
     });
     let answer = match task.await {
         Ok(Ok(view)) => jsonrpc::response(id, &view),
-        Ok(Err(details)) => super::mcp::invalid_params(id, &details),
+        // `invalid_params` is reserved for `parse_set`; a storage failure
+        // (lock, I/O, corrupt file) is an internal error, not a bad request.
+        Ok(Err(details)) => jsonrpc::error_response(id, jsonrpc::INTERNAL_ERROR, &details, None),
         Err(_) => {
             jsonrpc::error_response(id, jsonrpc::INTERNAL_ERROR, "settings task failed", None)
         }
@@ -346,11 +348,14 @@ fn view(settings: &SettingsManager) -> Value {
         "mcpServers".to_string(),
         effective.get("mcpServers").cloned().unwrap_or(Value::Null),
     );
-    let restart: Vec<&str> = KEYS
+    let mut restart: Vec<&str> = KEYS
         .iter()
         .filter(|key| key.restart)
         .map(|key| key.name)
         .collect();
+    // Read-only through `set`, but the CLI changes it: the new server map
+    // applies when the agent next starts.
+    restart.push("mcpServers");
     // A scope that failed to parse left its typed settings at the defaults;
     // without this the page cannot be told from a fresh install. The load
     // detail is already in `errors()`, so pass it through verbatim.
@@ -396,6 +401,7 @@ fn defaults() -> Value {
         "images.autoResize": true,
         "images.blockImages": false,
         "modelInstructions": [],
+        "mcpServers": {},
     })
 }
 
