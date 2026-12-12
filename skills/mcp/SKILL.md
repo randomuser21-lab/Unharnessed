@@ -13,6 +13,6 @@ await mcp.list_tools("notion")
 await mcp.call_tool("notion", "notion-search", {"query": "roadmap"})
 ```
 
-You cannot connect a service or use its keys: if one is missing, tell the user to connect it.
+You cannot add a server or its credentials: if one is missing, the user has to declare it (`mcpServers` in settings.json, or `unharnessed mcp add`).
 
 When not to use: `list_tools` to print every schema; search for the tool you need instead.

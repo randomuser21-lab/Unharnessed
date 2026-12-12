@@ -299,11 +299,13 @@ await mcp.call_tool("notion", "notion-search", {"query": "roadmap"})
 ```
 
 ```bash
-unharnessed mcp add docs --url https://example.com/mcp --oauth          # HTTP
-unharnessed mcp add fs -- npx -y @modelcontextprotocol/server-filesystem .  # stdio
+unharnessed mcp add docs --url https://example.com/mcp --bearer-token-env-var MCP_TOKEN  # HTTP
+unharnessed mcp add fs -- npx -y @modelcontextprotocol/server-filesystem .               # stdio
 ```
 
-MCP servers can also be configured in `~/.unharnessed/settings.json`.
+`--url` takes an https endpoint, or plain http only toward a loopback or
+private host. MCP servers can also be configured in
+`~/.unharnessed/settings.json`.
 
 ---
 
@@ -320,10 +322,10 @@ provider-specific SDKs: the same one client speaks to every endpoint.
 The only models that exist are the ones you declare in
 `~/.unharnessed/models.json` (parsed by `crates/uh-core/src/models/custom.rs`):
 there is no remote model catalog, no embedded model assets and no
-`models_generated.rs`. The former `uh-models` crate was removed; its generic
-cache/fetch/bundled/offline machinery now lives in `crates/uh-core/src/mcp/catalog/`
-and serves the MCP service catalog. A local `~/.unharnessed/models.json` is the
-only source of models.
+`models_generated.rs`. The former `uh-models` crate was removed, and the
+external MCP service catalog that its generic cache/fetch machinery later
+served is gone too: only servers you declare are dispatchable. A local
+`~/.unharnessed/models.json` is the only source of models.
 
 ### When a provider fails
 

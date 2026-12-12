@@ -11,16 +11,7 @@ use uh_core::mcp::{EnvRef, McpServerConfig};
 use uh_core::settings::SettingsStorage;
 
 fn is_valid_server_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphanumeric() => {}
-        _ => return false,
-    }
-    let rest = chars.count();
-    rest <= 63
-        && name[1..]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    McpServerConfig::is_valid_server_name(name)
 }
 
 fn is_valid_env_name(value: &str) -> bool {
@@ -145,19 +136,30 @@ fn parse_global_mcp_servers(
     };
     Ok(entries
         .iter()
-        .filter_map(
-            |(name, config)| match serde_json::from_value(config.clone()) {
-                Ok(parsed) => Some((name.clone(), parsed)),
-                Err(error) => {
-                    tracing::warn!(
-                        event = "mcp_error",
-                        server = %name,
-                        "ignoring invalid MCP server config: {error}"
-                    );
-                    None
-                }
-            },
-        )
+        .filter_map(|(name, config)| {
+            // The warning says the server and a short category only: the
+            // serde message quotes the offending value, which may be a
+            // credential, and this line reaches the terminal and the log.
+            let Ok(parsed) = serde_json::from_value::<McpServerConfig>(config.clone()) else {
+                tracing::warn!(
+                    event = "mcp_error",
+                    server = %name,
+                    reason = "invalid config",
+                    "ignoring invalid MCP server config"
+                );
+                return None;
+            };
+            if parsed.validate(name).is_err() {
+                tracing::warn!(
+                    event = "mcp_error",
+                    server = %name,
+                    reason = "invalid config",
+                    "ignoring invalid MCP server config"
+                );
+                return None;
+            }
+            Some((name.clone(), parsed))
+        })
         .collect())
 }
 
@@ -253,7 +255,9 @@ fn apply_set(
     let Some(map) = servers.as_object_mut() else {
         bail!("the mcpServers setting must be a JSON object");
     };
-    let Some(existing) = map.get(name) else {
+    // A `null` entry is unset, not an existing server (the loader treats it
+    // that way), so it neither blocks the add nor needs `--force`.
+    let Some(existing) = map.get(name).filter(|value| !value.is_null()) else {
         map.insert(name.to_string(), value.clone());
         return Ok(SetOutcome::Added);
     };
@@ -339,6 +343,9 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             let config = servers
                 .get(name)
                 .ok_or_else(|| anyhow!("MCP server \"{name}\" was not found."))?;
+            config
+                .validate(name)
+                .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
             Ok(format!("{name}: {}", config.server_type()))
         }
         "remove" => {
@@ -349,18 +356,23 @@ fn run_mcp_management_command_inner(args: &[String]) -> Result<String> {
             if remove_global_mcp_server(name)? == RemoveOutcome::NotFound {
                 bail!("MCP server \"{name}\" was not found.");
             }
-            // No credential cleanup: a bound `mcp:<name>` credential in the
-            // auth store is left in place, not revoked by removing the entry.
+            // Only the settings entry goes: `AuthStorage` in this binary is
+            // an in-memory shim that ignores auth.json, so nothing stored is
+            // deleted or revoked here.
             Ok(format!("Removed MCP server \"{name}\"."))
         }
         "add" => {
             let (name, config, force) = parse_mcp_add_args(&args[1..])?;
-            // Write first: a failed write must never have dropped the
-            // credential. `force` and the added/replaced decision are made
-            // inside the same lock as the write.
+            config
+                .validate(name)
+                .map_err(|error| anyhow!("MCP server \"{name}\": {error}"))?;
+            // Write first: a failed write leaves the entry untouched.
+            // `force` and the added/replaced decision are made inside the
+            // same lock as the write.
             let outcome = set_global_mcp_server(name, &config, force)?;
-            // A replaced entry keeps its bound `mcp:<name>` credential: the
-            // stored token is reused, not dropped.
+            // A replaced entry removes nothing: `AuthStorage` in this
+            // binary is an in-memory shim that ignores auth.json, so there
+            // is no stored credential to drop (or reuse) here.
             Ok(format!(
                 "{} MCP server \"{name}\".",
                 match outcome {
@@ -449,7 +461,7 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
                 if env.contains_key(child.as_str()) {
                     bail!("Duplicate child environment variable: {child}");
                 }
-                env.insert(child, EnvRef { env: Some(source) });
+                env.insert(child, EnvRef { env: source });
             }
         }
         index += 2;
@@ -526,6 +538,14 @@ fn validate_http_url(value: &str) -> Result<String> {
     {
         bail!("MCP URL must be an http(s) URL without embedded credentials.");
     }
+    // The kernel's transport policy (`_require_secure_url`): https
+    // everywhere, plain http only toward a loopback/private host, since
+    // anything else would put a bearer on the wire in cleartext.
+    if parsed.scheme() == "http"
+        && !McpServerConfig::allows_plaintext_http(parsed.host_str().unwrap_or_default())
+    {
+        bail!("MCP endpoint requires https:// (plain http is only allowed for loopback or private hosts).");
+    }
     Ok(parsed.into())
 }
 
@@ -536,17 +556,37 @@ mod tests {
     #[test]
     fn settings_roundtrip() {
         let value: BTreeMap<String, McpServerConfig> = serde_json::from_value(serde_json::json!({
-            "y": {"type": "http", "url": "https://example.com/mcp"}
+            "y": {"type": "http", "url": "https://example.com/mcp"},
+            "z": {
+                "type": "stdio",
+                "command": "npx",
+                "args": ["-y", "server"],
+                "env": {"TOKEN": {"env": "API_TOKEN"}}
+            }
         }))
         .unwrap();
         assert!(matches!(
             value.get("y"),
             Some(McpServerConfig::Http { url, .. }) if url == "https://example.com/mcp"
         ));
+        assert!(matches!(
+            value.get("z"),
+            Some(McpServerConfig::Stdio { env, .. })
+                if env.as_ref().and_then(|env| env.get("TOKEN"))
+                    == Some(&EnvRef { env: "API_TOKEN".to_string() })
+        ));
         let serialized = serde_json::to_value(&value).unwrap();
         assert_eq!(
             serialized,
-            serde_json::json!({"y": {"type": "http", "url": "https://example.com/mcp"}})
+            serde_json::json!({
+                "y": {"type": "http", "url": "https://example.com/mcp"},
+                "z": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "server"],
+                    "env": {"TOKEN": {"env": "API_TOKEN"}}
+                }
+            })
         );
     }
 
@@ -719,20 +759,72 @@ mod tests {
         assert_eq!(err, "Invalid MCP URL");
         let err = validate_http_url("https:///").unwrap_err().to_string();
         assert_eq!(err, "Invalid MCP URL");
-        assert_eq!(validate_http_url("http:///path").unwrap(), "http://path/");
+        assert_eq!(
+            validate_http_url("http:///localhost").unwrap(),
+            "http://localhost/"
+        );
 
         // Failures from the audit: a bad port is rejected, and accepted URLs
         // are normalized the way `new URL()` normalizes them.
-        assert_eq!(validate_http_url("http://h:80/x").unwrap(), "http://h/x");
-        assert_eq!(validate_http_url("https://h:443/x").unwrap(), "https://h/x");
-        assert_eq!(validate_http_url("http://h/a/../b").unwrap(), "http://h/b");
-        assert_eq!(validate_http_url("http://h/a b").unwrap(), "http://h/a%20b");
         assert_eq!(
-            validate_http_url("HTTP://Example.COM/MCP").unwrap(),
-            "http://example.com/MCP"
+            validate_http_url("http://localhost:80/x").unwrap(),
+            "http://localhost/x"
         );
-        let err = validate_http_url("http://h:bad/x").unwrap_err().to_string();
+        assert_eq!(validate_http_url("https://h:443/x").unwrap(), "https://h/x");
+        assert_eq!(
+            validate_http_url("http://localhost/a/../b").unwrap(),
+            "http://localhost/b"
+        );
+        assert_eq!(
+            validate_http_url("http://localhost/a b").unwrap(),
+            "http://localhost/a%20b"
+        );
+        assert_eq!(
+            validate_http_url("HTTP://LocalHost/MCP").unwrap(),
+            "http://localhost/MCP"
+        );
+        let err = validate_http_url("http://localhost:bad/x")
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "Invalid MCP URL");
+
+        // The kernel's transport policy: plain http only to a loopback or
+        // private host, https anywhere.
+        for allowed in [
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+            "http://10.0.0.5/mcp",
+            "http://172.16.4.2",
+            "http://192.168.1.10",
+            "http://169.254.1.1",
+        ] {
+            assert!(validate_http_url(allowed).is_ok(), "{allowed}");
+        }
+        let insecure = "MCP endpoint requires https:// (plain http is only allowed for loopback or private hosts).";
+        for refused in [
+            "http://example.com/mcp",
+            "http://8.8.8.8/mcp",
+            "http://localhost.example.com",
+        ] {
+            assert_eq!(
+                validate_http_url(refused).unwrap_err().to_string(),
+                insecure,
+                "{refused}"
+            );
+        }
+    }
+
+    /// A `null` entry is unset, not an existing server: the loader treats it
+    /// that way, so `mcp add` must add it without `--force`.
+    #[test]
+    fn a_null_entry_is_not_an_existing_server() {
+        let value = serde_json::json!({"type": "http", "url": "https://e.example/mcp"});
+        let mut settings = serde_json::json!({"mcpServers": {"s": null}});
+        assert_eq!(
+            apply_set(&mut settings, "s", &value, false).unwrap(),
+            SetOutcome::Added
+        );
+        assert_eq!(settings["mcpServers"]["s"], value);
     }
 
     #[test]

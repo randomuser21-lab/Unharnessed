@@ -5,8 +5,12 @@
 //! Port of the TS `core/mcp/mcp-types.ts` / `acp-mcp-types.ts` shapes.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
+
+/// The longest timeout a server entry may declare: five minutes.
+const MAX_TIMEOUT_MS: u64 = 300_000;
 
 /// A user-declared MCP server config (the `mcpServers` setting).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,13 +118,120 @@ impl McpServerConfig {
             }
         }
     }
+
+    /// The server-name shape the settings surface accepts: 1-64 ASCII
+    /// letters, digits, underscores or hyphens, starting with a letter or a
+    /// digit.
+    #[must_use]
+    pub fn is_valid_server_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_alphanumeric() => {}
+            _ => return false,
+        }
+        name.len() <= 64 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    /// Whether a bearer may travel in cleartext to `host`, mirroring the
+    /// kernel's `_allows_plaintext_http` in `rlm/mcp_base.py`: the loopback
+    /// names, and literal loopback/private/link-local addresses, are local
+    /// destinations; any other hostname stays https-only.
+    #[must_use]
+    pub fn allows_plaintext_http(host: &str) -> bool {
+        // The URL parser keeps an IPv6 literal's brackets; the kernel's
+        // `urlsplit().hostname` does not.
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+            return true;
+        }
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) => {
+                address.is_loopback() || address.is_private() || address.is_link_local()
+            }
+            Ok(IpAddr::V6(address)) => {
+                address.is_loopback()
+                    || address.is_unspecified()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The shape checks every reader of a server entry shares: a valid
+    /// server name, a non-empty endpoint, non-empty environment references,
+    /// and timeouts within their bounds. The messages name fields only,
+    /// never values, since they reach logs and terminals.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first violated shape rule, as a message naming the
+    /// field (never its value).
+    pub fn validate(&self, name: &str) -> Result<(), String> {
+        if !Self::is_valid_server_name(name) {
+            return Err("invalid server name".to_string());
+        }
+        let (startup_timeout_ms, call_timeout_ms) = match self {
+            McpServerConfig::Http {
+                url,
+                bearer_token_env_var,
+                startup_timeout_ms,
+                call_timeout_ms,
+                ..
+            } => {
+                if url.trim().is_empty() {
+                    return Err("the URL is empty".to_string());
+                }
+                if bearer_token_env_var
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    return Err("bearerTokenEnvVar is empty".to_string());
+                }
+                (startup_timeout_ms, call_timeout_ms)
+            }
+            McpServerConfig::Stdio {
+                command,
+                env,
+                startup_timeout_ms,
+                call_timeout_ms,
+                ..
+            } => {
+                if command.trim().is_empty() {
+                    return Err("the command is empty".to_string());
+                }
+                for (child, source) in env.iter().flatten() {
+                    if child.trim().is_empty() || source.env.trim().is_empty() {
+                        return Err("an environment variable reference is empty".to_string());
+                    }
+                }
+                (startup_timeout_ms, call_timeout_ms)
+            }
+        };
+        for (field, timeout) in [
+            ("startupTimeoutMs", startup_timeout_ms),
+            ("callTimeoutMs", call_timeout_ms),
+        ] {
+            if let Some(timeout) = timeout {
+                if *timeout == 0 || *timeout > MAX_TIMEOUT_MS {
+                    return Err(format!(
+                        "{field} must be between 1 and {MAX_TIMEOUT_MS} milliseconds"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-/// `{ "env": "<name>" }` stdio env reference.
+/// `{ "env": "<name>" }` stdio env reference: the kernel environment
+/// variable the child's value is resolved from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvRef {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env: Option<String>,
+    pub env: String,
 }
 
 /// Session-scoped server supplied by the active ACP client. This is the
@@ -151,6 +262,115 @@ impl AcpMcpServerConfig {
     pub fn name(&self) -> &str {
         match self {
             AcpMcpServerConfig::Stdio { name, .. } | AcpMcpServerConfig::Http { name, .. } => name,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(value: serde_json::Value) -> McpServerConfig {
+        serde_json::from_value(value).unwrap()
+    }
+
+    // How validate can fail: a bad server name, an empty endpoint, an empty
+    // bearer env var, an empty env reference, a zero or over-cap timeout.
+    #[test]
+    fn validate_covers_the_entry_shape() {
+        let http = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({"type": "http", "url": "https://example.com/mcp"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parsed(value)
+        };
+        assert_eq!(http(serde_json::json!({})).validate("docs"), Ok(()));
+        for name in ["", "-docs", "a b", "a".repeat(65).as_str()] {
+            assert!(
+                http(serde_json::json!({})).validate(name).is_err(),
+                "{name}"
+            );
+        }
+        assert!(http(serde_json::json!({"url": " "}))
+            .validate("docs")
+            .is_err());
+        assert!(http(serde_json::json!({"bearerTokenEnvVar": ""}))
+            .validate("docs")
+            .is_err());
+        assert!(http(serde_json::json!({"bearerTokenEnvVar": "TOKEN"}))
+            .validate("docs")
+            .is_ok());
+        assert!(http(serde_json::json!({"startupTimeoutMs": 0}))
+            .validate("docs")
+            .is_err());
+        assert!(http(serde_json::json!({"startupTimeoutMs": 300_001}))
+            .validate("docs")
+            .is_err());
+        assert!(
+            http(serde_json::json!({"startupTimeoutMs": 300_000, "callTimeoutMs": 1}))
+                .validate("docs")
+                .is_ok()
+        );
+
+        let stdio = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({"type": "stdio", "command": "npx"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parsed(value)
+        };
+        assert_eq!(stdio(serde_json::json!({})).validate("fs"), Ok(()));
+        assert!(stdio(serde_json::json!({"command": " "}))
+            .validate("fs")
+            .is_err());
+        assert!(
+            stdio(serde_json::json!({"env": {"TOKEN": {"env": "API_TOKEN"}}}))
+                .validate("fs")
+                .is_ok()
+        );
+        assert!(stdio(serde_json::json!({"env": {"TOKEN": {"env": ""}}}))
+            .validate("fs")
+            .is_err());
+        // A reference without its source name is not a valid wire shape.
+        assert!(serde_json::from_value::<McpServerConfig>(
+            serde_json::json!({"type": "stdio", "command": "npx", "env": {"TOKEN": {}}})
+        )
+        .is_err());
+    }
+
+    // How the cleartext rule can fail: a loopback name (or not, a suffix
+    // is not a loopback name), a literal address's class, a hostname that
+    // is not an address.
+    #[test]
+    fn plaintext_http_is_only_for_local_destinations() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "127.1.2.3",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(McpServerConfig::allows_plaintext_http(host), "{host}");
+        }
+        for host in [
+            "",
+            "example.com",
+            "foo.localhost",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(!McpServerConfig::allows_plaintext_http(host), "{host}");
         }
     }
 }
