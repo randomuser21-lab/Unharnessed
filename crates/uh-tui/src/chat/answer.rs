@@ -9,25 +9,7 @@ impl Chat {
             return;
         };
         let Some(asked) = self.asked.remove(&id) else {
-            match self.settings.answered(id, frame) {
-                Some(false) => {
-                    let why = (self.settings.unread.clone())
-                        .unwrap_or_else(|| "The agent's settings could not be read.".to_string());
-                    self.line(now, vec![(Tone::Warning, why)]);
-                }
-                Some(true) => {}
-                // A write: whether the agent took it is the screen's to show,
-                // its refusal kept by the key it was for.
-                None => {
-                    if self.settings.wrote(id, frame).is_none() {
-                        // The agent's provider rows say which providers have a
-                        // key: the bar says it again of the model in use.
-                        if self.providers.answered(id, frame) {
-                            self.remark();
-                        }
-                    }
-                }
-            }
+            self.others(now, id, frame);
             return;
         };
         let result = frame.get("result");
@@ -114,6 +96,33 @@ impl Chat {
                     None => Err(why(frame, "The value could not be shown.")),
                 };
                 self.kernel.previewed(&name, preview);
+            }
+        }
+    }
+
+    /// An answer to one of the requests that are not a conversation's: the
+    /// settings, the skills and the providers each take what is theirs
+    /// (`flow::other` sent them). A write is the screen's to show — its row
+    /// redrawn from the answer, its refusal kept for the key or the skill it
+    /// was made of — and only the settings' own could not be read leaves a
+    /// line in the conversation.
+    fn others(&mut self, now: f64, id: i64, frame: &Value) {
+        match self.settings.answered(id, frame) {
+            Some(false) => {
+                let why = (self.settings.unread.clone())
+                    .unwrap_or_else(|| "The agent's settings could not be read.".to_string());
+                self.line(now, vec![(Tone::Warning, why)]);
+            }
+            Some(true) => {}
+            None => {
+                let theirs = self.settings.wrote(id, frame).is_some()
+                    || self.skills.answered(id, frame).is_some()
+                    || self.skills.wrote(id, frame).is_some();
+                // The agent's provider rows say which providers have a key:
+                // the bar says it again of the model in use.
+                if !theirs && self.providers.answered(id, frame) {
+                    self.remark();
+                }
             }
         }
     }

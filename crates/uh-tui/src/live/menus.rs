@@ -151,10 +151,13 @@ impl Session {
     /// Answers whether the session goes on: a click on `/quit` leaves.
     pub(super) fn spot(&mut self, spot: Spot) -> bool {
         match spot {
-            Spot::Back => (self.desk.ui.history, self.desk.ui.sheet) = (None, None),
+            Spot::Back => {
+                (self.desk.ui.history, self.desk.ui.sheet, self.desk.ui.skills) = (None, None, None);
+            }
             Spot::Setting(key) => {
                 self.act(&key);
             }
+            Spot::Skill(path) => self.act_skill(&path),
             Spot::Detach(at) => {
                 let images = &mut self.desk.ui.images;
                 if at < images.len() {
