@@ -61,21 +61,26 @@ fn a_help_flag_inside_a_short_cluster_still_prints_the_page() {
 
 #[test]
 fn each_command_page_names_its_own_command() {
+    // Every expectation here is also a substring of an ancestor page (the
+    // top-level page lists `mcp` and `model` with the same about text), so
+    // "contains" alone would pass if the routing picked the wrong page. The
+    // usage line is what names the page asked for.
     let cases = [
-        (vec!["mcp", "--help"], "Manage user MCP servers"),
-        (vec!["mcp", "-h"], "Manage user MCP servers"),
-        (vec!["mcp", "list", "--help"], "List user MCP servers"),
-        (vec!["model", "--help"], "Inspect available models"),
+        (vec!["mcp", "--help"], "Manage user MCP servers", "Usage: unharnessed mcp"),
+        (vec!["mcp", "-h"], "Manage user MCP servers", "Usage: unharnessed mcp"),
+        (vec!["mcp", "list", "--help"], "List user MCP servers", "Usage: unharnessed mcp list"),
+        (vec!["model", "--help"], "Inspect available models", "Usage: unharnessed model"),
         // A page must not be blocked by an argument the page describes.
-        (vec!["mcp", "add", "--help"], "Add an HTTP or stdio MCP server"),
-        (vec!["mcp", "get", "--help"], "Show a user MCP server"),
+        (vec!["mcp", "add", "--help"], "Add an HTTP or stdio MCP server", "Usage: unharnessed mcp add"),
+        (vec!["mcp", "get", "--help"], "Show a user MCP server", "Usage: unharnessed mcp get"),
     ];
-    for (args, expected) in cases {
+    for (args, about, usage) in cases {
         let (stdout, _, code) = run(&args);
         assert_eq!(code, 0, "{args:?} exits 0");
+        assert!(stdout.contains(about), "{args:?} prints its own page, got: {stdout}");
         assert!(
-            stdout.contains(expected),
-            "{args:?} prints its own page, got: {stdout}"
+            stdout.contains(usage),
+            "{args:?} is the page for `{usage}`, got: {stdout}"
         );
     }
 }
@@ -106,8 +111,10 @@ fn a_parent_command_without_a_verb_names_its_own_verbs() {
 }
 
 #[test]
-fn asking_for_a_page_does_not_require_that_commands_arguments() {
-    // `mcp add` needs a NAME to run; `mcp add --help` asks what it needs.
+fn running_a_command_without_its_argument_still_fails() {
+    // The other half — `mcp add --help` printing its page — is in
+    // `each_command_page_names_its_own_command`; this half keeps the refusal
+    // honest, so relaxing the flag in the probe must not relax the parse.
     let (_, stderr, code) = run(&["mcp", "add"]);
     assert_eq!(code, 1, "running it without the argument still fails");
     assert!(
@@ -141,7 +148,18 @@ fn a_stray_word_is_an_argument_not_an_option() {
 // message rather than a silent reinterpretation as a prompt.
 #[test]
 fn removed_flags_are_unknown_options() {
-    for flag in ["--resume", "-r", "--list-models"] {
+    for flag in [
+        "--resume",
+        "-r",
+        "--list-models",
+        "--verbose",
+        "--offline",
+        "--skills",
+        "--skill",
+        "--prompt-template",
+        "--goal",
+        "--autonomous",
+    ] {
         let (_, stderr, code) = run(&[flag, "abc"]);
         assert_eq!(code, 1, "{flag} is refused");
         assert!(
@@ -235,6 +253,15 @@ fn the_generated_documents_describe_commands_a_reader_can_run() {
         "the SYNOPSIS must name its placeholder, got:\n{man}"
     );
 
+    let (help, _, code) = run(&["--help"]);
+    assert_eq!(code, 0);
+    for verb in ["completions", "man"] {
+        assert!(
+            help.contains(&format!("  {verb}")),
+            "`--help` lists `{verb}`, got:\n{help}"
+        );
+    }
+
     let (completions, _, code) = run(&["completions", "bash"]);
     assert_eq!(code, 0);
     for command in ["mcp", "model", "completions", "man"] {
@@ -266,7 +293,12 @@ fn a_sub_page_usage_line_names_the_binary() {
 #[test]
 fn a_page_does_not_end_with_a_blank_line() {
     for args in [vec!["--help"], vec!["mcp", "--help"]] {
-        let (stdout, _, _) = run(&args);
+        let (stdout, _, code) = run(&args);
+        assert_eq!(code, 0, "{args:?} exits 0");
+        assert!(
+            stdout.contains("Usage:"),
+            "{args:?} prints a page, got: {stdout:?}"
+        );
         assert!(
             !stdout.ends_with("\n\n"),
             "{args:?} must not end with a blank line, got: {stdout:?}"

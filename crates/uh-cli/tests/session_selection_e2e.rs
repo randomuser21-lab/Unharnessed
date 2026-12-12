@@ -13,15 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn sandbox(prefix: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "uh-cli-session-selection-{prefix}-{}",
-        std::process::id()
-    ));
+fn sandbox() -> tempfile::TempDir {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
     for dir in ["home", "cwd", "agent", "sessions"] {
-        std::fs::create_dir_all(base.join(dir)).expect("create sandbox directory");
+        std::fs::create_dir_all(sandbox.path().join(dir)).expect("create sandbox directory");
     }
-    base
+    sandbox
 }
 
 /// A binary invocation in the sandbox: fixture agent dir, no ambient
@@ -82,10 +79,10 @@ fn session_files(sandbox: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn a_selector_that_matches_no_session_names_it_and_points_at_the_picker() {
-    let sandbox = sandbox("not-found");
+    let sandbox = sandbox();
     let (code, _, stderr) = run(
         Path::new(env!("CARGO_BIN_EXE_unharnessed")),
-        &sandbox,
+        sandbox.path(),
         &["--unharnessed-resume", "zzz", "-p", "hello"],
         &script("unused"),
     );
@@ -103,18 +100,18 @@ fn a_selector_that_matches_no_session_names_it_and_points_at_the_picker() {
 
 #[test]
 fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
-    let sandbox = sandbox("lease");
+    let sandbox = sandbox();
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_unharnessed"));
 
     // One saved session to contend over.
-    let (code, _, stderr) = run(&binary, &sandbox, &["-p", "first"], &script("first"));
+    let (code, _, stderr) = run(&binary, sandbox.path(), &["-p", "first"], &script("first"));
     assert_eq!(code, Some(0), "the first run must save a session: {stderr}");
-    assert_eq!(session_files(&sandbox).len(), 1, "one session file");
+    assert_eq!(session_files(sandbox.path()).len(), 1, "one session file");
 
     // The holder: a run whose answer is delayed, so it keeps the lease.
     let mut holder = command_of(
         &binary,
-        &sandbox,
+        sandbox.path(),
         &["-c", "-p", "slow"],
         false,
     )
@@ -127,10 +124,11 @@ fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
     .spawn()
     .expect("failed to spawn the holder");
 
+    let sandbox_path: &Path = sandbox.path();
     // Wait for the lease artifact rather than for a fixed delay: the run is
     // refused only once the holder actually holds the file. The artifact is
     // `<agent dir>/session-leases/<hash>.lock/owner.json`.
-    let leases = sandbox.join("agent").join("session-leases");
+    let leases = sandbox_path.join("agent").join("session-leases");
     let deadline = Instant::now() + Duration::from_secs(20);
     let held = || {
         std::fs::read_dir(&leases).is_ok_and(|entries| {
@@ -148,7 +146,7 @@ fn a_second_process_on_an_open_session_is_refused_and_names_the_holder() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (code, _, stderr) = run(&binary, &sandbox, &["-c", "-p", "concurrent"], &script("other"));
+    let (code, _, stderr) = run(&binary, sandbox.path(), &["-c", "-p", "concurrent"], &script("other"));
     let _ = holder.kill();
     let _ = holder.wait();
 
