@@ -84,7 +84,7 @@ impl<'de> Deserialize<'de> for LenientString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct LenientVisitor;
 
-        impl<'de> Visitor<'de> for LenientVisitor {
+        impl Visitor<'_> for LenientVisitor {
             type Value = LenientString;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

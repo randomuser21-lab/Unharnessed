@@ -364,24 +364,6 @@ impl SettingsStorage for FileSettingsStorage {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test-only served-path oracle: how many writes through [`atomic_write`]
-    /// took a pre-rename fsync.
-    ///
-    /// [`atomic_write`] has no fsync branch (the TS `writeFileAtomicSync`
-    /// default durability, see its doc), so the count is structurally 0; the
-    /// auth storage test asserts it stays flat across a write.
-    static OPT_IN_FSYNC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The per-thread count of pre-rename fsyncs taken by [`atomic_write`]
-/// (test-only; always 0 — see the counter's declaration).
-#[cfg(test)]
-pub(crate) fn opt_in_fsync_calls() -> usize {
-    OPT_IN_FSYNC.with(std::cell::Cell::get)
-}
-
 /// Atomic write: temp file + rename, private mode like `writeFileAtomicSync`.
 ///
 /// The TS default durability: NO fsync. `writeFileAtomicSync`'s `fsync` is

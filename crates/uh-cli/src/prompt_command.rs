@@ -51,7 +51,10 @@ fn parse_args(args: &[String]) -> Result<PromptCommandArgs, String> {
 /// Parse an option value, accepting either the next positional argument or
 /// an `--key=value` form (handled by the caller). Rejects a following
 /// `--...` token as a missing value to match clap conventions.
-fn parse_option_value<'a, I>(rest: &mut std::iter::Peekable<I>, option: &str) -> Result<String, String>
+fn parse_option_value<'a, I>(
+    rest: &mut std::iter::Peekable<I>,
+    option: &str,
+) -> Result<String, String>
 where
     I: Iterator<Item = &'a String>,
 {
@@ -154,9 +157,7 @@ fn print_text(breakdown: &uh_core::prompts::SystemPromptBreakdown) {
             return;
         }
     }
-    if !crate::stdout_line(
-        "dynamic tail (session-specific, appended after the cached prefix):",
-    ) {
+    if !crate::stdout_line("dynamic tail (session-specific, appended after the cached prefix):") {
         return;
     }
     for segment in &breakdown.segments {

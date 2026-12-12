@@ -1,6 +1,6 @@
 use super::{
-    clean, history, image, message, why, without_links, Asked, Chat, Kind, Message,
-    Tone, Turn, TurnState, Value, KILL, LONG_AGO, QUIET, REWIND, STEER, UNNAMED,
+    clean, history, image, message, why, without_links, Asked, Chat, Kind, Message, Tone, Turn,
+    TurnState, Value, KILL, LONG_AGO, QUIET, REWIND, STEER, UNNAMED,
 };
 
 impl Chat {

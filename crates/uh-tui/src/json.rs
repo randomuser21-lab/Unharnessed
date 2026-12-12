@@ -27,4 +27,3 @@ pub(crate) fn why(frame: &Value, otherwise: &str) -> String {
             .unwrap_or(otherwise),
     )
 }
-

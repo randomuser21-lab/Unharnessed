@@ -27,7 +27,7 @@ pub(crate) use engine::{resolve_thinking_level, HeadlessEngine};
 /// engine. Modes not wired here still report their typed missing subsystem.
 pub struct PrintRuntime;
 
-/// Build a tokio runtime with the shutdown_timeout bound ACP needs: after
+/// Build a tokio runtime with the `shutdown_timeout` bound ACP needs: after
 /// SIGTERM the stdin reader stays blocked in its read, which nothing can
 /// cancel; the runtime gives other blocking work a moment, not that read
 /// forever.
@@ -97,7 +97,9 @@ fn run_interactive(options: &RunOptions) -> i32 {
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => {
-            crate::stderr_line(&format!("Error: cannot find this program to start the agent: {error}"));
+            crate::stderr_line(&format!(
+                "Error: cannot find this program to start the agent: {error}"
+            ));
             return 1;
         }
     };

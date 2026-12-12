@@ -172,7 +172,9 @@ impl HeadlessAutonomous {
                 }
             }
             if candidate.last_gate_failure != snapshot.last_gate_failure {
-                state.last_gate_failure.clone_from(&candidate.last_gate_failure);
+                state
+                    .last_gate_failure
+                    .clone_from(&candidate.last_gate_failure);
             }
             if candidate.last_gate_failure_snapshot != snapshot.last_gate_failure_snapshot {
                 state

@@ -59,7 +59,11 @@ pub struct DeferredStdinRead {
     receiver: Mutex<Option<Receiver<Vec<u8>>>>,
     join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     idle_timeout_ms: u64,
-    /// Cached result of the first `finish()` call, for idempotency.
+    /// Cached result of the first `finish()` call, for idempotency: the outer
+    /// `None` means "not computed yet", the inner `None` is the "no stdin
+    /// payload" answer a later call must replay. Both states are load-bearing,
+    /// so the nested `Option` is the model, not an accident.
+    #[allow(clippy::option_option)]
     cached_result: Mutex<Option<Option<String>>>,
 }
 
@@ -70,6 +74,8 @@ pub struct DeferredStdinRead {
 /// ever spawned per process; a second call returns `None`.
 #[must_use]
 pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
+    // Guard against an already-live reader (process-lifetime singleton).
+    static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if idle_timeout_ms == 0 || std::io::stdin().is_terminal() {
         tracing::debug!(
             target: "harness.cli",
@@ -79,8 +85,6 @@ pub fn spawn_piped_stdin(idle_timeout_ms: u64) -> Option<DeferredStdinRead> {
         );
         return None;
     }
-    // Guard against an already-live reader (process-lifetime singleton).
-    static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SPAWNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return None;
     }
@@ -126,7 +130,7 @@ impl DeferredStdinRead {
         if let Some(cached) = self
             .cached_result
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
             return cached.clone();
@@ -136,7 +140,7 @@ impl DeferredStdinRead {
         let receiver = self
             .receiver
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(receiver) = receiver else {
             // A previous `finish()` took the receiver but panicked before
@@ -146,7 +150,7 @@ impl DeferredStdinRead {
             *self
                 .cached_result
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(None);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(None);
             return None;
         };
         let (data, idle_expired) = collect_from(&receiver, idle_timeout_ms);
@@ -154,7 +158,7 @@ impl DeferredStdinRead {
         if let Some(handle) = self
             .join_handle
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             let _ = handle.join();
@@ -178,7 +182,7 @@ impl DeferredStdinRead {
         *self
             .cached_result
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
         result
     }
 }

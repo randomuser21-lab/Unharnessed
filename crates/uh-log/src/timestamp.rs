@@ -12,7 +12,9 @@ pub(crate) fn timestamp() -> String {
         Ok(since) => format_iso(i64::try_from(since.as_millis()).unwrap_or(i64::MAX)),
         // A clock set before 1970 is not "the epoch": stamp the real instant
         // instead of silently pinning every line to 1970-01-01.
-        Err(before) => format_iso(-i64::try_from(before.duration().as_millis()).unwrap_or(i64::MAX)),
+        Err(before) => {
+            format_iso(-i64::try_from(before.duration().as_millis()).unwrap_or(i64::MAX))
+        }
     }
 }
 

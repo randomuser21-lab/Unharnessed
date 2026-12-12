@@ -34,9 +34,14 @@ pub struct ResolvedRequestAuth {
 /// Header names whose values must never appear in `Debug` output: they
 /// carry credentials by convention (mirrors the uh-ai `StreamOptions` rule).
 fn is_sensitive_header_name(name: &str) -> bool {
-    ["authorization", "x-api-key", "cookie", "proxy-authorization"]
-        .iter()
-        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+    [
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
 fn redacted_headers(
@@ -95,6 +100,7 @@ impl ModelRegistry {
         Self::new(auth, Some(models_toml_path.into()))
     }
 
+    #[must_use]
     pub fn in_memory(auth: AuthStorage) -> Self {
         Self::new(auth, None)
     }
@@ -113,11 +119,13 @@ impl ModelRegistry {
     }
 
     /// Error from loading models.toml, if any.
+    #[must_use]
     pub fn get_error(&self) -> Option<&str> {
         self.load_error.as_deref()
     }
 
     /// Built-in + custom models (auth not filtered).
+    #[must_use]
     pub fn get_all(&self) -> &[Model] {
         &self.models
     }
@@ -128,6 +136,7 @@ impl ModelRegistry {
     /// over a few dozen providers and each probe rebuilds the provider's
     /// auth-source candidates, while a same-registry probe is stable by
     /// construction (`&self`, no mutation between models).
+    #[must_use]
     pub fn get_available(&self) -> Vec<&Model> {
         let mut auth_by_provider: HashMap<&str, bool> = HashMap::new();
         self.models
@@ -143,6 +152,7 @@ impl ModelRegistry {
     /// Models `rlm.find_models` may search: the auth-configured ones.
     /// (Credentials no longer become stale or expire in a store: a
     /// rejected key is handled by the provider failover chain only.)
+    #[must_use]
     pub fn get_rlm_searchable_models(&self) -> Vec<&Model> {
         self.get_available()
     }
@@ -150,6 +160,7 @@ impl ModelRegistry {
     /// Configured means `models.toml` carries request auth for the
     /// provider (a literal `api_key`, `headers`, or `auth_header`).
     /// There is no credential store to consult anymore.
+    #[must_use]
     pub fn has_configured_auth(&self, model: &Model) -> bool {
         self.has_configured_provider_request_auth(&model.provider)
     }
@@ -210,9 +221,7 @@ impl ModelRegistry {
         // (it used to be parsed twice per load).
         let config = super::custom::parse_models_config(&content);
         let mut result = match &config {
-            Ok(config) => {
-                load_custom_models_from_config(config)
-            }
+            Ok(config) => load_custom_models_from_config(config),
             Err(error) => CustomModelsResult {
                 error: Some(error.clone()),
                 ..Default::default()

@@ -76,8 +76,7 @@ impl DecoderState {
         }
         // Full lines are accepted only with room left for the marker, so a
         // later truncation can always append it without exceeding the cap.
-        if self.data_len + value.len() + 1 + EVENT_TRUNCATION_MARKER.len() + 1
-            > MAX_EVENT_DATA_LEN
+        if self.data_len + value.len() + 1 + EVENT_TRUNCATION_MARKER.len() + 1 > MAX_EVENT_DATA_LEN
             || self.data.len() >= MAX_EVENT_DATA_LINES
         {
             let budget = MAX_EVENT_DATA_LEN
@@ -322,7 +321,7 @@ mod tests {
     #[test]
     fn preserves_fragmented_line_breaks() {
         let mut decoder = SseDecoder::new();
-        assert!(decoder.push_text("data: first\r").is_empty());
+        assert_eq!(decoder.push_text("data: first\r"), Vec::new());
         assert_eq!(
             decoder.push_text("\n"),
             vec![ServerSentEvent {
@@ -337,7 +336,7 @@ mod tests {
                 data: "next".into(),
             }]
         );
-        assert!(decoder.push_text("data: final").is_empty());
+        assert_eq!(decoder.push_text("data: final"), Vec::new());
         assert_eq!(
             decoder.finish(),
             vec![ServerSentEvent {
@@ -393,10 +392,7 @@ mod tests {
 
         // Oversized line with no event in progress: no spurious event.
         let mut decoder = SseDecoder::new();
-        let events = decoder.push_text(&format!(
-            "data: {}",
-            "x".repeat(MAX_BUFFER_LEN + 32)
-        ));
+        let events = decoder.push_text(&format!("data: {}", "x".repeat(MAX_BUFFER_LEN + 32)));
         assert_eq!(events, vec![]);
         assert_eq!(decoder.push_text("\n\n"), vec![]);
         let events = decoder.push_text("data: ok\n\n");

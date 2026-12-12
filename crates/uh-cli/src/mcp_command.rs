@@ -80,9 +80,7 @@ fn read_settings() -> Result<serde_json::Value> {
         Ok(content) if content.trim().is_empty() => Ok(serde_json::json!({})),
         Ok(content) => serde_json::from_str(&content)
             .map_err(|error| anyhow!("parsing {}: {error}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(serde_json::json!({}))
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
         Err(error) => Err(anyhow!("reading {}: {error}", path.display())),
     }
 }
@@ -117,8 +115,7 @@ fn mutate_global_settings<T>(
                 Some(content) => match serde_json::from_str::<serde_json::Value>(content) {
                     Ok(settings) => settings,
                     Err(error) => {
-                        failure =
-                            Some(anyhow!("parsing {}: {error}", settings_path().display()));
+                        failure = Some(anyhow!("parsing {}: {error}", settings_path().display()));
                         return None;
                     }
                 },

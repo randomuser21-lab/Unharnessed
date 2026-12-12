@@ -66,9 +66,7 @@ fn every_label_missing(imports: &[(String, String, bool)]) -> Vec<OverrideMissin
 /// and Python-skill import in ONE interpreter. Returns the ready verdict,
 /// the missing labels in input order (default extras first, then skills),
 /// and the failing assertion message when the runtime check rejected it.
-fn override_probe_imports(
-    python_skills: &[KernelPythonSkill],
-) -> Vec<(String, String, bool)> {
+fn override_probe_imports(python_skills: &[KernelPythonSkill]) -> Vec<(String, String, bool)> {
     DEFAULT_RLM_EXTRA_PACKAGES
         .iter()
         .map(|(_, import, label)| ((*import).to_string(), (*label).to_string(), false))

@@ -233,12 +233,10 @@ fn push_header(
     name: String,
     value: String,
 ) -> Result<(), ProviderError> {
-    HeaderName::try_from(name.as_str()).map_err(|_| {
-        ProviderError::Message(format!("Invalid header name: {name}"))
-    })?;
-    HeaderValue::try_from(value.as_str()).map_err(|_| {
-        ProviderError::Message(format!("Invalid value for header: {name}"))
-    })?;
+    HeaderName::try_from(name.as_str())
+        .map_err(|_| ProviderError::Message(format!("Invalid header name: {name}")))?;
+    HeaderValue::try_from(value.as_str())
+        .map_err(|_| ProviderError::Message(format!("Invalid value for header: {name}")))?;
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
     headers.push((name, value));
     Ok(())
@@ -297,9 +295,8 @@ pub(crate) fn build_headers(
     // Authorization duplicate (case-insensitive) so exactly one is sent.
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case("authorization"));
     let authorization = format!("Bearer {api_key}");
-    HeaderValue::try_from(authorization.as_str()).map_err(|_| {
-        ProviderError::Message("Invalid Authorization header value".to_string())
-    })?;
+    HeaderValue::try_from(authorization.as_str())
+        .map_err(|_| ProviderError::Message("Invalid Authorization header value".to_string()))?;
     headers.insert(0, ("Authorization".into(), authorization));
     Ok(headers)
 }
@@ -337,8 +334,7 @@ mod tests {
         std::env::set_var("PRIME_TEAM_ID", "cli-profile-team");
         let model = test_model("openai", "gpt-4");
         let compat = crate::providers::openai_completions::get_compat(&model);
-        let headers =
-            build_headers(&model, "k", None, None, &compat).expect("valid test headers");
+        let headers = build_headers(&model, "k", None, None, &compat).expect("valid test headers");
         std::env::remove_var("PRIME_TEAM_ID");
         assert!(
             headers
@@ -352,8 +348,8 @@ mod tests {
             "X-Prime-Team-ID".to_string(),
             "auth-owner-team".to_string(),
         )]);
-        let headers = build_headers(&model, "k", Some(&caller), None, &compat)
-            .expect("valid test headers");
+        let headers =
+            build_headers(&model, "k", Some(&caller), None, &compat).expect("valid test headers");
         assert!(
             headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("X-Prime-Team-ID") && value == "auth-owner-team"

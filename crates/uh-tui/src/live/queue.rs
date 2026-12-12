@@ -17,14 +17,7 @@ impl Session {
         self.chat.dismiss_side();
         let own = matches!(
             self.desk.ui.draft.text().trim(),
-            "/quit"
-                | "/exit"
-                | "/new"
-                | "/resume"
-                | "/history"
-                | "/model"
-                | "/effort"
-                | "/todo"
+            "/quit" | "/exit" | "/new" | "/resume" | "/history" | "/model" | "/effort" | "/todo"
         );
         // Without an agent there is no one to send a message to: it stays written.
         if self.stage == Stage::Over && !own {
@@ -314,7 +307,11 @@ mod tests {
         let (mut session, main) = busy_session();
         ask(&mut session, "/btw what is this?");
         assert_eq!(session.pending_side.as_deref(), Some("what is this?"));
-        assert_eq!(sides(&session), [] as [String; 0], "nothing goes while the agent works");
+        assert_eq!(
+            sides(&session),
+            [] as [String; 0],
+            "nothing goes while the agent works"
+        );
         let said = session
             .desk
             .ui
@@ -323,7 +320,11 @@ mod tests {
             .map_or_default(|(_, text)| text.clone());
         assert!(said.contains("queued"), "the wait is said: {said:?}");
         session.tick();
-        assert_eq!(sides(&session), [] as [String; 0], "a tick while busy sends nothing");
+        assert_eq!(
+            sides(&session),
+            [] as [String; 0],
+            "a tick while busy sends nothing"
+        );
 
         finish(&mut session, main);
         session.tick();
@@ -332,7 +333,11 @@ mod tests {
         let side = session.asked;
         finish(&mut session, side);
         session.tick();
-        assert_eq!(sides(&session), ["what is this?"], "it goes once, not per tick");
+        assert_eq!(
+            sides(&session),
+            ["what is this?"],
+            "it goes once, not per tick"
+        );
     }
 
     // How a second side question could be lost behind the first, or both

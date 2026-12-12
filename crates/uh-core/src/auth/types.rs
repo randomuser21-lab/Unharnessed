@@ -55,15 +55,15 @@ impl AuthStorageData {
 
     #[must_use]
     pub fn credential(&self, provider: &str) -> Option<AuthCredential> {
+        // Warn once per provider per process: a legacy snapshot full of
+        // removed `oauth` / `mcp_static_token` entries must not spam the log
+        // on every lookup.
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
         let value = self.0.get(provider)?;
         if let Ok(credential) = serde_json::from_value(value.clone()) {
             return Some(credential);
         }
-        // Warn once per provider per process: a legacy snapshot
-        // full of removed `oauth` / `mcp_static_token` entries
-        // must not spam the log on every lookup.
-        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-            std::sync::OnceLock::new();
         let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
         let first = warned
             .lock()
@@ -126,7 +126,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "type": "api_key", "key": "sk" })).unwrap();
         assert!(matches!(api_key, AuthCredential::ApiKey { .. }));
         let emitted = serde_json::to_value(&api_key).unwrap();
-        assert_eq!(emitted, serde_json::json!({ "type": "api_key", "key": "sk" }));
+        assert_eq!(
+            emitted,
+            serde_json::json!({ "type": "api_key", "key": "sk" })
+        );
     }
 
     #[test]
@@ -162,5 +165,4 @@ mod tests {
         // read time, not a load error).
         assert_eq!(data.keys().len(), 3);
     }
-
 }

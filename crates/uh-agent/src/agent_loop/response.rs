@@ -106,17 +106,15 @@ async fn stream_assistant_response_inner(
     // response; the converted vec is wrapped back into an `Arc` for the
     // `convert_to_llm` stage below.
     let messages: Arc<Vec<AgentMessage>> = match config.transform_context.as_ref() {
-        Some(transform) => {
-            race_with_abort(
-                transform(
-                    context.messages.as_ref().clone(),
-                    signal.cloned().unwrap_or_default(),
-                ),
-                signal,
-            )
-            .await?
-            .into()
-        }
+        Some(transform) => race_with_abort(
+            transform(
+                context.messages.as_ref().clone(),
+                signal.cloned().unwrap_or_default(),
+            ),
+            signal,
+        )
+        .await?
+        .into(),
         None => Arc::clone(&context.messages),
     };
 

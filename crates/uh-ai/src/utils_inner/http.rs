@@ -95,8 +95,7 @@ impl HttpResponse {
             }
             (None, Some(timeout_ms)) => {
                 let next = self.body.chunk();
-                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), next)
-                    .await
+                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), next).await
                 {
                     Ok(result) => result,
                     Err(_) => {
@@ -199,9 +198,7 @@ fn sanitize_error_text(text: &str, raw_url: &str) -> String {
     while let Some(pos) = rest.find("://") {
         let after = &rest[pos + 3..];
         let authority_end = after
-            .find(|ch: char| {
-                ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || ch == ')'
-            })
+            .find(|ch: char| ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || ch == ')')
             .unwrap_or(after.len());
         let authority = &after[..authority_end];
         out.push_str(&rest[..pos + 3]);
@@ -327,7 +324,8 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
                 },
             }
         }
-        (Some(signal), _) => {            tokio::select! {
+        (Some(signal), _) => {
+            tokio::select! {
                 () = signal.cancelled() => return Err(ProviderError::Aborted),
                 result = send_future => result,
             }

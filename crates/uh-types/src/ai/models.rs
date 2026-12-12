@@ -79,17 +79,16 @@ pub struct Model {
 fn deserialize_lenient_thinking_level_map<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<ThinkingLevelMap>, D::Error> {
-    let Some(entries) = Option::<serde_json::Map<String, serde_json::Value>>::deserialize(
-        deserializer,
-    )?
+    let Some(entries) =
+        Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
     else {
         return Ok(None);
     };
     let mut map = ThinkingLevelMap::new();
     for (key, value) in entries {
-        let Ok(level) = serde_json::from_value::<crate::ai::ModelThinkingLevel>(
-            serde_json::Value::String(key),
-        ) else {
+        let Ok(level) =
+            serde_json::from_value::<crate::ai::ModelThinkingLevel>(serde_json::Value::String(key))
+        else {
             continue; // un-modeled level key: dropped, never fails the Model
         };
         let mapped = match value {

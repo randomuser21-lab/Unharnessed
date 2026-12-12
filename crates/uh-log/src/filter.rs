@@ -47,12 +47,10 @@ impl Filter {
                     // The last directive for a target wins, so appending a more
                     // restrictive one can switch a subtree off:
                     // `info,uh_core=debug,uh_core=off` ends at `off`.
-                    Some(level) => {
-                        match directives.iter_mut().find(|(name, _)| name == target) {
-                            Some(slot) => slot.1 = level,
-                            None => directives.push((target.to_string(), level)),
-                        }
-                    }
+                    Some(level) => match directives.iter_mut().find(|(name, _)| name == target) {
+                        Some(slot) => slot.1 = level,
+                        None => directives.push((target.to_string(), level)),
+                    },
                     None => rejected.push(part.to_string()),
                 }
             } else if let Some(level) = parse_level(part) {

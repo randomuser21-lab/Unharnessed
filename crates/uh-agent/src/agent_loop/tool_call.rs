@@ -244,8 +244,7 @@ pub(crate) async fn execute_prepared_tool_call(
             if crate::bounded::block_send(&update_tx_for_callback, partial_result)
                 == crate::bounded::BlockSendOutcome::DroppedOverflow
             {
-                dropped_updates_for_callback
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                dropped_updates_for_callback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         })
     };

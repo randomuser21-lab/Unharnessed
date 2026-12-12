@@ -31,7 +31,8 @@ use crate::utils_inner::json_parse::{
 };
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{
-    record_stream_failure, truncate_raw_payload, ProviderError, ConnectionErrorKind, ProviderConnectionError
+    record_stream_failure, truncate_raw_payload, ConnectionErrorKind, ProviderConnectionError,
+    ProviderError,
 };
 
 /// Bounds on peer-controlled accumulation (R16). The byte budget is derived
@@ -733,9 +734,7 @@ async fn run_stream(
     output: &mut AssistantMessage,
     writer: &AssistantMessageEventWriter,
 ) -> Result<(), ProviderError> {
-    let base_options = options
-        .map(|options| options.base.clone())
-        .unwrap_or_default();
+    let base_options = options.map_or_default(|options| options.base.clone());
     // No direct env fallback here either (see stream_simple above).
     let api_key = base_options
         .api_key
@@ -750,13 +749,7 @@ async fn run_stream(
         base_options.session_id.clone()
     };
 
-    let mut params = build_params(
-        model,
-        context,
-        options,
-        &compat,
-        cache_retention,
-    );
+    let mut params = build_params(model, context, options, &compat, cache_retention);
     if let Some(on_payload) = &base_options.on_payload {
         if let Some(next) = on_payload(params.clone(), model) {
             params = next;
@@ -821,41 +814,38 @@ async fn run_stream(
         // and are logged (the body itself is never logged).
         let mut body = String::new();
         let mut truncated = false;
-        let read = tokio::time::timeout(
-            idle_timeout,
-            async {
-                loop {
-            match response.next_text().await {
-                Ok(Some(chunk)) => {
-                    if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES {
-                        body.push_str(&chunk);
-                    } else {
-                        let mut end = MAX_ERROR_BODY_BYTES - body.len();
-                        while end > 0 && !chunk.is_char_boundary(end) {
-                            end -= 1;
+        let read = tokio::time::timeout(idle_timeout, async {
+            loop {
+                match response.next_text().await {
+                    Ok(Some(chunk)) => {
+                        if body.len() + chunk.len() <= MAX_ERROR_BODY_BYTES {
+                            body.push_str(&chunk);
+                        } else {
+                            let mut end = MAX_ERROR_BODY_BYTES - body.len();
+                            while end > 0 && !chunk.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            body.push_str(&chunk[..end]);
+                            truncated = true;
+                            break;
                         }
-                        body.push_str(&chunk[..end]);
-                        truncated = true;
+                    }
+                    Ok(None) => break,
+                    Err(ProviderError::Aborted) => return Err(ProviderError::Aborted),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "http_error_body_read_failed",
+                            provider = %model.provider,
+                            model = %model.id,
+                            status = response.status,
+                            error = %error,
+                        );
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(ProviderError::Aborted) => return Err(ProviderError::Aborted),
-                Err(error) => {
-                    tracing::warn!(
-                        event = "http_error_body_read_failed",
-                        provider = %model.provider,
-                        model = %model.id,
-                        status = response.status,
-                        error = %error,
-                    );
-                    break;
-                }
             }
-        }
-                Ok::<(), ProviderError>(())
-            },
-        )
+            Ok::<(), ProviderError>(())
+        })
         .await;
         match read {
             Err(_) => return Err(stream_idle_timeout_error(idle_timeout)),
@@ -890,7 +880,8 @@ async fn run_stream(
                 // settle the partial tool calls before the error event
                 // carries the message (TS PR #2783). An idle-timeout expiry
                 // reaches this same path as a retryable connection timeout.
-                settle_state_on_error(&mut state, output);                return Err(error);
+                settle_state_on_error(&mut state, output);
+                return Err(error);
             }
         };
         let events = decoder.push_text(&chunk);

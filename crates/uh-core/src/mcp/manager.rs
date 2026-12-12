@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-
 use crate::auth::manager::AuthStorage;
 
 use super::config::{AcpMcpServerConfig, McpServerConfig};
@@ -47,19 +46,17 @@ pub struct McpManager {
     pub(crate) get_user_servers:
         Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>> + Send + Sync>,
     pub(crate) integrations: HashMap<String, ResolvedIntegration>,
-    pub(crate) connection_store:
-        std::sync::Arc<std::sync::Mutex<McpConnectionStore>>,
+    pub(crate) connection_store: std::sync::Arc<std::sync::Mutex<McpConnectionStore>>,
     acp_servers: std::sync::Arc<std::sync::Mutex<HashMap<String, AcpMcpServerConfig>>>,
     acp_owner_id: std::sync::Mutex<Option<String>>,
 }
 
 impl McpManager {
+    #[must_use]
     pub fn new(options: McpManagerOptions) -> Self {
         let agent_dir = options.agent_dir;
         let connection_store = std::sync::Arc::new(std::sync::Mutex::new(match &agent_dir {
-            Some(dir) => {
-                McpConnectionStore::open(dir.join("mcp-connections.json"))
-            }
+            Some(dir) => McpConnectionStore::open(dir.join("mcp-connections.json")),
             None => McpConnectionStore::in_memory(),
         }));
         let mut manager = Self {

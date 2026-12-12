@@ -83,7 +83,7 @@ impl AcpChild {
     /// Spawn the ACP binary with a models.toml fixture in place before the
     /// process starts (discovery reads it through the registry). The JSON
     /// fixture is deserialized into uh-core's typed `ModelsConfig` (the
-    /// snake_case schema) and serialized as TOML: TOML has no null, a
+    /// `snake_case` schema) and serialized as TOML: TOML has no null, a
     /// JSON `null` level is simply absent, which the thinking helpers
     /// treat identically.
     pub fn spawn_with_models(

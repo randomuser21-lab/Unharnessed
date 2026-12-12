@@ -330,9 +330,7 @@ impl RequestTimingStats {
             inner.ttft_samples += 1;
         }
         if output_tokens > 0 {
-            if let Some(generation_ms) =
-                generation_ms.filter(|ms| ms.is_finite() && *ms > 0.0)
-            {
+            if let Some(generation_ms) = generation_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
                 inner.output_tokens += output_tokens;
                 inner.generation_ms_total += generation_ms;
             }

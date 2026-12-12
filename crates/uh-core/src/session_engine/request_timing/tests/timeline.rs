@@ -116,9 +116,7 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
             Box::pin(async move { Ok(vec![ai_user("hello")]) })
         }),
     );
-    let parent_messages = convert(vec![AgentMessage::user("hello")])
-        .await
-        .unwrap();
+    let parent_messages = convert(vec![AgentMessage::user("hello")]).await.unwrap();
 
     // The side question: its own (never-marked) context through the
     // same wrapped stream seam.

@@ -2,11 +2,10 @@
 //! capture, and readiness handshake.
 
 use super::{
-    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt,
-    BufReader, ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions,
-    KernelStartOptions, KernelState, Mutex, Ordering, Signal, StderrLog, Write,
-    KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES,
-    READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
+    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt, BufReader,
+    ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions, KernelStartOptions,
+    KernelState, Mutex, Ordering, Signal, StderrLog, Write, KERNEL_STDERR_LOG_BUDGET_MARKER,
+    MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES, READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
 };
 
 // ---------------------------------------------------------------------------

@@ -124,7 +124,9 @@ impl<'de> Deserialize<'de> for JsNumber {
                 if v.is_finite() {
                     Ok(JsNumber(v))
                 } else {
-                    Err(E::custom("JsNumber must be finite (JSON has no NaN/Infinity)"))
+                    Err(E::custom(
+                        "JsNumber must be finite (JSON has no NaN/Infinity)",
+                    ))
                 }
             }
         }
