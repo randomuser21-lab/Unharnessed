@@ -54,10 +54,7 @@ pub(crate) struct Writer {
 impl Writer {
     /// The sink with the env-configured cap and archive count.
     pub(crate) fn new(path: PathBuf) -> Self {
-        // An out-of-range value falls back to the default, and a huge one is
-        // clamped: the rotation loop must stay bounded whatever the env says.
-        let keep = u32::try_from(env_u64(ENV_LOG_KEEP, u64::from(KEEP)))
-            .map_or(KEEP, |keep| keep.min(MAX_KEEP));
+        let keep = keep_from_env(env_u64(ENV_LOG_KEEP, u64::from(KEEP)));
         Self::with_limits(path, env_u64(ENV_LOG_MAX_BYTES, MAX_BYTES), keep)
     }
 
@@ -123,13 +120,13 @@ impl Writer {
                 // lost) and retry the chain in `ROTATE_BACKOFF` events.
                 sink.rotate_backoff -= 1;
             }
-            let Some(live) = sink.live.as_mut() else {
+            let Some(file) = sink.live.as_mut() else {
                 return false;
             };
-            let wrote = write_line(live, line);
+            let wrote = write_line(file, line);
             // The advisory lock must never outlive the append: a peer would
             // wait on it until this process exits.
-            let _ = live.unlock();
+            let _ = file.unlock();
             if !wrote {
                 // A failed write may have left a partial record (a full disk
                 // cuts mid-line) and the descriptor may be dead: drop it so the
@@ -279,8 +276,15 @@ fn write_line(file: &mut File, line: &str) -> bool {
     false
 }
 
+/// The archive count an env value asks for: the default when it does not fit a
+/// `u32`, and clamped to `MAX_KEEP` otherwise, so the rotation loop stays
+/// bounded whatever the environment says.
+pub(crate) fn keep_from_env(value: u64) -> u32 {
+    u32::try_from(value).map_or(KEEP, |keep| keep.min(MAX_KEEP))
+}
+
 /// A non-negative `u64` env override, or the default when unset or bogus.
-fn env_u64(name: &str, default: u64) -> u64 {
+pub(crate) fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
