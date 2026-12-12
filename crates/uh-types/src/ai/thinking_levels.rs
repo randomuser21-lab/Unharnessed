@@ -91,10 +91,16 @@ pub fn clamp_thinking_level(model: &Model, level: ModelThinkingLevel) -> ModelTh
             return *candidate;
         }
     }
+    // An empty supported list is the all-null map encoding ("keep reasoning
+    // output, send no unverified controls", [`supports_thinking`]): it
+    // supports no level at all - `Off` included - so there is nothing to
+    // clamp against. The requested level passes through unchanged instead of
+    // silently becoming `Off`, a level `get_supported_thinking_levels` does
+    // not list for such a model.
     available
         .first()
         .copied()
-        .unwrap_or(ModelThinkingLevel::Off)
+        .unwrap_or(level)
 }
 
 /// Identity compare (`modelsAreEqual`): provider plus id.

@@ -212,12 +212,61 @@ impl UserContentBlock {
 }
 
 /// Content blocks allowed in assistant messages.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+///
+/// The tagged forms (`type: "text"` / `type: "thinking"` / `type: "toolCall"`)
+/// are the TS wire contract, but provider streams and session files written by
+/// newer builds may carry block kinds this version does not model. Any block
+/// that is not a well-formed known variant is preserved verbatim as
+/// [`AssistantContentBlock::Raw`] so an assistant message never fails on an
+/// unknown shape and every block round-trips losslessly - the same catch-all
+/// contract [`UserContentBlock`] applies to user/tool-result blocks.
+#[derive(Debug, Clone, PartialEq)]
 pub enum AssistantContentBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
     ToolCall(ToolCall),
+    /// Un-modeled block: a missing or unknown `type` tag, or any other JSON
+    /// shape that is not a known variant. Serialized verbatim.
+    Raw(Value),
+}
+
+impl Serialize for AssistantContentBlock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => serialize_tagged_block("text", text, serializer),
+            Self::Thinking(thinking) => serialize_tagged_block("thinking", thinking, serializer),
+            Self::ToolCall(tool_call) => serialize_tagged_block("toolCall", tool_call, serializer),
+            Self::Raw(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AssistantContentBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Ok(Self::Raw(value));
+        };
+        // A known tag whose payload does not decode degrades to `Raw` (the
+        // verbatim block, tag included), never to an error: a corrupt block
+        // must not fail the message load.
+        let decoded = match kind {
+            "text" => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<TextContent>(raw).ok())
+                .map(Self::Text),
+            "thinking" => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<ThinkingContent>(raw).ok())
+                .map(Self::Thinking),
+            "toolCall" => value
+                .as_object()
+                .and_then(|raw| decode_block_content::<ToolCall>(raw).ok())
+                .map(Self::ToolCall),
+            _ => None,
+        };
+        Ok(decoded.unwrap_or(Self::Raw(value)))
+    }
 }
 
 /// User/tool-result content: a plain string or a list of text/image blocks.

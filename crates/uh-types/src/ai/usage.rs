@@ -37,11 +37,24 @@ pub enum StopReason {
     /// Terminal reason of a turn that ended in tool calls. Deserialization
     /// also accepts the raw `OpenAI` wire value `tool_calls` (TS's loader
     /// keeps any `stopReason` string, so a session file written by the TS
-    /// product or a foreign tool never loses its assistant rows).
+    /// product or a foreign tool never loses its assistant rows). The alias
+    /// stays read-only by design: emitting the wire form on write would
+    /// rewrite every session row carrying the canonical `toolUse`, breaking
+    /// the byte-exact lossless round-trip contract the crate tests
+    /// (`assistant_message_roundtrip_and_unknown_fields`,
+    /// `session_jsonl_roundtrip`) - the symmetrization the review asked for
+    /// is answered by the [`StopReason::Unknown`] variant instead, which
+    /// keeps foreign stopReason strings from failing the message at all.
     #[serde(alias = "tool_calls")]
     ToolUse,
     Error,
     Aborted,
+    /// Un-modeled stop reason: any other `stopReason` string a provider or a
+    /// session file carries. The message survives (the raw string belongs to
+    /// [`crate::ai::AssistantMessage::stop_reason_raw`] when the producer
+    /// sets it); the variant round-trips as `"unknown"`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Terminal reason of a successful stream (`done` events).
