@@ -278,7 +278,82 @@ class McpIntegrationTest(unittest.TestCase):
             return _CM()
 
         self._run_open_session_with_transport(transport)
-        self.assertIsNotNone(captured["http_client"])
+        client = captured["http_client"]
+        self.assertIsNotNone(client)
+        # The bearer is really attached to the client, not just resolved.
+        self.assertEqual(client.headers["authorization"], "Bearer tok-xyz")
+        # An ambient proxy/CA environment must not route the bearer.
+        self.assertFalse(client.trust_env)
+
+    def test_tool_row_keeps_optional_metadata(self):
+        annotations = SimpleNamespace(
+            model_dump=lambda **kwargs: {"readOnlyHint": True},
+        )
+        tool = SimpleNamespace(
+            name="t",
+            description="d",
+            input_schema={"type": "object"},
+            output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            title="Title",
+            annotations=annotations,
+        )
+        row = mcp_base._tool_row(tool)
+        self.assertEqual(row["outputSchema"], tool.output_schema)
+        self.assertEqual(row["title"], "Title")
+        self.assertEqual(row["annotations"], {"readOnlyHint": True})
+        # Absent metadata is omitted, not filled with None.
+        plain = mcp_base._tool_row(SimpleNamespace(name="p", description="", input_schema={}))
+        self.assertEqual(set(plain), {"name", "description", "inputSchema"})
+
+    def test_tool_description_and_schema_are_bounded(self):
+        huge_description = "d" * (mcp_base._MAX_DESCRIPTION_BYTES + 10)
+        tool = SimpleNamespace(name="t", description=huge_description, input_schema={})
+        row = mcp_base._tool_row(tool)
+        self.assertIn(mcp_base._TRUNCATION_MARKER, row["description"])
+        self.assertLessEqual(len(row["description"].encode()), mcp_base._MAX_DESCRIPTION_BYTES)
+
+        oversized_schema = {"type": "object", "blob": "x" * (mcp_base._MAX_SCHEMA_BYTES + 1)}
+        session = _PagedSession([([SimpleNamespace(name="t", input_schema=oversized_schema)], None)])
+        with self._patch_session(session):
+            with self.assertRaisesRegex(McpDiscoveryError, "schema larger than"):
+                _run(_Integration().list_tools())
+
+    def test_too_many_tools_is_refused(self):
+        tools = [SimpleNamespace(name=f"t{index}", input_schema={}) for index in range(3)]
+        session = _PagedSession([(tools, None)])
+        with self._patch_session(session), mock.patch.object(mcp_base, "_MAX_TOOL_COUNT", 2):
+            with self.assertRaisesRegex(McpDiscoveryError, "more than 2 tools"):
+                _run(_Integration().list_tools())
+
+    def test_parse_result_is_bounded_and_empty_content_is_none(self):
+        empty = type("R", (), {"content": [], "structured_content": None, "is_error": False})()
+        self.assertIsNone(mcp_base._parse_result(empty))
+
+        huge = "x" * (mcp_base._MAX_RESULT_BYTES + 100)
+        block = type("B", (), {"text": huge})()
+        result = type("R", (), {"content": [block], "structured_content": None, "is_error": False})()
+        parsed = mcp_base._parse_result(result)
+        self.assertIn(mcp_base._TRUNCATION_MARKER, parsed)
+        self.assertLessEqual(len(parsed.encode()), mcp_base._MAX_RESULT_BYTES)
+
+        structured = {"blob": huge}
+        result = type(
+            "R", (), {"content": [], "structured_content": structured, "is_error": False}
+        )()
+        bounded = mcp_base._parse_result(result)
+        self.assertIsInstance(bounded, str)
+        self.assertLessEqual(len(bounded.encode()), mcp_base._MAX_RESULT_BYTES)
+
+    def test_structured_and_non_text_content_are_both_returned(self):
+        structured = {"ok": True}
+        image = SimpleNamespace(data="raw")
+        result = type(
+            "R", (), {"content": [image], "structured_content": structured, "is_error": False}
+        )()
+        self.assertEqual(
+            mcp_base._parse_result(result),
+            {"structuredContent": structured, "content": [image]},
+        )
 
 
 class _RequireSecureUrlTest(unittest.TestCase):
