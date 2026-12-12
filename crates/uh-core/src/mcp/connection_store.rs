@@ -1,13 +1,10 @@
 //! Durable MCP connection records (port of
 //! `packages/coding-agent/src/core/mcp/connection-store.ts`, the record
 //! core): the verified connection state per connectionId — the stable alias
-//! the kernel dispatches through — plus the catalog serviceId it connects
-//! and the endpoint the verification ran against. Tokens never live here.
+//! the kernel dispatches through — plus the endpoint the verification ran
+//! against. Tokens never live here; a record is metadata only.
 //!
-//! The record endpoint is the ENDPOINT PIN: an installed connection keeps
-//! its approved endpoint for dispatch and management even if the catalog
-//! later changes the service URL, and the resolver pins vanished sources
-//! from it. Writes are locked read-modify-write (the auth-storage pattern:
+//! Writes are locked read-modify-write (the auth-storage pattern:
 //! lockfile + atomic temp-file rename at mode 0600).
 
 use std::collections::HashMap;
@@ -32,26 +29,18 @@ const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
 pub struct McpConnectionRecord {
     /// Auth key suffix (`mcp:<connectionId>`) and the kernel dispatch id.
     pub connection_id: String,
-    /// Catalog service id; deliberately distinct from the connectionId
-    /// (`acme-2` aliases keep their parent's service id).
+    /// Service id the connection belongs to, kept in the file format;
+    /// deliberately distinct from the connectionId.
     pub service_id: String,
-    /// Endpoint the record's verification ran against (the pin).
+    /// Endpoint the record's verification ran against.
     pub endpoint: String,
     pub label: String,
     pub status: McpRecordStatus,
     pub created_at: u64,
     pub updated_at: u64,
-    /// Epoch ms of the last successful handshake + tools/list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_count: Option<usize>,
     /// Fixed, safe failure category (never URLs or server-controlled text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Opaque one-time ownership nonce for a pending login attempt.
-    #[serde(rename = "attemptId", default, skip_serializing_if = "Option::is_none")]
-    pub attempt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,10 +251,7 @@ pub fn new_pending_record(
         status: McpRecordStatus::Pending,
         created_at: now,
         updated_at: now,
-        verified_at: None,
-        tool_count: None,
         last_error: None,
-        attempt_id: None,
     }
 }
 
@@ -274,8 +260,8 @@ mod tests {
     use super::*;
 
     /// How it can fail: a field the file format drops or renames on the way
-    /// out/in (the optional `attemptId` / `verifiedAt` in particular) is
-    /// silently lost across a daemon restart.
+    /// out/in (the optional `lastError` in particular) is silently lost
+    /// across a daemon restart.
     #[test]
     fn records_round_trip_through_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -283,9 +269,7 @@ mod tests {
         let mut records = HashMap::new();
         let mut connected = new_pending_record("c1", "acme", "Acme", "https://acme.example/mcp");
         connected.status = McpRecordStatus::Connected;
-        connected.verified_at = Some(2);
-        connected.tool_count = Some(3);
-        connected.attempt_id = Some("attempt-1".to_string());
+        connected.last_error = Some("handshake failed".to_string());
         records.insert(connected.connection_id.clone(), connected);
         let pending = new_pending_record("c2", "beta", "Beta", "https://beta.example/mcp");
         records.insert(pending.connection_id.clone(), pending);

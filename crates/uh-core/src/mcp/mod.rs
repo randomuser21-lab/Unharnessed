@@ -17,7 +17,7 @@ mod plugin_views;
 
 pub use config::{AcpMcpServerConfig, EnvRef, McpServerConfig};
 pub use manager::{McpManager, McpManagerOptions};
-pub use plugin_views::{McpConnectionView, ViewSource};
+pub use plugin_views::McpConnectionView;
 
 /// Remove one server's connection record from
 /// `<agent_dir>/mcp-connections.json`, under the store's file lock. A

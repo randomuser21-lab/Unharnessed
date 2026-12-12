@@ -35,25 +35,9 @@ enum WireServer {
     },
 }
 
-/// TS `SERVER_NAME_PATTERN`: admission allows up to 64 characters.
-pub(super) const SERVER_NAME_PATTERN_MAX: usize = 64;
-
 /// TS `acpMcpToolNames` pattern: tool names stay within providers'
 /// 64-char tool-name limits (`mcp_list_tools_<name>`).
 const TOOL_NAME_PATTERN_MAX: usize = 48;
-
-/// TS `/^[A-Za-z0-9][A-Za-z0-9_-]{0, max-1}$/`: one leading alphanumeric,
-/// then up to `max - 1` more of alphanumerics, `_`, or `-`.
-pub(super) fn server_name_matches_pattern(name: &str, max: usize) -> bool {
-    let mut chars = name.chars();
-    let first = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let rest: String = chars.collect();
-    first
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        && rest.chars().count() < max
-}
 
 /// Node `validateHeaderName`: an RFC 7230 token, as the `http` crate
 /// parses it (`HeaderName::from_bytes` rejects the separators and any
@@ -68,40 +52,47 @@ fn valid_header_value(value: &str) -> bool {
     http::header::HeaderValue::from_str(value).is_ok()
 }
 
-/// TS `entries()`: name/value pairs into a map with duplicate detection.
-/// Header identity is case-insensitive; environment identity is exact.
-fn entries(
+/// TS `entries()` for headers: name/value pairs with duplicate detection
+/// (header identity is case-insensitive) and RFC 7230 validation.
+fn header_entries(
     server: &str,
-    label: &str,
     values: &[(String, String)],
 ) -> Result<Vec<(String, String)>, String> {
-    let mut result = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (name, value) in values {
         if name.is_empty() {
-            return Err(format!("MCP server {server} has an empty {label} name"));
+            return Err(format!("MCP server {server} has an empty header name"));
         }
-        let identity = if label == "header" {
-            name.to_lowercase()
-        } else {
-            name.clone()
-        };
-        if seen.contains(&identity) {
-            return Err(format!("MCP server {server} has duplicate {label} {name}"));
+        if !seen.insert(name.to_lowercase()) {
+            return Err(format!("MCP server {server} has duplicate header {name}"));
         }
-        if label == "header" {
-            if !valid_header_name(name) || !valid_header_value(value) {
-                return Err(format!("MCP server {server} has an invalid HTTP header"));
-            }
-        } else if name.contains('=') || name.contains('\0') || value.contains('\0') {
+        if !valid_header_name(name) || !valid_header_value(value) {
+            return Err(format!("MCP server {server} has an invalid HTTP header"));
+        }
+    }
+    Ok(values.to_vec())
+}
+
+/// TS `entries()` for environment variables: duplicate detection is exact
+/// and a name cannot carry `=` or NUL.
+fn env_entries(server: &str, values: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    for (name, value) in values {
+        if name.is_empty() {
+            return Err(format!("MCP server {server} has an empty environment name"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "MCP server {server} has duplicate environment {name}"
+            ));
+        }
+        if name.contains('=') || name.contains('\0') || value.contains('\0') {
             return Err(format!(
                 "MCP server {server} has an invalid environment entry"
             ));
         }
-        seen.insert(identity);
-        result.push((name.clone(), value.clone()));
     }
-    Ok(result)
+    Ok(values.to_vec())
 }
 
 /// The SDK zod entry filter (`vecSkipError(zMcpServer)`): entries that
@@ -202,39 +193,6 @@ fn require_secure_url(server: &str, url: &str) -> Result<(), String> {
         })
 }
 
-/// The pieces of a URL the admission checks need, as the settings-file
-/// validator classifies them: the lowercased scheme and the raw text that
-/// followed `scheme:` (its own host rules keep seeing the bytes the user
-/// wrote). `parse` is [`url::Url::parse`], so the scheme is only accepted
-/// where the WHATWG parser accepts it; `rest` is `None` when the input does
-/// not separate into `scheme:` plus a remainder, which the parser rejects.
-pub(super) struct ParsedUrl {
-    pub scheme: String,
-    pub rest: Option<String>,
-}
-
-impl ParsedUrl {
-    pub(super) fn parse(url: &str) -> Option<Self> {
-        // Detect the scheme by the `scheme:` split, not `Url::parse`: the
-        // WHATWG parser rejects `https:` (empty host) as a whole, but the
-        // settings validator needs the scheme to tell "no scheme" from "no
-        // host" (the host rules are the caller's). A scheme is a non-empty
-        // run of alnum/`+`/`-`/`.` before the first `:`.
-        let (scheme, rest) = url.split_once(':')?;
-        if scheme.is_empty()
-            || !scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-        {
-            return None;
-        }
-        Some(Self {
-            scheme: scheme.to_lowercase(),
-            rest: Some(rest.to_string()),
-        })
-    }
-}
-
 /// Resolve the wire `mcpServers` array into session server configs,
 /// porting the TS validation exactly (error text included). The session
 /// cwd is attached to every stdio server.
@@ -255,7 +213,7 @@ pub fn resolve_acp_mcp_servers(
             | WireServer::Http { name, .. }
             | WireServer::Unsupported { name, .. } => name.clone(),
         };
-        if !server_name_matches_pattern(&name, SERVER_NAME_PATTERN_MAX) {
+        if !McpServerConfig::is_valid_server_name(&name, McpServerConfig::SERVER_NAME_MAX) {
             return Err(
                 "MCP server names must start with an alphanumeric character and contain at most 64 alphanumeric, underscore, or hyphen characters"
                     .to_string(),
@@ -283,7 +241,7 @@ pub fn resolve_acp_mcp_servers(
                 if command.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
                     return Err(format!("MCP server {name} has an invalid stdio command"));
                 }
-                let env = entries(&name, "environment", &env)?;
+                let env = env_entries(&name, &env)?;
                 resolved.push(AcpMcpServerConfig::Stdio {
                     name,
                     command,
@@ -294,7 +252,7 @@ pub fn resolve_acp_mcp_servers(
             }
             WireServer::Http { name, url, headers } => {
                 let url = validate_http_url(&name, &url)?;
-                let headers = entries(&name, "header", &headers)?;
+                let headers = header_entries(&name, &headers)?;
                 resolved.push(AcpMcpServerConfig::Http {
                     name,
                     url,
@@ -313,7 +271,7 @@ pub fn acp_mcp_tool_names(servers: &[AcpMcpServerConfig]) -> Result<Vec<String>,
     let mut names = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for server in servers {
-        if !server_name_matches_pattern(server.name(), TOOL_NAME_PATTERN_MAX) {
+        if !McpServerConfig::is_valid_server_name(server.name(), TOOL_NAME_PATTERN_MAX) {
             return Err(format!("Invalid ACP MCP server name: {}", server.name()));
         }
         if seen.contains(server.name()) {

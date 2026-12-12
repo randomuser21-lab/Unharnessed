@@ -10,10 +10,6 @@ use crate::config::get_agent_dir;
 use uh_core::mcp::{EnvRef, McpServerConfig};
 use uh_core::settings::SettingsStorage;
 
-fn is_valid_server_name(name: &str) -> bool {
-    McpServerConfig::is_valid_server_name(name)
-}
-
 fn is_valid_env_name(value: &str) -> bool {
     let mut chars = value.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
@@ -299,7 +295,7 @@ pub fn run_mcp_management_command(args: &[String]) -> Result<String> {
     let name = args.get(1).map_or("-", String::as_str);
     tracing::info!(
         target: "harness.cli",
-        event = "mcp_login",
+        event = "mcp_command",
         action,
         service = name,
     );
@@ -404,7 +400,7 @@ fn require_count(args: &[String], count: usize, usage: &str) -> Result<()> {
 }
 
 fn validate_name(name: &str) -> Result<&str> {
-    if is_valid_server_name(name) {
+    if McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX) {
         Ok(name)
     } else {
         bail!("MCP server names must be 1-64 letters, numbers, underscores, or hyphens and start with a letter or number.")
@@ -501,7 +497,9 @@ fn parse_mcp_add_args(args: &[String]) -> Result<(&str, McpServerConfig, bool)> 
     Ok((
         name,
         McpServerConfig::Http {
-            url: validate_http_url(&url)?,
+            url: McpServerConfig::parse_http_url(&url)
+                .map(|parsed| parsed.to_string())
+                .map_err(|error| anyhow!("{error}"))?,
             headers: None,
             bearer_token_env_var,
             oauth: None,
@@ -523,22 +521,20 @@ fn validate_env_name(value: &str, option: &str) -> Result<String> {
     }
 }
 
-fn validate_http_url(value: &str) -> Result<String> {
-    // Admission matches the daemon: an absolute http(s) URL with no embedded
-    // credentials, and plain http only toward a loopback/private host. The
-    // `url` crate is the WHATWG parser `new URL()` implements, so its
-    // serialization is exactly the stored form the daemon reads back:
-    // lowercase scheme/host, no default port, resolved dot segments, encoded
-    // space. The raw value is never echoed: it may carry embedded
-    // credentials, and this error lands on stderr and in the harness log.
-    McpServerConfig::parse_http_url(value)
-        .map(|url| url.to_string())
-        .map_err(|error| anyhow!("{error}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The command's own shorthands for the shared grammar/parser.
+    fn is_valid_server_name(name: &str) -> bool {
+        McpServerConfig::is_valid_server_name(name, McpServerConfig::SERVER_NAME_MAX)
+    }
+
+    fn validate_http_url(value: &str) -> Result<String> {
+        McpServerConfig::parse_http_url(value)
+            .map(|url| url.to_string())
+            .map_err(|error| anyhow!("{error}"))
+    }
 
     #[test]
     fn settings_roundtrip() {
