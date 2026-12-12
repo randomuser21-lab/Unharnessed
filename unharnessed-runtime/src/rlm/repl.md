@@ -267,11 +267,13 @@ with a `reason`, and per-name failures are listed in `failed` as
 and `_`-prefixed names are preserved. `dill` is imported lazily; when
 unavailable, snapshot and restore fail with `status:"error"` and a `reason`.
 
-`replace` (bool, default `false`) is validated, but this runtime applies a
-restore the same way in both modes: user-defined names absent from the snapshot
-are dropped before the revived names are applied. (The host contract describes
-`replace: false` as a merge; the runtime's wholesale clear is what keeps a new
-session from inheriting a prior session's phantom variables.)
+`replace` (bool, default `true` when the field is absent) selects how the
+restored names are applied. With `replace: true` (rewind/fork) user-defined
+names absent from the snapshot are dropped first, so the namespace matches the
+snapshot exactly and a new session cannot inherit a prior session's phantom
+variables. With `replace: false` (startup/repair) the restore merges: restored
+names overwrite existing ones and names created since the snapshot survive. The
+Rust manager always sends the field explicitly.
 
 `list_names` replies with `done` carrying `names`: the sorted user-defined
 top-level names under the same filter the snapshot applies.
