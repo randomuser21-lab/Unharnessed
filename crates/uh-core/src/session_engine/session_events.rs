@@ -220,6 +220,7 @@ mod tests {
             error_message: None,
             stop_reason_raw: None,
             timestamp: 0,
+            rest: uh_types::JsonMap::new(),
         }
     }
 
@@ -230,6 +231,7 @@ mod tests {
         let message = partial(vec![AssistantContent::Text(TextContent {
             text: "first reply".to_string(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })]);
         let event = AgentEvent::MessageUpdate {
             message: std::sync::Arc::new(AgentMessage::Standard(
@@ -313,11 +315,13 @@ mod tests {
                         AssistantContent::Text(TextContent {
                             text: "answer".to_string(),
                             text_signature: None,
+                            rest: uh_types::JsonMap::new(),
                         }),
                         AssistantContent::Thinking(uh_agent::types::ThinkingContent {
                             thinking: "the reasoning".to_string(),
                             thinking_signature: None,
                             redacted: None,
+                            rest: uh_types::JsonMap::new(),
                         }),
                     ]),
                 },
@@ -354,6 +358,7 @@ mod tests {
                         name: "ipython".to_string(),
                         arguments: serde_json::json!({"code": "1 + 1"}),
                         thought_signature: None,
+                        rest: uh_types::JsonMap::new(),
                     },
                     partial: message.clone(),
                 },

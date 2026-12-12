@@ -18,6 +18,7 @@ fn error_message(
         content: vec![AssistantContent::Text(TextContent {
             text: String::new(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })],
         api: String::new(),
         provider: "test".to_string(),
@@ -35,6 +36,7 @@ fn error_message(
         stop_reason_raw: None,
         error_message: Some("provider failed".to_string()),
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 
@@ -255,6 +257,7 @@ fn emitted_output_is_detected_from_content_blocks() {
     partial.content = vec![AssistantContent::Text(TextContent {
         text: "half a sentence".to_string(),
         text_signature: None,
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&partial));
 
@@ -263,6 +266,7 @@ fn emitted_output_is_detected_from_content_blocks() {
         thinking: "reasoning trace".to_string(),
         thinking_signature: None,
         redacted: None,
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&thinking));
 
@@ -271,6 +275,7 @@ fn emitted_output_is_detected_from_content_blocks() {
         thinking: String::new(),
         thinking_signature: Some("opaque".to_string()),
         redacted: Some(true),
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&redacted));
 
@@ -280,6 +285,7 @@ fn emitted_output_is_detected_from_content_blocks() {
         name: "bash".to_string(),
         arguments: serde_json::json!({}),
         thought_signature: None,
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&tool));
 }

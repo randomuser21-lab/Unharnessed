@@ -85,6 +85,7 @@ pub(super) async fn handle_steer(
         .map(|image| uh_agent::types::ImageContent {
             data: image.data,
             mime_type: image.mime_type,
+            rest: uh_types::JsonMap::new(),
         })
         .collect();
     match mode

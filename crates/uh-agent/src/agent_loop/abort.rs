@@ -96,6 +96,7 @@ pub(crate) fn create_aborted_assistant_message(
                 vec![AssistantContent::Text(crate::types::TextContent {
                     text: String::new(),
                     text_signature: None,
+                    rest: uh_types::JsonMap::new(),
                 })]
             },
             |partial| clone_assistant_content(&partial.content),
@@ -112,5 +113,6 @@ pub(crate) fn create_aborted_assistant_message(
         stop_reason_raw: None,
         error_message: Some(ABORT_ERROR_MESSAGE.to_string()),
         timestamp: crate::now_ms(),
+        rest: uh_types::JsonMap::new(),
     }
 }

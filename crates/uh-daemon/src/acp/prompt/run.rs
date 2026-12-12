@@ -203,6 +203,7 @@ pub(super) async fn run_prompt_turn(
                 .map(|image| uh_agent::types::ImageContent {
                     data: image.data,
                     mime_type: image.mime_type,
+                    rest: uh_types::JsonMap::new(),
                 })
                 .collect();
             let options = PromptOptions {

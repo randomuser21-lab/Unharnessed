@@ -259,6 +259,7 @@ impl AgentInner {
                     crate::types::TextContent {
                         text: String::new(),
                         text_signature: None,
+                        rest: uh_types::JsonMap::new(),
                     },
                 )],
                 api: model.api.clone(),
@@ -284,6 +285,7 @@ impl AgentInner {
                 error_message: Some(format!("{error:#}")),
                 stop_reason_raw: None,
                 timestamp: crate::now_ms(),
+                rest: uh_types::JsonMap::new(),
             }
         };
         {
@@ -607,6 +609,7 @@ impl AgentInner {
                 let mut content = vec![crate::types::UserPart::Text(crate::types::TextContent {
                     text,
                     text_signature: None,
+                    rest: uh_types::JsonMap::new(),
                 })];
                 for image in images {
                     content.push(crate::types::UserPart::Image(image));
@@ -615,6 +618,7 @@ impl AgentInner {
                     crate::types::UserMessage {
                         content: crate::types::UserContent::Parts(content),
                         timestamp: crate::now_ms(),
+                        rest: uh_types::JsonMap::new(),
                     },
                 ))]
             }

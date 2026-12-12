@@ -490,6 +490,7 @@ fn user_prompt_message(text: &str, images: &[uh_agent::types::ImageContent]) -> 
         uh_agent::types::TextContent {
             text: text.to_string(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         },
     )];
     for image in images {
@@ -499,6 +500,7 @@ fn user_prompt_message(text: &str, images: &[uh_agent::types::ImageContent]) -> 
         uh_agent::types::UserMessage {
             content: uh_agent::types::UserContent::Parts(parts),
             timestamp: now_millis() as i64,
+            rest: uh_types::JsonMap::new(),
         },
     ))
 }
