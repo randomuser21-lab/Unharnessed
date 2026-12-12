@@ -3,8 +3,9 @@
 //! columns aligned. Every glyph remembers the byte of the
 //! text it renders, so the streaming wave can time it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -243,24 +244,36 @@ impl Hash for InkKey {
 }
 
 struct KeptPage {
-    lines: Vec<Line>,
+    /// The rows, shared with whoever was handed them: a page drawn again is
+    /// not copied again.
+    lines: Rc<Vec<Line>>,
     /// Each row's alpha before the leaves dimmed it.
     plain: Vec<f32>,
+    /// When it was last handed out, so the pages drawn lately are the ones
+    /// kept when the newest pushes one out.
+    used: u64,
 }
 
 /// The pages rendered lately. A turn of a long conversation is looked at
 /// again and again at the same width, and a frame keeps only what moved: those
-/// pages are kept, and the ones the newest pushes out are the oldest. The one
-/// text that does not come here is the answer still streaming: it is not the
-/// same text twice, and [`Pages::streaming`] lays it out as it grows.
+/// pages are kept, and the ones drawn least lately are the ones the newest
+/// pushes out. The one text that does not come here is the answer still
+/// streaming: it is not the same text twice, and [`Pages::streaming`] lays it
+/// out as it grows.
+///
+/// What a lookup hands back is the page's rows themselves, shared (`Rc`), and
+/// still kept: `Pages` owns one share of them and the caller another, so
+/// nothing is copied and the page is a hit again on the frame after. A caller
+/// may hold what it is given as long as it likes, and must not expect it to
+/// change under it: a page that has to be dimmed differently while someone
+/// holds it is copied then, not handed over changed.
 #[derive(Default)]
 pub(crate) struct Pages {
     /// The pages kept, by what they are looked up by.
     kept: HashMap<Key, KeptPage>,
-    /// The keys in the order they were kept, oldest first. A page looked up
-    /// again leaves its key behind here; such a key, met when the oldest are
-    /// pushed out, is one no page is kept for any more.
-    order: VecDeque<Key>,
+    /// How many pages have been handed out: the one handed out a moment ago
+    /// is the one a page pushed out will not be.
+    tick: u64,
     bytes: usize,
     /// What the last page kept was drawn with, beside its own ink: the rows
     /// under the message being changed are dimmed, and a page kept for them is
@@ -281,38 +294,47 @@ impl Pages {
         }
         self.leaves = leaves;
         for page in self.kept.values_mut() {
-            for (line, plain) in page.lines.iter_mut().zip(&page.plain) {
+            let KeptPage { lines, plain, .. } = page;
+            // Copied only where a caller still holds the page as it was.
+            let lines = Rc::make_mut(lines);
+            for (line, plain) in lines.iter_mut().zip(plain.iter()) {
                 line.alpha = *plain;
             }
-            dim(&mut page.lines, leaves);
+            dim(lines, leaves);
         }
     }
 
-    /// The page kept for `key`, let go of so the one that comes back is held
-    /// alone; `None` when none is.
-    fn take(&mut self, key: &Key) -> Option<KeptPage> {
-        self.kept.remove(key)
+    /// The rows kept for `key`, shared rather than copied, and the page marked
+    /// as drawn now; `None` when none is kept.
+    fn drawn(&mut self, key: &Key) -> Option<Rc<Vec<Line>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let page = self.kept.get_mut(key)?;
+        page.used = tick;
+        Some(Rc::clone(&page.lines))
     }
 
-    /// A page kept for `key`, the oldest pushed out to make it room.
-    fn keep(&mut self, key: Key, page: KeptPage) {
+    /// A page kept for `key`, the one drawn least lately pushed out to make it
+    /// room.
+    fn keep(&mut self, key: &Key, page: KeptPage) {
         while self.kept.len() >= KEPT_PAGES || self.bytes + key.0.len() > KEPT_BYTES {
-            let Some(old) = self.order.pop_front() else {
+            let Some(old) = self
+                .kept
+                .iter()
+                .min_by_key(|(_, page)| page.used)
+                .map(|(key, _)| key.clone())
+            else {
                 break;
             };
-            // A key met here may be one a page looked up again left behind, with
-            // no page kept for it: then there is nothing to push out.
             if self.kept.remove(&old).is_some() {
                 self.bytes -= old.0.len();
             }
         }
-        self.bytes += key.0.len();
-        self.kept.insert(key.clone(), page);
-        self.order.push_back(key);
-        // Drop the keys of pages no longer kept, so the order cannot grow without end.
-        if self.order.len() > 4 * KEPT_PAGES {
-            self.order.retain(|key| self.kept.contains_key(key));
+        if self.kept.insert(key.clone(), page).is_some() {
+            // The same text kept again: its page counts once.
+            return;
         }
+        self.bytes += key.0.len();
     }
 
     /// The rows of the text of `at` (a turn and one of its items) that is
@@ -325,14 +347,14 @@ impl Pages {
         text: &str,
         width: usize,
         base: Ink,
-    ) -> Vec<Line> {
+    ) -> Rc<Vec<Line>> {
         if self.growing_for != Some(at) {
             self.growing = Growing::default();
             self.growing_for = Some(at);
         }
         let mut lines = self.growing.lines(text, width, base);
         dim(&mut lines, self.leaves);
-        lines
+        Rc::new(lines)
     }
 
     /// How many pages are kept, and how many bytes of text they hold.
@@ -351,30 +373,29 @@ impl Pages {
 /// `text` as rows of at most `width` cells, in `base` ink.
 #[must_use]
 pub(crate) fn render(text: &str, width: usize, base: Ink) -> Vec<Line> {
-    render_kept(text, width, base, None)
+    laid_out(text, width, base)
 }
 
 /// `render`, with the pages of `pages` looked in first and the new one kept
 /// there. A page is the same text at the same width in the same ink, so what
-/// comes back is what `render` would have given, to the glyph. A text still
-/// growing does not come here: [`Pages::streaming`] lays it out as it goes.
+/// comes back is what `render` would have given, to the glyph — shared rather
+/// than copied, and still kept, see [`Pages`]. A text still growing does not
+/// come here: [`Pages::streaming`] lays it out as it goes.
 #[must_use]
-pub(crate) fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Vec<Line> {
+pub(crate) fn kept(pages: &mut Pages, text: &str, width: usize, base: Ink) -> Rc<Vec<Line>> {
     render_kept(text, width, base, Some(pages))
 }
 
-fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Vec<Line> {
+fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages>) -> Rc<Vec<Line>> {
     let leaves = pages.as_deref().map_or(0, |pages| pages.leaves);
-    let key = || (text.to_string(), width, InkKey(base));
-    let taken = pages.as_deref_mut().and_then(|pages| pages.take(&key()));
-    // The page is let go of, so the one that comes back is held alone: the wave
-    // and the rest draw on it.
-    if let Some(page) = taken {
-        return page.lines;
+    let key = (text.to_string(), width, InkKey(base));
+    if let Some(page) = pages.as_deref_mut().and_then(|pages| pages.drawn(&key)) {
+        return page;
     }
     let mut lines = laid_out(text, width, base);
     let plain: Vec<f32> = lines.iter().map(|line| line.alpha).collect();
     dim(&mut lines, leaves);
+    let lines = Rc::new(lines);
     let Some(pages) = pages else {
         return lines;
     };
@@ -382,11 +403,13 @@ fn render_kept(text: &str, width: usize, base: Ink, mut pages: Option<&mut Pages
         return lines;
     }
     pages.leaves = leaves;
+    let used = pages.tick;
     pages.keep(
-        key(),
+        &key,
         KeptPage {
-            lines: lines.clone(),
+            lines: Rc::clone(&lines),
             plain,
+            used,
         },
     );
     lines
@@ -404,7 +427,8 @@ fn dim(lines: &mut [Line], leaves: usize) {
 }
 
 /// The Markdown this screen reads.
-fn options() -> Options {
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
@@ -428,9 +452,15 @@ impl Page {
 }
 
 fn laid_out(text: &str, width: usize, base: Ink) -> Vec<Line> {
+    laid_out_read(&read(text), width, base)
+}
+
+/// [`laid_out`], of a text read already: a page laid out whole after it was
+/// read to find where it could stop being whole is read once, not twice.
+fn laid_out_read(read: &Read<'_>, width: usize, base: Ink) -> Vec<Line> {
     let mut page = Page::new(width, base);
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
-        page.event(event, u32::try_from(range.start).unwrap_or(u32::MAX));
+    for (event, start, _) in read {
+        page.event(event.clone(), u32::try_from(*start).unwrap_or(u32::MAX));
     }
     page.flush();
     page.out
@@ -474,48 +504,34 @@ impl Growing {
         let Some(grown) = self.0.as_mut() else {
             return laid_out(text, width, base);
         };
-        // Where the text stops being whole: after its last blank line, and
-        // never before what was settled the frame before — a text that added
-        // no blank line has the same blocks whole as it had.
-        let next = settle_at(text).map_or(grown.done, |at| at.max(grown.done));
-        // Nothing is whole yet, or a block of the text runs across that
-        // boundary (a list or a quote goes on after its blank line, a line of
-        // `---` makes a heading of the paragraph before it): the page is laid
-        // out whole, as it was before.
-        if next == 0 || crosses(text, next) {
+        // The text is read once, and both what it is made of and where it
+        // stops being whole are asked of that one reading: a page with nowhere
+        // whole in it is laid out from it, not read again for it.
+        let read = read(text);
+        // Nothing is whole yet, or a block of the text runs across the place
+        // it would be whole at (a table's columns, a heading's ink, a
+        // paragraph's wrapping): the page is laid out whole.
+        let Some(next) = settle(text, &read, grown.done) else {
             self.0 = None;
-            return laid_out(text, width, base);
-        }
+            return laid_out_read(&read, width, base);
+        };
         let Grown { done, settled, .. } = grown;
         let mut tail: Option<Page> = None;
         // Whether the last settled row sits in the tail as the page it was
         // copied from: a block that starts after it needs it to decide its gap.
         let mut held = false;
-        for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
-            if range.end <= *done {
+        for (event, start, end) in read {
+            if end <= *done {
                 continue;
             }
-            let src = u32::try_from(range.start).unwrap_or(u32::MAX);
-            if range.end <= next {
+            let src = u32::try_from(start).unwrap_or(u32::MAX);
+            if end <= next {
                 settled.event(event, src);
                 continue;
             }
-            if let Some(tail) = &mut tail {
-                tail.event(event, src);
-                continue;
-            }
-            // The blocks after the settled ones are read on a copy of the
-            // page as it stands, so that what is settled stays as it is.
-            let mut copy = settled.clone();
-            // Its rows are the settled ones, and they are in `settled`
-            // still: only the last stays, for the gap a block starts after.
-            held = copy.out.pop().is_some();
-            copy.out.clear();
-            if held {
-                copy.out.extend(settled.out.last().cloned());
-            }
-            copy.event(event, src);
-            tail = Some(copy);
+            start_tail(&mut tail, settled, &mut held);
+            let tail = tail.as_mut().expect("a tail was made above");
+            tail.event(event, src);
         }
         *done = next;
         let mut out = settled.out.clone();
@@ -526,30 +542,83 @@ impl Growing {
     }
 }
 
-/// Where the text stops being whole: just after the last blank line that is
-/// not inside a code fence, which is where a block ends and the next one has
-/// not begun. `None` before the first one.
-fn settle_at(text: &str) -> Option<usize> {
-    let mut fence = false;
-    let mut last = None;
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with("```") {
-            fence = !fence;
-        } else if !fence && line == "\n" {
-            last = Some(at + 1);
-        }
-        at += line.len();
+/// The blocks after the settled ones are read on a copy of the page as it
+/// stands, so that what is settled stays as it is. The rows of that copy are
+/// the settled ones, and they are in `settled` still: only the last is taken
+/// out of it, for the gap a block that starts after it has to decide.
+fn start_tail(tail: &mut Option<Page>, settled: &mut Page, held: &mut bool) {
+    if tail.is_some() {
+        return;
     }
-    last
+    // Only the last row is taken with it, and the others are out of the page
+    // while it is copied: a copy of a whole page costs a page.
+    let last = settled.out.pop();
+    let rows = std::mem::take(&mut settled.out);
+    let mut copy = settled.clone();
+    settled.out = rows;
+    *held = last.is_some();
+    if let Some(line) = last {
+        copy.out.push(line.clone());
+        settled.out.push(line);
+    }
+    *tail = Some(copy);
 }
 
-/// Whether an event of `text`'s parse runs across `at`: a block that starts
-/// before it and ends after it (an item, a quote, a fence) makes the blocks
-/// before it not whole after all.
-fn crosses(text: &str, at: usize) -> bool {
+/// One reading of the text: each event, and the bytes it covers.
+type Read<'a> = Vec<(Event<'a>, usize, usize)>;
+
+/// `text`'s events and their bytes.
+fn read(text: &str) -> Read<'_> {
     (Parser::new_ext(text, options()).into_offset_iter())
-        .any(|(_, range)| range.start < at && range.end > at)
+        .map(|(event, range)| (event, range.start, range.end))
+        .collect()
+}
+
+/// Where the text stops being whole: the last byte a longer text cannot change
+/// what is laid out before, and never before `done`, which was whole already.
+/// `None` when there is nowhere it can prove: then the page is laid out whole.
+fn settle(text: &str, read: &Read<'_>, done: usize) -> Option<usize> {
+    let mut places: Vec<usize> = lines_settled(text).into_iter().flatten().collect();
+    places.sort_unstable();
+    places.dedup();
+    let proven = places
+        .into_iter()
+        .rev()
+        .find(|at| *at > done && *at < text.len() && whole(read, *at));
+    match proven {
+        Some(at) => Some(at),
+        None if done > 0 && whole(read, done) => Some(done),
+        None => None,
+    }
+}
+
+/// The last blank lines of the text: where a block ends and the next one has
+/// not begun. Two of them, since the last is often the text's own end, which
+/// is no place to stop at.
+fn lines_settled(text: &str) -> [Option<usize>; 2] {
+    let mut blank = [None; 2];
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let end = at + line.len();
+        if empty(line) {
+            blank = [blank[1], Some(end)];
+        }
+        at = end;
+    }
+    blank
+}
+
+/// Whether a line of the text holds none of the page's rows: blank, or nothing
+/// but the marks of the quotes it is in — a block ends there all the same.
+fn empty(line: &str) -> bool {
+    (line.chars()).all(|ch| matches!(ch, '>' | '\n' | '\r' | ' ' | '\t'))
+}
+
+/// Whether `at` is a place the text stops being whole at: no event of its
+/// reading runs across it, so no block of it has rows laid out on both sides.
+fn whole(read: &Read<'_>, at: usize) -> bool {
+    read.iter()
+        .all(|(_, start, end)| !(*start < at && at < *end))
 }
 
 impl Page {

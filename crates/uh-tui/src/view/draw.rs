@@ -3,6 +3,7 @@
 //! surfaces told apart by a step of lightness, the cyan for what is live.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use unicode_width::UnicodeWidthStr;
 
@@ -768,9 +769,14 @@ fn turn_lines(
     let mut work = Vec::new();
     let mut rest = Vec::new();
     for piece in pieces(&turn.items) {
+        // A text is a page kept elsewhere, and it is drawn from there: its
+        // rows are copied into this turn once, not twice.
         let (first, block) = match piece {
             Piece::Item(at) => (at, item_lines(turn, index, at, ui, width, now, pages)),
-            Piece::Run(start, end) => (start, run_lines(turn, index, start..end, ui, width, now)),
+            Piece::Run(start, end) => (
+                start,
+                Rc::new(run_lines(turn, index, start..end, ui, width, now)),
+            ),
         };
         if block.is_empty() {
             continue;
@@ -779,7 +785,7 @@ fn turn_lines(
         if !target.is_empty() {
             target.push(Line::blank());
         }
-        target.extend(block);
+        target.extend_from_slice(&block);
     }
     let mut section = |lines: Vec<Line>| {
         if !lines.is_empty() {
@@ -791,40 +797,7 @@ fn turn_lines(
     };
     match (answer, turn.ended) {
         // What it did before its answer folds in one move into a line.
-        (Some(_), Some(ended)) => {
-            let fold = Fold::Work(index);
-            let tools = turn.items[..split]
-                .iter()
-                .filter(|item| matches!(item.kind, Kind::Tool { .. }))
-                .count();
-            let head = joined([
-                lead(glyphs("≡", Ink::faint(), 0)),
-                glyphs("Worked", Ink::muted(), 0),
-                // A conversation that came back shows it without its time.
-                glyphs(
-                    &if turn.replayed {
-                        String::new()
-                    } else {
-                        format!(" for {}", took(ended - turn.began))
-                    },
-                    Ink::faint(),
-                    0,
-                ),
-                glyphs(
-                    &format!(" · {tools} cell{} ", if tools == 1 { "" } else { "s" }),
-                    Ink::faint(),
-                    0,
-                ),
-            ]);
-            let mut head = lifted(head, ui.hover == Some(fold));
-            let rule = width.saturating_sub(self::width(&head));
-            head.extend(glyphs(&"─".repeat(rule), Ink::of(INK, 0.1), 0));
-            section(vec![Line::of(head)
-                .faded(progress(now, ended, FADE_IN))
-                .heads(fold)]);
-            let closing = 1.0 - progress(now, ended, FOLD);
-            section(folded(work, ui.folds.amount(fold, ui.wall, closing)));
-        }
+        (Some(_), Some(_)) => section(worked(turn, index, split, ui, width, now, work)),
         _ => section(work),
     }
     section(rest);
@@ -857,6 +830,61 @@ fn turn_lines(
     let from = leaves.min(out.len());
     for line in &mut out[from..] {
         line.alpha *= LEAVES;
+    }
+    out
+}
+
+/// What the turn did before its answer, folded in one move into a line: how
+/// long it worked, how many cells it ran, and the rows of it as the fold has
+/// them.
+fn worked(
+    turn: &Turn,
+    index: usize,
+    split: usize,
+    ui: &Ui,
+    width: usize,
+    now: f64,
+    work: Vec<Line>,
+) -> Vec<Line> {
+    let Some(ended) = turn.ended else {
+        return work;
+    };
+    let fold = Fold::Work(index);
+    let tools = turn.items[..split]
+        .iter()
+        .filter(|item| matches!(item.kind, Kind::Tool { .. }))
+        .count();
+    let head = joined([
+        lead(glyphs("≡", Ink::faint(), 0)),
+        glyphs("Worked", Ink::muted(), 0),
+        // A conversation that came back shows it without its time.
+        glyphs(
+            &if turn.replayed {
+                String::new()
+            } else {
+                format!(" for {}", took(ended - turn.began))
+            },
+            Ink::faint(),
+            0,
+        ),
+        glyphs(
+            &format!(" · {tools} cell{} ", if tools == 1 { "" } else { "s" }),
+            Ink::faint(),
+            0,
+        ),
+    ]);
+    let mut head = lifted(head, ui.hover == Some(fold));
+    let rule = width.saturating_sub(self::width(&head));
+    head.extend(glyphs(&"─".repeat(rule), Ink::of(INK, 0.1), 0));
+    let closing = 1.0 - progress(now, ended, FOLD);
+    let mut out = vec![Line::of(head)
+        .faded(progress(now, ended, FADE_IN))
+        .heads(fold)];
+    // A fold closed on nothing keeps its row alone: no blank row under it.
+    let rows = folded(work, ui.folds.amount(fold, ui.wall, closing));
+    if !rows.is_empty() {
+        out.push(Line::blank());
+        out.extend(rows);
     }
     out
 }
@@ -950,7 +978,7 @@ fn item_lines(
     width: usize,
     now: f64,
     pages: &mut Pages,
-) -> Vec<Line> {
+) -> Rc<Vec<Line>> {
     let item = &turn.items[at];
     let running = turn.running();
     match &item.kind {
@@ -964,7 +992,7 @@ fn item_lines(
             } else {
                 ended.or(turn.ended)
             };
-            thought(
+            Rc::new(thought(
                 stream,
                 // How long a replayed reasoning took was not kept.
                 (!turn.replayed).then_some(*started),
@@ -973,7 +1001,7 @@ fn item_lines(
                 ui,
                 width,
                 now,
-            )
+            ))
         }
         Kind::Text(stream) => {
             let streaming = running && at + 1 == turn.items.len();
@@ -1002,25 +1030,29 @@ fn item_lines(
                 Tone::Warning => Ink::text(),
                 Tone::Error => Ink::danger(),
             };
-            wrap(glyphs(text, ink, 0), width)
-                .into_iter()
-                .map(|row| Line::of(row).faded(progress(now, item.at, FADE_IN)))
-                .collect()
+            Rc::new(
+                wrap(glyphs(text, ink, 0), width)
+                    .into_iter()
+                    .map(|row| Line::of(row).faded(progress(now, item.at, FADE_IN)))
+                    .collect::<Vec<Line>>(),
+            )
         }
-        Kind::Compaction { .. } => compaction(item, Fold::Item(index, at), ui, width, now),
-        Kind::ContextFold { .. } => {
-            context_fold(item, Fold::Item(index, at), ui, width)
+        Kind::Compaction { .. } => {
+            Rc::new(compaction(item, Fold::Item(index, at), ui, width, now))
         }
+        Kind::ContextFold { .. } => Rc::new(context_fold(item, Fold::Item(index, at), ui, width)),
         Kind::Kernel { restored: true } => {
             let words = glyphs("Python kernel restored", Ink::text(), 0);
-            wrap(words, width).into_iter().map(Line::of).collect()
+            Rc::new(wrap(words, width).into_iter().map(Line::of).collect())
         }
         Kind::Kernel { restored: false } => {
             let words = glyphs("The Python kernel could not be restored", Ink::text(), 0);
-            wrap(words, width)
-                .into_iter()
-                .map(|row| Line::of(row).faded(progress(now, item.at, FADE_IN)))
-                .collect()
+            Rc::new(
+                wrap(words, width)
+                    .into_iter()
+                    .map(|row| Line::of(row).faded(progress(now, item.at, FADE_IN)))
+                    .collect::<Vec<Line>>(),
+            )
         }
     }
 }
