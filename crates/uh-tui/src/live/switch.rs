@@ -272,8 +272,6 @@ impl Session {
         let ended = history.query.caret() == history.query.text().len();
         match key.code {
             KeyCode::Char('q') if ctrl => return false,
-            // What opened the screen closes it.
-            KeyCode::Char('r') if ctrl => self.desk.ui.history = None,
             KeyCode::Esc | KeyCode::Char('c') if key.code == KeyCode::Esc || ctrl => {
                 if history.asking.take().is_some() {
                 } else if !history.query.is_empty() {

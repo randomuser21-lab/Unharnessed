@@ -86,7 +86,6 @@ impl Session {
                         models.query.take();
                         models.searched();
                     }
-                    KeyCode::Char('p') if ctrl => self.desk.ui.pick = None,
                     KeyCode::Enter => {
                         let at = models.at;
                         self.choose(at);

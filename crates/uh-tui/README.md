@@ -154,9 +154,10 @@ over an agent process of its own.
   agent (`session/cancel`) and brings the messages that waited back to the
   message box, the ones the turn had not taken first. `Ctrl+C` empties the message box, else stops the agent,
   else leaves; `Ctrl+D` on an empty box, `Ctrl+Q` and `/quit` leave;
-  `Ctrl+O` opens or closes the conversation's folds, `Ctrl+K` closes or
-  opens the panel; `Ctrl+P` opens the models, `Ctrl+T` the reasoning effort,
-  `Ctrl+R` the saved conversations, `Ctrl+N` a new one; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
+  `Ctrl+O` opens or closes the conversation's folds, `Ctrl+T` the reasoning
+  effort; the panel, the models, the saved conversations and a new
+  conversation go through their own rows, the `/` menu's commands and a
+  click; `Ctrl+V` (or `Cmd+V`) attaches the clipboard's image. An open variable's value and an open server's last lines are
   asked of the kernel, again when they change. A message given at the
   launch is sent first, the launch's other messages after it. Leaving
   closes the agent's input: it saves its kernel and exits (the wait is
@@ -179,7 +180,7 @@ over an agent process of its own.
   image model, whether images are blocked, whether they are shrunk). Their
   screen is gone; the file is edited by hand.
 - **The model and the effort** (`pick.rs`, `models.rs`), over the session's `model` and `thought_level` options
-  (`session/set_config_option`). A click on the bar's model, `Ctrl+P` or
+  (`session/set_config_option`). A click on the bar's model or
   `/model` opens the models over the message box: each with its
   provider's name, its context window and what a million tokens cost,
   the provider in use first, the model
@@ -193,7 +194,7 @@ over an agent process of its own.
   the agent answers then: the effort follows the model, and a change it
   refuses is put back and told in the conversation.
 - **The saved conversations** (`history.rs`): "History"
-  on the wordmark's row, `Ctrl+R`, `/resume` or `/history` opens their
+  on the wordmark's row, `/resume` or `/history` opens their
   screen in the conversation's place, and `--resume` alone starts on it.
   The folder's conversations (`session/list`), the newest first, each
   with the start of its first message and how long ago it was written to;
@@ -201,7 +202,7 @@ over an agent process of its own.
   what is typed always does. The arrows choose a row, Enter or a click
   opens it; Delete, or a click on the row's "Delete", asks once more on
   the row, then deletes it with its kernel's saved state
-  (`_unharnessed/sessions/delete`). "New chat", `Ctrl+N` or `/new` starts
+  (`_unharnessed/sessions/delete`). "New chat" or `/new` starts
   a new conversation (not from one nothing was asked in). There is one
   conversation at a time: leaving one closes its conversation on purpose
   (`session/close`, its answer waited for up to three seconds) and then
@@ -246,8 +247,7 @@ over an agent process of its own.
   capture), or set `UH_MOUSE=0` to hand the mouse back for good; what
   the keyboard does either way: `PageUp`/`PageDown` (and the arrows)
   scroll, `Ctrl+O` opens or closes the folds, `Shift+↑`/`Shift+↓`
-  brings back an earlier message to change, `Esc` stops, `Ctrl+K` the
-  panel.
+  brings back an earlier message to change, `Esc` stops.
 ## Non-goals, for now
 
 No fast mode switch. A restart stops the turn that runs, as leaving

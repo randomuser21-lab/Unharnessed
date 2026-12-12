@@ -80,12 +80,7 @@ impl Session {
             KeyCode::Enter if plain => return self.submit(false),
             KeyCode::Enter if key.modifiers == KeyModifiers::CONTROL => return self.submit(true),
             KeyCode::Char('o') if ctrl => self.desk.ui.folds.toggle_all(),
-            KeyCode::Char('k') if ctrl => self.desk.toggle_panel(),
-            KeyCode::Char('n') if ctrl => self.new_chat(),
-            KeyCode::Char('r') if ctrl => self.history(),
-            KeyCode::Char('p') if ctrl => self.models(),
             KeyCode::Char('t') if ctrl => self.effort(),
-            KeyCode::Char('y') if ctrl => self.toggle_todo(),
             _ => {
                 self.desk.write(key);
             }
