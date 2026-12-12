@@ -207,6 +207,7 @@ async fn partial_output_failure_is_surfaced_without_retrying() {
                 partial.content = vec![AssistantContent::Text(TextContent {
                     text: "half a sentence".to_string(),
                     text_signature: None,
+                    rest: uh_types::JsonMap::new(),
                 })];
                 Ok(partial)
             }

@@ -378,14 +378,21 @@ async fn subscribe_engine_events(
                         )),
                 } = &event
                 {
-                    if let Some(wire) = serde_json::to_value(assistant).ok().and_then(|value| {
-                        serde_json::from_value::<uh_types::ai::AssistantMessage>(value).ok()
-                    }) {
-                        // Autonomous per-message accounting (non-error turns).
-                        {
+                    // Autonomous per-message accounting (non-error turns). The
+                    // wire shape comes from the typed conversion: a serde
+                    // round-trip here failed on ordinary failure messages (a
+                    // diagnostic's error is a string the typed wire object
+                    // cannot decode) and skipped the accounting in silence. A
+                    // message the wire shape still cannot carry is reported.
+                    match uh_types::ai::AssistantMessage::try_from(assistant) {
+                        Ok(wire) => {
                             let mut state = autonomous.lock().await;
                             autonomous_driver.account_message(&mut state, &wire);
                         }
+                        Err(error) => tracing::warn!(
+                            model = %assistant.model,
+                            "the autonomous accounting skipped a settled message: {error}"
+                        ),
                     }
                 }
                 Ok(())

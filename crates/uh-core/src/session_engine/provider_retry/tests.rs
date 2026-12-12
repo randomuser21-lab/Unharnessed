@@ -18,6 +18,7 @@ fn error_message(
         content: vec![AssistantContent::Text(TextContent {
             text: String::new(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         })],
         api: String::new(),
         provider: "test".to_string(),
@@ -35,6 +36,7 @@ fn error_message(
         stop_reason_raw: None,
         error_message: Some("provider failed".to_string()),
         timestamp: 0,
+        rest: uh_types::JsonMap::new(),
     }
 }
 
@@ -255,6 +257,7 @@ fn emitted_output_is_detected_from_content_blocks() {
     partial.content = vec![AssistantContent::Text(TextContent {
         text: "half a sentence".to_string(),
         text_signature: None,
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&partial));
 
@@ -263,6 +266,7 @@ fn emitted_output_is_detected_from_content_blocks() {
         thinking: "reasoning trace".to_string(),
         thinking_signature: None,
         redacted: None,
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&thinking));
 
@@ -271,6 +275,7 @@ fn emitted_output_is_detected_from_content_blocks() {
         thinking: String::new(),
         thinking_signature: Some("opaque".to_string()),
         redacted: Some(true),
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&redacted));
 
@@ -280,8 +285,28 @@ fn emitted_output_is_detected_from_content_blocks() {
         name: "bash".to_string(),
         arguments: serde_json::json!({}),
         thought_signature: None,
+        rest: uh_types::JsonMap::new(),
     })];
     assert!(has_emitted_model_output(&tool));
+}
+
+/// The overflow classifier reads the loop's own failure message, including
+/// the diagnostics the wire cannot carry: a diagnostic `error` is an
+/// arbitrary JSON value here and a typed object on the wire, so the old
+/// serde round-trip failed on exactly the failure messages that matter and
+/// answered "not an overflow", which disabled compact-and-retry.
+#[test]
+fn overflow_is_classified_on_a_message_the_wire_cannot_carry() {
+    let mut overflow = error_message(Some("invalid_request"), Some(400), None);
+    overflow.diagnostics.as_mut().expect("diagnostics")[0].error =
+        Some(serde_json::Value::String("prompt is too long".to_string()));
+    overflow.error_message = Some("prompt is too long: 210000 tokens".to_string());
+    assert!(is_context_overflow_failure(&overflow, 200_000));
+
+    // Same un-carryable diagnostic, non-overflow text: still not an overflow.
+    let mut rate_limited = overflow;
+    rate_limited.error_message = Some("rate limit reached for requests".to_string());
+    assert!(!is_context_overflow_failure(&rate_limited, 200_000));
 }
 
 /// The router's tool-use rejection (the dogfood incident text) is

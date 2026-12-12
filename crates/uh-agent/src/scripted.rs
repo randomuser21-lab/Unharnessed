@@ -272,6 +272,7 @@ fn empty_partial(model: &Model) -> AssistantMessage {
         stop_reason_raw: None,
         error_message: None,
         timestamp: crate::now_ms(),
+        rest: uh_types::JsonMap::new(),
     }
 }
 
@@ -287,6 +288,7 @@ fn text_delta_steps(
     partial.content.push(AssistantContent::Text(TextContent {
         text: String::new(),
         text_signature: None,
+        rest: uh_types::JsonMap::new(),
     }));
     steps.push(ScriptStep::Event(Box::new(
         AssistantMessageEvent::TextStart {
@@ -380,6 +382,7 @@ pub fn tool_call_turn_steps(
             name: name.to_string(),
             arguments,
             thought_signature: None,
+            rest: uh_types::JsonMap::new(),
         };
         steps.push(ScriptStep::Event(Box::new(
             AssistantMessageEvent::ToolCallStart {
@@ -434,6 +437,7 @@ pub fn stream_failure_steps(
         .push(AssistantContent::Text(TextContent {
             text: partial_text.to_string(),
             text_signature: None,
+            rest: uh_types::JsonMap::new(),
         }));
     error_message_partial.stop_reason = StopReason::Error;
     error_message_partial.error_message = Some(error_message.to_string());
