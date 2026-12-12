@@ -8,8 +8,10 @@
 //! for
 //! now: one prompt at a time, the messages sent into its turn, the turns
 //! the agent starts on its own, a saved conversation coming back, where
-//! the conversation was compacted. A new agent is a new conversation: it
-//! starts again from nothing when one says who the client is (`initialize`).
+//! the conversation was compacted. A new agent is a new conversation, and so
+//! is a session that opens: it starts again from nothing when one begins
+//! (`anew`, or `Session::begin` for a fresh agent) — never because a frame was
+//! sent.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -260,6 +262,12 @@ pub(crate) struct Usage {
 enum Asked {
     Session,
     Prompt(usize),
+    /// The launch's `session/list`: which conversation the agent holds. Its
+    /// answer is the stage machine's (`Stage::Finding`), not the screen's.
+    Held,
+    /// A side question (`/btw`) being sent: the marker `sent` replaces with
+    /// `Prompt` once its turn starts.
+    Side,
     Steer,
     Tail(String),
     Preview(String),
@@ -312,7 +320,7 @@ pub(crate) struct Chat {
     pub history_error: Option<String>,
     /// The agent that held this conversation is gone: nothing more can be
     /// sent until a new chat starts one. Set with the notice that says it
-    /// stopped, cleared by the new agent's `initialize`.
+    /// stopped, cleared when a conversation begins (`anew`).
     pub gone: bool,
     pub kernel: Kernel,
     /// The providers the agent can use, and the sign-in under way.
@@ -373,6 +381,46 @@ impl Chat {
             .last()
             .filter(|turn| turn.side)
             .map(|_| self.turns.len() - 1)
+    }
+
+    /// A conversation begins: the screen keeps no turn of another one, and the
+    /// session the agent gave for it is not this one's. What was asked of the
+    /// agent itself — its settings, its providers, its commands, the folder's
+    /// saved conversations, the requests still waiting for an answer — is not a
+    /// conversation and stays, so this can run on an agent the screen has
+    /// already talked to. Idempotent: a screen with no conversation is already
+    /// so.
+    pub(crate) fn anew(&mut self) {
+        self.turns.clear();
+        self.usage = None;
+        self.model = None;
+        self.effort = None;
+        self.efforts.clear();
+        self.models.clear();
+        self.chosen = None;
+        self.maker = None;
+        self.session = None;
+        self.saved = None;
+        self.loading = false;
+        self.restored = false;
+        self.cut = None;
+        self.rewound = None;
+        self.sent_turn = None;
+        self.live = None;
+        self.ids.clear();
+        self.streaming = None;
+        self.thinking = None;
+        self.compacting = None;
+        self.steering.clear();
+        self.back.clear();
+        self.gone = false;
+        self.nudged = None;
+        self.forced = None;
+        self.plan = crate::todo::Panel::default();
+        // The panel shows what this session's kernel holds: another one's
+        // commands and variables are not this conversation's, and a new one
+        // says nothing until it runs something.
+        self.kernel = Kernel::default();
     }
 
     /// Drop the trailing side turn(s); the main conversation is untouched.
@@ -523,6 +571,66 @@ mod tests {
             "Invalid params"
         );
         assert_eq!(why(&json!({}), "gone"), "gone");
+    }
+
+    // How an answer could be routed wrong: the two requests that ask
+    // `session/list` told apart by a field of the request instead of by the
+    // record the caller made with its id, so the launch's lookup of the
+    // conversation the agent holds becomes the history screen's the moment it
+    // is sent with a folder, and two answers in flight swap. Both requests
+    // carry a `cwd` here on purpose: a field of the request must say nothing.
+    #[test]
+    fn an_answer_goes_to_the_request_that_made_it() {
+        // Either request as it is sent: the launch's names no folder today,
+        // and carries one here on purpose.
+        let request = |id: i64| {
+            json!({ "jsonrpc": "2.0", "id": id, "method": "session/list",
+                    "params": { "cwd": "/one" } })
+        };
+        let answer = |id: i64, session: &str| {
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "sessions": [
+                { "sessionId": session,
+                  "_meta": { "unharnessed": { "path": "/one/kept.jsonl" } } },
+            ] } })
+        };
+        let shown = |chat: &Chat| {
+            (chat.history.as_ref())
+                .and_then(|saved| saved.first())
+                .map(|saved| saved.id.clone())
+        };
+        // Asked in that order, answered in this one and in the other.
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut chat = Chat::default();
+            chat.sent(0.0, &request(1));
+            chat.holding(1);
+            chat.sent(0.0, &request(2));
+            chat.listing(2);
+            for id in [first, second] {
+                let before = shown(&chat);
+                chat.received(0.0, &answer(id, if id == 1 { "held" } else { "saved" }));
+                let after = shown(&chat);
+                assert_ne!(
+                    after.as_deref(),
+                    Some("held"),
+                    "the launch's answer is not the history screen's"
+                );
+                if id == 1 {
+                    assert_eq!(after, before, "the launch's answer leaves the screen as it was");
+                } else {
+                    assert_eq!(
+                        after.as_deref(),
+                        Some("saved"),
+                        "the history screen's answer is its own, wherever it comes"
+                    );
+                }
+            }
+        }
+        // A `session/list` whose answer nobody recorded is nobody's: the
+        // screen keeps what it has rather than take the first answer that fits.
+        let mut chat = Chat::default();
+        chat.sent(0.0, &request(3));
+        chat.received(0.0, &answer(3, "saved"));
+        assert!(chat.history.is_none(), "an unrecorded answer changes nothing");
     }
 }
 

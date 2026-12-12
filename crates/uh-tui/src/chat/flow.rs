@@ -4,6 +4,30 @@ use super::{
 };
 
 impl Chat {
+    // The two requests that ask `session/list` mean different things, and the
+    // method alone cannot say which: the caller that makes the request says it
+    // here, with the id the request was given, so the answer is routed by this
+    // record — never by the presence of a field in the request.
+
+    /// The launch's `session/list`: which conversation the agent holds.
+    pub(crate) fn holding(&mut self, id: i64) {
+        self.asked.insert(id, Asked::Held);
+    }
+
+    /// The history screen's `session/list`: the folder's saved conversations.
+    pub(crate) fn listing(&mut self, id: i64) {
+        // A new read is on: what the last one said no longer stands.
+        self.history_error = None;
+        self.asked.insert(id, Asked::History);
+    }
+
+    /// The prompt being sent is a side question (`/btw`): it leaves no row in
+    /// the log. The frame carries that for the agent to read; the screen keeps
+    /// its own reason here, and `sent` takes it from here.
+    pub(crate) fn siding(&mut self, id: i64) {
+        self.asked.insert(id, Asked::Side);
+    }
+
     /// A frame the client sent at `now`.
     pub(crate) fn sent(&mut self, now: f64, frame: &Value) {
         let method = frame.get("method").and_then(Value::as_str);
@@ -23,8 +47,6 @@ impl Chat {
                 .and_then(Value::as_str)
         };
         match method {
-            // A new agent: its conversation starts from nothing.
-            Some("initialize") => *self = Chat::default(),
             Some("session/set_config_option") => {
                 let before = self.set();
                 match (said("configId"), said("value")) {
@@ -34,19 +56,17 @@ impl Chat {
                 }
                 self.asked.insert(id, Asked::Option(Box::new(before)));
             }
-            // The one that looks for the conversation the agent holds names no folder.
-            Some("session/list") if said("cwd").is_some() => {
-                // A new read is on: what the last one said no longer stands.
-                self.history_error = None;
-                self.asked.insert(id, Asked::History);
-            }
             Some(history::DELETE) => {
                 if let Some(session) = said("sessionId") {
                     self.asked.insert(id, Asked::Forget(session.to_string()));
                 }
             }
             Some(method @ ("session/new" | "session/load")) => {
-                // A loaded session's turns come before its answer.
+                // A conversation begins here, on the frame that opens one, and
+                // not on the handshake that said hello: what the screen held of
+                // another one goes before the turns a loaded session replays
+                // (which come before its answer, and must start from nothing).
+                self.anew();
                 self.loading = method == "session/load";
                 self.asked.insert(id, Asked::Session);
             }
@@ -55,10 +75,9 @@ impl Chat {
                 self.asked.insert(id, Asked::Steer);
             }
             Some("session/prompt") => {
-                let side = params
-                    .and_then(|params| params.pointer("/_meta/unharnessedTui/side"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // A side question said so when it was sent (`Chat::siding`):
+                // the frame's `_meta` is what the agent reads, not the screen.
+                let side = matches!(self.asked.remove(&id), Some(Asked::Side));
                 self.prompted(now, id, side, params);
             }
             Some("_unharnessed/kernel/tail") => {
@@ -91,8 +110,18 @@ impl Chat {
                     self.asked.insert(id, Asked::Rewind(turn));
                 }
             }
+            // Two frames the screen records nothing for. `initialize` says who
+            // the client is and nothing of the conversation: a conversation is
+            // reset where one begins (`anew`, and `Session::begin` for a fresh
+            // agent), so a handshake sent again — a reconnect, a reload — no
+            // longer wipes what the agent still holds. And `session/list` asks
+            // two things — which conversation the agent holds (the launch's) and
+            // the folder's saved ones (the history screen) — which its method
+            // says no more than its fields do: each caller records what its own
+            // request means with the id it was given (`Chat::holding`,
+            // `Chat::listing`), and the answer is routed by that record alone.
+            Some("initialize" | "session/list") | None => {}
             Some(method) => self.other(id, method, params.unwrap_or(&Value::Null)),
-            None => {}
         }
     }
 

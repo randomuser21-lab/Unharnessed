@@ -31,6 +31,11 @@ impl Chat {
         let result = frame.get("result");
         match asked {
             Asked::Session => self.opened(now, frame),
+            // Neither fills a screen: the launch's lookup of the conversation
+            // the agent holds is the stage machine's (`Stage::Finding`), and a
+            // prompt that never went — it always does, `sent` replaces its
+            // marker with `Prompt` — started no turn to end.
+            Asked::Held | Asked::Side => {}
             Asked::Prompt(turn) => {
                 // The answer ends the last turn of the request.
                 let turn = self.sent_turn.unwrap_or(turn);

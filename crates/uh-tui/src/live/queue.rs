@@ -230,7 +230,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::super::{Came, Chat, Desk, Launch, Reading, Session, Stage, Start, Ui};
+    use super::super::{Came, Chat, Desk, Launch, Reading, Session, Stage, Start, Tell, Ui};
     use super::*;
 
     fn session() -> Session {
@@ -264,7 +264,10 @@ mod tests {
             drawn_clock: None,
             said: Vec::new(),
             failed: None,
-            tell: mpsc::sync_channel::<Came>(4).0,
+            tell: Tell::new(
+                mpsc::sync_channel::<Came>(4).0,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
             reading: Reading::default(),
             run: 1,
             leaving: Vec::new(),

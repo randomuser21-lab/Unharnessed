@@ -25,6 +25,9 @@ impl Session {
                 if self.start.resumes {
                     // Whatever folder it was started in: a file given by its path may be from another.
                     let id = self.ask("session/list", &json!({}));
+                    // What it asks: which conversation the agent holds — not
+                    // the folder's saved ones, whatever the request carries.
+                    self.chat.holding(id);
                     self.stage = Stage::Finding(id);
                 } else {
                     self.open_session(None);
@@ -282,13 +285,13 @@ impl Session {
     /// Send a side question (`/btw`): the agent answers it without adding it to
     /// the session. The request is marked so the turn leaves no row in the log.
     pub(super) fn side(&mut self, session: &str, question: &str) {
-        self.ask(
-            "session/prompt",
+        self.ask_prompt(
             &json!({
                 "sessionId": session,
                 "prompt": [{ "type": "text", "text": question }],
                 "_meta": { "unharnessedTui": { "side": true } },
             }),
+            true,
         );
         // The conversation follows what comes.
         self.desk.ui.top = None;
@@ -297,8 +300,23 @@ impl Session {
     pub(super) fn prompt(&mut self, session: &str, message: &Message) {
         let mut params = self.blocks(message);
         params["sessionId"] = json!(session);
-        self.ask("session/prompt", &params);
+        self.ask_prompt(&params, false);
         // The conversation follows what comes.
         self.desk.ui.top = None;
+    }
+
+    /// Sends a prompt, stating with its id whether it is a side question: the
+    /// frame says it too (the agent reads that), but the screen keeps the
+    /// meaning it gave the request, so nothing is read back out of the frame.
+    fn ask_prompt(&mut self, params: &Value, side: bool) -> i64 {
+        self.asked += 1;
+        let id = self.asked;
+        if side {
+            self.chat.siding(id);
+        }
+        let frame =
+            json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params });
+        self.out(&frame);
+        id
     }
 }
