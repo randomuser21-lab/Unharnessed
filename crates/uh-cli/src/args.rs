@@ -152,10 +152,17 @@ fn translate_error(error: &clap::Error) -> Diagnostic {
                 format!("Missing required argument: {name}")
             }
         }
-        // Unknown flag, or a value given to a flag that takes none
-        // (`--print=1`): the TS product reported the whole token as unknown.
+        // A token clap could not place. Flags (`--bogus`, or a value given to
+        // a flag that takes none such as `--print=1`) are options; a bare word
+        // is an argument that arrived where the command takes none — calling
+        // it an option sends the user looking for a flag they never typed.
         ErrorKind::UnknownArgument | ErrorKind::TooManyValues => {
-            format!("Unknown option: {}", invalid_arg().unwrap_or_default())
+            let token = invalid_arg().unwrap_or_default();
+            if token.starts_with('-') {
+                format!("Unknown option: {token}")
+            } else {
+                format!("Unexpected argument: {token}")
+            }
         }
         _ => {
             let text = error.to_string();

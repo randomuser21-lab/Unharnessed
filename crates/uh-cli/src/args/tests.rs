@@ -163,6 +163,12 @@ fn clap_value_forms_and_multi_char_shorts() {
     // A multi-character single-dash token is an unknown option, not a
     // positional message (clap names the first short it cannot resolve).
     assert_eq!(last_error(&parse(&["-nt", "hello"])), "Unknown option: -n");
+    // A word where the command takes none is an argument, not an option:
+    // "Unknown option: extra" sent the user looking for a flag nobody typed.
+    assert_eq!(
+        last_error(&parse(&["mcp", "list", "extra"])),
+        "Unexpected argument: extra"
+    );
 }
 
 #[test]
