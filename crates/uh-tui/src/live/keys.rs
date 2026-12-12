@@ -73,6 +73,24 @@ impl Session {
             KeyCode::Char('v') if ctrl || key.modifiers.contains(KeyModifiers::SUPER) => {
                 self.clip(None);
             }
+            // The message's steps back and forward. A terminal that tells
+            // Shift apart (the kitty protocol, asked for on entry) gives
+            // Ctrl+Shift+Z its own key; one that does not sends Ctrl+Z, and
+            // redo is then only Cmd+Shift+Z's.
+            KeyCode::Char('z' | 'Z') if ctrl || key.modifiers.contains(KeyModifiers::SUPER) => {
+                let draft = &mut self.desk.ui.draft;
+                let stepped = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    draft.redo()
+                } else {
+                    draft.undo()
+                };
+                if stepped {
+                    // What comes back is being written now: the messages sent
+                    // before are left behind, as after any other edit.
+                    self.desk.ui.past.leave();
+                    self.desk.suggest();
+                }
+            }
             // On an empty message, the last image goes.
             KeyCode::Backspace if empty && !ui.images.is_empty() => {
                 self.desk.ui.images.pop();

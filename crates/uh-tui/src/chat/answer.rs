@@ -19,7 +19,11 @@ impl Chat {
                 ),
                 Some(true) => {}
                 None => {
-                    self.providers.answered(id, frame);
+                    // The agent's provider rows say which providers have a
+                    // key: the bar says it again of the model in use.
+                    if self.providers.answered(id, frame) {
+                        self.remark();
+                    }
                 }
             }
             return;
@@ -149,6 +153,7 @@ impl Chat {
             effort,
         } = before;
         (self.chosen, self.model, self.maker, self.effort) = (chosen, model, maker, effort);
+        self.remark();
         let why = why(frame, "the agent did not say why");
         let text = format!("The session was not changed: {why}");
         self.line(now, vec![(Tone::Error, text)]);
@@ -160,6 +165,30 @@ impl Chat {
         self.maker = model.map(|model| model.provider.clone());
         self.model = Some(model.map_or_else(|| clean(value), |model| model.name.clone()));
         self.chosen = Some(value.to_string());
+        self.remark();
+    }
+
+    /// The model in use, named as the bar under the message box gives it: its
+    /// own name, and — while the agent's list says its provider has no
+    /// credential configured — that too. The bar is where the model in use
+    /// stands, so it says what a send would be refused for before the send
+    /// is made, and says it again when a key is added or the list comes.
+    /// Nothing is said of a model whose provider the list does not hold, nor
+    /// while there is no list: unknown is not the same as broken.
+    fn remark(&mut self) {
+        let named = (self.chosen.as_deref())
+            .and_then(|chosen| self.models.iter().find(|model| model.value == chosen))
+            .map(|model| {
+                if models::connected(self.providers.list.as_deref(), &model.provider) == Some(false)
+                {
+                    format!("{}{}", model.name, models::NO_KEY)
+                } else {
+                    model.name.clone()
+                }
+            });
+        if let Some(named) = named {
+            self.model = Some(named);
+        }
     }
 
     /// The session's options as the screen shows them.

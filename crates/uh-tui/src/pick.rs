@@ -9,7 +9,7 @@ use crate::chat::Chat;
 use crate::connect::Spot;
 use crate::draft::Draft;
 use crate::line::{cells, Line};
-use crate::models::{maker, matching, specs, Model};
+use crate::models::{connected, maker, matching, specs, Model, NO_KEY};
 use crate::motion::progress;
 use crate::providers::Provider;
 use crate::text::{fit, glyphs, width, width_of, Glyph, Ink};
@@ -231,12 +231,15 @@ impl Said {
 }
 
 /// A model's row, `inner` cells wide: its name, its provider's, and on the
-/// right what is `said` of it and the check of the one in use.
+/// right what is `said` of it and the check of the one in use. A model whose
+/// provider has no credential configured says so after its provider's name:
+/// it stays here (a key can be added, a local server can come up), but the
+/// row is no longer one of a model that works.
 fn model_row(
     model: &Model,
     providers: &[Provider],
     said: &Said,
-    (lit, used): (bool, bool),
+    (lit, used, keyless): (bool, bool, bool),
     inner: usize,
 ) -> Vec<Glyph> {
     let ink = if lit { Ink::text() } else { Ink::of(INK, 0.78) };
@@ -244,6 +247,9 @@ fn model_row(
     let mut left = glyphs(&model.name, ink, 0);
     left.extend(glyphs("  ", dim, 0));
     left.extend(glyphs(&maker(providers, &model.provider), dim, 0));
+    if keyless {
+        left.extend(glyphs(NO_KEY, Ink::faint(), 0));
+    }
     // The check keeps its cells on every row: what is said ends at the same one.
     let check = if used {
         glyphs("  ✓", Ink::accent(), 0)
@@ -271,7 +277,11 @@ fn models_entries(
     column: usize,
     room: usize,
 ) -> (usize, Vec<Entry>) {
-    let providers = chat.providers.list.as_deref().unwrap_or_default();
+    let listed = chat.providers.list.as_deref();
+    let providers = listed.unwrap_or_default();
+    // Whether a model is one of a provider the agent's list says has no key;
+    // nothing is said of one whose provider is unknown, or while the list is.
+    let keyless = |model: &Model| connected(listed, &model.provider) == Some(false);
     // As wide as the widest of all its models: it keeps its width, and
     // its columns theirs, while they are searched.
     let mut said = Said {
@@ -280,7 +290,11 @@ fn models_entries(
     };
     let mut names = 0;
     for model in &chat.models {
-        let name = format!("{}  {}", model.name, maker(providers, &model.provider));
+        let mut name = format!("{}  {}", model.name, maker(providers, &model.provider));
+        // The mark of a missing key keeps its cells too.
+        if keyless(model) {
+            name.push_str(NO_KEY);
+        }
         names = names.max(width_of(&name));
         for (wide, said) in said.wide.iter_mut().zip(specs(model)) {
             *wide = (*wide).max(said.map_or(0, |said| said.chars().count()));
@@ -325,8 +339,9 @@ fn models_entries(
         let lit = place == at;
         let over = ui.over.as_ref() == Some(&spot);
         let used = Some(&model.value) == chat.chosen.as_ref();
+        let bare = keyless(model);
         entries.push(Entry {
-            glyphs: model_row(model, providers, &said, (lit || over, used), inner),
+            glyphs: model_row(model, providers, &said, (lit || over, used, bare), inner),
             lit,
             spots: vec![(0, wide, spot)],
         });

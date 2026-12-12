@@ -1,7 +1,8 @@
-//! The message being written in the message box: its text, the caret, and
-//! its rows as the box shows them. The caret always stands between two
-//! grapheme clusters; a row keeps every character of the text (a space a row
-//! breaks at stays on it), so the caret has a place wherever it stands.
+//! The message being written in the message box: its text, the caret, its
+//! rows as the box shows them, and the steps back it can take. The caret
+//! always stands between two grapheme clusters; a row keeps every character of
+//! the text (a space a row breaks at stays on it), so the caret has a place
+//! wherever it stands.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -12,6 +13,35 @@ use crate::text::{clean, glyphs, Glyph, Ink};
 
 /// The most a message holds, in bytes: what is written or pasted past it is left out.
 const LIMIT: usize = 256 * 1024;
+
+/// How many steps back the message keeps: a paragraph written and rewritten
+/// word by word, and no more.
+const STEPS: usize = 64;
+
+/// The most bytes the steps back hold, all told: sixteen messages at `LIMIT`
+/// (256 KiB). A step holds the whole message as it was, so a paste of a big
+/// file cannot be kept a hundred times over.
+const HELD: usize = 4 * 1024 * 1024;
+
+/// Where the message stood before a step: what was written, and the caret.
+#[derive(Clone)]
+struct State {
+    text: String,
+    caret: usize,
+}
+
+/// The message's steps back and forward, and the word being typed. Kept
+/// together behind a pointer: most messages have no steps at all, and the
+/// menus hold drafts of their own.
+#[derive(Clone, Default)]
+struct History {
+    /// What the message was before each step back it can take, the oldest first.
+    undo: Vec<State>,
+    /// The steps undone, which it can go forward to again.
+    redo: Vec<State>,
+    /// A typed word is going on: the character that follows joins its step.
+    word: bool,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Draft {
@@ -25,6 +55,8 @@ pub(crate) struct Draft {
     /// The rows the last layout made, and what it made them from; `take`
     /// empties it, so the text that comes next is laid out anew.
     lain: RefCell<Option<(Lain, Laid)>>,
+    /// The steps back and forward, and the word being typed.
+    history: Box<History>,
 }
 
 /// What a layout was made from: the text, the caret's byte in it, the box's
@@ -121,17 +153,78 @@ impl Draft {
         self.text.is_empty()
     }
 
-    /// The message as written, the box left empty.
+    /// The message as written, the box left empty. A sent message is not a
+    /// step to go back to: the history goes with it, not into the next one.
     pub(crate) fn take(&mut self) -> String {
         self.lain = RefCell::new(None);
         std::mem::take(self).text
     }
 
-    /// `text` as if it had just been written: the caret at its end.
+    /// Ctrl+Z: the message and its caret go back to before the last step;
+    /// answers whether there was one.
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some(State { text, caret }) = self.history.undo.pop() else {
+            return false;
+        };
+        let was = State {
+            text: std::mem::replace(&mut self.text, text),
+            caret: std::mem::replace(&mut self.caret, caret),
+        };
+        self.history.redo.push(was);
+        self.restored();
+        true
+    }
+
+    /// Ctrl+Shift+Z: the step last undone is taken again; answers whether
+    /// there was one.
+    pub(crate) fn redo(&mut self) -> bool {
+        let Some(State { text, caret }) = self.history.redo.pop() else {
+            return false;
+        };
+        let was = State {
+            text: std::mem::replace(&mut self.text, text),
+            caret: std::mem::replace(&mut self.caret, caret),
+        };
+        self.history.undo.push(was);
+        self.restored();
+        true
+    }
+
+    /// The message as it is now goes on the steps back, and the steps
+    /// forward are forgotten: what was undone is not gone on to.
+    fn step(&mut self) {
+        let history = &mut self.history;
+        history.redo.clear();
+        history.undo.push(State {
+            text: self.text.clone(),
+            caret: self.caret,
+        });
+        while history.undo.len() > STEPS {
+            history.undo.remove(0);
+        }
+        let mut held: usize = history.undo.iter().map(|state| state.text.len()).sum();
+        while held > HELD && history.undo.len() > 1 {
+            held -= history.undo.remove(0).text.len();
+        }
+    }
+
+    /// A step taken back or forward: the rows laid out for the text before
+    /// are not the rows of this one, so the box lays them again.
+    fn restored(&mut self) {
+        self.history.word = false;
+        self.aim = None;
+        self.first.set(0);
+        self.lain.borrow_mut().take();
+    }
+
+    /// `text` as if it had just been written: the caret at its end. A writer
+    /// that puts a whole message in the box — one sent before, brought back to
+    /// be changed — makes no step of it: there is nothing before it to go back to.
     #[must_use]
     pub(crate) fn holding(text: &str) -> Draft {
         let mut draft = Draft::default();
         draft.insert(text);
+        draft.history.undo.clear();
         draft
     }
 
@@ -158,6 +251,23 @@ impl Draft {
             room -= 1;
         }
         text.truncate(room);
+        if text.is_empty() {
+            return;
+        }
+        let single = {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch != '\n' => Some(ch),
+                _ => None,
+            }
+        };
+        // A character typed one at a time joins the word going on; anything
+        // written whole (a paste, a mention, a line break) is a step of its
+        // own, and a space ends the word it closes.
+        if single.is_none() || !self.history.word {
+            self.step();
+        }
+        self.history.word = single.is_some_and(|ch| !ch.is_whitespace());
         self.text.insert_str(self.caret, &text);
         self.caret += text.len();
         self.settle();
@@ -210,6 +320,13 @@ impl Draft {
     }
 
     fn remove(&mut self, from: usize, to: usize) {
+        if from >= to || self.text.get(from..to).is_none() {
+            return;
+        }
+        // Every removal is a step of its own: undo gives a word back whole,
+        // not one letter of it.
+        self.step();
+        self.history.word = false;
         self.text.replace_range(from..to, "");
         self.caret = from;
         self.settle();
@@ -218,6 +335,9 @@ impl Draft {
     fn go(&mut self, to: usize) {
         self.caret = to;
         self.aim = None;
+        // A caret that jumps ends the word being typed: what is typed after
+        // the jump is a step of its own.
+        self.history.word = false;
     }
 
     pub(crate) fn backspace(&mut self) {
@@ -297,6 +417,7 @@ impl Draft {
         let aim = self.aim.unwrap_or(cell);
         self.caret = near(&rows[to], aim);
         self.aim = Some(aim);
+        self.history.word = false;
         true
     }
 
@@ -569,6 +690,132 @@ mod tests {
         d.insert("aéé");
         assert_eq!(d.text().len(), super::LIMIT - 1);
         assert!(d.text().ends_with("éa"));
+    }
+
+    // How the message's steps back can fail, which the cases below come from:
+    // - a word typed at a stretch is undone one letter at a time, or an undo
+    //   takes back the word before it too;
+    // - a paste joins the typing before it, or is split into steps a
+    //   character long; a line break written whole does either;
+    // - a caret jump does not end the burst, so what is typed on both sides
+    //   of it undoes as one;
+    // - a word or a line taken out, or a stretch cut, is merged into the step
+    //   before it;
+    // - an undo brings the text back but not the caret, which no longer stands
+    //   where it was written;
+    // - a sent message stays in the history, and the next message undoes into
+    //   it;
+    // - the steps are kept without end: a big paste, undone and made again,
+    //   fills the memory.
+    #[test]
+    fn a_word_is_one_step_back_and_a_paste_its_own() {
+        fn typed(draft: &mut Draft, text: &str) {
+            for ch in text.chars() {
+                draft.insert(ch.encode_utf8(&mut [0; 4]));
+            }
+        }
+        use super::{HELD, LIMIT, STEPS};
+
+        // A word typed at a stretch is one step; the space after it ends it.
+        let mut d = Draft::default();
+        typed(&mut d, "alpha beta");
+        assert_eq!(d.history.undo.len(), 2);
+        assert!(d.undo());
+        assert_eq!((d.text(), d.caret), ("alpha ", 6));
+        assert!(d.undo());
+        assert_eq!((d.text(), d.caret), ("", 0));
+        assert!(!d.undo());
+        // And forward again, the two steps, and no further.
+        assert!(d.redo());
+        assert_eq!(d.text(), "alpha ");
+        assert!(d.redo());
+        assert_eq!(d.text(), "alpha beta");
+        assert!(!d.redo());
+
+        // A paste is a step of its own, however long, and not the typing before it.
+        let mut d = Draft::default();
+        typed(&mut d, "say ");
+        d.insert("one\ntwo\nthree");
+        assert_eq!(d.history.undo.len(), 2);
+        assert!(d.undo());
+        assert_eq!(d.text(), "say ");
+        // A line break written whole (Shift+Enter) is one too.
+        typed(&mut d, "it");
+        d.insert("\n");
+        assert_eq!(d.text(), "say it\n");
+        d.undo();
+        assert_eq!(d.text(), "say it");
+        d.undo();
+        assert_eq!(d.text(), "say ");
+
+        // A caret jump ends the burst: what is typed on both sides of it is two
+        // steps, and an undo puts the caret back where it was written. A
+        // message that comes back whole is the baseline, not a step.
+        let mut d = Draft::holding("ad");
+        assert!(d.history.undo.is_empty());
+        d.left();
+        typed(&mut d, "b");
+        assert_eq!(d.history.undo.len(), 1);
+        assert!(d.undo());
+        assert_eq!((d.text(), d.caret), ("ad", 1));
+        assert!(!d.undo());
+        let mut d = Draft::default();
+        typed(&mut d, "ab");
+        d.left();
+        typed(&mut d, "c");
+        assert_eq!(d.history.undo.len(), 2);
+        assert!(d.undo());
+        assert_eq!((d.text(), d.caret), ("ab", 1));
+        assert!(d.undo());
+        assert_eq!((d.text(), d.caret), ("", 0));
+        // A click in the box is a jump like the others.
+        let mut d = draft("one two");
+        d.point(0, 0, 20);
+        typed(&mut d, "X");
+        assert_eq!(d.history.undo.len(), 2);
+        d.undo();
+        assert_eq!((d.text(), d.caret), ("one two", 0));
+
+        // A word or a line taken out, and a stretch cut, are a step each.
+        let mut d = Draft::default();
+        typed(&mut d, "one two");
+        d.delete_word();
+        assert_eq!(d.history.undo.len(), 3);
+        assert!(d.undo());
+        assert_eq!(d.text(), "one two");
+        d.delete_to_start();
+        assert_eq!(d.text(), "");
+        assert!(d.undo());
+        assert_eq!(d.text(), "one two");
+        let mut d = draft("one two");
+        typed(&mut d, "X");
+        d.cut(0, 4);
+        d.undo();
+        assert_eq!(d.text(), "one twoX");
+
+        // A sent message is not a step to go back to.
+        let mut d = Draft::default();
+        typed(&mut d, "sent");
+        assert_eq!(d.take(), "sent");
+        assert!(!d.undo());
+        assert!(!d.redo());
+        assert_eq!((d.text(), d.caret), ("", 0));
+
+        // The steps are bounded, in how many there are and in what they hold.
+        let mut d = Draft::default();
+        for word in 0..(STEPS * 2) {
+            typed(&mut d, &format!("w{word} "));
+        }
+        assert_eq!(d.history.undo.len(), STEPS);
+        let mut d = Draft::default();
+        let big = "é".repeat(LIMIT / 2);
+        for _ in 0..STEPS {
+            d.insert(&big);
+            d.cut(0, d.text().len());
+        }
+        assert!(d.history.undo.len() < STEPS);
+        let held: usize = d.history.undo.iter().map(|state| state.text.len()).sum();
+        assert!(held <= HELD);
     }
 
     // How a click in the message box, and a stretch taken out, can fail:
