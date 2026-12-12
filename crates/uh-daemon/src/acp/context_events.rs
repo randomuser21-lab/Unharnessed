@@ -17,14 +17,18 @@
 //! fold that wrote nothing.
 //!
 //! The `_meta.unharnessed.context` payload is read from
-//! [`acp_context_status`] — the very numbers `acp_status` renders — so a client
-//! gauge and the model's own readout cannot disagree.
+//! [`acp_context_status_for_meta`] — the same numbers `acp_status` renders, from
+//! the same walk — so a client gauge and the model's own readout cannot
+//! disagree, without paying for the one part of that walk this payload never
+//! reads (the foldable plan, measured at 7.5 ms per assistant message on a
+//! 1 000-row session and 34.8 ms on a 5 000-row one; 25 µs and 138 µs without
+//! it).
 //!
 //! Design adapted from billion-context (MIT,
 //! <https://github.com/ranxianglei/billion-context> @935d3ae); no code is
 //! ported.
 
-use uh_core::session_engine::compact_session::acp::acp_context_status;
+use uh_core::session_engine::compact_session::acp::acp_context_status_for_meta;
 use uh_core::session_engine::compaction_arms::AcpNotification;
 use uh_core::session_engine::compact_session::nudge::NudgeBand;
 use uh_core::session_engine::engine::SessionEngine;
@@ -106,7 +110,11 @@ pub(super) async fn publish_context_meta(
     };
     let status = {
         let session = runtime.session.lock().await;
-        acp_context_status(runtime, &session)
+        // The lean readout: this payload takes four numbers off the walk and
+        // never looks at `status.foldable`, which is the expensive half (it
+        // clones every served and masked message and runs the planner over
+        // them). Only the `acp_status` TEXT needs the plan (perf C1).
+        acp_context_status_for_meta(runtime, &session)
     };
     let saved_tokens = status.saved_tokens();
     let band = status.band().map(band_percent);
