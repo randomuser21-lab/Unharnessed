@@ -218,14 +218,18 @@ pub struct BoundaryOutcome {
 ///
 /// 1. Below every band the crossing is over: the state resets (a later
 ///    re-entry is a new crossing) and nothing fires.
-/// 2. Leaving a band downward without leaving every band marks the forced turn
-///    honored (the context fell out of it) and spends the crossing: no nudge on
-///    the way down.
+/// 2. Leaving a band downward without leaving every band CLEARS the forced
+///    turn (the context fell out of it) and spends the crossing: no nudge on
+///    the way down. Clearing is not honoring: a descent says the band is
+///    behind us, not that the model folded.
 /// 3. Entering a band the state was not in is a crossing: the nudge fires,
 ///    except in the early-growth band where it waits for [`growth_floor`].
 /// 4. Still in the same band the nudge already served: no second nudge; the
 ///    escalation gets its one shot — unless a forced turn already went out in
-///    this band, or one went out in a lower band and was never honored.
+///    THIS band. A forced turn that went unanswered in a LOWER band is not a
+///    veto: its band ends with the ascent, and the higher band is a new
+///    crossing with its own escalation (the model that ignored the gentle ask
+///    is exactly the one the firmer band is for).
 #[must_use]
 pub fn decide_boundary(
     mut state: NudgeState,
@@ -258,13 +262,15 @@ pub fn decide_boundary(
     match state.last_band {
         // The same crossing: the nudge already fired here.
         Some(last) if band == last => {
-            let blocked = match state.forced {
-                // Already forced in this band (one per band per crossing).
-                Some(forced) if forced.band == band => true,
-                // Forced lower and never honored: no second forced turn.
-                Some(forced) => !forced.honored,
-                None => false,
-            };
+            // One forced turn per band per crossing, and that is the whole
+            // veto: it is keyed on the band, never on the honour of a turn
+            // issued somewhere else. `!forced.honored` here made one refusal in
+            // a lower band silence every later band of the session — the one
+            // model that had just proved it ignores nudges never got the
+            // firmer ask.
+            let blocked = state
+                .forced
+                .is_some_and(|forced| forced.band == band);
             if input.force_turn && !blocked {
                 outcome.force = true;
                 state.forced = Some(ForcedTurn {
@@ -530,8 +536,8 @@ mod tests {
     //  7. 95 % is the emergency voice.
     //  8. A context that drops out of every band and re-enters nudges again.
     //  9. The forced turn fires at most once per band per crossing.
-    // 10. No second forced turn at a higher band while the previous was not
-    //     honored.
+    // 10. A forced turn left unanswered in a lower band vetoes the escalation
+    //     of a higher one (it must not: each band gets its own single shot).
     // 11. A forced turn whose model folded (folds grew) may escalate again at a
     //     higher band.
     // 12. force_turn = false never forces (the nudge still fires).
@@ -687,16 +693,42 @@ mod tests {
         );
     }
 
+    // Failure list for the cross-band escalation (C2), failures first:
+    //  a. a forced turn issued in a lower band and left unanswered silences the
+    //     escalation of every later band (the bug this test used to pin: a
+    //     refusal in `EarlyGrowth` vetoed `Eager`, so the model that ignored
+    //     the nudge never got the firmer ask);
+    //  b. the same band escalates twice without a crossing in between;
+    //  c. the veto must not depend on the honour of the OTHER band's turn in
+    //     the other direction either (an honored lower turn does not license
+    //     two turns in one band).
     #[test]
-    fn no_second_forced_turn_at_a_higher_band_when_the_first_was_not_honored() {
+    fn an_unhonored_forced_turn_does_not_veto_the_next_bands_escalation() {
         let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         let (state, forced) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
         assert!(forced.force);
-        // The context crossed into the eager band without any fold.
+        // The context crossed into the eager band without any fold: the ascent
+        // is its own crossing and only nudges.
         let (state, eager) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         assert_eq!(eager.nudge, Some(NudgeBand::Eager));
-        let (_, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
-        assert!(!settled.force, "the unhonored forced turn blocks a second one");
+        assert!(!eager.force, "a crossing only nudges");
+        // The next boundary inside the eager band escalates: the unhonored turn
+        // of the band BELOW is not a veto (case a).
+        let (state, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(settled.force, "the higher band must reach the model too");
+        assert_eq!(
+            state.forced,
+            Some(ForcedTurn {
+                band: NudgeBand::Eager,
+                folds: 0,
+                honored: false
+            })
+        );
+        // And that band is spent: one forced turn per band per crossing (case
+        // b), whatever the lower band's turn did (case c).
+        let (state, again) = decide_boundary(state, input(790_000, 1_000_000, 0, true));
+        assert!(!again.force);
+        assert_eq!(state.forced.map(|turn| turn.band), Some(NudgeBand::Eager));
     }
 
     #[test]

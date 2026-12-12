@@ -579,6 +579,55 @@ check("in-run: a later turn of the SAME run serves the nudge (no host boundary)"
       f"{len(requests)} requests, nudge in none of 1..{len(requests) - 1}")
 check("in-run: no nudge row was persisted", not custom_entries(work, NUDGE_TYPE))
 
+# ---------------------------------------------------------------------------
+# 16. C2 — a refused forced turn in a LOWER band must not veto the escalation
+#     in a HIGHER one. Sequence (window 100 000 / max_tokens 8 192, so the
+#     effective threshold is 87 712 and nothing compacts below it):
+#       turn 1  est ~50 % -> early-growth crossing: nudge only;
+#       turn 2  est ~52 % -> same band: forced turn #1, the model answers
+#               without folding, so it stays UNHONORED;
+#       turn 3  est ~78 % -> eager crossing: nudge only (the ascent does not
+#               clear `forced`);
+#       turn 4  est ~79 % -> same eager band: the higher band's own escalation.
+#     The `Some(forced) => !forced.honored` arm vetoed that turn, so the one
+#     model that had already ignored a nudge never got the firmer ask. The
+#     veto is "at most one forced turn per band per crossing", not "no band
+#     may escalate while a lower one went unanswered".
+# ---------------------------------------------------------------------------
+EARLY = 50_000
+EARLY_AGAIN = 52_000
+EAGER_LOW = 78_000
+EAGER_HIGH = 79_000
+work = setup("cross-band-escalation", {"agentDriven": True, "forceTurn": True,
+                                       "keepRecentTokens": 10, "reserveTokens": 100})
+code, output, first = run(work, "cross-band-turn1", "E2E_TURN_ONE_forcing",
+                          resume=False, usage=[EARLY])
+check("cross-band: the first turn exits 0", code == 0, output[-400:])
+check("cross-band: the early-growth crossing only nudges",
+      len(first) == 1 and not custom_entries(work, REQUEST_TYPE),
+      f"{len(first)} requests, {len(custom_entries(work, REQUEST_TYPE))} forced rows")
+code, output, second = run(work, "cross-band-turn2", "E2E_TURN_TWO_forcing",
+                           usage=[EARLY_AGAIN])
+check("cross-band: the same band escalates once (the model never folds)",
+      len(custom_entries(work, REQUEST_TYPE)) == 1,
+      f"{len(second)} requests, {len(custom_entries(work, REQUEST_TYPE))} forced rows")
+code, output, _ = run(work, "cross-band-turn3", "E2E_TURN_THREE_forcing",
+                      usage=[EAGER_LOW])
+check("cross-band: climbing into the eager band is a crossing, not an escalation",
+      len(custom_entries(work, REQUEST_TYPE)) == 1,
+      f"{len(custom_entries(work, REQUEST_TYPE))} forced rows before the higher band's own boundary")
+code, output, fourth = run(work, "cross-band-turn4", "E2E_TURN_FOUR_forcing",
+                           usage=[EAGER_HIGH])
+check("cross-band: the run exits 0", code == 0, output[-400:])
+check("cross-band: the higher band escalates despite the unhonored lower one",
+      len(fourth) == 2 and carries_request(fourth[1]),
+      f"{len(fourth)} requests, forced rows {len(custom_entries(work, REQUEST_TYPE))}")
+check("cross-band: exactly two forced turns were journaled",
+      len(custom_entries(work, REQUEST_TYPE)) == 2,
+      len(custom_entries(work, REQUEST_TYPE)))
+check("cross-band: nothing compacted below the effective threshold (87 712)",
+      not compactions(work), len(compactions(work)))
+
 SERVER.shutdown()
 print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")
 sys.exit(1 if FAILED else 0)
