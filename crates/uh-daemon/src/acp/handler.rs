@@ -283,18 +283,26 @@ async fn admit_session(
     id: &Value,
     tx: &producer::FrameSink,
 ) -> bool {
-    let mut state = state.lock().await;
-    if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
-        let _ = tx
-            .send_response(internal_error(
+    // Build the refusal under the lock, answer it after releasing it: the
+    // response queue is async and must not be awaited while the connection
+    // state is held.
+    let refusal = {
+        let mut state = state.lock().await;
+        if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
+            Some(internal_error(
                 id,
                 "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
             ))
-            .await;
-        return false;
-    }
-    state.session_new_in_flight = true;
-    true
+        } else {
+            state.session_new_in_flight = true;
+            None
+        }
+    };
+    let Some(refusal) = refusal else {
+        return true;
+    };
+    let _ = tx.send_response(refusal).await;
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -692,11 +700,32 @@ async fn handle_session_close(
         // The old writer is still alive: keep the session slot reserved so a
         // replacement cannot be admitted over it. A watcher releases the
         // lease and the slot as soon as the run stops.
+        //
+        // The watcher is bounded: `abort()` is only a request, so a run that
+        // never settles must not reserve the connection forever. Its refresh
+        // listener is removed first (it would otherwise outlive the session),
+        // and a wait that gives up keeps the lease but marks it abandoned:
+        // the next admission's reacquisition refuses instead of joining a
+        // live writer under a stale hold.
         let state = Arc::clone(&state);
         let mode = mode.clone();
         tokio::spawn(async move {
-            let () = entry.session.agent().wait_for_idle().await;
-            mode.release_session_lease().await;
+            if let Some(subscription) = entry.config_refresh.take() {
+                subscription.unsubscribe().await;
+            }
+            let idle =
+                tokio::time::timeout(TEARDOWN_TIMEOUT, entry.session.agent().wait_for_idle())
+                    .await
+                    .is_ok();
+            if idle {
+                mode.release_session_lease().await;
+            } else {
+                mode.abandon_session_lease().await;
+                tracing::error!(
+                    event = "acp_error",
+                    error = "session/close: the old run never went idle; the session lease is abandoned"
+                );
+            }
             state.lock().await.session_close_in_flight = false;
         });
     }
@@ -743,6 +772,7 @@ mod tests {
         *mode.session_lease.lock().await = super::super::AcpSessionLease {
             path: Some(path),
             held: None,
+            ..Default::default()
         };
         let result = session_new(
             &json!(1),
@@ -779,6 +809,7 @@ mod tests {
         // Teardown reaches the config queue after the release: holding it
         // pushes the bounded teardown past its deadline.
         let config = mode.config_queue.lock().await;
+        let start = std::time::Instant::now();
         handle_session_close(
             json!(1),
             json!({ "sessionId": bed.session_id() }),
@@ -787,10 +818,51 @@ mod tests {
             bed.tx().clone(),
         )
         .await;
+        // The held queue must have forced the timeout, not an early exit:
+        // otherwise this battery would pass without exercising the timeout
+        // path at all.
+        assert!(
+            start.elapsed() >= TEARDOWN_TIMEOUT,
+            "the teardown timeout was not taken: {:?}",
+            start.elapsed()
+        );
         assert!(
             mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
             "a timed-out teardown releases the servers"
         );
         drop(config);
+    }
+
+    /// `SessionServersGuard` releases the servers it admitted when it drops,
+    /// and keeps them when the session was admitted (`disarm`): the two paths
+    /// the explicit error test does not exercise.
+    #[tokio::test]
+    async fn the_servers_guard_releases_on_drop_and_keeps_after_disarm() {
+        let _faux = faux_lock();
+        let bed = AcpBed::new(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            BedPersistence::None,
+        )
+        .await;
+        let mode = bed.mode().clone();
+        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
+        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
+        drop(super::super::mcp::SessionServersGuard::new(&mode));
+        assert!(
+            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
+            "a dropped guard releases its servers"
+        );
+        assert!(mode.mcp_server_names.lock().unwrap().is_empty());
+
+        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
+        super::super::mcp::SessionServersGuard::new(&mode).disarm();
+        assert_eq!(
+            mode.mcp.lock().unwrap().get_acp_servers().len(),
+            1,
+            "a disarmed guard keeps the admitted servers"
+        );
+        super::super::mcp::release_session_servers(&mode);
     }
 }

@@ -59,6 +59,38 @@ fn acp_error_shapes_match_the_ts_goldens() {
 }
 
 #[test]
+fn acp_close_with_a_foreign_id_keeps_the_session() {
+    let script = json!({ "responses": ["unused"] });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let new = client.request("session/new", &json!({ "mcpServers": [] }));
+    let (new_response, _) = client.wait_response(new, TIMEOUT);
+    let session_id = new_response["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A close addressed to another id is refused and must not take the
+    // hosted session down: the old code took the slot before comparing.
+    let foreign = client.request(
+        "session/close",
+        &json!({ "sessionId": "some-other-session" }),
+    );
+    let (response, _) = client.wait_response(foreign, TIMEOUT);
+    assert_eq!(response["error"]["code"], -32603);
+    assert_eq!(
+        response["error"]["data"]["details"],
+        "Unknown ACP session: some-other-session"
+    );
+
+    // The session survived the foreign close: the real id still closes it.
+    let close = client.request("session/close", &json!({ "sessionId": session_id }));
+    let (response, _) = client.wait_response(close, TIMEOUT);
+    assert_eq!(response["result"], json!({}));
+}
+
+#[test]
 fn acp_image_block_without_mime_type_is_invalid_params() {
     let script = json!({ "responses": ["unused"] });
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
