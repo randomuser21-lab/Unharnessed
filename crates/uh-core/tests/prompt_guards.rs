@@ -26,6 +26,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use uh_core::prompts::compress_tools;
 use uh_core::prompts::layers::{self, CORE_LAYER};
 use uh_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, SegmentKind,
@@ -557,4 +558,209 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
     assert!(second
         .assembled
         .contains("await mcp.list_tools(\"notion\")"));
+}
+
+// ---------------------------------------------------------------------
+// ACP prose vs schema
+// ---------------------------------------------------------------------
+
+/// The prose the model reads about dynamic compaction, all of it: the `<acp>`
+/// tag section, the philosophy and how-to, and the four tool descriptions.
+fn acp_prose() -> String {
+    [
+        compress_tools::ACP_TAGS,
+        compress_tools::COMPRESS_PHILOSOPHY,
+        compress_tools::HOW_TO_COMPRESS_SHORT,
+        compress_tools::WHEN_NOT_TO_COMPRESS,
+        compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
+        compress_tools::ONE_CALL_HINT,
+        compress_tools::COMPRESS_DESCRIPTION,
+        compress_tools::DECOMPRESS_DESCRIPTION,
+        compress_tools::SEARCH_CONTEXT_DESCRIPTION,
+        compress_tools::ACP_STATUS_DESCRIPTION,
+    ]
+    .join("\n")
+}
+
+/// The argument text of every `tool(...)` call in `text`: the inside of the
+/// parentheses, string contents skipped, one entry per call.
+fn call_arguments(text: &str, tool: &str) -> Vec<String> {
+    let mut calls = Vec::new();
+    let needle = format!("{tool}(");
+    let mut from = 0usize;
+    while let Some(at) = text[from..].find(&needle) {
+        let absolute = from + at;
+        let glued = text[..absolute]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if glued {
+            // `decompress(` contains `compress(`: a tool name only counts at a
+            // word start, or every description would be blamed on its prefix.
+            from = absolute + 1;
+            continue;
+        }
+        let start = absolute + needle.len();
+        let mut depth = 1usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        for (offset, ch) in text[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end {
+            calls.push(text[start..end].to_string());
+            from = end + 1;
+        } else {
+            break;
+        }
+    }
+    calls
+}
+
+/// The parameter names a call's arguments spell: the leading identifier of
+/// each top-level part (`{ blockIds: [...] }` -> `blockIds`, `toFile` ->
+/// `toFile`); values, arrays and strings contribute nothing.
+fn cited_keys(arguments: &str) -> Vec<String> {
+    let mut body = arguments.trim();
+    body = body.strip_prefix('{').unwrap_or(body);
+    body = body.strip_suffix('}').unwrap_or(body);
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if in_string {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                current.push(ch);
+            }
+            '{' | '[' | '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' | ']' | ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => parts.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    parts.push(current);
+    parts
+        .iter()
+        .filter_map(|part| {
+            let trimmed = part.trim_start_matches(['{', '(', ' ']);
+            if trimmed.starts_with('"') || trimmed.starts_with('[') {
+                return None;
+            }
+            let key: String = trimmed
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if key.is_empty() || key.starts_with(|ch: char| ch.is_ascii_digit()) {
+                None
+            } else {
+                Some(key)
+            }
+        })
+        .collect()
+}
+
+/// Every key the prose spells inside a `tool(...)` call, for that tool.
+fn prose_cites(prose: &str, tool: &str) -> BTreeSet<String> {
+    call_arguments(prose, tool)
+        .iter()
+        .flat_map(|arguments| cited_keys(arguments))
+        .collect()
+}
+
+fn schema_properties(contract: &uh_core::ToolContract) -> BTreeSet<String> {
+    contract
+        .parameters
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map_or_else(BTreeSet::new, |properties| {
+            properties.keys().cloned().collect()
+        })
+}
+
+/// The prose never teaches a parameter the registered schema does not
+/// declare: this is exactly what `decompress({ blockIds: [...] })` against a
+/// `blockId`-only schema used to violate.
+#[test]
+fn acp_prose_cites_only_parameters_the_schema_declares() {
+    let contracts = uh_core::acp_tool_contracts();
+    let prose = acp_prose();
+    let mut cited_any = false;
+    for contract in &contracts {
+        let declared = schema_properties(contract);
+        for cited in prose_cites(&prose, &contract.name) {
+            cited_any = true;
+            assert!(
+                declared.contains(&cited),
+                "the prose calls {} with parameter {cited:?}, which its schema does not declare \
+                 (declared: {declared:?}) — teach the schema or stop teaching the parameter",
+                contract.name
+            );
+        }
+    }
+    assert!(
+        cited_any,
+        "the guard extracted no parameter from the prose; it would be vacuous"
+    );
+}
+
+/// The schema never advertises a parameter the prose never names: a phantom
+/// knob (`full`, once) is a promise no executor has to keep.
+#[test]
+fn acp_schema_declares_only_parameters_the_prose_cites() {
+    let contracts = uh_core::acp_tool_contracts();
+    let prose = acp_prose();
+    for contract in &contracts {
+        for advertised in schema_properties(contract) {
+            let named = prose_cites(&prose, &contract.name).contains(&advertised)
+                || prose.contains(&advertised);
+            assert!(
+                named,
+                "{} advertises parameter {advertised:?} that no prose ever names — remove the \
+                 phantom parameter or teach it",
+                contract.name
+            );
+        }
+    }
 }

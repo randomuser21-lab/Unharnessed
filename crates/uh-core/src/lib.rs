@@ -41,6 +41,12 @@ pub(crate) mod tools;
 // other tool/ipython type is reached through its own module path.
 pub use tools::path_utils::resolve_read_path;
 
+// The ACP tool contract, executor-free: the prompt guards compare the prose
+// in `prompts::compress_tools` against the registered schemas from an
+// integration test, and that comparison must use the real schema, not a
+// recopied list.
+pub use tools::acp::{acp_tool_contracts, ToolContract};
+
 pub mod auth;
 pub mod autonomous;
 pub mod context;
