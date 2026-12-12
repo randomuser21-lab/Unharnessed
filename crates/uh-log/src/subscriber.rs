@@ -19,6 +19,14 @@ use crate::filter::Filter;
 use crate::timestamp::timestamp;
 use crate::writer::Writer;
 
+/// How many spans the sink keeps open at once. An open span holds its name
+/// and its fields in the process-wide map until `try_close`; a handle that is
+/// never dropped (forgotten, parked in a static, leaked by a future that is
+/// dropped mid-flight) would otherwise pin that memory for the life of the
+/// process. Past the cap the oldest open span is forgotten: it loses its
+/// `span_end` instead of growing the sink without bound.
+const MAX_OPEN_SPANS: usize = 4096;
+
 /// A span the sink is timing: its name, its fields, and when it opened.
 struct SpanData {
     name: String,
@@ -80,7 +88,15 @@ impl Subscriber for HarnessSubscriber {
         // latency: the `#[tracing::instrument]` sites are otherwise lost.
         let id = self.next_span_id.fetch_add(1, Ordering::Relaxed) + 1;
         let fields = visit(|visitor| span.record(visitor));
-        self.spans().insert(
+        let mut spans = self.spans();
+        if spans.len() >= MAX_OPEN_SPANS {
+            // The ids are monotonic, so the smallest one is the span that has
+            // been open the longest: the best candidate for a leaked handle.
+            if let Some(oldest) = spans.keys().copied().min() {
+                spans.remove(&oldest);
+            }
+        }
+        spans.insert(
             id,
             SpanData {
                 name: span.metadata().name().to_string(),
