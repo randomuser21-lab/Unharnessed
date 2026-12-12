@@ -69,7 +69,7 @@ pub(crate) struct AcpModeState {
     pub(super) session_lease: Arc<Mutex<AcpSessionLease>>,
     /// The cached model discovery (TS `refreshAvailableModels`'s memo): a
     /// fresh registry per discovery rebuilds the whole catalog, so the
-    /// available list is reused until the auth document or `models.json`
+    /// available list is reused until the auth document or `models.toml`
     /// changes (or a catalog refresh forces it). Guarded by the config
     /// queue like the rest of the picker state.
     pub(super) model_catalog: Arc<tokio::sync::Mutex<config_options::ModelCatalogCache>>,

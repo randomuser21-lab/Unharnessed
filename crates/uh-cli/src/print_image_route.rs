@@ -3,10 +3,10 @@
 //! per-process catalog memo (`ImageRouteCatalog`) the decision and the arm
 //! share. Split out of `print_runtime` (the headless print engine).
 
-/// The auth.json (and models.json) stat identity the image-route catalog
+/// The auth.json (and models.toml) stat identity the image-route catalog
 /// memo keys on: a change to either file's size, mtime or inode supersedes
 /// the cached set, so a credential write that rewrites auth.json (or a
-/// models.json edit) is picked up on the next batch. `None` when the file
+/// models.toml edit) is picked up on the next batch. `None` when the file
 /// is absent — an absent auth.json still caches (the env/credential view is
 /// stable within a process), keyed on the `None` identity.
 #[derive(Clone, PartialEq, Eq)]
@@ -40,7 +40,7 @@ fn auth_file_stamp(path: &std::path::Path) -> AuthFileStamp {
 /// The per-process memo of the image route's catalog view: the available
 /// models, the (provider, id) pairs whose request auth resolves, and each
 /// such pair's resolved request auth. Keyed on the agent dir plus the
-/// auth.json + models.json stat identity, so `decide()` does not rebuild the
+/// auth.json + models.toml stat identity, so `decide()` does not rebuild the
 /// registry and call `get_api_key_and_headers()` for hundreds of models on
 /// every image batch, and the arm (`swap_target`) reuses the same resolved
 /// auth instead of rebuilding `AuthStorage` + `ModelRegistry` (a full
@@ -49,7 +49,7 @@ fn auth_file_stamp(path: &std::path::Path) -> AuthFileStamp {
 /// concurrent batch never holds it across the (blocking) rebuild.
 struct ImageRouteCatalog {
     /// The agent dir this view was resolved for: two dirs whose auth.json
-    /// and models.json are both absent share the same (empty) stat identity,
+    /// and models.toml are both absent share the same (empty) stat identity,
     /// so the dir itself is part of the key.
     agent_dir: std::path::PathBuf,
     stamp: (AuthFileStamp, AuthFileStamp),
@@ -65,7 +65,7 @@ static IMAGE_ROUTE_CATALOG: std::sync::OnceLock<std::sync::Mutex<Option<ImageRou
     std::sync::OnceLock::new();
 
 /// The memo's freshness key for `agent_dir`: the dir plus the auth.json and
-/// models.json stat identity.
+/// models.toml stat identity.
 fn image_route_catalog_key(
     agent_dir: &std::path::Path,
 ) -> (std::path::PathBuf, (AuthFileStamp, AuthFileStamp)) {
@@ -73,13 +73,13 @@ fn image_route_catalog_key(
         agent_dir.to_path_buf(),
         (
             auth_file_stamp(&agent_dir.join("auth.json")),
-            auth_file_stamp(&agent_dir.join("models.json")),
+            auth_file_stamp(&agent_dir.join("models.toml")),
         ),
     )
 }
 
 /// Runs `f` against the image-route catalog memo for `agent_dir`, rebuilding
-/// it when the agent dir or the auth.json/models.json stat identity changed.
+/// it when the agent dir or the auth.json/models.toml stat identity changed.
 /// The catalog is built OUTSIDE the lock; the lock is only held to check
 /// freshness and to store-if-stale. A poisoned lock is recovered via
 /// `unwrap_or_else(PoisonError::into_inner)` (the pattern config.rs:121 uses
@@ -132,9 +132,9 @@ fn with_image_route_catalog<R>(
 /// available models, the (provider, id) pairs whose request auth resolves,
 /// and each pair's resolved request auth.
 fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
-    let models_json = agent_dir.join("models.json");
+    let models_toml = agent_dir.join("models.toml");
     let auth = uh_core::auth::AuthStorage::create(agent_dir);
-    let mut registry = uh_core::models::ModelRegistry::create(auth, models_json.clone());
+    let mut registry = uh_core::models::ModelRegistry::create(auth, models_toml.clone());
     let available: Vec<uh_types::ai::Model> =
         registry.get_available().into_iter().cloned().collect();
     let mut resolved_auth: std::collections::HashMap<
@@ -161,7 +161,7 @@ fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
     // memo instead of rebuilding over the just-refreshed file.
     let post_stamp = (
         auth_file_stamp(&agent_dir.join("auth.json")),
-        auth_file_stamp(&models_json),
+        auth_file_stamp(&models_toml),
     );
     ImageRouteCatalog {
         agent_dir: agent_dir.to_path_buf(),
@@ -173,7 +173,7 @@ fn build_image_route_catalog(agent_dir: &std::path::Path) -> ImageRouteCatalog {
 }
 
 /// The image route's available models and resolvable-auth set, memoized per
-/// process against the agent dir + auth.json/models.json stat identity (see
+/// process against the agent dir + auth.json/models.toml stat identity (see
 /// [`ImageRouteCatalog`]). The returned vectors are owned clones, so the
 /// caller holds no lock while it decides.
 fn image_route_catalog(
@@ -280,7 +280,7 @@ pub(crate) fn headless_image_model_router(
             let block_images = settings.get_block_images();
             // The available-model set and each model's resolved-auth
             // identity, memoized per process and keyed on the auth.json
-            // (and models.json) stat identity: a batch re-decides against
+            // (and models.toml) stat identity: a batch re-decides against
             // the cached (provider, id) set instead of re-probing
             // `get_api_key_and_headers` for hundreds of catalog models on
             // every image batch. Route acceptance uses the same
@@ -328,7 +328,7 @@ pub(crate) fn headless_image_model_router(
                     armed_from.clone_from(&provider_target.read().expect("provider target lock"));
                 }
                 // The routed model's request auth comes from the same memo
-                // `decide()` filled (agent dir + auth.json/models.json stat
+                // `decide()` filled (agent dir + auth.json/models.toml stat
                 // identity): the arm reuses that resolution instead of
                 // rebuilding `AuthStorage` + `ModelRegistry` (a full
                 // catalog clone) per image arm. A pair the memo lacks (only

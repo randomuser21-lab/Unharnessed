@@ -46,7 +46,7 @@ pub(crate) struct InProcessConfig {
 /// thinking level.
 pub(super) async fn admit_session_config(mode: &AcpModeState) -> Arc<InProcessConfig> {
     // The first discovery populates the connection's cache; later
-    // refreshes reuse it until the auth document or models.json changes.
+    // refreshes reuse it until the auth document or models.toml changes.
     let models = {
         let mut catalog = mode.model_catalog.lock().await;
         catalog
@@ -199,7 +199,7 @@ async fn apply_in_process_config(
             // registry the composition resolved against. Discovery failures
             // are the handler's "try again later" invalid-params.
             // The cached discovery (a fresh registry rebuilds the whole
-            // catalog): reused until the auth document or models.json
+            // catalog): reused until the auth document or models.toml
             // changes. Discovery failures are the handler's "try again
             // later" invalid-params.
             let models = {
