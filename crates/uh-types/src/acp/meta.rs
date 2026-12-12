@@ -212,6 +212,11 @@ pub struct UnharnessedContextFoldMeta {
     /// Two `compress` calls in one turn used to publish two
     /// indistinguishable `context_fold` events; this is the key that ties
     /// each one to its call, its receipt and its block row.
+    ///
+    /// Defaulted because a fold is also announced in part: the opening
+    /// (`blockId`, `expanded`) names no call, and an event that dropped out
+    /// whole for the want of one field would leave the block unreadable.
+    #[serde(default)]
     pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
     #[serde(default)]
