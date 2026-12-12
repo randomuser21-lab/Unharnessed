@@ -10,7 +10,14 @@ use agent_client_protocol::Responder;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::connection::{TEARDOWN_TIMEOUT, TURN_ABORT_TIMEOUT};
+#[cfg(not(test))]
+use super::connection::TEARDOWN_TIMEOUT;
+use super::connection::TURN_ABORT_TIMEOUT;
+// The close batteries force the teardown timeout on purpose; the production
+// 10s bound would make each of them wait in real time. Only the test build
+// swaps in the tests' short stand-in; production reads connection.rs.
+#[cfg(test)]
+use self::tests::timeouts::TEARDOWN_TIMEOUT;
 use super::in_process_config::admit_session_config;
 use super::meta::UnharnessedSessionMeta;
 use super::producer::UpdateProducer;
@@ -18,9 +25,8 @@ use super::same_cwd;
 use super::session::AcpSession;
 use super::types::{initialize_result, session_id_params, AcpSessionUpdate, NewSessionParams};
 use super::{
-    commands, history, in_process_config, internal_error, jsonrpc, kernel, mcp, mcp_servers, meta,
-    producer, prompt, providers, rewind, settings, skills, steer, AcpModeState, ConnectionState,
-    SessionEntry,
+    commands, history, in_process_config, internal_error, jsonrpc, kernel, mcp, meta, producer,
+    prompt, providers, rewind, settings, skills, steer, AcpModeState, ConnectionState, SessionEntry,
 };
 
 /// The SDK dispatch handler: every incoming frame the official
@@ -119,7 +125,6 @@ async fn handle_request(
 ) -> bool {
     let (cwd, agent_dir) = (&mode.actual_cwd, &mode.agent_dir);
     if settings::handle_request(&id, method, &params, cwd, agent_dir, &tx).await
-        || mcp_servers::handle_request(&id, method, &params, cwd, agent_dir, &tx).await
         || skills::handle_request(
             &id,
             method,
@@ -283,18 +288,26 @@ async fn admit_session(
     id: &Value,
     tx: &producer::FrameSink,
 ) -> bool {
-    let mut state = state.lock().await;
-    if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
-        let _ = tx
-            .send_response(internal_error(
+    // Build the refusal under the lock, answer it after releasing it: the
+    // response queue is async and must not be awaited while the connection
+    // state is held.
+    let refusal = {
+        let mut state = state.lock().await;
+        if state.session.is_some() || state.session_new_in_flight || state.session_close_in_flight {
+            Some(internal_error(
                 id,
                 "unharnessed ACP mode hosts one session per connection; start another unharnessed process for a second session",
             ))
-            .await;
-        return false;
-    }
-    state.session_new_in_flight = true;
-    true
+        } else {
+            state.session_new_in_flight = true;
+            None
+        }
+    };
+    let Some(refusal) = refusal else {
+        return true;
+    };
+    let _ = tx.send_response(refusal).await;
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -468,13 +481,19 @@ async fn session_new(
     tx: producer::FrameSink,
     session_id: Option<String>,
 ) -> std::result::Result<(SessionEntry, Value), ()> {
-    let params = NewSessionParams::parse(&params);
+    let params = match NewSessionParams::parse(&params) {
+        Ok(params) => params,
+        Err(details) => {
+            let _ = tx.send(mcp::invalid_params_reason(id, &details)).await;
+            return Err(());
+        }
+    };
     // MCP admission precedes everything else in the session identity: a
     // rejected server list fails the request with the raw error payload.
     // The zod-shaped filter drops schema-invalid entries silently (SDK
     // `vecSkipError`); validation errors are `invalid params` with a
     // `reason`, admission failures internal errors with `details`.
-    if let Err(mut response) = mcp::admit_session_servers(&params.mcp_servers, mode).await {
+    if let Err(mut response) = mcp::admit_session_servers(&params.mcp_servers, mode) {
         if let Value::Object(_) = &response {
             if let Some(id_slot) = response.get_mut("id") {
                 *id_slot = id.clone();
@@ -483,6 +502,10 @@ async fn session_new(
         let _ = tx.send(response).await;
         return Err(());
     }
+    // Past admission, every failing exit (and a cancelled future) must
+    // release the servers: the guard is disarmed only once the session owns
+    // them.
+    let servers = mcp::SessionServersGuard::new(mode);
     // Before subscribing anything to the engine, take back the file lease
     // `session/close` released: this connection keeps the same backing
     // session and must not admit a second writer over a live foreign hold.
@@ -545,6 +568,8 @@ async fn session_new(
             ..Default::default()
         }),
     });
+    // The session owns the servers from here on.
+    servers.disarm();
     Ok((
         SessionEntry {
             session,
@@ -568,35 +593,32 @@ async fn handle_session_close(
     let session_id = session_id_params(&params);
     // Stop real work, not just local bookkeeping: closing aborts the
     // connection the same way session/cancel does.
+    let mut unknown = false;
     let taken = {
         let mut state = state.lock().await;
         if state.session_close_in_flight {
             None
+        } else if state
+            .session
+            .as_ref()
+            .is_some_and(|entry| entry.session.id == session_id)
+        {
+            // Compare the id BEFORE taking the slot: a close addressed to
+            // another session must not destroy the hosted one.
+            state.session_close_in_flight = true;
+            state.session.take()
         } else {
-            match state.session.take() {
-                Some(entry) if entry.session.id == session_id => {
-                    state.session_close_in_flight = true;
-                    Some(entry)
-                }
-                _ => {
-                    let _ = tx
-                        .send_response(internal_error(
-                            &id,
-                            &format!("Unknown ACP session: {session_id}"),
-                        ))
-                        .await;
-                    return;
-                }
-            }
+            unknown = true;
+            None
         }
     };
     let Some(mut entry) = taken else {
-        let _ = tx
-            .send_response(internal_error(
-                &id,
-                &format!("ACP session is already closing: {session_id}"),
-            ))
-            .await;
+        let details = if unknown {
+            format!("Unknown ACP session: {session_id}")
+        } else {
+            format!("ACP session is already closing: {session_id}")
+        };
+        let _ = tx.send_response(internal_error(&id, &details)).await;
         return;
     };
     // Keep a fence handle and the turn's join handle outside the bounded
@@ -614,6 +636,13 @@ async fn handle_session_close(
         entry.session.abort_auto_compaction();
         entry.session.agent().abort();
         entry.session.agent().clear_all_queues();
+        // Release the session's MCP servers before the first await that can
+        // stall: the timeout path never reaches the rest of this block, so a
+        // release in the tail would leak the servers of a close that timed
+        // out. The abort above is only requested, not awaited: a call that
+        // already started keeps the config it captured, but the aborted
+        // agent starts no new MCP call past here.
+        mcp::release_session_servers(&mode);
         entry.session.agent().wait_for_idle().await;
         // The cancelled prompt resolves before the close response: the
         // turn task is awaited first and its frames already sit in the
@@ -628,12 +657,16 @@ async fn handle_session_close(
         if let Some(subscription) = entry.config_refresh.take() {
             subscription.unsubscribe().await;
         }
-        let _ = mode.config_queue.lock().await;
+        // The barrier is the acquisition itself: taking the queue waits for
+        // the config operation in flight to finish, and nothing runs under
+        // it here, so it is drained and dropped explicitly (a `let _ =`
+        // would drop the guard at once and wait for nothing).
+        let config_drained = mode.config_queue.lock().await;
+        drop(config_drained);
         entry.session.unsubscribe().await;
         // Keep the backing session fenced until a replacement ACP session
         // is admitted.
         entry.session.close_producer().await;
-        mcp::release_session_servers(&mode).await;
         // Flush the namespace snapshot and release the kernel, revivable:
         // a replacement session on this connection boots a fresh kernel
         // that revives it, and so does a later process resuming it.
@@ -677,12 +710,296 @@ async fn handle_session_close(
         // The old writer is still alive: keep the session slot reserved so a
         // replacement cannot be admitted over it. A watcher releases the
         // lease and the slot as soon as the run stops.
+        //
+        // The watcher is bounded: `abort()` is only a request, so a run that
+        // never settles must not reserve the connection forever. Its refresh
+        // listener is removed first (it would otherwise outlive the session),
+        // and a wait that gives up keeps the lease but marks it abandoned:
+        // the next admission's reacquisition refuses instead of joining a
+        // live writer under a stale hold.
         let state = Arc::clone(&state);
         let mode = mode.clone();
         tokio::spawn(async move {
-            let () = entry.session.agent().wait_for_idle().await;
-            mode.release_session_lease().await;
+            if let Some(subscription) = entry.config_refresh.take() {
+                subscription.unsubscribe().await;
+            }
+            // The engine listener has no Drop and the timed-out teardown
+            // never removed it: left in place, it would keep refreshing this
+            // closed session against the still-live kernel, and a
+            // replacement session would reuse that kernel with a stale
+            // listener attached.
+            entry.session.unsubscribe().await;
+            let idle =
+                tokio::time::timeout(TEARDOWN_TIMEOUT, entry.session.agent().wait_for_idle())
+                    .await
+                    .is_ok();
+            if idle {
+                // Nothing runs on the kernel any more: flush its snapshot
+                // and let it go before the lease is given up, exactly like
+                // the settled teardown.
+                mode.engine.stop_kernel_snapshot().await;
+                mode.release_session_lease().await;
+            } else {
+                mode.abandon_session_lease();
+                tracing::error!(
+                    event = "acp_error",
+                    error = "session/close: the old run never went idle; the session lease is abandoned"
+                );
+            }
             state.lock().await.session_close_in_flight = false;
         });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::await_holding_lock)] // the faux-provider lock serializes whole async tests
+mod tests {
+    use serde_json::json;
+
+    use super::super::test_bed::{blocked_stream_fn, AcpBed, BedPersistence};
+    use super::*;
+
+    /// Short stand-in for the production teardown bound, swapped in for this
+    /// module's test build only (see the import at the top of the file): the
+    /// close batteries force the timeout and must not wait 10s for it.
+    /// Production keeps connection.rs's value.
+    pub(super) mod timeouts {
+        pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_millis(50);
+    }
+
+    fn stdio(name: &str) -> Value {
+        json!({ "name": name, "type": "stdio", "command": "cat", "args": [], "env": [] })
+    }
+
+    fn faux_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Admission happens before the lease is taken back: a refused lease
+    /// must release the servers it admitted, not leave them configured on
+    /// the connection.
+    #[tokio::test]
+    async fn a_failed_lease_reacquire_releases_the_admitted_mcp_servers() {
+        let _faux = faux_lock();
+        let bed = AcpBed::new(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            BedPersistence::None,
+        )
+        .await;
+        let mode = bed.mode().clone();
+        // A live hold on the session path makes the reacquisition fail.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "{}").unwrap();
+        let _held =
+            crate::lease::acquire_runtime_session_lease(&path, mode.agent_dir.as_path()).unwrap();
+        *mode
+            .session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = super::super::AcpSessionLease {
+            path: Some(path),
+            held: None,
+            ..Default::default()
+        };
+        let result = session_new(
+            &json!(1),
+            json!({ "mcpServers": [stdio("capture")] }),
+            &mode,
+            bed.tx().clone(),
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "the refused lease fails the admission");
+        assert!(
+            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
+            "a refused session releases its servers"
+        );
+        assert!(mode.mcp_server_names.lock().unwrap().is_empty());
+    }
+
+    /// `session/close` releases the servers before the first await that can
+    /// stall, so a teardown that times out still releases them. Holds the
+    /// config queue to force the timeout (the bounded teardown).
+    #[tokio::test]
+    async fn a_timed_out_close_teardown_releases_the_mcp_servers() {
+        let _faux = faux_lock();
+        let bed = AcpBed::new(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            BedPersistence::None,
+        )
+        .await;
+        let mode = bed.mode().clone();
+        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
+        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
+        // Teardown reaches the config queue after the release: holding it
+        // pushes the bounded teardown past its deadline.
+        let config = mode.config_queue.lock().await;
+        let start = std::time::Instant::now();
+        handle_session_close(
+            json!(1),
+            json!({ "sessionId": bed.session_id() }),
+            bed.state().clone(),
+            mode.clone(),
+            bed.tx().clone(),
+        )
+        .await;
+        // The held queue must have forced the timeout, not an early exit:
+        // otherwise this battery would pass without exercising the timeout
+        // path at all.
+        assert!(
+            start.elapsed() >= TEARDOWN_TIMEOUT,
+            "the teardown timeout was not taken: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
+            "a timed-out teardown releases the servers"
+        );
+        drop(config);
+    }
+
+    /// A close whose run never honors the abort must still answer, and its
+    /// bounded watcher must keep the slot reserved until it gives the lease
+    /// up as abandoned: a replacement is then refused, never admitted as a
+    /// second writer.
+    ///
+    /// The run is held open by a provider that blocks instead of yielding to
+    /// the abort; the waits are the (test-shortened) teardown bounds, and the
+    /// polling below is only there to observe the watcher's own deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_close_watcher_abandons_the_lease() {
+        let _faux = faux_lock();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let mut bed = AcpBed::with_stream_fn(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            BedPersistence::None,
+            Some(blocked_stream_fn(entered, release_rx)),
+        )
+        .await;
+        let mode = bed.mode().clone();
+        // A held lease: the close gives it up or abandons it, and only an
+        // abandoned one is still held afterwards.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "{}").unwrap();
+        let held =
+            crate::lease::acquire_runtime_session_lease(&path, mode.agent_dir.as_path()).unwrap();
+        *mode
+            .session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            super::super::AcpSessionLease::new(Some(held));
+
+        bed.fire_prompt("hold the run".to_string()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered_rx)
+            .await
+            .expect("the run reaches the provider")
+            .expect("the provider is entered");
+
+        handle_session_close(
+            json!(99),
+            json!({ "sessionId": bed.session_id() }),
+            bed.state().clone(),
+            mode.clone(),
+            bed.tx().clone(),
+        )
+        .await;
+
+        // The close answered even though the run ignored the abort.
+        let response = bed.response(&json!(99)).await;
+        assert_eq!(response.get("result"), Some(&json!({})));
+        // The old writer is not provably gone: the slot stays reserved while
+        // the watcher runs, and only its own deadline gives it up (the flag
+        // is cleared after the lease is abandoned, never before).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while bed.state().lock().await.session_close_in_flight {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the bounded watcher never released the slot"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            mode.session_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .abandoned,
+            "a run that never went idle abandons the lease"
+        );
+        // A replacement session must not join the possibly-live writer under
+        // the stale hold: the admission refuses it, naming the abandoned
+        // writer.
+        let replacement = session_new(
+            &json!(100),
+            json!({ "mcpServers": [stdio("capture")] }),
+            &mode,
+            bed.tx().clone(),
+            None,
+        )
+        .await;
+        assert!(
+            replacement.is_err(),
+            "an abandoned lease refuses a replacement session"
+        );
+        let refused = bed.response(&json!(100)).await;
+        let details = refused["error"]["data"]["details"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            details.contains("writer never stopped"),
+            "the refusal names the abandoned writer: {refused}"
+        );
+
+        // Let the blocked provider return so the detached run can settle.
+        release.send(()).expect("the provider is still blocked");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            bed.engine.session.agent().wait_for_idle(),
+        )
+        .await
+        .expect("the released run settles");
+    }
+
+    /// `SessionServersGuard` releases the servers it admitted when it drops,
+    /// and keeps them when the session was admitted (`disarm`): the two paths
+    /// the explicit error test does not exercise.
+    #[tokio::test]
+    async fn the_servers_guard_releases_on_drop_and_keeps_after_disarm() {
+        let _faux = faux_lock();
+        let bed = AcpBed::new(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            BedPersistence::None,
+        )
+        .await;
+        let mode = bed.mode().clone();
+        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
+        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
+        drop(super::super::mcp::SessionServersGuard::new(&mode));
+        assert!(
+            mode.mcp.lock().unwrap().get_acp_servers().is_empty(),
+            "a dropped guard releases its servers"
+        );
+        assert!(mode.mcp_server_names.lock().unwrap().is_empty());
+
+        super::super::mcp::admit_session_servers(&[stdio("capture")], &mode).unwrap();
+        super::super::mcp::SessionServersGuard::new(&mode).disarm();
+        assert_eq!(
+            mode.mcp.lock().unwrap().get_acp_servers().len(),
+            1,
+            "a disarmed guard keeps the admitted servers"
+        );
+        super::super::mcp::release_session_servers(&mode);
     }
 }

@@ -17,8 +17,8 @@ impl McpManager {
     /// kernel's generic `mcp` module reaches for.
     ///
     /// The inventory handler captures this manager so each request serves
-    /// LIVE views; view computation reads the blocking auth-store snapshot,
-    /// so it runs on a blocking thread.
+    /// LIVE views; view computation takes the manager lock, so it runs on a
+    /// blocking thread.
     ///
     /// # Panics
     ///
@@ -28,14 +28,14 @@ impl McpManager {
         manager: &Arc<std::sync::Mutex<Self>>,
         handlers: &mut HostRequestHandlers,
     ) {
-        let (acp_servers_for_config, integrations) = {
+        let (acp_servers_for_config, user_servers) = {
             let manager = manager.lock().unwrap();
-            (manager.acp_servers.clone(), manager.integrations.clone())
+            (manager.acp_servers.clone(), manager.user_servers.clone())
         };
         handlers.register(
             "mcp.config",
             host_handler(move |payload| {
-                let integrations = integrations.clone();
+                let user_servers = user_servers.clone();
                 let acp_servers = acp_servers_for_config.clone();
                 Box::pin(async move {
                     let server = payload
@@ -47,18 +47,21 @@ impl McpManager {
                     if server.is_empty() {
                         return Err(anyhow::anyhow!("mcp.config requires a server"));
                     }
+                    // One rule with the connection views: the user's declared
+                    // server owns its id, so a same-named ACP session server is
+                    // shadowed here too.
+                    if let Some(config) = user_servers.get(&server) {
+                        return serde_json::to_value(config).map_err(anyhow::Error::new);
+                    }
                     let acp = acp_servers.lock().unwrap().get(&server).cloned();
                     if let Some(acp) = acp {
-                        let mut config = serde_json::to_value(acp).unwrap_or(Value::Null);
+                        let mut config = serde_json::to_value(acp).map_err(anyhow::Error::new)?;
                         if let Value::Object(map) = &mut config {
                             map.insert("credentialSource".to_string(), json!("acp"));
                         }
                         return Ok(config);
                     }
-                    let Some(integration) = integrations.get(&server) else {
-                        return Ok(json!({}));
-                    };
-                    serde_json::to_value(&integration.config).map_err(anyhow::Error::new)
+                    Ok(json!({}))
                 })
             }),
         );

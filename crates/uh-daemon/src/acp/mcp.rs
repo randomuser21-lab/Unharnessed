@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use uh_core::mcp::AcpMcpServerConfig;
+use uh_core::mcp::{AcpMcpServerConfig, McpServerConfig};
 
 /// Wire shape of one `session/new` `mcpServers` entry (ACP SDK
 /// `McpServer` union: stdio by `command`, http by `type`).
@@ -35,25 +35,9 @@ enum WireServer {
     },
 }
 
-/// TS `SERVER_NAME_PATTERN`: admission allows up to 64 characters.
-pub(super) const SERVER_NAME_PATTERN_MAX: usize = 64;
-
 /// TS `acpMcpToolNames` pattern: tool names stay within providers'
 /// 64-char tool-name limits (`mcp_list_tools_<name>`).
 const TOOL_NAME_PATTERN_MAX: usize = 48;
-
-/// TS `/^[A-Za-z0-9][A-Za-z0-9_-]{0, max-1}$/`: one leading alphanumeric,
-/// then up to `max - 1` more of alphanumerics, `_`, or `-`.
-pub(super) fn server_name_matches_pattern(name: &str, max: usize) -> bool {
-    let mut chars = name.chars();
-    let first = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let rest: String = chars.collect();
-    first
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        && rest.chars().count() < max
-}
 
 /// Node `validateHeaderName`: an RFC 7230 token, as the `http` crate
 /// parses it (`HeaderName::from_bytes` rejects the separators and any
@@ -68,46 +52,57 @@ fn valid_header_value(value: &str) -> bool {
     http::header::HeaderValue::from_str(value).is_ok()
 }
 
-/// TS `entries()`: name/value pairs into a map with duplicate detection.
-/// Header identity is case-insensitive; environment identity is exact.
-fn entries(
-    server: &str,
-    label: &str,
-    values: &[(String, String)],
-) -> Result<Vec<(String, String)>, String> {
-    let mut result = Vec::new();
+/// TS `entries()` for headers: name/value pairs with duplicate detection
+/// (header identity is case-insensitive) and RFC 7230 validation. Validates
+/// in place: the caller already owns the pairs.
+fn header_entries(server: &str, values: &[(String, String)]) -> Result<(), String> {
     let mut seen: HashSet<String> = HashSet::new();
     for (name, value) in values {
         if name.is_empty() {
-            return Err(format!("MCP server {server} has an empty {label} name"));
+            return Err(format!("MCP server {server} has an empty header name"));
         }
-        let identity = if label == "header" {
-            name.to_lowercase()
-        } else {
-            name.clone()
-        };
-        if seen.contains(&identity) {
-            return Err(format!("MCP server {server} has duplicate {label} {name}"));
+        if !seen.insert(name.to_lowercase()) {
+            return Err(format!("MCP server {server} has duplicate header {name}"));
         }
-        if label == "header" {
-            if !valid_header_name(name) || !valid_header_value(value) {
-                return Err(format!("MCP server {server} has an invalid HTTP header"));
-            }
-        } else if name.contains('=') || name.contains('\0') || value.contains('\0') {
+        if !valid_header_name(name) || !valid_header_value(value) {
+            return Err(format!("MCP server {server} has an invalid HTTP header"));
+        }
+    }
+    Ok(())
+}
+
+/// TS `entries()` for environment variables: duplicate detection is exact
+/// and a name cannot carry `=` or NUL.
+fn env_entries(server: &str, values: &[(String, String)]) -> Result<(), String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    for (name, value) in values {
+        if name.is_empty() {
+            return Err(format!("MCP server {server} has an empty environment name"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "MCP server {server} has duplicate environment {name}"
+            ));
+        }
+        if name.contains('=') || name.contains('\0') || value.contains('\0') {
             return Err(format!(
                 "MCP server {server} has an invalid environment entry"
             ));
         }
-        seen.insert(identity);
-        result.push((name.clone(), value.clone()));
     }
-    Ok(result)
+    Ok(())
 }
 
 /// The SDK zod entry filter (`vecSkipError(zMcpServer)`): entries that
 /// do not match the `McpServer` union are silently DROPPED before the
 /// handler sees them. Required fields are strict; unknown keys (including
 /// `type` on stdio entries) are stripped by the schema.
+///
+/// The union is tried variant by variant, not dispatched on `type`: an
+/// entry whose tagged variant fails validation falls through to the next
+/// one, so `{ "type": "http", "command": ... }` without a `url` is a stdio
+/// server. HTTP and SSE come before stdio, so an entry valid as both parses
+/// as HTTP.
 fn parse_wire(server: &Value) -> Option<WireServer> {
     let object = server.as_object()?;
     let name = object.get("name")?.as_str()?.to_string();
@@ -115,21 +110,28 @@ fn parse_wire(server: &Value) -> Option<WireServer> {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // Union order matters: http matches before stdio, so an entry with
-    // url+headers AND command parses as http.
-    if server_type == "http" || server_type == "sse" {
-        let url = object.get("url")?.as_str()?.to_string();
-        let headers = pair_list(object, "headers")?;
-        if server_type == "http" {
-            return Some(WireServer::Http { name, url, headers });
+    if server_type == "http" {
+        if let (Some(url), Some(headers)) = (
+            object.get("url").and_then(Value::as_str),
+            pair_list(object, "headers"),
+        ) {
+            return Some(WireServer::Http {
+                name,
+                url: url.to_string(),
+                headers,
+            });
         }
+    }
+    if server_type == "sse"
+        && object.get("url").and_then(Value::as_str).is_some()
+        && pair_list(object, "headers").is_some()
+    {
         return Some(WireServer::Unsupported {
             name,
             kind: "sse".to_string(),
         });
     }
-    if server_type == "acp" {
-        object.get("serverId").and_then(Value::as_str)?;
+    if server_type == "acp" && object.get("serverId").and_then(Value::as_str).is_some() {
         return Some(WireServer::Unsupported {
             name,
             kind: "acp".to_string(),
@@ -168,8 +170,10 @@ fn pair_list(object: &serde_json::Map<String, Value>, key: &str) -> Option<Vec<(
 
 /// Validate an http(s) URL without embedded credentials (TS `new URL`
 /// parsing plus the protocol/username/password checks), using the WHATWG
-/// parser of the `url` crate.
-fn validate_http_url(server: &str, raw: &str) -> Result<(), String> {
+/// parser of the `url` crate. Returns the parser's serialization (TS
+/// `new URL(url).toString()`), the stored form: lowercase scheme/host, no
+/// default port, resolved dot segments, encoded space.
+fn validate_http_url(server: &str, raw: &str) -> Result<String, String> {
     // `Url::parse` fails on a missing or malformed scheme exactly where the
     // hand-rolled split used to return `None`.
     let invalid = || format!("MCP server {server} has an invalid HTTP URL");
@@ -182,40 +186,22 @@ fn validate_http_url(server: &str, raw: &str) -> Result<(), String> {
             "MCP server {server} must use an HTTP(S) URL without embedded credentials"
         ));
     }
-    Ok(())
+    Ok(parsed.to_string())
 }
 
-/// The pieces of a URL the admission checks need, as the settings-file
-/// validator classifies them: the lowercased scheme and the raw text that
-/// followed `scheme:` (its own host rules keep seeing the bytes the user
-/// wrote). `parse` is [`url::Url::parse`], so the scheme is only accepted
-/// where the WHATWG parser accepts it; `rest` is `None` when the input does
-/// not separate into `scheme:` plus a remainder, which the parser rejects.
-pub(super) struct ParsedUrl {
-    pub scheme: String,
-    pub rest: Option<String>,
-}
-
-impl ParsedUrl {
-    pub(super) fn parse(url: &str) -> Option<Self> {
-        // Detect the scheme by the `scheme:` split, not `Url::parse`: the
-        // WHATWG parser rejects `https:` (empty host) as a whole, but the
-        // settings validator needs the scheme to tell "no scheme" from "no
-        // host" (the host rules are the caller's). A scheme is a non-empty
-        // run of alnum/`+`/`-`/`.` before the first `:`.
-        let (scheme, rest) = url.split_once(':')?;
-        if scheme.is_empty()
-            || !scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-        {
-            return None;
-        }
-        Some(Self {
-            scheme: scheme.to_lowercase(),
-            rest: Some(rest.to_string()),
+/// The kernel's transport rule (`_require_secure_url` in `mcp_base.py`):
+/// https anywhere, plain http only to a loopback/private host, so a bearer
+/// never travels in cleartext to the public internet. The shared
+/// [`McpServerConfig::parse_http_url`] is that rule (plus scheme and
+/// credential checks the admission already applied).
+fn require_secure_url(server: &str, url: &str) -> Result<(), String> {
+    McpServerConfig::parse_http_url(url)
+        .map(|_| ())
+        .map_err(|_| {
+            format!(
+                "MCP server {server} must use an HTTPS URL (plain http is only allowed for loopback or private hosts)"
+            )
         })
-    }
 }
 
 /// Resolve the wire `mcpServers` array into session server configs,
@@ -238,7 +224,7 @@ pub fn resolve_acp_mcp_servers(
             | WireServer::Http { name, .. }
             | WireServer::Unsupported { name, .. } => name.clone(),
         };
-        if !server_name_matches_pattern(&name, SERVER_NAME_PATTERN_MAX) {
+        if !McpServerConfig::is_valid_server_name(&name, McpServerConfig::SERVER_NAME_MAX) {
             return Err(
                 "MCP server names must start with an alphanumeric character and contain at most 64 alphanumeric, underscore, or hyphen characters"
                     .to_string(),
@@ -266,36 +252,27 @@ pub fn resolve_acp_mcp_servers(
                 if command.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
                     return Err(format!("MCP server {name} has an invalid stdio command"));
                 }
-                let env = entries(&name, "environment", &env)?;
+                env_entries(&name, &env)?;
                 resolved.push(AcpMcpServerConfig::Stdio {
                     name,
                     command,
                     args,
-                    cwd: cwd.display().to_string(),
+                    cwd: cwd.to_str().map(str::to_string),
                     env: env.into_iter().collect(),
                 });
             }
             WireServer::Http { name, url, headers } => {
-                validate_http_url(&name, &url)?;
-                let headers = entries(&name, "header", &headers)?;
+                let url = validate_http_url(&name, &url)?;
+                header_entries(&name, &headers)?;
                 resolved.push(AcpMcpServerConfig::Http {
                     name,
-                    url: normalize_url(&url),
+                    url,
                     headers: headers.into_iter().collect(),
                 });
             }
         }
     }
     Ok(resolved)
-}
-
-/// TS `new URL(url).toString()` lowercases the scheme; admission echoes
-/// nothing back on the wire, so the port mirrors just that normalization.
-fn normalize_url(url: &str) -> String {
-    match url.split_once(':') {
-        Some((scheme, rest)) if !scheme.is_empty() => format!("{}:{}", scheme.to_lowercase(), rest),
-        _ => url.to_string(),
-    }
 }
 
 /// The tool names an ACP MCP server adds (TS `acpMcpToolNames`):
@@ -305,7 +282,7 @@ pub fn acp_mcp_tool_names(servers: &[AcpMcpServerConfig]) -> Result<Vec<String>,
     let mut names = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for server in servers {
-        if !server_name_matches_pattern(server.name(), TOOL_NAME_PATTERN_MAX) {
+        if !McpServerConfig::is_valid_server_name(server.name(), TOOL_NAME_PATTERN_MAX) {
             return Err(format!("Invalid ACP MCP server name: {}", server.name()));
         }
         if seen.contains(server.name()) {
@@ -318,26 +295,60 @@ pub fn acp_mcp_tool_names(servers: &[AcpMcpServerConfig]) -> Result<Vec<String>,
     Ok(names)
 }
 
+/// Why a session's `mcpServers` were not admitted.
+///
+/// The two kinds map to the two JSON-RPC errors the ACP handlers send:
+/// a wire-shape rejection is `invalid params` (with a `reason` payload),
+/// a registration failure is an internal error (with `details`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionError {
+    /// The wire shape (or the kernel's transport policy) rejected the list.
+    InvalidParams(String),
+    /// The resolved servers could not be registered on the manager.
+    Internal(String),
+}
+
+impl AdmissionError {
+    /// The JSON-RPC error response for this failure, addressed to `id`:
+    /// the caller owns the request id and never rewrites it by hand.
+    #[must_use]
+    pub fn into_response(self, id: &Value) -> Value {
+        match self {
+            AdmissionError::InvalidParams(reason) => invalid_params_reason(id, &reason),
+            AdmissionError::Internal(details) => super::internal_error(id, &details),
+        }
+    }
+}
+
 /// Admit one session's `mcpServers` through the full TS pipeline:
 /// zod entry dropping, `resolveAcpMcpServers` validation, tool-name
-/// derivation, owner-scoped replace with cleanup on failure. Returns the
-/// queued JSON-RPC error response on rejection.
-pub async fn admit_session_servers(
+/// derivation, owner-scoped replace with cleanup on failure.
+///
+/// The typed form: the caller turns the error into its JSON-RPC response
+/// with [`AdmissionError::into_response`] and the request's own id.
+pub fn admit_session_servers_typed(
     servers: &[Value],
     mode: &super::AcpModeState,
-) -> std::result::Result<(), Value> {
+) -> std::result::Result<(), AdmissionError> {
     let resolved = match resolve_acp_mcp_servers(servers, &mode.actual_cwd) {
         Ok(resolved) => resolved,
-        Err(reason) => {
-            return Err(jsonrpc_invalid_params(&reason));
-        }
+        Err(reason) => return Err(AdmissionError::InvalidParams(reason)),
     };
+    // The kernel's transport policy on top of the wire shape: a server it
+    // would refuse to open is refused here, not at connect time.
+    for server in &resolved {
+        if let AcpMcpServerConfig::Http { name, url, .. } = server {
+            if let Err(reason) = require_secure_url(name, url) {
+                return Err(AdmissionError::InvalidParams(reason));
+            }
+        }
+    }
     if let Err(details) = acp_mcp_tool_names(&resolved) {
-        return Err(super::internal_error(&serde_json::Value::Null, &details));
+        return Err(AdmissionError::Internal(details));
     }
     // A second admission first clears the previous session's servers, even
     // when the new list is empty.
-    let previous_names = std::mem::take(&mut *mode.mcp_server_names.lock().await);
+    let previous_names = std::mem::take(&mut *mode.mcp_server_names.lock().unwrap());
     if previous_names.is_empty() && resolved.is_empty() {
         return Ok(());
     }
@@ -358,10 +369,10 @@ pub async fn admit_session_servers(
             })
     };
     if let Some(failure) = failure {
-        return Err(super::internal_error(&serde_json::Value::Null, &failure));
+        return Err(AdmissionError::Internal(failure));
     }
     if !resolved.is_empty() {
-        *mode.mcp_server_names.lock().await = resolved
+        *mode.mcp_server_names.lock().unwrap() = resolved
             .iter()
             .map(AcpMcpServerConfig::name)
             .map(str::to_string)
@@ -370,10 +381,22 @@ pub async fn admit_session_servers(
     Ok(())
 }
 
+/// The `Value`-returning admission the current `handler.rs` calls: it has no
+/// typed error yet, so the response is built with a null id (handler.rs
+/// rewrites it). Kept as a thin wrapper until that caller switches to
+/// [`admit_session_servers_typed`] + [`AdmissionError::into_response`].
+pub fn admit_session_servers(
+    servers: &[Value],
+    mode: &super::AcpModeState,
+) -> std::result::Result<(), Value> {
+    admit_session_servers_typed(servers, mode).map_err(|error| error.into_response(&Value::Null))
+}
+
 /// Release the admitted servers on `session/close` or a failed admission
-/// tail (TS `clearAcpMcpServers`): owner-fenced replace-with-empty.
-pub async fn release_session_servers(mode: &super::AcpModeState) {
-    let names = std::mem::take(&mut *mode.mcp_server_names.lock().await);
+/// tail (TS `clearAcpMcpServers`): owner-fenced replace-with-empty. Sync so
+/// the drop guard below can run it.
+pub fn release_session_servers(mode: &super::AcpModeState) {
+    let names = std::mem::take(&mut *mode.mcp_server_names.lock().unwrap());
     if names.is_empty() {
         return;
     }
@@ -383,8 +406,35 @@ pub async fn release_session_servers(mode: &super::AcpModeState) {
     }
 }
 
-/// The JSON-RPC `-32602` reply the `_unharnessed/*` handlers share: the
-/// offending `params` detail under `data.details`.
+/// Releases the session's admitted servers when it drops, unless the session
+/// was admitted ([`Self::disarm`]): every failing or cancelled exit past
+/// admission releases them, not just the ones an explicit call covers.
+pub struct SessionServersGuard<'a> {
+    mode: &'a super::AcpModeState,
+    armed: bool,
+}
+
+impl<'a> SessionServersGuard<'a> {
+    pub fn new(mode: &'a super::AcpModeState) -> Self {
+        Self { mode, armed: true }
+    }
+
+    /// The session owns the servers now: keep them past this guard.
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionServersGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            release_session_servers(self.mode);
+        }
+    }
+}
+
+/// The JSON-RPC `-32602` reply the ACP handlers share for a params detail:
+/// the detail rides under `data.details`.
 pub(super) fn invalid_params(id: &Value, details: &str) -> Value {
     super::jsonrpc::error_response(
         id,
@@ -404,9 +454,9 @@ pub(super) fn string_param(params: &Value, name: &str) -> Result<String, String>
         .ok_or_else(|| format!("{name} must be a non-empty string"))
 }
 
-fn jsonrpc_invalid_params(reason: &str) -> Value {
+pub(super) fn invalid_params_reason(id: &Value, reason: &str) -> Value {
     super::jsonrpc::error_response(
-        &Value::Null,
+        id,
         super::jsonrpc::INVALID_PARAMS,
         "Invalid params",
         Some(&serde_json::json!({ "reason": reason })),
@@ -414,6 +464,7 @@ fn jsonrpc_invalid_params(reason: &str) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)] // the faux-provider lock serializes whole async tests
 mod tests {
     use super::*;
     use serde_json::json;
@@ -447,7 +498,7 @@ mod tests {
         assert_eq!(name, "demo");
         assert_eq!(command, "cat");
         assert_eq!(args, &["-u".to_string()]);
-        assert_eq!(cwd, "/tmp/session");
+        assert_eq!(cwd.as_deref(), Some("/tmp/session"));
         assert_eq!(env.get("A").map(String::as_str), Some("1"));
     }
 
@@ -485,6 +536,47 @@ mod tests {
             servers.first(),
             Some(AcpMcpServerConfig::Http { .. })
         ));
+    }
+
+    #[test]
+    fn admission_errors_build_the_response_for_the_callers_id() {
+        let id = json!(7);
+        let response = AdmissionError::InvalidParams("bad shape".into()).into_response(&id);
+        assert_eq!(response["id"], id);
+        assert_eq!(
+            response["error"]["code"],
+            super::super::jsonrpc::INVALID_PARAMS
+        );
+        assert_eq!(response["error"]["data"]["reason"], "bad shape");
+        let response = AdmissionError::Internal("boom".into()).into_response(&id);
+        assert_eq!(response["id"], id);
+        assert_eq!(
+            response["error"]["code"],
+            super::super::jsonrpc::INTERNAL_ERROR
+        );
+        assert_eq!(response["error"]["data"]["details"], "boom");
+    }
+
+    #[test]
+    fn union_falls_through_to_stdio_when_the_tagged_variant_is_invalid() {
+        // `type: "http"` without a url does not validate as http; the union
+        // then tries stdio, which command/args/env satisfy.
+        let servers = resolve_acp_mcp_servers(
+            &[json!({ "name": "fallback", "type": "http", "command": "cat", "args": [], "env": [] })],
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert!(matches!(
+            servers.first(),
+            Some(AcpMcpServerConfig::Stdio { .. })
+        ));
+        // An entry that validates as no variant is still dropped, not an error.
+        let servers = resolve_acp_mcp_servers(
+            &[json!({ "name": "neither", "type": "http", "headers": [] })],
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert_eq!(servers, Vec::<AcpMcpServerConfig>::new());
     }
 
     #[test]
@@ -569,6 +661,25 @@ mod tests {
     }
 
     #[test]
+    fn http_urls_are_stored_in_whatwg_form() {
+        // The CLI stores `new URL(url).toString()`; admission must agree,
+        // not just lowercase the scheme.
+        let only = |raw: &str| {
+            resolve_acp_mcp_servers(&[http("u", raw, &json!([]))], Path::new("/tmp"))
+                .unwrap()
+                .remove(0)
+        };
+        let AcpMcpServerConfig::Http { url, .. } = only("HTTP://Example.COM:80/a/../MCP") else {
+            panic!("expected http config");
+        };
+        assert_eq!(url, "http://example.com/MCP");
+        let AcpMcpServerConfig::Http { url, .. } = only("http://localhost:8080") else {
+            panic!("expected http config");
+        };
+        assert_eq!(url, "http://localhost:8080/");
+    }
+
+    #[test]
     fn header_identity_is_case_insensitive() {
         let err = resolve_acp_mcp_servers(
             &[http(
@@ -596,5 +707,61 @@ mod tests {
                 "mcp_call_demo".to_string()
             ]
         );
+    }
+
+    /// The kernel puts a bearer on the wire only over https, or over plain
+    /// http to a loopback/private host; admission applies the same rule.
+    #[test]
+    fn http_is_admitted_only_to_local_networks() {
+        for url in [
+            "https://mcp.example/x",
+            "http://localhost:8080/mcp",
+            "http://127.0.0.1/x",
+            "http://127.0.0.2/x",
+            "http://10.0.0.5/x",
+            "http://192.168.1.2/x",
+            "http://[::1]:9/x",
+        ] {
+            require_secure_url("s", url).unwrap_or_else(|err| panic!("{url}: {err}"));
+        }
+        for url in [
+            "http://mcp.example/x",
+            "http://8.8.8.8/x",
+            "http://localhost.example.com/x",
+        ] {
+            let err = require_secure_url("s", url).unwrap_err();
+            assert!(err.contains("must use an HTTPS URL"), "{url}: {err}");
+        }
+    }
+
+    /// Admission registers the servers on the connection's manager and a
+    /// release clears them: the property the E2E close test only assumed.
+    #[tokio::test]
+    async fn admission_registers_servers_and_release_clears_them() {
+        let _faux = crate::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bed = super::super::test_bed::AcpBed::new(
+            json!({ "responses": [{ "text": "unused" }] }),
+            1,
+            10,
+            super::super::test_bed::BedPersistence::None,
+        )
+        .await;
+        let mode = bed.mode();
+        let server =
+            json!({ "name": "capture", "type": "stdio", "command": "cat", "args": [], "env": [] });
+        admit_session_servers(&[server], mode).unwrap();
+        assert_eq!(mode.mcp.lock().unwrap().get_acp_servers().len(), 1);
+        assert_eq!(
+            mode.mcp_server_names.lock().unwrap().as_slice(),
+            ["capture".to_string()]
+        );
+        release_session_servers(mode);
+        assert_eq!(
+            mode.mcp.lock().unwrap().get_acp_servers(),
+            Vec::<AcpMcpServerConfig>::new()
+        );
+        assert_eq!(*mode.mcp_server_names.lock().unwrap(), Vec::<String>::new());
     }
 }

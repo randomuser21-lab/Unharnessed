@@ -17,29 +17,78 @@ use super::super::{internal_error, jsonrpc, producer, stop_reason_response, AcpS
 /// forever; a cancel escapes the wait earlier through `cancel_watcher`.
 const SETTLE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The in-flight `session/prompt` request, answered exactly once.
+///
+/// A bounded `session/close` aborts the turn task when the teardown times
+/// out; a plain abort drops the future before it settles, and no frame ever
+/// reaches the writer, so the request's SDK responder would stay parked
+/// forever. This guard answers it with the protocol's `cancelled` stop
+/// reason if it is dropped un-answered, and is disarmed the moment a
+/// response is queued ([`Self::answer_with`]): `abort()` only drops the
+/// future at an await point, and no await sits between the queued frame
+/// and the disarm, so an abort after the answer cannot queue a second one.
+pub(super) struct PromptAnswer {
+    id: Option<Value>,
+    tx: producer::FrameSink,
+}
+
+impl PromptAnswer {
+    pub(super) fn new(id: Option<Value>, tx: producer::FrameSink) -> Self {
+        Self { id, tx }
+    }
+
+    /// Queue the response `build` makes for the prompt id, then disarm.
+    pub(super) async fn answer_with(&mut self, build: impl FnOnce(&Value) -> Value) {
+        let Some(id) = self.id.as_ref() else {
+            return;
+        };
+        let _ = self.tx.send_response(build(id)).await;
+        self.id = None;
+    }
+}
+
+impl Drop for PromptAnswer {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let frame = jsonrpc::response(&id, &stop_reason_response(AcpStopReason::Cancelled));
+        // The writer answers the responder from the frame's own payload when
+        // nothing was parked for it, so a plain frame is enough here.
+        match self.tx.sender().try_send(frame) {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(frame).await;
+                });
+            }
+            // Queued, or the connection is gone: nothing left to answer.
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
 /// A stop that landed before the turn got going (the admission saw the
 /// aborted agent): the turn is cancelled, not failed.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn cancelled_before_start(
     state: &Arc<Mutex<ConnectionState>>,
     session: &Arc<AcpSession>,
-    id: Option<&Value>,
+    answer: PromptAnswer,
     session_id: &str,
     turn_id: u64,
     generation: u64,
     config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
-    tx: producer::FrameSink,
 ) {
     settle_turn(
         state,
         session,
-        id,
+        answer,
         session_id,
         turn_id,
         generation,
         config_refresh_pending,
         None,
-        tx,
     )
     .await;
 }
@@ -50,13 +99,12 @@ pub(super) async fn cancelled_before_start(
 pub(super) async fn settle_turn(
     state: &Arc<Mutex<ConnectionState>>,
     session: &Arc<AcpSession>,
-    id: Option<&Value>,
+    mut answer: PromptAnswer,
     session_id: &str,
     turn_id: u64,
     generation: u64,
     config_refresh_pending: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     turn_failure: Option<String>,
-    tx: producer::FrameSink,
 ) {
     // The agent_end picker refresh is fire-and-forget. Wait for every
     // refresh the run spawned before the turn's boundary/completion: a
@@ -87,14 +135,11 @@ pub(super) async fn settle_turn(
         let gate = session.publish_gate().lock().await;
         session.seal_turn();
         session.producer().finish_prompt(turn_id).await;
-        if let Some(id) = id {
-            let _ = tx
-                .send_response(jsonrpc::response(
-                    id,
-                    &stop_reason_response(AcpStopReason::Cancelled),
-                ))
-                .await;
-        }
+        answer
+            .answer_with(|id| {
+                jsonrpc::response(id, &stop_reason_response(AcpStopReason::Cancelled))
+            })
+            .await;
         drop(gate);
         clear_prompt_slot(state, session, session_id, generation).await;
         return;
@@ -118,14 +163,9 @@ pub(super) async fn settle_turn(
         .is_err()
     {
         session.producer().finish_prompt(turn_id).await;
-        if let Some(id) = id {
-            let _ = tx
-                .send_response(internal_error(
-                    id,
-                    "Failed to publish ACP response boundary",
-                ))
-                .await;
-        }
+        answer
+            .answer_with(|id| internal_error(id, "Failed to publish ACP response boundary"))
+            .await;
         drop(gate);
         clear_prompt_slot(state, session, session_id, generation).await;
         return;
@@ -136,27 +176,21 @@ pub(super) async fn settle_turn(
         .is_err()
     {
         session.producer().finish_prompt(turn_id).await;
-        if let Some(id) = id {
-            let _ = tx
-                .send_response(internal_error(
-                    id,
-                    "Failed to publish ACP completion update",
-                ))
-                .await;
-        }
+        answer
+            .answer_with(|id| internal_error(id, "Failed to publish ACP completion update"))
+            .await;
         drop(gate);
         clear_prompt_slot(state, session, session_id, generation).await;
         return;
     }
 
     session.producer().finish_prompt(turn_id).await;
-    if let Some(id) = id {
-        let response = match turn_failure {
+    answer
+        .answer_with(|id| match &turn_failure {
             Some(failure) => internal_error(id, &format!("unharnessed turn failed: {failure}")),
             None => jsonrpc::response(id, &stop_reason_response(AcpStopReason::EndTurn)),
-        };
-        let _ = tx.send_response(response).await;
-    }
+        })
+        .await;
     drop(gate);
     clear_prompt_slot(state, session, session_id, generation).await;
 }

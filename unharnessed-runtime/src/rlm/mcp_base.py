@@ -8,37 +8,40 @@ methods, so the agent writes ordinary Python:
     import linear
     issues = await linear.list_issues(team="Engineering")
 
-Credentials live in the host's ``auth.json`` (single store, survives kernel
-rebuilds). This module reads that file directly for the common case; an expired
-token is unavailable (no credential refresh exists). Interactive login
-runs host-side, never here.
+Credentials come from the environment variable a server configures
+(``bearerTokenEnvVar``); there is no stored-credential file to read here and no
+credential refresh or login flow.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import ipaddress
 import json
 import os
-import time
 from contextlib import AsyncExitStack
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-__all__ = ["McpIntegration", "McpToolError", "NotEnabled"]
-
-# Stored access tokens are treated as expired this many seconds early so a token
-# never dies mid-request. Mirrors the host's refresh buffer.
-_EXPIRY_SKEW_SECONDS = 30
-
-# The same skew in milliseconds, for expiry stamps stored in ms.
-_EXPIRY_SKEW_MS = _EXPIRY_SKEW_SECONDS * 1000
+__all__ = ["McpDiscoveryError", "McpIntegration", "McpToolError", "NotEnabled"]
 
 # A server that accepts the transport and then goes quiet must not wedge the
 # agent's Python cell. This bounds initialize/list_tools/call_tool on the
 # integration surface, mirroring mcp.py's startup/call deadlines.
 _SESSION_TIMEOUT = 60.0
+
+# tools/list pagination: a server that paginates must not wedge discovery.
+_MAX_TOOL_PAGES = 25
+
+# Server data is untrusted and can be arbitrarily large: everything the kernel
+# caches or hands to the model is bounded so one server cannot exhaust the
+# kernel's memory with an oversized inventory, schema or result.
+_MAX_TOOL_COUNT = 1024
+_MAX_SCHEMA_BYTES = 256 * 1024
+_MAX_DESCRIPTION_BYTES = 16 * 1024
+_MAX_RESULT_BYTES = 1024 * 1024
+_TRUNCATION_MARKER = "…[truncated]"
 
 # Plaintext is tolerable for a local or private-network server; a remote bearer
 # must not be handed to the public internet in the clear.
@@ -48,16 +51,21 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 class NotEnabled(RuntimeError):
     """Raised when an integration has no usable credentials.
 
-    The integration is installed but not logged in. The message tells the agent
-    how to enable it so it can relay that to the user rather than retrying.
+    The integration is installed but not configured with a usable credential.
+    The message tells the agent how to enable it so it can relay that to the
+    user rather than retrying: there is no login flow to complete, and no
+    credential store `unharnessed mcp add` could fill for an OAuth server.
     """
 
     def __init__(self, server: str):
         self.server = server
         super().__init__(
-            f"The '{server}' integration is not enabled: no credentials found. "
-            f"Tell the user to run `/mcp login {server}` in Unharnessed to connect it. "
-            f"Do not ask them to set environment variables."
+            f"The '{server}' integration is not enabled: no usable credentials. "
+            f"If the server declares a bearer token environment variable, tell the user "
+            f"to set it; otherwise tell the user to configure the server with "
+            f"`unharnessed mcp add` (or in settings). "
+            f"`unharnessed mcp add` cannot store an OAuth credential: the OAuth login "
+            f"flow was removed."
         )
 
 
@@ -65,65 +73,12 @@ class McpToolError(RuntimeError):
     """Raised when an MCP tool call returns a result flagged as an error."""
 
 
-def _agent_dir() -> Path:
-    """Resolve the Unharnessed config dir the same way the rest of the runtime does."""
-    raw = (
-        os.environ.get("UNHARNESSED_CODING_AGENT_DIR")
-        or str(Path.home() / ".unharnessed")
-    )
-    # resolve() so a relative env override reads auth.json from the right place,
-    # not relative to the kernel's cwd.
-    return Path(raw).expanduser().resolve()
+class McpDiscoveryError(RuntimeError):
+    """Raised when a server's tools/list pagination cannot complete honestly.
 
-
-# Cached auth.json documents, keyed by path. A hit is validated against the
-# file's stat identity (mtime, size, inode) — the same check the host's Rust
-# `FileAuthStorageBackend` uses — so an external rewrite (atomic rename or
-# in-place) misses and re-reads. Without it, every tool call re-read and
-# re-parsed the whole document.
-_AUTH_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
-
-
-def _read_auth(provider: str) -> dict[str, Any] | None:
-    """Read one credential entry from auth.json. Returns None if absent/unreadable."""
-    path = _agent_dir() / "auth.json"
-    key = str(path)
-    try:
-        stat = path.stat()
-        identity = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-    except OSError:
-        _AUTH_CACHE.pop(key, None)
-        return None
-    cached = _AUTH_CACHE.get(key)
-    if cached is not None and cached[0] == identity:
-        data: Any = cached[1]
-    else:
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            _AUTH_CACHE.pop(key, None)
-            return None
-        if not isinstance(data, dict):
-            _AUTH_CACHE.pop(key, None)
-            return None
-        _AUTH_CACHE[key] = (identity, data)
-    if not isinstance(data, dict):
-        return None
-    cred = data.get(provider)
-    return cred if isinstance(cred, dict) else None
-
-
-def _resolve_config_value(value: str) -> str:
-    """Resolve a stored api_key value the way the host does.
-
-    A value may be a literal, an env-var name, or a `!command` indirection. The
-    command form can't run safely in the kernel (the host injects those resolved),
-    so skip it; otherwise treat the value as an env-var name if set, else literal.
-    """
-    value = value.strip()
-    if not value or value.startswith("!"):
-        return ""
-    return (os.environ.get(value) or value).strip()
+    A repeated or malformed pagination cursor, a duplicate tool name, or more
+    pages than allowed means the inventory cannot be trusted - a partial tool
+    map is never published as if complete."""
 
 
 def _bearer_headers(headers: dict[str, str], token: str) -> dict[str, str]:
@@ -167,6 +122,10 @@ def _allows_plaintext_http(host: str) -> bool:
 def _require_secure_url(url: str) -> None:
     """Reject endpoints that would put a bearer on the wire in cleartext."""
     parsed = urlsplit(url)
+    # Userinfo is never a credential source here (the bearer comes from the
+    # environment) and the URL can reach logs: name the rule, never the URL.
+    if parsed.username or parsed.password:
+        raise ValueError("MCP endpoint must not embed credentials")
     scheme = parsed.scheme.lower()
     if scheme == "https":
         return
@@ -176,69 +135,179 @@ def _require_secure_url(url: str) -> None:
 
 
 def _resolve_streamable_http():
-    """Return an SDK streamable-HTTP transport callable.
+    """Return the SDK's streamable-HTTP transport callable.
 
-    SDK versions vary: some expose ``streamablehttp_client(url, headers=...)``,
-    others ``streamable_http_client(url, *, http_client=...)``, and some expose
-    both with *different* signatures. Imported lazily so importing an integration
-    package never hard-fails when ``mcp`` is absent.
+    Imported lazily so importing an integration package never hard-fails when
+    ``mcp`` is absent.
     """
-    from mcp.client import streamable_http as mod  # noqa: PLC0415
+    from mcp.client.streamable_http import streamable_http_client  # noqa: PLC0415
 
-    for name in ("streamablehttp_client", "streamable_http_client"):
-        fn = getattr(mod, name, None)
-        if fn is not None:
-            return fn
-    raise ImportError(
-        "the installed `mcp` SDK exposes no streamable-HTTP client; upgrade `mcp`"
-    )
+    return streamable_http_client
 
 
-def _open_http_transport(
+async def _open_http_transport(
     stack: AsyncExitStack, transport: Any, url: str, headers: dict[str, str], read_timeout: float
 ) -> Any:
-    """Awaitable returning the SDK's (read, write, *rest) streams for ``url``.
+    """Enter the SDK's HTTP client and transport, returning its streams.
 
-    SDK signatures vary: some take headers=, others only http_client=.
+    ``trust_env=False``: an ambient proxy must never route the bearer header,
+    and environment CA/proxy settings must not silently rewrite the endpoint.
     """
-    import inspect  # noqa: PLC0415
-
-    if "headers" in inspect.signature(transport).parameters:
-        return stack.enter_async_context(transport(url, headers=headers))
-    if "http_client" not in inspect.signature(transport).parameters:
-        raise RuntimeError(
-            f"unsupported mcp streamable-HTTP client signature: {tuple(inspect.signature(transport).parameters)}"
-        )
-    # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
+    # The transport needs its companion httpx2 client (it calls client.sse()).
     import httpx2  # noqa: PLC0415
 
     # SDK-factory timeouts; the read cap must outlast the caller's own deadline.
     # No redirects: a redirecting endpoint must not receive the bearer header.
-    client = stack.enter_async_context(
+    client = await stack.enter_async_context(
         httpx2.AsyncClient(
             headers=headers,
             timeout=httpx2.Timeout(30.0, read=read_timeout),
             follow_redirects=False,
+            trust_env=False,
         )
     )
+    return await stack.enter_async_context(transport(url, http_client=client))
 
-    async def _streams() -> Any:
-        return await stack.enter_async_context(transport(url, http_client=await client))
 
-    return _streams()
+def _text_size(value: str) -> int:
+    return len(value.encode("utf-8", errors="replace"))
+
+
+def _truncate(value: str, limit: int = _MAX_RESULT_BYTES) -> str:
+    """Truncate ``value`` to ``limit`` UTF-8 bytes, ending with a marker."""
+    encoded = value.encode("utf-8", errors="replace")
+    if len(encoded) <= limit:
+        return value
+    keep = max(0, limit - _text_size(_TRUNCATION_MARKER))
+    return encoded[:keep].decode("utf-8", errors="ignore") + _TRUNCATION_MARKER
+
+
+def _json_text(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _bounded_json(value: Any) -> Any:
+    """``value`` unchanged when its JSON form fits, else its truncated text."""
+    text = _json_text(value)
+    return value if _text_size(text) <= _MAX_RESULT_BYTES else _truncate(text)
 
 
 def _tool_row(tool: Any) -> dict[str, Any]:
-    """Normalize one SDK tool into the ``{name, description, inputSchema}`` row."""
-    # mcp>=2 exposes the pydantic field input_schema; inputSchema is the wire alias.
+    """Normalize one SDK tool into a row.
+
+    The row always carries ``name``, ``description`` and ``inputSchema``;
+    ``outputSchema``, ``title`` and ``annotations`` (as JSON) are added when the
+    server provides them, so they are not silently lost. Description and title
+    are truncated to ``_MAX_DESCRIPTION_BYTES`` with a marker.
+    """
     schema = getattr(tool, "input_schema", None)
-    if schema is None:
-        schema = getattr(tool, "inputSchema", None)
-    return {
+    description = getattr(tool, "description", "") or ""
+    if not isinstance(description, str):
+        description = str(description)
+    row: dict[str, Any] = {
         "name": tool.name,
-        "description": getattr(tool, "description", "") or "",
+        "description": _truncate(description, _MAX_DESCRIPTION_BYTES),
         "inputSchema": schema if isinstance(schema, dict) else {},
     }
+    output_schema = getattr(tool, "output_schema", None)
+    if isinstance(output_schema, dict):
+        row["outputSchema"] = output_schema
+    title = getattr(tool, "title", None)
+    if isinstance(title, str) and title:
+        row["title"] = _truncate(title, _MAX_DESCRIPTION_BYTES)
+    annotations = getattr(tool, "annotations", None)
+    if annotations is not None:
+        row["annotations"] = (
+            annotations.model_dump(mode="json", exclude_none=True)
+            if hasattr(annotations, "model_dump")
+            else annotations
+        )
+    return row
+
+
+def _check_tool_size(tool: Any, server: str) -> None:
+    """Refuse an oversized tool schema instead of caching it."""
+    for attribute in ("input_schema", "output_schema"):
+        schema = getattr(tool, attribute, None)
+        if isinstance(schema, dict) and _text_size(_json_text(schema)) > _MAX_SCHEMA_BYTES:
+            raise McpDiscoveryError(
+                f"MCP server '{server}' returned a tool schema larger than "
+                f"{_MAX_SCHEMA_BYTES} bytes; refusing it"
+            )
+
+
+async def _collect_tools(session: Any, server: str, *, max_pages: int = _MAX_TOOL_PAGES) -> list[Any]:
+    """Fetch a complete tools/list inventory, following pagination honestly.
+
+    Returns ``[]`` when the server does not advertise the tools capability.
+    Raises :class:`McpDiscoveryError` on a repeated or malformed cursor, a
+    duplicate tool name, or more pages than ``max_pages``: a partial inventory
+    is never returned as if complete.
+    """
+    capabilities = getattr(session, "server_capabilities", None)
+    if capabilities is not None and getattr(capabilities, "tools", None) is None:
+        # A resources-only (or prompts-only) server has no tools to list;
+        # asking anyway turns a normal server into a startup error.
+        return []
+    tools: list[Any] = []
+    names: set[str] = set()
+    cursors: set[str] = set()
+    cursor: str | None = None
+    pages = 0
+    while True:
+        if cursor is None:
+            response = await session.list_tools()
+        else:
+            from mcp.types import PaginatedRequestParams  # noqa: PLC0415
+
+            response = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+        pages += 1
+        # Validate the continuation cursor before trusting this page's payload:
+        # a repeated cursor means the same page again, which is more precisely
+        # reported as such than as duplicate tools.
+        cursor = getattr(response, "next_cursor", None)
+        if cursor is not None:
+            # The spec makes cursors opaque strings: "" is legal, only a
+            # non-string is malformed. Repetition (including "") is the real
+            # non-termination risk and is caught below.
+            if not isinstance(cursor, str):
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' returned a malformed tools/list pagination cursor"
+                )
+            if cursor in cursors:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' repeated a tools/list pagination cursor; "
+                    "its tool inventory cannot be completed"
+                )
+            if pages >= max_pages:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' paginated tools/list beyond {max_pages} pages; "
+                    "refusing to publish a partial tool inventory"
+                )
+        for tool in getattr(response, "tools", None) or []:
+            name = getattr(tool, "name", None)
+            if not isinstance(name, str) or not name:
+                continue
+            if name in names:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' returned duplicate tool '{name}' in tools/list; "
+                    "refusing to overwrite it"
+                )
+            if len(tools) >= _MAX_TOOL_COUNT:
+                raise McpDiscoveryError(
+                    f"MCP server '{server}' returned more than {_MAX_TOOL_COUNT} tools; "
+                    "refusing the oversized inventory"
+                )
+            _check_tool_size(tool, server)
+            names.add(name)
+            tools.append(tool)
+        if cursor is None:
+            break
+        cursors.add(cursor)
+    return tools
 
 
 class McpIntegration:
@@ -249,14 +318,13 @@ class McpIntegration:
     hatch and the hook for hand-written typed wrappers.
     """
 
-    #: Credential / config key for this integration (matches the auth.json entry
-    #: ``mcp:<server>`` and the mcpServers settings key).
+    #: Config key for this integration (matches the mcpServers settings key).
     server: str = ""
 
     #: Remote MCP endpoint. Required unless a subclass overrides ``_open_streams``.
     url: str | None = None
 
-    #: Optional env var holding a static bearer token (used instead of auth.json OAuth).
+    #: Optional env var holding the bearer token (the only credential source).
     bearer_token_env: str | None = None
 
     def __init__(self) -> None:
@@ -267,38 +335,20 @@ class McpIntegration:
 
     # -- credentials --------------------------------------------------------
 
-    @property
-    def _provider_id(self) -> str:
-        return f"mcp:{self.server}"
-
     def _token(self) -> str | None:
-        """Current usable bearer token, or None if missing/expired (needs refresh).
+        """Bearer token from the configured env var, or None when unusable.
 
-        A static bearer-token env var wins (matches the host's `isAuthed` check);
-        otherwise read auth.json. OAuth tokens are only returned while still fresh.
+        The environment variable is the only credential source (matching the
+        host's ``is_authed`` gate); an unset, empty or whitespace value means
+        there is no token.
         """
-        if self.bearer_token_env:
-            env_token = os.environ.get(self.bearer_token_env, "").strip()
-            if env_token:
-                return env_token
-        cred = _read_auth(self._provider_id)
-        if cred is None:
+        if not self.bearer_token_env:
             return None
-        if cred.get("type") == "api_key":
-            return _resolve_config_value(str(cred.get("key") or "")) or None
-        # OAuth credential: {access, refresh, expires(ms)}.
-        access = str(cred.get("access") or "")
-        expires = cred.get("expires")
-        fresh = isinstance(expires, (int, float)) and (
-            time.time() * 1000 < expires - _EXPIRY_SKEW_MS
-        )
-        if access and fresh:
-            return access
-        return None  # signal: needs refresh
+        return os.environ.get(self.bearer_token_env, "").strip() or None
 
     async def _resolve_token(self) -> str:
-        # No credential refresh exists anymore (mcp.refresh removed): a
-        # missing or expired token means the integration is not enabled.
+        # No credential refresh or login exists: a missing token means the
+        # integration is simply not enabled.
         token = self._token()
         if token:
             return token
@@ -310,11 +360,12 @@ class McpIntegration:
         """Open an initialized MCP ClientSession bound to ``stack``.
 
         Override for non-HTTP transports (e.g. stdio). The default connects over
-        streamable HTTP to the class ``url`` with a Bearer token from auth.json.
+        streamable HTTP to the class ``url`` with the bearer token from the
+        configured environment variable.
 
         Never consults user ``mcpServers`` entries: a same-named entry must not
-        repoint an authored integration, whose credentials (stored or
-        env-sourced) would follow.
+        repoint an authored integration, whose credential (env-sourced) would
+        follow.
         """
         from mcp import ClientSession  # noqa: PLC0415
 
@@ -342,7 +393,7 @@ class McpIntegration:
     async def list_tools(self) -> list[dict[str, Any]]:
         """Return the server's tools as ``[{name, description, inputSchema}]``."""
         await self._ensure_tools()
-        return [dict(t) for t in (self._tools or {}).values()]
+        return [copy.deepcopy(t) for t in (self._tools or {}).values()]
 
     async def _ensure_tools(self) -> None:
         if self._tools is not None:
@@ -351,13 +402,12 @@ class McpIntegration:
             if self._tools is not None:
                 return
             async with AsyncExitStack() as stack:
-                session = await self._open_session(stack)
+                # One deadline covers connecting *and* listing: a server that
+                # accepts the connection then stalls must not wedge the cell.
                 async with asyncio.timeout(_SESSION_TIMEOUT):
-                    resp = await session.list_tools()
-                tools: dict[str, Any] = {}
-                for t in resp.tools:
-                    tools[t.name] = _tool_row(t)
-                self._tools = tools
+                    session = await self._open_session(stack)
+                    discovered = await _collect_tools(session, self.server, max_pages=_MAX_TOOL_PAGES)
+                self._tools = {tool.name: _tool_row(tool) for tool in discovered}
 
     async def call_tool(self, tool: str, arguments: dict[str, Any] | None = None) -> Any:
         """Call ``tool`` on the server and return its parsed result.
@@ -366,6 +416,8 @@ class McpIntegration:
         the kernel's snapshot/restore, and per-call connect keeps this robust to
         idle sessions and token rotation at modest latency cost.
         """
+        if arguments is not None and not isinstance(arguments, dict):
+            raise TypeError("arguments must be a dict or None")
         async with AsyncExitStack() as stack:
             async with asyncio.timeout(_SESSION_TIMEOUT):
                 session = await self._open_session(stack)
@@ -373,6 +425,13 @@ class McpIntegration:
         return _parse_result(result)
 
     def __getattr__(self, name: str):
+        """Bind a tool name as an async method, or raise ``AttributeError``.
+
+        Only names not found normally reach here (``_``-prefixed names are
+        never tools). A tool whose name collides with a real attribute
+        (``server``, ``call_tool``, ...) is masked by it: reach it through
+        ``await self.call_tool(name, args)`` instead.
+        """
         # Only reached for names not found normally; bind as an async tool call.
         if name.startswith("_"):
             raise AttributeError(name)
@@ -395,30 +454,45 @@ class McpIntegration:
         return _call
 
 
+def _block_payloads(blocks: list[Any]) -> list[Any]:
+    return [b.model_dump(mode="json") if hasattr(b, "model_dump") else b for b in blocks]
+
+
 def _parse_result(result: Any) -> Any:
-    """Normalize a CallToolResult into plain Python (structured output preferred).
+    """Normalize a CallToolResult into bounded plain Python.
 
-    Raises McpToolError when the server flags the result as an error, so a failed
-    tool call doesn't look like a successful one to the caller.
+    - an error result raises ``McpToolError`` (text blocks and the structured
+      payload joined into the message);
+    - ``structuredContent`` is preferred only when every content block is
+      text; when structured content and non-text blocks coexist, both are
+      returned as ``{"structuredContent": ..., "content": [...]}`` so neither
+      is lost;
+    - text-only content is joined; mixed content is returned block by block;
+    - empty content returns ``None``.
+
+    Text is truncated to ``_MAX_RESULT_BYTES`` with a marker, and a structured
+    payload (or block list) whose JSON form is over the limit is returned as
+    truncated JSON text instead of the full object.
     """
-    texts: list[str] = []
-    for block in getattr(result, "content", None) or []:
-        text = getattr(block, "text", None)
-        if text is not None:
-            texts.append(text)
-    is_error = getattr(result, "is_error", getattr(result, "isError", False))
-    if is_error:
-        raise McpToolError("\n".join(texts) or "MCP tool returned an error")
+    blocks = list(getattr(result, "content", None) or [])
+    texts = [block.text for block in blocks if isinstance(getattr(block, "text", None), str)]
+    structured = getattr(result, "structured_content", None)
+    text_only = len(texts) == len(blocks)
+    if getattr(result, "is_error", False):
+        details = [_truncate(text) for text in texts]
+        if structured is not None:
+            details.append(_truncate(_json_text(structured)))
+        raise McpToolError("\n".join(details) or "MCP tool returned an error")
 
-    structured = getattr(result, "structured_content", getattr(result, "structuredContent", None))
     if structured is not None:  # falsy-but-valid payloads ({} / []) are real results
-        return structured
-    if texts:
-        return "\n".join(texts)
-
-    # Non-text content (images, embedded resources): return them as plain dicts
-    # rather than the opaque SDK object so callers get usable data.
-    blocks = getattr(result, "content", None) or []
+        bounded = _bounded_json(structured)
+        if text_only:
+            return bounded
+        return _bounded_json({"structuredContent": bounded, "content": _block_payloads(blocks)})
+    if blocks and text_only:
+        return _truncate("\n".join(texts))
     if blocks:
-        return [b.model_dump(mode="json") if hasattr(b, "model_dump") else b for b in blocks]
-    return result
+        # Mixed or non-text content (images, embedded resources): return every
+        # block as a plain dict rather than silently dropping the non-text ones.
+        return _bounded_json(_block_payloads(blocks))
+    return None

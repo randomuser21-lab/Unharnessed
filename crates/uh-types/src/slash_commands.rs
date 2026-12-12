@@ -223,22 +223,6 @@ const CANONICAL_BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         takes_argument: false,
     },
     BuiltinSlashCommand {
-        name: "mcp",
-        description: "Open the MCP connections menu (Tab filters by typed text)",
-        execution: SlashCommandExecution::Client,
-        argument_hint: None,
-        aliases: &[],
-        takes_argument: false,
-    },
-    BuiltinSlashCommand {
-        name: "plugins",
-        description: "Browse and connect external services",
-        execution: SlashCommandExecution::Client,
-        argument_hint: Some("[search]"),
-        aliases: &[],
-        takes_argument: true,
-    },
-    BuiltinSlashCommand {
         name: "new",
         description: "Start a new session, optionally named and/or with an initial prompt",
         execution: SlashCommandExecution::Client,

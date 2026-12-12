@@ -22,18 +22,38 @@
 //! binary, which then proceeds. Fixture agent dirs only.
 #![cfg(unix)]
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn sandbox(prefix: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "uh-cli-lock-compat-{prefix}-{}",
-        std::process::id()
-    ));
-    for dir in ["home", "cwd", "agent", "tmp"] {
-        std::fs::create_dir_all(base.join(dir)).expect("create sandbox directory");
+/// A fixture sandbox: a unique directory tree kept for the test's lifetime
+/// and removed when it ends (the `TempDir` guard is held, never leaked).
+struct Sandbox {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl Deref for Sandbox {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
     }
-    base
+}
+
+fn sandbox(prefix: &str) -> Sandbox {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("uh-cli-lock-compat-{prefix}-"))
+        .tempdir()
+        .expect("create sandbox");
+    let base = dir.path().to_path_buf();
+    for name in ["home", "cwd", "agent", "tmp"] {
+        std::fs::create_dir_all(base.join(name)).expect("create sandbox directory");
+    }
+    Sandbox {
+        _dir: dir,
+        path: base,
+    }
 }
 
 fn run(binary: &Path, args: &[&str], sandbox: &Path) -> (Option<i32>, String, String) {
@@ -135,6 +155,58 @@ fn rust_binary_reclaims_stale_lock_directory_artifact() {
         !lock_path(&sandbox).exists(),
         "the released lock directory must be gone"
     );
+}
+
+/// `mcp add --force` on a repointed endpoint keeps the server's settings
+/// (`enabled: false` survives) and drops the credentials bound to the old
+/// URL (headers, bearer env var).
+#[test]
+fn rust_binary_force_repoint_keeps_settings_and_drops_credentials() {
+    let rust = PathBuf::from(env!("CARGO_BIN_EXE_unharnessed"));
+    let sandbox = sandbox("rs-force");
+    std::fs::write(
+        settings_path(&sandbox),
+        serde_json::json!({
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://old.example/mcp",
+                    "headers": { "X-Test": "1" },
+                    "bearerTokenEnvVar": "OLD_TOKEN",
+                    "enabled": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("seed settings.json");
+    let (exit, stdout, stderr) = run(
+        &rust,
+        &[
+            "mcp",
+            "add",
+            "remote",
+            "--force",
+            "--url",
+            "https://new.example/mcp",
+        ],
+        &sandbox,
+    );
+    assert_eq!(exit, Some(0), "stdout: {stdout:?}, stderr: {stderr:?}");
+    assert!(
+        stdout.contains("Replaced MCP server \"remote\"."),
+        "stdout: {stdout:?}"
+    );
+    let content = std::fs::read_to_string(settings_path(&sandbox)).expect("settings.json");
+    let value: serde_json::Value = serde_json::from_str(&content).expect("settings.json parses");
+    let entry = &value["mcpServers"]["remote"];
+    assert_eq!(entry["url"], serde_json::json!("https://new.example/mcp"));
+    assert!(entry.get("headers").is_none(), "headers dropped: {entry}");
+    assert!(
+        entry.get("bearerTokenEnvVar").is_none(),
+        "bearer dropped: {entry}"
+    );
+    assert_eq!(entry["enabled"], serde_json::json!(false));
 }
 
 #[test]

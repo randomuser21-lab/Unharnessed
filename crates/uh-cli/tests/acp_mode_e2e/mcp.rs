@@ -124,6 +124,40 @@ fn acp_mcp_admission_rejects_invalid_params_with_the_ts_reasons() {
     }
 }
 
+/// The kernel's transport rule reaches admission: plain http to a public
+/// host is an invalid-params reason, plain http to loopback is accepted.
+#[test]
+fn acp_mcp_plain_http_follows_the_kernel_transport_rule() {
+    let script = json!({ "responses": ["unused"] });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let new = client.request(
+        "session/new",
+        &json!({ "mcpServers": [
+            { "name": "public", "type": "http", "url": "http://mcp.example/x", "headers": [] },
+        ]}),
+    );
+    let (response, _) = client.wait_response(new, TIMEOUT);
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["message"], "Invalid params");
+    assert_eq!(
+        response["error"]["data"]["reason"],
+        "MCP server public must use an HTTPS URL (plain http is only allowed for loopback or private hosts)"
+    );
+    let new = client.request(
+        "session/new",
+        &json!({ "mcpServers": [
+            { "name": "local", "type": "http", "url": "http://127.0.0.1:9/mcp", "headers": [] },
+        ]}),
+    );
+    let (response, _) = client.wait_response(new, TIMEOUT);
+    assert!(
+        response["result"]["sessionId"].is_string(),
+        "loopback http is admitted: {response}"
+    );
+}
+
 #[test]
 fn acp_mcp_schema_invalid_entries_are_dropped_like_the_sdk() {
     // The SDK zod filter (`vecSkipError(zMcpServer)`) silently drops
@@ -167,5 +201,33 @@ fn acp_mcp_long_names_fail_at_tool_derivation_with_internal_error() {
     assert_eq!(
         response["error"]["data"]["details"],
         format!("Invalid ACP MCP server name: {long}")
+    );
+}
+
+/// A present-but-wrong-kind `mcpServers`/`cwd` is refused as invalid
+/// params, and the refused admission does not keep the single-session slot.
+#[test]
+fn acp_mcp_non_array_servers_are_invalid_params_and_free_the_slot() {
+    let script = json!({ "responses": ["unused"] });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let new = client.request("session/new", &json!({ "mcpServers": {} }));
+    let (response, _) = client.wait_response(new, TIMEOUT);
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["message"], "Invalid params");
+    assert_eq!(
+        response["error"]["data"]["reason"],
+        "mcpServers must be an array"
+    );
+    let bad_cwd = client.request("session/new", &json!({ "cwd": 1 }));
+    let (response, _) = client.wait_response(bad_cwd, TIMEOUT);
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["data"]["reason"], "cwd must be a string");
+    let retry = client.request("session/new", &json!({ "mcpServers": [] }));
+    let (retry_response, _) = client.wait_response(retry, TIMEOUT);
+    assert!(
+        retry_response["result"]["sessionId"].is_string(),
+        "the refused admissions freed the slot: {retry_response}"
     );
 }

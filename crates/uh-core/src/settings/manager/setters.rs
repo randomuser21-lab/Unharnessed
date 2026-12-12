@@ -4,11 +4,11 @@ use anyhow::Result;
 
 use super::{insert_path, remove_path, without_nulls, SettingsManager};
 
-use super::super::merge::{deep_merge, migrate};
+use super::super::merge::migrate;
 
 use super::super::storage::SettingsScope;
 
-use super::super::types::{QueueModeSetting, Settings, ThinkingLevelSetting};
+use super::super::types::{QueueModeSetting, ThinkingLevelSetting};
 
 impl SettingsManager {
     // -- persisted setters --------------------------------------------------
@@ -20,9 +20,12 @@ impl SettingsManager {
     ///
     /// Returns an error when the global settings file cannot be written.
     pub fn set_default_model_and_provider(&mut self, provider: &str, model: &str) -> Result<()> {
-        self.global.default_provider = Some(provider.to_string());
-        self.global.default_model = Some(model.to_string());
-        self.save_global()
+        let provider = serde_json::Value::from(provider);
+        let model = serde_json::Value::from(model);
+        self.write_global(&[
+            (&["defaultProvider"], Some(&provider)),
+            (&["defaultModel"], Some(&model)),
+        ])
     }
     /// `steeringMode` setter.
     ///
@@ -30,8 +33,8 @@ impl SettingsManager {
     ///
     /// Returns an error when the global settings file cannot be written.
     pub fn set_steering_mode(&mut self, mode: QueueModeSetting) -> Result<()> {
-        self.global.steering_mode = Some(mode);
-        self.save_global()
+        let value = serde_json::to_value(mode)?;
+        self.write_global(&[(&["steeringMode"], Some(&value))])
     }
     /// `followUpMode` setter.
     ///
@@ -39,8 +42,8 @@ impl SettingsManager {
     ///
     /// Returns an error when the global settings file cannot be written.
     pub fn set_follow_up_mode(&mut self, mode: QueueModeSetting) -> Result<()> {
-        self.global.follow_up_mode = Some(mode);
-        self.save_global()
+        let value = serde_json::to_value(mode)?;
+        self.write_global(&[(&["followUpMode"], Some(&value))])
     }
     /// `defaultThinkingLevel` setter.
     ///
@@ -48,8 +51,8 @@ impl SettingsManager {
     ///
     /// Returns an error when the global settings file cannot be written.
     pub fn set_default_thinking_level(&mut self, level: ThinkingLevelSetting) -> Result<()> {
-        self.global.default_thinking_level = Some(level);
-        self.save_global()
+        let value = serde_json::to_value(level)?;
+        self.write_global(&[(&["defaultThinkingLevel"], Some(&value))])
     }
     /// TS `setCompactionEnabled`: the auto-compaction toggle
     /// (`compaction.enabled` in the global settings file). The connection
@@ -60,11 +63,7 @@ impl SettingsManager {
     ///
     /// Returns an error when the global settings file cannot be written.
     pub fn set_compaction_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.global
-            .compaction
-            .get_or_insert_with(Default::default)
-            .enabled = Some(enabled);
-        self.save_global()
+        self.write_global(&[(&["compaction", "enabled"], Some(&serde_json::json!(enabled)))])
     }
     /// Set one value at `path` (`["compaction", "enabled"]`) in the global
     /// settings file, or remove it with `None` (the key then reads its
@@ -81,36 +80,10 @@ impl SettingsManager {
         path: &[&str],
         value: Option<&serde_json::Value>,
     ) -> Result<()> {
-        let (last, parents) = path
-            .split_last()
-            .ok_or_else(|| anyhow::anyhow!("empty settings path"))?;
-        if let Some(message) = &self.global_load_error {
-            anyhow::bail!("the settings file failed to parse: {message}");
+        if path.is_empty() {
+            anyhow::bail!("empty settings path");
         }
-        let mut refused: Option<String> = None;
-        self.storage
-            .with_lock(SettingsScope::Global, &mut |current| {
-                let mut document = match current.as_deref().map(serde_json::from_str) {
-                    None => serde_json::Map::new(),
-                    Some(Ok(serde_json::Value::Object(map))) => map,
-                    Some(_) => {
-                        refused = Some("the settings file is not a JSON object".to_string());
-                        return None;
-                    }
-                };
-                migrate(&mut document);
-                match value {
-                    Some(value) => insert_path(&mut document, parents, last, value),
-                    None => remove_path(&mut document, parents, last),
-                }
-                // A `null` is an unset key: the file only holds what is set.
-                serde_json::to_string_pretty(&without_nulls(serde_json::Value::Object(document)))
-                    .ok()
-            })?;
-        if let Some(message) = refused {
-            anyhow::bail!(message);
-        }
-        self.reload()
+        self.write_global(&[(path, value)])
     }
 
     /// TS `setDefaultServiceTier`: the persisted default a fresh session
@@ -129,77 +102,62 @@ impl SettingsManager {
             ServiceTier::Scale => "scale",
             ServiceTier::Priority => "priority",
         };
-        self.global.default_service_tier = Some(name.to_string());
-        self.save_global()
+        self.write_global(&[(&["defaultServiceTier"], Some(&serde_json::json!(name)))])
     }
     // -- persistence ---------------------------------------------------------
 
-    /// Write the global scope back (project scope is host-written, not
-    /// user-set in this port), then re-derive the effective settings.
+    /// Apply `changes` (top-level path -> value, `None` removes) to the global
+    /// document under the lock, then reload the manager. Only the named paths
+    /// are touched: a key another process changed meanwhile (a concurrent
+    /// `mcp add` from the CLI) is kept as it is on disk, never re-applied from
+    /// this instance's startup snapshot.
     ///
     /// # Errors
     ///
-    /// Returns an error when the global settings file failed to parse (it
-    /// is never overwritten then) or cannot be written.
-    fn save_global(&mut self) -> Result<()> {
+    /// Returns an error when the global settings file failed to parse (it is
+    /// never overwritten then), is not a JSON object, or cannot be written.
+    fn write_global(&mut self, changes: &[(&[&str], Option<&serde_json::Value>)]) -> Result<()> {
         // A scope whose file failed to parse is never written back: the
         // in-memory `global` is just a default, and rewriting the document
-        // would destroy the user's file. Mirror `set_global_value` and
-        // `persist_scope_field`.
+        // would destroy the user's file.
         if let Some(message) = &self.global_load_error {
             anyhow::bail!("the settings file failed to parse: {message}");
         }
-        // The manager's view: every field it owns, with `null` for the unset
-        // ones, plus the unknown keys captured at load time. Only the owned
-        // fields are overlaid below; the `extra` keys are deliberately not
-        // written so that unknown on-disk keys stay verbatim.
-        let managed = serde_json::to_value(&self.global)?;
-        let managed_map = managed.as_object().cloned().unwrap_or_default();
-        // The names of the fields this manager owns, derived from a default
-        // `Settings` so the list stays in sync with the struct instead of
-        // duplicating it. `extra` is empty there (and skipped by serde), so
-        // only real field names appear.
-        let owned_keys: Vec<String> = serde_json::to_value(Settings::default())
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .map_or_default(|map| map.keys().cloned().collect());
-
+        let mut refused: Option<String> = None;
         self.storage
             .with_lock(SettingsScope::Global, &mut |current| {
-                // Fold the current on-disk document in instead of rewriting
-                // the file from the startup snapshot: a key another process
-                // added since `from_storage` must survive. A missing, bad, or
-                // non-object document is treated as empty, like
-                // `persist_scope_field`.
-                let mut document: serde_json::Map<String, serde_json::Value> = current
-                    .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                    .and_then(|value| match value {
-                        serde_json::Value::Object(map) => Some(map),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                // A missing document is an empty one; anything else that is
+                // not a JSON object is refused, never silently replaced.
+                let mut document = match current.as_deref().map(serde_json::from_str) {
+                    None => serde_json::Map::new(),
+                    Some(Ok(serde_json::Value::Object(map))) => map,
+                    Some(Ok(_)) => {
+                        refused = Some("the settings file is not a JSON object".to_string());
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        refused = Some(format!("the settings file failed to parse: {error}"));
+                        return None;
+                    }
+                };
                 migrate(&mut document);
-                for key in &owned_keys {
-                    match managed_map.get(key) {
-                        // The manager's field wins as a whole (the
-                        // `persist_scope_field` pattern): nested unknown keys
-                        // inside an owned object are not carried over.
-                        Some(value) if !value.is_null() => {
-                            document.insert(key.clone(), value.clone());
-                        }
-                        // Unset in the manager: remove the on-disk key so a
-                        // field the user just cleared is not resurrected.
-                        _ => {
-                            document.remove(key);
-                        }
+                for (path, value) in changes {
+                    let Some((last, parents)) = path.split_last() else {
+                        refused = Some("empty settings path".to_string());
+                        return None;
+                    };
+                    match value {
+                        Some(value) => insert_path(&mut document, parents, last, value),
+                        None => remove_path(&mut document, parents, last),
                     }
                 }
-                // Unset fields serialize as `null`; the file only holds what
-                // is set (the TS `JSON.stringify` drops `undefined`).
+                // A `null` is an unset key: the file only holds what is set.
                 serde_json::to_string_pretty(&without_nulls(serde_json::Value::Object(document)))
                     .ok()
             })?;
-        self.merged = deep_merge(&self.global, &self.project);
-        Ok(())
+        if let Some(message) = refused {
+            anyhow::bail!(message);
+        }
+        self.reload()
     }
 }
