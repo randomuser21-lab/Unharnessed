@@ -570,3 +570,171 @@ fn search_context_finds_a_motif_that_only_exists_in_a_folded_entry() {
         .unwrap_or_else(|| panic!("a summary hit: {results:?}"));
     assert!(hit.contains("block b1 (active"), "{hit}");
 }
+
+/// The refs the model READS name the rows the model actually sees, even after
+/// an in-run fold moves the served rows under the live loop.
+///
+/// The bug this pins: the boundary paired the i-th loop message with the i-th
+/// served row. After `compress` folds the head of the context, the loop still
+/// carries the covered messages while the served rows start later, so every
+/// tag named a row four entries away — user against user, so the role check
+/// did not catch it, and a `compress` built on those refs would fold the wrong
+/// bodies. The proof is content-based: for every `<acp …>mNNNNN</acp>` the
+/// provider received, the session row with that `seq` must start with the very
+/// text the tag is attached to.
+#[test]
+fn an_in_run_fold_never_tags_a_row_with_another_rows_ref() {
+    let home = tempfile::TempDir::new().unwrap();
+    write_agent_driven_settings(home.path());
+
+    // Five exchanges, one distinctive filler per row.
+    let prompts: Vec<String> = (1..=5)
+        .map(|index| blob(&format!("PROMPT{index} WORD{index}"), &format!("user-row-{index}"), 8_000))
+        .collect();
+    let answers: Vec<String> = (1..=5)
+        .map(|index| blob(&format!("ANSWER{index} WORD{index}"), &format!("answer-row-{index}"), 8_000))
+        .collect();
+    let script = serde_json::json!({
+        "responses": answers.iter().map(|answer| serde_json::json!({ "text": answer })).collect::<Vec<_>>()
+    });
+    let mut argv: Vec<&str> = vec!["--mode", "json", "-p"];
+    argv.extend(prompts.iter().map(String::as_str));
+    let (_, stderr, code) = run_in_home(home.path(), &argv, &script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    // One independent readout: the range `acp_status` reports is the file's own
+    // refs, already trimmed at the protected tail.
+    let (range, foldable) = foldable_range(home.path(), "how is the context?");
+    assert!(foldable >= 2, "a multi-row fold, got {range} ({foldable})");
+
+    // The fold and the echo in ONE run: the loop keeps the pre-fold messages
+    // while the served rows move, which is the shape that corrupted the refs.
+    let summary = "## Summary\nThe conversation opened with PROMPT1 through PROMPT5 and their \
+        answers; no other motif matters here.";
+    let script = serde_json::json!({
+        "responses": [
+            call("compress", &serde_json::json!({ "content": format!("{range} the opening\n{summary}") })),
+            { "echoContext": true },
+            { "text": "done" },
+        ]
+    });
+    let (stdout, stderr, code) = run_in_home(
+        home.path(),
+        &["--continue", "--mode", "json", "-p", "the sixth probe prompt"],
+        &script,
+    );
+    assert_eq!(code, 0, "fold stderr: {stderr}");
+    let results = tool_results(&events(&stdout));
+    let receipt = results
+        .iter()
+        .find(|text| text.contains("into b1"))
+        .unwrap_or_else(|| panic!("a compress receipt: {results:?}"));
+    let covered: usize = receipt
+        .split("Compressed ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("the covered count: {receipt}"));
+    assert!(covered >= 1, "{receipt}");
+
+    // The file's own `seq -> body` map: the ground truth the tags must agree
+    // with. A tag that names a row whose text is not the tagged text is the
+    // silent corruption (decompress would return another entry).
+    let file = session_file(home.path());
+    let bodies = session_bodies(&file);
+    let echoed = echoed_context(&events(&stdout));
+    assert!(echoed.contains("<context-fold b1 "), "the fold is served:\n{echoed}");
+    let mut tagged = 0;
+    for line in echoed.lines() {
+        let Some((reference, body)) = tagged_line(line) else {
+            continue;
+        };
+        let seq: u64 = reference[1..].parse().expect("a numeric ref");
+        let row = bodies
+            .get(&seq)
+            .unwrap_or_else(|| panic!("{reference} names no session row:\n{echoed}"));
+        let head: String = body.chars().take(40).collect();
+        assert!(
+            row.starts_with(&head),
+            "{reference} is tagged on text that is not its row:\n--- tag ---\n{head}\n--- row ---\n{}",
+            row.chars().take(80).collect::<String>()
+        );
+        tagged += 1;
+    }
+    assert!(tagged > 0, "the echo carried no tag:\n{echoed}");
+
+    // No covered row carries a ref: a folded-away message has no served row,
+    // so it is left untagged instead of inheriting a neighbour's ref.
+    let block = custom_rows(&file, "compression_block");
+    assert_eq!(block.len(), 1);
+    let seqs_by_entry = session_seqs_by_id(&file);
+    let covered_seqs: Vec<u64> = block[0]["data"]["coverage"]
+        .as_array()
+        .expect("the block coverage")
+        .iter()
+        .filter_map(|id| seqs_by_entry.get(id.as_str()?).copied())
+        .collect();
+    assert_eq!(covered_seqs.len(), covered, "the receipt and the journal agree");
+    for line in echoed.lines() {
+        let Some((reference, _)) = tagged_line(line) else {
+            continue;
+        };
+        let seq: u64 = reference[1..].parse().expect("a numeric ref");
+        assert!(
+            !covered_seqs.contains(&seq),
+            "a folded-away row was tagged:\n{}",
+            line.chars().take(120).collect::<String>()
+        );
+    }
+}
+
+/// The `mNNNNN` ref of one `<acp …>…</acp>` tag and the text it decorates.
+fn tagged_line(line: &str) -> Option<(&str, &str)> {
+    let start = line.find("<acp ")?;
+    let open = start + line[start..].find('>')? + 1;
+    let rest = &line[open..];
+    let close = rest.find("</acp>")?;
+    Some((&rest[..close], &rest[close + "</acp>".len()..]))
+}
+
+/// Every session message row's `seq`, keyed by its entry id (what a block's
+/// coverage names).
+fn session_seqs_by_id(file: &Path) -> std::collections::HashMap<String, u64> {
+    let mut seqs = std::collections::HashMap::new();
+    for row in std::fs::read_to_string(file)
+        .expect("session file")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    {
+        let (Some(id), Some(seq)) = (row["id"].as_str(), row["seq"].as_u64()) else {
+            continue;
+        };
+        seqs.insert(id.to_string(), seq);
+    }
+    seqs
+}
+
+/// Every session message row's `seq` and its model-visible text.
+fn session_bodies(file: &Path) -> std::collections::HashMap<u64, String> {
+    let mut bodies = std::collections::HashMap::new();
+    for row in std::fs::read_to_string(file)
+        .expect("session file")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    {
+        let (Some(seq), Some(message)) = (row["seq"].as_u64(), row.get("message")) else {
+            continue;
+        };
+        let text = match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        bodies.insert(seq, text);
+    }
+    bodies
+}
