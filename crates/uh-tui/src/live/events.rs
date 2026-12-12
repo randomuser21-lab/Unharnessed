@@ -122,8 +122,12 @@ impl Session {
             let turned = self.drawn_clock != Some(clock);
             self.drawn_clock = Some(clock);
             self.desk.ui.clock = clock;
-            // The saved conversations are being read: their screen says so, turning.
-            let reading = self.desk.ui.history.is_some() && self.chat.history.is_none();
+            // The saved conversations are being read: their screen says so,
+            // turning. Only until the agent answered: a read that failed is
+            // over too, and the screen says why it did.
+            let reading = self.desk.ui.history.is_some()
+                && self.chat.history.is_none()
+                && self.chat.history_error.is_none();
             // A command left running breathes on the panel, and so does an
             // keep moving with no agent working, but a slow
             // breath needs only the old idle pace, not a full frame rate.

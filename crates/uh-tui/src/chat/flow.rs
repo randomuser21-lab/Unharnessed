@@ -36,6 +36,8 @@ impl Chat {
             }
             // The one that looks for the conversation the agent holds names no folder.
             Some("session/list") if said("cwd").is_some() => {
+                // A new read is on: what the last one said no longer stands.
+                self.history_error = None;
                 self.asked.insert(id, Asked::History);
             }
             Some(history::DELETE) => {
