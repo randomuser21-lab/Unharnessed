@@ -49,8 +49,7 @@ pub struct RuntimeConfig {
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<uh_types::ai::ModelThinkingLevel>,
-    pub skills: Vec<PathBuf>,
-    pub prompt_templates: Vec<PathBuf>,
+
     /// `--background-wait-ms` (`None`: the 10-minute default).
     pub background_wait_ms: Option<u64>,
 }
@@ -120,35 +119,6 @@ pub fn runtime_config_from_args(
     agent_dir: PathBuf,
     session_dir: Option<PathBuf>,
 ) -> RuntimeConfig {
-    // isLocalPath: only npm:/git:/github:/http(s):/ssh: sources are not local;
-    // everything else resolves against the session cwd (utils/paths.ts).
-    let is_local_path = |value: &str| {
-        let trimmed = value.trim();
-        !(trimmed.starts_with("npm:")
-            || trimmed.starts_with("git:")
-            || trimmed.starts_with("github:")
-            || trimmed.starts_with("http:")
-            || trimmed.starts_with("https:")
-            || trimmed.starts_with("ssh:"))
-    };
-    let resolve_cli_path = |paths: &[String]| -> Vec<PathBuf> {
-        paths
-            .iter()
-            .map(|value| {
-                if is_local_path(value) {
-                    if std::path::Path::new(value).is_absolute() {
-                        PathBuf::from(value)
-                    } else {
-                        cwd.join(value)
-                    }
-                } else {
-                    PathBuf::from(value)
-                }
-            })
-            .collect()
-    };
-    let skills = resolve_cli_path(&parsed.skills);
-    let prompt_templates = resolve_cli_path(&parsed.prompt_templates);
     // The resolved launch shape, ids and paths only (no prompt, no key).
     tracing::info!(
         target: "harness.cli",
@@ -169,8 +139,6 @@ pub fn runtime_config_from_args(
         system_prompt: parsed.system_prompt.clone(),
         append_system_prompt: parsed.append_system_prompt.clone(),
         thinking: parsed.thinking,
-        skills,
-        prompt_templates,
         background_wait_ms: parsed.background_wait_ms,
     }
 }
