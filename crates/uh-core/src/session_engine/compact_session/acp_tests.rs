@@ -874,6 +874,60 @@ mod tests {
         );
     }
 
+    // 35 (§4): the archive of a block IS its subtree, or it is not an archive.
+    //
+    // Failure list (written before the fix):
+    //  (a) `toFile b2` writes the direct rows only, so a file named "the
+    //      content of b2" is missing everything b2 stands in for through b1 —
+    //      and the model recopies that truncation into a summary;
+    //  (b) the receipt counts the direct list ("2 covered entries") for that
+    //      truncated file, so nothing in the answer says what is missing;
+    //  (c) `search_context` counts the same list, so a hit on b2 promises fewer
+    //      ranks than the block hides.
+    #[tokio::test]
+    async fn t35_to_file_of_a_parent_writes_its_subtree_and_counts_both_planes() {
+        let (mut session, refs) = foldable_big();
+        fold(&mut session, &format!("{}–{}", refs[1], refs[2]), SUMMARY);
+        // b2 stands in for b1's ROW: everything b1 hides arrives through b1.
+        let b1_row = block_row_id(&session, "b1");
+        session
+            .append_compression_block(&crate::context::CompressionBlock::new(
+                "b2",
+                "call-2",
+                0,
+                "the block",
+                "The opening rows were folded into a block of their own, and this says so.",
+                vec![b1_row],
+                4_001,
+            ))
+            .expect("append b2");
+        // (c) the readout counts the subtree, not the direct list.
+        let search = acp_search(&session, "opening rows were folded", None);
+        assert!(
+            search.contains("block b2 (active, 2 covered entries"),
+            "the summary hides two ranks through b1: {search}"
+        );
+
+        let rt = test_runtime(session);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("b2.md");
+        let out = acp_decompress(&rt, &["b2".to_string()], &[], target.to_str())
+            .await
+            .unwrap();
+        let written = std::fs::read_to_string(&target).unwrap();
+        // (a) the rows b1 hides are IN the file.
+        assert!(
+            written.contains("marker-0") && written.contains("marker-1"),
+            "the subtree, not the direct list"
+        );
+        assert_eq!(written.matches("marker-").count(), 2, "exactly the two rows");
+        // (b) ... and the receipt says both planes.
+        assert!(
+            out.contains("- b2 written: its 2 covered entries (2 of them through b1)"),
+            "{out}"
+        );
+    }
+
     // 25 (security C1): a fold summary reaches the model bracketed, so a
     // sentence it copied out of untrusted content cannot pass for the user.
     #[tokio::test]

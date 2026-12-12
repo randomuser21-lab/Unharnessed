@@ -558,15 +558,19 @@ impl BlockMasks {
             .filter(|block| block.claims_on(served))
             .collect();
         for block in claiming {
-            // One walk of the coverage, not two: the first loop used to collect
-            // the ranks, and the second repeated it to record the mask.
+            // One walk of the SUBTREE, not two: the ranks a covered child
+            // stands in for have to be masked AND named by the header (§2.6).
+            // A header built from `masked_on` alone named only the parent's own
+            // ranks, so a rank the child hides looked unfolded to the model —
+            // the one omission that leaves `decompress` with no way back (the
+            // `refs` escape reads a rank the header never placed in the block).
             let mut masked: Vec<&str> = Vec::new();
             // The ranks the rebuild actually hides: covered rows the branch
             // holds AND that it would otherwise serve. A covered row that
             // renders nothing (a settings change, a block row) is not named —
             // the header promises exactly what disappears from the transcript.
             let mut coverage_refs: Vec<String> = Vec::new();
-            for id in block.masked_on(served) {
+            for id in journal.effective_coverage(&block.block.block_id, served) {
                 let Some(&index) = by_id.get(id) else {
                     continue;
                 };
@@ -1827,6 +1831,57 @@ mod rebuild_tests {
             owners,
             std::collections::HashSet::from(["b2"]),
             "covered ranks are attributed to the outermost block"
+        );
+    }
+
+    /// D3.1 (§2.6): the header of a parent names the WHOLE SUBTREE.
+    ///
+    /// Failure list (written before the fix): the header is built from the
+    /// parent's direct coverage, so the ranks a covered child hides are absent
+    /// — the model reads a rank as unfolded, finds no block that names it, and
+    /// the `refs` escape out of a refused `decompress b1` has nothing to aim
+    /// at.
+    #[test]
+    fn the_fold_header_of_a_parent_names_its_childrens_ranks() {
+        let rows = vec![
+            user("u1", None, 1, "child covered body"),
+            block("b1row", Some("u1"), 2, "b1", &["u1"], "child summary"),
+            user("u2", Some("b1row"), 3, "parent body"),
+            block(
+                "b2row",
+                Some("u2"),
+                4,
+                "b2",
+                &["b1row", "u2"],
+                "parent summary",
+            ),
+        ];
+        let context = build_session_context(&file(&rows), None);
+        let folds: Vec<String> = context
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message, AgentMessage::Custom(custom) if custom.custom_type == crate::context::CONTEXT_FOLD)
+            })
+            .map(text_of)
+            .collect();
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        assert!(
+            folds[0].starts_with("<context-fold b2 m00001,m00003>"),
+            "the header names the child's first rank too (the block row itself is no rank, \
+             so the two spans are not contiguous): {folds:?}"
+        );
+        // ... and the equality the header promises: every rank it names is
+        // masked, and every masked rank is named.
+        let masked: Vec<String> = context
+            .folded
+            .iter()
+            .filter_map(|hidden| hidden.reference.clone())
+            .collect();
+        assert_eq!(
+            masked,
+            vec!["m00001".to_string(), "m00003".to_string()],
+            "the ranks the header names are exactly the ranks that disappear"
         );
     }
 

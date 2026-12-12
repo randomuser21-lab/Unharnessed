@@ -546,11 +546,22 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
     // transitions are scoped), so the rows this branch holds are selected here:
     // a block whose own row a rewind left behind is not a promise this branch
     // can keep.
+    // The rows a summary stands in for: the SUBTREE, restricted to the rows
+    // this branch can actually render (a block row is not an entry).
+    let addressable: HashSet<&str> = entries
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
     for block in journal
         .blocks()
         .iter()
         .filter(|block| block.is_anchored_on(&branch_ids))
     {
+        let covered = journal
+            .effective_coverage(&block.block.block_id, &branch_ids)
+            .iter()
+            .filter(|id| addressable.contains(**id))
+            .count();
         let state = if block.retired {
             "retired"
         } else if block.expanded {
@@ -563,8 +574,8 @@ pub fn acp_search(session: &SessionManager, query: &str, limit: Option<usize>) -
                 label: format!(
                     "block {} ({state}, {} covered entr{}, {} chars)",
                     block.block.block_id,
-                    block.block.direct_coverage().len(),
-                    if block.block.direct_coverage().len() == 1 {
+                    covered,
+                    if covered == 1 {
                         "y"
                     } else {
                         "ies"
@@ -687,6 +698,49 @@ fn char_boundary_at(text: &str, index: usize) -> usize {
 /// session never held, and pretending otherwise is the one lie a restore path
 /// must not tell. Images render as a placeholder line (their bytes are not
 /// text and are already archived on disk or behind a handle).
+/// The rows of `block_id`'s SUBTREE that the branch can render, and how many of
+/// them arrive through a covered block (§4: `34 covered entries (8 of them
+/// through b1)`).
+///
+/// The count has to be the subtree — a receipt that counted the direct list
+/// told the model "2 entries" for an archive holding 12 of them — and it has to
+/// be restricted to ADDRESSABLE rows: a block row renders nothing, so counting
+/// it inflated every parent by one per child.
+fn subtree_written<'a>(
+    journal: &'a BlockJournal,
+    block_id: &str,
+    ids: &HashSet<&str>,
+    addressable: &HashSet<&str>,
+) -> (usize, Vec<(&'a str, usize)>) {
+    let written = journal
+        .effective_coverage(block_id, ids)
+        .iter()
+        .filter(|id| addressable.contains(**id))
+        .count();
+    let Some(block) = journal.get(block_id) else {
+        return (written, Vec::new());
+    };
+    let mut through: Vec<(&str, usize)> = Vec::new();
+    for id in block.block.direct_coverage() {
+        let Some(child) = journal
+            .blocks()
+            .iter()
+            .find(|child| child.entry_id == *id && child.is_active())
+        else {
+            continue;
+        };
+        let reached = journal
+            .effective_coverage(&child.block.block_id, ids)
+            .iter()
+            .filter(|id| addressable.contains(**id))
+            .count();
+        if reached > 0 {
+            through.push((child.block.block_id.as_str(), reached));
+        }
+    }
+    (written, through)
+}
+
 fn entry_text(message: &SessionAgentMessage) -> String {
     fn blocks(content: &[UserContentBlock]) -> String {
         content
@@ -943,16 +997,19 @@ pub async fn acp_decompress(
             if !matches!(outcome, BlockOutcome::Expand { maskable: true }) {
                 continue;
             }
-            let Some(block) = journal.get(block_id) else {
+            if journal.get(block_id).is_none() {
                 continue;
-            };
+            }
+            // §4: the archive of a block IS its subtree, in branch order. The
+            // direct list wrote a file named "the content of b2" that was
+            // missing everything b2 stands in for through a child — an archive
+            // the model would then recopy into a summary, with nothing in the
+            // file able to say what it lacked.
             writable.push((
                 block_id.as_str(),
-                block
-                    .block
-                    .direct_coverage()
-                    .iter()
-                    .map(String::as_str)
+                journal
+                    .effective_coverage(block_id, &branch_ids)
+                    .into_iter()
                     .collect::<HashSet<&str>>(),
             ));
         }
@@ -1023,17 +1080,30 @@ pub async fn acp_decompress(
         // expanded, retired, unparsable, off this branch) used to vanish from
         // the answer, and the caller believed it had archived two blocks while
         // the file held one.
+        let addressable: HashSet<&str> = entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
         let mut receipt = String::new();
         for (block_id, outcome) in &outcomes {
-            let coverage = journal
-                .get(block_id)
-                .map_or(0, |block| block.block.direct_coverage().len());
             if matches!(outcome, BlockOutcome::Expand { maskable: true }) {
-                let _ = writeln!(
+                let (coverage, through) =
+                    subtree_written(&journal, block_id, &branch_ids, &addressable);
+                let _ = write!(
                     receipt,
                     "- {block_id} written: its {coverage} covered entr{}",
                     if coverage == 1 { "y" } else { "ies" }
                 );
+                if !through.is_empty() {
+                    let reached: usize = through.iter().map(|(_, count)| count).sum();
+                    let names: Vec<&str> = through.iter().map(|(id, _)| *id).collect();
+                    let _ = write!(
+                        receipt,
+                        " ({reached} of them through {})",
+                        names.join(", ")
+                    );
+                }
+                receipt.push('\n');
             } else {
                 let _ = writeln!(receipt, "{}", outcome.skipped_line(block_id));
             }
@@ -1084,11 +1154,15 @@ pub async fn acp_decompress(
     let (applied, failure) = apply_expansions(&transitions, |block_id| {
         session.append_compression_block_state(&CompressionBlockState::expanded(block_id))
     });
+    // §3: the receipt counts the rows that come back — the block's whole
+    // subtree, not its direct list.
+    let addressable: HashSet<&str> = entries
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
     let mut lines: Vec<String> = Vec::with_capacity(outcomes.len());
     for (block_id, outcome) in &outcomes {
-        let coverage = journal
-            .get(block_id)
-            .map_or(0, |block| block.block.direct_coverage().len());
+        let (coverage, _) = subtree_written(&journal, block_id, &branch_ids, &addressable);
         lines.push(outcome.line(block_id, coverage));
     }
     // The rebuild only runs when a transition actually landed, and the receipt
