@@ -167,16 +167,23 @@ async fn record_survives_a_failed_disk_write() {
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     let session = scripted_session_over(manager).await;
-    session
+    // The write failed (the file path is a directory) and the failure is
+    // RETURNED. This used to be `.unwrap()`: it pinned the bug where the seam
+    // printed the error and returned `Ok`, so no caller could ever learn that a
+    // disclosure it had promised was not on disk.
+    let error = session
         .record_compaction_outcome(
             CompactionOutcomeReason::Threshold,
             CompactionOutcomeKind::Skipped,
             "Auto-compaction skipped: Already compacted",
         )
         .await
-        .unwrap();
-    // The write failed (the file path is a directory) — but the entry
-    // chain and a context rebuild keep the disclosure.
+        .expect_err("a failed disk write is returned, not printed");
+    assert!(
+        format!("{error:#}").contains("not persisted"),
+        "the error says what failed: {error:#}"
+    );
+    // But the entry chain and a context rebuild still keep the disclosure.
     let entries = session.entries().await;
     assert!(
         entries.iter().any(

@@ -17,14 +17,18 @@
 //! fold that wrote nothing.
 //!
 //! The `_meta.unharnessed.context` payload is read from
-//! [`acp_context_status`] — the very numbers `acp_status` renders — so a client
-//! gauge and the model's own readout cannot disagree.
+//! [`acp_context_status_for_meta`] — the same numbers `acp_status` renders, from
+//! the same walk — so a client gauge and the model's own readout cannot
+//! disagree, without paying for the one part of that walk this payload never
+//! reads (the foldable plan, measured at 7.5 ms per assistant message on a
+//! 1 000-row session and 34.8 ms on a 5 000-row one; 25 µs and 138 µs without
+//! it).
 //!
 //! Design adapted from billion-context (MIT,
 //! <https://github.com/ranxianglei/billion-context> @935d3ae); no code is
 //! ported.
 
-use uh_core::session_engine::compact_session::acp::acp_context_status;
+use uh_core::session_engine::compact_session::acp::acp_context_status_for_meta;
 use uh_core::session_engine::compact_session::nudge::NudgeBand;
 use uh_core::session_engine::compaction_arms::AcpNotification;
 use uh_core::session_engine::engine::SessionEngine;
@@ -35,8 +39,8 @@ use super::meta::{self, UnharnessedContextMeta, UnharnessedSessionMeta};
 use super::producer::UpdateProducer;
 use super::types::AcpSessionUpdate;
 
-/// The band as the threshold it is: `45`, `75` or `95`. Never the context's
-/// fill — the percentage of the context consumed is not an observable.
+/// The band as the threshold it is: `45` or `75`. Never the context's fill —
+/// the percentage of the context consumed is not an observable.
 #[must_use]
 pub(super) fn band_percent(band: NudgeBand) -> u64 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -62,12 +66,14 @@ pub(super) async fn publish_context_notifications(
         let event = match notification {
             AcpNotification::Fold {
                 block_id,
+                run_id,
                 refs,
                 tokens_before,
                 tokens_after,
                 gain,
             } => AcpEngineEvent::ContextFold {
                 block_id,
+                run_id,
                 refs,
                 tokens_before,
                 tokens_after,
@@ -104,7 +110,11 @@ pub(super) async fn publish_context_meta(
     };
     let status = {
         let session = runtime.session.lock().await;
-        acp_context_status(runtime, &session)
+        // The lean readout: this payload takes four numbers off the walk and
+        // never looks at `status.foldable`, which is the expensive half (it
+        // clones every served and masked message and runs the planner over
+        // them). Only the `acp_status` TEXT needs the plan (perf C1).
+        acp_context_status_for_meta(runtime, &session)
     };
     let saved_tokens = status.saved_tokens();
     let band = status.band().map(band_percent);
@@ -129,12 +139,12 @@ pub(super) async fn publish_context_meta(
 mod tests {
     use super::*;
 
-    /// The band is the threshold it names, and the three bands are exactly the
-    /// ones the forcing scale uses (the `45 / 75 / 95` of the contract).
+    /// The band is the threshold it names, and the two bands are exactly the
+    /// ones the forcing scale uses (the `45 / 75` of the contract; the raw
+    /// window's top is preempted by the engine's own threshold compaction).
     #[test]
     fn bands_render_as_their_thresholds() {
         assert_eq!(band_percent(NudgeBand::EarlyGrowth), 45);
         assert_eq!(band_percent(NudgeBand::Eager), 75);
-        assert_eq!(band_percent(NudgeBand::Critical), 95);
     }
 }

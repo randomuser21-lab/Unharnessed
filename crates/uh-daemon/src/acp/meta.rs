@@ -125,6 +125,11 @@ pub struct UnharnessedSessionMeta {
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedContextFoldMeta {
     pub block_id: String,
+    /// The tool call id that produced the block (the journal row's `runId`).
+    /// Two `compress` calls in one turn used to publish two
+    /// indistinguishable `context_fold` events; this is the key that ties
+    /// each one to its call, its receipt and its block row.
+    pub run_id: String,
     /// The covered rows' persisted refs, in branch order.
     pub refs: Vec<String>,
     /// The covered rows' token estimate.
@@ -135,12 +140,12 @@ pub struct UnharnessedContextFoldMeta {
     pub gain: u64,
 }
 
-/// A nudge that fired: its band as the threshold it is (`45`, `75`, `95`) and
-/// the text the next request carries. The consumed percentage of the context
-/// is deliberately absent: the model is asked to fold, not told how full it is.
+/// A nudge that fired: its band as the threshold it is (`45`, `75`) and the
+/// text the next request carries. The consumed percentage of the context is
+/// deliberately absent: the model is asked to fold, not told how full it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnharnessedContextNudgeMeta {
-    /// `45`, `75` or `95`: the band's threshold, not the context's fill.
+    /// `45` or `75`: the band's threshold, not the context's fill.
     pub band: u64,
     /// The exact text appended to the next request's tail.
     pub text: String,
@@ -151,8 +156,8 @@ pub struct UnharnessedContextNudgeMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedContextCompactionRequestMeta {
-    /// `45`, `75`, `95`, or absent below every band (a `/compact` outside
-    /// any band still admits the turn).
+    /// `45`, `75`, or absent below every band (a `/compact` outside any band
+    /// still admits the turn).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub band: Option<u64>,
     /// `true` for the engine's escalation, `false` for the user's `/compact`.
@@ -173,7 +178,7 @@ pub struct UnharnessedContextMeta {
     /// What those blocks save: the masked tokens minus the summaries serving
     /// in their place.
     pub saved_tokens: u64,
-    /// `45`, `75` or `95` when the estimate sits in a nudge band.
+    /// `45` or `75` when the estimate sits in a nudge band.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub band: Option<u64>,
 }
@@ -278,14 +283,30 @@ pub struct UnharnessedCommandMeta {
     pub severity: String,
 }
 
-/// One compaction that ran during the session.
+/// One compaction that ended during the session: what ran, or — when nothing
+/// ran — WHICH way it did not.
+///
+/// `outcome` is the discriminator that makes the frame readable. Before it,
+/// a failed auto-compaction, a skipped one and a cancelled one published the
+/// same `{tokensBefore: null, summary: null}` payload, so a client could not
+/// tell "nothing to do" from "the summarizer returned 429", nor show why. The
+/// three used to be distinguishable only in the durable `compaction_outcome`
+/// row — which a client never sees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnharnessedCompactionMeta {
+    /// `ran`, `skipped`, `cancelled` or `failed`, the same vocabulary as the
+    /// durable `compaction_outcome` row's `outcome`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Why an unsuccessful run ended the way it did (the disclosure text the
+    /// durable row carries), so the reason survives the frame too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Wrap an unharnessed payload in its namespaced `_meta` envelope.

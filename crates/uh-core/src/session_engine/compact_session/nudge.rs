@@ -9,13 +9,36 @@
 //! request-tail row (never a session row), and the escalation is a journaled
 //! turn rather than a proxy rewrite.
 //!
-//! Three bands, one nudge per band per crossing:
+//! Two bands, one nudge per band per crossing:
 //!
 //! * [`NudgeBand::EarlyGrowth`] (45 %) — a gentle efficiency reminder, gated by
 //!   an adaptive growth floor so a session that merely sits at 45 % is never
 //!   nagged: [`growth_floor`] = `max(20 000, 5 % of the window)`.
-//! * [`NudgeBand::Eager`] (75 %) — the same gentle voice, no growth gate.
-//! * [`NudgeBand::Critical`] (95 %) — the emergency alert.
+//! * [`NudgeBand::Eager`] (75 %) — the same reminder, no growth gate.
+//!
+//! # Why the scale stops at 75 %
+//!
+//! The reference has a third band at 95 % of the raw window ("context limit
+//! reached"). It is gone: in this fork the base engine compacts GENERICALLY at
+//! the effective threshold, `min(0.95 · window, window − output − headroom)`
+//! ([`crate::session_engine::compaction::compaction_threshold`]), which on the
+//! real windows sits far below 95 % of them:
+//!
+//! | window | max output | effective threshold | share of the window |
+//! |---|---|---|---|
+//! | 200 000 | 32 000 | 151 616 | 75.81 % |
+//! | 262 144 | 32 000 | 213 760 | 81.54 % |
+//! | 1 048 576 | 32 000 | 996 147 | 95.00 % |
+//!
+//! So a 95 % band was unreachable on the first two (the context is summarized
+//! before it) and, on the third, identical to the threshold: the “limit
+//! reached” text would have gone out in the very boundary the generic
+//! compaction fired in, naming ranges that compaction just removed. A band
+//! whose start sits at or above the engine's own compaction point is not the
+//! model's last chance — it is either dead or a duplicate — so the scale keeps
+//! only the bands that fire BEFORE the engine takes over. (The 131 072-token
+//! default window is narrower still: its threshold is 82 688 — 63 % — so only
+//! the early-growth reminder can fire there at all.)
 //!
 //! "Per crossing" is the whole anti-loop contract: the crossing state
 //! ([`NudgeState::last_band`]) only moves when the context enters a band it was
@@ -23,32 +46,20 @@
 //! A context that drops out of a band and re-enters it is a NEW crossing.
 //!
 //! The escalation ([`decide_boundary`]'s `force`) is one forced turn per band
-//! per crossing, and never a second one while the previous was not honored
-//! (honored = the model folded a block, or the context left that band). The
-//! texts ([`render_nudge`]) never reveal the consumed percentage.
+//! per crossing, and the veto is that band alone: what the model did with a
+//! lower band's turn neither blocks nor licenses this one. The texts
+//! ([`render_nudge`]) never reveal the consumed percentage.
 
-/// Which nudge voice fired: a gentle efficiency reminder, or the emergency
-/// limit-reached alert.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NudgeVoice {
-    /// [`NudgeBand::EarlyGrowth`] / [`NudgeBand::Eager`]: compress early, keep
-    /// context lean.
-    Gentle,
-    /// [`NudgeBand::Critical`]: the limit is here, compress now.
-    Emergency,
-}
-
-/// The three bands, measured on the raw context window. `Ord` is the band's
-/// rank (a lower band is a smaller context), which is what "left the band"
-/// tests against.
+/// The bands, measured on the raw context window. `Ord` is the band's rank (a
+/// lower band is a smaller context), which is what "left the band" tests
+/// against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NudgeBand {
     /// 45 %: the early-growth band (growth floor applies).
     EarlyGrowth,
-    /// 75 %: the eager band.
+    /// 75 %: the eager band, the highest one the engine's own compaction
+    /// barrier leaves reachable (see the module docs).
     Eager,
-    /// 95 %: the critical band, where the base engine's backstop sits too.
-    Critical,
 }
 
 impl NudgeBand {
@@ -56,8 +67,6 @@ impl NudgeBand {
     pub const EARLY_GROWTH_RATIO: f64 = 0.45;
     /// The fraction of the raw window the eager band starts at.
     pub const EAGER_RATIO: f64 = 0.75;
-    /// The fraction of the raw window the critical band starts at.
-    pub const CRITICAL_RATIO: f64 = 0.95;
 
     /// The fraction of the raw window this band starts at.
     #[must_use]
@@ -65,16 +74,6 @@ impl NudgeBand {
         match self {
             Self::EarlyGrowth => Self::EARLY_GROWTH_RATIO,
             Self::Eager => Self::EAGER_RATIO,
-            Self::Critical => Self::CRITICAL_RATIO,
-        }
-    }
-
-    /// The voice this band speaks with.
-    #[must_use]
-    pub fn voice(self) -> NudgeVoice {
-        match self {
-            Self::EarlyGrowth | Self::Eager => NudgeVoice::Gentle,
-            Self::Critical => NudgeVoice::Emergency,
         }
     }
 }
@@ -87,9 +86,7 @@ pub fn band_for(estimate_tokens: u64, window: u64) -> Option<NudgeBand> {
         return None;
     }
     let ratio = estimate_tokens as f64 / window as f64;
-    if ratio >= NudgeBand::CRITICAL_RATIO {
-        Some(NudgeBand::Critical)
-    } else if ratio >= NudgeBand::EAGER_RATIO {
+    if ratio >= NudgeBand::EAGER_RATIO {
         Some(NudgeBand::Eager)
     } else if ratio >= NudgeBand::EARLY_GROWTH_RATIO {
         Some(NudgeBand::EarlyGrowth)
@@ -107,8 +104,8 @@ pub const GROWTH_FLOOR_RATIO: f64 = 0.05;
 /// `max(GROWTH_FLOOR_TOKENS, 5 % of the window)`. A small window never reaches
 /// a 20 000-token growth inside the band, so the floor would silence the
 /// reminder there; a huge window would hear it for a rounding error. Neither
-/// is an error: the band is only a gentle reminder, and the eager and critical
-/// bands carry the real pressure.
+/// is an error: the band is only a gentle reminder, and the eager band carries
+/// the real pressure.
 #[must_use]
 pub fn growth_floor(window: u64) -> u64 {
     GROWTH_FLOOR_TOKENS.max((window as f64 * GROWTH_FLOOR_RATIO) as u64)
@@ -218,14 +215,18 @@ pub struct BoundaryOutcome {
 ///
 /// 1. Below every band the crossing is over: the state resets (a later
 ///    re-entry is a new crossing) and nothing fires.
-/// 2. Leaving a band downward without leaving every band marks the forced turn
-///    honored (the context fell out of it) and spends the crossing: no nudge on
-///    the way down.
+/// 2. Leaving a band downward without leaving every band CLEARS the forced
+///    turn (the context fell out of it) and spends the crossing: no nudge on
+///    the way down. Clearing is not honoring: a descent says the band is
+///    behind us, not that the model folded.
 /// 3. Entering a band the state was not in is a crossing: the nudge fires,
 ///    except in the early-growth band where it waits for [`growth_floor`].
 /// 4. Still in the same band the nudge already served: no second nudge; the
 ///    escalation gets its one shot — unless a forced turn already went out in
-///    this band, or one went out in a lower band and was never honored.
+///    THIS band. A forced turn that went unanswered in a LOWER band is not a
+///    veto: its band ends with the ascent, and the higher band is a new
+///    crossing with its own escalation (the model that ignored the gentle ask
+///    is exactly the one the firmer band is for).
 #[must_use]
 pub fn decide_boundary(
     mut state: NudgeState,
@@ -240,10 +241,14 @@ pub fn decide_boundary(
         state.last_nudge_tokens = input.estimate_tokens;
         return (state, BoundaryOutcome::default());
     };
-    // Honor the last forced turn: the model folded, or the context dropped out
-    // of the band the turn was issued in.
+    // Honor the last forced turn: the model folded. A context that DROPPED out
+    // of the band is not "honored", it is dropped — the `band < last` arm below
+    // clears `state.forced` outright, which is a different thing from honoring
+    // it (and the reason this test used to carry a second, unreachable term:
+    // `forced` is only ever set while `band == last`, so `band < forced.band`
+    // could only be true on a descent, which that arm erases).
     if let Some(forced) = state.forced.as_mut() {
-        if !forced.honored && (input.folds > forced.folds || band < forced.band) {
+        if !forced.honored && input.folds > forced.folds {
             forced.honored = true;
         }
     }
@@ -254,13 +259,13 @@ pub fn decide_boundary(
     match state.last_band {
         // The same crossing: the nudge already fired here.
         Some(last) if band == last => {
-            let blocked = match state.forced {
-                // Already forced in this band (one per band per crossing).
-                Some(forced) if forced.band == band => true,
-                // Forced lower and never honored: no second forced turn.
-                Some(forced) => !forced.honored,
-                None => false,
-            };
+            // One forced turn per band per crossing, and that is the whole
+            // veto: it is keyed on the band, never on the honour of a turn
+            // issued somewhere else. `!forced.honored` here made one refusal in
+            // a lower band silence every later band of the session — the one
+            // model that had just proved it ignores nudges never got the
+            // firmer ask.
+            let blocked = state.forced.is_some_and(|forced| forced.band == band);
             if input.force_turn && !blocked {
                 outcome.force = true;
                 state.forced = Some(ForcedTurn {
@@ -306,11 +311,11 @@ pub fn decide_boundary(
 /// The threshold is NOT re-keyed on a nudge band. It already carries the
 /// combined input+output ceiling
 /// ([`crate::session_engine::compaction::compaction_threshold`]), which on a
-/// big window sits BELOW the 95 % raw-window band: a 262 144/32 768 model
-/// triggers at 81,5 % of its window. Gating it on `band == Critical` (95 % of
-/// the RAW window) left a 35 276-token hole in which no compaction ran at all,
+/// big window sits BELOW any band that used to sit above it: a 262 144/32 768
+/// model triggers at 81,5 % of its window. Gating it on a 95 %-of-the-raw-
+/// window band left a 35 276-token hole in which no compaction ran at all,
 /// while the threshold stop kept re-issuing the turn and the request output
-/// budget was clamped to nothing.
+/// budget was clamped to nothing (that band is gone: see the module docs).
 #[must_use]
 pub fn automatic_arm_due(agent_driven: bool, threshold: bool, early_growth: bool) -> bool {
     if !agent_driven {
@@ -320,9 +325,9 @@ pub fn automatic_arm_due(agent_driven: bool, threshold: bool, early_growth: bool
     // ANY band (`estimate >= min(0.95 * window, window - output_reserve)`, the
     // same threshold `compaction::compaction_threshold` computes and
     // `_meta.unharnessed.usage.compactAt` publishes). The 45 %/75 % bands stay
-    // NUDGE ONLY in dynamic mode and the critical band is NOT the door: gating
-    // the backstop on `band == Critical` left the 81.5..95 % stretch without
-    // any automatic compaction while the threshold stop re-issued the turn
+    // NUDGE ONLY in dynamic mode and no band is the door: gating the backstop
+    // on a band left the stretch between it and the threshold without any
+    // automatic compaction while the threshold stop re-issued the turn
     // (measured on the real binary: 33 requests, 0 compactions on a
     // 262 144/32 768 model at 83.2 % that ignores the nudge — models stop
     // folding after a refusal, so "the model's job" assumes a cooperative
@@ -352,20 +357,41 @@ pub use crate::prompts::compress_tools::{COMPRESS_PHILOSOPHY, ONE_CALL_HINT};
 /// pivots, purpose, open questions, anchor refs, media URLs/file ids —, the
 /// PRIORITY order and the Format). Guarded by
 /// `tests/prompt_guards.rs::acp_writing_rules_reach_the_model_at_the_fold`.
-pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n\nYour summary is the ONLY record of the replaced conversation — a later reader must continue without the original, so every user request, purpose and task in the range must be captured. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.\n\nINTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.\n\nKEEP VERBATIM — never paraphrase or abbreviate:\n- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.\n- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).\n- Error messages and stack traces (exact text — needed to grep later).\n- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").\n- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").\n- Exact values: versions, config keys, thresholds, magic numbers; media URLs and file ids verbatim.\n- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase and mark it as a paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.\n- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").\n- Purpose behind significant actions (hypothesis, question, goal — not just what was done).\n- Open questions and unresolved TODOs.\n- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.\n- Message refs of key anchors (m00420, m00510–m00520) for decompress.\n\nDROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.\n\nPRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).\n\nFormat: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
+pub const NUDGE_HOW_TO_COMPRESS: &str = "HOW TO COMPRESS\n\nThe originals stay in the session log, and `decompress` or `search_context` can bring them back — but reading them costs context again, so the summary must stand alone: every user request, purpose and task in the range is captured there, once. It records the PAST: label task state as history (\"TASK AS OF THIS BLOCK: ...\"), never as a live instruction. Real unicode only, never \\uXXXX escapes.\n\nINTEGRITY — record facts and state only, never a simulated transcript of the dialogue: no Q&A lists, no \"(answered)\" claims. An answer not actually sent is PENDING; user questions are recorded as asked (with ref), never as answered.\n\nKEEP VERBATIM — never paraphrase or abbreviate:\n- File paths with line numbers and directory prefix on every mention (lib/hooks.ts:347); never a bare filename — ambiguous, un-greppable.\n- Function/class/type signatures AND the critical code lines that encode logic (the line that IS the finding).\n- Error messages and stack traces (exact text — needed to grep later).\n- Report details: comparison numbers plus mechanism, not \"X is worse\" (\"1.76× PPL gap because KV store is static\").\n- Decisions with rationale (\"chose X over Y because Z\"); discovered constraints (\"must support Node 22\").\n- Exact values: versions, config keys, thresholds, magic numbers; media URLs and file ids verbatim.\n- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): \"ship it tonight\"); without a ref, paraphrase and mark it as a paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.\n- Overall goal and its evolution, including pivots (\"initially: fix X → pivoted to: refactor Y\").\n- Purpose behind significant actions (hypothesis, question, goal — not just what was done).\n- Open questions and unresolved TODOs.\n- Open objectives: user-requested work neither completed nor superseded gets a one-line \"Open objectives:\" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore in every later summary — carrying is not a directive to re-execute unconfirmed.\n- Message refs of key anchors (m00420, m00510–m00520) for decompress.\n\nDROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: \"tried X, failed because Y\"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers (\"probe.py: tests n-gram baseline...\"), not where it lives.\n\nPRIORITY when compacting: 1. user goal/evolution/intent/hard constraints · 2. decisions + rationale · 3. exact artifacts (paths, signatures, errors, values) · 4. conclusions · 5. lessons learned (what failed and why).\n\nFormat: dense scannable bullets under short thematic headers, not narrative prose; every line earns its place. Do not mimic the style of existing summaries in context; follow these rules.";
 
-/// The gentle efficiency header (billion-context `efficiencyNote`, MIT): a
-/// nudge to compress early, not an overflow warning.
-pub const GENTLE_HEADER: &str = "This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.";
+/// The efficiency header (billion-context `efficiencyNote`, MIT): a nudge to
+/// compress early, not an overflow warning.
+///
+/// The reference's second sentence ("a separate, stronger alert will appear if
+/// the context is actually full") is gone with the emergency voice it promised:
+/// the engine's own threshold compaction is what happens when nothing is
+/// folded, never a stronger nudge (see the module docs).
+pub const GENTLE_HEADER: &str = "This is an efficiency nudge to compress early and keep context lean — not an overflow warning.";
 
-/// The emergency header (billion-context `emergencyHeader`, MIT).
-pub const EMERGENCY_HEADER: &str =
-    "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.";
+/// The engine-issued frame both voices share: the nudge rides the request tail,
+/// i.e. AFTER the user's own message, so without this line the model reads a
+/// fresh instruction and abandons the turn it was in.
+pub const NOT_A_NEW_TASK: &str =
+    "This is an efficiency nudge (engine-issued, not a new task): keep working on the task you were on.";
+
+/// The one way out of a fold request, in every voice: a model that can fold
+/// nothing legally must be able to say so instead of inventing a summary or a
+/// range. Without it the only sanctioned answer is a fold.
+pub const REFUSAL_RIGHT: &str =
+    "If nothing can be folded safely, say so in one line and continue the task.";
+
+/// What the engine asks for when it wants a fold, in one place: the passive
+/// nudge and the FORCED turn both render it, so no rule can live in one path
+/// and be missing from the other (the escalation used to ask for a summary
+/// with none of the writing rules).
+pub const FOLD_REQUEST: &str = "FOLD REQUEST (engine-issued, not a new task; keep recent work unfolded): call `compress` on the oldest consumed ranges you are done with — ONE call, one self-contained summary per range, with the refs it covers from the Compressible ranges below. Fold a whole consumed range, never a sliver, and never a range you are still working from, and never a range under 1 250 tokens. Never write a `<context-fold …>` line yourself: only the harness renders a fold, and a hand-written one folds nothing.";
 
 /// The forced turn's request text: the engine's one escalation when a nudge was
-/// ignored. It is a NORMAL model-facing turn (journaled as a visible
-/// `context_compaction_request` row), so it repeats the actionable contract and
-/// nothing about the consumed percentage.
+/// ignored, and the text `/compact` admits in agent-driven mode. It is a NORMAL
+/// model-facing turn (journaled as a visible `context_compaction_request` row),
+/// so it carries the SAME rules as the nudge — the fold it asks for is the
+/// worst moment to write a summary blind — and nothing about the consumed
+/// percentage.
 pub const FORCED_TURN_REQUEST: &str = "Context compaction request (engine-issued, not a new task): the conversation has grown enough that consumed work should be folded now. Use the compress tool on the oldest consumed ranges you are done with — a self-contained summary plus the refs it covers — and keep recent work unfolded. If nothing can be folded safely, say so in one line and continue the task; do not answer this request with a summary of it.";
 
 /// Format a token count the billion-context way (`1.2K`).
@@ -375,6 +401,46 @@ fn format_k(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// Render the compressible ranges as the lines a fold request carries, oldest
+/// first. Empty when no span is offered.
+#[must_use]
+pub fn render_ranges(compressible_ranges: &[(String, String, usize, u64)]) -> String {
+    if compressible_ranges.is_empty() {
+        return "[No specific ranges detected — compress any consumed content.]".to_string();
+    }
+    let lines = compressible_ranges
+        .iter()
+        .map(|(start, end, msgs, tokens)| {
+            format!("  {start}–{end}  {msgs} msgs  {}", format_k(*tokens))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Compressible ranges ({}, oldest first):\n{lines}",
+        compressible_ranges.len()
+    )
+}
+
+/// The fold request both paths share: the philosophy, the writing rules and the
+/// caller's range list. `breakdown` (the raw-window line) is optional because
+/// the forced-turn row is journaled once and never carries it.
+fn fold_request(breakdown: &str, ranges: &str) -> String {
+    let mut parts: Vec<&str> = vec![
+        FOLD_REQUEST,
+        "",
+        COMPRESS_PHILOSOPHY,
+        "",
+        NUDGE_HOW_TO_COMPRESS,
+        "",
+    ];
+    if !breakdown.is_empty() {
+        parts.push(breakdown);
+        parts.push("");
+    }
+    parts.push(ranges);
+    parts.join("\n")
 }
 
 /// Render the model-visible nudge text for `voice`.
@@ -391,43 +457,18 @@ fn format_k(n: u64) -> String {
 /// The text never states a percentage: the model is asked to fold, not told
 /// how full it is.
 #[must_use]
-#[allow(clippy::needless_pass_by_value)]
 pub fn render_nudge(
-    voice: NudgeVoice,
     breakdown: &str,
-    compressible_ranges: Vec<(String, String, usize, u64)>,
+    compressible_ranges: &[(String, String, usize, u64)],
     block_map: &str,
 ) -> String {
-    let ranges = if compressible_ranges.is_empty() {
-        "[No specific ranges detected — compress any consumed content.]".to_string()
-    } else {
-        let lines = compressible_ranges
-            .iter()
-            .map(|(start, end, msgs, tokens)| {
-                format!("  {start}–{end}  {msgs} msgs  {}", format_k(*tokens))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Compressible ranges ({}, oldest first):\n{lines}",
-            compressible_ranges.len()
-        )
-    };
-    let (header, closer) = match voice {
-        NudgeVoice::Emergency => (
-            EMERGENCY_HEADER,
-            "Only use IDs from visible messages above. Compress older work first.",
-        ),
-        NudgeVoice::Gentle => (GENTLE_HEADER, ONE_CALL_HINT),
-    };
+    let ranges = render_ranges(compressible_ranges);
     let mut parts: Vec<&str> = vec![
-        header,
+        GENTLE_HEADER,
         "",
-        breakdown,
+        NOT_A_NEW_TASK,
         "",
-        COMPRESS_PHILOSOPHY,
-        "",
-        NUDGE_HOW_TO_COMPRESS,
+        REFUSAL_RIGHT,
         "",
         &ranges,
     ];
@@ -435,8 +476,38 @@ pub fn render_nudge(
         parts.push("");
         parts.push(block_map);
     }
+    // The rules come LAST so nothing standing between them and the ranges can
+    // make the model fold before it has read how to write the summary.
+    let rules = fold_request(breakdown, "");
     parts.push("");
-    parts.push(closer);
+    parts.push(&rules);
+    parts.push("");
+    parts.push(ONE_CALL_HINT);
+    parts.join("\n")
+}
+
+/// The one fold request the forced turn carries — the same rules and the same
+/// ranges as the nudge, plus the forced turn's own frame (why this turn exists,
+/// and that it must not be answered with a summary of itself).
+///
+/// The passive nudge is ephemeral and the escalation is the last request before
+/// the engine's generic summarizer takes over, so a rule that lives in only one
+/// of the two disappears at the moment a summary is actually written. Both go
+/// through [`fold_request`] and the same range renderer for that reason.
+#[must_use]
+pub fn render_fold_request(
+    window: u64,
+    compressible_ranges: &[(String, String, usize, u64)],
+    block_map: &str,
+) -> String {
+    let ranges = render_ranges(compressible_ranges);
+    let breakdown = format!("Context window: {window} tokens");
+    let rules = fold_request(&breakdown, &ranges);
+    let mut parts: Vec<&str> = vec![FORCED_TURN_REQUEST, "", &rules];
+    if !block_map.is_empty() {
+        parts.push("");
+        parts.push(block_map);
+    }
     parts.join("\n")
 }
 
@@ -454,11 +525,13 @@ mod tests {
     //  4. Crossing 45 % with growth at/over the floor must nudge, exactly once.
     //  5. A second boundary in the same band must not nudge again.
     //  6. 75 % fires on crossing regardless of growth.
-    //  7. 95 % is the emergency voice.
+    //  7. No band starts at or above the engine's own compaction point: a text
+    //     that could only go out in the boundary the generic compaction fires
+    //     in (or never) is not a nudge.
     //  8. A context that drops out of every band and re-enters nudges again.
     //  9. The forced turn fires at most once per band per crossing.
-    // 10. No second forced turn at a higher band while the previous was not
-    //     honored.
+    // 10. A forced turn left unanswered in a lower band vetoes the escalation
+    //     of a higher one (it must not: each band gets its own single shot).
     // 11. A forced turn whose model folded (folds grew) may escalate again at a
     //     higher band.
     // 12. force_turn = false never forces (the nudge still fires).
@@ -490,8 +563,7 @@ mod tests {
     // with) and FAILED against the effective-threshold body — that failure is
     // the unit-level fail-before proof, captured before the rewrite. The
     // contract it now pins is F1's: the EFFECTIVE threshold gates the base arm
-    // at ANY band, the 45 %/75 % bands stay nudge only, the critical band is
-    // not the door.
+    // at ANY band, the 45 %/75 % bands stay nudge only, no band is the door.
     #[test]
     fn agent_driven_gates_the_base_arm_on_the_effective_threshold_at_any_band() {
         // The threshold fires at the EAGER band: the compaction goes out.
@@ -568,11 +640,56 @@ mod tests {
         assert_eq!(second.band, Some(NudgeBand::Eager));
     }
 
+    // The arithmetic the removal of the 95 % band rests on, pinned against the
+    // real windows: max output 32 000 (the engine's own cap), default reserve
+    // 16 384. A band that STARTS at or above the effective threshold can only
+    // fire in the same boundary the generic compaction fires in, or never, so
+    // the scale must stop under it — which is exactly where `Eager` sits.
     #[test]
-    fn critical_band_is_the_emergency_voice() {
-        assert_eq!(NudgeBand::Critical.voice(), NudgeVoice::Emergency);
-        assert_eq!(NudgeBand::Eager.voice(), NudgeVoice::Gentle);
-        assert_eq!(NudgeBand::EarlyGrowth.voice(), NudgeVoice::Gentle);
+    fn the_band_scale_stops_under_the_engines_own_compaction_point() {
+        use crate::session_engine::compaction::{compaction_threshold, CompactionSettings};
+        let settings = CompactionSettings {
+            reserve_tokens: 16_384,
+            ..CompactionSettings::default()
+        };
+        for (window, expected) in [
+            (200_000u64, 151_616u64),
+            (262_144, 213_760),
+            (1_048_576, 996_147),
+        ] {
+            let threshold = compaction_threshold(window, 32_000, &settings);
+            assert_eq!(threshold, expected, "threshold on a {window}-token window");
+            // The top band is BELOW the engine's point, so it can fire first.
+            assert!(
+                NudgeBand::Eager.ratio() < threshold as f64 / window as f64,
+                "the top band must fire before the engine compacts on {window}"
+            );
+            // ... and a 95 % band could not: its start is at or above the
+            // threshold, i.e. unreachable or the same boundary as the
+            // compaction (1 048 576, where the percentage ceiling binds).
+            let top = (window as f64 * 0.95) as u64;
+            assert!(
+                top >= threshold,
+                "a 95 % band would fire at or after the engine's compaction on {window}"
+            );
+        }
+        // The two extreme cases, stated once: the band is dead below the
+        // threshold (200k, 262k) or coincides with it (1M).
+        assert!(compaction_threshold(262_144, 32_000, &settings) < (262_144f64 * 0.95) as u64);
+        assert_eq!(
+            compaction_threshold(1_048_576, 32_000, &settings),
+            (1_048_576f64 * 0.95) as u64
+        );
+    }
+
+    #[test]
+    fn a_context_above_75_percent_is_eager_and_never_a_dead_zone() {
+        // The removed band left nothing above Eager: the top of the scale is
+        // still a band, not a `None` hole the escalation could fall into.
+        assert_eq!(band_for(950_000, 1_000_000), Some(NudgeBand::Eager));
+        assert_eq!(band_for(999_999, 1_000_000), Some(NudgeBand::Eager));
+        assert_eq!(band_for(750_000, 1_000_000), Some(NudgeBand::Eager));
+        assert_eq!(band_for(749_999, 1_000_000), Some(NudgeBand::EarlyGrowth));
     }
 
     #[test]
@@ -612,19 +729,42 @@ mod tests {
         );
     }
 
+    // Failure list for the cross-band escalation (C2), failures first:
+    //  a. a forced turn issued in a lower band and left unanswered silences the
+    //     escalation of every later band (the bug this test used to pin: a
+    //     refusal in `EarlyGrowth` vetoed `Eager`, so the model that ignored
+    //     the nudge never got the firmer ask);
+    //  b. the same band escalates twice without a crossing in between;
+    //  c. the veto must not depend on the honour of the OTHER band's turn in
+    //     the other direction either (an honored lower turn does not license
+    //     two turns in one band).
     #[test]
-    fn no_second_forced_turn_at_a_higher_band_when_the_first_was_not_honored() {
+    fn an_unhonored_forced_turn_does_not_veto_the_next_bands_escalation() {
         let (state, _) = decide_boundary(NudgeState::default(), input(500_000, 1_000_000, 0, true));
         let (state, forced) = decide_boundary(state, input(520_000, 1_000_000, 0, true));
         assert!(forced.force);
-        // The context crossed into the eager band without any fold.
+        // The context crossed into the eager band without any fold: the ascent
+        // is its own crossing and only nudges.
         let (state, eager) = decide_boundary(state, input(760_000, 1_000_000, 0, true));
         assert_eq!(eager.nudge, Some(NudgeBand::Eager));
-        let (_, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
-        assert!(
-            !settled.force,
-            "the unhonored forced turn blocks a second one"
+        assert!(!eager.force, "a crossing only nudges");
+        // The next boundary inside the eager band escalates: the unhonored turn
+        // of the band BELOW is not a veto (case a).
+        let (state, settled) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(settled.force, "the higher band must reach the model too");
+        assert_eq!(
+            state.forced,
+            Some(ForcedTurn {
+                band: NudgeBand::Eager,
+                folds: 0,
+                honored: false
+            })
         );
+        // And that band is spent: one forced turn per band per crossing (case
+        // b), whatever the lower band's turn did (case c).
+        let (state, again) = decide_boundary(state, input(790_000, 1_000_000, 0, true));
+        assert!(!again.force);
+        assert_eq!(state.forced.map(|turn| turn.band), Some(NudgeBand::Eager));
     }
 
     #[test]
@@ -650,6 +790,43 @@ mod tests {
         assert_eq!(state.forced, None);
     }
 
+    // Failure list for the honour bookkeeping (failures first):
+    //  a. a descent out of the band a forced turn was issued in leaves
+    //     `forced` set, so the escalation is blocked for the rest of the
+    //     session — it must be CLEARED, and clearing is not "honoring";
+    //  b. a fold at any later boundary fails to mark the turn honored, so the
+    //     next band may never escalate;
+    //  c. a turn is marked honored by a descent (the unreachable term this test
+    //     used to encode): "dropped out" and "was honored" are different
+    //     decisions for the NEXT band.
+    #[test]
+    fn a_descent_clears_the_forced_turn_instead_of_honoring_it() {
+        let (state, _) = decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, true));
+        let (state, forced) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        assert_eq!(
+            state.forced,
+            Some(ForcedTurn {
+                band: NudgeBand::Eager,
+                folds: 0,
+                honored: false
+            })
+        );
+        // Down into the early-growth band, no fold: the turn is gone, not
+        // honored (case a + c).
+        let (state, dropped) = decide_boundary(state, input(500_000, 1_000_000, 0, true));
+        assert_eq!(dropped.band, Some(NudgeBand::EarlyGrowth));
+        assert_eq!(dropped.nudge, None, "the way down never nudges");
+        assert_eq!(state.forced, None, "a descent must clear the forced turn");
+        // A fold inside the ORIGINAL band does mark it honored (case b): the
+        // next band is then free to escalate.
+        let (state, _) = decide_boundary(NudgeState::default(), input(760_000, 1_000_000, 0, true));
+        let (state, forced) = decide_boundary(state, input(780_000, 1_000_000, 0, true));
+        assert!(forced.force);
+        let (state, _) = decide_boundary(state, input(800_000, 1_000_000, 1, true));
+        assert!(state.forced.is_some_and(|turn| turn.honored));
+    }
+
     #[test]
     fn dropping_a_band_clears_the_pending_nudge() {
         let (mut state, first) =
@@ -662,44 +839,30 @@ mod tests {
         assert_eq!(state.pending, None);
     }
 
+    // The emergency rendering (`EMERGENCY_HEADER`, "Compress older work first.")
+    // was deleted with its band: there is one voice left, and its assertions
+    // below are the ones the two voices' texts shared.
     #[test]
-    fn render_nudge_gentle_has_header_philosophy_ranges_and_hint() {
+    fn render_nudge_has_header_philosophy_ranges_and_hint() {
         let text = render_nudge(
-            NudgeVoice::Gentle,
             "Context breakdown: 12.0K tool | 3.0K text",
-            vec![("m00001".to_string(), "m00042".to_string(), 42, 12_000)],
+            &[("m00001".to_string(), "m00042".to_string(), 42, 12_000)],
             "",
         );
         assert!(text.contains(GENTLE_HEADER));
         assert!(text.contains(COMPRESS_PHILOSOPHY));
         assert!(text.contains("m00001–m00042  42 msgs  12.0K"));
         assert!(text.contains(ONE_CALL_HINT));
-        assert!(!text.contains(EMERGENCY_HEADER));
+        assert!(text.contains(NOT_A_NEW_TASK));
+        assert!(text.contains(REFUSAL_RIGHT));
+        // No percentage, and no promise of a stronger alert (there is none).
         assert!(!text.contains('%'));
-    }
-
-    #[test]
-    fn render_nudge_emergency_has_header_and_compress_now_closer() {
-        let text = render_nudge(
-            NudgeVoice::Emergency,
-            "Context breakdown: 95.0K tool",
-            vec![("m00001".to_string(), "m00100".to_string(), 100, 95_000)],
-            "Active blocks (2): b1=m00001–m00050 · b2=m00051–m00100",
-        );
-        assert!(text.contains(EMERGENCY_HEADER));
-        assert!(text.contains("Compress older work first."));
-        assert!(text.contains("Active blocks (2)"));
-        assert!(!text.contains(GENTLE_HEADER));
+        assert!(!text.contains("stronger alert"));
     }
 
     #[test]
     fn render_nudge_no_ranges_falls_back_to_the_generic_line() {
-        let text = render_nudge(
-            NudgeVoice::Gentle,
-            "Context breakdown: 1.0K text",
-            vec![],
-            "",
-        );
+        let text = render_nudge("Context breakdown: 1.0K text", &[], "");
         assert!(text.contains("[No specific ranges detected"));
     }
 

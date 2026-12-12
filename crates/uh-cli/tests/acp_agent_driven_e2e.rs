@@ -165,6 +165,11 @@ fn compress_folds_in_place_and_survives_restarts() {
     // threshold (window minus the 4 096 reserve), which arms the nudge and opens
     // the window the fourth turn folds in. The same turn asks
     // for the SAME range twice, so the second call is the documented no-op.
+    //
+    // The fold starts at m00005, not at the session's opening row m00004: the
+    // first user message is the task statement and the planner never folds it
+    // (fidelity C7), so FIRST PROMPT stays served and the block covers the
+    // answer and the second prompt.
     let first = blob("FIRST PROMPT", "folded-row-1", 12_000);
     let second = blob("SECOND PROMPT", "folded-row-2", 12_000);
     let third = blob("THIRD PROMPT", "visible-prompt", 12_000);
@@ -173,7 +178,7 @@ fn compress_folds_in_place_and_survives_restarts() {
     let second_answer = blob("SECOND ANSWER", "visible-answer", 12_000);
     let third_answer = blob("THIRD ANSWER", "visible-answer-3", 12_000);
     let fold_call = serde_json::json!({ "type": "toolCall", "name": "compress", "arguments": {
-        "content": "m00004–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
+        "content": "m00005–m00006 the opening\n## Summary\nThe user opened with FIRST PROMPT and the assistant answered FIRST ANSWER; the second prompt was acknowledged."
     } });
     let script = serde_json::json!({
         "contextWindow": 28_000,
@@ -200,11 +205,11 @@ fn compress_folds_in_place_and_survives_restarts() {
         .find(|text| text.contains("into b1"))
         .unwrap_or_else(|| panic!("a compress receipt: {receipts:?}"));
     assert!(
-        receipt.starts_with("Compressed 3 message(s) into b1"),
+        receipt.starts_with("Compressed 2 message(s) into b1"),
         "{receipt}"
     );
     assert!(
-        receipt.contains("<context-fold b1 m00004\u{2013}m00006>"),
+        receipt.contains("<context-fold b1 m00005\u{2013}m00006>"),
         "{receipt}"
     );
     // (d) The same turn's second call on the SAME refs is the documented
@@ -226,7 +231,7 @@ fn compress_folds_in_place_and_survives_restarts() {
     assert_eq!(data["blockId"], "b1");
     assert_eq!(data["tier"], 0);
     let coverage = data["coverage"].as_array().expect("coverage");
-    assert_eq!(coverage.len(), 3, "{coverage:?}");
+    assert_eq!(coverage.len(), 2, "{coverage:?}");
     assert!(
         coverage
             .iter()
@@ -253,15 +258,27 @@ fn compress_folds_in_place_and_survives_restarts() {
     // receipt row keeps its own historical mention, hence the exact shape).
     assert!(
         echoed_c.contains(
-            "<context-fold b1 m00004\u{2013}m00006>\n\nm00004\u{2013}m00006 the opening\n## Summary"
+            "<context-fold b1 m00005\u{2013}m00006>\n\n<context-fold-summary>\nm00005\u{2013}m00006 the opening\n## Summary"
         ),
-        "one fold line with its summary:\n{echoed_c}"
+        "one fold line with its summary, inside the fold bracket:\n{echoed_c}"
+    );
+    // security C1: the summary is served INSIDE the fold bracket, never as a
+    // bare user turn.
+    assert!(
+        echoed_c.contains("<context-fold-summary>"),
+        "the summary is bracketed:\n{echoed_c}"
     );
     assert!(
         echoed_c.contains("The user opened with FIRST PROMPT"),
         "the summary is served:\n{echoed_c}"
     );
-    for covered in ["folded-row-1", "folded-row-2", "folded-row-3"] {
+    // The task statement is the one row the kernel never folds (fidelity C7):
+    // its body is still served verbatim after the restart.
+    assert!(
+        echoed_c.contains("folded-row-1"),
+        "the task statement is never masked:\n{echoed_c}"
+    );
+    for covered in ["folded-row-2", "folded-row-3"] {
         assert!(
             !echoed_c.contains(covered),
             "{covered} is masked:\n{echoed_c}"

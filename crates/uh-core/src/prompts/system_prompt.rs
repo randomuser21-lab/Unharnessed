@@ -361,12 +361,16 @@ fn os_name() -> &'static str {
 ///   schema, so reciting them charged the same ~370 tokens twice per request;
 ///   the roster names the four tools and points at their descriptions, and every
 ///   literal argument form lives in the one description that owns it;
-/// * the WRITING RULES of a fold (`LEAN_HOW_TO_COMPRESS`) and the one-call hint
-///   — `WHEN NOT TO COMPRESS` forbids a spontaneous fold, so the only moment a
-///   summary gets written is a nudge, and the nudge is where those rules are now
-///   read (`compact_session::nudge::NUDGE_HOW_TO_COMPRESS`, which also carries
-///   the hint). They cost ~800 tokens per request here to be read at a moment
-///   the section itself says will not come.
+/// * the WRITING RULES of a fold (`LEAN_HOW_TO_COMPRESS`), the compression
+///   philosophy and the one-call hint — `WHEN NOT TO COMPRESS` forbids a
+///   spontaneous fold, so the only moment a summary gets written is a nudge, and
+///   the nudge is where those rules are read
+///   (`compact_session::nudge::NUDGE_HOW_TO_COMPRESS`, and the philosophy inside
+///   the nudge's own fold request). Paying them again here charged the same text
+///   twice per request for a moment the section says will not come; the
+///   anti-disappearance guard (`the_forced_turn_carries_the_whole_fold_contract`)
+///   is what makes removing them safe, since it requires every clause in both
+///   nudge voices AND the forced turn.
 ///
 /// Both are pinned by `tests/prompt_guards.rs::acp_section_stays_cheap`, and the
 /// rules that must not vanish are pinned wherever they end up by
@@ -375,7 +379,6 @@ fn acp_section() -> String {
     format!(
         "# Dynamic Context Compaction (ACP)\n\n\
 {tags}\n\n\
-{philosophy}\n\n\
 {when_not}\n\n\
 TOOLS\n\n\
 Four context-management tools — `compress` folds consumed ranges into a summary \
@@ -384,7 +387,6 @@ Four context-management tools — `compress` folds consumed ranges into a summar
 what is still foldable.\n\n\
 {summaries}\n",
         tags = compress_tools::ACP_TAGS,
-        philosophy = compress_tools::COMPRESS_PHILOSOPHY,
         when_not = compress_tools::WHEN_NOT_TO_COMPRESS,
         summaries = compress_tools::COMPRESSION_SUMMARIES_IN_CONTEXT,
     )

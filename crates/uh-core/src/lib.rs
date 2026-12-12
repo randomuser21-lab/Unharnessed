@@ -53,6 +53,10 @@ pub use tools::acp::{acp_tool_contracts, ToolContract};
 // model a span this function would not return is recommending a fold
 // `compress` then refuses.
 pub use tools::compress::plan::{foldable_runs, FoldableRun, OwnedEntry, ServedEntry};
+// The coverage floor the planner refuses a fold under, exported for the prose
+// guard: the "1 250 tokens" in `WHEN_NOT_TO_COMPRESS` is THIS constant, and a
+// test is the only thing that keeps the two from drifting apart.
+pub use tools::compress::range::MIN_COVERAGE_TOKENS;
 
 pub mod auth;
 pub mod context;

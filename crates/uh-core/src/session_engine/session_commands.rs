@@ -425,7 +425,6 @@ async fn execute_context(
                 match band {
                     nudge::NudgeBand::EarlyGrowth => "early-growth",
                     nudge::NudgeBand::Eager => "eager",
-                    nudge::NudgeBand::Critical => "critical",
                 },
                 (band.ratio() * 100.0) as u64,
             );

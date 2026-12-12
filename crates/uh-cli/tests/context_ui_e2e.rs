@@ -308,9 +308,14 @@ fn a_slash_command_with_no_argument_is_a_named_error() {
     let before = std::fs::read_to_string(&file).unwrap();
     let (_, stderr, code) = run_command(home.path(), "/decompress");
     assert_eq!(code, 1);
+    // One branch, not a disjunction: `stderr.contains("needs a block id") ||
+    // stderr.contains("needs a block id (`b3`)")` was equivalent to its left
+    // term (the right one CONTAINS it), so it could never change the outcome and
+    // the usage example the command ships — the part a user actually needs —
+    // was never asserted. Trimming the error to "needs a block id" went green.
     assert!(
-        stderr.contains("needs a block id") || stderr.contains("needs a block id (`b3`)"),
-        "the usage is said: {stderr}"
+        stderr.contains("needs a block id (`b3`) or an entry ref (`m00123`)"),
+        "the usage is said, example included: {stderr}"
     );
     let after = std::fs::read_to_string(&file).unwrap();
     let states = |body: &str| {

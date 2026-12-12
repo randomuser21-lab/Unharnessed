@@ -14,6 +14,11 @@
 //! - the recent tail is untouchable: the last [`RECENT_MESSAGES`] entries and
 //!   the last [`RECENT_TOKENS`] tokens. A range that reaches into it is
 //!   TRIMMED, not refused: the rest of the batch still folds;
+//! - so is the session's OPENING TASK STATEMENT: the first user entry of the
+//!   branch is the only copy of what the session was asked to do, so the kernel
+//!   keeps it visible itself instead of asking the prompt to (`protected.ts`
+//!   §3.3). A range that reaches into it is trimmed the same way, and the
+//!   readout never offers it;
 //! - a `compress`/`decompress` exchange is protected metadata — except the
 //!   [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest, which stay visible while older
 //!   ones become ordinary foldable content (refinement E), and except a
@@ -68,6 +73,11 @@
 //!     older one folds;
 //! 16. a failed compress exchange is NOT protected (it is not metadata);
 //! 17. `decompress` counts toward the same recency clock as `compress`.
+//! 17b. the branch's FIRST user entry is the task statement: a range that
+//!      reaches into it is trimmed with a note naming it, a batch made only of
+//!      it is refused by name, and `foldable_runs` never offers it. A branch
+//!      with no user row has no such zone; an entry already inside the recent
+//!      tail is trimmed once, by the tail's own note.
 //!
 //! Nested blocks (decision 5, objective rule 7):
 //! 18. a range that would fold part of an active block's coverage is refused
@@ -191,6 +201,12 @@ pub struct ServedEntry<'a> {
     /// The active compression block whose coverage already contains this
     /// entry, if any (the executor's block masks).
     pub covered_by: Option<&'a str>,
+    /// True only for a turn the USER typed ([`AgentMessage::User`]).
+    ///
+    /// [`Role::User`] is wider on purpose — bash, custom and compaction rows
+    /// render as user turns at the LLM boundary — so it cannot answer "which
+    /// entry is the task statement".
+    pub user_authored: bool,
 }
 
 impl ServedEntry<'_> {
@@ -226,6 +242,9 @@ pub struct OwnedEntry {
     pub media: Option<Media>,
     /// The active block whose coverage already contains this row, if any.
     pub covered_by: Option<String>,
+    /// True only for a turn the USER typed ([`AgentMessage::User`]); see
+    /// [`ServedEntry::user_authored`].
+    pub user_authored: bool,
 }
 
 impl OwnedEntry {
@@ -253,6 +272,7 @@ impl OwnedEntry {
             tool_failed: acp_exchange_failed(message),
             media: media_of(message),
             covered_by: covered_by.map(str::to_string),
+            user_authored: matches!(message, AgentMessage::User(_)),
         }
     }
 
@@ -268,6 +288,7 @@ impl OwnedEntry {
             tool_failed: self.tool_failed,
             media: self.media.clone(),
             covered_by: self.covered_by.as_deref(),
+            user_authored: self.user_authored,
         }
     }
 }
@@ -294,11 +315,19 @@ pub struct FoldableRun {
 /// ranges the planner then refused (`FullyProtected`, `TooSmall`, a straddled
 /// block). This function applies exactly what [`plan`] applies, in the same
 /// order: the recent tail ([`RECENT_MESSAGES`] rows and [`RECENT_TOKENS`]
-/// tokens), the [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live ACP exchanges,
-/// rows an active block already masks, media with no re-access handle, and —
-/// because a range that splits a tool pair is refused — a run is trimmed at
-/// any edge whose exchange mate it cannot contain. A run under
-/// [`MIN_COVERAGE_TOKENS`] is dropped: `compress` would refuse it.
+/// tokens), the session's opening task statement ([`protected_intent`]), the
+/// [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live ACP exchanges, rows an active
+/// block already masks, media with no re-access handle, and — because a range
+/// that splits a tool pair is refused — a run is trimmed at any edge whose
+/// exchange mate it cannot contain.
+///
+/// The coverage floor is applied where [`plan`] applies it — to the **sum of
+/// the runs one call sends**, never to a run on its own. Two runs of 700
+/// tokens are foldable together while neither is foldable alone, so dropping
+/// each one under [`MIN_COVERAGE_TOKENS`] here made the readout say "nothing to
+/// fold" about a batch `compress` accepts. When the runs together stay under
+/// the floor, none of them is recommended: that is the batch the model would
+/// send, and `compress` refuses it.
 ///
 /// The result names persisted refs in branch order and is a pure function of
 /// the branch, so two callers never disagree.
@@ -313,6 +342,11 @@ pub fn foldable_runs(branch: &[OwnedEntry]) -> Vec<FoldableRun> {
 fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
     let tail = protected_tail(branch);
     let exchanges = protected_exchanges(branch);
+    let intent = protected_intent(branch);
+    // One index per call: the mate map depends on the branch only, while
+    // `push_run` used to rebuild it for every run (perf C9: r x O(n) hashing
+    // for one answer).
+    let mates = mates_by_exchange(branch);
     let mut runs: Vec<FoldableRun> = Vec::new();
     let mut run: Option<(usize, usize)> = None;
     for at in 0..branch.len() {
@@ -320,6 +354,7 @@ fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
         let foldable = entry.covered_by.is_none()
             && !tail.contains(&at)
             && !exchanges.contains(&at)
+            && !intent.contains(&at)
             && !matches!(entry.media, Some(Media::Unrecoverable));
         if foldable {
             run = Some(match run {
@@ -329,19 +364,30 @@ fn foldable_runs_of(branch: &[ServedEntry<'_>]) -> Vec<FoldableRun> {
             continue;
         }
         if let Some((start, end)) = run.take() {
-            push_run(branch, start, end, &mut runs);
+            push_run(branch, start, end, &mates, &mut runs);
         }
     }
     if let Some((start, end)) = run {
-        push_run(branch, start, end, &mut runs);
+        push_run(branch, start, end, &mates, &mut runs);
+    }
+    // The floor on the batch (C5): the runs are advertised as one call.
+    let total: u64 = runs.iter().map(|run| run.tokens).sum();
+    if total < u64::from(MIN_COVERAGE_TOKENS) {
+        return Vec::new();
     }
     runs
 }
 
 /// Trim one candidate run at any edge whose tool-pair mate it cannot hold,
-/// then keep it when it still pays for a summary.
-fn push_run(branch: &[ServedEntry<'_>], start: usize, end: usize, runs: &mut Vec<FoldableRun>) {
-    let mates = mates_by_exchange(branch);
+/// then keep it. The coverage floor is NOT applied here (C5): it belongs to the
+/// batch, see [`foldable_runs_of`].
+fn push_run(
+    branch: &[ServedEntry<'_>],
+    start: usize,
+    end: usize,
+    mates: &HashMap<&str, Vec<usize>>,
+    runs: &mut Vec<FoldableRun>,
+) {
     let (mut start, mut end) = (start, end);
     loop {
         if start > end {
@@ -367,9 +413,6 @@ fn push_run(branch: &[ServedEntry<'_>], start: usize, end: usize, runs: &mut Vec
         .iter()
         .map(|entry| u64::from(entry.tokens))
         .sum();
-    if tokens < u64::from(MIN_COVERAGE_TOKENS) {
-        return;
-    }
     runs.push(FoldableRun {
         start_ref: branch[start].id.to_string(),
         end_ref: branch[end].id.to_string(),
@@ -378,8 +421,19 @@ fn push_run(branch: &[ServedEntry<'_>], start: usize, end: usize, runs: &mut Vec
     });
 }
 
+/// How many times [`mates_by_exchange`] ran on this thread, so a test can pin
+/// that the index is built once per call and not once per run (perf C9). One
+/// counter per thread keeps the proof clean when the suite runs tests in
+/// parallel.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATES_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Every row index grouped by the exchange id it belongs to.
 fn mates_by_exchange<'a>(branch: &'a [ServedEntry<'_>]) -> HashMap<&'a str, Vec<usize>> {
+    #[cfg(test)]
+    MATES_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
     let mut mates: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, entry) in branch.iter().enumerate() {
         if let Some(id) = entry.tool_call_id {
@@ -573,6 +627,14 @@ pub enum Adjustment {
         /// The protected entries that stay visible.
         references: Vec<String>,
     },
+    /// Entries were removed because they are the session's opening task
+    /// statement (fidelity C7).
+    TrimmedIntent {
+        /// The range as requested.
+        range: String,
+        /// The protected entries that stay visible.
+        references: Vec<String>,
+    },
     /// Entries were removed because they belong to a live ACP exchange.
     TrimmedExchange {
         /// The range as requested.
@@ -657,6 +719,11 @@ impl Adjustment {
             Self::TrimmedRecent { range, references } => format!(
                 "Range {range}: {} stays visible outside the block (the last {RECENT_MESSAGES} \
                  messages and {RECENT_TOKENS} tokens are never folded). Do not target them again.",
+                quoted(references)
+            ),
+            Self::TrimmedIntent { range, references } => format!(
+                "Range {range}: {} stays visible outside the block (the session's first user \
+                 message is the task statement and is never folded). Do not target it again.",
                 quoted(references)
             ),
             Self::TrimmedExchange { range, references } => format!(
@@ -749,9 +816,10 @@ pub enum Refusal {
     /// Protection left nothing to fold.
     #[error(
         "Nothing foldable in this call — every requested message is protected or already folded: \
-         the last {RECENT_MESSAGES} messages and {RECENT_TOKENS} tokens stay visible, and a \
-         compress/decompress exchange stays visible while it is recent. Nothing was folded. \
-         Target older content, or continue your task without compressing"
+         the session's first user message (the task statement), the last {RECENT_MESSAGES} \
+         messages and {RECENT_TOKENS} tokens stay visible, and a compress/decompress exchange \
+         stays visible while it is recent. Nothing was folded. Target older content, or continue \
+         your task without compressing"
     )]
     FullyProtected,
     /// Blocked media left nothing to fold.
@@ -853,8 +921,10 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
 
     let tail = protected_tail(branch);
     let exchanges = protected_exchanges(branch);
+    let intent = protected_intent(branch);
     let mut protected = tail.clone();
     protected.extend(exchanges.iter().copied());
+    protected.extend(intent.iter().copied());
 
     let mut adjustments: Vec<Adjustment> =
         plan.notes.iter().map(Adjustment::from_range_note).collect();
@@ -879,11 +949,18 @@ pub fn plan(branch: &[ServedEntry<'_>], request: Decision) -> Result<Outcome, Re
         // Protection: trim the tail, then the live ACP exchanges. A trim can
         // only remove entries, so one pass per zone is enough.
         let mut kept: Vec<usize> = (widened.start..=widened.end).collect();
-        let (trimmed_recent, trimmed_exchange) = take_protected(&mut kept, &tail, &exchanges);
+        let (trimmed_recent, trimmed_exchange, trimmed_intent) =
+            take_protected(&mut kept, &tail, &exchanges, &intent);
         if !trimmed_recent.is_empty() {
             adjustments.push(Adjustment::TrimmedRecent {
                 range: requested.clone(),
                 references: refs(branch, &trimmed_recent),
+            });
+        }
+        if !trimmed_intent.is_empty() {
+            adjustments.push(Adjustment::TrimmedIntent {
+                range: requested.clone(),
+                references: refs(branch, &trimmed_intent),
             });
         }
         if !trimmed_exchange.is_empty() {
@@ -1147,6 +1224,22 @@ fn protected_tail(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
     tail
 }
 
+/// The session's opening task statement: its FIRST user entry, wherever it
+/// sits on the branch.
+///
+/// The paper's kernel enforces this floor itself (`kernel/src/protected.ts`,
+/// §3.3) instead of leaving the rule to the prompt: the first user message is
+/// the only copy of what the session was asked to do, and a fold consumes it
+/// into a summary plus a `decompress` the model does not spontaneously reach
+/// for. A branch with no user row (a resumed or synthetic context) has no
+/// intent zone at all.
+fn protected_intent(branch: &[ServedEntry<'_>]) -> HashSet<usize> {
+    branch
+        .iter()
+        .position(|entry| entry.user_authored)
+        .map_or_else(HashSet::new, |at| HashSet::from([at]))
+}
+
 /// Entries of the [`COMPRESS_EXCHANGE_KEEP_RECENT`] newest live
 /// `compress`/`decompress` exchanges. A failed exchange is never protected
 /// (it is refuse, not metadata), whichever of its halves is asked about.
@@ -1201,21 +1294,27 @@ fn take_protected(
     kept: &mut Vec<usize>,
     tail: &HashSet<usize>,
     exchanges: &HashSet<usize>,
-) -> (Vec<usize>, Vec<usize>) {
+    intent: &HashSet<usize>,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut recent = Vec::new();
     let mut exchange = Vec::new();
+    let mut statement = Vec::new();
     kept.retain(|at| {
         let is_recent = tail.contains(at);
         let is_exchange = exchanges.contains(at);
+        let is_intent = intent.contains(at);
         if is_recent {
             recent.push(*at);
         }
         if is_exchange && !is_recent {
             exchange.push(*at);
         }
-        !is_recent && !is_exchange
+        if is_intent && !is_recent && !is_exchange {
+            statement.push(*at);
+        }
+        !is_recent && !is_exchange && !is_intent
     });
-    (recent, exchange)
+    (recent, exchange, statement)
 }
 
 /// The reference of the first kept entry whose tool mate exists on the branch
@@ -1389,6 +1488,7 @@ mod tests {
         failed: bool,
         media: Option<Media>,
         covered: Option<String>,
+        user_authored: bool,
     }
 
     impl Spec {
@@ -1402,6 +1502,7 @@ mod tests {
                 failed: false,
                 media: None,
                 covered: None,
+                user_authored: false,
             }
         }
 
@@ -1420,6 +1521,12 @@ mod tests {
 
         fn failed(mut self) -> Self {
             self.failed = true;
+            self
+        }
+
+        fn user(mut self) -> Self {
+            self.role = Role::User;
+            self.user_authored = true;
             self
         }
 
@@ -1475,6 +1582,7 @@ mod tests {
                 tool_failed: spec.failed,
                 media: spec.media.clone(),
                 covered_by: spec.covered.as_deref(),
+                user_authored: spec.user_authored,
             })
             .collect()
     }
@@ -2021,6 +2129,245 @@ mod tests {
         let plan = fold(&specs, "m00019–m00024, m00001–m00005", 20);
         assert_eq!(plan.coverage.len(), 1);
         assert!(ids(&plan).len() >= 5);
+    }
+
+    /// Two runs of ~700 tokens separated by one unfoldable media row, then a
+    /// recent tail large enough that neither run falls into it.
+    fn two_small_runs() -> Vec<Spec> {
+        let mut specs = plain(8, 350);
+        specs[2] = Spec::new("m00003", 100).media(Media::Unrecoverable);
+        for at in 5..8 {
+            specs[at] = Spec::new(specs[at].id.clone(), 2_000);
+        }
+        specs
+    }
+
+    fn runs_of(specs: &[Spec]) -> Vec<(String, String, u64)> {
+        super::foldable_runs_of(&view(specs))
+            .into_iter()
+            .map(|run| (run.start_ref, run.end_ref, run.tokens))
+            .collect()
+    }
+
+    // 31 (arch C5): the coverage floor is the BATCH's, not each run's. Two runs
+    // of 700 tokens are foldable together while neither is alone, so a per-run
+    // floor made the readout say "nothing to fold" about a batch `compress`
+    // accepts. Failure list: (a) two 700-token runs dropped separately, (b) the
+    // batch of both refused, (c) one 700-token run advertised alone, (d) three
+    // 500-token runs summing above the floor.
+    #[test]
+    fn f31_the_coverage_floor_is_the_batchs_not_each_runs() {
+        let specs = two_small_runs();
+        // (a) both runs are advertised…
+        assert_eq!(
+            runs_of(&specs),
+            vec![
+                ("m00001".to_string(), "m00002".to_string(), 700),
+                ("m00004".to_string(), "m00005".to_string(), 700),
+            ]
+        );
+        // …they are under the floor SEPARATELY…
+        for request in ["m00001–m00002", "m00004–m00005"] {
+            assert!(
+                ranges(&specs, request, 20).is_none(),
+                "a 700-token run alone must stay refused: {request}"
+            );
+        }
+        // …and the batch of both is exactly what the tool accepts.
+        let plan = fold(&specs, "m00001–m00002, m00004–m00005", 20);
+        assert_eq!(plan.covered_tokens, 1_400);
+
+        // (c) one 700-token run alone, total under the floor: nothing is
+        // advertised, because the batch IS that run and `compress` refuses it.
+        let lone = vec![
+            Spec::new("m00001", 350),
+            Spec::new("m00002", 350),
+            Spec::new("m00003", 100).media(Media::Unrecoverable),
+            Spec::new("m00004", 2_000),
+            Spec::new("m00005", 2_000),
+            Spec::new("m00006", 2_000),
+        ];
+        assert_eq!(runs_of(&lone), Vec::new(), "one small run is not foldable");
+        assert!(ranges(&lone, "m00001–m00002", 20).is_none());
+
+        // (d) three 500-token runs: 1 500 together, 500 each.
+        let three = vec![
+            Spec::new("m00001", 500),
+            Spec::new("m00002", 100).media(Media::Unrecoverable),
+            Spec::new("m00003", 500),
+            Spec::new("m00004", 100).media(Media::Unrecoverable),
+            Spec::new("m00005", 500),
+            Spec::new("m00006", 2_000),
+            Spec::new("m00007", 2_000),
+            Spec::new("m00008", 2_000),
+        ];
+        assert_eq!(
+            runs_of(&three)
+                .iter()
+                .map(|(start, _, tokens)| (start.as_str(), *tokens))
+                .collect::<Vec<_>>(),
+            vec![("m00001", 500), ("m00003", 500), ("m00005", 500)]
+        );
+        for request in ["m00001", "m00003", "m00005"] {
+            assert!(
+                ranges(&three, request, 20).is_none(),
+                "{request} is under the floor"
+            );
+        }
+        assert_eq!(
+            fold(&three, "m00001, m00003, m00005", 20).covered_tokens,
+            1_500
+        );
+    }
+
+    // 33 (fidelity C7): the session's FIRST user message is the task
+    // statement. The paper's kernel enforces that floor itself
+    // (`kernel/src/protected.ts`, §3.3), rather than asking the model to leave
+    // it out of the range. The range is TRIMMED and the receipt names the
+    // entry, like the recent tail. Failure cases: (a) the intent is folded,
+    // (b) the intent is folded under a TrimmedRecent/TrimmedExchange label
+    // that does not say why, (c) a batch made only of the intent is a success
+    // no-op instead of a named refusal, (d) the readout advertises a run that
+    // covers the intent, (e) a branch without any user row changes behaviour,
+    // (f) an intent inside the recent tail is trimmed twice, (g) the loss is
+    // paid with a bigger summary instead of the floor: the trim still leaves
+    // the token floor to judge the batch, (h) the SECOND user message folds.
+    #[test]
+    fn f33_the_first_user_message_is_never_folded() {
+        let mut specs = plain(60, 300);
+        // (a)+(b)+(h): the first user row is the intent, a later one is an
+        // ordinary turn.
+        // Big enough that `range.rs` accepts it as a batch on its own (the
+        // floor there is a token count too).
+        specs[0] = Spec::new("m00001", 2_000).user();
+        specs[30] = Spec::new("m00031", 300).user();
+        let plan = fold(&specs, "m00001\u{2013}m00010", 400);
+        assert_eq!(
+            ids(&plan),
+            vec![
+                "m00002", "m00003", "m00004", "m00005", "m00006", "m00007", "m00008", "m00009",
+                "m00010"
+            ]
+        );
+        assert_eq!(
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedIntent { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
+            Some(vec!["m00001".to_string()])
+        );
+        // (h) a later user turn is not the intent: it folds.
+        assert!(ids(&fold(&specs, "m00031\u{2013}m00040", 400)).contains(&"m00031"));
+
+        // (c) the batch IS the intent: refused by name, never a no-op.
+        assert_eq!(decide(&specs, "m00001", 20), Err(Refusal::FullyProtected));
+
+        // (d) the readout never advertises a run covering the intent, and the
+        // first run it does advertise is the one `compress` accepts.
+        let runs = runs_of(&specs);
+        assert_eq!(
+            runs.first().map(|run| run.0.as_str()),
+            Some("m00002"),
+            "{runs:?}"
+        );
+        let (start, end, _) = runs[0].clone();
+        assert!(ids(&fold(&specs, &format!("{start}\u{2013}{end}"), 400)).contains(&"m00002"));
+
+        // (e) a branch with no user row: unchanged, the head still folds.
+        let all_assistant = plain(60, 300);
+        assert_eq!(runs_of(&all_assistant)[0].0, "m00001");
+        assert!(ids(&fold(&all_assistant, "m00001\u{2013}m00010", 400)).contains(&"m00001"));
+    }
+
+    // 33b: an intent already inside the recent tail is trimmed ONCE, under the
+    // label that already covers it (f), and a range trimmed under the token
+    // floor is refused as too small, never padded (g).
+    #[test]
+    fn f34_the_intent_zone_does_not_double_count_or_pad() {
+        // (f) a branch short enough that its whole content is inside the
+        // 5 000-token tail is refused as protected — the tail is unchanged by
+        // the intent zone, and nothing is trimmed twice.
+        let mut small = plain(4, 500);
+        small[0] = Spec::new("m00001", 500).user();
+        assert_eq!(
+            decide(&small, "m00001\u{2013}m00004", 20),
+            Err(Refusal::FullyProtected)
+        );
+
+        // (g) the floor stays in TOKENS on what the trim leaves: 300 + 3 x 350
+        // clears 1 250 before the trim and falls under it after.
+        let mut specs = plain(40, 300);
+        specs[0] = Spec::new("m00001", 300).user();
+        for spec in specs.iter_mut().take(4).skip(1) {
+            spec.tokens = 350;
+        }
+        assert!(matches!(
+            decide(&specs, "m00001\u{2013}m00004", 20),
+            Err(Refusal::TooSmall { .. })
+        ));
+    }
+
+    // 33c: the intent is the first USER-AUTHORED row, not the first row the
+    // LLM boundary renders as a user turn. `Role::User` covers bash, custom and
+    // compaction rows too, so reading the intent off the role would protect a
+    // tool echo forever and leave the real task statement foldable.
+    #[test]
+    fn f35_a_rendered_user_row_is_not_the_task_statement() {
+        let mut specs = plain(60, 300);
+        // A row that renders as a user turn but that the user never typed.
+        specs[0].role = Role::User;
+        // The session's real first user turn, a few rows later.
+        specs[2] = Spec::new("m00003", 300).user();
+        let plan = fold(&specs, "m00001\u{2013}m00010", 400);
+        assert!(
+            ids(&plan).contains(&"m00001"),
+            "a bash/custom row folds like any other: {:?}",
+            ids(&plan)
+        );
+        assert!(
+            !ids(&plan).contains(&"m00003"),
+            "the task statement stays visible: {:?}",
+            ids(&plan)
+        );
+        assert_eq!(
+            plan.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment {
+                    Adjustment::TrimmedIntent { references, .. } => Some(references.clone()),
+                    _ => None,
+                }),
+            Some(vec!["m00003".to_string()])
+        );
+    }
+
+    // 32 (perf C9): the tool-pair index depends on the branch only, so it is
+    // built ONCE per call, not once per run. Failure: a fixture with 50 runs
+    // paying 50 rebuilds (measured through the counter, not by timing).
+    #[test]
+    fn f32_the_mate_index_is_built_once_per_call() {
+        // 50 runs, each separated by an unfoldable media row, so `push_run`
+        // runs 50 times; plus a 6 000-token tail that keeps the runs out of the
+        // recent zone. Each run is 1 500 tokens so the OLD per-run floor kept
+        // all 50 and the counter (not the run count) is what the test measures.
+        let mut specs: Vec<Spec> = Vec::new();
+        for at in 0..50 {
+            specs.push(Spec::new(format!("m{:05}", 2 * at + 1), 1_500));
+            specs.push(Spec::new(format!("m{:05}", 2 * at + 2), 100).media(Media::Unrecoverable));
+        }
+        for at in 0..3 {
+            specs.push(Spec::new(format!("m{:05}", 200 + at), 2_000));
+        }
+        let views = view(&specs);
+        super::MATES_BUILDS.with(|count| count.set(0));
+        let runs = super::foldable_runs_of(&views);
+        assert_eq!(runs.len(), 50, "the fixture must produce 50 runs");
+        assert_eq!(
+            super::MATES_BUILDS.with(std::cell::Cell::get),
+            1,
+            "the mate index is rebuilt once per run"
+        );
     }
 
     /// A hand-built `range.rs` plan, for the defensive checks the real parser
