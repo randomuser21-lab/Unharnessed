@@ -426,7 +426,7 @@ pub(super) fn allows_plaintext_http(host: &str) -> bool {
 /// is wider than `Ipv4Addr::is_private` (RFC1918 only) and narrower than a
 /// blanket "non-global" rule (it excludes CGNAT 100.64/10 and multicast).
 fn python_private_v4(v4: std::net::Ipv4Addr) -> bool {
-    let [a, b, c, d] = v4.octets();
+    let [a, b, _, d] = v4.octets();
     let prefix = |bytes: &[u8]| v4.octets()[..bytes.len()] == bytes[..];
     a == 0
         || prefix(&[10])
