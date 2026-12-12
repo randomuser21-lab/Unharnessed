@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::canvas::Canvas;
 use crate::cell::{python, summary};
 use crate::chat::{Chat, Item, Kind, Ran, Stream, Tone, ToolStatus, Turn, TurnState};
-use crate::connect::{self, Spot};
+use crate::connect::Spot;
 use crate::draft::Laid;
 use crate::float;
 use crate::fold::Fold;
@@ -21,8 +21,6 @@ use crate::mention::{mentions, name_of, Paths};
 use crate::message::Attached;
 use crate::motion::{breathe, progress, spinner, FADE_IN, FOLD};
 use crate::pick::{self, Entry};
-use crate::settings;
-use crate::skills;
 use crate::slash;
 use crate::text::{fit, glyphs, width, wrap, wrap_hard, Glyph, Ink};
 use crate::theme::{sunk, ACCENT, INK, PYTHON_BLUE, RAISED, RAISED_2};
@@ -62,27 +60,6 @@ pub(crate) fn draw(
     if let Some(history) = &ui.history {
         header(canvas, ui, false);
         return history::draw(canvas, chat, ui, history, now);
-    }
-    if let Some(skills) = &ui.skills {
-        header(canvas, ui, false);
-        return skills::draw(canvas, chat, ui, skills);
-    }
-    if let Some(sheet) = &ui.sheet {
-        header(canvas, ui, false);
-        let mut screen = settings::draw(canvas, chat, ui, sheet);
-        // The models' menu opens over the page, for a key that holds a model.
-        if let Some(pick) = &ui.pick {
-            let area = (
-                MARGIN,
-                TOP + 2,
-                h.saturating_sub(1),
-                connect::column(canvas),
-            );
-            if let Some((_, spots)) = pick::draw(canvas, pick, chat, ui, area) {
-                screen.spots.extend(spots);
-            }
-        }
-        return screen;
     }
     // The rows the pointer can lift are taken again as this page is painted.
     kept.heads.clear();
@@ -204,16 +181,26 @@ fn over(
         (None, None, Some(menu)) => self::menu(canvas, menu, ui, area),
         (None, None, None) => None,
     };
+    let open = menu.is_some();
     if let Some((first, picks)) = menu {
         // A click on it is not one on the line it covers.
         hits.retain(|hit| hit.y < first);
         spots.extend(picks);
         covered = Some(first);
     }
-    // The read-only plan panel, over the conversation's last rows: the plan
-    // the session holds, read when a signal said it may have changed and
-    // never here, on the frame path.
-    if ui.todo {
+    // The agent's skills panel, over the conversation's last rows, in place
+    // of the plan's own. A menu opened over the message box is the nearer of
+    // the two: the panel stands down while one is open.
+    if ui.skills && !open {
+        if let Some((first, landed)) = crate::skills::draw(canvas, chat, ui, area) {
+            hits.retain(|hit| hit.y < first);
+            spots.extend(landed);
+            covered = Some(covered.map_or(first, |covered: u16| covered.min(first)));
+        }
+    } else if ui.todo {
+        // The read-only plan panel, over the conversation's last rows: the plan
+        // the session holds, read when a signal said it may have changed and
+        // never here, on the frame path.
         chat.plan.refresh(chat.saved.as_ref());
         if let Some(first) = crate::todo::draw(canvas, chat.plan.state(), area) {
             hits.retain(|hit| hit.y < first);

@@ -9,10 +9,11 @@
 //! says when it holds an earlier message being changed; a message of the
 //! conversation shows its images by their names, and a click on it brings
 //! it back to be changed. The saved conversations (`history`) take
-//! the conversation's place while they are open, and so does the agent's
-//! settings (`settings`), with the models' menu over them for a key that
-//! holds one. Everything drawn is a function of the conversation, what the
-//! user set on the screen, and the clocks.
+//! the conversation's place while they are open, with the models' menu
+//! over them for a key that holds one; the plan and the skills open as
+//! panels over the conversation (`todo`, `skills`). Everything drawn is a
+//! function of the conversation, what the user set on the screen, and the
+//! clocks.
 
 mod draw;
 mod hit;

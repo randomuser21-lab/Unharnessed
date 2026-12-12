@@ -1,11 +1,12 @@
 //! The agent's settings as it tells them over its `_unharnessed/settings/get`
-//! and `_unharnessed/settings/set` methods
-//! (`crates/uh-daemon/src/acp/settings.rs`): the effective settings (global
-//! file with project overrides), their defaults, the keys whose change the
-//! agent applies when it next starts, the load errors, and the writes the
-//! screen makes. The screen itself is `settings/screen.rs`; the chat and the
-//! renderer read these values too, for images.
+//! method (`crates/uh-daemon/src/acp/settings.rs`): the effective settings
+//! (global file with project overrides), their defaults, the keys whose
+//! change the agent applies when it next starts, and the load errors. The
+//! TUI reads them and never writes one: the chat and the renderer read
+//! `images.autoResize` and `images.blockImages` to know how to take an
+//! image.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -13,14 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::json::{Given, Object};
 
-pub(crate) mod screen;
-
-pub(crate) use screen::{draw, Cursor, Sheet, Widget};
-
 pub(crate) const GET: &str = "_unharnessed/settings/get";
-/// Writes one key into the agent's global settings file: `{ key, value }`.
-/// The agent validates it, so the screen writes no rule of its own.
-pub(crate) const SET: &str = "_unharnessed/settings/set";
 
 /// A settings file the agent could not read whole, with the scope it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +36,7 @@ pub(crate) struct View {
     /// agent lists them — not a list the client keeps.
     pub restart: Vec<String>,
     /// The files that could not be read whole: a corrupt file must not look
-    /// like a fresh install, so the screen says it instead of the defaults.
+    /// like a fresh install, so its error is kept rather than the defaults.
     pub errors: Vec<LoadError>,
 }
 
@@ -55,8 +49,7 @@ enum Sent {
 }
 
 /// The requests a screen sent and has not heard back of, and what the agent
-/// refused of its writes: `/settings` and `/skills` are one machine over two
-/// views.
+/// refused of its writes: `/skills` writes through this too.
 #[derive(Default)]
 pub(crate) struct Asked {
     /// What the agent refused of a write, by the key it named: it stands
@@ -145,13 +138,10 @@ pub(crate) struct Settings {
     pub unread: Option<String>,
     /// The requests we sent, and the writes the agent refused.
     pub asked: Asked,
-    /// A write was answered: the settings are to be read again, the agent's
-    /// answer being the truth rather than what the screen hoped.
-    reread: bool,
 }
 
-/// The answer to `settings/get` — and to `settings/set`, which answers alike
-/// — as the agent writes it (`crates/uh-daemon/src/acp/settings.rs`).
+/// The answer to `settings/get` as the agent writes it
+/// (`crates/uh-daemon/src/acp/settings.rs`).
 #[derive(Debug, Default, Deserialize)]
 struct Answer {
     /// Each key's value in the file; `null` when unset. The values stay
@@ -207,8 +197,8 @@ fn view(result: &Value) -> Option<View> {
 }
 
 impl Settings {
-    /// What the screen shows for `key`: the file's value, else what the
-    /// agent uses without one.
+    /// What the agent holds for `key`: the file's value, else what the agent
+    /// uses without one.
     #[must_use]
     pub(crate) fn value(&self, key: &str) -> &Value {
         let Some(view) = &self.view else {
@@ -227,7 +217,8 @@ impl Settings {
 
     /// A request the client sent; answers whether it was one of these.
     pub(crate) fn sent(&mut self, id: i64, method: &str, params: &Value) -> bool {
-        self.asked.sent(id, method, (GET, SET, "key"), params)
+        // A read, and no write: the screen is gone, and the TUI writes nothing.
+        self.asked.sent(id, method, (GET, "", "key"), params)
     }
 
     /// The answer to request `id`: `None` when it was not one of these,
@@ -237,29 +228,60 @@ impl Settings {
         self.unread = (!read).then(|| "The agent's settings could not be read.".to_string());
         Some(read)
     }
+}
 
-    /// The answer to a write: `None` when the request was not one of ours,
-    /// else whether the agent refused it (and why, in `asked.refused`).
-    ///
-    /// The answer carries the settings as they are now: it is taken as they
-    /// are, and the screen reads them again — a value the screen hoped for is
-    /// never written into what it shows.
-    pub(crate) fn wrote(&mut self, id: i64, frame: &Value) -> Option<bool> {
-        let (refused, read) = self.asked.wrote(id, frame, view)?;
-        if !refused {
-            if let Some(read) = read {
-                self.view = Some(read);
-                self.unread = None;
-            }
-            self.reread = true;
-        }
-        Some(refused)
+/// The row a page's arrows are on, by its key, and where the page is in its
+/// rows: the skills' and the saved conversations' screens walk the same
+/// cursor.
+#[derive(Clone, Default)]
+pub(crate) struct Cursor {
+    /// The row the arrows are on, by its key: an answer to the agent keeps
+    /// the place.
+    pub chosen: Option<String>,
+    /// The first row in view, and whether the chosen row is to be brought into it.
+    top: Cell<usize>,
+    reveal: Cell<bool>,
+}
+
+impl Cursor {
+    /// The row Enter acts on: the one the arrows chose, while it shows; else
+    /// the first.
+    #[must_use]
+    pub(crate) fn on<'a, T>(&self, rows: &'a [T], key: impl Fn(&T) -> &str) -> Option<&'a T> {
+        let at = (rows
+            .iter()
+            .position(|row| Some(key(row)) == self.chosen.as_deref()))
+        .unwrap_or(0);
+        rows.get(at)
     }
 
-    /// Whether a write was answered since this was last asked: the settings
-    /// are to be read again then.
-    pub(crate) fn takes_reread(&mut self) -> bool {
-        std::mem::take(&mut self.reread)
+    /// The arrows: the chosen row moves `by` rows through `rows`.
+    pub(crate) fn step<T>(&mut self, by: isize, rows: &[T], key: impl Fn(&T) -> &str) {
+        let last = rows.len().saturating_sub(1);
+        let at = match rows
+            .iter()
+            .position(|row| Some(key(row)) == self.chosen.as_deref())
+        {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None => 0,
+        };
+        self.chosen = rows.get(at).map(|row| key(row).to_string());
+        self.reveal.set(true);
+    }
+
+    /// The screen's first row in view moves to `to`.
+    pub(crate) fn show(&mut self, to: usize) {
+        self.top.set(to);
+    }
+
+    /// The chosen row is to be brought into view, with what it opened on.
+    pub(crate) fn reveal(&mut self) {
+        self.reveal.set(true);
+    }
+
+    /// Where the page is in its rows, as `connect::page` takes it.
+    pub(crate) fn place(&self) -> (&Cell<usize>, &Cell<bool>) {
+        (&self.top, &self.reveal)
     }
 }
 
@@ -295,7 +317,7 @@ mod tests {
     }
 
     // A corrupt settings file must not read as a fresh install: the load
-    // error travels with the answer so the page can say the file is broken.
+    // error travels with the answer so the file's break is known.
     #[test]
     fn a_load_error_is_kept_with_the_view() {
         let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": {
@@ -316,68 +338,6 @@ mod tests {
                 scope: "global".to_string(),
                 message: "key must be a string at line 1 column 3".to_string(),
             }]
-        );
-    }
-
-    // How the answer to a write could be taken wrong: a refusal read as a
-    // write (the row would show a value the agent never took), the refusal
-    // kept after the key was written again, the settings not read again
-    // after a write, or a read's answer taken for a write's.
-    #[test]
-    fn a_write_shows_what_the_agent_refused_until_it_is_written_again() {
-        let mut settings = Settings::default();
-        assert!(settings.sent(1, GET, &json!({})));
-        assert_eq!(settings.answered(1, &told(&json!({}))), Some(true));
-        assert!(!settings.sent(2, "session/list", &json!({})));
-        // The agent refuses: the row keeps its old value and says why.
-        assert!(settings.sent(
-            2,
-            SET,
-            &json!({ "key": "compaction.preset", "value": "wild" })
-        ));
-        let refused = json!({ "jsonrpc": "2.0", "id": 2, "error": {
-            "code": -32602,
-            "message": "invalid params",
-            "data": { "details": "compaction.preset takes one of: balanced, aggressive, conservative" },
-        } });
-        assert_eq!(settings.wrote(2, &refused), Some(true));
-        assert_eq!(
-            settings
-                .asked
-                .refused
-                .get("compaction.preset")
-                .map(String::as_str),
-            Some("compaction.preset takes one of: balanced, aggressive, conservative")
-        );
-        assert!(!settings.takes_reread(), "a refusal changes nothing");
-        assert_eq!(settings.value("compaction.preset"), &Value::Null);
-        // The read's answer is not a write's, and the write's is not a read's.
-        assert!(settings.sent(9, GET, &json!({})));
-        assert_eq!(
-            settings.wrote(9, &json!({ "result": { "values": {}, "defaults": {} } })),
-            None,
-            "a read's answer is not a write's"
-        );
-        assert_eq!(settings.answered(9, &told(&json!({}))), Some(true));
-        // Written again and taken: the refusal goes and the settings are read again.
-        assert!(settings.sent(
-            3,
-            SET,
-            &json!({ "key": "compaction.preset", "value": "balanced" })
-        ));
-        let took = json!({ "jsonrpc": "2.0", "id": 3, "result": {
-            "values": { "compaction.preset": "balanced" },
-            "defaults": { "compaction.preset": "balanced" },
-            "restart": ["compaction.preset"],
-        } });
-        assert_eq!(settings.wrote(3, &took), Some(false));
-        assert!(!settings.asked.refused.contains_key("compaction.preset"));
-        assert!(settings.takes_reread());
-        assert!(!settings.takes_reread(), "the read is asked for once");
-        assert_eq!(settings.value("compaction.preset"), &json!("balanced"));
-        assert_eq!(
-            settings.view.as_ref().unwrap().restart,
-            ["compaction.preset"]
         );
     }
 

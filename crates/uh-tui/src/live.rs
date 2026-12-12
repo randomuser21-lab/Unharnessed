@@ -11,8 +11,7 @@
 //! saved conversations' screen: opening one, or a new one, lets go of the
 //! agent (it saves its kernel and exits on its own) and starts another on
 //! it, one conversation at a time. The agent's effective settings are read
-//! as it starts, for how it takes images, and the screen over them
-//! (`/settings`) reads and writes them through the same client. A message
+//! as it starts, for how it takes images; the TUI writes none of them. A message
 //! goes with the images
 //! attached to it (files dropped on the terminal, the paths a terminal types for them
 //! taken as such; the clipboard's image, at Ctrl+V or at a Cmd+V the
@@ -58,7 +57,6 @@ mod keys;
 mod menus;
 mod protocol;
 mod queue;
-mod setting;
 mod skills;
 mod switch;
 

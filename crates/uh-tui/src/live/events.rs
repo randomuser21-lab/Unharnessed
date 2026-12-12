@@ -52,7 +52,7 @@ impl Session {
     /// beside an open menu closes it. Answers whether the session goes on.
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> bool {
         let models = match &mut self.desk.ui.pick {
-            Some(Pick::Models(models) | Pick::Setting { models, .. }) => Some(models),
+            Some(Pick::Models(models)) => Some(models),
             _ => None,
         };
         if let Some(models) = models {
@@ -87,14 +87,10 @@ impl Session {
             line
         };
         let ui = &mut self.desk.ui;
-        if let Some((_, draft)) = (ui.sheet.as_mut()).and_then(|sheet| sheet.typing.as_mut()) {
-            // A count takes its digits: what else was pasted is left out.
-            let digits: String = line.chars().filter(char::is_ascii_digit).collect();
-            draft.insert(&digits);
-        } else if let Some(history) = &mut ui.history {
+        if let Some(history) = &mut ui.history {
             history.query.insert(&line);
             history.searched();
-        } else if let Some(Pick::Models(models) | Pick::Setting { models, .. }) = &mut ui.pick {
+        } else if let Some(Pick::Models(models)) = &mut ui.pick {
             models.query.insert(&line);
             models.searched();
         } else {

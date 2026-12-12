@@ -16,11 +16,8 @@ impl Session {
         if self.desk.ui.pick.is_some() {
             return self.pick_key(key);
         }
-        if self.desk.ui.sheet.is_some() {
-            return self.settings_key(key);
-        }
-        if self.desk.ui.skills.is_some() {
-            return self.skills_key(key);
+        if self.desk.ui.skills && self.skills_key(key) {
+            return true;
         }
         let offered = self.desk.ui.menu.is_some();
         let goes_on = self.desk.menu_key(key) || self.box_key(key);

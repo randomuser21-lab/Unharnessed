@@ -223,7 +223,7 @@ impl Desk {
         ui.past = Past::default();
         ui.waiting.clear();
         ui.rushed.clear();
-        (ui.top, ui.hover, ui.history, ui.pick) = (None, None, None, None);
+        (ui.top, ui.hover, ui.history, ui.pick, ui.skills) = (None, None, None, None, false);
         ui.panel_top = 0;
     }
 
@@ -298,14 +298,6 @@ impl Desk {
         self.screen.first = to;
         if let Some(history) = &mut self.ui.history {
             history.show(to);
-            return;
-        }
-        if let Some(sheet) = &mut self.ui.sheet {
-            sheet.show(to);
-            return;
-        }
-        if let Some(skills) = &mut self.ui.skills {
-            skills.show(to);
             return;
         }
         // At its end, it follows what comes.

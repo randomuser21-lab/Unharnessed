@@ -38,7 +38,7 @@ mod past;
 mod pick;
 mod providers;
 // The agent's effective settings: read by the chat and the renderer for
-// images, and written by the screen over them (`/settings`).
+// images.
 mod settings;
 mod skills;
 mod slash;

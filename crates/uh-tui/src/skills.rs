@@ -3,22 +3,22 @@
 //! (`crates/uh-daemon/src/acp/skills.rs`): every skill it resolves, the
 //! folders the global `skills` setting adds, what keeps a skill from
 //! loading, whether the next start loads other skills than the running
-//! agent has, and the toggles the screen makes. The screen itself is
+//! agent has, and the toggles the panel makes. The panel itself is
 //! `skills/screen.rs`.
 //!
 //! `enabled` is what the *next* start loads and `active` what the running
 //! agent has: the two disagree until the agent is started again, and that
-//! difference is what this screen must not flatten.
+//! difference is what this panel must not flatten.
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::json::{Given, Object};
-use crate::settings::Asked;
+use crate::settings::{Asked, Cursor};
 
 pub(crate) mod screen;
 
-pub(crate) use screen::{draw, Sheet};
+pub(crate) use screen::draw;
 
 /// Every skill the agent resolves, with its folders, problems and whether a
 /// restart changes them.
@@ -70,6 +70,8 @@ pub(crate) struct Skills {
     pub unread: Option<String>,
     /// The requests we sent, and the toggles the agent refused.
     pub asked: Asked,
+    /// The row the arrows are on in the panel, by the skill's file.
+    pub cursor: Cursor,
 }
 
 /// The answer to `skills/list` — and to `skills/set`, which answers alike —

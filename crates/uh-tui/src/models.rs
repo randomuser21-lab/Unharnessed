@@ -101,15 +101,6 @@ pub(crate) fn listed(option: &Value, known: &[Model]) -> Vec<Model> {
         .collect()
 }
 
-/// A model as the agent's settings name one: `provider/model-id`, the
-/// reference `_unharnessed/settings/set` takes (`Kind::Model` in the
-/// daemon). Not the option value, which is a JSON pair; both spellings are
-/// [`uh_types::acp::config_options::ModelPair`]'s to define.
-#[must_use]
-pub(crate) fn reference(model: &Model) -> String {
-    ModelPair::new(model.provider.clone(), model.id.clone()).reference()
-}
-
 /// The row of provider `id` that is in use.
 fn row<'a>(providers: &'a [Provider], id: &str) -> Option<&'a Provider> {
     let of = || providers.iter().filter(|row| row.key.id == id);

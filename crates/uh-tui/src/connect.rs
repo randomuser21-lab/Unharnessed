@@ -35,9 +35,6 @@ pub(crate) enum Spot {
     /// Beside the wordmark: a new conversation, and the saved ones.
     New,
     History,
-    /// A setting of the agent's, by the key's name: the row becomes the one
-    /// the arrows are on, and its widget acts.
-    Setting(String),
     /// A skill, by its file: the row becomes the one the arrows are on, and
     /// it is turned on or off through the agent.
     Skill(String),

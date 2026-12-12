@@ -84,7 +84,7 @@ pub(super) fn composer(
     }
     let caret = caret(RAISED);
     // While the models are searched, what is typed goes to their menu: the caret is there.
-    let writes = !matches!(ui.pick, Some(Pick::Models(_) | Pick::Setting { .. }));
+    let writes = !matches!(ui.pick, Some(Pick::Models(_)));
     if laid.rows.iter().all(Vec::is_empty) {
         // An agent that is gone asks for nothing: its placeholder says so.
         let placeholder = if chat.gone { GONE } else { PLACEHOLDER };
@@ -488,7 +488,7 @@ fn bar(chat: &Chat, room: usize, ui: &Ui) -> (Vec<Glyph>, Vec<(usize, usize, Spo
     let models = !chat.models.is_empty();
     let efforts = chat.efforts.len() > 1;
     let model = {
-        let open = matches!(ui.pick, Some(Pick::Models(_) | Pick::Setting { .. }));
+        let open = matches!(ui.pick, Some(Pick::Models(_)));
         let name = chat.model.as_deref().unwrap_or_default();
         chip(
             glyphs(name, Ink::of(INK, 0.88), 0),

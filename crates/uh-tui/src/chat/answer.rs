@@ -123,8 +123,7 @@ impl Chat {
             }
             Some(true) => {}
             None => {
-                let theirs = self.settings.wrote(id, frame).is_some()
-                    || self.skills.answered(id, frame).is_some()
+                let theirs = self.skills.answered(id, frame).is_some()
                     || self.skills.wrote(id, frame).is_some();
                 // The agent's provider rows say which providers have a key:
                 // the bar says it again of the model in use.
