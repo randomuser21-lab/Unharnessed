@@ -66,6 +66,9 @@ fn each_command_page_names_its_own_command() {
         (vec!["mcp", "-h"], "Manage user MCP servers"),
         (vec!["mcp", "list", "--help"], "List user MCP servers"),
         (vec!["model", "--help"], "Inspect available models"),
+        // A page must not be blocked by an argument the page describes.
+        (vec!["mcp", "add", "--help"], "Add an HTTP or stdio MCP server"),
+        (vec!["mcp", "get", "--help"], "Show a user MCP server"),
     ];
     for (args, expected) in cases {
         let (stdout, _, code) = run(&args);
@@ -99,6 +102,17 @@ fn a_parent_command_without_a_verb_names_its_own_verbs() {
     assert!(
         stderr.contains("A command is required: list"),
         "model lists its own verb, got: {stderr}"
+    );
+}
+
+#[test]
+fn asking_for_a_page_does_not_require_that_commands_arguments() {
+    // `mcp add` needs a NAME to run; `mcp add --help` asks what it needs.
+    let (_, stderr, code) = run(&["mcp", "add"]);
+    assert_eq!(code, 1, "running it without the argument still fails");
+    assert!(
+        stderr.contains("Missing required argument: <NAME>"),
+        "got: {stderr}"
     );
 }
 
