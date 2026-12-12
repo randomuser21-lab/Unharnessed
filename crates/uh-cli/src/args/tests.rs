@@ -170,34 +170,6 @@ fn end_of_options_marker() {
     assert_eq!(parsed.messages, vec!["-x", "--mode"]);
 }
 
-#[test]
-fn positive_int_rejects_zero_and_text() {
-    let parsed = parse(&["--autonomous-max-turns", "0"]);
-    assert_eq!(
-        last_error(&parsed),
-        "--autonomous-max-turns must be a positive integer between 1 and u32::MAX (4294967295)"
-    );
-    let parsed = parse(&["--autonomous-max-turns", "abc"]);
-    assert_eq!(
-        last_error(&parsed),
-        "--autonomous-max-turns must be a positive integer between 1 and u32::MAX (4294967295)"
-    );
-}
-
-#[test]
-fn positive_int_rejects_past_the_field_range() {
-    // 2**32: the u32 flags reject it out loud instead of silently
-    // truncating into the flag's u32 field.
-    let parsed = parse(&["--autonomous-max-turns", "4294967296"]);
-    assert_eq!(
-        last_error(&parsed),
-        "--autonomous-max-turns must be a positive integer between 1 and u32::MAX (4294967295)"
-    );
-    // The u64 flags accept the same value.
-    let parsed = parse(&["--autonomous-timeout-ms", "4294967296"]);
-    assert_eq!(parsed.autonomous_timeout_ms, Some(4_294_967_296));
-}
-
 // New clap-parsing paths (cases drawn from the review failure list): the
 // value tokenizing is clap's, so these guard the mapping onto `Args`.
 #[test]

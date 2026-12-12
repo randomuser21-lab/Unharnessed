@@ -141,9 +141,9 @@ pub(crate) async fn build_faux_engine_with(
     // seam): once the queued responses run out, the provider re-serves the
     // last response on every further call instead of erroring with "No more
     // faux responses queued". Opt-in for harnesses whose flow keeps calling
-    // the model past the script's depth (an autonomous continuation churn,
-    // or a summarizer arm that would otherwise starve the turn responses);
-    // the default stays the finite response budget.
+    // the model past the script's depth (a compaction arm that would
+    // otherwise starve the turn responses); the default stays the finite
+    // response budget.
     let repeat_last_response = script
         .get("repeatLastResponse")
         .and_then(serde_json::Value::as_bool)

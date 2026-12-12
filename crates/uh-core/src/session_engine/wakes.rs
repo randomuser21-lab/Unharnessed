@@ -316,7 +316,7 @@ fn create_dropped_notices_marker(
 }
 
 fn now_ms() -> u64 {
-    crate::autonomous::now_millis()
+    crate::session_engine::messages::now_millis()
 }
 
 impl SessionEngine {

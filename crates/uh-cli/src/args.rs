@@ -51,55 +51,6 @@ impl Diagnostic {
     }
 }
 
-/// Autonomous gate options, mirroring `runtimeAutonomousConfigFromArgs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AutonomousGates {
-    pub commands: Vec<String>,
-    pub max_retries: Option<u32>,
-    pub timeout_ms: Option<u64>,
-}
-
-/// The autonomous configuration inferred from the CLI flags.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AutonomousConfig {
-    pub max_continuations: Option<u32>,
-    pub max_turns: Option<u32>,
-    pub max_tokens: Option<u64>,
-    pub timeout_ms: Option<u64>,
-    pub gates: Option<AutonomousGates>,
-}
-
-impl AutonomousConfig {
-    /// Build the autonomous runtime config from parsed args; `None` when no
-    /// autonomous flag was given at all.
-    pub fn from_args(args: &Args) -> Option<AutonomousConfig> {
-        let has_autonomous_options = args.autonomous
-            || args.autonomous_gates.is_some()
-            || args.autonomous_gate_retries.is_some()
-            || args.autonomous_gate_timeout_ms.is_some()
-            || args.autonomous_max_continuations.is_some()
-            || args.autonomous_max_turns.is_some()
-            || args.autonomous_max_tokens.is_some()
-            || args.autonomous_timeout_ms.is_some();
-        if !has_autonomous_options {
-            return None;
-        }
-        let has_gate_options = args.autonomous_gates.is_some()
-            || args.autonomous_gate_retries.is_some()
-            || args.autonomous_gate_timeout_ms.is_some();
-        Some(AutonomousConfig {
-            max_continuations: args.autonomous_max_continuations,
-            max_turns: args.autonomous_max_turns,
-            max_tokens: args.autonomous_max_tokens,
-            timeout_ms: args.autonomous_timeout_ms,
-            gates: has_gate_options.then(|| AutonomousGates {
-                commands: args.autonomous_gates.clone().unwrap_or_default(),
-                max_retries: args.autonomous_gate_retries,
-                timeout_ms: args.autonomous_gate_timeout_ms,
-            }),
-        })
-    }
-}
 // The clap derive declaration of the argv surface (the flag list, arity
 // and help grouping) lives in the child module; `parse_args` and
 // `declared_flags` reach it through the `Cli` alias below.
@@ -119,7 +70,6 @@ pub struct Args {
     pub version: bool,
     pub no_session: bool,
     pub print: bool,
-    pub autonomous: bool,
     pub offline: bool,
     pub verbose: bool,
     /// `true` when `--resume` was given without a selector.
@@ -138,13 +88,6 @@ pub struct Args {
     pub session_dir: Option<String>,
     pub skills: Vec<String>,
     pub prompt_templates: Vec<String>,
-    pub autonomous_gates: Option<Vec<String>>,
-    pub autonomous_gate_retries: Option<u32>,
-    pub autonomous_gate_timeout_ms: Option<u64>,
-    pub autonomous_max_continuations: Option<u32>,
-    pub autonomous_max_turns: Option<u32>,
-    pub autonomous_max_tokens: Option<u64>,
-    pub autonomous_timeout_ms: Option<u64>,
     /// `--background-wait-ms`: how long `-p` waits for pending wakes.
     pub background_wait_ms: Option<u64>,
     /// The `--list-models` tri-state (None = absent, Some(None) = bare,
@@ -167,30 +110,6 @@ impl Args {
     /// True when `--resume` appeared.
     pub fn has_resume(&self) -> bool {
         self.resume_bare || self.resume.is_some()
-    }
-}
-
-fn parse_positive_u32(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u32> {
-    match value.trim().parse::<i128>() {
-        Ok(parsed) if parsed > 0 && parsed <= i128::from(u32::MAX) => u32::try_from(parsed).ok(),
-        _ => {
-            diagnostics.push(Diagnostic::error(format!(
-                "{flag} must be a positive integer between 1 and u32::MAX (4294967295)"
-            )));
-            None
-        }
-    }
-}
-
-fn parse_positive_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
-    match value.trim().parse::<i128>() {
-        Ok(parsed) if parsed > 0 && parsed <= i128::from(u64::MAX) => u64::try_from(parsed).ok(),
-        _ => {
-            diagnostics.push(Diagnostic::error(format!(
-                "{flag} must be a positive integer between 1 and u64::MAX (18446744073709551615)"
-            )));
-            None
-        }
     }
 }
 
@@ -278,7 +197,6 @@ pub fn parse_args(args: &[String]) -> Args {
     result.verbose = matches.get_flag("verbose");
     result.continue_ = matches.get_flag("continue_");
     result.no_session = matches.get_flag("no_session");
-    result.autonomous = matches.get_flag("autonomous");
     result.version = matches.get_flag("version");
     result.help = matches.get_flag("help");
 
@@ -350,58 +268,6 @@ pub fn parse_args(args: &[String]) -> Args {
             parse_u64(value, "--background-wait-ms", &mut result.diagnostics);
     }
 
-    // Autonomous numeric flags (each also flips `autonomous` on).
-    macro_rules! autonomous_u32 {
-        ($id:literal, $flag:literal, $field:ident) => {
-            if let Some(value) = matches.get_one::<String>($id) {
-                result.autonomous = true;
-                result.$field = parse_positive_u32(value, $flag, &mut result.diagnostics);
-            }
-        };
-    }
-    macro_rules! autonomous_u64 {
-        ($id:literal, $flag:literal, $field:ident) => {
-            if let Some(value) = matches.get_one::<String>($id) {
-                result.autonomous = true;
-                result.$field = parse_positive_u64(value, $flag, &mut result.diagnostics);
-            }
-        };
-    }
-    autonomous_u32!(
-        "autonomous_gate_retries",
-        "--autonomous-gate-retries",
-        autonomous_gate_retries
-    );
-    autonomous_u64!(
-        "autonomous_gate_timeout_ms",
-        "--autonomous-gate-timeout-ms",
-        autonomous_gate_timeout_ms
-    );
-    autonomous_u32!(
-        "autonomous_max_continuations",
-        "--autonomous-max-continuations",
-        autonomous_max_continuations
-    );
-    autonomous_u32!(
-        "autonomous_max_turns",
-        "--autonomous-max-turns",
-        autonomous_max_turns
-    );
-    autonomous_u64!(
-        "autonomous_max_tokens",
-        "--autonomous-max-tokens",
-        autonomous_max_tokens
-    );
-    autonomous_u64!(
-        "autonomous_timeout_ms",
-        "--autonomous-timeout-ms",
-        autonomous_timeout_ms
-    );
-    if let Some(values) = matches.get_many::<String>("autonomous_gate") {
-        result.autonomous = true;
-        result.autonomous_gates = Some(values.cloned().collect());
-    }
-
     if bare_dash {
         result
             .diagnostics
@@ -425,7 +291,6 @@ fn finish(result: Args) -> Args {
         verbose = result.verbose,
         offline = result.offline,
         list_models = result.list_models.is_some(),
-        autonomous = result.autonomous,
         messages = result.messages.len(),
         file_args = result.file_args.len(),
         diagnostics = result.diagnostics.len(),

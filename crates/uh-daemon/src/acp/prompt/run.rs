@@ -1,13 +1,11 @@
-//! The prompt turn's body: the engine admission, the autonomous continuation /
-//! compaction settle loop, and the session-command segments
-//! that run inside it.
+//! The prompt turn's body: the engine admission, the compaction settle loop,
+//! and the session-command segments that run inside it.
 
 use std::sync::Arc;
 
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use uh_core::autonomous::{AgentAutonomousStatus, AutonomousFollowUp};
 use uh_core::session_engine::session_commands::execute_session_command;
 use uh_core::session_engine::session_commands::SessionCommandParams;
 use uh_core::session_engine::{PromptOptions, PromptOutcome, StreamingBehavior};
@@ -21,16 +19,16 @@ use super::super::{events, internal_error, producer, AcpModeState};
 use super::settle::{cancelled_before_start, clear_prompt_slot, settle_turn};
 use super::turn::{admit_wake, retry_failed_turn, TurnStart};
 
-/// Hard ceiling on the settle loop's continuations: a backstop against a
-/// driver that re-mints an autonomous continuation without the
-/// transcript advancing. The non-progression guard below settles the
-/// common case (a continuation that appended nothing) on the next turn;
-/// this bound stops the pathological case where each re-mint still appends
-/// a fresh row, so the loop can never spin forever.
+/// Hard ceiling on the settle loop's boundary re-issues: a backstop against
+/// a compaction arm that re-issues the turn without the transcript
+/// advancing. The non-progression guard below settles the common case (a
+/// boundary that appended nothing) on the next turn; this bound stops the
+/// pathological case where each re-issue still appends a fresh row, so the
+/// loop can never spin forever.
 const MAX_SETTLE_CONTINUATIONS: u64 = 1024;
 
 /// One prompt turn: admission into the engine (a model turn or a session
-/// command), the autonomous continuation loop, and the correlated boundary /
+/// command), the compaction settle loop, and the correlated boundary /
 /// completion envelope in front of the response (a wake turn answers no
 /// request).
 #[allow(clippy::too_many_arguments)]
@@ -254,16 +252,12 @@ pub(super) async fn run_prompt_turn(
     }
 
     // The settled-turn outcome: the failure text (a failed turn errors the
-    // request), the autonomous stop, and whether the turn ran at all.
+    // request) and whether the turn ran at all.
     let mut turn_failure: Option<String> = None;
-    let mut autonomous_stop: Option<(
-        uh_core::autonomous::AutonomousStopReason,
-        Box<AgentAutonomousStatus>,
-    )> = None;
     let ran_model_turn;
 
     match admission {
-        // Session commands (compact/autonomous) never admit a
+        // Session commands (`/compact`) never admit a
         // model turn: the durable echo row replaces the user row. Execute
         // them and publish their namespaced events.
         Ok(PromptOutcome::SessionCommand(command)) => {
@@ -347,14 +341,15 @@ pub(super) async fn run_prompt_turn(
         mode.engine.session.agent().wait_for_idle().await;
     }
 
-    // The turn-settlement loop: classify each settled turn, run the
+    // The turn-settlement loop: classify each settled turn and run the
     // automatic compaction arms at its boundary (TS `_checkCompaction` at
-    // `agent_end`), then ask the autonomous driver what follows. A continuation runs as the next turn of the same
-    // prompt, so every boundary in the run hosts its arms.
-    // Two O(1) guards keep a re-minting driver from spinning the loop
-    // forever: a continuation ceiling, and a non-progression check that
-    // settles as soon as a continuation leaves the latest assistant
-    // message unchanged (the re-mint appended nothing to classify).
+    // `agent_end`). A boundary that re-issues the turn (the overflow arm's
+    // compact-and-retry, the threshold stop) runs as the next turn of the
+    // same prompt, so every boundary in the run hosts its arms.
+    // Two O(1) guards keep a re-issuing arm from spinning the loop forever:
+    // a re-issue ceiling, and a non-progression check that settles as soon
+    // as a re-issue leaves the latest assistant message unchanged (nothing
+    // was appended to classify).
     let mut continuations: u64 = 0;
     let mut last_progress_len: Option<usize> = None;
     loop {
@@ -379,11 +374,11 @@ pub(super) async fn run_prompt_turn(
             break;
         }
         // Non-progression guard: the transcript did not grow since the
-        // previous iteration, so the continuation re-minted without
-        // appending a turn (the latest assistant is unchanged). Settle
-        // instead of asking the driver again. The agent message count is
-        // a monotonic O(1) progress signal: every continuation that ran a
-        // turn appended rows and moved it.
+        // previous iteration, so the boundary re-issued the turn without
+        // appending one (the latest assistant is unchanged). Settle
+        // instead of re-issuing again. The agent message count is a
+        // monotonic O(1) progress signal: every re-issued turn appended
+        // rows and moved it.
         let progress_len = mode.engine.session.agent().state().await.messages.len();
         if last_progress_len == Some(progress_len) {
             break;
@@ -462,52 +457,11 @@ pub(super) async fn run_prompt_turn(
             );
             break;
         }
-        if session.cancel_requested() {
-            break;
-        }
-        // TS `_getContinuationMessages` at the agent loop's natural turn
-        // end: the run falls through to the autonomous
-        // arm. A minted turn runs as the next turn of the same prompt (the
-        // pre-turn compaction arms run before it like any admitted
-        // prompt).
-        match session.autonomous_follow_up(&final_message).await {
-            // A wake that came due during the run (a detached
-            // `bash()` completion, a quota reset) waits for this turn to
-            // answer: the wake watcher then runs it as a turn of its own,
-            // as a reload shows it.
-            AutonomousFollowUp::Inactive => break,
-            AutonomousFollowUp::Continue { text } => {
-                // An injected continuation runs as the next turn
-                // of the same prompt (a fresh user row: the
-                // pre-turn compaction arms run before it, like
-                // any admitted prompt); its failure settles the
-                // prompt.
-                session.run_pre_turn_compaction(&mode).await;
-                if let Err(error) = mode
-                    .engine
-                    .session
-                    .prompt(
-                        &text,
-                        PromptOptions {
-                            streaming_behavior: Some(StreamingBehavior::FollowUp),
-                            queue_if_busy: true,
-                        },
-                    )
-                    .await
-                {
-                    turn_failure = Some(format!("{error:#}"));
-                    break;
-                }
-                mode.engine.session.agent().wait_for_idle().await;
-            }
-            AutonomousFollowUp::Stop { reason, status } => {
-                // The stop writes no row (the TS shape): the stop
-                // reason and status ride the completion update and
-                // the response's stop reason.
-                autonomous_stop = Some((reason, status));
-                break;
-            }
-        }
+        // The settled turn ends the run: a wake that came due during it (a
+        // detached `bash()` completion, a quota reset) waits for this turn
+        // to answer, and the wake watcher then runs it as a turn of its
+        // own, as a reload shows it.
+        break;
     }
 
     settle_turn(
@@ -519,7 +473,6 @@ pub(super) async fn run_prompt_turn(
         generation,
         &mode.config_refresh_pending,
         turn_failure,
-        autonomous_stop,
         tx,
     )
     .await;
@@ -541,20 +494,14 @@ async fn run_session_command_segment(
         // fail as a request error instead of a turn failure.
         anyhow::bail!("No model available to run the session command");
     };
-    // The autonomous guard scopes tightly around the executor call: a
-    // scheduled continuation prompts the model below, and the event
-    // listener's per-message accounting must be able to take the same
-    // mutex while that turn runs.
     let compacts = command.name == "compact";
     if compacts {
         session.usage.compacting(true).await;
     }
     let execution = {
-        let mut autonomous = session.autonomous.lock().await;
         let mut params = SessionCommandParams {
             model: &model,
             api_key,
-            autonomous: &mut autonomous,
         };
         execute_session_command(&mode.engine, &mut params, command).await
     };

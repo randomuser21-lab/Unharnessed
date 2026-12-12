@@ -160,58 +160,10 @@ fn acp_cwd_mismatch_is_reported_not_adopted() {
 }
 
 #[test]
-fn acp_autonomous_token_limit_maps_to_max_tokens_stop_reason() {
-    // A one-token budget is exhausted by the first turn: the driver stops
-    // with the token limit, the completion envelope carries the autonomous
-    // accounting, and the stop reason is `max_tokens`.
-    let script = json!({ "responses": ["an answer"] });
-    let mut client = AcpChild::spawn(
-        &[
-            "--mode",
-            "acp",
-            "--no-session",
-            "--autonomous",
-            "--autonomous-max-tokens",
-            "1",
-        ],
-        &script,
-    );
-    let init = client.request("initialize", &initialize_params());
-    let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
-    let (new_response, _) = client.wait_response(new, TIMEOUT);
-    let session_id = new_response["result"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let prompt = client.request(
-        "session/prompt",
-        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "do the thing" }] }),
-    );
-    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
-
-    let completion = updates
-        .iter()
-        .find(|update| {
-            let meta = &update["params"]["update"]["_meta"]["unharnessed"];
-            meta["phase"] == "event" && meta.get("autonomous").is_some_and(|v| !v.is_null())
-        })
-        .expect("an autonomous completion meta");
-    let autonomous = &completion["params"]["update"]["_meta"]["unharnessed"]["autonomous"];
-    assert_eq!(autonomous["enabled"], true);
-    assert_eq!(autonomous["turnsUsed"], 1);
-
-    assert_eq!(
-        prompt_response["result"],
-        json!({ "stopReason": "max_tokens" })
-    );
-}
-
-#[test]
-fn acp_autonomous_disabled_reports_end_turn_without_accounting() {
-    // Without autonomous flags the completion envelope carries no autonomous
-    // meta and the stop reason is end_turn.
+fn acp_prompt_reports_end_turn() {
+    // A settled prompt answers with end_turn: the transport stop reason is
+    // not a completion signal of its own, but the plain turn still reports
+    // it.
     let script = json!({ "responses": ["an answer"] });
     let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
     let init = client.request("initialize", &initialize_params());
@@ -227,15 +179,7 @@ fn acp_autonomous_disabled_reports_end_turn_without_accounting() {
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "hi" }] }),
     );
-    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
-    for update in &updates {
-        let meta = &update["params"]["update"]["_meta"]["unharnessed"];
-        assert!(
-            meta.get("autonomous")
-                .is_none_or(serde_json::Value::is_null),
-            "no autonomous meta"
-        );
-    }
+    let (prompt_response, _updates) = client.wait_response(prompt, TIMEOUT);
     assert_eq!(
         prompt_response["result"],
         json!({ "stopReason": "end_turn" })

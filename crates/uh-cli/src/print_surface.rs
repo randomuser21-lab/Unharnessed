@@ -90,7 +90,7 @@ impl PrintSurface {
     /// (rows appended outside the agent loop — the session-command echo,
     /// result, and status rows).
     pub(crate) fn emit_row_pair(&self, row: &CustomMessage) {
-        let value = crate::headless_autonomous::custom_row_wire_value(row);
+        let value = crate::print_rows::custom_row_wire_value(row);
         for event_type in ["message_start", "message_end"] {
             self.emit(&json!({ "type": event_type, "message": value }));
         }

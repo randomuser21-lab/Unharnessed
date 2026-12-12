@@ -25,7 +25,7 @@
 //!
 //! Public API (crate facade): the tool-definition contract for the
 //! model-facing surface, plus the subsystem modules (`auth`, `mcp`,
-//! `platform`, `prompts`, `session`, `settings`, `autonomous`, ...) which
+//! `platform`, `prompts`, `session`, `settings`, ...) which
 //! are public facades in their own right - their items are consumed by the
 //! CLI/daemon layers, not only inside this crate. `SessionEngine`
 //! (message in -> events out) is the future single facade per the crate
@@ -48,7 +48,6 @@ pub use tools::path_utils::resolve_read_path;
 pub use tools::acp::{acp_tool_contracts, ToolContract};
 
 pub mod auth;
-pub mod autonomous;
 pub mod context;
 pub mod kernel;
 pub mod ledger;

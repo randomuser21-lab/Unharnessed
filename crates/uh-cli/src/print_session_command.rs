@@ -1,10 +1,10 @@
 //! Print-mode session slash-command execution: the print driver runs
-//! `/compact` and `/autonomous` prompts through the uh-core session-command
+//! `/compact` prompts through the uh-core session-command
 //! executor (the same seam the daemon worker drives — no parallel
 //! implementation) and streams the TS print-json shapes: the
 //! `session_action_update` phase frames around the durable echo row, the
-//! per-command events (`compaction_start`/`compaction_end`, the
-//! `autonomous_status` row), the result rows, and the settled queue frame.
+//! per-command events (`compaction_start`/`compaction_end`), the result
+//! rows, and the settled queue frame.
 //!
 //! TS ground truth (probed against the installed binary over the shared
 //! faux-provider harness): session commands never reach the model loop —
@@ -17,7 +17,6 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use uh_core::autonomous::AutonomousRuntimeState;
 use uh_core::session_engine::engine::SessionEngine;
 use uh_core::session_engine::session_commands::{
     execute_session_command, session_command_echo_row, SessionCommandExecution,
@@ -47,7 +46,6 @@ pub(crate) async fn execute_prompt_session_command(
     surface: &Arc<PrintSurface>,
     model: &Model,
     api_key: Option<String>,
-    autonomous: &Arc<tokio::sync::Mutex<AutonomousRuntimeState>>,
     command: &SessionSlashCommand,
 ) -> SessionCommandExecution {
     let started = std::time::Instant::now();
@@ -72,17 +70,8 @@ pub(crate) async fn execute_prompt_session_command(
         }
         surface.emit_stream_event(&event);
     }
-    // Take the autonomous state out under a short lock, run the executor
-    // unlocked, then lock and write the result back (clone-in/clone-out).
-    let mut autonomous_state = autonomous.lock().await.clone();
-    let mut params = SessionCommandParams {
-        model,
-        api_key,
-        autonomous: &mut autonomous_state,
-    };
+    let mut params = SessionCommandParams { model, api_key };
     let execution = execute_session_command(engine, &mut params, command).await;
-    // Write the mutated state back.
-    *autonomous.lock().await = autonomous_state;
     // `/compact`: the settled `compaction_end` precedes any failure result
     // row; a skip stays silent beyond the event (TS `CompactionSkippedError`
     // catch arm records nothing).
@@ -124,8 +113,7 @@ pub(crate) async fn execute_prompt_session_command(
         surface.emit_stream_event(&end);
     }
     // The executor's first row is the echo (already streamed); the rest —
-    // result rows, the `autonomous_status` row, the failure row — follow
-    // in order.
+    // result rows, the failure row — follow in order.
     for row in execution.messages.iter().skip(1) {
         surface.emit_row_pair(row);
     }
@@ -236,13 +224,12 @@ mod tests {
         engine: Arc<SessionEngine>,
         model: Model,
         surface: Arc<PrintSurface>,
-        autonomous: Arc<tokio::sync::Mutex<AutonomousRuntimeState>>,
         frames: Frames,
         _dir: tempfile::TempDir,
     }
 
-    /// The faux engine bed: a persisted session over its own tempdir, the
-    /// wired surface with a capture sink, and the default autonomous state.
+    /// The faux engine bed: a persisted session over its own tempdir and the
+    /// wired surface with a capture sink.
     async fn bed(script: Value) -> Bed {
         let dir = tempfile::TempDir::new().unwrap();
         let agent_dir = dir.path().join("agent");
@@ -292,13 +279,10 @@ mod tests {
         );
         let (frames, sink) = capture_sink();
         let surface = Arc::new(PrintSurface::with_sink(true, sink));
-        let run = crate::headless_autonomous::HeadlessAutonomous::disabled(dir.path());
-        let autonomous = run.state_handle();
         Bed {
             engine,
             model,
             surface,
-            autonomous,
             frames,
             _dir: dir,
         }
@@ -316,7 +300,6 @@ mod tests {
             &bed.surface,
             &bed.model,
             None,
-            &bed.autonomous,
             &command(text),
         )
         .await;

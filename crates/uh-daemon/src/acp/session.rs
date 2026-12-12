@@ -16,10 +16,7 @@ use uh_agent::types::{AgentEvent, AgentMessage, Message};
 use super::compaction_arms::CompactionArms;
 use super::events::AcpEngineEvent;
 use super::jsonrpc;
-use super::meta::{
-    UnharnessedAutonomousMeta, UnharnessedEventPhase, UnharnessedOutcome,
-    UnharnessedQuiescenceMeta, UnharnessedSessionMeta,
-};
+use super::meta::{UnharnessedEventPhase, UnharnessedOutcome, UnharnessedSessionMeta};
 use super::producer::UpdateProducer;
 use super::types::{parse_prompt_blocks, AcpSessionUpdate, ImageBlock, PromptBlockError};
 use super::usage::UsageReporter;
@@ -27,8 +24,8 @@ use super::usage::UsageReporter;
 /// The session file's mark before a message steered into a running turn.
 pub(super) const STEER_CUSTOM_TYPE: &str = "steer";
 
-/// One hosted ACP session: the producer, the engine event subscription, the
-/// autonomous run state, and the prompt-lifecycle bookkeeping.
+/// One hosted ACP session: the producer, the engine event subscription, and
+/// the prompt-lifecycle bookkeeping.
 pub struct AcpSession {
     pub id: String,
     producer: Arc<UpdateProducer>,
@@ -56,10 +53,6 @@ pub struct AcpSession {
     /// the generation it was admitted with; a late settlement cannot clear
     /// a newer prompt's slot (or poke its wakes).
     turn_generation: AtomicU64,
-    /// The autonomous run state (`/autonomous` flags and commands mutate it).
-    pub autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
-    /// The autonomous continuation policy (shell gates in the session cwd).
-    autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
     /// The engine handle (wakes poke, shared persistence).
     engine: Arc<uh_core::session_engine::engine::SessionEngine>,
     /// The automatic compaction arm state (the overflow recovery machine
@@ -75,16 +68,13 @@ pub struct AcpSession {
 }
 
 impl AcpSession {
-    /// Admit a session: subscribe the engine event feed (with the
-    /// autonomous accounting hook) before anything can publish, so no
-    /// update is lost between admission and the response.
+    /// Admit a session: subscribe the engine event feed before anything can
+    /// publish, so no update is lost between admission and the response.
     pub async fn new(
         id: String,
         engine: Arc<uh_core::session_engine::engine::SessionEngine>,
         model: Arc<Mutex<Option<uh_types::ai::Model>>>,
         producer: Arc<UpdateProducer>,
-        autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
-        autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
     ) -> AcpSession {
         // The compaction arm state is shared with the event subscription:
         // a user row that starts an agent run resets the overflow
@@ -98,8 +88,6 @@ impl AcpSession {
         let subscription = subscribe_engine_events(
             &engine,
             producer.clone(),
-            autonomous.clone(),
-            autonomous_driver.clone(),
             arms.clone(),
             usage.clone(),
             steers.clone(),
@@ -119,8 +107,6 @@ impl AcpSession {
             publish_gate,
             turn_sealed,
             turn_generation: AtomicU64::new(0),
-            autonomous,
-            autonomous_driver,
             engine,
             arms,
             usage,
@@ -241,23 +227,6 @@ impl AcpSession {
         &self.agent
     }
 
-    /// Consult the autonomous driver for one settled turn (gate evaluation
-    /// runs inside the driver).
-    pub async fn autonomous_follow_up(
-        &self,
-        message: &uh_types::ai::AssistantMessage,
-    ) -> uh_core::autonomous::AutonomousFollowUp {
-        let mut state = self.autonomous.lock().await;
-        self.autonomous_driver.after_turn(&mut state, message).await
-    }
-
-    /// The current autonomous status snapshot (the completion envelope
-    /// publishes it while a run is enabled).
-    pub async fn autonomous_status(&self) -> uh_core::autonomous::AgentAutonomousStatus {
-        let state = self.autonomous.lock().await;
-        uh_core::autonomous::autonomous_status(&state)
-    }
-
     /// Publish one adapter event at the active turn (namespaced metas).
     pub async fn publish_engine_event(&self, event: &AcpEngineEvent) {
         let turn_id = self.producer.active_prompt_turn().await;
@@ -270,15 +239,10 @@ impl AcpSession {
 }
 
 /// Map the engine loop events onto ACP updates for the session lifetime.
-///
-/// Message-end hooks mirror the TS session's `message_end` listeners:
-/// per-message autonomous usage accounting.
 #[allow(clippy::too_many_arguments)]
 async fn subscribe_engine_events(
     engine: &Arc<uh_core::session_engine::engine::SessionEngine>,
     producer: Arc<UpdateProducer>,
-    autonomous: Arc<Mutex<uh_core::autonomous::AutonomousRuntimeState>>,
-    autonomous_driver: Arc<dyn uh_core::autonomous::AutonomousDriver>,
     arms: Arc<CompactionArms>,
     usage: Arc<UsageReporter>,
     steers: Arc<std::sync::Mutex<Vec<i64>>>,
@@ -291,8 +255,6 @@ async fn subscribe_engine_events(
     agent
         .subscribe(move |event, _signal| {
             let producer = producer.clone();
-            let autonomous = autonomous.clone();
-            let autonomous_driver = autonomous_driver.clone();
             let session = session.clone();
             let arms = arms.clone();
             let usage = usage.clone();
@@ -370,30 +332,6 @@ async fn subscribe_engine_events(
                 // measures it and adds what it cost.
                 if let AgentEvent::MessageEnd { .. } = &event {
                     usage.changed().await;
-                }
-                if let uh_agent::types::AgentEvent::MessageEnd {
-                    message:
-                        uh_agent::types::AgentMessage::Standard(uh_agent::types::Message::Assistant(
-                            assistant,
-                        )),
-                } = &event
-                {
-                    // Autonomous per-message accounting (non-error turns). The
-                    // wire shape comes from the typed conversion: a serde
-                    // round-trip here failed on ordinary failure messages (a
-                    // diagnostic's error is a string the typed wire object
-                    // cannot decode) and skipped the accounting in silence. A
-                    // message the wire shape still cannot carry is reported.
-                    match uh_types::ai::AssistantMessage::try_from(assistant) {
-                        Ok(wire) => {
-                            let mut state = autonomous.lock().await;
-                            autonomous_driver.account_message(&mut state, &wire);
-                        }
-                        Err(error) => tracing::warn!(
-                            model = %assistant.model,
-                            "the autonomous accounting skipped a settled message: {error}"
-                        ),
-                    }
                 }
                 Ok(())
             })
@@ -517,8 +455,7 @@ fn message_key(message: &AgentMessage) -> Option<String> {
     )
 }
 
-/// The newest assistant message of the transcript, when one exists (the
-/// autonomous driver consults it for the settled turn).
+/// The newest assistant message of the transcript, when one exists.
 pub async fn latest_assistant_message(agent: &Agent) -> Option<uh_types::ai::AssistantMessage> {
     let state = agent.state().await;
     state.messages.iter().rev().find_map(|message| {
@@ -533,24 +470,13 @@ pub async fn latest_assistant_message(agent: &Agent) -> Option<uh_types::ai::Ass
 
 /// The frame pair that brackets every settled turn: the completion event and
 /// the terminal quiescence envelope. In-process sessions have no RLM
-/// children, so quiescence is trivially reached at settlement; the
-/// autonomous accounting rides the completion update while a run is
-/// enabled.
+/// children, so quiescence is trivially reached at settlement.
 pub async fn publish_completion_envelope(
     session: &AcpSession,
     turn_id: u64,
     outcome: UnharnessedOutcome,
-    autonomous: Option<&UnharnessedAutonomousMeta>,
-    remaining_autonomous_continuations: u64,
 ) -> anyhow::Result<()> {
-    let quiescence = UnharnessedQuiescenceMeta {
-        remaining_autonomous_continuations,
-    };
-    let info_meta = UnharnessedSessionMeta {
-        quiescence: Some(quiescence),
-        autonomous: autonomous.cloned(),
-        ..Default::default()
-    };
+    let info_meta = UnharnessedSessionMeta::default();
     let completion = AcpSessionUpdate::SessionInfoUpdate {
         meta: super::meta::unharnessed_meta(&info_meta),
     };

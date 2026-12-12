@@ -24,7 +24,7 @@ pub(crate) struct ConnectionState {
 
 /// Composition-root inputs shared by every handler: the engine plus the
 /// fixed process identity (cwd, version) and the session-command inputs
-/// (resolved model, api key, agent dir, autonomous config).
+/// (resolved model, api key, agent dir).
 #[derive(Clone)]
 pub(crate) struct AcpModeState {
     pub(super) engine: Arc<SessionEngine>,
@@ -57,7 +57,6 @@ pub(crate) struct AcpModeState {
     /// the settings default): the live target carries it clamped to the
     /// current model.
     pub(super) service_tier: Arc<Mutex<uh_types::ai::ServiceTier>>,
-    pub(super) autonomous_config: Option<uh_core::autonomous::AgentAutonomousConfig>,
     /// Session-scoped MCP servers live on the connection, exactly like the
     /// TS process-lifetime manager: one owner id fences them and
     /// `session/close` releases. Shared with the engine's prompt gating.

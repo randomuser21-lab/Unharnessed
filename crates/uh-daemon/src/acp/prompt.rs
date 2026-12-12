@@ -1,6 +1,5 @@
-//! The prompt turn: admission, session-command execution, the autonomous
-//! continuation loop, and the correlated settlement in front of the
-//! response. One prompt turn at a time; the turn runs as its own task so
+//! The prompt turn: admission, session-command execution, the compaction
+//! settle loop, and the correlated settlement in front of the response. One prompt turn at a time; the turn runs as its own task so
 //! the reader loop can keep serving session/cancel and session/close.
 //!
 //! The agent also starts turns on its own ([`start_wake_turn`]): a detached

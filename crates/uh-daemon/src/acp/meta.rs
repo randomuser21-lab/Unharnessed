@@ -1,5 +1,5 @@
 //! Namespaced `_meta` payloads for unharnessed capabilities that ACP has no
-//! native concept for (cwd reporting, quiescence observation, correlation).
+//! native concept for (cwd reporting, correlation).
 //!
 //! ACP reserves `_meta` on capability objects, notifications, and content
 //! blocks so agents can carry non-standard data. Vanilla ACP clients ignore
@@ -22,13 +22,6 @@ pub const UNREADABLE_META_FIELD: &str = "unreadable";
 pub struct UnharnessedCwdMeta {
     pub requested: String,
     pub actual: String,
-}
-
-/// Observed autonomous-continuation count at a completion point.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnharnessedQuiescenceMeta {
-    pub remaining_autonomous_continuations: u64,
 }
 
 /// Producer-side ordering of an update inside its prompt turn.
@@ -81,8 +74,6 @@ pub struct UnharnessedSessionMeta {
     pub terminal_quiescence_expected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<UnharnessedCwdMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quiescence: Option<UnharnessedQuiescenceMeta>,
     /// Rich kernel output reported by the ipython tool (attachments the cell
     /// loaded into context, the number of diffs it displayed, the exception
     /// it raised).
@@ -90,8 +81,6 @@ pub struct UnharnessedSessionMeta {
     pub ipython: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<UnharnessedCompactionMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub autonomous: Option<UnharnessedAutonomousMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_start: Option<UnharnessedTurnStartMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,7 +189,7 @@ pub struct UnharnessedTurnStartMeta {
     pub rewind_to: Option<String>,
 }
 
-/// What a session command answered (the `/autonomous status`, a refusal):
+/// What a session command answered (`/compact`, a refusal):
 /// its result rows, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnharnessedCommandMeta {
@@ -218,51 +207,6 @@ pub struct UnharnessedCompactionMeta {
     pub tokens_before: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-}
-
-/// Autonomous-mode accounting surfaced with a turn's completion.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnharnessedAutonomousMeta {
-    pub enabled: bool,
-    pub continuations_used: u64,
-    pub turns_used: u64,
-    pub tokens_used: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate_attempt: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate_failure: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit_reason: Option<String>,
-}
-
-/// The `_meta.autonomous` accounting for a completion update: per-run usage
-/// plus the latest gate attempt and failure (TS `autonomousMeta` in
-/// acp-mode.ts). Shared by the in-process and daemon-attached settlements.
-pub fn autonomous_meta(
-    status: &uh_core::autonomous::AgentAutonomousStatus,
-) -> UnharnessedAutonomousMeta {
-    let gate_attempt = std::iter::once(
-        status
-            .last_gate_failure
-            .as_ref()
-            .map_or(0, |failure| failure.attempt),
-    )
-    .chain(status.gate_attempts.values().copied())
-    .max()
-    .unwrap_or(0);
-    UnharnessedAutonomousMeta {
-        enabled: status.enabled,
-        continuations_used: status.continuations_used,
-        turns_used: status.turns_used,
-        tokens_used: status.tokens_used,
-        gate_attempt: (gate_attempt > 0).then_some(gate_attempt),
-        gate_failure: status
-            .last_gate_failure
-            .as_ref()
-            .map(|failure| failure.exit_text.clone()),
-        limit_reason: None,
-    }
 }
 
 /// Wrap an unharnessed payload in its namespaced `_meta` envelope.
@@ -311,20 +255,6 @@ mod tests {
                 "phase": "responseBoundary",
                 "outcome": "error",
             }})
-        );
-    }
-
-    #[test]
-    fn quiescence_serializes_camel_case() {
-        let wrapped = unharnessed_meta(&UnharnessedSessionMeta {
-            quiescence: Some(UnharnessedQuiescenceMeta {
-                remaining_autonomous_continuations: 0,
-            }),
-            ..Default::default()
-        });
-        assert_eq!(
-            wrapped[UNHARNESSED_META_NAMESPACE]["quiescence"],
-            json!({ "remainingAutonomousContinuations": 0 })
         );
     }
 }

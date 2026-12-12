@@ -138,7 +138,8 @@ impl SessionEngine {
                             .is_none_or(|max| u128::from(resume_after_ms) <= max.as_millis()) =>
                     {
                         let resume_at_ms =
-                            crate::autonomous::now_millis().saturating_add(resume_after_ms);
+                            crate::session_engine::messages::now_millis()
+                                .saturating_add(resume_after_ms);
                         wakes.park_quota(resume_at_ms);
                         parked.store(true, std::sync::atomic::Ordering::SeqCst);
                         // The park is a state change: one info line with

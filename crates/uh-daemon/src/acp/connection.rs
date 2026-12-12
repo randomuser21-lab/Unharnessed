@@ -116,7 +116,6 @@ pub async fn run_acp_mode(options: AcpOptions) -> Result<i32> {
         agent_dir: Arc::new(options.agent_dir.clone()),
         provider_target: options.provider_target.clone(),
         service_tier: Arc::new(Mutex::new(service_tier)),
-        autonomous_config: options.autonomous_config.clone(),
         // One MCP store with the engine's prompt gating (the core engine
         // builds it at session assembly): admitted servers reach the model
         // through the same manager the kernel `mcp.*` handlers resolve.

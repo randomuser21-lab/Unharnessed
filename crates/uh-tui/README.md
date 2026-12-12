@@ -298,7 +298,7 @@ turn stops. The saved conversations are the session's folder's only, and
 none says that another process holds it before it is opened. An agent
 that stopped is not started again on its conversation: the saved
 conversations bring it back. The `/` menu leaves out the agent's
-`/autonomous` (it runs typed), and shows a dozen
+`/goal` (it runs typed), and shows a dozen
 rows at a time: the arrows bring the others in, the wheel does not. A
 skill's command comes back, with a saved conversation, as what the agent
 made of it (its `<skill>` block, also the conversation's title among the

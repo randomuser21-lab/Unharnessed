@@ -1,7 +1,6 @@
 //! The print prompt loop: admit prompts, cross the turn boundaries, stream
 //! json events when requested, and decide the exit code from the headless
-//! terminal result plus the autonomous gate contract. Shared by the real and
-//! faux paths.
+//! terminal result. Shared by the real and faux paths.
 
 use uh_core::session_engine::headless::{HeadlessTerminalResult, COMPACTION_OUTCOME_CUSTOM_TYPE};
 use uh_core::session_engine::session_events::agent_event_json;
@@ -9,7 +8,6 @@ use uh_types::ai::Model;
 use uh_types::session::AgentMessage;
 use uh_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
 
-use crate::headless_autonomous::HeadlessAutonomous;
 use crate::mode::{AppMode, RunOptions};
 use crate::print_runtime::ProviderTargetSlot;
 
@@ -76,11 +74,9 @@ async fn session_header_json(
 const DEFAULT_BACKGROUND_WAIT_MS: u64 = 10 * 60 * 1000;
 
 /// The boundaries every settled print turn crosses, prompt or wake.
-#[allow(clippy::too_many_arguments)]
 async fn settle_turn(
     engine: &uh_core::session_engine::engine::SessionEngine,
     boundary: &mut crate::print_boundary::TurnBoundary,
-    autonomous: &HeadlessAutonomous,
     model: &Model,
     api_key: Option<String>,
 ) -> Result<(), String> {
@@ -89,16 +85,8 @@ async fn settle_turn(
     // arm. The outcomes persist in the session entries the
     // terminal result reads.
     boundary
-        .run_at_settled_turn(engine, model, api_key.clone())
+        .run_at_settled_turn(engine, model, api_key)
         .await?;
-    // The held threshold continuation drains as this invocation's
-    // follow-up turn (TS's queued `followUp` admission); its own natural
-    // end churns the in-run hook again. The stop surfaces only through the
-    // headless exit contract (TS: no row, no stream frame).
-    autonomous
-        .drive_boundary(engine, boundary, model, api_key)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
     Ok(())
 }
 
@@ -146,22 +134,16 @@ fn select_print_terminal_result(messages: &[AgentMessage]) -> HeadlessTerminalRe
 }
 
 /// Admit prompts, stream json events when requested, and decide the exit code
-/// from the headless terminal result plus the autonomous gate contract.
-/// Shared by the real and faux paths. The turn-boundary compaction checks
-/// (the overflow compact-and-retry arm and the threshold arm) run through
-/// [`crate::print_boundary::TurnBoundary`] at every prompt's quiescent
-/// boundaries. The autonomous continuation loop rides the agent's
-/// natural-turn-end hook (the TS in-run shape: continuations churn inside
-/// the one prompt wait with no run boundary between them); a held
-/// threshold continuation drains through the boundary pair, and a stop
-/// surfaces only through the headless exit contract (TS: no row, no
-/// stream frame).
+/// from the headless terminal result. Shared by the real and faux paths. The
+/// turn-boundary compaction checks (the overflow compact-and-retry arm and
+/// the threshold arm) run through [`crate::print_boundary::TurnBoundary`] at
+/// every prompt's quiescent boundaries.
 ///
 /// Once the prompts settle, the run waits for the session's wakes (a
 /// background `bash()` that outlived its cell, a quota park) and runs each as
 /// a turn through the same boundaries. Each wait is bounded by
-/// `--background-wait-ms` and by the autonomous run's deadline; the commands
-/// still alive at exit die with the kernel.
+/// `--background-wait-ms`; the commands still alive at exit die with the
+/// kernel.
 pub(super) async fn run_prompts_and_emit(
     engine: &std::sync::Arc<uh_core::session_engine::engine::SessionEngine>,
     model: &Model,
@@ -224,27 +206,6 @@ pub(super) async fn run_prompts_and_emit(
     // The print event surface for session commands (the action-phase frames
     // and durable-row pairs); text mode runs it silently.
     let surface = std::sync::Arc::new(crate::print_surface::PrintSurface::new(json_mode));
-    // The autonomous run (the verifier/eval composition seam): the CLI
-    // flags enable it, a no-flag session starts disabled and `/autonomous`
-    // rewrites it live. Per-message accounting runs against the one shared
-    // state, and the composed in-run continuation hook drives both the
-    // CLI-flag run and the flipped session state (TS: the continuation rides
-    // the agent loop's natural-turn-end hook, in-run).
-    let autonomous = std::sync::Arc::new(match options.config.autonomous.as_ref() {
-        Some(config) => HeadlessAutonomous::from_cli(config, &options.config.cwd),
-        None => HeadlessAutonomous::disabled(&options.config.cwd),
-    });
-    let accounting = autonomous.wire_accounting(engine.session.agent()).await;
-    // The natural-turn-end hook (TS `_getContinuationMessages`): the
-    // autonomous arm mints the continuation the loop runs as the next turn
-    // of the same run; a threshold compaction due holds it for the
-    // post-compaction admission.
-    crate::print_autonomous::wire_continuation_hook(
-        engine,
-        engine.session.agent(),
-        model,
-        &autonomous,
-    );
     let mut boundary = crate::print_boundary::TurnBoundary::new(json_mode).with_retry(
         crate::print_boundary::PrintRetry {
             cwd: options.config.cwd.clone(),
@@ -254,11 +215,6 @@ pub(super) async fn run_prompts_and_emit(
             max_park: wake_limit,
         },
     );
-    // The autonomous runtime state the session-command executor mutates —
-    // the run's own shared state (the session always carries one, TS
-    // `createAgentSession`), so `/autonomous` rewrites the state the hook,
-    // the accounting, and the exit contract read.
-    let autonomous_state = autonomous.state_handle();
     // A failed session command rejects the prompt wait (TS print-mode's
     // catch): the raw error prints to stderr and the run exits 1 without
     // the later prompts or the terminal selection.
@@ -280,7 +236,6 @@ pub(super) async fn run_prompts_and_emit(
                 &surface,
                 model,
                 api_key.clone(),
-                &autonomous_state,
                 &command,
             )
             .await;
@@ -308,7 +263,7 @@ pub(super) async fn run_prompts_and_emit(
             .await
             .map_err(|error| format!("{error:#}"))?;
         engine.session.agent().wait_for_idle().await;
-        settle_turn(engine, &mut boundary, &autonomous, model, api_key.clone()).await?;
+        settle_turn(engine, &mut boundary, model, api_key.clone()).await?;
     }
     // The idle wakes, each run as one more turn until none is left or a
     // wait runs out (UNHARNESSED_PLAN.md Q7). When the wait limit expires
@@ -318,11 +273,7 @@ pub(super) async fn run_prompts_and_emit(
     let mut wait_expired_with_background = false;
     if command_failure.is_none() {
         loop {
-            let limit = autonomous
-                .remaining_time()
-                .await
-                .map_or(wake_limit, |remaining| remaining.min(wake_limit));
-            let Some(wake) = engine.next_wake(Some(limit)).await else {
+            let Some(wake) = engine.next_wake(Some(wake_limit)).await else {
                 // `next_wake` only returns `None` early when nothing can wake
                 // the session. With an open handle it returns `None` at the
                 // limit instead, so a still-open handle here is exactly the
@@ -351,7 +302,7 @@ pub(super) async fn run_prompts_and_emit(
             }
             .map_err(|error| format!("{error:#}"))?;
             engine.session.agent().wait_for_idle().await;
-            settle_turn(engine, &mut boundary, &autonomous, model, api_key.clone()).await?;
+            settle_turn(engine, &mut boundary, model, api_key.clone()).await?;
         }
     }
     if wait_expired_with_background {
@@ -360,7 +311,6 @@ pub(super) async fn run_prompts_and_emit(
             wake_limit.as_millis()
         ));
     }
-    accounting.unsubscribe().await;
     if let Some(subscription) = unsubscribe {
         subscription.unsubscribe().await;
     }
@@ -373,8 +323,7 @@ pub(super) async fn run_prompts_and_emit(
     }
     // The TS print-mode exit contract (modes/print-mode.ts): json mode
     // never derives the exit code from the terminal selection — the event
-    // stream carries everything, and only the autonomous gates (or a thrown
-    // error) exit non-zero. Text mode prints the primary message (an error
+    // stream carries everything, and only a thrown error exits non-zero. Text mode prints the primary message (an error
     // primary to stderr with exit 1, a settled answer to stdout) and the
     // trailing compaction-outcome disclosures to stderr. A run with no
     // terminal message — e.g. an overflow turn dropped by the
@@ -412,11 +361,6 @@ pub(super) async fn run_prompts_and_emit(
                 exit_code = 1;
             }
         }
-    }
-    // The TS print-mode autonomous contract applies to both output modes.
-    if let Some(stderr) = autonomous.exit_stderr().await {
-        crate::stderr_line(&stderr);
-        exit_code = 1;
     }
     Ok(exit_code)
 }

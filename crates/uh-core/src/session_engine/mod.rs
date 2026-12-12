@@ -77,7 +77,7 @@ pub type SystemPromptFor = Arc<dyn Fn(&str, bool) -> String + Send + Sync>;
 pub enum PromptOutcome {
     /// Input admitted to the model loop.
     Prompt,
-    /// Input recognized as a session command (compact/autonomous).
+    /// Input recognized as a session command (`/compact`).
     /// Execution is the session engine's job; the caller observes it here.
     SessionCommand(SessionSlashCommand),
 }

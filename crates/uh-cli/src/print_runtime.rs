@@ -2,7 +2,6 @@
 //! session engine with a real uh-ai provider. Port of the text-mode half of
 //! modes/print-mode.ts wired onto `create_session` (the Rust engine facade).
 
-use crate::headless_autonomous::autonomous_runtime_config;
 use crate::mode::{AppMode, RunOptions};
 
 // The engine assembly (model resolution, session persistence, the engine
@@ -183,11 +182,6 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
         provider_auth: std::sync::Arc::new(uh_daemon::provider_auth::ProviderCatalog::new(
             config.agent_dir.clone(),
         )),
-        autonomous_config: options
-            .config
-            .autonomous
-            .as_ref()
-            .map(autonomous_runtime_config),
     })
     .await
     .map_err(|error| format!("{error:#}"))?;

@@ -122,60 +122,6 @@ pub(super) struct Cli {
     )]
     append_system_prompt: Vec<String>,
 
-    // ---- Autonomous options ----
-    /// Continue until gates pass or a limit is reached
-    #[arg(long = "autonomous", help_heading = "Autonomous options")]
-    autonomous: bool,
-    /// Run a completion gate (repeatable)
-    #[arg(
-        long = "autonomous-gate",
-        value_name = "command",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_gate: Vec<String>,
-    /// Set positive retries per failed gate (default: 3)
-    #[arg(
-        long = "autonomous-gate-retries",
-        value_name = "n",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_gate_retries: Option<String>,
-    /// Set positive per-gate timeout in ms (default: 300000)
-    #[arg(
-        long = "autonomous-gate-timeout-ms",
-        value_name = "n",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_gate_timeout_ms: Option<String>,
-    /// Set positive follow-up limit (default: 3)
-    #[arg(
-        long = "autonomous-max-continuations",
-        value_name = "n",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_max_continuations: Option<String>,
-    /// Set positive assistant-turn limit (default: 12)
-    #[arg(
-        long = "autonomous-max-turns",
-        value_name = "n",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_max_turns: Option<String>,
-    /// Set positive token limit (default: 80000)
-    #[arg(
-        long = "autonomous-max-tokens",
-        value_name = "n",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_max_tokens: Option<String>,
-    /// Set positive wall-clock limit in ms (default: 1800000)
-    #[arg(
-        long = "autonomous-timeout-ms",
-        value_name = "n",
-        help_heading = "Autonomous options"
-    )]
-    autonomous_timeout_ms: Option<String>,
-
     // ---- Help ----
     /// Show version and exit
     #[arg(long = "version", short = 'v', help_heading = "Help")]

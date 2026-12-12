@@ -8,8 +8,6 @@ use std::collections::HashSet;
 
 use crate::args::declared_flags;
 
-/// Value flags that also accept free-form text starting with a single dash.
-const FREEFORM_VALUE_FLAGS: [&str; 1] = ["--autonomous-gate"];
 /// Prompt value flags whose text may look like a long option.
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
@@ -137,14 +135,9 @@ fn consumes_following_token(args: &[String], index: usize) -> bool {
         if PROMPT_VALUE_FLAGS.contains(&arg) {
             return true;
         }
-        // A free-form value may start with a single `-` but not `--`; other
-        // value flags consume any non-`-` token (an `@file` after `--model`
+        // A value flag consumes any non-`-` token (an `@file` after `--model`
         // is its value, as in the TS product).
-        return if FREEFORM_VALUE_FLAGS.contains(&arg) {
-            !next.starts_with("--")
-        } else {
-            !next.starts_with('-')
-        };
+        return !next.starts_with('-');
     }
     if arg == "--print" || arg == "-p" {
         return !next.starts_with('@') && (!next.starts_with('-') || next.starts_with("---"));
