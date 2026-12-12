@@ -1,10 +1,10 @@
-//! Cards and inventory rows for the user-declared MCP servers (the
-//! `mcpServers` setting) plus the session-scoped ACP servers: pure data
-//! assembly over the declared configs; no secrets ever leave this module.
-//! The external service catalog and the connection records were removed, so
-//! these views cover only servers the user actually declared.
+//! Inventory rows for the user-declared MCP servers (the `mcpServers`
+//! setting) plus the session-scoped ACP servers: pure data assembly over the
+//! admitted configs; no secrets ever leave this module. The external service
+//! catalog and the connection records were removed, so these views cover only
+//! servers the user actually declared.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::McpServerConfig;
 
@@ -28,6 +28,7 @@ pub(crate) struct HttpStatusResult {
 }
 
 /// Whether the environment variable holds a non-empty bearer token.
+#[must_use]
 pub(crate) fn bearer_token_present(bearer_token_env_var: &str) -> bool {
     std::env::var(bearer_token_env_var).is_ok_and(|value| !value.trim().is_empty())
 }
@@ -42,6 +43,7 @@ pub(crate) struct HttpStatusOptions<'a> {
 }
 
 /// Status for an HTTP connection, driven by the declared credential.
+#[must_use]
 pub(crate) fn http_connection_status(options: &HttpStatusOptions<'_>) -> HttpStatusResult {
     if let Some(env_var) = options.bearer_token_env_var {
         if !bearer_token_present(env_var) {
@@ -70,19 +72,58 @@ pub(crate) fn http_connection_status(options: &HttpStatusOptions<'_>) -> HttpSta
     }
 }
 
-/// One card for the `/mcp` view (a user-declared server).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpPluginView {
-    /// The user server name.
-    pub service_id: String,
-    pub label: String,
+/// The computed state of one user-declared server, shared by the inventory
+/// rows.
+#[derive(Debug, Clone)]
+pub(crate) struct UserServerView {
     pub connection_status: McpConnectionStatus,
     pub uses_oauth: bool,
-    /// Kernel dispatch ids; empty unless credentials make dispatch possible.
-    pub connection_ids: Vec<String>,
-    /// Requirement detail when the server cannot be dispatched yet.
+    /// Whether the kernel can dispatch this server today.
+    pub dispatchable: bool,
     pub setup_hint: Option<String>,
+}
+
+fn user_server_view(config: &McpServerConfig) -> UserServerView {
+    let disabled = !config.is_enabled();
+    match config {
+        McpServerConfig::Stdio { .. } => UserServerView {
+            connection_status: if disabled {
+                McpConnectionStatus::Disabled
+            } else {
+                McpConnectionStatus::Connected
+            },
+            uses_oauth: false,
+            dispatchable: !disabled,
+            setup_hint: disabled.then(|| "Disabled in settings.".to_string()),
+        },
+        McpServerConfig::Http {
+            bearer_token_env_var,
+            oauth,
+            ..
+        } => {
+            let uses_oauth = *oauth == Some(true);
+            // The fixed kernel contract: an empty env var is absent.
+            let bearer = bearer_token_env_var
+                .as_deref()
+                .filter(|env_var| !env_var.is_empty());
+            let state = http_connection_status(&HttpStatusOptions {
+                bearer_token_env_var: bearer,
+                declared_no_auth: !uses_oauth && bearer.is_none(),
+            });
+            UserServerView {
+                connection_status: if disabled {
+                    McpConnectionStatus::Disabled
+                } else {
+                    state.status
+                },
+                uses_oauth,
+                // A disabled server is never dispatchable, and neither is
+                // one with nothing to connect with (NotConnected).
+                dispatchable: !disabled && state.status != McpConnectionStatus::NotConnected,
+                setup_hint: state.setup_hint,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -90,81 +131,6 @@ pub struct McpPluginView {
 pub enum ViewSource {
     User,
     Acp,
-}
-
-fn user_server_view(name: &str, config: &McpServerConfig) -> McpPluginView {
-    let disabled = !config.is_enabled();
-    if let McpServerConfig::Stdio { .. } = config {
-        return McpPluginView {
-            service_id: name.to_string(),
-            label: name.to_string(),
-            connection_status: if disabled {
-                McpConnectionStatus::Disabled
-            } else {
-                McpConnectionStatus::Connected
-            },
-            uses_oauth: false,
-            connection_ids: if disabled {
-                Vec::new()
-            } else {
-                vec![name.to_string()]
-            },
-            setup_hint: disabled.then(|| "Disabled in settings.".to_string()),
-        };
-    }
-    let McpServerConfig::Http {
-        bearer_token_env_var,
-        oauth,
-        ..
-    } = config
-    else {
-        unreachable!("stdio handled above");
-    };
-    let uses_oauth = *oauth == Some(true);
-    let state = http_connection_status(&HttpStatusOptions {
-        bearer_token_env_var: bearer_token_env_var.as_deref(),
-        declared_no_auth: !uses_oauth && bearer_token_env_var.is_none(),
-    });
-    McpPluginView {
-        service_id: name.to_string(),
-        label: name.to_string(),
-        connection_status: if disabled {
-            McpConnectionStatus::Disabled
-        } else {
-            state.status
-        },
-        uses_oauth,
-        // A disabled server is never dispatchable, and neither is one with
-        // nothing to connect with (NotConnected).
-        connection_ids: if disabled || state.status == McpConnectionStatus::NotConnected {
-            Vec::new()
-        } else {
-            vec![name.to_string()]
-        },
-        setup_hint: state.setup_hint,
-    }
-}
-
-/// Cards for the `/mcp` view: the user-declared servers, connected-first
-/// then label, then id.
-pub fn build_plugin_views(user_servers: &HashMap<String, McpServerConfig>) -> Vec<McpPluginView> {
-    let mut views: Vec<McpPluginView> = user_servers
-        .iter()
-        .map(|(name, config)| user_server_view(name, config))
-        .collect();
-    let rank = |view: &McpPluginView| -> i32 {
-        match view.connection_status {
-            McpConnectionStatus::Connected => 0,
-            _ => 1,
-        }
-    };
-    views.sort_by(|left, right| {
-        rank(left)
-            .cmp(&rank(right))
-            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
-            .then_with(|| left.service_id.cmp(&right.service_id))
-    });
-    views
 }
 
 /// One row of the kernel connection inventory: the dispatch id
@@ -175,6 +141,7 @@ pub fn build_plugin_views(user_servers: &HashMap<String, McpServerConfig>) -> Ve
 pub struct McpConnectionView {
     /// The dispatch id: `mcp.config` + `list_tools`/`call_tool` address this.
     pub connection_id: String,
+    /// Display metadata the kernel passes through; always the dispatch id.
     pub label: String,
     pub status: McpConnectionStatus,
     pub uses_oauth: bool,
@@ -191,6 +158,7 @@ pub struct AcpServerRow {
 }
 
 impl AcpServerRow {
+    #[must_use]
     pub fn from_configs(servers: &[super::AcpMcpServerConfig]) -> Vec<Self> {
         servers
             .iter()
@@ -208,39 +176,32 @@ impl AcpServerRow {
 /// The kernel connection inventory: one row per dispatchable user-declared
 /// server, plus the session-scoped ACP servers a user-declared name does
 /// not already shadow. Sorted by connectionId.
+#[must_use]
 pub fn build_connection_views(
     user_servers: &HashMap<String, McpServerConfig>,
     acp_servers: &[AcpServerRow],
 ) -> Vec<McpConnectionView> {
     let mut views: Vec<McpConnectionView> = Vec::new();
-    // Every user-declared server name owns its id on the cards, whether or
-    // not it is dispatchable today. Ownership is what shadows an ACP
-    // session server, so seed it up front rather than deriving it from the
-    // rows that happened to be emitted.
-    let mut owned_ids: HashSet<String> = HashSet::new();
-    for name in user_servers.keys() {
-        owned_ids.insert(name.clone());
-    }
     for (name, config) in user_servers {
-        let plugin = user_server_view(name, config);
-        if plugin.connection_ids.is_empty() {
+        let user = user_server_view(config);
+        if !user.dispatchable {
             continue;
         }
         views.push(McpConnectionView {
             connection_id: name.clone(),
             label: name.clone(),
-            status: plugin.connection_status,
-            uses_oauth: plugin.uses_oauth,
+            status: user.connection_status,
+            uses_oauth: user.uses_oauth,
             transport: config.server_type().to_string(),
             source: ViewSource::User,
-            setup_hint: plugin.setup_hint,
+            setup_hint: user.setup_hint,
         });
     }
     for server in acp_servers {
-        if owned_ids.contains(&server.name) {
-            // A user name owns this id even when it produced no row
-            // (disabled / setup-required); the ACP session server stays
-            // shadowed.
+        // A user name owns this id even when it produced no row
+        // (disabled / setup-required); the ACP session server stays
+        // shadowed.
+        if user_servers.contains_key(&server.name) {
             continue;
         }
         views.push(McpConnectionView {
@@ -303,27 +264,24 @@ mod tests {
         }
     }
 
-    /// How it can fail: the card reports dispatchability from the wrong
-    /// gate - a disabled server still hands out its dispatch id, or a
-    /// missing bearer token reads as connected.
+    /// How it can fail: the status reports dispatchability from the wrong
+    /// gate - a disabled server still reads dispatchable, or a missing bearer
+    /// token reads as connected.
     #[test]
     fn user_server_view_gates_on_enablement_and_credentials() {
         // stdio: connected and dispatchable unless disabled.
-        let view = user_server_view("local", &stdio_config());
+        let view = user_server_view(&stdio_config());
         assert_eq!(view.connection_status, McpConnectionStatus::Connected);
-        assert_eq!(view.connection_ids, vec!["local".to_string()]);
+        assert!(view.dispatchable);
         assert_eq!(view.setup_hint, None);
 
         let mut disabled = stdio_config();
         if let McpServerConfig::Stdio { enabled, .. } = &mut disabled {
             *enabled = Some(false);
         }
-        let view = user_server_view("local", &disabled);
+        let view = user_server_view(&disabled);
         assert_eq!(view.connection_status, McpConnectionStatus::Disabled);
-        assert!(
-            matches!(view.connection_ids.as_slice(), []),
-            "a disabled server is not dispatchable"
-        );
+        assert!(!view.dispatchable, "a disabled server is not dispatchable");
         assert_eq!(view.setup_hint.as_deref(), Some("Disabled in settings."));
 
         // http with a bearer env var: absent -> not connected, present ->
@@ -331,20 +289,26 @@ mod tests {
         let env_var = "UH_TEST_MCP_VIEW_BEARER";
         std::env::remove_var(env_var);
         let http = http_config_with_env(env_var);
-        let view = user_server_view("remote", &http);
+        let view = user_server_view(&http);
         assert_eq!(view.connection_status, McpConnectionStatus::NotConnected);
-        assert!(matches!(view.connection_ids.as_slice(), []));
+        assert!(!view.dispatchable);
         assert!(view.setup_hint.unwrap().contains(env_var));
         std::env::set_var(env_var, "token");
-        let view = user_server_view("remote", &http);
+        let view = user_server_view(&http);
         assert_eq!(view.connection_status, McpConnectionStatus::Connected);
-        assert_eq!(view.connection_ids, vec!["remote".to_string()]);
+        assert!(view.dispatchable);
         std::env::remove_var(env_var);
 
-        // oauth without a credential store: not connected, no dispatch id.
-        let view = user_server_view("oauth", &http_config(true));
+        // The fixed kernel contract: an empty bearer env var is absent, so
+        // the server is a declared no-auth endpoint.
+        let view = user_server_view(&http_config_with_env(""));
+        assert_eq!(view.connection_status, McpConnectionStatus::Connected);
+        assert!(view.dispatchable);
+
+        // oauth without a credential store: not connected, no dispatch.
+        let view = user_server_view(&http_config(true));
         assert_eq!(view.connection_status, McpConnectionStatus::NotConnected);
-        assert!(matches!(view.connection_ids.as_slice(), []));
+        assert!(!view.dispatchable);
     }
 
     /// The `buildConnectionViews` contract for local servers: user-declared

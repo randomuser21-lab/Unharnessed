@@ -5,12 +5,10 @@ use serde_json::json;
 use crate::kernel::shared::HostRequestHandlers;
 use crate::mcp::config::{AcpMcpServerConfig, McpServerConfig};
 
-use super::{McpManager, McpManagerOptions};
+use super::McpManager;
 
 fn manager_with(user_servers: Option<HashMap<String, McpServerConfig>>) -> McpManager {
-    McpManager::new(McpManagerOptions {
-        get_user_servers: Box::new(move || user_servers.clone().unwrap_or_default()),
-    })
+    McpManager::new(user_servers.unwrap_or_default())
 }
 
 fn stdio_config(command: &str) -> McpServerConfig {
@@ -386,23 +384,161 @@ async fn config_host_handler_prefers_the_user_server_over_acp() {
 /// session reports.
 #[test]
 fn views_serve_the_construction_snapshot() {
-    let servers = std::sync::Arc::new(std::sync::Mutex::new(HashMap::from([(
-        "first".to_string(),
-        stdio_config("run"),
-    )])));
-    let source = std::sync::Arc::clone(&servers);
-    let manager = McpManager::new(McpManagerOptions {
-        get_user_servers: Box::new(move || source.lock().unwrap().clone()),
-    });
+    let mut servers = HashMap::from([("first".to_string(), stdio_config("run"))]);
+    let manager = McpManager::new(servers.clone());
     // A settings edit after construction must not leak into the views.
-    servers
-        .lock()
-        .unwrap()
-        .insert("second".to_string(), stdio_config("run"));
+    servers.insert("second".to_string(), stdio_config("run"));
     let ids: Vec<String> = manager
-        .plugin_views()
+        .connection_views(&[])
         .into_iter()
-        .map(|view| view.service_id)
+        .map(|view| view.connection_id)
         .collect();
     assert_eq!(ids, vec!["first".to_string()]);
+}
+
+/// How it can fail: the auth gate reads one branch of the config shape and
+/// defaults the rest open - a disabled or OAuth-gated server becomes
+/// dispatchable, or a missing bearer token counts as present.
+#[test]
+fn is_authed_gates_on_enablement_oauth_and_bearer() {
+    let env_var = "UH_TEST_MCP_AUTH_BEARER";
+    std::env::remove_var(env_var);
+    let http =
+        |oauth: Option<bool>, bearer: Option<&str>, enabled: Option<bool>| McpServerConfig::Http {
+            url: "https://example.test/mcp".to_string(),
+            headers: None,
+            bearer_token_env_var: bearer.map(str::to_string),
+            oauth,
+            enabled,
+            enabled_tools: None,
+            disabled_tools: None,
+            startup_timeout_ms: None,
+            call_timeout_ms: None,
+        };
+    let mut disabled_stdio = stdio_config("run");
+    if let McpServerConfig::Stdio { enabled, .. } = &mut disabled_stdio {
+        *enabled = Some(false);
+    }
+    let cases = [
+        ("stdio", stdio_config("run"), true),
+        ("disabled stdio", disabled_stdio, false),
+        ("http without auth", http(None, None, None), true),
+        ("http with oauth", http(Some(true), None, None), false),
+        (
+            "http with absent bearer",
+            http(None, Some(env_var), None),
+            false,
+        ),
+        // The fixed kernel contract: an empty env var is absent.
+        ("http with empty bearer", http(None, Some(""), None), true),
+        ("disabled http", http(None, None, Some(false)), false),
+    ];
+    for (name, config, expected) in cases {
+        assert_eq!(McpManager::is_authed(&config), expected, "{name}");
+    }
+    std::env::set_var(env_var, "token");
+    assert!(
+        McpManager::is_authed(&http(None, Some(env_var), None)),
+        "a present bearer authorizes"
+    );
+    std::env::remove_var(env_var);
+}
+
+/// How it can fail: `mcp.config` renames or drops a field of the kernel wire
+/// contract - the HTTP bearer env var (camelCase) or the ACP credential
+/// marker.
+#[tokio::test]
+async fn config_host_handler_serves_http_contracts() {
+    let mut user_servers = HashMap::new();
+    user_servers.insert(
+        "user-http".to_string(),
+        http_config(
+            "https://example.test/mcp",
+            None,
+            Some("UH_TEST_MCP_CONFIG_BEARER"),
+        ),
+    );
+    let manager = std::sync::Arc::new(std::sync::Mutex::new(manager_with(Some(user_servers))));
+    manager
+        .lock()
+        .unwrap()
+        .replace_acp_servers(
+            &[AcpMcpServerConfig::Http {
+                name: "acp-http".to_string(),
+                url: "https://acp.example/mcp".to_string(),
+                headers: HashMap::new(),
+            }],
+            "client-a",
+        )
+        .unwrap();
+    let mut handlers = HostRequestHandlers::default();
+    McpManager::register_host_handlers(&manager, &mut handlers);
+    let config = handlers.get("mcp.config").unwrap().clone();
+    let result = config(crate::kernel::shared::HostRequestPayload {
+        data: json!({ "server": "user-http" }),
+        cell_source_code: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["type"], "http");
+    assert_eq!(result["bearerTokenEnvVar"], "UH_TEST_MCP_CONFIG_BEARER");
+    assert!(result.get("credentialSource").is_none());
+    let result = config(crate::kernel::shared::HostRequestPayload {
+        data: json!({ "server": "acp-http" }),
+        cell_source_code: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["type"], "http");
+    assert_eq!(result["url"], "https://acp.example/mcp");
+    assert_eq!(result["credentialSource"], "acp");
+}
+
+/// How it can fail: one consumer (gating, the inventory views, `mcp.config`)
+/// sees a server another consumer dropped, because validation is not applied
+/// at the single admission point.
+#[tokio::test]
+async fn invalid_servers_are_dropped_at_the_single_admission() {
+    let mut user_servers = HashMap::new();
+    user_servers.insert("bad-url".to_string(), http_config("", None, None));
+    let mut zero_timeout = http_config("https://ok.example/mcp", None, None);
+    if let McpServerConfig::Http {
+        startup_timeout_ms, ..
+    } = &mut zero_timeout
+    {
+        *startup_timeout_ms = Some(0);
+    }
+    user_servers.insert("bad-timeout".to_string(), zero_timeout);
+    user_servers.insert("good".to_string(), stdio_config("run"));
+    let manager = std::sync::Arc::new(std::sync::Mutex::new(manager_with(Some(user_servers))));
+    assert_eq!(
+        manager
+            .lock()
+            .unwrap()
+            .get_enabled_persistent_generic_servers(),
+        vec!["good".to_string()]
+    );
+    let ids: Vec<String> = manager
+        .lock()
+        .unwrap()
+        .connection_views(&[])
+        .into_iter()
+        .map(|view| view.connection_id)
+        .collect();
+    assert_eq!(ids, vec!["good".to_string()]);
+    let mut handlers = HostRequestHandlers::default();
+    McpManager::register_host_handlers(&manager, &mut handlers);
+    let config = handlers.get("mcp.config").unwrap().clone();
+    for server in ["bad-url", "bad-timeout"] {
+        let result = config(crate::kernel::shared::HostRequestPayload {
+            data: json!({ "server": server }),
+            cell_source_code: None,
+        })
+        .await
+        .unwrap();
+        assert!(
+            result.as_object().unwrap().is_empty(),
+            "{server} was not admitted"
+        );
+    }
 }

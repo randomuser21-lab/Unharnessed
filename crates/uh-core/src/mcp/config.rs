@@ -21,7 +21,9 @@ pub enum McpServerConfig {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HashMap<String, String>>,
-        /// Env var holding a static bearer token.
+        /// Env var holding a static bearer token. An empty value is rejected
+        /// by [`McpServerConfig::validate`] and means absent everywhere: no
+        /// bearer, not authenticated.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bearer_token_env_var: Option<String>,
         /// Legacy marker that this server expects a bound stored
@@ -132,6 +134,7 @@ impl McpServerConfig {
         }
     }
 
+    #[must_use]
     pub(crate) fn is_enabled(&self) -> bool {
         match self {
             McpServerConfig::Http { enabled, .. } | McpServerConfig::Stdio { enabled, .. } => {
@@ -198,9 +201,9 @@ impl McpServerConfig {
     }
 
     /// The shape checks every reader of a server entry shares: a valid
-    /// server name, a non-empty endpoint, non-empty environment references,
-    /// and timeouts within their bounds. The messages name fields only,
-    /// never values, since they reach logs and terminals.
+    /// server name, a non-empty and valid http(s) endpoint, non-empty
+    /// environment references, and timeouts within their bounds. The messages
+    /// name fields only, never values, since they reach logs and terminals.
     ///
     /// # Errors
     ///
@@ -221,6 +224,7 @@ impl McpServerConfig {
                 if url.trim().is_empty() {
                     return Err("the URL is empty".to_string());
                 }
+                Self::parse_http_url(url)?;
                 if bearer_token_env_var
                     .as_deref()
                     .is_some_and(|value| value.trim().is_empty())
@@ -386,8 +390,10 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    // How validate can fail: a bad server name, an empty endpoint, an empty
-    // bearer env var, an empty env reference, a zero or over-cap timeout.
+    // How validate can fail: a bad server name, an empty endpoint, a
+    // non-http(s) endpoint, a cleartext non-local endpoint, embedded URL
+    // credentials, an empty bearer env var, an empty env reference, a zero or
+    // over-cap timeout.
     #[test]
     fn validate_covers_the_entry_shape() {
         let http = |extra: serde_json::Value| {
@@ -408,6 +414,24 @@ mod tests {
         assert!(http(serde_json::json!({"url": " "}))
             .validate("docs")
             .is_err());
+        for url in [
+            "notaurl",
+            "ftp://example.com/mcp",
+            "https://user:pass@example.com/mcp",
+            "http://example.com/mcp",
+        ] {
+            assert!(
+                http(serde_json::json!({"url": url}))
+                    .validate("docs")
+                    .is_err(),
+                "{url}"
+            );
+        }
+        assert!(
+            http(serde_json::json!({"url": "http://localhost:8080/mcp"}))
+                .validate("docs")
+                .is_ok()
+        );
         assert!(http(serde_json::json!({"bearerTokenEnvVar": ""}))
             .validate("docs")
             .is_err());
